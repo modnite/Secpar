@@ -36,7 +36,7 @@ async fn streams_with_packet_loss_and_sends_authenticated_input() {
             let mut echo=100u64.to_be_bytes().to_vec();echo.extend_from_slice(&probe[..8]);
             let header=Header{typ:Type::Probe,flags:0,k:0,seq:1,frame_id:0,frag:0,count:0};
             udp.send_to(&crypt.seal(Dir::HostToPhone,&header,&echo),peer).await.unwrap();
-            let payload=vec![93;7000];let fh=FrameHeader{len:7000,capture_us:100,keyframe:true,codec:Codec::H264};
+            let payload=vec![93;7000];let fh=FrameHeader{refresh: false, len:7000,capture_us:100,keyframe:true,codec:Codec::H264};
             let audio_header=Header{typ:Type::Audio,seq:2,frame_id:1,..header};
             udp.send_to(&crypt.seal(Dir::HostToPhone,&audio_header,&[0,0,0,0,0,0,0,100,1,2,3]),peer).await.unwrap();
             let mut packets=frame::packetize(7,&fh,&payload,30);packets.remove(0);packets.reverse();
@@ -117,7 +117,7 @@ async fn paused_ui(direct:bool) {
                 },
                 _=tick.tick()=>if let Some(to)=peer {
                     assert!(last_auth.elapsed()<Duration::from_secs(5),"Fixture host timed out waiting for client keepalives");
-                    let data=vec![93;128];let fh=FrameHeader{len:128,capture_us:id as u64*20000,keyframe:key,codec:Codec::H264};key=false;
+                    let data=vec![93;128];let fh=FrameHeader{refresh: false, len:128,capture_us:id as u64*20000,keyframe:key,codec:Codec::H264};key=false;
                     let audio=Header{typ:Type::Audio,flags:0,k:0,seq,frame_id:id,frag:0,count:0};seq+=1;
                     udp.send_to(&crypt.seal(Dir::HostToPhone,&audio,&[0,0,0,0,0,0,0,100,1,2,3]),to).await.unwrap();
                     for(mut header,data)in frame::packetize(id,&fh,&data,0){header.seq=seq;seq+=1;udp.send_to(&crypt.seal(Dir::HostToPhone,&header,&data),to).await.unwrap();}id+=1;

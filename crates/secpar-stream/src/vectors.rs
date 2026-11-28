@@ -75,7 +75,7 @@ fn recovers_any_k_of_n_per_block() {
 fn frame_size_boundaries() {
     for len in [0usize, SHARD - 16, SHARD - 15, 64 * SHARD - 16, 64 * SHARD - 15, 300_000, 2_000_000] {
         let data: Vec<u8> = (0..len).map(|i| (i % 253) as u8).collect();
-        let fh = frame::FrameHeader { len: len as u32, capture_us: 42, keyframe: true, codec: frame::Codec::Hevc };
+        let fh = frame::FrameHeader { refresh: false, len: len as u32, capture_us: 42, keyframe: true, codec: frame::Codec::Hevc };
         let pkts = frame::packetize(9, &fh, &data, 15);
         let k = (16 + len).div_ceil(SHARD).max(1);
         let n: usize = fec::layout(k, 15).iter().map(|(a, b)| a + b).sum();
@@ -94,7 +94,7 @@ fn frame_size_boundaries() {
 
 #[test]
 fn rejects_lying_frame_header() {
-    let fh = frame::FrameHeader { len: 10_000_000, capture_us: 0, keyframe: false, codec: frame::Codec::H264 };
+    let fh = frame::FrameHeader { refresh: false, len: 10_000_000, capture_us: 0, keyframe: false, codec: frame::Codec::H264 };
     let pkts = frame::packetize(1, &fh, &[1, 2, 3], 15);
     let shards = pkts.iter().map(|(_, p)| Some(p.clone())).collect();
     assert!(frame::assemble(1, 15, shards).is_none());
@@ -113,7 +113,7 @@ fn write_vectors() {
     let sealed_in = c.seal(Dir::PhoneToHost, &h_in, br#"[{"i":1,"t":"key","vk":65,"down":true}]"#);
     // 66 data shards: two FEC blocks, (64, 20) and (2, 1)
     let payload: Vec<u8> = (0..75_000u32).map(|i| (i * 7 % 256) as u8).collect();
-    let fh = frame::FrameHeader { len: payload.len() as u32, capture_us: 123_456_789, keyframe: true, codec: frame::Codec::H264 };
+    let fh = frame::FrameHeader { refresh: false, len: payload.len() as u32, capture_us: 123_456_789, keyframe: true, codec: frame::Codec::H264 };
     let pkts = frame::packetize(5, &fh, &payload, 30);
     let v = json!({
         "key": hex(&key), "session": session,
@@ -148,7 +148,7 @@ fn matches_android_wire_vectors() {
     }
     let f = &v["frame"];
     let payload = decode(f["payload"].as_str().unwrap());
-    let fh = frame::FrameHeader { len: payload.len() as u32, capture_us: f["captureUs"].as_u64().unwrap(), keyframe: true, codec: frame::Codec::H264 };
+    let fh = frame::FrameHeader { refresh: false, len: payload.len() as u32, capture_us: f["captureUs"].as_u64().unwrap(), keyframe: true, codec: frame::Codec::H264 };
     let packets = frame::packetize(f["frameId"].as_u64().unwrap() as u32, &fh, &payload, f["fecPct"].as_u64().unwrap() as usize);
     let expected = f["shards"].as_array().unwrap();
     assert_eq!(packets.len(), expected.len());
@@ -165,7 +165,7 @@ fn packetization_throughput_diagnostic() {
     use std::time::Instant;
     for size in [16_384, 65_536, 196_608] {
         let data=vec![123u8;size];
-        let header=frame::FrameHeader {len:size as u32,capture_us:0,keyframe:false,codec:frame::Codec::Hevc};
+        let header=frame::FrameHeader {refresh: false, len:size as u32,capture_us:0,keyframe:false,codec:frame::Codec::Hevc};
         let start=Instant::now();
         for i in 0..60 { std::hint::black_box(frame::packetize(i,&header,&data,15)); }
         eprintln!("packetize bytes={size} mean_ms={:.3}",start.elapsed().as_secs_f64()*1000.0/60.0);

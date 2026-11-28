@@ -14,9 +14,9 @@ import java.nio.ByteBuffer
 import kotlin.random.Random
 
 /** Host-side packetizer for tests (mirrors host `frame::packetize`). */
-fun packetize(frameId: Int, keyframe: Boolean, body: ByteArray, p: Int = 15, captureUs: Long = 0): List<Pair<Header, ByteArray>> {
+fun packetize(frameId: Int, keyframe: Boolean, body: ByteArray, p: Int = 15, captureUs: Long = 0, refresh: Boolean = false): List<Pair<Header, ByteArray>> {
     val payload = ByteBuffer.allocate(16 + body.size).putInt(body.size).putLong(captureUs)
-        .put(if (keyframe) 1 else 0).put(1).putShort(0).put(body).array()
+        .put(((if (keyframe) 1 else 0) or (if (refresh) 2 else 0)).toByte()).put(1).putShort(0).put(body).array()
     val k = maxOf(1, (payload.size + Prs.SHARD - 1) / Prs.SHARD)
     val blocks = Prs.layout(k, p)
     val n = blocks.sumOf { it.first + it.second }
@@ -71,6 +71,21 @@ class FrameAssemblerTest {
         whole(6, false, 50_000)
         whole(5, false, 60_000)
         assertEquals(listOf(1, 4, 5, 6), frames.map { it.id })
+    }
+
+    @Test fun aGraduallyRefreshingStreamKeepsFlowingThroughLoss() {
+        fun whole(id: Int, key: Boolean, at: Long) = packetize(id, key, ByteArray(100), refresh = true).forEach { (h, d) -> a.onShard(h, d, at) }
+        whole(1, true, 0)
+        // Frame 2 never arrives: frame 3 waits the usual moment, then decodes without a keyframe.
+        whole(3, false, 1_000)
+        a.tick(35_000)
+        assertEquals(listOf(1, 3), frames.map { it.id })
+        // Frame 4 loses its packets for good: frame 5 follows once the repair window passes.
+        packetize(4, false, ByteArray(5000), refresh = true).take(1).forEach { (h, d) -> a.onShard(h, d, 40_000) }
+        whole(5, false, 41_000)
+        a.tick(400_000)
+        assertEquals(listOf(1, 3, 5), frames.map { it.id })
+        assertEquals(0, idrs); assertEquals(2, a.dropped)
     }
 
     @Test fun laterFrameWaitsForResentShards() {

@@ -34,7 +34,7 @@ struct Encoder {
     unsigned fps = 0;
     ~Encoder() { av_frame_free(&mapped); av_frame_free(&frame); av_packet_free(&packet); avcodec_free_context(&codec); av_buffer_unref(&device); }
     int open(ID3D11Device* dev, const char* backend, unsigned format, unsigned w,
-             unsigned h, unsigned rate, unsigned kbps, unsigned quality, bool fallback = false) {
+             unsigned h, unsigned rate, unsigned kbps, unsigned quality, bool refresh, bool fallback = false) {
         if (!dev || !backend || !w || !h || !rate || !kbps || format > 2 ||
             w > INT_MAX || h > INT_MAX || kbps > INT_MAX / 1000) return AVERROR(EINVAL);
         const char* names[] = {"h264", "hevc", "av1"};
@@ -97,17 +97,30 @@ struct Encoder {
         if (status < 0) return status;
         AVDictionary* options = nullptr;
         auto set = [&](const char* key, const char* value) { av_dict_set(&options,key,value,0); };
+        // Gradual refresh: a band of intra blocks sweeps the picture every half second, so a lost
+        // frame heals by itself instead of needing a key frame (which comes out blocky at the
+        // stream's per-frame budget). Key frames remain for a device that joins.
+        const std::string cycle = std::to_string(rate / 2 < 10 ? 10 : rate / 2);
         if (std::strcmp(backend,"nvenc") == 0) {
             set("preset", quality == 2 ? "p7" : quality == 1 ? "p4" : "p1");
             set("tune","ull"); set("rc","cbr"); set("rc-lookahead","0");
             set("zerolatency","1"); set("delay","0"); set("forced-idr","1");
+            if (refresh) {
+                // NVENC takes the cycle from the GOP length and then makes the GOP infinite.
+                set("intra-refresh","1");
+                codec->gop_size = codec->keyint_min = std::stoi(cycle);
+            }
         } else if (qsv) {
             set("preset", quality == 2 ? "slow" : quality == 1 ? "medium" : "veryfast");
             set("forced_idr","1"); set("async_depth","1"); set("low_delay_brc","1");
             set("low_power",fallback ? "0" : "1");
             low_power = !fallback;
+            if (refresh) {
+                set("int_ref_type","vertical"); set("int_ref_cycle_size",cycle.c_str());
+                set("recovery_point_sei","1");
+            }
             if (format == 0) {
-                set("vcm","1"); set("recovery_point_sei","0");
+                set("vcm","1"); if (!refresh) set("recovery_point_sei","0");
                 set("pic_timing_sei","0"); set("max_dec_frame_buffering","1");
             }
             // SDR high/main profiles, never B frames or lookahead.
@@ -167,17 +180,20 @@ extern "C" {
 void* secpar_avcodec_open(ID3D11Device* dev, const char* backend, unsigned codec, unsigned w, unsigned h,
                           unsigned fps, unsigned kbps, unsigned quality, int* status) noexcept {
     try {
-        auto encoder = std::make_unique<Encoder>();
-        *status = encoder->open(dev,backend,codec,w,h,fps,kbps,quality);
-        // Old/low-end Intel GPUs are retried without low-power encoding,
-        // and AMF H.264 with low-latency usage when ultra-low-latency is rejected.
-        if (*status < 0 && backend &&
-            ((std::strcmp(backend,"qsv")==0 && codec<2) ||
-             (std::strcmp(backend,"amf")==0 && codec==0))) {
-            encoder=std::make_unique<Encoder>();
-            *status=encoder->open(dev,backend,codec,w,h,fps,kbps,quality,true);
+        std::unique_ptr<Encoder> encoder;
+        // Old/low-end Intel GPUs are retried without low-power encoding, and AMF H.264 with
+        // low-latency usage when ultra-low-latency is rejected. Within each, gradual refresh is
+        // tried first: a fast encoder without it beats a slow one with it.
+        const bool retry = backend && ((std::strcmp(backend,"qsv")==0 && codec<2) || (std::strcmp(backend,"amf")==0 && codec==0));
+        for (bool fallback : {false, true}) {
+            if (fallback && !retry) break;
+            for (bool refresh : {true, false}) {
+                encoder = std::make_unique<Encoder>();
+                *status = encoder->open(dev,backend,codec,w,h,fps,kbps,quality,refresh,fallback);
+                if (*status >= 0) return encoder.release();
+            }
         }
-        return *status < 0 ? nullptr : encoder.release();
+        return nullptr;
     } catch (...) { *status=AVERROR(ENOMEM); return nullptr; }
 }
 int secpar_avcodec_send(void* ptr, ID3D11Texture2D* tex, uint64_t stamp, bool key) noexcept {
