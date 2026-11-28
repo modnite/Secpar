@@ -19,7 +19,15 @@ fn checked(status:i32)->windows::core::Result<()> {
     let detail=unsafe {CStr::from_ptr(text.as_ptr())}.to_string_lossy();
     Err(Error::new(HRESULT(0x80004005u32 as i32),format!("FFmpeg: {detail} ({status})")))
 }
-pub(super) struct Encoder { raw:NonNull<c_void>, kbps:Cell<u32> }
+pub(super) struct Encoder {
+    raw:NonNull<c_void>,
+    kbps:Cell<u32>,
+    codec:Codec,
+    /// Frames since the last recovery point mark; gradual refresh counts as working while marks
+    /// keep coming (a cycle is half a second).
+    since_mark:u32,
+    limit:u32,
+}
 impl Encoder {
     pub fn new(dev:&ID3D11Device,codec:Codec,(w,h):(u32,u32),fps:u32,kbps:u32,backend:&str,quality:u32)->windows::core::Result<Self> {
         let backend=CString::new(backend).map_err(|_|Error::from_hresult(HRESULT(0x80070057u32 as i32)))?;
@@ -28,7 +36,7 @@ impl Encoder {
         // SAFETY: live borrowed COM device, retained by FFmpeg; string is live for this call.
         let raw=unsafe {secpar_avcodec_open(dev.as_raw(),backend.as_ptr(),format,w,h,fps,kbps,quality,&mut status)};
         checked(status)?;
-        Ok(Self{raw:NonNull::new(raw).ok_or_else(||Error::from_hresult(HRESULT(0x80004005u32 as i32)))?,kbps:Cell::new(kbps)})
+        Ok(Self{raw:NonNull::new(raw).ok_or_else(||Error::from_hresult(HRESULT(0x80004005u32 as i32)))?,kbps:Cell::new(kbps),codec,since_mark:u32::MAX,limit:fps.max(10)*2})
     }
     pub fn set_bitrate(&self,kbps:u32)->windows::core::Result<()> {
         // SAFETY: encode and configuration execute serially on this session's video thread.
@@ -53,7 +61,14 @@ impl Encoder {
             if status==0 {break}
             if data.is_null() || size==0 {return Err(Error::from_hresult(HRESULT(0x80004005u32 as i32)))}
             let data=unsafe {std::slice::from_raw_parts(data,size as usize)}.to_vec();
-            frames.push(Encoded{data,key,capture_us:stamp});
+            if super::recovery_point(self.codec,&data) {
+                if self.since_mark==u32::MAX {crate::log::line("stream: encoder refreshes gradually; lost frames heal without key frames");}
+                self.since_mark=0;
+            } else if self.since_mark!=u32::MAX {
+                self.since_mark=self.since_mark.saturating_add(1);
+            }
+            let refresh=self.since_mark<=self.limit;
+            frames.push(Encoded{data,key,capture_us:stamp,refresh});
         }
         Ok(frames)
     }

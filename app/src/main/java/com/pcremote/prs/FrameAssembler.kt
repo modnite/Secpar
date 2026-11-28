@@ -47,6 +47,9 @@ class FrameAssembler(
     private var newest = 0 // newest frame any shard belonged to
     private var seen = false
     private var needKey = false
+    /** The last frame handed out came from an encoder that refreshes gradually: a lost frame heals
+     *  by itself, so frames keep flowing and no keyframe is asked for. */
+    private var refreshing = false
     private var lastIdrUs = Long.MIN_VALUE / 2
 
     /** Round trip to the host, for when to ask again and when to give up. */
@@ -122,13 +125,14 @@ class FrameAssembler(
             if (started && first.id - lastDone > 1) {
                 if (!needKey && !first.header.keyframe && nowUs - first.firstUs < GAP_WAIT_US) break
                 dropped += first.id - lastDone - 1
-                needKey = true
+                if (!refreshing) needKey = true
             }
             held.removeAt(0)
             if (started && first.id - lastDone <= 0) continue // an older drop already moved past it
             lastDone = first.id; started = true
             if (needKey && !first.header.keyframe) { idr(nowUs); continue }
             needKey = false
+            refreshing = first.header.refresh
             delivered++
             onFrame(first)
         }
@@ -136,7 +140,8 @@ class FrameAssembler(
 
     private fun giveUp(id: Int, nowUs: Long) {
         if (!started || id - lastDone > 0) { lastDone = id; started = true }
-        dropped++; needKey = true; idr(nowUs)
+        dropped++
+        if (!refreshing) { needKey = true; idr(nowUs) }
     }
 
     private fun idr(nowUs: Long) {

@@ -228,7 +228,7 @@ fn video_packet_schedule(pkts: &[(Header, Vec<u8>)]) -> (usize, u64) {
 }
 
 fn encoded_packets(id:u32,e:&super::encode::Encoded,codec:Codec,fec:usize)->Vec<(Header,Vec<u8>)> {
-    let fh=FrameHeader{len:e.data.len() as u32,capture_us:e.capture_us,keyframe:e.key,codec};
+    let fh=FrameHeader{len:e.data.len() as u32,capture_us:e.capture_us,keyframe:e.key,refresh:e.refresh,codec};
     let timing=secpar_stream::timing::begin();
     let packets=packetize(id,&fh,&e.data,fec);
     secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Packetize,timing);

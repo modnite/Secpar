@@ -252,6 +252,26 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   unnoticed and the next frame decoded against it until a key frame. Next release: desktop and
   Android wait 30 ms for such a frame, then count it lost, hold later frames back and ask for a
   key frame. Unit-tested; not yet seen on devices.
+- Owner to Bryan's Windows host through the relay (r30, 2026-11-28): blocky picture, 6-12 fps.
+  Host log: within seconds 2000 kbps (the floor) and two notches down with loss 0 and the client's
+  queueing 8-49 ms, at rtt 150-220 ms. The smoothed-RTT rule (min + 30..50%) read the relay's
+  swing as congestion. Next release: once a client reports any queueing, congestion is judged by
+  queueing (and loss) only; older clients keep the RTT rule. Also in that log: QSV encodes of the
+  packed 4:4:4 frame (1920x1608) took 100-150 ms for stretches while capture fell to 9-12 fps,
+  which looks like that PC's GPU being busy.
+- Brief blocky pulses on every host (owner, 2026-11-28): each loss ended in a key frame, which
+  CBR squeezes into one frame's budget. Next release: gradual refresh (intra-refresh sweep every
+  half second, period fps/2) so losses heal without key frames; key frames stay for a joining
+  viewer. Byte 12 bit 1 of the frame header says a frame's encoder refreshes; desktop and
+  Android then keep decoding through loss and ask for no key frame (older clients ignore the
+  bit). Direct NVENC: on when NV_ENC_CAPS_SUPPORT_INTRA_REFRESH says so; verified on NIGG10
+  (RTX 2060): a decode started 40 frames in, with no key frame, ends identical to the full
+  stream. FFmpeg Quick Sync: vertical refresh band plus recovery point SEI, flagged only once
+  those marks appear (an encoder that ignores the setting keeps key frames); not yet run on an
+  Intel host. FFmpeg NVENC/AMF and Linux hosts: unchanged.
+- NIGG10's machine PATH holds `C:\Program Files\WSL"` (a stray quote): Gradle's unit-test JVM
+  fails to start ("Could not find or load main class Files\MPV"). Run the tests with that entry
+  removed from the process PATH.
 
 ## Account service: self-hosted since 2026-11-21
 

@@ -6,12 +6,13 @@ unsafe extern "C" {
     fn secpar_nvenc_open(dev:*mut c_void,codec:u32,w:u32,h:u32,fps:u32,kbps:u32,quality:u32,error:*mut i32)->*mut c_void;
     fn secpar_nvenc_encode(enc:*mut c_void,tex:*mut c_void,time:u64,idr:bool,data:*mut *const u8,size:*mut u32,key:*mut bool,timings:*mut u64)->i32;
     fn secpar_nvenc_bitrate(enc:*mut c_void,kbps:u32)->i32;
+    fn secpar_nvenc_refresh(enc:*mut c_void)->bool;
     fn secpar_nvenc_close(enc:*mut c_void);
 }
 fn checked(status:i32)->windows::core::Result<()> {
     if status==0 {Ok(())} else {Err(Error::new(HRESULT(0x80004005u32 as i32),format!("NVENC driver status {status}")))}
 }
-pub(super) struct Encoder {raw:NonNull<c_void>,kbps:Cell<u32>}
+pub(super) struct Encoder {raw:NonNull<c_void>,kbps:Cell<u32>,refresh:bool}
 impl Encoder {
     pub fn new(dev:&ID3D11Device,codec:Codec,(w,h):(u32,u32),fps:u32,kbps:u32)->windows::core::Result<Self> {
         Self::with_quality(dev,codec,(w,h),fps,kbps,1)
@@ -22,7 +23,10 @@ impl Encoder {
         // SAFETY: borrowed live COM device; bridge retains its own reference.
         let ptr=unsafe {secpar_nvenc_open(dev.as_raw(),codec as u32,w,h,fps,kbps,quality,&mut error)};
         checked(error)?;
-        Ok(Self {raw:NonNull::new(ptr).ok_or_else(||Error::from_hresult(HRESULT(0x80004005u32 as i32)))?,kbps:Cell::new(kbps)})
+        let raw=NonNull::new(ptr).ok_or_else(||Error::from_hresult(HRESULT(0x80004005u32 as i32)))?;
+        // SAFETY: the session just opened.
+        let refresh=unsafe {secpar_nvenc_refresh(raw.as_ptr())};
+        Ok(Self {raw,kbps:Cell::new(kbps),refresh})
     }
     pub fn set_bitrate(&self,kbps:u32)->windows::core::Result<()> {
         if kbps==0||kbps>u32::MAX/1000 {return Err(Error::from_hresult(HRESULT(0x80070057u32 as i32)));}
@@ -44,7 +48,7 @@ impl Encoder {
         }
         if data.is_null()||len==0 {return Err(Error::from_hresult(HRESULT(0x80004005u32 as i32)));}
         let data=unsafe {std::slice::from_raw_parts(data,len as usize)}.to_vec();
-        Ok(vec![Encoded {data,key,capture_us}])
+        Ok(vec![Encoded {data,key,capture_us,refresh:self.refresh}])
     }
 }
 impl Drop for Encoder {fn drop(&mut self) {

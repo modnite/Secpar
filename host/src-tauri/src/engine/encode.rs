@@ -64,6 +64,48 @@ pub struct Encoded {
     pub data: Vec<u8>,
     pub key: bool,
     pub capture_us: u64,
+    /// The encoder is refreshing the picture gradually (see [`recovery_point`]).
+    pub refresh: bool,
+}
+
+/// A recovery point SEI in this access unit: the encoder marks the start of each gradual refresh
+/// cycle with one. Hosts only tell clients to rely on gradual refresh once they see the marks, so
+/// an encoder that accepted the setting but ignores it never leaves a picture broken.
+pub fn recovery_point(codec: Codec, data: &[u8]) -> bool {
+    let starts: Vec<usize> = data.windows(3).enumerate().filter(|(_, w)| w == &[0, 0, 1]).map(|(i, _)| i + 3).collect();
+    for (n, &start) in starts.iter().enumerate() {
+        let end = starts.get(n + 1).map_or(data.len(), |&next| next - 3);
+        let Some(nal) = data.get(start..end) else { continue };
+        let payload = match codec {
+            Codec::H264 if nal.first().is_some_and(|b| b & 0x1f == 6) => &nal[1..],
+            Codec::Hevc if nal.first().is_some_and(|b| (b >> 1) & 0x3f == 39) && nal.len() > 2 => &nal[2..],
+            _ => continue,
+        };
+        let mut p = payload;
+        // SEI messages: type and size, each 255s then a last byte; recovery point is type 6.
+        loop {
+            let mut read = || -> Option<usize> {
+                let mut v = 0;
+                loop {
+                    let (&b, rest) = p.split_first()?;
+                    p = rest;
+                    v += b as usize;
+                    if b != 0xff {
+                        return Some(v);
+                    }
+                }
+            };
+            let (Some(kind), Some(size)) = (read(), read()) else { break };
+            if kind == 6 {
+                return true;
+            }
+            if size >= p.len() || p[size..].first() == Some(&0x80) {
+                break;
+            }
+            p = &p[size..];
+        }
+    }
+    false
 }
 
 pub fn codec_name(c: Codec) -> &'static str {
@@ -382,7 +424,7 @@ impl MfEncoder {
                     data.splice(0..0, h.iter().copied());
                 }
             }
-            Ok(Some(Encoded { data, key, capture_us }))
+            Ok(Some(Encoded { data, key, capture_us, refresh: false }))
         }
     }
 }
@@ -523,5 +565,41 @@ mod tests {
         assert_eq!(enc.bitrate(), Some(3000));
         let after: usize = (0..5).map(|i| enc.encode(&conv.convert(&src).unwrap(), 10 + i, false).unwrap().len()).sum();
         assert!(after >= 4, "keeps encoding after the change");
+    }
+
+    /// The GPU's encoder refreshes gradually: after the first key frame no more come. With
+    /// SECPAR_REFRESH_DUMP set, the stream and a copy that starts 40 frames in without a key frame
+    /// are written there, to check with a decoder that the late start heals.
+    #[test]
+    fn the_encoder_refreshes_gradually_after_one_key_frame() {
+        let _com=crate::engine::Com::init();
+        let Some((dev,luid,mut conv,src))=rig(Codec::H264) else {return};
+        let settings=Settings{backend:"auto".into(),preset:"fast".into()};
+        let mut enc=Encoder::selected(&dev,luid,Codec::H264,(1280,720),60,8000,&settings).unwrap();
+        let mut frames=Vec::new();
+        for i in 0..90u64 {
+            frames.extend(enc.encode(&conv.convert(&src).unwrap(),1000+i,i==0).unwrap());
+        }
+        assert!(frames[0].key);
+        assert!(frames[1..].iter().all(|f| !f.key),"no key frames after the first");
+        if let Ok(dir)=std::env::var("SECPAR_REFRESH_DUMP") {
+            let all:Vec<u8>=frames.iter().flat_map(|f| f.data.clone()).collect();
+            let head=&frames[0].data[..frames[0].data.windows(4).position(|w| w==[0,0,1,0x65]).unwrap()];
+            let late:Vec<u8>=head.iter().copied().chain(frames[40..].iter().flat_map(|f| f.data.clone())).collect();
+            std::fs::write(format!("{dir}/all.h264"),all).unwrap();
+            std::fs::write(format!("{dir}/late.h264"),late).unwrap();
+        }
+        assert!(frames.last().unwrap().refresh,"the stream says it refreshes gradually");
+    }
+
+    #[test]
+    fn recovery_point_marks_are_found_in_h264_and_hevc() {
+        // H.264: an SPS, then an SEI holding user data (5) and a recovery point (6).
+        let h264 = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x06, 5, 2, 9, 9, 6, 1, 0x84, 0x80, 0, 0, 1, 0x65, 0x88];
+        assert!(recovery_point(Codec::H264, &h264));
+        assert!(!recovery_point(Codec::H264, &[0, 0, 1, 0x06, 5, 1, 7, 0x80, 0, 0, 1, 0x41, 1]));
+        // HEVC: a prefix SEI (type 39) with a recovery point.
+        assert!(recovery_point(Codec::Hevc, &[0, 0, 1, 0x4e, 0x01, 6, 1, 0x84, 0x80, 0, 0, 1, 0x02, 1, 9]));
+        assert!(!recovery_point(Codec::Hevc, &[0, 0, 1, 0x02, 1, 6, 1, 0x84]));
     }
 }

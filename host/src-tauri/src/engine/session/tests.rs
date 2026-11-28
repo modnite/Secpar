@@ -23,7 +23,7 @@ fn packet_schedule_finishes_systematic_data_at_the_same_offset_for_every_size() 
     for size in [1, 1200, 4800, 8400, 9600, 20_000, 80_000, 160_000, 400_000] {
         for fec in [5, 20, 50] {
             let data:Vec<u8>=(0..size).map(|i|(i%251) as u8).collect();
-            let fh=FrameHeader{len:size as u32,capture_us:0,keyframe:true,codec:Codec::H264};
+            let fh=FrameHeader{refresh: false, len:size as u32,capture_us:0,keyframe:true,codec:Codec::H264};
             let packets=packetize(0,&fh,&data,fec);
             let (width,offset)=video_packet_schedule(&packets);
             let mut shards=vec![None;packets.len()];
@@ -494,7 +494,7 @@ fn ready_candidates_in_order() {
 fn packetization_throughput_diagnostic() {
     for size in [16_384, 65_536, 196_608] {
         let data=vec![123u8;size];
-        let header=FrameHeader {len:size as u32,capture_us:0,keyframe:false,codec:Codec::Hevc};
+        let header=FrameHeader {refresh: false, len:size as u32,capture_us:0,keyframe:false,codec:Codec::Hevc};
         let start=Instant::now();
         for i in 0..60 { std::hint::black_box(packetize(i,&header,&data,15)); }
         eprintln!("host packetize bytes={size} mean_ms={:.3}",start.elapsed().as_secs_f64()*1000.0/60.0);
