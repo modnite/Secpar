@@ -43,6 +43,10 @@ pub struct Bitrate {
     high_rtt: u8,
     /// Consecutive reports with the client's frame queueing delay above [`QUEUE_LINE_MS`].
     high_queue: u8,
+    /// The client measures queueing (a report showed some): congestion is judged by that alone. A
+    /// relayed path's round trip swings by 70 ms with no queue at all, and judging by it cut a clean
+    /// 200 ms path to the floor and two sizes down.
+    measures_queue: bool,
     last_cut: Option<Duration>,
     good_since: Option<Duration>,
     floor_since: Option<Duration>,
@@ -62,6 +66,7 @@ impl Bitrate {
             srtt: 0.0,
             high_rtt: 0,
             high_queue: 0,
+            measures_queue: false,
             last_cut: None,
             good_since: None,
             floor_since: None,
@@ -100,7 +105,8 @@ impl Bitrate {
         // the path (a 50 ms relay path jitters more than a 3 ms LAN).
         let line = self.min_rtt as f64 + 30f64.max(self.min_rtt as f64 / 2.0);
         self.high_rtt = if self.min_rtt != u16::MAX && self.srtt > line { self.high_rtt.saturating_add(1) } else { 0 };
-        let congested = self.high_rtt >= 3 || self.high_queue >= 2;
+        self.measures_queue |= queue_ms > 0;
+        let congested = (self.high_rtt >= 3 && !self.measures_queue) || self.high_queue >= 2;
         let can_cut = self.last_cut.is_none_or(|t| now.saturating_sub(t) >= CUT_EVERY);
 
         if self.loss.len() == 3 && avg_loss > 20 && can_cut {
@@ -252,6 +258,23 @@ mod tests {
             c.on_report_queue(ms(i * 100), 0, 10, if i % 2 == 0 { 40 } else { 3 });
         }
         assert_eq!(c.target().kbps, START_KBPS);
+    }
+
+    #[test]
+    fn a_swinging_relay_round_trip_without_queueing_is_not_congestion() {
+        // 150-220 ms through a relay, the client's queueing a few ms: the rate keeps rising.
+        let mut b = Bitrate::new(20000, 3);
+        for i in 1..=100u64 {
+            let rtt = if i % 10 < 5 { 150 } else { 220 };
+            b.on_report_queue(ms(i * 100), 0, rtt, 1 + (i % 3) as u16 * 4);
+        }
+        assert_eq!(b.target().notch, 0);
+        assert!(b.target().kbps > START_KBPS, "{}", b.target().kbps);
+        // A real queue on that path still cuts.
+        let before = b.target().kbps;
+        b.on_report_queue(ms(10_100), 0, 220, 60);
+        b.on_report_queue(ms(10_200), 0, 220, 60);
+        assert!(b.target().kbps < before);
     }
 
     #[test]
