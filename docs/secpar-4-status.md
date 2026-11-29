@@ -286,6 +286,12 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   took 27-29 ms a frame (30-33 fps sent); r30 without refresh did 1920x1608 in 12-18 ms. r34: a
   host whose encoder averages over 60% of the frame interval with refresh on reopens it without
   refresh for the rest of the stream (Settings.no_refresh, logged); NIGG10's NVENC keeps it.
+- r34 on Bryan's host (2026-11-29): refresh dropped within 2 s, yet QSV still took 22-33 ms a
+  frame and "captured" stayed at 33-45/s: capture waits for encoding in the same loop, so encode
+  time caps the frame rate (his GPU looked busy; one 10 s window did 63 captured at 15 ms).
+  NIGG10 hosting the T480 at the same time: 60/60 at 3-4 ms. r35: the Windows host steps one size
+  down when encoding averages over 80% of the frame interval for 3 s, and back up after 30 s
+  under 40% (logged).
 - NIGG10's machine PATH holds `C:\Program Files\WSL"` (a stray quote): Gradle's unit-test JVM
   fails to start ("Could not find or load main class Files\MPV"). Run the tests with that entry
   removed from the process PATH.

@@ -534,6 +534,10 @@ impl Video {
         let mut settings = members[0].p.encoder.clone();
         // Encode time while gradual refresh is on: on some Intel GPUs it costs half the frame rate.
         let mut cost = (Instant::now(), Duration::ZERO, 0u32);
+        // Size steps taken because encoding took too long for the frame rate, and since when it
+        // has been fast enough again. Capture waits for encoding, so a slow encoder caps the frame
+        // rate (Bryan's busy Intel GPU: 23 ms a frame, 40 fps); a smaller picture keeps 60.
+        let (mut speed_notch, mut fast_since) = (0u8, None::<Instant>);
         // Since when the bitrate has been too low for full colour (see below).
         let mut thin_since: Option<Instant> = None;
         let mut interval = stream_interval(self.fps, self.cap.refresh_rate());
@@ -589,7 +593,9 @@ impl Video {
                     key_all = true;
                 }
             }
-            let t = combined(&members);
+            let mut t = combined(&members);
+            // Fewer pixels when this host's encoder can't keep the frame rate (below).
+            t.notch = t.notch.max(speed_notch);
             if members.len() == 1 {
                 let (new_display, new_size, mp) = {
                     let m = &members[0];
@@ -645,10 +651,23 @@ impl Video {
             // after a loss: the rest of the stream recovers with key frames instead.
             if cost.0.elapsed() >= Duration::from_secs(3) {
                 let avg = if cost.2 == 0 { Duration::ZERO } else { cost.1 / cost.2 };
+                let max_notch = notches_below(self.base.1).len() as u8;
                 if !settings.no_refresh && self.enc.refreshing() && avg * 10 > interval * 6 {
                     crate::log::line(&format!("stream: gradual refresh slows this encoder ({:.0} ms a frame); recovering with key frames instead", avg.as_secs_f64() * 1000.));
                     settings.no_refresh = true;
                     applied.notch = u8::MAX; // reopens the encoder below
+                } else if cost.2 > 0 && avg * 10 > interval * 8 && speed_notch < max_notch {
+                    speed_notch += 1;
+                    fast_since = None;
+                    crate::log::line(&format!("stream: encoding takes {:.0} ms a frame, too slow for {} fps; one size down", avg.as_secs_f64() * 1000., self.fps));
+                } else if speed_notch > 0 && cost.2 > 0 && avg * 10 < interval * 4 {
+                    if fast_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(30) {
+                        speed_notch -= 1;
+                        fast_since = None;
+                        crate::log::line(&format!("stream: encoding has room again ({:.0} ms a frame); one size up", avg.as_secs_f64() * 1000.));
+                    }
+                } else {
+                    fast_since = None;
                 }
                 cost = (Instant::now(), Duration::ZERO, 0);
             }
