@@ -471,6 +471,8 @@ pub async fn run(
     let mut rumble=[(0u8,0u8);4];
     let mut input_id = 0u64;
     let (mut stats_at,mut stats_bytes,mut stats_frames,mut rtt_known)=(Instant::now(),0u64,0u32,false);
+    // Every 10 s into the connection log ("Send logs"): what this device received and asked for.
+    let (mut log_at,mut log_bytes,mut log_frames,mut log_dropped,mut log_keys,mut log_resends)=(Instant::now(),0u64,0u32,0u64,0u32,0u32);
     let result:Result<(),String>=async {loop{
         tokio::select!{
             command=commands.recv()=>match command{
@@ -558,7 +560,7 @@ pub async fn run(
                         let mut frames:Vec<_>=first.into_iter().collect();
                         while let Some(f)=r.assembler.pop(){frames.push(f);}
                         for frame in frames {last_frame=frame.id;stats_frames+=1;secpar_stream::timing::mark(secpar_stream::timing::Stage::Arrive);if let Some(sink)=&options.video_sink {sink(frame);}else{events.emit(Event::Video(frame))?;}}
-                        for (id,frags) in r.assembler.nacks(now){emit(r,&peer,Type::Nack,&secpar_stream::nack::encode(id,&frags))?;}
+                        for (id,frags) in r.assembler.nacks(now){log_resends+=1;emit(r,&peer,Type::Nack,&secpar_stream::nack::encode(id,&frags))?;}
                     },
                     Type::Audio if plain.len()>8 => {
                         let packet=plain[8..].to_vec();
@@ -578,7 +580,14 @@ pub async fn run(
                 if stats_at.elapsed()>=Duration::from_millis(500) {
                     let seconds=stats_at.elapsed().as_secs_f32();
                     events.emit(Event::Stats{rtt_ms:rtt_known.then_some(rtt),mbps:stats_bytes as f32*8./seconds/1_000_000.,received_fps:stats_frames as f32/seconds})?;
+                    log_bytes+=stats_bytes;log_frames+=stats_frames;
                     stats_at=Instant::now();stats_bytes=0;stats_frames=0;
+                }
+                if log_at.elapsed()>=Duration::from_secs(10) {
+                    let secs=log_at.elapsed().as_secs_f32();
+                    let dropped=receiver.as_ref().map_or(log_dropped,|r|r.assembler.dropped);
+                    crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stats",&format!("{:.0} fps received, {:.1} Mbps, rtt {rtt} ms, {} frames lost, {log_keys} key frame requests, {log_resends} resend requests",log_frames as f32/secs,log_bytes as f32*8./secs/1_000_000.,dropped.saturating_sub(log_dropped)),start.elapsed().as_millis() as u64);
+                    (log_at,log_bytes,log_frames,log_dropped,log_keys,log_resends)=(Instant::now(),0,0,dropped,0,0);
                 }
                 if start.elapsed()>Duration::from_secs(20) && last_packet.elapsed()>Duration::from_secs(15){
                     return Err(if received_authenticated{"Stream packets stopped arriving for 15 seconds"}else{"Host control connected, but no authenticated stream packets arrived"}.into());
@@ -591,11 +600,11 @@ pub async fn run(
                     let now=Instant::now();
                     r.assembler.tick(now);
                     while let Some(frame)=r.assembler.pop(){last_frame=frame.id;stats_frames+=1;if let Some(sink)=&options.video_sink {sink(frame);}else{events.emit(Event::Video(frame))?;}}
-                    for (id,frags) in r.assembler.nacks(now){emit(r,&peer,Type::Nack,&secpar_stream::nack::encode(id,&frags))?;}
+                    for (id,frags) in r.assembler.nacks(now){log_resends+=1;emit(r,&peer,Type::Nack,&secpar_stream::nack::encode(id,&frags))?;}
                     for (capture_us,arrived) in r.assembler.arrivals.drain(..){queue.add(capture_us,arrived);}
                     if probe_at.elapsed()>Duration::from_millis(if peer.confirmed.is_some(){500}else{200}){probe_at=Instant::now();let mut body=(start.elapsed().as_micros() as u64).to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());emit(r,&peer,Type::Probe,&body)?;}
                     if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};let mut body=[0;16];body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());body[12..14].copy_from_slice(&queue.take_ms().to_be_bytes());emit(r,&peer,Type::Report,&body)?;report_base=high_seq.unwrap_or(0);received=0;}
-                    if (r.assembler.needs_keyframe() || events.needs_keyframe()) && idr_at.elapsed()>Duration::from_millis(250){idr_at=Instant::now();emit(r,&peer,Type::Idr,&[])?;}
+                    if (r.assembler.needs_keyframe() || events.needs_keyframe()) && idr_at.elapsed()>Duration::from_millis(250){idr_at=Instant::now();log_keys+=1;emit(r,&peer,Type::Idr,&[])?;}
                 }
                 if let (Some(r),Some((addr,via)))=(receiver.as_mut(),peer.confirmed) {
                     // the other path: our relay when direct; direct when relayed through ours
