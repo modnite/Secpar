@@ -292,6 +292,12 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   NIGG10 hosting the T480 at the same time: 60/60 at 3-4 ms. r35: the Windows host steps one size
   down when encoding averages over 80% of the frame interval for 3 s, and back up after 30 s
   under 40% (logged).
+- r35 on Bryan's host (2026-11-29): stepping down made encoding slower, not faster (36 ms at
+  1920x804, 57-65 ms at 1288x540): the time is waiting behind other GPU work. His Intel iGPU
+  drives a 3440x1440 screen and a second display (owner). r36: the server raises its GPU
+  scheduling class at start like Sunshine (SeIncreaseBasePriority, D3DKMTSetProcessScheduling-
+  PriorityClass: realtime, high with an NVIDIA GPU) and always sets the D3D device's GPU thread
+  priority to 7; the host log says whether the raise took.
 - NIGG10's machine PATH holds `C:\Program Files\WSL"` (a stray quote): Gradle's unit-test JVM
   fails to start ("Could not find or load main class Files\MPV"). Run the tests with that entry
   removed from the process PATH.

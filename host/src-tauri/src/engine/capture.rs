@@ -206,9 +206,9 @@ pub fn device(display: &str) -> Option<(ID3D11Device, ID3D11DeviceContext, IDXGI
         )
         .ok()?;
         let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev?, ctx?);
-        // A relative GPU scheduling priority hint; system power settings are not changed.
-        // Kept opt-in while comparing device contention on the test host.
-        if cfg!(feature = "gpu-isolation") || std::env::var("SECPAR_GPU_PRIORITY").as_deref() == Ok("1") {
+        // The device's GPU thread priority, on top of the process's raised scheduling class
+        // (win::gpu_priority); system power settings are not changed.
+        {
             if let Ok(dxgi) = dev.cast::<IDXGIDevice>() {
                 let result = dxgi.SetGPUThreadPriority(7);
                 if secpar_stream::timing::enabled() {

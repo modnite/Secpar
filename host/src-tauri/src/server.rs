@@ -31,6 +31,8 @@ impl App {
 
 pub fn run() {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    // Capture and encoding first on a busy GPU (see win::gpu_priority).
+    crate::log::line(&crate::win::gpu_priority::raise());
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");
     if let Err(e) = rt.block_on(serve()) {
         crate::log::line(&format!("server: stopped: {e}"));
