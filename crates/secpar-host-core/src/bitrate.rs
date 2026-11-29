@@ -22,6 +22,43 @@ const STEP_UP_AFTER: Duration = Duration::from_secs(4);
 /// before the queue overflows into loss or a long delay.
 pub const QUEUE_LINE_MS: u16 = 25;
 
+/// The host's own part of the delay the client measures (capture to first packet): encoding and
+/// waiting to send, above its smallest of the last 5-10 s. It comes off the client's queueing
+/// figure, so a slow encoder isn't taken for a full network queue: a lower bitrate doesn't make
+/// it faster, and only blurs the picture.
+#[derive(Default)]
+pub struct HostDelay {
+    base: [Option<u64>; 2],
+    bucket_at: u64,
+    sum: u64,
+    n: u64,
+}
+
+impl HostDelay {
+    /// One frame: captured and sent at these host-clock times (µs).
+    pub fn add(&mut self, capture_us: u64, sent_us: u64) {
+        if capture_us == 0 || sent_us < capture_us {
+            return;
+        }
+        let delay = sent_us - capture_us;
+        if sent_us.saturating_sub(self.bucket_at) >= 5_000_000 {
+            self.base = [self.base[1], None];
+            self.bucket_at = sent_us;
+        }
+        self.base[1] = Some(self.base[1].map_or(delay, |b| b.min(delay)));
+        let base = self.base.iter().flatten().copied().min().unwrap_or(delay);
+        self.sum += delay - base;
+        self.n += 1;
+    }
+
+    /// The average since the last call, ms (0 without frames).
+    pub fn take_ms(&mut self) -> u16 {
+        let ms = if self.n == 0 { 0 } else { self.sum / self.n / 1000 };
+        (self.sum, self.n) = (0, 0);
+        ms.min(u16::MAX as u64) as u16
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Target {
     pub kbps: u32,
@@ -90,6 +127,14 @@ impl Bitrate {
     /// [`Bitrate::on_report`] with the client's frame queueing delay (ms; 0 from clients that
     /// don't measure it).
     pub fn on_report_queue(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16) -> Option<Target> {
+        self.on_report_net(now, loss_permille, rtt_ms, queue_ms, 0)
+    }
+
+    /// [`Bitrate::on_report_queue`] with the host's own share of that delay ([`HostDelay`]) taken
+    /// off the client's figure.
+    pub fn on_report_net(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16, host_ms: u16) -> Option<Target> {
+        self.measures_queue |= queue_ms > 0;
+        let queue_ms = queue_ms.saturating_sub(host_ms);
         let before = self.t;
         self.high_queue = if queue_ms >= QUEUE_LINE_MS { self.high_queue.saturating_add(1) } else { 0 };
         if rtt_ms > 0 {
@@ -105,7 +150,6 @@ impl Bitrate {
         // the path (a 50 ms relay path jitters more than a 3 ms LAN).
         let line = self.min_rtt as f64 + 30f64.max(self.min_rtt as f64 / 2.0);
         self.high_rtt = if self.min_rtt != u16::MAX && self.srtt > line { self.high_rtt.saturating_add(1) } else { 0 };
-        self.measures_queue |= queue_ms > 0;
         let congested = (self.high_rtt >= 3 && !self.measures_queue) || self.high_queue >= 2;
         let can_cut = self.last_cut.is_none_or(|t| now.saturating_sub(t) >= CUT_EVERY);
 
@@ -275,6 +319,30 @@ mod tests {
         b.on_report_queue(ms(10_100), 0, 220, 60);
         b.on_report_queue(ms(10_200), 0, 220, 60);
         assert!(b.target().kbps < before);
+    }
+
+    #[test]
+    fn a_slow_encoder_is_not_a_network_queue() {
+        // The client sees 35 ms of extra delay, 33 of them spent encoding on the host.
+        let mut b = Bitrate::new(20000, 3);
+        for i in 1..=50u64 {
+            b.on_report_net(ms(i * 100), 0, 120, 35, 33);
+        }
+        assert_eq!(b.target().notch, 0);
+        assert!(b.target().kbps >= START_KBPS, "{}", b.target().kbps);
+        // A queue on the path itself still cuts.
+        let before = b.target().kbps;
+        b.on_report_net(ms(5100), 0, 120, 70, 10);
+        b.on_report_net(ms(5200), 0, 120, 70, 10);
+        assert!(b.target().kbps < before);
+        // The host's share is measured against its own usual delay.
+        let mut d = HostDelay::default();
+        for i in 0..10u64 {
+            d.add(i * 16_000, i * 16_000 + 12_000);
+        }
+        d.add(200_000, 245_000);
+        assert_eq!(d.take_ms(), 3, "one frame 33 ms late among eleven");
+        assert_eq!(d.take_ms(), 0);
     }
 
     #[test]

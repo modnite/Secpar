@@ -86,6 +86,8 @@ pub struct Shared {
     resize: Mutex<Option<(u32, u32)>>,
     /// Sealed video packets of the last frames, sent again when the client asks (`Type::Nack`).
     history: Mutex<secpar_stream::nack::History>,
+    /// This host's own encode-and-send delay, taken off the client's queueing reports.
+    host_delay: Mutex<secpar_host_core::bitrate::HostDelay>,
 }
 
 fn hdr(typ: Type, frame_id: u32) -> Header {
@@ -109,6 +111,7 @@ impl Shared {
             switch: Mutex::default(),
             resize: Mutex::default(),
             history: Mutex::default(),
+            host_delay: Mutex::default(),
         }
     }
 
@@ -352,7 +355,8 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
             }
             Type::Report => {
                 if let Some((loss, rtt, queue)) = parse_report(&p) {
-                    if let Some(t) = br.on_report_queue(start.elapsed(), loss, rtt, queue) {
+                    let host = sh.host_delay.lock().unwrap().take_ms();
+                    if let Some(t) = br.on_report_net(start.elapsed(), loss, rtt, queue, host) {
                         if t.notch != sh.target.lock().unwrap().notch || t.kbps * 4 < sh.target.lock().unwrap().kbps * 3 {
                             crate::log::line(&format!("bitrate: {} kbps, fec {}%, notch {} (loss {loss}‰, rtt {rtt} ms, queue {queue} ms)", t.kbps, t.fec, t.notch));
                         }
@@ -1205,6 +1209,9 @@ impl StreamSession {
         let sender = std::thread::spawn(move || {
             while let Ok((packets, due)) = out_rx.recv() {
                 ssh.send_paced_at(&packets, due);
+                if let Some(fh) = packets.first().filter(|(h, _)| h.typ == Type::Video && h.frag == 0).and_then(|(_, p)| FrameHeader::decode(p)) {
+                    ssh.host_delay.lock().unwrap().add(fh.capture_us, now_us());
+                }
             }
         });
         let mut threads = vec![sender];

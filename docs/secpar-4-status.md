@@ -269,6 +269,11 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   stream. FFmpeg Quick Sync: vertical refresh band plus recovery point SEI, flagged only once
   those marks appear (an encoder that ignores the setting keeps key frames); not yet run on an
   Intel host. FFmpeg NVENC/AMF and Linux hosts: unchanged.
+- r31 on Bryan's Windows host (owner, 2026-11-29): QSV logged "encoder refreshes gradually", but
+  the stream still fell to 2000 kbps and two notches down with loss 0: the client's queueing
+  (33-39 ms) includes the host's own encode time (20-30 ms, spikes to 300 ms, packed 4:4:4 at
+  1920x1608). Next release: hosts measure their own capture-to-send delay above its recent
+  minimum (HostDelay) and take it off the client's queueing before judging congestion.
 - NIGG10's machine PATH holds `C:\Program Files\WSL"` (a stray quote): Gradle's unit-test JVM
   fails to start ("Could not find or load main class Files\MPV"). Run the tests with that entry
   removed from the process PATH.
