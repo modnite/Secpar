@@ -48,9 +48,12 @@ struct Encoder {
         if (library) FreeLibrary(library);
     }
 
-    /// Gradual refresh is on: a band of intra blocks sweeps the picture every half second, so a
-    /// lost frame heals without a key frame.
+    /// Refresh on request: after a loss one band of intra blocks sweeps the picture (`cycle`
+    /// frames), healing it without a key frame. No sweep runs otherwise: a periodic one showed as a
+    /// soft band passing over a still desktop twice a second, even on a lossless LAN.
     bool refresh = false;
+    uint32_t cycle = 30;
+    unsigned codec_kind = 1;
 
     NVENCSTATUS open(ID3D11Device* dev, unsigned codec, unsigned w, unsigned h, unsigned fps, unsigned kbps, unsigned quality, bool want_refresh) {
         if (codec != 1 && codec != 2) return NV_ENC_ERR_UNSUPPORTED_PARAM;
@@ -79,13 +82,15 @@ struct Encoder {
         status = api.nvEncGetEncodePresetConfigEx(session, guid, preset_guid, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset);
         if (status != NV_ENC_SUCCESS) return status;
         config = preset.presetCfg;
-        if (want_refresh) {
+        // On request needs forceIntraRefreshWithFrameCnt, which this SDK has for H.264 only.
+        if (want_refresh && codec == 1) {
             NV_ENC_CAPS_PARAM caps{}; caps.version = NV_ENC_CAPS_PARAM_VER; caps.capsToQuery = NV_ENC_CAPS_SUPPORT_INTRA_REFRESH;
             int supported_refresh = 0;
             refresh = api.nvEncGetEncodeCaps(session, guid, &caps, &supported_refresh) == NV_ENC_SUCCESS && supported_refresh;
         }
         // A sweep every half second, as long as the sweep itself (as FFmpeg's NVENC wrapper does).
-        const uint32_t cycle = std::max(fps / 2, 10u);
+        cycle = std::max(fps / 2, 10u);
+        codec_kind = codec;
         config.gopLength = NVENC_INFINITE_GOPLENGTH; config.frameIntervalP = 1;
         config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         config.rcParams.averageBitRate = kbps * 1000; config.rcParams.maxBitRate = kbps * 1000;
@@ -98,7 +103,7 @@ struct Encoder {
             config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
             auto& c = config.encodeCodecConfig.h264Config;
             c.idrPeriod = NVENC_INFINITE_GOPLENGTH; c.repeatSPSPPS = 1;
-            if (refresh) { c.enableIntraRefresh = 1; c.intraRefreshPeriod = cycle; c.intraRefreshCnt = cycle - 1; c.outputRecoveryPointSEI = 1; }
+            if (refresh) { c.enableIntraRefresh = 1; c.intraRefreshPeriod = 1u << 30; c.intraRefreshCnt = cycle; c.outputRecoveryPointSEI = 1; }
             auto& v = c.h264VUIParameters;
             v.videoSignalTypePresentFlag = 1; v.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED; v.videoFullRangeFlag = 0;
             v.colourDescriptionPresentFlag = 1; v.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709; v.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709; v.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
@@ -106,7 +111,7 @@ struct Encoder {
             config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
             auto& c = config.encodeCodecConfig.hevcConfig;
             c.idrPeriod = NVENC_INFINITE_GOPLENGTH; c.repeatSPSPPS = 1;
-            if (refresh) { c.enableIntraRefresh = 1; c.intraRefreshPeriod = cycle; c.intraRefreshCnt = cycle - 1; c.outputRecoveryPointSEI = 1; }
+            if (refresh) { c.enableIntraRefresh = 1; c.intraRefreshPeriod = 1u << 30; c.intraRefreshCnt = cycle; c.outputRecoveryPointSEI = 1; }
             auto& v = c.hevcVUIParameters;
             v.videoSignalTypePresentFlag = 1; v.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED; v.videoFullRangeFlag = 0;
             v.colourDescriptionPresentFlag = 1; v.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709; v.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709; v.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
@@ -131,7 +136,9 @@ struct Encoder {
         return status;
     }
 
-    NVENCSTATUS encode(ID3D11Texture2D* tex, uint64_t timestamp, bool idr, uint64_t* timings) {
+    /// `mode`: 0 a normal frame, 1 a key frame, 2 start a refresh sweep (with refresh on).
+    NVENCSTATUS encode(ID3D11Texture2D* tex, uint64_t timestamp, unsigned mode, uint64_t* timings) {
+        const bool idr = mode == 1;
         auto timed = [&](unsigned slot, auto call) -> NVENCSTATUS {
             if (!timings) return call();
             const auto before = std::chrono::steady_clock::now();
@@ -168,6 +175,9 @@ struct Encoder {
         p.inputWidth = init.encodeWidth; p.inputHeight = init.encodeHeight;
         p.inputBuffer = mapped; p.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
         p.outputBitstream = output; p.completionEvent = event; p.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+        if (mode == 2 && refresh) {
+            p.codecPicParams.h264PicParams.forceIntraRefreshWithFrameCnt = cycle;
+        }
         p.inputTimeStamp = timestamp; p.inputDuration = 1000000 / init.frameRateNum;
         if (idr) p.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         ResetEvent(event);
@@ -218,10 +228,10 @@ void* secpar_nvenc_open(ID3D11Device* dev, unsigned codec, unsigned w, unsigned 
         return nullptr;
     } catch (...) { *error = NV_ENC_ERR_OUT_OF_MEMORY; return nullptr; }
 }
-int secpar_nvenc_encode(void* ptr, ID3D11Texture2D* tex, uint64_t time, bool idr, const unsigned char** data, unsigned* size, bool* key, uint64_t* timings) noexcept {
+int secpar_nvenc_encode(void* ptr, ID3D11Texture2D* tex, uint64_t time, unsigned mode, const unsigned char** data, unsigned* size, bool* key, uint64_t* timings) noexcept {
     try {
         auto p = static_cast<Encoder*>(ptr);
-        auto status = p->encode(tex, time, idr, timings);
+        auto status = p->encode(tex, time, mode, timings);
         if (status == NV_ENC_SUCCESS) { *data = p->bytes.data(); *size = static_cast<unsigned>(p->bytes.size()); *key = p->key; }
         return status;
     } catch (...) { return NV_ENC_ERR_OUT_OF_MEMORY; }

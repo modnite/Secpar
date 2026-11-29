@@ -38,7 +38,7 @@ impl Encoder {
             #[cfg(not(feature="ffmpeg"))]
             "media-foundation"=>Backend::MediaFoundation(MfEncoder::new(dev,luid,codec,size,fps,kbps)?),
             #[cfg(feature="ffmpeg")]
-            "ffmpeg-nvenc"|"ffmpeg-amf"|"ffmpeg-qsv"=>Backend::Ffmpeg(ffmpeg::Encoder::new(dev,codec,size,fps,kbps,&choice[7..],quality,!settings.no_refresh)?),
+            "ffmpeg-nvenc"|"ffmpeg-amf"|"ffmpeg-qsv"=>Backend::Ffmpeg(ffmpeg::Encoder::new(dev,codec,size,fps,kbps,&choice[7..],quality,false)?),
             _=>return Err(windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32),format!("Encoder '{choice}' is unavailable in this build or on this GPU"))),
         };
         let slow={#[cfg(feature="ffmpeg")] {matches!(&backend,Backend::Ffmpeg(e) if !e.fast())} #[cfg(not(feature="ffmpeg"))] {false}};
@@ -47,6 +47,13 @@ impl Encoder {
         Ok(Self{backend,codec,size})
     }
     pub fn codec(&self)->Codec {self.codec}
+    /// Heals a client's loss without a key frame (a refresh sweep), when the encoder can.
+    pub fn recover(&mut self)->bool {
+        match &mut self.backend {
+            Backend::Nvenc(e)=>e.recover(),
+            #[allow(unreachable_patterns)] _=>false,
+        }
+    }
     /// The encoder is refreshing gradually (lost frames heal without key frames).
     pub fn refreshing(&self)->bool {
         match &self.backend {
@@ -586,6 +593,8 @@ mod tests {
         let mut enc=Encoder::selected(&dev,luid,Codec::H264,(1280,720),60,8000,&settings).unwrap();
         let mut frames=Vec::new();
         for i in 0..90u64 {
+            // A client that started decoding at frame 40 asks for a sweep, which heals its picture.
+            if i==41 {assert!(enc.recover());}
             frames.extend(enc.encode(&conv.convert(&src).unwrap(),1000+i,i==0).unwrap());
         }
         assert!(frames[0].key);

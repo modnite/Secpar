@@ -304,6 +304,15 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   client writes a "stats" line every 10 s (fps received, Mbps, rtt, frames lost, key frame and
   resend requests). Android: its own logcat. The developer's fetch tool is local (see
   HANDOVER.local.md).
+- First Send logs (2026-11-29): T480 from NIGG10 over the LAN had 0 frames lost, 0 key frame and
+  resend requests, yet pulsed: the periodic refresh band (every half second) shows as a soft
+  strip passing over a still desktop at 4-5 Mbps. r38: refresh on request. Direct NVENC (H.264)
+  keeps refresh enabled with a huge period and starts one sweep via
+  forceIntraRefreshWithFrameCnt when a client lost a frame. Clients ask with an IDR packet whose
+  body is [1] (empty body = a real key frame, still sent for joins and decoder errors; older hosts
+  ignore the body and send a key frame). FFmpeg encoders (QSV, AMF, FFmpeg NVENC) and HEVC no
+  longer refresh at all and recover with key frames. Verified on NIGG10: a decode started mid
+  stream heals to the identical picture after the requested sweep.
 - NIGG10's machine PATH holds `C:\Program Files\WSL"` (a stray quote): Gradle's unit-test JVM
   fails to start ("Could not find or load main class Files\MPV"). Run the tests with that entry
   removed from the process PATH.

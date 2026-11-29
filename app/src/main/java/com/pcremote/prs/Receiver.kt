@@ -48,7 +48,7 @@ class Receiver(
     private val sendLock = Any()
     private var seq = 0
     private val input = InputSender()
-    private val assembler = FrameAssembler(::delivered, ::requestIdr, ::requestResend)
+    private val assembler = FrameAssembler(::delivered, ::requestIdr, ::requestResend, onRecover = ::requestSweep)
     private val queue = QueueDelay()
 
     private val _cursor = MutableStateFlow(Cursor(0, 0, false))
@@ -123,6 +123,8 @@ class Receiver(
     internal fun flush() { runCatching { outbox.submit {}.get() } }
 
     fun requestIdr() = later { send(Header(Prs.IDR), ByteArray(0)) }
+    /** A lost frame a refresh sweep can heal (hosts without one send a key frame). */
+    private fun requestSweep() = later { send(Header(Prs.IDR), byteArrayOf(1)) }
 
     /** Asks the host for lost video packets again (hosts before 4.2.0-r21 ignore it). */
     private fun requestResend(frameId: Int, frags: IntArray) {

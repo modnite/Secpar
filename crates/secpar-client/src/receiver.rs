@@ -74,6 +74,9 @@ pub struct Assembler {
     /// The last frame handed out came from an encoder that refreshes gradually: a lost frame heals
     /// by itself, so frames keep flowing and no key frame is asked for.
     refreshing: bool,
+    /// A frame was lost on a refreshing stream: ask the host for a refresh sweep (sent as a key
+    /// frame request; the host answers with a sweep where it can).
+    pub recover: bool,
     pub dropped: u64,
     /// Round-trip time to the host, for when to ask again and when to give up.
     pub rtt: Duration,
@@ -89,6 +92,7 @@ impl Default for Assembler {
             newest: None,
             need_key: false,
             refreshing: false,
+            recover: false,
             dropped: 0,
             rtt: Duration::from_millis(50),
         }
@@ -124,6 +128,7 @@ impl Assembler {
             self.last = Some(id);
         }
         self.need_key |= !self.refreshing;
+        self.recover |= self.refreshing;
         self.dropped += 1;
     }
     pub fn needs_keyframe(&self) -> bool {
@@ -175,6 +180,7 @@ impl Assembler {
                     break;
                 }
                 self.need_key |= !self.refreshing;
+                self.recover |= self.refreshing;
                 self.dropped += u64::from(id.wrapping_sub(last).wrapping_sub(1));
             }
             let (f, arrived) = self.held.remove(0);
