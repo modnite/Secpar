@@ -3,7 +3,7 @@ use super::{Codec, Encoded};
 use std::{cell::Cell, ffi::{c_char,c_void,CStr,CString}, ptr::NonNull};
 use windows::{core::{Error,HRESULT,Interface},Win32::Graphics::Direct3D11::{ID3D11Device,ID3D11Texture2D}};
 unsafe extern "C" {
-    fn secpar_avcodec_open(dev:*mut c_void,backend:*const c_char,codec:u32,w:u32,h:u32,fps:u32,kbps:u32,quality:u32,status:*mut i32)->*mut c_void;
+    fn secpar_avcodec_open(dev:*mut c_void,backend:*const c_char,codec:u32,w:u32,h:u32,fps:u32,kbps:u32,quality:u32,allow_refresh:bool,status:*mut i32)->*mut c_void;
     fn secpar_avcodec_send(enc:*mut c_void,tex:*mut c_void,stamp:u64,key:bool)->i32;
     fn secpar_avcodec_receive(enc:*mut c_void,data:*mut *const u8,size:*mut u32,stamp:*mut u64,key:*mut bool)->i32;
     fn secpar_avcodec_bitrate(enc:*mut c_void,kbps:u32)->i32;
@@ -29,12 +29,12 @@ pub(super) struct Encoder {
     limit:u32,
 }
 impl Encoder {
-    pub fn new(dev:&ID3D11Device,codec:Codec,(w,h):(u32,u32),fps:u32,kbps:u32,backend:&str,quality:u32)->windows::core::Result<Self> {
+    pub fn new(dev:&ID3D11Device,codec:Codec,(w,h):(u32,u32),fps:u32,kbps:u32,backend:&str,quality:u32,allow_refresh:bool)->windows::core::Result<Self> {
         let backend=CString::new(backend).map_err(|_|Error::from_hresult(HRESULT(0x80070057u32 as i32)))?;
         let format=match codec {Codec::H264=>0,Codec::Hevc=>1,Codec::Av1=>2};
         let mut status=0;
         // SAFETY: live borrowed COM device, retained by FFmpeg; string is live for this call.
-        let raw=unsafe {secpar_avcodec_open(dev.as_raw(),backend.as_ptr(),format,w,h,fps,kbps,quality,&mut status)};
+        let raw=unsafe {secpar_avcodec_open(dev.as_raw(),backend.as_ptr(),format,w,h,fps,kbps,quality,allow_refresh,&mut status)};
         checked(status)?;
         Ok(Self{raw:NonNull::new(raw).ok_or_else(||Error::from_hresult(HRESULT(0x80004005u32 as i32)))?,kbps:Cell::new(kbps),codec,since_mark:u32::MAX,limit:fps.max(10)*2})
     }
@@ -44,6 +44,8 @@ impl Encoder {
         self.kbps.set(kbps);Ok(())
     }
     pub fn bitrate(&self)->u32 {self.kbps.get()}
+    /// Recovery point marks have been seen: the encoder refreshes gradually.
+    pub fn refreshing(&self)->bool {self.since_mark<=self.limit}
     /// False for Quick Sync that could not open in its low-power (fixed-function) mode.
     pub fn fast(&self)->bool {
         // SAFETY: a live encoder owned by this wrapper.

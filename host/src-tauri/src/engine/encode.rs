@@ -34,11 +34,11 @@ impl Encoder {
         let choice=std::env::var("SECPAR_WINDOWS_ENCODER").unwrap_or_else(|_|configured.into());
         let quality=settings.quality();
         let backend=match choice.as_str() {
-            "nvenc"=>Backend::Nvenc(nvenc::Encoder::with_quality(dev,codec,size,fps,kbps,settings.nvenc_preset())?),
+            "nvenc"=>Backend::Nvenc(nvenc::Encoder::with_quality(dev,codec,size,fps,kbps,settings.nvenc_preset(),!settings.no_refresh)?),
             #[cfg(not(feature="ffmpeg"))]
             "media-foundation"=>Backend::MediaFoundation(MfEncoder::new(dev,luid,codec,size,fps,kbps)?),
             #[cfg(feature="ffmpeg")]
-            "ffmpeg-nvenc"|"ffmpeg-amf"|"ffmpeg-qsv"=>Backend::Ffmpeg(ffmpeg::Encoder::new(dev,codec,size,fps,kbps,&choice[7..],quality)?),
+            "ffmpeg-nvenc"|"ffmpeg-amf"|"ffmpeg-qsv"=>Backend::Ffmpeg(ffmpeg::Encoder::new(dev,codec,size,fps,kbps,&choice[7..],quality,!settings.no_refresh)?),
             _=>return Err(windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32),format!("Encoder '{choice}' is unavailable in this build or on this GPU"))),
         };
         let slow={#[cfg(feature="ffmpeg")] {matches!(&backend,Backend::Ffmpeg(e) if !e.fast())} #[cfg(not(feature="ffmpeg"))] {false}};
@@ -47,6 +47,14 @@ impl Encoder {
         Ok(Self{backend,codec,size})
     }
     pub fn codec(&self)->Codec {self.codec}
+    /// The encoder is refreshing gradually (lost frames heal without key frames).
+    pub fn refreshing(&self)->bool {
+        match &self.backend {
+            Backend::Nvenc(e)=>e.refreshing(),
+            #[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.refreshing(),
+            #[allow(unreachable_patterns)] _=>false,
+        }
+    }
     /// The GPU encodes this in its fast fixed-function mode (false: Quick Sync without low power).
     pub fn fast(&self)->bool {
         #[cfg(feature="ffmpeg")]
@@ -544,7 +552,7 @@ mod tests {
         let _com=crate::engine::Com::init();
         let Some((dev,luid,mut conv,src))=rig(Codec::H264) else {return};
         for preset in ["fast","balanced","quality"] {
-            let settings=Settings{backend:"auto".into(),preset:preset.into()};
+            let settings=Settings{backend:"auto".into(),preset:preset.into(),..Default::default()};
             let mut enc=Encoder::selected(&dev,luid,Codec::H264,(1280,720),60,8000,&settings).unwrap();
             let frames=enc.encode(&conv.convert(&src).unwrap(),123456,true).unwrap();
             assert_eq!(frames.len(),1,"{preset} must not queue an extra frame");
@@ -574,7 +582,7 @@ mod tests {
     fn the_encoder_refreshes_gradually_after_one_key_frame() {
         let _com=crate::engine::Com::init();
         let Some((dev,luid,mut conv,src))=rig(Codec::H264) else {return};
-        let settings=Settings{backend:"auto".into(),preset:"fast".into()};
+        let settings=Settings{backend:"auto".into(),preset:"fast".into(),..Default::default()};
         let mut enc=Encoder::selected(&dev,luid,Codec::H264,(1280,720),60,8000,&settings).unwrap();
         let mut frames=Vec::new();
         for i in 0..90u64 {
@@ -590,6 +598,9 @@ mod tests {
             std::fs::write(format!("{dir}/late.h264"),late).unwrap();
         }
         assert!(frames.last().unwrap().refresh,"the stream says it refreshes gradually");
+        // Told not to (too slow with it on this GPU): an encoder that recovers with key frames.
+        let plain=Encoder::selected(&dev,luid,Codec::H264,(1280,720),60,8000,&Settings{no_refresh:true,..settings}).unwrap();
+        assert!(!plain.refreshing());
     }
 
     #[test]

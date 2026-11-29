@@ -531,7 +531,9 @@ impl Video {
         // A host on Wi-Fi: no background scans while it streams (12-29% loss seen on a T480).
         let _wlan = secpar_network::wlan::hold(Some(crate::log::line));
         // The host's encoder settings: the same in every viewer's parameters.
-        let settings = members[0].p.encoder.clone();
+        let mut settings = members[0].p.encoder.clone();
+        // Encode time while gradual refresh is on: on some Intel GPUs it costs half the frame rate.
+        let mut cost = (Instant::now(), Duration::ZERO, 0u32);
         // Since when the bitrate has been too low for full colour (see below).
         let mut thin_since: Option<Instant> = None;
         let mut interval = stream_interval(self.fps, self.cap.refresh_rate());
@@ -637,6 +639,18 @@ impl Video {
                         None => i += 1,
                     }
                 }
+            }
+            // Gradual refresh that makes the encoder too slow for the frame rate (Quick Sync on
+            // Bryan's PC: 28 ms a frame at 1920x804, 12-18 ms without) is worse than a key frame
+            // after a loss: the rest of the stream recovers with key frames instead.
+            if cost.0.elapsed() >= Duration::from_secs(3) {
+                let avg = if cost.2 == 0 { Duration::ZERO } else { cost.1 / cost.2 };
+                if !settings.no_refresh && self.enc.refreshing() && avg * 10 > interval * 6 {
+                    crate::log::line(&format!("stream: gradual refresh slows this encoder ({:.0} ms a frame); recovering with key frames instead", avg.as_secs_f64() * 1000.));
+                    settings.no_refresh = true;
+                    applied.notch = u8::MAX; // reopens the encoder below
+                }
+                cost = (Instant::now(), Duration::ZERO, 0);
             }
             // Full colour needs about twice the bits. When the link stays too thin for it, the rest
             // of the stream is 4:2:0: one restart instead of a soupy picture.
@@ -762,7 +776,7 @@ impl Video {
                         if force && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_encode repeat=false");}
                         let t0 = Instant::now();
                         let encoded = self.enc.encode(&nv12, cap_us, force);
-                        st.encode.add(t0.elapsed());
+                        { let took = t0.elapsed(); st.encode.add(took); cost.1 += took; cost.2 += 1; }
                         match encoded {
                             Ok(outs) => {
                                 secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Encode, timing);
@@ -821,7 +835,7 @@ impl Video {
                 let stamp = if pending { cap_us } else { now_us() };
                 let t0 = Instant::now();
                 let encoded = self.enc.encode(&nv12, stamp, force);
-                st.encode.add(t0.elapsed());
+                { let took = t0.elapsed(); st.encode.add(took); cost.1 += took; cost.2 += 1; }
                 let outs = match encoded {
                     Ok(outs) => {
                         fails = 0;
