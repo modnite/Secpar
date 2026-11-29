@@ -4,7 +4,7 @@ use std::{cell::Cell, ffi::c_void, ptr::NonNull};
 use windows::{core::{Interface, Error, HRESULT}, Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D}};
 unsafe extern "C" {
     fn secpar_nvenc_open(dev:*mut c_void,codec:u32,w:u32,h:u32,fps:u32,kbps:u32,quality:u32,allow_refresh:bool,error:*mut i32)->*mut c_void;
-    fn secpar_nvenc_encode(enc:*mut c_void,tex:*mut c_void,time:u64,idr:bool,data:*mut *const u8,size:*mut u32,key:*mut bool,timings:*mut u64)->i32;
+    fn secpar_nvenc_encode(enc:*mut c_void,tex:*mut c_void,time:u64,mode:u32,data:*mut *const u8,size:*mut u32,key:*mut bool,timings:*mut u64)->i32;
     fn secpar_nvenc_bitrate(enc:*mut c_void,kbps:u32)->i32;
     fn secpar_nvenc_refresh(enc:*mut c_void)->bool;
     fn secpar_nvenc_close(enc:*mut c_void);
@@ -12,7 +12,9 @@ unsafe extern "C" {
 fn checked(status:i32)->windows::core::Result<()> {
     if status==0 {Ok(())} else {Err(Error::new(HRESULT(0x80004005u32 as i32),format!("NVENC driver status {status}")))}
 }
-pub(super) struct Encoder {raw:NonNull<c_void>,kbps:Cell<u32>,refresh:bool}
+pub(super) struct Encoder {raw:NonNull<c_void>,kbps:Cell<u32>,refresh:bool,
+    /// A client lost a frame: the next one starts a refresh sweep.
+    sweep:bool}
 impl Encoder {
     pub fn new(dev:&ID3D11Device,codec:Codec,(w,h):(u32,u32),fps:u32,kbps:u32)->windows::core::Result<Self> {
         Self::with_quality(dev,codec,(w,h),fps,kbps,1,true)
@@ -26,7 +28,7 @@ impl Encoder {
         let raw=NonNull::new(ptr).ok_or_else(||Error::from_hresult(HRESULT(0x80004005u32 as i32)))?;
         // SAFETY: the session just opened.
         let refresh=unsafe {secpar_nvenc_refresh(raw.as_ptr())};
-        Ok(Self {raw,kbps:Cell::new(kbps),refresh})
+        Ok(Self {raw,kbps:Cell::new(kbps),refresh,sweep:false})
     }
     pub fn set_bitrate(&self,kbps:u32)->windows::core::Result<()> {
         if kbps==0||kbps>u32::MAX/1000 {return Err(Error::from_hresult(HRESULT(0x80070057u32 as i32)));}
@@ -36,12 +38,14 @@ impl Encoder {
     }
     pub fn bitrate(&self)->u32 {self.kbps.get()}
     pub fn refreshing(&self)->bool {self.refresh}
+    /// Heals a client's loss with one refresh sweep from the next frame. False without refresh.
+    pub fn recover(&mut self)->bool {self.sweep|=self.refresh; self.refresh}
     pub fn encode(&mut self,tex:&ID3D11Texture2D,capture_us:u64,idr:bool)->windows::core::Result<Vec<Encoded>> {
         let (mut data,mut len,mut key)=(std::ptr::null(),0,false);
         let mut timings=[0u64;6];
         let measure=secpar_stream::timing::enabled();
         // SAFETY: texture and bridge are live; returned bytes remain valid until next encode/drop.
-        checked(unsafe {secpar_nvenc_encode(self.raw.as_ptr(),tex.as_raw(),capture_us,idr,&mut data,&mut len,&mut key,if measure {timings.as_mut_ptr()} else {std::ptr::null_mut()})})?;
+        checked(unsafe {secpar_nvenc_encode(self.raw.as_ptr(),tex.as_raw(),capture_us,if idr {1} else if std::mem::take(&mut self.sweep) {2} else {0},&mut data,&mut len,&mut key,if measure {timings.as_mut_ptr()} else {std::ptr::null_mut()})})?;
         if measure {
             use secpar_stream::timing::{self,Stage};
             let stages=[Stage::NvencMap,Stage::NvencSubmit,Stage::NvencWait,Stage::NvencLock,Stage::NvencCopy,Stage::NvencUnmap];

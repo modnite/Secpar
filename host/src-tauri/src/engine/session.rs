@@ -75,6 +75,8 @@ pub struct Shared {
     peer: Mutex<Option<SocketAddr>>,
     stop: AtomicBool,
     idr: AtomicBool,
+    /// The client lost a frame and a refresh sweep heals it (IDR request with body [1]).
+    sweep: AtomicBool,
     target: Mutex<Target>,
     punch_every: Duration,
     punch_for: Duration,
@@ -104,6 +106,7 @@ impl Shared {
             peer: Mutex::new(None),
             stop: AtomicBool::new(false),
             idr: AtomicBool::new(false),
+            sweep: AtomicBool::new(false),
             target: Mutex::new(target),
             punch_every: PUNCH_EVERY,
             punch_for: PUNCH_FOR,
@@ -366,7 +369,8 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
             }
             Type::Idr if last_idr.is_none_or(|t| t.elapsed() >= IDR_EVERY) => {
                 last_idr = Some(Instant::now());
-                sh.idr.store(true, Ordering::Relaxed);
+                // [1]: a lost frame that a refresh sweep can heal; empty: a real key frame.
+                if p.first() == Some(&1) { sh.sweep.store(true, Ordering::Relaxed) } else { sh.idr.store(true, Ordering::Relaxed) }
                 if secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_request");}
             }
             Type::Nack => {
@@ -791,7 +795,9 @@ impl Video {
                     if let Some(nv12) = conv.as_mut().and_then(|c| {let t0=Instant::now();let r=c.convert_frame(src).ok();st.convert.add(t0.elapsed());r}) {
                         secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Convert, timing);
                         let timing = secpar_stream::timing::begin();
-                        let force = take_key(&members, &mut key_all);
+                        let (join, asked) = take_key(&members, &mut key_all);
+                        // A loss heals with a refresh sweep where the encoder can start one.
+                        let force = join || (asked && !self.enc.recover());
                         if force && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_encode repeat=false");}
                         let t0 = Instant::now();
                         let encoded = self.enc.encode(&nv12, cap_us, force);
@@ -849,7 +855,9 @@ impl Video {
                 let Some(nv12) = conv.as_mut().and_then(|c| {let t0=Instant::now();let r=c.convert_frame(src).ok();st.convert.add(t0.elapsed());r}) else { continue };
                 secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Convert, timing);
                 let timing = secpar_stream::timing::begin();
-                let force = take_key(&members, &mut key_all);
+                let (join, asked) = take_key(&members, &mut key_all);
+                        // A loss heals with a refresh sweep where the encoder can start one.
+                        let force = join || (asked && !self.enc.recover());
                 if force && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_encode repeat=true");}
                 let stamp = if pending { cap_us } else { now_us() };
                 let t0 = Instant::now();
@@ -981,12 +989,15 @@ fn combined(members: &[Member]) -> Target {
 }
 
 /// A key frame when any viewer asked for one.
-fn take_key(members: &[Member], all: &mut bool) -> bool {
-    let mut key = std::mem::take(all);
+/// (a key frame is needed: a viewer joined or asked for one; a viewer lost a frame that a refresh
+/// sweep can heal).
+fn take_key(members: &[Member], all: &mut bool) -> (bool, bool) {
+    let (mut key, mut sweep) = (std::mem::take(all), false);
     for m in members {
         key |= m.sh.idr.swap(false, Ordering::Relaxed);
+        sweep |= m.sh.sweep.swap(false, Ordering::Relaxed);
     }
-    key
+    (key, sweep)
 }
 
 /// Viewers of one display share its capture and one encoder: a T480's Quick Sync ran two 60 fps

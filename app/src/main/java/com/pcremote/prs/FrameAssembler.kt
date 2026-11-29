@@ -16,6 +16,8 @@ class FrameAssembler(
     private val onIdr: () -> Unit,
     private val onNack: (Int, IntArray) -> Unit = { _, _ -> },
     private val idrGapUs: Long = 250_000,
+    /** A lost frame on a refreshing stream: the host can heal it with a refresh sweep. */
+    private val onRecover: () -> Unit = onIdr,
 ) {
     private class Pending(val k: Int, val p: Int, val shards: Array<ByteArray?>, val firstUs: Long) {
         val blocks = Prs.layout(k, p)
@@ -125,7 +127,7 @@ class FrameAssembler(
             if (started && first.id - lastDone > 1) {
                 if (!needKey && !first.header.keyframe && nowUs - first.firstUs < GAP_WAIT_US) break
                 dropped += first.id - lastDone - 1
-                if (!refreshing) needKey = true
+                if (!refreshing) needKey = true else recover(nowUs)
             }
             held.removeAt(0)
             if (started && first.id - lastDone <= 0) continue // an older drop already moved past it
@@ -141,7 +143,14 @@ class FrameAssembler(
     private fun giveUp(id: Int, nowUs: Long) {
         if (!started || id - lastDone > 0) { lastDone = id; started = true }
         dropped++
-        if (!refreshing) { needKey = true; idr(nowUs) }
+        if (!refreshing) { needKey = true; idr(nowUs) } else recover(nowUs)
+    }
+
+    /** Asks for a refresh sweep, at most once per [idrGapUs] like key frames. */
+    private fun recover(nowUs: Long) {
+        if (nowUs - lastIdrUs < idrGapUs) return
+        lastIdrUs = nowUs
+        onRecover()
     }
 
     private fun idr(nowUs: Long) {

@@ -85,7 +85,8 @@ class FrameAssemblerTest {
         whole(5, false, 41_000)
         a.tick(400_000)
         assertEquals(listOf(1, 3, 5), frames.map { it.id })
-        assertEquals(0, idrs); assertEquals(2, a.dropped)
+        // Each loss asks the host for a refresh sweep (here counted with key frame requests).
+        assertEquals(2, idrs); assertEquals(2, a.dropped)
     }
 
     @Test fun laterFrameWaitsForResentShards() {
