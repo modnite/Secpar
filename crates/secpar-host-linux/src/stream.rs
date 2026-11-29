@@ -61,6 +61,8 @@ struct Shared {
     link: Arc<Link>,
     /// Sealed video packets of the last frames, sent again when the client asks (`Type::Nack`).
     history: Mutex<secpar_stream::nack::History>,
+    /// This host's own encode-and-send delay, taken off the client's queueing reports.
+    host_delay: Mutex<secpar_host_core::bitrate::HostDelay>,
 }
 /// How long a new candidate keeps the punching going (docs/remote-protocol.md).
 const PUNCH_FOR: Duration = Duration::from_secs(10);
@@ -259,7 +261,13 @@ impl Stream {
         // above the path's upload queues up in the router and the picture falls seconds behind.
         let bitrate = Bitrate::new(options.kbps, 0);
         // A screen already streaming to another viewer: join its capture and encoder.
-        let join = group::find(&options.display, &options.codecs, options.chroma444);
+        // Full colour only when the client's bitrate can carry the taller frame (see full_colour_fits).
+        let full_colour = options.chroma444
+            && secpar_host_core::bitrate::full_colour_fits(options.kbps, if options.width == 0 || options.height == 0 { (1920, 1080) } else { (options.width, options.height) }, options.fps);
+        if options.chroma444 && !full_colour {
+            eprintln!("secpar: full colour needs more than {} kbps at this size; using 4:2:0", options.kbps);
+        }
+        let join = group::find(&options.display, &options.codecs, full_colour);
         let (capture, info) = match &join {
             Some((_, info)) => (None, info.clone()),
             None => {
@@ -272,7 +280,7 @@ impl Stream {
                     codecs: options.codecs.clone(),
                     encoder: options.encoder.clone(),
                     preset: options.preset.clone(),
-                    chroma444: options.chroma444,
+                    chroma444: full_colour,
                 };
                 let capture = tokio::task::spawn_blocking(move || Capture::start(p, video_options))
                     .await
@@ -310,6 +318,7 @@ impl Stream {
             kbps: AtomicU32::new(bitrate.target().kbps),
             link: Arc::new(Link::new()),
             history: Mutex::default(),
+            host_delay: Mutex::default(),
         });
         // Before the receive thread starts: STUN reads its answer from this socket. The router
         // mapping and the reflexive address are found at once.
@@ -429,7 +438,8 @@ impl Stream {
                     }
                     Type::Report => {
                         if let Some((loss, rtt, queue)) = parse_report(&p) {
-                            if let Some(t) = bitrate.on_report_queue(begun.elapsed(), loss, rtt, queue) {
+                            let host = rx_shared.host_delay.lock().unwrap().take_ms();
+                            if let Some(t) = bitrate.on_report_net(begun.elapsed(), loss, rtt, queue, host) {
                                 rx_shared.kbps.store(t.kbps, Ordering::Relaxed);
                             }
                         }
@@ -471,6 +481,9 @@ impl Stream {
         std::thread::spawn(move || {
             while let Ok(packets) = packets_rx.recv() {
                 group::pace(&sender_shared, &packets);
+                if let Some(fh) = packets.first().filter(|(h, _)| h.typ == Type::Video && h.frag == 0).and_then(|(_, p)| FrameHeader::decode(p)) {
+                    sender_shared.host_delay.lock().unwrap().add(fh.capture_us, crate::now_us());
+                }
             }
         });
         let viewer = group::Viewer {
@@ -808,7 +821,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["plug 1", "update 1 4096 255", "unplug 1"], "id 9 is out of range and ignored");
     }
     fn synthetic_shared()->Arc<Shared> {
-        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),link:Arc::new(Link::new()),history:Mutex::default()})
+        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default()})
     }
     /// The receive loop's job for a relay: the TURN server's answers go to the link.
     fn serve_relay_answers(shared: &Arc<Shared>) {

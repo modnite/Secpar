@@ -14,13 +14,60 @@ pub const START_KBPS: u32 = 12_000;
 /// Below this, loss alone doesn't cut the bitrate: on lossy radio paths loss stays the same
 /// whatever the rate (it isn't congestion), so FEC answers it. Queueing (RTT) still cuts.
 pub const LOSS_CUT_ABOVE: u32 = 6_000;
-const STEP_DOWN_AFTER: Duration = Duration::from_secs(3);
+/// Every size change reopens the encoder with a key frame, a visible pulse: a notch down only
+/// after this long queueing at the floor, and back up only after a long clean stretch, so one
+/// Wi-Fi hiccup doesn't cost six restarts.
+const STEP_DOWN_AFTER: Duration = Duration::from_secs(6);
 /// A notch back up once the link has been clean this long with room above the floor.
-const STEP_UP_AFTER: Duration = Duration::from_secs(4);
+const STEP_UP_AFTER: Duration = Duration::from_secs(30);
+
+/// Full colour (4:4:4) is sent as a frame twice the picture's height, so it needs about twice the
+/// bits for the same sharpness. Below about 0.07 bits per encoded pixel a 4:2:0 picture looks much
+/// better than a soupy 4:4:4 one (1080p at 60 fps: about 17 Mbps).
+pub fn full_colour_fits(kbps: u32, (w, h): (u32, u32), fps: u32) -> bool {
+    kbps as u64 * 1000 * 100 >= w as u64 * h as u64 * 2 * fps.max(1) as u64 * 7
+}
 /// Extra delay of video frames (ms above the smallest seen recently, measured by the client from
 /// capture to first packet) that means a queue is filling: two reports in a row cut the bitrate
 /// before the queue overflows into loss or a long delay.
 pub const QUEUE_LINE_MS: u16 = 25;
+
+/// The host's own part of the delay the client measures (capture to first packet): encoding and
+/// waiting to send, above its smallest of the last 5-10 s. It comes off the client's queueing
+/// figure, so a slow encoder isn't taken for a full network queue: a lower bitrate doesn't make
+/// it faster, and only blurs the picture.
+#[derive(Default)]
+pub struct HostDelay {
+    base: [Option<u64>; 2],
+    bucket_at: u64,
+    sum: u64,
+    n: u64,
+}
+
+impl HostDelay {
+    /// One frame: captured and sent at these host-clock times (µs).
+    pub fn add(&mut self, capture_us: u64, sent_us: u64) {
+        if capture_us == 0 || sent_us < capture_us {
+            return;
+        }
+        let delay = sent_us - capture_us;
+        if sent_us.saturating_sub(self.bucket_at) >= 5_000_000 {
+            self.base = [self.base[1], None];
+            self.bucket_at = sent_us;
+        }
+        self.base[1] = Some(self.base[1].map_or(delay, |b| b.min(delay)));
+        let base = self.base.iter().flatten().copied().min().unwrap_or(delay);
+        self.sum += delay - base;
+        self.n += 1;
+    }
+
+    /// The average since the last call, ms (0 without frames).
+    pub fn take_ms(&mut self) -> u16 {
+        let ms = if self.n == 0 { 0 } else { self.sum / self.n / 1000 };
+        (self.sum, self.n) = (0, 0);
+        ms.min(u16::MAX as u64) as u16
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Target {
@@ -90,6 +137,14 @@ impl Bitrate {
     /// [`Bitrate::on_report`] with the client's frame queueing delay (ms; 0 from clients that
     /// don't measure it).
     pub fn on_report_queue(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16) -> Option<Target> {
+        self.on_report_net(now, loss_permille, rtt_ms, queue_ms, 0)
+    }
+
+    /// [`Bitrate::on_report_queue`] with the host's own share of that delay ([`HostDelay`]) taken
+    /// off the client's figure.
+    pub fn on_report_net(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16, host_ms: u16) -> Option<Target> {
+        self.measures_queue |= queue_ms > 0;
+        let queue_ms = queue_ms.saturating_sub(host_ms);
         let before = self.t;
         self.high_queue = if queue_ms >= QUEUE_LINE_MS { self.high_queue.saturating_add(1) } else { 0 };
         if rtt_ms > 0 {
@@ -105,7 +160,6 @@ impl Bitrate {
         // the path (a 50 ms relay path jitters more than a 3 ms LAN).
         let line = self.min_rtt as f64 + 30f64.max(self.min_rtt as f64 / 2.0);
         self.high_rtt = if self.min_rtt != u16::MAX && self.srtt > line { self.high_rtt.saturating_add(1) } else { 0 };
-        self.measures_queue |= queue_ms > 0;
         let congested = (self.high_rtt >= 3 && !self.measures_queue) || self.high_queue >= 2;
         let can_cut = self.last_cut.is_none_or(|t| now.saturating_sub(t) >= CUT_EVERY);
 
@@ -278,6 +332,30 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_encoder_is_not_a_network_queue() {
+        // The client sees 35 ms of extra delay, 33 of them spent encoding on the host.
+        let mut b = Bitrate::new(20000, 3);
+        for i in 1..=50u64 {
+            b.on_report_net(ms(i * 100), 0, 120, 35, 33);
+        }
+        assert_eq!(b.target().notch, 0);
+        assert!(b.target().kbps >= START_KBPS, "{}", b.target().kbps);
+        // A queue on the path itself still cuts.
+        let before = b.target().kbps;
+        b.on_report_net(ms(5100), 0, 120, 70, 10);
+        b.on_report_net(ms(5200), 0, 120, 70, 10);
+        assert!(b.target().kbps < before);
+        // The host's share is measured against its own usual delay.
+        let mut d = HostDelay::default();
+        for i in 0..10u64 {
+            d.add(i * 16_000, i * 16_000 + 12_000);
+        }
+        d.add(200_000, 245_000);
+        assert_eq!(d.take_ms(), 3, "one frame 33 ms late among eleven");
+        assert_eq!(d.take_ms(), 0);
+    }
+
+    #[test]
     fn mobile_jitter_is_not_congestion() {
         // a 50 ms relay path with spikes to 110 ms every few reports
         let mut b = Bitrate::new(20000, 3);
@@ -309,6 +387,7 @@ mod tests {
         }
         assert_eq!(b.target().notch, 0);
         assert!(b.target().kbps > FLOOR_KBPS);
+        assert!(full_colour_fits(18_000, (1920, 1080), 60) && !full_colour_fits(10_000, (1920, 1080), 60));
     }
 
     #[test]
@@ -321,17 +400,18 @@ mod tests {
             b.on_report(ms(t), 100, 300);
         }
         assert_eq!(b.target().notch, 1);
-        let mut steps = 0;
+        let (clean, mut steps) = (t, 0);
         while b.target().notch > 0 && steps < 2000 {
             t += 100;
             steps += 1;
             b.on_report(ms(t), 0, 10);
         }
         assert_eq!(b.target().notch, 0, "back to full size once clean");
+        assert!(t - clean >= 30_000, "not before half a minute clean: {}", t - clean);
     }
 
     #[test]
-    fn queueing_at_the_floor_steps_down_after_3s() {
+    fn queueing_at_the_floor_steps_down_after_6s() {
         let mut b = Bitrate::new(4000, 3);
         b.on_report(ms(100), 0, 10);
         let mut t = 100;
@@ -344,7 +424,7 @@ mod tests {
             t += 100;
             b.on_report(ms(t), 100, 300);
         }
-        assert_eq!(t - at_floor, 3000);
+        assert_eq!(t - at_floor, 6000);
         assert_eq!(b.target().kbps, FLOOR_KBPS);
         for _ in 0..200 {
             t += 100;

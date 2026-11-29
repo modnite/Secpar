@@ -330,6 +330,8 @@ pub fn choose(options: &mut eframe::NativeOptions) {
     };
     eprintln!("secpar: drawing with Direct3D 12 on {}", adapter.get_info().name);
     options.renderer = eframe::Renderer::Wgpu;
+    // One frame in flight, not two: a stream frame reaches the screen a refresh sooner.
+    options.wgpu_options.desired_maximum_frame_latency = Some(1);
     options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
         instance_descriptor: descriptor(),
         native_adapter_selector: Some(Arc::new(move |adapters, _| pick(adapters).ok_or_else(|| "no Direct3D 12 adapter".to_string()))),
