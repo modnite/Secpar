@@ -21,6 +21,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import com.pcremote.R
+import kotlinx.coroutines.launch
 import com.pcremote.home.RemoteWake
 import com.pcremote.home.WakeMethod
 import com.pcremote.stream2.STREAM_SIZES
@@ -121,6 +122,18 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                     Group(R.string.pcr_set_about) {
                         SettingRow("Version") { Text(com.pcremote.BuildConfig.VERSION_NAME, color = c.textDim, style = MaterialTheme.typography.bodyMedium) }
                         SettingRow("Updates") { GhostButton("Check for updates", updates, compact = true) }
+                        SettingRow("Logs") {
+                            val scope = rememberCoroutineScope()
+                            var sending by remember { mutableStateOf(false) }
+                            var note by remember { mutableStateOf<String?>(null) }
+                            Column(horizontalAlignment = Alignment.End) {
+                                GhostButton("Send logs", {
+                                    sending = true
+                                    scope.launch { note = com.pcremote.account.Diagnostics.send(ctx); sending = false }
+                                }, compact = true, enabled = !sending)
+                                note?.let { Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall) }
+                            }
+                        }
                         LinkRow(R.string.pcr_help) { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HELP_URL))) }
                         LinkRow(R.string.pcr_source) { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(REPO_URL))) }
                     }

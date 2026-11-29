@@ -298,6 +298,12 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   scheduling class at start like Sunshine (SeIncreaseBasePriority, D3DKMTSetProcessScheduling-
   PriorityClass: realtime, high with an NVIDIA GPU) and always sets the D3D device's GPU thread
   priority to 7; the host log says whether the raise took.
+- Send logs (r37, owner's request 2026-11-29): desktop Settings > Logs and Android Settings > About
+  upload logs with the account session to POST /v1/diagnostics (migration 0015, deployed to OMV;
+  2 MB cap, kept 30 days, `read` flag). Desktop: connect.log, connect.old.log, host.log; the
+  client writes a "stats" line every 10 s (fps received, Mbps, rtt, frames lost, key frame and
+  resend requests). Android: its own logcat. The developer's fetch tool is local (see
+  HANDOVER.local.md).
 - NIGG10's machine PATH holds `C:\Program Files\WSL"` (a stray quote): Gradle's unit-test JVM
   fails to start ("Could not find or load main class Files\MPV"). Run the tests with that entry
   removed from the process PATH.

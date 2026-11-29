@@ -90,8 +90,8 @@ export async function hash(value: string): Promise<string> {
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
 }
-async function body(request: Request): Promise<Record<string, unknown>> {
-  if (Number(request.headers.get("content-length") ?? 0) > 8192)
+async function body(request: Request, max = 8192): Promise<Record<string, unknown>> {
+  if (Number(request.headers.get("content-length") ?? 0) > max)
     deny(413, "request_too_large");
   // Bound streaming bodies too: Content-Length is not trusted.
   const reader = request.body?.getReader();
@@ -102,7 +102,7 @@ async function body(request: Request): Promise<Record<string, unknown>> {
     const next = await reader.read();
     if (next.done) break;
     total += next.value.length;
-    if (total > 8192) {
+    if (total > max) {
       await reader.cancel();
       deny(413, "request_too_large");
     }
@@ -472,6 +472,32 @@ export async function handle(
         return response({ id, name, platform }, 201);
       }
     }
+    // "Send logs" in the apps: one device's connection and hosting logs, kept for diagnosis.
+    if (path === "/v1/diagnostics" && method === "POST") {
+      await limit(request, env, "diagnostics", 6);
+      const b = await body(request, 2_000_000);
+      const device = text(b.device),
+        platform = text(b.platform, 20),
+        version = text(b.version, 40);
+      const files = b.files;
+      if (!files || typeof files !== "object" || Array.isArray(files)) deny(400, "invalid_value");
+      const entries = Object.entries(files as Record<string, unknown>);
+      if (!entries.length || entries.length > 8 || entries.some(([k, v]) => !/^[A-Za-z0-9._-]{1,40}$/.test(k) || typeof v !== "string"))
+        deny(400, "invalid_value");
+      const id = crypto.randomUUID();
+      await q(
+        env,
+        "INSERT INTO diagnostics(id,account,device,platform,version,created,files) VALUES(?,?,?,?,?,?,?)",
+        id,
+        me.id,
+        device,
+        platform,
+        version,
+        seconds(),
+        JSON.stringify(Object.fromEntries(entries)),
+      ).run();
+      return response({ id }, 201);
+    }
     if (path === "/v1/requests" && method === "POST") {
       await limit(request, env, "connection", 20);
       const b = await body(request);
@@ -627,6 +653,7 @@ export async function cleanup(env: Env) {
     q(env, "DELETE FROM device_auth WHERE expires<=?", now),
     q(env, "DELETE FROM rate_limits WHERE expires<=?", now),
     q(env, "DELETE FROM connection_requests WHERE expires<?", now - 86400),
+    q(env, "DELETE FROM diagnostics WHERE created<?", now - 30 * 86400),
   ]);
 }
 async function notify(env: Env, touched: Touched) {
