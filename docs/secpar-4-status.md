@@ -274,6 +274,14 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   (33-39 ms) includes the host's own encode time (20-30 ms, spikes to 300 ms, packed 4:4:4 at
   1920x1608). Next release: hosts measure their own capture-to-send delay above its recent
   minimum (HostDelay) and take it off the client's queueing before judging congestion.
+- Pulsing still on a LAN (T480 to NIGG10, r31, 2026-11-29). NIGG10's log: packed 4:4:4
+  (1920x2160) at the T480's 10 Mbps cap, and one Wi-Fi hiccup (queue 187 ms at rtt 7 ms) cost six
+  encoder restarts in 76 s (notch down 3, up 3), each a key frame. r33: full colour only when
+  `full_colour_fits` (about 0.07 bits per packed pixel: 17 Mbps at 1080p60), at stream start
+  (Windows and Linux) and, on Windows, a one-way switch to 4:2:0 after 5 s below it; notch down
+  after 6 s at the floor (was 3), up after 30 s clean (was 4); the Windows client keeps one frame
+  in flight in its Direct3D 12 window (was two). Owner skipped publishing r32; its host-delay fix
+  ships in r33.
 - NIGG10's machine PATH holds `C:\Program Files\WSL"` (a stray quote): Gradle's unit-test JVM
   fails to start ("Could not find or load main class Files\MPV"). Run the tests with that entry
   removed from the process PATH.

@@ -261,7 +261,13 @@ impl Stream {
         // above the path's upload queues up in the router and the picture falls seconds behind.
         let bitrate = Bitrate::new(options.kbps, 0);
         // A screen already streaming to another viewer: join its capture and encoder.
-        let join = group::find(&options.display, &options.codecs, options.chroma444);
+        // Full colour only when the client's bitrate can carry the taller frame (see full_colour_fits).
+        let full_colour = options.chroma444
+            && secpar_host_core::bitrate::full_colour_fits(options.kbps, if options.width == 0 || options.height == 0 { (1920, 1080) } else { (options.width, options.height) }, options.fps);
+        if options.chroma444 && !full_colour {
+            eprintln!("secpar: full colour needs more than {} kbps at this size; using 4:2:0", options.kbps);
+        }
+        let join = group::find(&options.display, &options.codecs, full_colour);
         let (capture, info) = match &join {
             Some((_, info)) => (None, info.clone()),
             None => {
@@ -274,7 +280,7 @@ impl Stream {
                     codecs: options.codecs.clone(),
                     encoder: options.encoder.clone(),
                     preset: options.preset.clone(),
-                    chroma444: options.chroma444,
+                    chroma444: full_colour,
                 };
                 let capture = tokio::task::spawn_blocking(move || Capture::start(p, video_options))
                     .await

@@ -449,7 +449,12 @@ impl Video {
         let mut failure="No supported client codec".to_string();
         let mut encoder=None;
         // 4:4:4 first when asked for; an encoder that refuses the taller frame falls back to 4:2:0.
-        let tries: &[bool] = if p.chroma444 && can_pack(base) { &[true, false] } else { &[false] };
+        // Only when the client's bitrate can carry the taller frame; a soupy 4:4:4 looks worse than 4:2:0.
+        let fits = secpar_host_core::bitrate::full_colour_fits(p.max_kbps, base, fps);
+        if p.chroma444 && !fits {
+            crate::log::line(&format!("stream: full colour needs more than {} kbps at this size; using 4:2:0", p.max_kbps));
+        }
+        let tries: &[bool] = if p.chroma444 && fits && can_pack(base) { &[true, false] } else { &[false] };
         'tries: for &packed in tries {
             let frame = if packed { (base.0, base.1 * 2) } else { base };
             // The client's first codec that opens, unless the GPU can only run it in its slow mode
@@ -527,6 +532,8 @@ impl Video {
         let _wlan = secpar_network::wlan::hold(Some(crate::log::line));
         // The host's encoder settings: the same in every viewer's parameters.
         let settings = members[0].p.encoder.clone();
+        // Since when the bitrate has been too low for full colour (see below).
+        let mut thin_since: Option<Instant> = None;
         let mut interval = stream_interval(self.fps, self.cap.refresh_rate());
         let mut work_budget = interval.min(Duration::from_millis(10));
         let mut pending = false;
@@ -629,6 +636,17 @@ impl Video {
                         }
                         None => i += 1,
                     }
+                }
+            }
+            // Full colour needs about twice the bits. When the link stays too thin for it, the rest
+            // of the stream is 4:2:0: one restart instead of a soupy picture.
+            if self.packed {
+                if secpar_host_core::bitrate::full_colour_fits(t.kbps, notch_size(self.base.0, self.base.1, t.notch), self.fps) {
+                    thin_since = None;
+                } else if thin_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5) {
+                    crate::log::line(&format!("stream: {} kbps is too little for full colour; switching to 4:2:0", t.kbps));
+                    self.packed = false;
+                    applied.notch = u8::MAX; // reopens the encoder below
                 }
             }
             if t.notch != applied.notch {

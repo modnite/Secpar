@@ -14,9 +14,19 @@ pub const START_KBPS: u32 = 12_000;
 /// Below this, loss alone doesn't cut the bitrate: on lossy radio paths loss stays the same
 /// whatever the rate (it isn't congestion), so FEC answers it. Queueing (RTT) still cuts.
 pub const LOSS_CUT_ABOVE: u32 = 6_000;
-const STEP_DOWN_AFTER: Duration = Duration::from_secs(3);
+/// Every size change reopens the encoder with a key frame, a visible pulse: a notch down only
+/// after this long queueing at the floor, and back up only after a long clean stretch, so one
+/// Wi-Fi hiccup doesn't cost six restarts.
+const STEP_DOWN_AFTER: Duration = Duration::from_secs(6);
 /// A notch back up once the link has been clean this long with room above the floor.
-const STEP_UP_AFTER: Duration = Duration::from_secs(4);
+const STEP_UP_AFTER: Duration = Duration::from_secs(30);
+
+/// Full colour (4:4:4) is sent as a frame twice the picture's height, so it needs about twice the
+/// bits for the same sharpness. Below about 0.07 bits per encoded pixel a 4:2:0 picture looks much
+/// better than a soupy 4:4:4 one (1080p at 60 fps: about 17 Mbps).
+pub fn full_colour_fits(kbps: u32, (w, h): (u32, u32), fps: u32) -> bool {
+    kbps as u64 * 1000 * 100 >= w as u64 * h as u64 * 2 * fps.max(1) as u64 * 7
+}
 /// Extra delay of video frames (ms above the smallest seen recently, measured by the client from
 /// capture to first packet) that means a queue is filling: two reports in a row cut the bitrate
 /// before the queue overflows into loss or a long delay.
@@ -377,6 +387,7 @@ mod tests {
         }
         assert_eq!(b.target().notch, 0);
         assert!(b.target().kbps > FLOOR_KBPS);
+        assert!(full_colour_fits(18_000, (1920, 1080), 60) && !full_colour_fits(10_000, (1920, 1080), 60));
     }
 
     #[test]
@@ -389,17 +400,18 @@ mod tests {
             b.on_report(ms(t), 100, 300);
         }
         assert_eq!(b.target().notch, 1);
-        let mut steps = 0;
+        let (clean, mut steps) = (t, 0);
         while b.target().notch > 0 && steps < 2000 {
             t += 100;
             steps += 1;
             b.on_report(ms(t), 0, 10);
         }
         assert_eq!(b.target().notch, 0, "back to full size once clean");
+        assert!(t - clean >= 30_000, "not before half a minute clean: {}", t - clean);
     }
 
     #[test]
-    fn queueing_at_the_floor_steps_down_after_3s() {
+    fn queueing_at_the_floor_steps_down_after_6s() {
         let mut b = Bitrate::new(4000, 3);
         b.on_report(ms(100), 0, 10);
         let mut t = 100;
@@ -412,7 +424,7 @@ mod tests {
             t += 100;
             b.on_report(ms(t), 100, 300);
         }
-        assert_eq!(t - at_floor, 3000);
+        assert_eq!(t - at_floor, 6000);
         assert_eq!(b.target().kbps, FLOOR_KBPS);
         for _ in 0..200 {
             t += 100;
