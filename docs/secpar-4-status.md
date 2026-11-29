@@ -282,6 +282,10 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   after 6 s at the floor (was 3), up after 30 s clean (was 4); the Windows client keeps one frame
   in flight in its Direct3D 12 window (was two). Owner skipped publishing r32; its host-delay fix
   ships in r33.
+- r33 on Bryan's host (2026-11-29): 4:2:0 at 1920x804 as intended, but QSV with gradual refresh
+  took 27-29 ms a frame (30-33 fps sent); r30 without refresh did 1920x1608 in 12-18 ms. r34: a
+  host whose encoder averages over 60% of the frame interval with refresh on reopens it without
+  refresh for the rest of the stream (Settings.no_refresh, logged); NIGG10's NVENC keeps it.
 - NIGG10's machine PATH holds `C:\Program Files\WSL"` (a stray quote): Gradle's unit-test JVM
   fails to start ("Could not find or load main class Files\MPV"). Run the tests with that entry
   removed from the process PATH.

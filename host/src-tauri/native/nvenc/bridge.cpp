@@ -205,10 +205,11 @@ struct Encoder {
 };
 
 extern "C" {
-void* secpar_nvenc_open(ID3D11Device* dev, unsigned codec, unsigned w, unsigned h, unsigned fps, unsigned kbps, unsigned quality, int* error) noexcept {
+void* secpar_nvenc_open(ID3D11Device* dev, unsigned codec, unsigned w, unsigned h, unsigned fps, unsigned kbps, unsigned quality, bool allow_refresh, int* error) noexcept {
     try {
         // With gradual refresh where the GPU has it; a driver that refuses it opens as before.
         for (bool want_refresh : {true, false}) {
+            if (want_refresh && !allow_refresh) continue;
             auto p = std::make_unique<Encoder>();
             const auto status = p->open(dev, codec, w, h, fps, kbps, quality, want_refresh);
             *error = status;

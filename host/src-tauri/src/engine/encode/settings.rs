@@ -4,8 +4,14 @@ use windows::{core::Interface,Win32::Graphics::{Direct3D11::ID3D11Device,Dxgi::I
 
 #[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
 #[serde(default)]
-pub struct Settings {pub backend:String,pub preset:String}
-impl Default for Settings {fn default()->Self {Self{backend:"auto".into(),preset:"fast".into()}}}
+pub struct Settings {
+    pub backend:String,
+    pub preset:String,
+    /// This stream's encoder turned out too slow with gradual refresh: open without it.
+    #[serde(skip)]
+    pub no_refresh:bool,
+}
+impl Default for Settings {fn default()->Self {Self{backend:"auto".into(),preset:"fast".into(),no_refresh:false}}}
 impl Settings {
     pub fn validate(&self)->Result<(),String> {
         if !["auto","nvenc","ffmpeg-nvenc","ffmpeg-amf","ffmpeg-qsv","media-foundation"].contains(&self.backend.as_str()) {
@@ -60,7 +66,7 @@ pub fn choices(display:&str)->Vec<Choice> {
     use super::*;
     #[test]fn legacy_configs_get_safe_defaults_and_round_trip_explicit_choices() {
         assert_eq!(serde_json::from_str::<Settings>("{}").unwrap(),Settings::default());
-        let s=Settings{backend:"ffmpeg-nvenc".into(),preset:"balanced".into()};
+        let s=Settings{backend:"ffmpeg-nvenc".into(),preset:"balanced".into(),..Default::default()};
         assert_eq!(serde_json::from_str::<Settings>(&serde_json::to_string(&s).unwrap()).unwrap(),s);
         assert!(s.validate().is_ok());
         assert!(Settings{backend:"mystery".into(),..Default::default()}.validate().is_err());

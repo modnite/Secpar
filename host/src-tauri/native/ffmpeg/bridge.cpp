@@ -178,7 +178,7 @@ struct Encoder {
 }
 extern "C" {
 void* secpar_avcodec_open(ID3D11Device* dev, const char* backend, unsigned codec, unsigned w, unsigned h,
-                          unsigned fps, unsigned kbps, unsigned quality, int* status) noexcept {
+                          unsigned fps, unsigned kbps, unsigned quality, bool allow_refresh, int* status) noexcept {
     try {
         std::unique_ptr<Encoder> encoder;
         // Old/low-end Intel GPUs are retried without low-power encoding, and AMF H.264 with
@@ -188,6 +188,7 @@ void* secpar_avcodec_open(ID3D11Device* dev, const char* backend, unsigned codec
         for (bool fallback : {false, true}) {
             if (fallback && !retry) break;
             for (bool refresh : {true, false}) {
+                if (refresh && !allow_refresh) continue;
                 encoder = std::make_unique<Encoder>();
                 *status = encoder->open(dev,backend,codec,w,h,fps,kbps,quality,refresh,fallback);
                 if (*status >= 0) return encoder.release();
