@@ -449,7 +449,7 @@ impl Video {
             (dev, ctx)
         } else { (capture_dev, capture_ctx) };
         let base=fit(cap.size().unwrap_or((1,1)),(p.w,p.h));
-        let fps=p.fps.clamp(1,240);
+        let fps=p.fps.clamp(1, 120);
         let mut failure="No supported client codec".to_string();
         let mut encoder=None;
         // 4:4:4 first when asked for; an encoder that refuses the taller frame falls back to 4:2:0.
