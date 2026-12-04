@@ -369,3 +369,7 @@ See delivery-status.md for the system GPU sample and installer checks.
   r48 also stops the Windows host stepping the stream down to smaller sizes (the owner saw 1080p
   fall to 540p on Android): bitrate and FEC still adapt, and a slow encoder costs frame rate, not
   resolution. Linux hosts never stepped down.
+- 4.2.0-r49 (2026-12-04): controllers on Windows hosts stopped working for good once every pad
+  had gone (focus loss on Android, or the last client leaving): VIIPER removes a bus 5 s after its
+  last device, and the host kept using the removed bus, so each new pad failed ("gamepad 0:
+  internal" in a loop). The host now makes a new bus when that happens; test viiper_bus_recovers.
