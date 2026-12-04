@@ -57,6 +57,9 @@ needed. If usbip-win2 is already installed, Secpar uses that installation and le
 when Secpar is uninstalled. A new controller takes about two seconds to appear in Windows; input
 sent meanwhile is held and applied when it does.
 
+![Desktop Client settings with the Controllers group](screenshots/secpar4/client-settings-controllers-800x860.png)
+![Android Settings, Controls, with Appears as](screenshots/secpar4/android-settings-controls-1080x2400.png)
+
 Client settings have "Appears as" under Controllers: Xbox 360 (default), DualShock 4, DualSense
 or Switch 2 Pro. It applies from the next connection. Hosts that cannot create the chosen kind,
 such as Linux hosts and older Secpar versions, use Xbox 360. Many Windows games read only Xbox

@@ -1014,7 +1014,8 @@ Before this the Android app only had the on-screen pad, and neither desktop clie
 physical controller. Now the Windows client reads XInput, the Linux client reads evdev and
 Android forwards Bluetooth and USB controllers in Screen, Remote and Gamepad modes. Details:
 docs/gamepad.md. The Windows host looks for ViGEmBus on every connection and Hosting says when
-it is missing. The desktop client shows a notice when a controller is plugged in and the host
+it is missing. (Since 4.2.0-r40 the Windows host uses VIIPER and the usbip-win2 driver, both
+installed with Secpar; ViGEmBus is no longer used.) The desktop client shows a notice when a controller is plugged in and the host
 cannot create virtual pads. New `session::Event::Rumble` and `Event::PadSupport` carry the
 host's rumble and ability to the UI. The wire protocol is unchanged.
 Verified on real hosts: Windows XInput capture and rumble through ViGEmBus on this PC
@@ -1215,7 +1216,7 @@ physical testing remains with the user. Android audio is unchanged.
 
 NIGG10, `D:\secpar-coral-win-review`, base `20b18cf204ca104ed51af6d450545a34ab620e18`.
 The Windows client builds SDL 3.4.20 for gamepad input. The Windows host still
-uses ViGEmBus. The Direct3D renderer releases stream resources on disconnect
+used ViGEmBus then (replaced by VIIPER in 4.2.0-r40). The Direct3D renderer releases stream resources on disconnect
 and requests smaller allocator blocks. Cached host encoder choices bypass
 D3D11 device creation.
 `scripts/build-windows-release.ps1` built the x64 test installer with FFmpeg and
