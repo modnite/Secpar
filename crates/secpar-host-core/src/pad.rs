@@ -1,5 +1,5 @@
 //! Virtual Xbox 360 style controllers, one per phone pad id. The platform supplies the `Bus`
-//! (ViGEmBus on Windows, uinput on Linux); everything else is shared.
+//! (VIIPER on Windows, uinput on Linux); everything else is shared.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -50,9 +50,44 @@ pub struct PadState {
 /// Rumble from a game: (lo = large motor, hi = small motor).
 pub type Rumble = Box<dyn Fn(u8, u8) + Send>;
 
+/// What a virtual controller appears as on the host. Clients choose; the host offers the kinds
+/// its bus supports as `pad.<name>` capabilities (Xbox 360 is always there as `pad`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum PadKind {
+    #[default]
+    #[serde(rename = "x360")]
+    X360,
+    #[serde(rename = "ds4")]
+    Ds4,
+    #[serde(rename = "dualsense")]
+    DualSense,
+    #[serde(rename = "ns2pro")]
+    Ns2Pro,
+}
+
+impl PadKind {
+    pub const ALL: [PadKind; 4] = [PadKind::X360, PadKind::Ds4, PadKind::DualSense, PadKind::Ns2Pro];
+    pub fn name(self) -> &'static str {
+        match self {
+            PadKind::X360 => "x360",
+            PadKind::Ds4 => "ds4",
+            PadKind::DualSense => "dualsense",
+            PadKind::Ns2Pro => "ns2pro",
+        }
+    }
+}
+
 /// The controller bus; `plug` creates a controller that is unplugged when dropped.
 pub trait Bus: Send + Sync {
     fn plug(&self, id: u8, rumble: Rumble) -> Option<Box<dyn Target>>;
+    /// Kinds besides Xbox 360 this bus can create.
+    fn kinds(&self) -> &[PadKind] {
+        &[]
+    }
+    fn plug_kind(&self, id: u8, kind: PadKind, rumble: Rumble) -> Option<Box<dyn Target>> {
+        let _ = kind;
+        self.plug(id, rumble)
+    }
 }
 
 pub trait Target: Send {
@@ -132,11 +167,12 @@ pub struct Pads {
     device: Option<(String, Lingering, u64)>,
     budget: Option<(Arc<Budget>, Who, usize)>,
     ended: bool,
+    kind: PadKind,
 }
 
 impl Pads {
     pub fn new(bus: Arc<dyn Bus>, on_rumble: Box<dyn Fn(u8, u8, u8) + Send + Sync>) -> Self {
-        Pads { bus, on_rumble: on_rumble.into(), local: Mutex::default(), device: None, budget: None, ended: false }
+        Pads { bus, on_rumble: on_rumble.into(), local: Mutex::default(), device: None, budget: None, ended: false, kind: PadKind::X360 }
     }
 
     /// Counts this session against the PC's controller budget; `each` caps this session alone.
@@ -168,6 +204,12 @@ impl Pads {
         Some(f(&mut pads, *generation))
     }
 
+    /// The kind for controllers this session plugs from now on. Controllers already plugged,
+    /// including ones kept from an earlier connection, keep theirs.
+    pub fn set_kind(&mut self, kind: PadKind) {
+        self.kind = if kind == PadKind::X360 || self.bus.kinds().contains(&kind) { kind } else { PadKind::X360 };
+    }
+
     /// Creates the controller on first use, then updates it.
     pub fn pad(&mut self, id: u8, s: &PadState) -> Result<(), &'static str> {
         if id as usize >= MAX_CONTROLLERS { return Err("bad_request"); }
@@ -195,7 +237,7 @@ impl Pads {
                     }
                     None => None,
                 };
-                let target = self.bus.plug(id, Box::new(move |lo, hi| {
+                let target = self.bus.plug_kind(id, self.kind, Box::new(move |lo, hi| {
                     let callback = route.lock().unwrap().clone();
                     if let Some(callback) = callback { callback(id, lo, hi); }
                 })).ok_or("internal")?;

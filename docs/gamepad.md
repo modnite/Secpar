@@ -21,8 +21,8 @@ quickly, because input travels over UDP.
 
 Secpar includes SDL3's controller mappings and HID drivers for controllers such as DualShock,
 DualSense and supported Nintendo pads. Connect the controller through Windows over USB or Bluetooth.
-The client falls back to XInput if SDL's gamepad subsystem cannot start. ViGEmBus is needed only on
-a Windows host, where it creates the controller that games see.
+The client falls back to XInput if SDL's gamepad subsystem cannot start. The controller that games
+see is created on the host.
 
 ### Linux
 
@@ -47,12 +47,21 @@ A controller that is unplugged sends `pad.off` for its id.
 
 | Host | Needs | If missing |
 | --- | --- | --- |
-| Windows | The ViGEmBus driver | Hosting settings show "Gamepad unavailable: the ViGEmBus driver is not installed". The host does not offer `pad`, Android hides Gamepad mode, and the desktop client shows a notice when a controller is plugged in. |
+| Windows | The controller driver installed with Secpar | Hosting settings show "Gamepad unavailable: reinstall Secpar to restore the controller driver". The host does not offer `pad`, Android hides Gamepad mode, and the desktop client shows a notice when a controller is plugged in. |
 | Linux | Write access to `/dev/uinput` | Hosting settings show the reason. See `docs/linux.md` for the udev rule. An AppImage cannot install the rule. |
 
-The Windows installer does not bundle ViGEmBus, because it is a kernel driver from another
-project. Install it from the ViGEmBus releases page (Nefarius). The host checks for it on every
-connection, so no restart is needed after installing.
+On Windows, Secpar creates controllers with VIIPER (GPL-3.0) through the usbip-win2 UDE driver
+(GPL-3.0, Microsoft-signed). Both ship unmodified with Secpar; their licences are in
+`licenses\controllers`. The host service installs the driver the first time a controller is
+needed. If usbip-win2 is already installed, Secpar uses that installation and leaves it in place
+when Secpar is uninstalled. A new controller takes about two seconds to appear in Windows; input
+sent meanwhile is held and applied when it does.
+
+Client settings have "Appears as" under Controllers: Xbox 360 (default), DualShock 4, DualSense
+or Switch 2 Pro. It applies from the next connection. Hosts that cannot create the chosen kind,
+such as Linux hosts and older Secpar versions, use Xbox 360. Many Windows games read only Xbox
+controllers; the others suit games and launchers that support them, such as Steam Input. Switch 2
+Pro rumble is not passed back yet.
 
 When a client disconnects, its virtual controllers stay plugged in with all inputs released. The
 same client can reclaim them while another remote controller is in use or within five seconds

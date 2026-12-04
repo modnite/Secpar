@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 pub struct Host {
     pub store: Arc<Mutex<Store>>,
     pub outgoing: Outgoing,
-    /// None until the ViGEmBus driver has been found. Looked up again on every connection, so
+    /// None until the controller driver has been found. Looked up again on every connection, so
     /// installing the driver later needs no restart.
     pads: Mutex<Option<Arc<dyn pad::Bus>>>,
     lingering: pad::Lingering,
@@ -35,7 +35,7 @@ impl Host {
     fn bus(&self) -> Option<Arc<dyn pad::Bus>> {
         let mut pads = self.pads.lock().unwrap();
         if pads.is_none() {
-            *pads = pad::ViGEm::connect().map(|b| Arc::new(b) as Arc<dyn pad::Bus>);
+            *pads = pad::connect();
         }
         pads.clone()
     }
@@ -87,8 +87,9 @@ impl Handlers for Host {
 
     fn caps(&self) -> Vec<String> {
         let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe"].map(String::from).to_vec();
-        if self.bus().is_some() {
+        if let Some(bus) = self.bus() {
             c.push("pad".into());
+            c.extend(bus.kinds().iter().map(|k| format!("pad.{}", k.name())));
         }
         c
     }
@@ -277,12 +278,18 @@ impl Session for HostSession {
             }
             ClientMsg::Pad { id, btn, lt, rt, lx, ly, rx, ry } => {
                 let mut pads = self.pads.lock().unwrap();
-                let Some(p) = pads.as_mut() else { return err("unsupported", "gamepad driver (ViGEmBus) is not installed") };
+                let Some(p) = pads.as_mut() else { return err("unsupported", "controller driver is not installed") };
                 p.pad(id, &pad::PadState { btn, lt, rt, lx, ly, rx, ry }).err().and_then(|c| err(c, "gamepad error"))
             }
             ClientMsg::PadOff { id } => {
                 if let Some(p) = self.pads.lock().unwrap().as_mut() {
                     p.off(id);
+                }
+                None
+            }
+            ClientMsg::PadKind { kind } => {
+                if let Some(p) = self.pads.lock().unwrap().as_mut() {
+                    p.set_kind(kind);
                 }
                 None
             }

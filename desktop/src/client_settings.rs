@@ -20,11 +20,18 @@ pub struct Settings {
     pub system_keys:bool,
     /// Modifiers of the client's own hotkeys during a stream. The last key picks the action.
     pub escape:keys::EscapeKeys,
+    /// What controllers appear as on the host: `x360`, `ds4`, `dualsense` or `ns2pro`.
+    pub controller:String,
     #[serde(skip)] pub active_decoder:Option<String>,
     #[serde(skip)] note:String,
 }
 impl Default for Settings {
-    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:30000,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),active_decoder:None,note:String::new()}}
+    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:30000,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),active_decoder:None,note:String::new()}}
+}
+/// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
+pub(crate) const CONTROLLERS:[(&str,&str);4]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense"),("ns2pro","Switch 2 Pro")];
+fn controller_label(kind:&str)->&'static str {
+    CONTROLLERS.iter().find(|(k,_)|*k==kind).map_or("Xbox 360",|(_,l)|l)
 }
 /// Host native first, then largest to smallest. The stream menu uses the same list.
 pub(crate) const RESOLUTIONS:[(u32,u32);6]=[(0,0),(3840,2160),(2560,1440),(1920,1080),(1280,720),(854,480)];
@@ -48,7 +55,9 @@ impl Settings {
         let mut value=path().and_then(|p|std::fs::read(p).ok()).filter(|b|b.len()<=8192).and_then(|b|serde_json::from_slice::<Self>(&b).ok()).unwrap_or_default();
         if !RESOLUTIONS.contains(&(value.width,value.height)) {(value.width,value.height)=(1280,720);}
         if ![60,90,120].contains(&value.fps) {value.fps=60;}
-        value.kbps=value.kbps.clamp(1000,150000);value
+        value.kbps=value.kbps.clamp(1000,150000);
+        if !CONTROLLERS.iter().any(|(k,_)|*k==value.controller) {value.controller="x360".into();}
+        value
     }
     pub fn save(&mut self) {
         #[cfg(feature="ui-review")]
@@ -57,7 +66,7 @@ impl Settings {
         self.note=if result.is_some(){String::new()}else{"Could not save client settings".into()};
     }
     pub fn options(&self)->secpar_client::session::Options {
-        secpar_client::session::Options{width:self.width,height:self.height,fps:self.fps,max_kbps:self.kbps,audio:self.audio,clipboard:self.clipboard,..Default::default()}
+        secpar_client::session::Options{width:self.width,height:self.height,fps:self.fps,max_kbps:self.kbps,audio:self.audio,clipboard:self.clipboard,pad_kind:self.controller.clone(),..Default::default()}
     }
     pub fn ui(&mut self,ui:&mut egui::Ui)->bool {
         let old=self.clone();
@@ -107,6 +116,16 @@ impl Settings {
             });
             ui.label(egui::RichText::new(format!("{}+  W full screen   Q disconnect   S menu",self.escape.label())).size(12.).color(design::MUTED));
             ui.add_space(4.);
+        });
+        design::group(ui,"Controllers",|ui| {
+            let width=design::value_width(ui);
+            design::row(ui,"Appears as",|ui| {
+                egui::ComboBox::from_id_salt("client-controller").width(width).selected_text(controller_label(&self.controller)).show_ui(ui,|ui| {
+                    for (kind,label) in CONTROLLERS {
+                        if ui.selectable_label(self.controller==kind,label).clicked(){self.controller=kind.into();}
+                    }
+                }).response.on_hover_text("Hosts that cannot create this controller use Xbox 360. Applies from the next connection.");
+            });
         });
         if !self.note.is_empty(){ui.label(&self.note);}
         *self!=old

@@ -59,6 +59,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     var fps by remember { mutableIntStateOf(model.frameRate) }
     var bitrate by remember { mutableIntStateOf(model.bitrateMbps) }
     var fullColour by remember { mutableStateOf(model.fullColour) }
+    var padKind by remember { mutableStateOf(model.padKind) }
     var audio by remember { mutableStateOf(model.playHostAudio) }
     var clipboard by remember { mutableStateOf(model.shareClipboard) }
     val ctx = LocalContext.current
@@ -94,6 +95,11 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         SwitchRow(stringResource(R.string.pcr_natural_scroll), natural) { natural = it; model.naturalScroll = it }
                         SliderRow(R.string.pcr_pointer_speed, pointer, 0.5f..3f) { pointer = it; model.pointerSpeed = it }
                         SliderRow(R.string.pcr_gyro_sensitivity, gyro, 0.25f..3f) { gyro = it; model.gyroSensitivity = it }
+                    }
+                    GroupText("Controllers") {
+                        DropdownRow("Appears as", PadKinds.label(padKind), PadKinds.ALL.map { it.second }) { i ->
+                            padKind = PadKinds.ALL[i].first; model.padKind = padKind
+                        }
                     }
                     Group(R.string.pcr_set_appearance) {
                         val themes = listOf(ThemeChoice.SYSTEM to R.string.pcr_theme_system, ThemeChoice.DARK to R.string.pcr_theme_dark,

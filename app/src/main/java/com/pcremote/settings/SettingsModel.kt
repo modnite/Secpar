@@ -45,6 +45,11 @@ class SettingsModel(private val kv: KeyValue) {
         get() = bool("pcremote_full_colour", false)
         set(v) = kv.put("pcremote_full_colour", v.toString())
 
+    /** What controllers appear as on the host: one of [PadKinds.ALL]. */
+    var padKind: String
+        get() = kv.get(K_PAD_KIND)?.takeIf { k -> PadKinds.ALL.any { it.first == k } } ?: "x360"
+        set(v) { if (PadKinds.ALL.any { it.first == v }) { kv.put(K_PAD_KIND, v); PadKinds.current = v } }
+
     var haptics: Boolean
         get() = bool(K_HAPTICS, true)
         set(v) = kv.put(K_HAPTICS, v.toString())
@@ -94,12 +99,21 @@ class SettingsModel(private val kv: KeyValue) {
             return w to h
         }
         const val K_HAPTICS = "pcremote_haptics_s"
+        const val K_PAD_KIND = "pcremote_pad_kind"
         const val K_NATURAL = "pcremote_natural_scroll"
         const val K_POINTER = "pcremote_pointer_speed"
         const val K_GYRO = "pcremote_gyro_sensitivity"
 
         fun get(ctx: Context) = SettingsModel(prefsKv(ctx))
     }
+}
+
+/** Controller kinds a host may offer. Hosts that cannot create the chosen one use Xbox 360. */
+object PadKinds {
+    val ALL = listOf("x360" to "Xbox 360", "ds4" to "DualShock 4", "dualsense" to "DualSense", "ns2pro" to "Switch 2 Pro")
+    /** The saved choice, read when a connection comes online. */
+    @Volatile var current = "x360"
+    fun label(kind: String) = ALL.firstOrNull { it.first == kind }?.second ?: "Xbox 360"
 }
 
 object ScrollMapper {

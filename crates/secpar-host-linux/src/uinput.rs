@@ -1,4 +1,4 @@
-//! Virtual Xbox 360 controllers through /dev/uinput (the Linux twin of the Windows ViGEm bus).
+//! Virtual Xbox 360 controllers through /dev/uinput (the Linux twin of the Windows VIIPER bus).
 //! The phone sends XInput state; each pad id becomes one evdev device that looks like a wired
 //! Xbox 360 pad (045e:028e), so SDL, Steam and Proton map it without configuration. Rumble comes
 //! back through the kernel's force-feedback protocol on the same file descriptor.

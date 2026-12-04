@@ -51,7 +51,7 @@ The Friends list on the Worker shows a computer only while its host says it is o
 
 ## Controllers
 
-A friend's USB or Bluetooth controller appears on the host as a virtual Xbox 360 controller (ViGEm on Windows, uinput on Linux). Games read at most four, so the host keeps one count for the whole PC. A friend may use two, friends together may use three, and one slot stays free for the owner. The next `pad` is answered with `pad_limit`.
+A friend's USB or Bluetooth controller appears on the host as a virtual Xbox 360 controller (VIIPER on Windows, uinput on Linux). Games read at most four, so the host keeps one count for the whole PC. A friend may use two, friends together may use three, and one slot stays free for the owner. The next `pad` is answered with `pad_limit`.
 
 ## Notifications
 

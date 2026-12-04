@@ -650,6 +650,12 @@ impl Session for OwnerSession {
                 }
                 None
             }
+            ClientMsg::PadKind { kind } => {
+                if let Some(p) = self.pads.lock().unwrap().as_mut() {
+                    p.set_kind(kind);
+                }
+                None
+            }
             ClientMsg::FileBegin { id, name, size } => Some(if self.store.lock().unwrap().config().allow_files {
                 self.incoming.begin(&id, &name, size)
             } else {

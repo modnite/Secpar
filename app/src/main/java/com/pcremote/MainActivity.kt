@@ -187,6 +187,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val settings = com.pcremote.settings.SettingsModel.get(this)
+        com.pcremote.settings.PadKinds.current = settings.padKind
         val darkBars = settings.theme != com.pcremote.settings.ThemeChoice.LIGHT
         enableEdgeToEdge(
             statusBarStyle = if (darkBars) androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
