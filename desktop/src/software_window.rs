@@ -133,11 +133,11 @@ impl Painter {
         if unsafe { SetWindowSubclass(native.raw() as _, Some(stream_window_proc), 1, 0) } == 0 {
             return Err(error(std::io::Error::last_os_error()));
         }
-        // A disabled child gets no input: Windows sends its mouse messages to the parent, so a click
-        // on the stream keeps Secpar active. (HTTRANSPARENT only reaches windows of this thread
-        // beneath it, and let clicks fall through to whatever window was behind Secpar, which then
-        // took the keyboard and kept the Windows key hook off.)
-        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(native.raw() as _, 0) };
+        // The parent asks for WM_MOUSELEAVE, which Windows sends as soon as the pointer is over this
+        // child: winit would then report the pointer gone and egui would ignore clicks.
+        if let raw_window_handle::RawWindowHandle::Win32(handle) = parent {
+            unsafe { SetWindowSubclass(handle.hwnd.get() as _, Some(parent_window_proc), 2, native.raw() as usize) };
+        }
         surface.set_outer_position(PhysicalPosition::new(0, 0));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -165,6 +165,26 @@ impl Painter {
     }
 }
 
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+unsafe extern "system" fn parent_window_proc(
+    window: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    _: usize,
+    child: usize,
+) -> isize {
+    use windows_sys::Win32::UI::{Shell::DefSubclassProc, WindowsAndMessaging::*};
+    if message == WM_MOUSELEAVE {
+        let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut point) } != 0 && unsafe { WindowFromPoint(point) } as usize == child {
+            return 0;
+        }
+    }
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
+}
+
 unsafe extern "system" fn stream_window_proc(
     window: windows_sys::Win32::Foundation::HWND,
     message: u32,
@@ -174,8 +194,27 @@ unsafe extern "system" fn stream_window_proc(
     _: usize,
 ) -> isize {
     use windows_sys::Win32::UI::{Shell::DefSubclassProc, WindowsAndMessaging::*};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    // The child only presents the stream; the parent window owns all input. It covers the parent's
+    // client area from its origin, so client coordinates are the same in both. (HTTRANSPARENT sent
+    // clicks to whatever window was behind Secpar, and a disabled child got none at all.)
+    let parent = unsafe { GetParent(window) };
     match message {
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+        WM_SETFOCUS if !parent.is_null() => {
+            unsafe { SetFocus(parent) };
+            0
+        }
+        WM_MOUSEFIRST..=WM_MOUSELAST | WM_SETCURSOR if !parent.is_null() => {
+            if message == WM_MOUSEMOVE {
+                // The child reports the real exit, which the parent then hears as its own.
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+                let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
+                unsafe { TrackMouseEvent(&mut track) };
+            }
+            let wparam = if message == WM_SETCURSOR { parent as usize } else { wparam };
+            unsafe { SendMessageW(parent, message, wparam, lparam) }
+        }
+        WM_MOUSELEAVE if !parent.is_null() => unsafe { SendMessageW(parent, WM_MOUSELEAVE, 0, 0) },
         WM_ERASEBKGND => 1,
         _ => unsafe { DefSubclassProc(window, message, wparam, lparam) },
     }
