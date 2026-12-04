@@ -316,7 +316,8 @@ extern "C" fn on_ds(handle: Handle, small: u8, large: u8, _r: u8, _g: u8, _b: u8
 pub struct Viiper {
     api: &'static Api,
     server: Handle,
-    bus: u32,
+    /// VIIPER removes a bus 5 s after its last device goes, so the bus is made again when needed.
+    bus: Arc<Mutex<u32>>,
 }
 
 impl Viiper {
@@ -342,7 +343,7 @@ impl Viiper {
             if (api.create_bus)(server, &mut bus) == 0 {
                 return None;
             }
-            Some(Viiper { api, server, bus })
+            Some(Viiper { api, server, bus: Arc::new(Mutex::new(bus)) })
         }
     }
 }
@@ -406,8 +407,29 @@ struct Device {
     slot: Arc<Mutex<Slot>>,
 }
 
-#[derive(Clone, Copy)]
-struct Server(Handle, u32);
+/// The server and its current bus, shared with attach threads.
+#[derive(Clone)]
+struct Server(Handle, Arc<Mutex<u32>>);
+
+impl Server {
+    /// Creates a device on the current bus; when VIIPER has removed that bus (it does once the last
+    /// device is gone for 5 s), makes a new bus and tries once more.
+    fn create(&self, api: &Api, kind: PadKind) -> Option<Handle> {
+        let mut bus = self.1.lock().unwrap();
+        // SAFETY: the server handle lives for the process; the bus id is VIIPER's.
+        if let Some(h) = unsafe { api.create(kind, self.0, *bus) } {
+            return Some(h);
+        }
+        let mut fresh = 0;
+        // SAFETY: as above; a failed call leaves `fresh` unused.
+        if unsafe { (api.create_bus)(self.0, &mut fresh) } == 0 {
+            return None;
+        }
+        *bus = fresh;
+        // SAFETY: as above.
+        unsafe { api.create(kind, self.0, fresh) }
+    }
+}
 
 impl Bus for Viiper {
     fn plug(&self, id: u8, rumble: Rumble) -> Option<Box<dyn Target>> {
@@ -422,12 +444,12 @@ impl Bus for Viiper {
 
     fn plug_kind(&self, _id: u8, kind: PadKind, rumble: Rumble) -> Option<Box<dyn Target>> {
         let slot = Arc::new(Mutex::new(Slot::default()));
-        let (api, server, shared) = (self.api, Server(self.server, self.bus), slot.clone());
+        let (api, server, shared) = (self.api, Server(self.server, self.bus.clone()), slot.clone());
         std::thread::Builder::new()
             .name("viiper-attach".into())
             .spawn(move || {
                 let server = server;
-                let made = unsafe { api.create(kind, server.0, server.1) };
+                let made = server.create(api, kind);
                 let mut s = shared.lock().unwrap();
                 let Some(handle) = made else {
                     s.failed = true;
@@ -504,6 +526,52 @@ mod tests {
         let n = ns2(&s);
         assert_eq!(n.buttons, 0x1 | 0x8 | 0x800 | 0x200 | 0x2000 | 0x1_0000);
         assert_eq!((n.lx, n.ly, n.ry), (0, 4095, 0));
+    }
+
+    /// Two pads of one kind at once, then one dropped and made again at once, as a reconnecting
+    /// client does: every update must keep succeeding. `cargo test --lib viiper_churn -- --ignored`.
+    #[test]
+    #[ignore]
+    fn viiper_churn() {
+        let bus = Viiper::connect().expect("VIIPER");
+        for kind in [PadKind::X360, PadKind::Ds4, PadKind::DualSense] {
+            let mut a = bus.plug_kind(0, kind, Box::new(|_, _| {})).expect("plug a");
+            let mut b = bus.plug_kind(1, kind, Box::new(|_, _| {})).expect("plug b");
+            let mut fails = 0;
+            for round in 0..3 {
+                for _ in 0..60 {
+                    if !a.update(&PadState { btn: A, ..Default::default() }) { fails += 1; }
+                    if !b.update(&PadState::default()) { fails += 1; }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                drop(a);
+                a = bus.plug_kind(0, kind, Box::new(|_, _| {})).expect("replug");
+                eprintln!("{kind:?} round {round}: {fails} failed updates");
+            }
+            assert_eq!(fails, 0, "{kind:?}");
+        }
+    }
+
+    /// Every pad gone for longer than VIIPER keeps an empty bus (5 s), then a new pad: it must
+    /// attach and take updates. `cargo test --lib viiper_bus_recovers -- --ignored`.
+    #[test]
+    #[ignore]
+    fn viiper_bus_recovers() {
+        let bus = Viiper::connect().expect("VIIPER");
+        for kind in [PadKind::X360, PadKind::DualSense] {
+            let mut t = bus.plug_kind(0, kind, Box::new(|_, _| {})).expect("plug");
+            for _ in 0..60 {
+                assert!(t.update(&PadState::default()), "{kind:?} first pad");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            drop(t);
+            std::thread::sleep(std::time::Duration::from_secs(7));
+            let mut t = bus.plug_kind(0, kind, Box::new(|_, _| {})).expect("plug again");
+            for _ in 0..60 {
+                assert!(t.update(&PadState { btn: A, ..Default::default() }), "{kind:?} after the bus was removed");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
     }
 
     /// Needs libVIIPER.dll beside the test binary and the usbip-win2 driver; skipped otherwise.
