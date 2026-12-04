@@ -133,6 +133,11 @@ impl Painter {
         if unsafe { SetWindowSubclass(native.raw() as _, Some(stream_window_proc), 1, 0) } == 0 {
             return Err(error(std::io::Error::last_os_error()));
         }
+        // A disabled child gets no input: Windows sends its mouse messages to the parent, so a click
+        // on the stream keeps Secpar active. (HTTRANSPARENT only reaches windows of this thread
+        // beneath it, and let clicks fall through to whatever window was behind Secpar, which then
+        // took the keyboard and kept the Windows key hook off.)
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(native.raw() as _, 0) };
         surface.set_outer_position(PhysicalPosition::new(0, 0));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -170,7 +175,6 @@ unsafe extern "system" fn stream_window_proc(
 ) -> isize {
     use windows_sys::Win32::UI::{Shell::DefSubclassProc, WindowsAndMessaging::*};
     match message {
-        WM_NCHITTEST => HTTRANSPARENT as isize,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
         WM_ERASEBKGND => 1,
         _ => unsafe { DefSubclassProc(window, message, wparam, lparam) },
