@@ -23,7 +23,7 @@ The Android app uses the same messages as for a Windows host (`docs/protocol.md`
 |---|---|---|
 | Preview | `thumb` | A 320 px wide JPEG of the monitor on the phone's computer list, every 5 s. |
 | Media | `media` | Now playing and play, pause, next and previous through MPRIS on the session bus. Volume and mute through `wpctl` (PipeWire), or `pactl` when `wpctl` is missing. |
-| Gamepad | `pad` | One virtual Xbox 360 controller per pad id 0 to 3 through `/dev/uinput`, with rumble sent back to the phone. |
+| Gamepad | `pad`, `pad.ds4`, `pad.dualsense` | One virtual controller per pad id 0 to 3, with rumble sent back: Xbox 360 through `/dev/uinput`, or DualShock 4 and DualSense through `/dev/uhid` (hid-playstation binds them). |
 | Files | `files`, `fsbrowse` | Send files to this computer, and browse and download from it. |
 
 ### Preview
@@ -52,7 +52,14 @@ Most distributions give `/dev/uinput` to root only. To allow the users in the `i
 KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"
 ```
 
-Run `sudo udevadm control --reload && sudo udevadm trigger /dev/uinput` to apply it without a restart. If the file is missing, run `sudo modprobe uinput`, and put `uinput` in `/etc/modules-load.d/uinput.conf` to load it at every boot. A distribution package for Secpar should ship the rule.
+Run `sudo udevadm control --reload && sudo udevadm trigger /dev/uinput` to apply it without a restart. If the file is missing, run `sudo modprobe uinput`, and put `uinput` in `/etc/modules-load.d/uinput.conf` to load it at every boot.
+
+The Arch package installs `/usr/lib/udev/rules.d/60-secpar-controllers.rules`, which gives the person signed in at the seat `/dev/uinput` and `/dev/uhid`, and loads `uhid` at boot. With an AppImage, add the same rule by hand for DualShock 4 and DualSense:
+
+```
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"
+```
 
 Each controller appears as "Microsoft X-Box 360 pad" (045e:028e), so SDL, Steam and Proton map it without setup. The d-pad is a hat, the triggers are `ABS_Z` and `ABS_RZ`, and the sticks follow the kernel Xbox driver (up is negative). The phone's pad stays plugged in for 5 s after it disconnects and is removed at once when the same phone reconnects.
 

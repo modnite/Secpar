@@ -29,6 +29,8 @@ pub mod stream;
 pub mod thumb;
 #[cfg(target_os = "linux")]
 pub mod uinput;
+#[cfg(target_os = "linux")]
+pub mod uhid;
 
 #[cfg(target_os = "linux")]
 pub fn now_us() -> u64 {

@@ -392,6 +392,10 @@ impl Handlers for Backend {
         // Checked on every connection, so fixing the permission needs no restart.
         if uinput::available() {
             caps.push("pad".into());
+            // DualShock 4 and DualSense through /dev/uhid (see uhid.rs).
+            if crate::uhid::available() {
+                caps.extend(["pad.ds4".to_string(), "pad.dualsense".to_string()]);
+            }
         }
         caps
     }

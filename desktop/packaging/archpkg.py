@@ -42,6 +42,12 @@ with tempfile.TemporaryDirectory(prefix="secpar-archpkg-") as temp:
     shutil.copy2(ROOT/"LICENSE.txt", work/"Secpar-GPL-3.0.txt")
     shutil.copy2(ROOT/"assets/icons/lucide/LICENSE", work/"Lucide-ISC.txt")
     (work/"com.secpar.desktop.desktop").write_text("[Desktop Entry]\nType=Application\nName=Secpar\nExec=secpar-desktop\nIcon=com.secpar.desktop\nStartupWMClass=secpar-desktop\nTerminal=false\nCategories=Network;RemoteAccess;\n")
+    # Virtual controllers: the person at the seat may create uinput (Xbox 360) and uhid (DualShock 4,
+    # DualSense) devices, and uhid loads at boot.
+    (work/"60-secpar-controllers.rules").write_text(
+        'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"\n'
+        'KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"\n')
+    (work/"secpar-uhid.conf").write_text("uhid\n")
     (work/"PKGBUILD").write_text(f"""pkgname=secpar
 pkgver={VERSION}
 pkgrel=1
@@ -58,6 +64,8 @@ package() {{
   install -Dm644 "$startdir/com.secpar.desktop.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/com.secpar.desktop.png"
   install -Dm644 "$startdir/Secpar-GPL-3.0.txt" "$pkgdir/usr/share/licenses/secpar/Secpar-GPL-3.0.txt"
   install -Dm644 "$startdir/Lucide-ISC.txt" "$pkgdir/usr/share/licenses/secpar/Lucide-ISC.txt"
+  install -Dm644 "$startdir/60-secpar-controllers.rules" "$pkgdir/usr/lib/udev/rules.d/60-secpar-controllers.rules"
+  install -Dm644 "$startdir/secpar-uhid.conf" "$pkgdir/usr/lib/modules-load.d/secpar-uhid.conf"
 }}
 """)
     env = dict(os.environ, PKGDEST=str(work/"out"), BUILDDIR=str(work/"build"), SRCDEST=str(work), PKGEXT=".pkg.tar.zst", HOME=str(work))

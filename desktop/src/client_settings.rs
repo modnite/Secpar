@@ -29,7 +29,7 @@ impl Default for Settings {
     fn default()->Self {Self{width:1280,height:720,fps:60,kbps:30000,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),active_decoder:None,note:String::new()}}
 }
 /// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
-pub(crate) const CONTROLLERS:[(&str,&str);4]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense"),("ns2pro","Switch 2 Pro")];
+pub(crate) const CONTROLLERS:[(&str,&str);3]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense")];
 fn controller_label(kind:&str)->&'static str {
     CONTROLLERS.iter().find(|(k,_)|*k==kind).map_or("Xbox 360",|(_,l)|l)
 }

@@ -110,7 +110,7 @@ class SettingsModel(private val kv: KeyValue) {
 
 /** Controller kinds a host may offer. Hosts that cannot create the chosen one use Xbox 360. */
 object PadKinds {
-    val ALL = listOf("x360" to "Xbox 360", "ds4" to "DualShock 4", "dualsense" to "DualSense", "ns2pro" to "Switch 2 Pro")
+    val ALL = listOf("x360" to "Xbox 360", "ds4" to "DualShock 4", "dualsense" to "DualSense")
     /** The saved choice, read when a connection comes online. */
     @Volatile var current = "x360"
     fun label(kind: String) = ALL.firstOrNull { it.first == kind }?.second ?: "Xbox 360"

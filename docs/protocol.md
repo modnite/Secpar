@@ -72,7 +72,7 @@ The host releases every key and button that is still held when a connection clos
 - `pad` also arrives inside PRS `INPUT` events (`docs/stream-protocol.md`) and drives the same controllers.
 - Without a working controller driver the host answers `pad` with `error{code:"unsupported", of:"pad"}`.
 - `{"t":"pad.off","id":0}` removes it immediately.
-- `{"t":"pad.kind","kind":"ds4"}` sets what the connection's next controllers appear as: `x360`, `ds4`, `dualsense` or `ns2pro`. A host lists the kinds it can create besides Xbox 360 as capabilities `pad.ds4`, `pad.dualsense` and `pad.ns2pro`; clients send `pad.kind` only for a listed kind. Controllers already plugged, including ones kept from an earlier connection, keep their kind. Windows hosts create all four; Linux hosts create Xbox 360 only for now.
+- `{"t":"pad.kind","kind":"ds4"}` sets what the connection's next controllers appear as: `x360`, `ds4` or `dualsense`. A host lists the kinds it can create besides Xbox 360 as capabilities `pad.ds4` and `pad.dualsense`; clients send `pad.kind` only for a listed kind. Controllers already plugged, including ones kept from an earlier connection, keep their kind. Windows hosts create all three; Linux hosts create the PlayStation kinds when they may use `/dev/uhid`. (`ns2pro` is still parsed but no host offers it.)
 - Host → client: `{"t":"rumble","id":0,"lo":0-255,"hi":0-255}`.
 - Which clients send `pad` from physical controllers, and what each host needs: `docs/gamepad.md`.
 

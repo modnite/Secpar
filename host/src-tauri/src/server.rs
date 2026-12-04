@@ -151,18 +151,36 @@ async fn watch_lock(agent: AgentHandle, ui: broadcast::Sender<Value>) {
     }
 }
 
-/// Starts the tray as the signed-in user once per sign-in when autostart is enabled.
+/// Keeps the tray running as the signed-in user while hosting runs and autostart is on. The tray
+/// holds `Local\SecparDesktop` while it runs (see desktop/src/instance.rs); when it is gone (closed by
+/// a crash, a killed process or an update) the tray starts again. Quitting from the tray stops the
+/// service too, so this never undoes a quit.
 async fn start_tray(store: Arc<Mutex<Store>>) {
-    let mut started = false;
+    let mut last_try: Option<std::time::Instant> = None;
     loop {
-        match win::session::user_token() {
-            None => started = false,
-            Some(token) if !started && store.lock().unwrap().config().autostart => {
-                started = win::session::spawn(*token, "secpar-desktop.exe", "--hidden", true).is_some();
+        if let Some(token) = win::session::user_token() {
+            let due = last_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+            if due && store.lock().unwrap().config().autostart && !tray_running() {
+                last_try = Some(std::time::Instant::now());
+                let _ = win::session::spawn(*token, "secpar-desktop.exe", "--hidden", true);
             }
-            Some(_) => {}
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+/// Whether the tray of the active session is running (its single-instance mutex exists).
+fn tray_running() -> bool {
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    // SAFETY: opens a named mutex by name only; the handle is closed at once.
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, windows::core::w!("Local\\SecparDesktop")) {
+            Ok(h) => {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 
