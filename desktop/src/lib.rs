@@ -851,6 +851,7 @@ impl App {
             }
             if remove || !self.stream_active() {
                 self.hook = None;
+                secpar_client::connlog::note("keys", "keys", "hook off", 0);
                 for m in self.input.keys_to_hook(false) {
                     self.send(Command::Input(m));
                 }
@@ -862,6 +863,7 @@ impl App {
             let wake = ctx.clone();
             let sink = Box::new(move |v| !matches!(tx.try_send(Command::Input(v)), Err(mpsc::error::TrySendError::Full(_))));
             self.hook = keyhook::KeyHook::install(native.raw(), self.client.escape, true, sink, move || wake.request_repaint());
+            secpar_client::connlog::note("keys", "keys", if self.hook.is_some() { "hook on" } else { "hook failed" }, 0);
             if self.hook.is_some() {
                 for m in self.input.keys_to_hook(true) {
                     self.send(Command::Input(m));

@@ -125,10 +125,20 @@ fn handle(message: u32, info: &KBDLLHOOKSTRUCT) -> bool {
     if !down && !matches!(message, WM_KEYUP | WM_SYSKEYUP) {
         return false;
     }
-    // Input injected by other software stays here: a laptop's Fn functions (brightness, airplane mode,
-    // settings) arrive as injected keys, as do on-screen keyboards and remote tools.
-    if info.flags & LLKHF_INJECTED != 0 || info.vkCode > 0xFF {
+    if info.vkCode > 0xFF {
         return false;
+    }
+    // Input injected by other software stays here: a laptop's Fn functions (brightness, airplane mode,
+    // settings) arrive as injected keys, as do on-screen keyboards and remote tools. The window path
+    // still sends injected typing to the host. The Windows key is the exception: some laptops' drivers
+    // (the T480's) re-inject every physical key, and Windows opens Start before any window sees an
+    // injected Win, so it goes to the host here. Keys a Secpar host on this computer injected for its
+    // own remote user are never taken.
+    if info.flags & LLKHF_INJECTED != 0 {
+        let win = matches!(info.vkCode as u16, crate::keys::VK_LWIN | crate::keys::VK_RWIN);
+        if !win || info.dwExtraInfo == pc_remote_host::input::INJECTED_BY_SECPAR {
+            return false;
+        }
     }
     // Never wait for the window thread: a held lock means pass the key through.
     let Ok(mut guard) = HOOK.try_lock() else { return false };
@@ -369,10 +379,15 @@ mod tests {
         assert!(handle(WM_SYSKEYUP, &info(0x09, 0xA0)));
         assert!(handle(WM_KEYDOWN, &info(0x5B, 1)), "Win swallowed");
         assert!(!handle(WM_KEYDOWN, &info(0x41, 0x10)), "injected input (a laptop's Fn functions) stays here");
+        let mut host_win = info(0x5B, 0x10);
+        host_win.dwExtraInfo = pc_remote_host::input::INJECTED_BY_SECPAR;
+        assert!(!handle(WM_KEYDOWN, &host_win), "a Win key this computer's Secpar host injected stays here");
+        assert!(handle(WM_KEYDOWN, &info(0x5C, 0x10)), "a Win key a laptop driver re-injected goes to the host");
+        assert!(handle(WM_KEYUP, &info(0x5C, 0x90)));
         assert!(!handle(WM_KEYDOWN, &info(0xAF, 0)), "volume stays local");
         assert!(!handle(WM_KEYDOWN, &info(0x100, 0)));
         assert!(!handle(WM_CHAR, &info(0x41, 0)));
-        assert_eq!(pairs(&log), vec![(0xA4, true), (0x09, true), (0x09, false), (0x5B, true)]);
+        assert_eq!(pairs(&log), vec![(0xA4, true), (0x09, true), (0x09, false), (0x5B, true), (0x5C, true), (0x5C, false)]);
 
         heartbeat();
         drop(hook);
@@ -382,5 +397,46 @@ mod tests {
         let sent = pairs(&log);
         assert!(sent.contains(&(0xA4, false)) && sent.contains(&(0x5B, false)));
         assert!(!handle(WM_KEYDOWN, &info(0x41, 0)), "no hook, no swallowing");
+    }
+
+    /// End to end through Windows: a Win key injected like a laptop driver's re-injected key goes
+    /// through the real low-level hook to the host and never reaches this computer's shell.
+    /// Touches the real desktop (if it fails, the local Start menu opens): run it on its own with
+    /// `cargo test --lib injected_win -- --ignored`.
+    #[test]
+    #[ignore]
+    fn injected_win_reaches_the_host_through_the_real_hook() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
+        let log: Log = Arc::default();
+        let sink_log = log.clone();
+        let hook = KeyHook::install_with(7, EscapeKeys::default(), true, Box::new(move |v| {
+            sink_log.lock().unwrap().push(v);
+            true
+        }), || {}, |_| true)
+        .expect("hook installs");
+        let key = |vk: u16, flags: u32| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0x5B, dwFlags: flags | KEYEVENTF_EXTENDEDKEY, time: 0, dwExtraInfo: 0 } },
+        };
+        let inputs = [key(0x5B, 0), key(0x5B, KEYEVENTF_KEYUP)];
+        // SAFETY: two initialised keyboard inputs of the size passed.
+        let sent = unsafe { SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+        assert_eq!(sent, 2);
+        // The hook runs on this thread, inside its message loop.
+        let end = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < end {
+            heartbeat();
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            // SAFETY: pumps this thread's queue so Windows can call the hook.
+            while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                unsafe { TranslateMessage(&msg); DispatchMessageW(&msg) };
+            }
+            if let Some(active) = HOOK.lock().unwrap().as_mut() { active.flush(); }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(hook);
+        let pairs = pairs(&log);
+        assert!(pairs.starts_with(&[(0x5B, true), (0x5B, false)]), "the host got Win down and up: {pairs:?}");
     }
 }

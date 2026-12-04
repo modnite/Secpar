@@ -1,6 +1,6 @@
 [package]
 name = "secpar-host"
-version = "4.2.0-r43"
+version = "4.2.0-r44"
 description = "Secpar Host"
 edition = "2021"
 license = "GPL-3.0"
