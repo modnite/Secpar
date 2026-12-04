@@ -112,7 +112,7 @@ fn supervise() {
                 if let Some((c, _)) = server.take() {
                     c.kill();
                 }
-                server = session::system_token_for(s).and_then(|t| session::spawn(*t, "--server", false)).map(|c| (c, s));
+                server = session::system_token_for(s).and_then(|t| session::spawn(*t, "secpar-host-worker.exe", "--server", false)).map(|c| (c, s));
                 if let (Some(j), Some((c, _))) = (&job, &server) {
                     c.join(j);
                 }

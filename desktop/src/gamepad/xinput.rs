@@ -34,6 +34,7 @@ const ERROR_SUCCESS: u32 = 0;
 
 pub struct XInput {
     get: GetState,
+    get_with_guide: Option<GetState>,
     set: SetState,
     /// Last poll of each user index that had nothing plugged in. Asking an empty slot is slow on
     /// some systems, so empty slots are only looked at once a second.
@@ -60,9 +61,10 @@ impl XInput {
                 let ex = GetProcAddress(module, 100usize as *const u8);
                 let plain = GetProcAddress(module, b"XInputGetState\0".as_ptr());
                 let set = GetProcAddress(module, b"XInputSetState\0".as_ptr());
-                if let (Some(get), Some(set)) = (ex.or(plain), set) {
+                if let (Some(get), Some(set)) = (plain, set) {
                     return Some(XInput {
                         get: std::mem::transmute::<_, GetState>(get),
+                        get_with_guide: ex.map(|get| std::mem::transmute::<_, GetState>(get)),
                         set: std::mem::transmute::<_, SetState>(set),
                         empty_since: [None; MAX_PADS],
                         present: [false; MAX_PADS],
@@ -91,8 +93,11 @@ impl Source for XInput {
             }
             let mut raw = XState::default();
             // SAFETY: `raw` is a valid XINPUT_STATE.
-            let result = unsafe { (self.get)(user as u32, &mut raw) };
-            if result == ERROR_SUCCESS {
+            let connected = unsafe {
+                self.get_with_guide.is_some_and(|get| get(user as u32, &mut raw) == ERROR_SUCCESS)
+                    || (self.get)(user as u32, &mut raw) == ERROR_SUCCESS
+            };
+            if connected {
                 self.present[user] = true;
                 self.empty_since[user] = None;
                 self.last[user] = convert(&raw);

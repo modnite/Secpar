@@ -1,11 +1,12 @@
 //! BGRA desktop → NV12 (BT.709, limited range) with scaling, on the GPU's video processor.
 
+use std::sync::{Arc, Weak};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// Output textures in flight: the async encoder may still read one while the next is written.
-const RING: usize = 3;
+const ASYNC_OUTPUTS: usize = 3;
 
 /// Holds the device's immediate-context lock. One conversion is a sequence of state calls and a
 /// draw. Every stream shares one device and one immediate context, and the multithread
@@ -59,7 +60,7 @@ pub struct Convert {
     next: usize,
     input: Option<(usize, ID3D11VideoProcessorInputView)>,
     /// Per-encoder imports of immutable, leased capture textures.
-    imports: Vec<(usize, ID3D11Texture2D)>,
+    imports: Vec<(Weak<super::capture::FrameTexture>, ID3D11Texture2D)>,
 }
 
 impl Convert {
@@ -69,7 +70,11 @@ impl Convert {
 
     /// `packed`: 4:4:4 in a frame twice `output`'s height (convert_ps). It needs the shader
     /// passes; the video processor cannot pack, so there is no fallback for it.
-    pub fn with_chroma(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, (iw, ih): (u32, u32), (ow, oh): (u32, u32), packed: bool) -> windows::core::Result<Convert> {
+    pub fn with_chroma(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, input: (u32, u32), output: (u32, u32), packed: bool) -> windows::core::Result<Convert> {
+        Self::for_stream(dev, ctx, input, output, packed, true)
+    }
+
+    pub fn for_stream(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, (iw, ih): (u32, u32), (ow, oh): (u32, u32), packed: bool, asynchronous_input: bool) -> windows::core::Result<Convert> {
         // SAFETY: D3D11 video calls on live objects with initialised descriptors.
         unsafe {
             let vdev: ID3D11VideoDevice = dev.cast()?;
@@ -103,8 +108,9 @@ impl Convert {
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
-            let mut out = Vec::with_capacity(RING);
-            for _ in 0..RING {
+            let outputs = if asynchronous_input { ASYNC_OUTPUTS } else { 1 };
+            let mut out = Vec::with_capacity(outputs);
+            for _ in 0..outputs {
                 let mut t = None;
                 dev.CreateTexture2D(&desc, None, Some(&mut t))?;
                 let t = t.expect("texture");
@@ -124,10 +130,13 @@ impl Convert {
         }
     }
 
-    pub fn convert_frame(&mut self, src: &super::capture::FrameTexture) -> windows::core::Result<ID3D11Texture2D> {
+    pub fn convert_frame(&mut self, src: &Arc<super::capture::FrameTexture>) -> windows::core::Result<ID3D11Texture2D> {
         let Some(handle) = src.shared_handle() else { return self.convert(&src.0) };
-        let key = src.0.as_raw() as usize;
-        let texture = match self.imports.iter().find(|(id, _)| *id == key) {
+        // Capture can retire spare textures while the stream is still open.
+        // Drop their imports too, and identify live entries by the Arc allocation.
+        self.imports.retain(|(source, _)| source.strong_count() != 0);
+        let key = Arc::downgrade(src);
+        let texture = match self.imports.iter().find(|(source, _)| source.ptr_eq(&key)) {
             Some((_, texture)) => texture.clone(),
             None => {
                 let device: ID3D11Device1 = self.dev.cast()?;
@@ -151,7 +160,7 @@ impl Convert {
         if let Some(ps) = self.ps.as_mut() {
             let idx = self.next;
             if ps.run(&self.dev, src, idx).is_ok() {
-                self.next = (idx + 1) % RING;
+                self.next = (idx + 1) % self.out.len();
                 return Ok(self.out[idx].0.clone());
             }
             if ps.packed() {
@@ -169,7 +178,7 @@ impl Convert {
                 self.input = Some((key, v.expect("view")));
             }
             let (tex, view) = &self.out[self.next];
-            self.next = (self.next + 1) % RING;
+            self.next = (self.next + 1) % self.out.len();
             let stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: std::mem::ManuallyDrop::new(Some(self.input.as_ref().expect("set").1.clone())),

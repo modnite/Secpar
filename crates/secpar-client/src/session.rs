@@ -508,7 +508,7 @@ pub async fn run(
                         events.emit(Event::StreamInfo {
                             width:v["w"].as_u64().unwrap_or(options.width as u64).clamp(1,8192) as u32,
                             height:v["h"].as_u64().unwrap_or(options.height as u64).clamp(1,8192) as u32,
-                            fps:v["fps"].as_u64().unwrap_or(options.fps as u64).clamp(1,240) as u32,
+                            fps:v["fps"].as_u64().unwrap_or(options.fps as u64).clamp(1, 120) as u32,
                         })?;
                         let id=v["session"].as_u64().and_then(|v|u32::try_from(v).ok()).ok_or("Invalid stream session")?;
                         if session_id!=Some(id){

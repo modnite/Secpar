@@ -102,7 +102,23 @@ class PhysicalPads(private val send: (Msg) -> Unit, private val firstId: Int = 0
         send(Msg.PadOff(i + firstId))
     }
 
-    /** Focus lost or the screen closed: nothing stays held on the host. */
+    /** Release buttons and axes while retaining the controller's position on the host. */
+    fun neutralize() {
+        slots.forEachIndexed { i, s ->
+            if (s != null) {
+                s.keys = 0
+                s.l2 = false
+                s.r2 = false
+                s.axes = PadAxes()
+                s.last = PadState()
+                s.lastAt = Long.MIN_VALUE / 2
+                s.quick = 2
+                send(PadState().toMsg(i + firstId))
+            }
+        }
+    }
+
+    /** End forwarding on a control screen whose connection stays open. */
     fun releaseAll() {
         slots.forEachIndexed { i, s ->
             if (s != null) { slots[i] = null; send(Msg.PadOff(i + firstId)) }

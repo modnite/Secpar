@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 /// Enforce the host's advertised resolution/frame-rate ceiling for every client.
 pub fn quality_limit(profile: &str, w:u32, h:u32, fps:u32)->(u32,u32,u32) {
-    let (mw,mh,mfps)=match profile {"battery"=>(1280,720,60),"smooth"=>(1920,1080,60),"sharp"=>(2560,1440,60),"2160p60"=>(3840,2160,60),_=>(0,0,0)};
+    let (mw,mh,mfps)=match profile {"battery"=>(1280,720,60),"smooth"=>(1920,1080,120),"sharp"=>(2560,1440,120),"2160p60"=>(3840,2160,120),_=>(0,0,0)};
     if mw==0 {return (w,h,fps)}
     (if w==0 {mw}else{w.min(mw)},if h==0 {mh}else{h.min(mh)},fps.min(mfps))
 }
@@ -241,10 +241,8 @@ fn encoded_packets(id:u32,e:&super::encode::Encoded,codec:Codec,fec:usize)->Vec<
     packets
 }
 
-fn idle_repeat_due(since_real: Duration, since_send: Duration, interval: Duration) -> bool {
-    // Allow half a frame of timer jitter around the two-slot idle cadence.
-    // Comparing to exactly two intervals can skip that slot and produce 20 Hz.
-    since_real <= Duration::from_millis(500) || since_send >= interval + interval / 2
+fn idle_repeat_due(since_send: Duration, recovery_requested: bool) -> bool {
+    recovery_requested || since_send >= Duration::from_millis(500)
 }
 
 /// Near-equal display rates are matched (e.g. 59.94 rather than 60) so a
@@ -449,7 +447,7 @@ impl Video {
             (dev, ctx)
         } else { (capture_dev, capture_ctx) };
         let base=fit(cap.size().unwrap_or((1,1)),(p.w,p.h));
-        let fps=p.fps.clamp(1,240);
+        let fps=p.fps.clamp(1, 120);
         let mut failure="No supported client codec".to_string();
         let mut encoder=None;
         // 4:4:4 first when asked for; an encoder that refuses the taller frame falls back to 4:2:0.
@@ -505,7 +503,8 @@ impl Video {
     }
 
     fn converter(&self, input: (u32, u32)) -> Option<Convert> {
-        Convert::with_chroma(&self.dev, &self.ctx, input, self.picture(), self.packed).ok()
+        Convert::for_stream(&self.dev, &self.ctx, input, self.picture(), self.packed,
+            self.enc.retains_conversion_input()).ok()
     }
 
     fn info(&self) -> GroupInfo {
@@ -553,8 +552,8 @@ impl Video {
         let mut next_due = Instant::now();
         let mut started = false;
         let mut source_clock = false;
-        let mut last_real = Instant::now() - interval * 2;
         let mut last_send = Instant::now() - interval * 2;
+        let mut sweep_remaining = 0u32;
         // Encoded units wait here for their send slot. Encoding never runs at the deadline.
         let mut prepared: std::collections::VecDeque<super::encode::Encoded> = std::collections::VecDeque::new();
         let mut prepared_packets: Option<Arc<Vec<(Header,Vec<u8>)>>> = None;
@@ -798,6 +797,8 @@ impl Video {
                         let (join, asked) = take_key(&members, &mut key_all);
                         // A loss heals with a refresh sweep where the encoder can start one.
                         let force = join || (asked && !self.enc.recover());
+                        if force { sweep_remaining = 0; }
+                        else if asked { sweep_remaining = (self.fps / 2).max(10); }
                         if force && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_encode repeat=false");}
                         let t0 = Instant::now();
                         let encoded = self.enc.encode(&nv12, cap_us, force);
@@ -832,8 +833,7 @@ impl Video {
                 std::thread::sleep((first_due - now).min(Duration::from_millis(1)));
                 continue;
             }
-            // Due: one encoded picture. A screen still for half a second repeats at half rate,
-            // so an idle desktop does not spend a full band on identical pictures.
+            // Due: send a fresh picture, or a keepalive when the last picture is still on screen.
             secpar_stream::timing::mark(secpar_stream::timing::Stage::Selected);
             let frame_due=next_due;
             next_due += interval;
@@ -843,7 +843,9 @@ impl Video {
             }
             let encode_now = prepared.is_empty();
             let repeat = encode_now && !pending;
-            if repeat && !idle_repeat_due(last_real.elapsed(), last_send.elapsed(), interval) {
+            if repeat && !idle_repeat_due(last_send.elapsed(), key_all || members.iter().any(|m| {
+                m.sh.idr.load(Ordering::Relaxed) || m.sh.sweep.load(Ordering::Relaxed)
+            })) {
                 continue;
             }
             if encode_now {
@@ -856,8 +858,10 @@ impl Video {
                 secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Convert, timing);
                 let timing = secpar_stream::timing::begin();
                 let (join, asked) = take_key(&members, &mut key_all);
-                        // A loss heals with a refresh sweep where the encoder can start one.
-                        let force = join || (asked && !self.enc.recover());
+                // A sweep needs a run of frames. Finish recovery in one frame on a still screen.
+                let force = join || (repeat && (asked || sweep_remaining > 0)) || (asked && !self.enc.recover());
+                if force { sweep_remaining = 0; }
+                else if asked { sweep_remaining = (self.fps / 2).max(10); }
                 if force && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_encode repeat=true");}
                 let stamp = if pending { cap_us } else { now_us() };
                 let t0 = Instant::now();
@@ -890,11 +894,11 @@ impl Video {
             }
             st.sent += 1;
             st.repeats += repeat as u32;
+            sweep_remaining = sweep_remaining.saturating_sub(1);
             secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Send,timing);
             secpar_stream::timing::mark(secpar_stream::timing::Stage::Sent);
             last_send = Instant::now();
             if !repeat {
-                last_real = last_send;
                 let age = now_us().saturating_sub(e.capture_us);
                 if secpar_stream::timing::enabled() {
                     lats.push(age);
@@ -1222,6 +1226,8 @@ impl StreamSession {
             std::thread::spawn(move || {
                 let _com = Com::init();
                 let _prio = Realtime::enter();
+                static GPU_PRIORITY: std::sync::Once = std::sync::Once::new();
+                GPU_PRIORITY.call_once(|| crate::log::line(&crate::win::gpu_priority::raise()));
                 match Video::open(&vp, kbps) {
                     Ok(v) => {
                         let _ = tx.send(Ok(v.info()));

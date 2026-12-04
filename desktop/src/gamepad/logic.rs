@@ -177,17 +177,6 @@ impl Hub {
         out
     }
 
-    /// Focus lost or the stream ended: every pad goes away so no input stays held on the host.
-    pub fn release_all(&mut self) -> Vec<Out> {
-        let mut out = Vec::new();
-        for (id, slot) in self.slots.iter_mut().enumerate() {
-            if slot.take().is_some() {
-                out.push(Out::Off(id as u8));
-            }
-        }
-        out
-    }
-
     pub fn key_of(&self, id: u8) -> Option<u64> {
         self.slots.get(id as usize)?.as_ref().map(|(k, _)| *k)
     }
@@ -200,9 +189,12 @@ impl Hub {
 /// Merges a new message into a pending list so a stalled UI never builds a backlog: a newer
 /// state for a pad replaces an older one that was not sent yet.
 pub fn coalesce(pending: &mut Vec<Out>, new: Out) {
-    if let Out::State(id, _) = new {
+    if let Out::State(id, next) = new {
         if let Some(i) = pending.iter().rposition(|o| o.id() == id) {
-            if matches!(pending[i], Out::State(..)) {
+            if matches!(pending[i], Out::State(_, last) if
+                last.btn == next.btn && (last.lt == 0) == (next.lt == 0)
+                    && (last.rt == 0) == (next.rt == 0))
+            {
                 pending[i] = new;
                 return;
             }
@@ -335,25 +327,31 @@ mod tests {
     }
 
     #[test]
-    fn release_all_sends_off_once() {
+    fn neutralize_keeps_the_pad_until_it_is_unplugged() {
         let mut hub = Hub::default();
-        hub.update(&[(1, s(A)), (2, s(B))], t(0));
-        assert_eq!(hub.release_all(), vec![Out::Off(0), Out::Off(1)]);
-        assert!(hub.release_all().is_empty());
-        // plugged back in later: sent again from scratch
-        assert_eq!(hub.update(&[(1, s(A))], t(10)), vec![Out::State(0, s(A))]);
+        let now = Instant::now();
+        let pressed = State { btn: 0x1000, ..State::default() };
+        let neutral = State::default();
+        assert_eq!(hub.update(&[(7, pressed)], now), [Out::State(0, pressed)]);
+        assert_eq!(hub.update(&[(7, neutral)], now), [Out::State(0, neutral)]);
+        assert_eq!(hub.update(&[(7, pressed)], now), [Out::State(0, pressed)]);
+        assert_eq!(hub.update(&[], now), [Out::Off(0)]);
+        assert_eq!(hub.update(&[(8, neutral)], now), [Out::State(0, neutral)]);
     }
 
     #[test]
-    fn coalesce_keeps_only_the_newest_state_per_pad() {
+    fn coalesce_keeps_button_edges_and_replaces_analog_motion() {
         let mut p = Vec::new();
         coalesce(&mut p, Out::State(0, s(A)));
         coalesce(&mut p, Out::State(1, s(B)));
         coalesce(&mut p, Out::State(0, s(X)));
-        assert_eq!(p, vec![Out::State(0, s(X)), Out::State(1, s(B))]);
+        let moved = State { lx: 2000, ..s(X) };
+        coalesce(&mut p, Out::State(0, moved));
+        coalesce(&mut p, Out::State(0, s(0)));
+        assert_eq!(p, vec![Out::State(0, s(A)), Out::State(1, s(B)), Out::State(0, moved), Out::State(0, s(0))]);
         coalesce(&mut p, Out::Off(0));
         coalesce(&mut p, Out::State(0, s(Y)));
-        assert_eq!(p, vec![Out::State(0, s(X)), Out::State(1, s(B)), Out::Off(0), Out::State(0, s(Y))]);
+        assert!(p.ends_with(&[Out::State(0, s(0)), Out::Off(0), Out::State(0, s(Y))]));
     }
 
     #[test]

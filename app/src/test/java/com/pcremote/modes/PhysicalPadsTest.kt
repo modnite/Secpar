@@ -119,6 +119,23 @@ class PhysicalPadsTest {
         assertEquals(Msg.PadOff(1), sent.last())
     }
 
+    @Test fun `focus loss neutralizes input and keeps the pad until unplug`() {
+        val p = pads()
+        p.key(10, KeyEvent.KEYCODE_BUTTON_A, true)
+        p.axes(10, PadAxes(lx = 1f, rt = 1f))
+        p.flush(100)
+        sent.clear()
+
+        p.neutralize()
+        assertEquals(listOf(PadState().toMsg(0)), sent)
+        assertEquals(0, p.idOf(10))
+        p.key(10, KeyEvent.KEYCODE_BUTTON_A, true)
+        p.flush(150)
+        assertEquals(0x1000, (sent.last() as Msg.Pad).btn)
+        p.removed(10)
+        assertEquals(Msg.PadOff(0), sent.last())
+    }
+
     @Test fun `release all sends pad off for every controller once`() {
         val p = pads()
         p.key(1, KeyEvent.KEYCODE_BUTTON_A, true)

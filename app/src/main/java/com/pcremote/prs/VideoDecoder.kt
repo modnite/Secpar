@@ -87,6 +87,8 @@ class VideoDecoder(
 
     fun release() {
         dead = true
+        onPace = null
+        onRendered = null
         displayHandler.post {
             choreographer?.removeFrameCallback(renderFrame)
             pictures.clear().forEach { picture -> runCatching { mc?.releaseOutputBuffer(picture.index, false) } }

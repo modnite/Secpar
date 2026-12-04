@@ -49,6 +49,7 @@ class PrsPipeline(
     @Volatile private var packed: com.pcremote.prs.PackedRenderer? = null
     private val receiver: Receiver
     @Volatile private var closed = false
+    private var relayWorker: Thread? = null
 
     init {
         val direct = agentHost.takeIf { it != RELAY_HOST }?.let { StunMsg.parseHostPort("$it:${ready.port}") }
@@ -71,18 +72,23 @@ class PrsPipeline(
             runCatching { audio.prepare() }.onFailure { Log.w(TAG, "Audio preparation failed", it) }
             if (!closed) receiver.run()
         }
-        if (relay != null || guestTurn != null) thread(name = "pcr-turn-start") {
-            Thread.sleep(2_500)
-            // Direct already: with a host that answers test probes, open the relay later anyway so
-            // the two paths can be timed, without telling the host (the stream stays direct).
-            val forTest = sock.confirmed()
-            if (forTest) {
-                if (!pathProbe) return@thread
-                Thread.sleep(5_500)
-                if (closed || sock.viaRelay) return@thread
+        if (relay != null || guestTurn != null) relayWorker = thread(name = "pcr-turn-start") {
+            val forTest: Boolean
+            try {
+                Thread.sleep(2_500)
+                // A host that answers path-test probes can time both paths while streaming direct.
+                forTest = sock.confirmed()
+                if (forTest) {
+                    if (!pathProbe) return@thread
+                    Thread.sleep(5_500)
+                    if (closed || sock.viaRelay) return@thread
+                }
+            } catch (_: InterruptedException) {
+                return@thread
             }
             if (closed) return@thread
             val t = guestTurn ?: relay?.let { TurnCreds.fetch(it) } ?: run { Log.i(TAG, "no direct path and no TURN relay configured"); return@thread }
+            if (closed) return@thread
             val server = runCatching { InetSocketAddress(t.host, t.port) }.getOrNull()
             // UDP first; networks that block it (many offices) still allow TLS on 443.
             val relayed = server?.let { sock.useTurn(it, t.user, t.pass) }
@@ -167,8 +173,13 @@ class PrsPipeline(
 
     override fun close() {
         closed = true
+        relayWorker?.interrupt()
+        relayWorker = null
         decoder.release()
-        packed?.release()
+        rateDecoder = null
+        val renderer = packed
+        packed = null
+        renderer?.release()
         audio.release()
         thread(name = "pcr-rx-stop") { receiver.stop() }
     }

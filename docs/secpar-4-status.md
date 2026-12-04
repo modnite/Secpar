@@ -313,6 +313,8 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   ignore the body and send a key frame). FFmpeg encoders (QSV, AMF, FFmpeg NVENC) and HEVC no
   longer refresh at all and recover with key frames. Verified on NIGG10: a decode started mid
   stream heals to the identical picture after the requested sweep.
+- r38 confirmed by the owner (2026-11-29): no pulsing on the LAN (T480 from NIGG10). Send logs from
+  both: 0 frames lost, 0 key frame and resend requests; NVENC 3-6 ms a frame.
 - NIGG10's machine PATH holds `C:\Program Files\WSL"` (a stray quote): Gradle's unit-test JVM
   fails to start ("Could not find or load main class Files\MPV"). Run the tests with that entry
   removed from the process PATH.
@@ -341,3 +343,10 @@ On 2026-11-21 the Cloudflare account ran out of the free plan's 100,000 Worker r
   requests a day each); the service holds `GET /v1/host/owner-pairings?wait=25` until a device asks.
   Apps whose live channel is connected poll only every 10 minutes. Old hosts and an old service
   still work with either side.
+
+## NIGG10 CPU idle window confirmation (2026-12-03)
+
+The owner confirmed zero idle GPU activity with the staged Windows
+build and reported about 14% GPU activity while hosting 1080p.
+Dedicated VRAM and per-engine utilization are separate measurements.
+See delivery-status.md for the system GPU sample and installer checks.

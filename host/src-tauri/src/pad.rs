@@ -133,20 +133,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn reconnect_releases_lingering_before_new_plug() {
+    async fn reconnect_keeps_the_existing_target_while_others_play() {
         let log = Arc::new(Log::default());
         let lingering = Lingering::default();
         let bus: Arc<dyn Bus> = Arc::new(FakeBus(log.clone()));
-        let mut p1 = Pads::new(bus.clone(), Box::new(|_, _, _| {})).for_device("phone", lingering.clone());
-        p1.pad(0, &st(1)).unwrap();
-        p1.linger(Duration::from_secs(5));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        // the same phone reconnects: its old controller goes away at once, so a game never sees two
-        let mut p2 = Pads::new(bus, Box::new(|_, _, _| {})).for_device("phone", lingering.clone());
-        assert!(log.0.lock().unwrap().contains(&"unplug 0".to_string()));
-        p2.pad(0, &st(1)).unwrap();
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        assert_eq!(log.0.lock().unwrap().iter().filter(|l| *l == "unplug 0").count(), 1);
+        let device = |id| Pads::new(bus.clone(), Box::new(|_, _, _| {}))
+            .for_device(id, lingering.clone());
+        let mut first = device("first");
+        let mut second = device("second");
+        let mut third = device("third");
+        first.pad(0, &st(1)).unwrap();
+        second.pad(0, &st(2)).unwrap();
+        third.pad(0, &st(4)).unwrap();
+        first.linger(Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let mut returned = device("first");
+        let _preview = device("first");
+        returned.pad(0, &st(8)).unwrap();
+        first.pad(0, &st(16)).unwrap();
+        first.off(0);
+        assert_eq!(*log.0.lock().unwrap(), [
+            "plug 0", "update 0 1", "plug 0", "update 0 2", "plug 0", "update 0 4",
+            "update 0 0", "update 0 0", "update 0 8",
+        ]);
+
+        returned.linger(Duration::from_secs(5));
+        second.linger(Duration::from_secs(5));
+        third.linger(Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(log.0.lock().unwrap().iter().filter(|l| *l == "unplug 0").count(), 3);
     }
 
     #[test]

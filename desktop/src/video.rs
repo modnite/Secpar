@@ -27,7 +27,6 @@ impl Preference {
     fn wants_hardware(self)->bool {self!=Self::Software}
 }
 static FACTORY: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
-static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn detected_factory() -> Option<&'static str> {
     *FACTORY.get_or_init(|| {
         #[cfg(target_os="linux")] { linux::probe() }
@@ -44,13 +43,9 @@ fn probe_windows()->Option<&'static str> {
     let packet=Encoder::new().ok()?.encode(&yuv).ok()?.to_vec();
     dxva::probe(Codec::H264,&packet).then_some("d3d11")
 }
-/// None means still checking; Some(false) means no working hardware decoder.
-pub fn hardware_available(ctx:&Context) -> Option<bool> {
-    if let Some(value)=FACTORY.get() { return Some(value.is_some()); }
-    if !PROBING.swap(true,std::sync::atomic::Ordering::Relaxed) {
-        let ctx=ctx.clone(); std::thread::spawn(move|| {detected_factory();ctx.request_repaint();});
-    }
-    None
+/// Read the last result without opening a decoder. The first stream verifies the hardware.
+pub fn hardware_available() -> Option<bool> {
+    FACTORY.get().map(Option::is_some)
 }
 enum Backend {
     Software(Decoder),
@@ -63,6 +58,9 @@ enum Backend {
 /// is unusable (GPU removed, MFT fell back to system memory), so switch to software.
 #[derive(Debug,PartialEq)]
 enum DecodeError { Invalid, Dimensions, Device, Backpressure }
+
+#[derive(Clone, Copy, PartialEq)]
+enum AsyncFault { Device, Slow }
 /// Hardware decoding gives way to software only when it is slow for most of two seconds. Three slow
 /// frames in a row used to be enough: a laptop's GPU clocking up under the first large keyframes
 /// tripped it, and software then managed a fraction of the frames (6 to 14 of 60 on a ThinkPad T480).
@@ -109,6 +107,13 @@ impl Backend {
         #[cfg(target_os="linux")]
         if let Self::Hardware(hardware)=self {return hardware.take_progress();}
         false
+    }
+    fn async_fault(&self) -> Option<AsyncFault> {
+        #[cfg(target_os="linux")]
+        if let Self::Hardware(hardware) = self {
+            return hardware.async_fault();
+        }
+        None
     }
     fn reset_hardware(&mut self)->Result<(),()> {
         #[cfg(target_os="linux")]
@@ -256,6 +261,7 @@ impl Worker {
             if let Backend::Hardware(hardware)=&mut decoder {
                 let output=shared.clone();
                 let wake=ctx.clone();
+                let worker = shared.clone();
                 hardware.enable_async_output(move |generation,image| {
                     let mut state=output.0.lock().unwrap();
                     if !state.stopped && state.generation==generation {
@@ -267,6 +273,9 @@ impl Worker {
                         drop(state);
                         wake.request_repaint();
                     }
+                }, move || {
+                    let _state = worker.0.lock().unwrap();
+                    worker.1.notify_one();
                 });
             }
             {
@@ -284,27 +293,39 @@ impl Worker {
             // Until the decoder produced a picture it can only start on parameter sets.
             let mut started=false;
             loop {
-                let (frame, generation, rate) = {
+                let (frame, fault, generation, rate) = {
                     let state = lock.lock().unwrap();
-                    let mut state = ready.wait_while(state, |s| s.queue.is_empty() && !s.stopped).unwrap();
+                    let mut state = ready.wait_while(state, |s| {
+                        s.queue.is_empty() && !s.stopped && decoder.async_fault().is_none()
+                    }).unwrap();
                     if state.stopped { break; }
-                    (state.queue.pop_front().unwrap(), state.generation, state.fps)
+                    let fault = decoder.async_fault();
+                    let frame = if fault.is_none() { state.queue.pop_front() } else { None };
+                    (frame, fault, state.generation, state.fps)
                 };
                 if decoder.take_progress() {bad_run=0;}
-                budget.set_rate(rate);
-                let began=Instant::now();
-                let timing=secpar_stream::timing::begin();
-                let codec=frame.header.codec;
-                let mut decoded = if cfg!(windows) && decoder.is_hardware() && !started && !nal::has_parameter_sets(codec,&frame.data) {
-                    Err(DecodeError::Invalid)
-                } else {decoder.decode(&frame.data,codec,frame.header.capture_us,rate,generation)};
-                secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Decode,timing);
+                let codec = frame.as_ref().map_or(Codec::H264, |f| f.header.codec);
+                let mut decoded = if let Some(fault) = fault {
+                    slow_fallback = fault == AsyncFault::Slow;
+                    Err(DecodeError::Device)
+                } else {
+                    let Some(frame) = frame else { continue };
+                    budget.set_rate(rate);
+                    let began = Instant::now();
+                    let timing = secpar_stream::timing::begin();
+                    let mut result = if cfg!(windows) && decoder.is_hardware() && !started && !nal::has_parameter_sets(codec,&frame.data) {
+                        Err(DecodeError::Invalid)
+                    } else {
+                        decoder.decode(&frame.data,codec,frame.header.capture_us,rate,generation)
+                    };
+                    secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Decode,timing);
+                    if cfg!(windows) && decoder.is_hardware() && budget.exceeded(began.elapsed()) {
+                        slow_fallback = true;
+                        result = Err(DecodeError::Device);
+                    }
+                    result
+                };
                 if matches!(decoded,Ok(Some(_))) {secpar_stream::timing::mark(secpar_stream::timing::Stage::Decoded);}
-                if decoder.is_hardware() && budget.exceeded(began.elapsed()) {
-                    // A small capability sample proves compatibility, not real
-                    // stream throughput. Include native decode and GPU readback.
-                    slow_fallback=true;decoded=Err(DecodeError::Device);
-                }
                 if !cfg!(target_os="linux") && decoder.is_hardware() && matches!(decoded,Ok(None)) {
                     missing_output += 1;
                     if missing_output >= 4 { missing_output=0;decoded=Err(DecodeError::Invalid); }

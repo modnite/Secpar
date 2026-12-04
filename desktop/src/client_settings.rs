@@ -77,16 +77,16 @@ impl Settings {
             design::row(ui,"Bitrate",|ui| {
                 egui::ComboBox::from_id_salt("client-bitrate").width(width).selected_text(format!("{} Mbps",self.kbps/1000)).show_ui(ui,|ui| {for kbps in [5000,10000,20000,30000,50000,80000] {ui.selectable_value(&mut self.kbps,kbps,format!("{} Mbps",kbps/1000));}});
             });
-            let hardware=video::hardware_available(ui.ctx());
+            let hardware=video::hardware_available();
             design::row(ui,"Decoder",|ui| {
                 egui::ComboBox::from_id_salt("client-decoder").width(width).selected_text(self.decoder.label()).show_ui(ui,|ui| {
                     ui.selectable_value(&mut self.decoder,video::Preference::Automatic,video::Preference::Automatic.label());
-                    if hardware==Some(true) {ui.selectable_value(&mut self.decoder,video::Preference::HARDWARE,video::Preference::HARDWARE.label());}
+                    if hardware!=Some(false) {ui.selectable_value(&mut self.decoder,video::Preference::HARDWARE,video::Preference::HARDWARE.label());}
                     ui.selectable_value(&mut self.decoder,video::Preference::Software,video::Preference::Software.label());
                 }).response.on_hover_text(match hardware {
                     Some(true)=>"H.264 hardware decode verified on this computer",
                     Some(false)=>"No working hardware H.264 decoder detected",
-                    None=>"Checking hardware decoding",
+                    None=>"Hardware decoding is checked when a stream starts",
                 });
             });
             design::switch_row(ui,&mut self.full_colour,"Full colour (4:4:4)");

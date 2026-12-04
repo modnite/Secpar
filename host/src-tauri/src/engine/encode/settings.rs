@@ -1,4 +1,3 @@
-use super::{Codec,Encoder};
 use serde::{Deserialize,Serialize};
 use windows::{core::Interface,Win32::Graphics::{Direct3D11::ID3D11Device,Dxgi::IDXGIDevice}};
 
@@ -33,19 +32,21 @@ impl Settings {
 pub fn automatic(dev:&ID3D11Device)->&'static str {
     // SAFETY: the live D3D device retains its DXGI adapter; no raw pointer ownership changes.
     let vendor=unsafe {dev.cast::<IDXGIDevice>().and_then(|d|d.GetAdapter()).and_then(|a|a.GetDesc()).map(|d|d.VendorId)}.unwrap_or(0);
+    backend_for_vendor(vendor)
+}
+fn backend_for_vendor(vendor: u32) -> &'static str {
     match vendor {0x10de=>"nvenc",0x1002=>"ffmpeg-amf",0x8086=>"ffmpeg-qsv",_=>"unsupported"}
 }
 #[derive(Clone,Serialize)]
 pub struct Choice {pub id:&'static str,pub name:&'static str,pub available:bool,pub reason:String}
-/// Probe once per adapter, rather than opening hardware encoder sessions on every UI refresh.
-/// A successful probe is not a promise that every resolution or concurrent-session count works.
-pub fn choices(display:&str)->Vec<Choice> {
-    use std::{collections::HashMap,sync::{Mutex,OnceLock}};
-    static CACHE:OnceLock<Mutex<HashMap<i64,Vec<Choice>>>>=OnceLock::new();
-    let Some((dev,_,_,luid))=super::super::capture::device(display) else {return vec![]};
-    let mut cache=CACHE.get_or_init(Default::default).lock().unwrap();
-    if let Some(found)=cache.get(&luid) {return found.clone()}
-    let native=automatic(&dev);
+/// List selection candidates using adapter metadata. A stream opens and validates the encoder.
+pub fn choices(display: &str) -> Vec<Choice> {
+    let Some((adapter, _, _)) = super::super::capture::adapter_for_display(display) else { return vec![] };
+    let Ok(adapter) = (unsafe { adapter.GetDesc1() }) else { return vec![] };
+    choices_for_vendor(adapter.VendorId)
+}
+fn choices_for_vendor(vendor: u32) -> Vec<Choice> {
+    let native = backend_for_vendor(vendor);
     let mut options=vec![];
     for (id,name,matching) in [
         ("nvenc","NVIDIA NVENC",native=="nvenc"),
@@ -53,17 +54,26 @@ pub fn choices(display:&str)->Vec<Choice> {
         ("ffmpeg-amf","AMD AMF",native=="ffmpeg-amf"&&cfg!(feature="ffmpeg")),
         ("ffmpeg-qsv","Intel Quick Sync",native=="ffmpeg-qsv"&&cfg!(feature="ffmpeg")),
     ] {
-        let result=if matching {Encoder::selected(&dev,luid,Codec::H264,(640,360),60,4000,&Settings{backend:id.into(),..Default::default()}).map(|_|())}
-            else {Err(windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32),"Not available on this GPU or build"))};
-        options.push(Choice{id,name,available:result.is_ok(),reason:result.err().map(|e|e.message()).unwrap_or_default()});
+        let reason = if matching { "Checked when a stream starts" } else { "Unavailable on this GPU or build" };
+        options.push(Choice { id, name, available: matching, reason: reason.into() });
     }
     #[cfg(not(feature="ffmpeg"))]
     options.insert(0,Choice{id:"media-foundation",name:"Media Foundation (legacy)",available:true,reason:String::new()});
-    cache.insert(luid,options.clone());options
+    options
 }
 
 #[cfg(test)]mod tests {
     use super::*;
+    #[test]
+    fn encoder_candidates_follow_adapter_metadata() {
+        let available = |vendor, id| choices_for_vendor(vendor).iter()
+            .any(|choice| choice.id == id && choice.available);
+        assert!(available(0x10de, "nvenc"));
+        assert!(!available(0x8086, "nvenc"));
+        assert_eq!(available(0x1002, "ffmpeg-amf"), cfg!(feature = "ffmpeg"));
+        assert_eq!(available(0x8086, "ffmpeg-qsv"), cfg!(feature = "ffmpeg"));
+        assert!(!available(0, "ffmpeg-nvenc"));
+    }
     #[test]fn legacy_configs_get_safe_defaults_and_round_trip_explicit_choices() {
         assert_eq!(serde_json::from_str::<Settings>("{}").unwrap(),Settings::default());
         let s=Settings{backend:"ffmpeg-nvenc".into(),preset:"balanced".into(),..Default::default()};

@@ -26,6 +26,7 @@ pub struct Tray {
 struct Item {
     ctx: Context,
     icon: Vec<ksni::Icon>,
+    hosting_icon: Vec<ksni::Icon>,
     connected: bool,
     quitting: Arc<AtomicBool>,
     disconnect_asked: Arc<AtomicBool>,
@@ -70,10 +71,10 @@ impl ksni::Tray for Item {
         "Secpar".into()
     }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        self.icon.clone()
+        if self.viewers.is_empty() { self.icon.clone() } else { self.hosting_icon.clone() }
     }
     fn tool_tip(&self) -> ksni::ToolTip {
-        ksni::ToolTip { title: "Secpar".into(), ..Default::default() }
+        ksni::ToolTip { title: crate::tray_status::tooltip(self.viewers.len()), ..Default::default() }
     }
     fn activate(&mut self, _x: i32, _y: i32) {
         open(&self.ctx);
@@ -156,10 +157,10 @@ impl Tray {
         }
         let image = image::load_from_memory(include_bytes!("../../assets/branding/secpar-icon.png")).ok()?;
         // Two sizes so the panel need not scale a large image down itself.
-        let icon = [22u32, 44]
+        let make_icons = |hosting| [22u32, 44]
             .into_iter()
             .map(|size| {
-                let rgba = image.resize(size, size, image::imageops::FilterType::Lanczos3).to_rgba8();
+                let rgba = crate::tray_status::icon(&image, size, hosting);
                 let mut data = Vec::with_capacity(rgba.len());
                 for p in rgba.pixels() {
                     data.extend_from_slice(&[p[3], p[0], p[1], p[2]]);
@@ -172,7 +173,7 @@ impl Tray {
         let ctx = cc.egui_ctx.clone();
         let stop: Stop = Default::default();
         let kicks: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-        let item = Item { ctx: ctx.clone(), icon, connected: false, quitting: quitting.clone(), disconnect_asked: disconnect_asked.clone(), stop: stop.clone(), viewers: Vec::new(), kicks: kicks.clone() };
+        let item = Item { ctx: ctx.clone(), icon: make_icons(false), hosting_icon: make_icons(true), connected: false, quitting: quitting.clone(), disconnect_asked: disconnect_asked.clone(), stop: stop.clone(), viewers: Vec::new(), kicks: kicks.clone() };
         let handle = item.spawn().map_err(|e| eprintln!("secpar: no tray icon: {e}")).ok()?;
         // Started at sign-in: stay out of the way until the tray icon is clicked.
         if std::env::args().any(|a| a == "--hidden") {

@@ -59,6 +59,14 @@ try {
         $resources['encoder-licenses/']='licenses/encoders/'
         $changed=$true
     }
+    $helpers = @('secpar-host-service','secpar-host-worker')
+    # Staged beside the config like vdd/ and referenced relatively: the bundler drops the drive
+    # letter of an absolute resource path, which breaks when the build folder is on another drive.
+    $stagedHelpers = Join-Path $repo 'host/src-tauri/helpers'
+    foreach ($helper in $helpers) {
+        $resources["helpers/$helper.exe"] = "$helper.exe"
+    }
+    $changed = $true
     if ($changed) {
         $unified.bundle.resources=$resources
         $bundleConfig=Join-Path $repo 'host/src-tauri/tauri.encoder-build.conf.json'
@@ -70,13 +78,19 @@ try {
     $env:CARGO_PROFILE_RELEASE_STRIP = 'symbols'
     $env:CARGO_TARGET_DIR = $DesktopTarget
     $buildArgs = @('build','--release','--locked','--manifest-path',(Join-Path $repo 'desktop/Cargo.toml'))
-    if ($Features) { $buildArgs += @('--features',$Features) }
+    $buildArgs += @('--features', ((@($Features, 'windows-helpers') | Where-Object {$_}) -join ','), '--bin', 'secpar-desktop')
+    foreach ($helper in $helpers) { $buildArgs += @('--bin', $helper) }
     & cargo @buildArgs
     if ($LASTEXITCODE) { throw 'Desktop release build failed' }
     $desktop = Join-Path $DesktopTarget 'release/secpar-desktop.exe'
-    # One program: the installer wraps the desktop executable, which also runs the Windows service.
+    # One installation with dedicated Windows executables for the privileged host roles.
     New-Item -ItemType Directory -Path (Join-Path $HostTarget 'release') -Force | Out-Null
     Copy-Item -LiteralPath $desktop -Destination (Join-Path $HostTarget 'release/secpar-desktop.exe') -Force
+    New-Item -ItemType Directory -Path $stagedHelpers -Force | Out-Null
+    foreach ($helper in $helpers) {
+        Copy-Item -LiteralPath (Join-Path $DesktopTarget "release/$helper.exe") -Destination (Join-Path $HostTarget "release/$helper.exe") -Force
+        Copy-Item -LiteralPath (Join-Path $DesktopTarget "release/$helper.exe") -Destination (Join-Path $stagedHelpers "$helper.exe") -Force
+    }
     New-Item -ItemType Directory -Path (Join-Path $repo 'host/dist') -Force | Out-Null
     $env:CARGO_TARGET_DIR = $HostTarget
     if ($TauriCli) {

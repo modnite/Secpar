@@ -1,6 +1,6 @@
 [package]
 name = "secpar-desktop"
-version = "4.2.0-r38"
+version = "4.2.0-r39"
 edition = "2021"
 license = "GPL-3.0"
 publish = false
@@ -68,9 +68,15 @@ keyring = { version = "3.6.3", features = ["apple-native", "windows-native"] }
 # The hosting service and server run from this same executable (--service, --server).
 secpar-host = { path = "../host/src-tauri", default-features = false }
 raw-window-handle = "0.6.2"
+sdl3-sys = { version = "=0.7.3", default-features = false, features = ["build-from-source-static", "no-sdl-libc", "no-sdl-audio", "no-sdl-video", "no-sdl-gpu", "no-sdl-render", "no-sdl-camera", "no-sdl-haptic", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
 # Windows draws with Direct3D 12 through wgpu; Linux keeps OpenGL.
 eframe = { version = "0.33.3", default-features = false, features = ["wgpu"] }
 wgpu = { version = "27", default-features = false, features = ["dx12"] }
+egui-winit = { version = "0.33.3", default-features = false, features = ["clipboard", "links"], optional = true }
+egui_software_backend = { version = "=0.0.2", default-features = false, features = ["std"], optional = true }
+softbuffer = { version = "0.4.8", default-features = false, optional = true }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"], optional = true }
+bytemuck = { version = "1", optional = true }
 # The Direct3D 12 types wgpu-hal is built on, to open the decoder's shared textures.
 windows-d3d12 = { package = "windows", version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12"] }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_OpenGL", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_System_Com", "Win32_System_Variant"] }
@@ -81,7 +87,10 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Syste
 gpu-isolation = ["secpar-host/gpu-isolation"]
 ffmpeg = ["secpar-host/ffmpeg"]
 tray-review = []
+windows-helpers = []
 ui-review = ["eframe/__screenshot"]
+windows-software-ui = ["dep:egui-winit", "dep:egui_software_backend", "dep:softbuffer", "dep:winit", "dep:bytemuck"]
+windows-software-review = ["ui-review", "windows-software-ui"]
 
 [[bin]]
 name = "secpar-desktop-review"
@@ -115,3 +124,13 @@ rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 ring = "0.17.14"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake"] }
+
+[[bin]]
+name = "secpar-host-service"
+path = "src/host_service_main.rs"
+required-features = ["windows-helpers"]
+
+[[bin]]
+name = "secpar-host-worker"
+path = "src/host_worker_main.rs"
+required-features = ["windows-helpers"]

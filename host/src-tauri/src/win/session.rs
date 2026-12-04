@@ -2,6 +2,7 @@
 //! Only the service and the server (both SYSTEM) call the token functions.
 
 use std::path::PathBuf;
+use std::os::windows::ffi::OsStrExt;
 use windows::core::{Owned, PWSTR};
 use windows::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
 use windows::Win32::Security::{
@@ -110,10 +111,22 @@ impl Child {
     }
 }
 
-/// Starts `args` (after this exe) with `token`, on the interactive desktop of the token's session.
+/// Launch an installed component on the interactive desktop of the token's session.
 /// `user_env`: build the environment from the token (the user's), not inherit ours.
-pub fn spawn(token: HANDLE, args: &str, user_env: bool) -> Option<Child> {
-    let exe = std::env::current_exe().ok()?;
+pub fn spawn(token: HANDLE, image: &str, args: &str, user_env: bool) -> Option<Child> {
+    let current = std::env::current_exe().ok()?;
+    let sibling = current.with_file_name(image);
+    let exe = if sibling.is_file() {
+        sibling
+    } else {
+        // Older unified and standalone installations use their own image for each role.
+        let name = current.file_name()?.to_str()?;
+        if matches!(name, "secpar-host-service.exe" | "secpar-host-worker.exe") {
+            return None;
+        }
+        current
+    };
+    let application: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
     let mut cmd: Vec<u16> = format!("\"{}\" {args}", exe.display()).encode_utf16().chain([0]).collect();
     let mut desk: Vec<u16> = "winsta0\\default".encode_utf16().chain([0]).collect();
     let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(desk.as_mut_ptr()), ..Default::default() };
@@ -127,7 +140,7 @@ pub fn spawn(token: HANDLE, args: &str, user_env: bool) -> Option<Child> {
         }
         let r = CreateProcessAsUserW(
             Some(token),
-            None,
+            windows::core::PCWSTR(application.as_ptr()),
             Some(PWSTR(cmd.as_mut_ptr())),
             None,
             None,

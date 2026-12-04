@@ -7,7 +7,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub(crate) struct NativeWindow(usize);
 impl NativeWindow {
     pub fn from_context(cc: &eframe::CreationContext<'_>) -> Option<Self> {
-        match cc.window_handle().ok()?.as_raw() {
+        Self::from_window(cc)
+    }
+    pub fn from_window(window: &impl HasWindowHandle) -> Option<Self> {
+        match window.window_handle().ok()?.as_raw() {
             RawWindowHandle::Win32(handle) => Some(Self(handle.hwnd.get() as usize)),
             _ => None,
         }
@@ -55,7 +58,7 @@ impl NativeWindow {
 #[derive(Clone)]
 pub(crate) struct Opener { window: NativeWindow, ctx: Context }
 impl Opener {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Option<Self> { Some(Self {window:NativeWindow::from_context(cc)?,ctx:cc.egui_ctx.clone()}) }
+    pub fn new(window: NativeWindow, ctx: Context) -> Self { Self { window, ctx } }
     pub fn open(&self) {
         self.window.restore();
         for command in [ViewportCommand::Visible(true),ViewportCommand::Minimized(false),ViewportCommand::Focus] {

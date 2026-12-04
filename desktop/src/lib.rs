@@ -32,8 +32,12 @@ mod icons;
 mod local_host;
 #[cfg(windows)]
 mod native_window;
+#[cfg(all(windows, feature = "windows-software-ui"))]
+mod software_window;
 #[cfg(all(windows, feature="tray-review"))]
 mod tray_review;
+#[cfg(any(windows, target_os = "linux"))]
+mod tray_status;
 #[cfg(all(windows, feature="tray-review"))]
 pub use tray_review::run as run_tray_review;
 #[cfg(windows)]
@@ -134,6 +138,11 @@ pub fn run_viewer() -> eframe::Result {
     viewer::run()
 }
 
+#[cfg(windows)]
+pub use tray::run_cold as run_cold_tray;
+#[cfg(windows)]
+static RETURN_TO_COLD_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn run() -> eframe::Result {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let rgba = image::load_from_memory(include_bytes!("../../assets/branding/secpar-icon.png"))
@@ -156,9 +165,28 @@ pub fn run() -> eframe::Result {
             .with_icon(Arc::new(icon)),
         ..Default::default()
     };
+    #[cfg(all(windows, feature = "windows-software-ui"))]
+    let viewport = options.viewport.clone();
+    let run_eframe = move || {
+        #[cfg(windows)]
+        gpu::choose_renderer(&mut options);
+        eframe::run_native("Secpar", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    };
+    #[cfg(all(windows, feature = "windows-software-ui"))]
+    let result = if software_window::enabled() {
+        software_window::run(viewport)
+    } else {
+        run_eframe()
+    };
+    #[cfg(not(all(windows, feature = "windows-software-ui")))]
+    let result = run_eframe();
     #[cfg(windows)]
-    gpu::choose_renderer(&mut options);
-    eframe::run_native("Secpar", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    if RETURN_TO_COLD_TRAY.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).args(["--restarted", "--hidden"]).spawn();
+        }
+    }
+    result
 }
 fn new_files(ctx: egui::Context, dir: &str) -> files::Panel {
     #[cfg(feature = "ui-review")]
@@ -332,11 +360,29 @@ struct App {
 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        design::configure(&cc.egui_ctx);
+        Self::with_window(
+            &cc.egui_ctx,
+            #[cfg(any(windows, target_os = "linux"))]
+            tray::Tray::new(cc),
+            gpu::new(cc),
+            #[cfg(windows)]
+            native_window::NativeWindow::from_context(cc),
+            #[cfg(target_os = "linux")]
+            wayland_keys::Keyboard::new(cc),
+        )
+    }
+
+    fn with_window(
+        ctx: &egui::Context,
+        #[cfg(any(windows, target_os = "linux"))] tray: Option<tray::Tray>,
+        gpu: Option<gpu::Handle>,
+        #[cfg(windows)] native: Option<native_window::NativeWindow>,
+        #[cfg(target_os = "linux")] wayland: Option<wayland_keys::Keyboard>,
+    ) -> Self {
+        design::configure(ctx);
         #[cfg(target_os = "linux")]
-        instance_linux::serve(cc.egui_ctx.clone());
-        let _ = video::hardware_available(&cc.egui_ctx);
-        let brand_scale = cc.egui_ctx.pixels_per_point();
+        instance_linux::serve(ctx.clone());
+        let brand_scale = ctx.pixels_per_point();
         let image = image::load_from_memory(include_bytes!(
             "../../assets/branding/secpar-wordmark-light.png"
         ))
@@ -346,7 +392,7 @@ impl App {
             (27. * brand_scale).round().max(1.) as u32,
             image::imageops::FilterType::Lanczos3,
         ).to_rgba8();
-        let brand = cc.egui_ctx.load_texture(
+        let brand = ctx.load_texture(
             "Secpar brand",
             egui::ColorImage::from_rgba_unmultiplied(
                 [image.width() as usize, image.height() as usize],
@@ -359,7 +405,7 @@ impl App {
         let options=client.options();
         let icon=image::load_from_memory(include_bytes!("../../assets/branding/secpar-icon.png")).expect("Secpar icon")
             .resize_exact((24.*brand_scale).round().max(1.) as u32,(24.*brand_scale).round().max(1.) as u32,image::imageops::FilterType::Lanczos3).to_rgba8();
-        let mark=cc.egui_ctx.load_texture("Secpar menu",egui::ColorImage::from_rgba_unmultiplied(
+        let mark=ctx.load_texture("Secpar menu",egui::ColorImage::from_rgba_unmultiplied(
             [icon.width() as usize,icon.height() as usize],icon.as_raw()),TextureOptions::LINEAR);
         #[allow(unused_mut)]
         let mut app=Self {
@@ -372,12 +418,12 @@ impl App {
             #[cfg(feature="ui-review")]
             review_commands: None,
             #[cfg(any(windows, target_os = "linux"))]
-            tray: tray::Tray::new(cc),
-            updates: updates::Panel::new(cc.egui_ctx.clone()),
+            tray,
+            updates: updates::Panel::new(ctx.clone()),
             logs: logs::Panel::default(),
-            hosting: hosting::Panel::new(cc.egui_ctx.clone()),
-            account: account::Panel::new(cc.egui_ctx.clone()),
-            files: new_files(cc.egui_ctx.clone(), &client_files_dir),
+            hosting: hosting::Panel::new(ctx.clone()),
+            account: account::Panel::new(ctx.clone()),
+            files: new_files(ctx.clone(), &client_files_dir),
             page: initial_page(),
             status: initial_status(),
             command: None,
@@ -400,7 +446,7 @@ impl App {
             // A review run can show the connection notice with a sample message.
             connection_error: if cfg!(feature = "ui-review") { std::env::var("SECPAR_REVIEW_ERROR").ok() } else { None },
             texture: None,
-            gpu: gpu::new(cc),
+            gpu,
             gpu_live: false,
             brand,
             mark,
@@ -430,7 +476,7 @@ impl App {
             fs: Default::default(),
             focused: true,
             #[cfg(target_os="linux")]
-            wayland: wayland_keys::Keyboard::new(cc),
+            wayland,
             #[cfg(target_os="linux")]
             wayland_hooked: false,
             pads: Default::default(),
@@ -444,7 +490,7 @@ impl App {
             #[cfg(windows)]
             hook: None,
             #[cfg(windows)]
-            native: native_window::NativeWindow::from_context(cc),
+            native,
             #[cfg(windows)]
             away: false,
             #[cfg(windows)]
@@ -457,7 +503,7 @@ impl App {
         if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.starts_with("stream")) {
             let (tx,rx)=mpsc::channel(256);app.command=Some(tx);app.review_commands=Some(rx);
             let image=egui::ColorImage::new([640,360],vec![Color32::from_rgb(37,48,56);640*360]);
-            app.texture=Some(cc.egui_ctx.load_texture("Stream sample",image,TextureOptions::LINEAR));
+            app.texture=Some(ctx.load_texture("Stream sample",image,TextureOptions::LINEAR));
             app.dimensions=[1280,720];app.stream_fps=60;app.status="Direct".into();
             app.client.active_decoder=Some("H.264 · software".into());app.stream_stats=Some((Some(2),18.4,60.));
             app.displays=vec![("1".into(),"Display 1".into()),("2".into(),"Display 2".into())];app.display="1".into();
@@ -477,7 +523,7 @@ impl App {
             if let Some(path)=std::env::var_os("SECPAR_REVIEW_STREAM") {
                 // Recorded host frames through the real decode worker, GL shader and stats strip.
                 let (tx,rx)=mpsc::channel(256);app.events=Some(rx);
-                let ctx=cc.egui_ctx.clone();
+                let ctx=ctx.clone();
                 std::thread::spawn(move||{
                     let bytes=std::fs::read(path).unwrap_or_default();
                     let mut id=0u32;
@@ -512,7 +558,7 @@ impl App {
         #[cfg(all(feature="ui-review",target_os="linux"))]
         if std::env::var_os("SECPAR_REVIEW_KEYS").is_some() {
             eprintln!("review_wayland available={}",app.wayland.is_some());
-            if std::env::var_os("SECPAR_REVIEW_START_FULLSCREEN").is_some(){app.remote_keyboard=true;app.set_fullscreen(&cc.egui_ctx,true);}
+            if std::env::var_os("SECPAR_REVIEW_START_FULLSCREEN").is_some(){app.remote_keyboard=true;app.set_fullscreen(ctx,true);}
         }
         app
     }
@@ -592,6 +638,7 @@ impl App {
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel(256);
         let (ev_tx, ev_rx) = mpsc::channel(8);
+        self.pads.reset_session(tx.clone());
         self.command = Some(tx);
         self.events = Some(ev_rx);
         self.status = match &guest { Some(g) => format!("Connecting to @{}", g.owner_handle), None => "Connecting".into() };
@@ -949,7 +996,11 @@ impl App {
                     }
                 }
                 Event::Cursor { x, y, visible } => self.cursor = (x, y, visible),
-                Event::PadSupport(ok) => self.pad_unsupported = !ok,
+                Event::PadSupport(ok) => {
+                    self.pad_unsupported = !ok;
+                    #[cfg(windows)]
+                    secpar_client::connlog::note("gamepad", "client", &format!("host offers gamepad={ok}"), 0);
+                }
                 Event::Rumble(levels) => for (id, (lo, hi)) in levels.into_iter().enumerate() { self.pads.rumble(id as u8, lo, hi); },
                 Event::Ended(s) => {
                     self.guest_error=self.guest_session && s!="Disconnected";
@@ -961,6 +1012,8 @@ impl App {
                     self.session_account=None;
                     self.capture(ctx, false);
                     self.command = None;
+                    self.pads.set_stream(false, false, || {});
+                    self.stream_menu_open = false;
                     self.events = None;
                     self.status = s;
                     self.video_route.output(None);
@@ -968,6 +1021,10 @@ impl App {
                     self.audio_route.output(None);
                     self.audio = None;
                     self.texture = None;
+                    self.gpu_live = false;
+                    if let Some(handle) = &self.gpu {
+                        gpu::clear_stream(handle);
+                    }
                     self.leave_fullscreen_if_idle(ctx);
                     // Back to the window the person had before the stream.
                     if let Some((place, size)) = self.before_stream.take() {
@@ -1189,16 +1246,15 @@ impl eframe::App for App {
         if self.remote_keyboard {for m in self.input.modifiers(raw.modifiers){self.send(Command::Input(m));}}
         raw.events=local;
     }
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.update_inner(ctx, frame);
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.update_inner(ctx);
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.exit_inner();
     }
 }
 impl App {
-    fn update_inner(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        let _ = frame;
+    fn update_inner(&mut self, ctx: &egui::Context) {
         // Back from minimized or hidden: move a pixel and back so the surface matches the window again.
         #[cfg(windows)]
         if let Some(window) = self.native {
@@ -1248,14 +1304,10 @@ impl App {
                 self.stream_menu_open = false;
             }
         }
-        // Controllers are read only while a stream is showing and this window has focus.
-        let pads_on = self.command.is_some() && self.texture.is_some() && self.focused;
-        self.pads.set_active(pads_on, { let ctx = ctx.clone(); move || ctx.request_repaint() });
+        let pads_on = self.command.is_some() && self.texture.is_some();
+        self.pads.set_stream(pads_on, self.focused, { let ctx = ctx.clone(); move || ctx.request_repaint() });
         if self.pad_unsupported && self.notice.is_none() && self.pads.connected() > 0 {
             self.notice = Some("This computer has no virtual gamepad, so your controller is not passed. See Hosting on that computer.".into());
-        }
-        for message in self.pads.take() {
-            if pads_on || message["t"] == "pad.off" { self.send(Command::Input(message)); }
         }
         if self.command.is_some() {
             if self.awake.is_none() && !self.awake_tried {
@@ -1282,6 +1334,13 @@ impl App {
         }
         self.updates.tick(ctx);
         self.updates.window(ctx, self.command.is_some());
+        #[cfg(windows)]
+        if self.command.is_none() && !self.files.has_pending_work()
+            && self.tray.as_ref().is_some_and(|tray| tray.close_to_idle(ctx))
+        {
+            RETURN_TO_COLD_TRAY.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         // Closing the window during a stream ends the stream; the window stays. Otherwise it goes to the tray.
         #[cfg(any(windows, target_os = "linux"))]
         if self.command.is_some() && self.tray.as_ref().is_some_and(|tray| tray.cancel_close(ctx)) {
@@ -1504,6 +1563,9 @@ impl App {
             }
         }
 
+        if self.page != Page::Computers || self.command.is_some() {
+            self.hosting.collapse_paired_devices();
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1586,7 +1648,7 @@ impl App {
                     } else if matches!(self.page, Page::Settings | Page::ClientSettings | Page::Hosting) {
                         let settings_scroll=egui::ScrollArea::vertical().id_salt("settings-page").auto_shrink([false, false]);
                         // Sections on the left, the chosen section's rows on the right.
-                        let sections: &[&str] = if cfg!(any(windows,target_os="linux")) { &["Streaming", "This computer", "General"] } else { &["Streaming", "General"] };
+                        let sections: &[&str] = if cfg!(any(windows,target_os="linux")) { &["Client", "Host", "General"] } else { &["Client", "General"] };
                         let key = egui::Id::new("settings-section");
                         let first = if self.page == Page::Hosting || std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("host")) { 1 } else { 0 };
                         let mut section: usize = ctx.data(|d| d.get_temp(key)).unwrap_or(first).min(sections.len() - 1);
@@ -1598,8 +1660,8 @@ impl App {
                             settings_scroll.show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 match sections[section] {
-                                    "Streaming" => { if self.client.ui(ui) { self.options=self.client.options(); self.client.save(); } }
-                                    "This computer" => self.hosting.inline_ui(ui, ctx, &mut self.account),
+                                    "Client" => { if self.client.ui(ui) { self.options=self.client.options(); self.client.save(); } }
+                                    "Host" => self.hosting.inline_ui(ui, ctx, &mut self.account),
                                     // Account, About and Logs together: each alone left most of the page empty.
                                     _ => {
                                         self.account.account_ui(ui);
@@ -1613,6 +1675,15 @@ impl App {
                         });
                         ctx.data_mut(|d| d.insert_temp(key, section));
                     } else {
+                        let max_list_height = (ui.available_height() * 0.45).max(44.);
+                        egui::TopBottomPanel::bottom("paired-devices-footer")
+                            .resizable(false)
+                            .show_separator_line(false)
+                            .frame(egui::Frame::NONE)
+                            .show_inside(ui, |ui| {
+                                self.hosting.paired_devices_ui(ui, self.account.user.is_none(), max_list_height);
+                            });
+                        ui.add_space(8.);
                         // Narrow windows keep the Android-style card order and scroll as one list.
                         let shown = egui::ScrollArea::vertical().id_salt("computers-page").auto_shrink([false, false]).show(ui, |ui| {
                             self.account.manual = self.computer.as_ref().filter(|_| self.computer_account.is_none()).map(|c| (c.id.clone(), c.name.clone()));
@@ -1658,7 +1729,7 @@ impl App {
                             }
                             // Who may use this computer, and who is on it now.
                             ui.add_space(12.);
-                            self.hosting.paired_devices_ui(ui, self.account.user.is_none(), self.account.user.as_ref().map(|u| u.handle.as_str()));
+                            self.hosting.connected_devices_ui(ui, self.account.user.as_ref().map(|u| u.handle.as_str()));
                             // Without an account a computer is still paired by its link, kept out of the way.
                             if self.account.user.is_none() {
                                 ui.add_space(8.);

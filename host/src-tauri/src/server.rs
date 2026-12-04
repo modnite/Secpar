@@ -31,8 +31,6 @@ impl App {
 
 pub fn run() {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-    // Capture and encoding first on a busy GPU (see win::gpu_priority).
-    crate::log::line(&crate::win::gpu_priority::raise());
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");
     if let Err(e) = rt.block_on(serve()) {
         crate::log::line(&format!("server: stopped: {e}"));
@@ -153,49 +151,19 @@ async fn watch_lock(agent: AgentHandle, ui: broadcast::Sender<Value>) {
     }
 }
 
-/// Starts the tray as the signed-in user once per sign-in (when "show in tray" is on), so the
-/// user can see that hosting runs. Hosting never runs on its own in a signed-in session: when no
-/// Secpar window or tray is running there for about 15 seconds, the service stops. Opening the app
-/// starts it again. Before anyone signs in there is no app, and the sign-in screen stays reachable.
+/// Starts the tray as the signed-in user once per sign-in when autostart is enabled.
 async fn start_tray(store: Arc<Mutex<Store>>) {
     let mut started = false;
-    let mut missing = 0u32;
     loop {
         match win::session::user_token() {
-            None => {
-                started = false;
-                missing = 0;
+            None => started = false,
+            Some(token) if !started && store.lock().unwrap().config().autostart => {
+                started = win::session::spawn(*token, "secpar-desktop.exe", "--hidden", true).is_some();
             }
-            Some(t) => {
-                if !started && store.lock().unwrap().config().autostart {
-                    started = win::session::spawn(*t, "--hidden", true).is_some();
-                }
-                if app_running() {
-                    missing = 0;
-                } else {
-                    missing += 1;
-                    if missing >= 5 {
-                        crate::log::line("service: no Secpar app in the signed-in session; stopping");
-                        crate::service::stop_later(false);
-                        missing = 0;
-                    }
-                }
-            }
+            Some(_) => {}
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
-}
-
-/// Whether a Secpar window or tray runs in a user session (any session but the services' own).
-fn app_running() -> bool {
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq secpar-desktop.exe", "/FI", "SESSION ne 0", "/NH", "/FO", "CSV"])
-        .creation_flags(0x0800_0000)
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).contains("secpar-desktop.exe"))
-        // A failed check never stops hosting.
-        .unwrap_or(true)
 }
 
 /// Copies the store and TLS identity from `old` (2.x) into `dir`; `key` is the decrypted TLS key.

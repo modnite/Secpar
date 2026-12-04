@@ -5,15 +5,38 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Controllers kept briefly after a phone disconnects, per device (with a generation stamp).
-#[derive(Clone, Default)]
-pub struct Lingering(Arc<Mutex<HashMap<String, Parked>>>);
+type RumbleRoute = dyn Fn(u8, u8, u8) + Send + Sync;
 
-/// A disconnected phone's controllers and the generation that parked them.
-type Parked = (u64, Vec<Box<dyn Target>>);
+/// Keeps each device's virtual controllers in one place across authenticated connections.
+#[derive(Clone, Default)]
+pub struct Lingering(Arc<Mutex<HashMap<String, Arc<Mutex<DevicePads>>>>>);
+
+#[derive(Default)]
+struct DevicePads {
+    generation: u64,
+    parked_until: Option<tokio::time::Instant>,
+    route: Arc<Mutex<Option<Arc<RumbleRoute>>>>,
+    targets: [Option<Box<dyn Target>>; MAX_CONTROLLERS],
+}
+
+impl Lingering {
+    fn prune(&self) {
+        let mut devices = self.0.lock().unwrap();
+        let playing = devices.values().any(|pads| {
+            let pads = pads.lock().unwrap();
+            pads.parked_until.is_none() && pads.targets.iter().any(Option::is_some)
+        });
+        let now = tokio::time::Instant::now();
+        devices.retain(|_, pads| {
+            let pads = pads.lock().unwrap();
+            pads.parked_until.is_none_or(|until| until > now)
+                || (playing && pads.targets.iter().any(Option::is_some))
+        });
+    }
+}
 
 /// XInput state from a `pad` message.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PadState {
     pub btn: u16,
     pub lt: u8,
@@ -104,15 +127,16 @@ impl Target for Counted {
 /// One session's controllers, ids 0..=3.
 pub struct Pads {
     bus: Arc<dyn Bus>,
-    on_rumble: Arc<dyn Fn(u8, u8, u8) + Send + Sync>,
-    targets: [Option<Box<dyn Target>>; 4],
-    device: Option<(String, Lingering)>,
+    on_rumble: Arc<RumbleRoute>,
+    local: Mutex<DevicePads>,
+    device: Option<(String, Lingering, u64)>,
     budget: Option<(Arc<Budget>, Who, usize)>,
+    ended: bool,
 }
 
 impl Pads {
     pub fn new(bus: Arc<dyn Bus>, on_rumble: Box<dyn Fn(u8, u8, u8) + Send + Sync>) -> Self {
-        Pads { bus, on_rumble: on_rumble.into(), targets: Default::default(), device: None, budget: None }
+        Pads { bus, on_rumble: on_rumble.into(), local: Mutex::default(), device: None, budget: None, ended: false }
     }
 
     /// Counts this session against the PC's controller budget; `each` caps this session alone.
@@ -121,81 +145,111 @@ impl Pads {
         self
     }
 
-    /// Ties these controllers to a phone: its lingering controllers from a previous connection
-    /// are released now, so a game never sees two controllers for one phone.
+    /// Opening a preview or file connection must not claim another session's controllers.
     pub fn for_device(mut self, device: &str, lingering: Lingering) -> Self {
-        drop(lingering.0.lock().unwrap().remove(device));
-        self.device = Some((device.to_string(), lingering));
+        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.device = Some((device.to_string(), lingering, generation));
         self
+    }
+
+    fn with_pads<T>(&self, create: bool, f: impl FnOnce(&mut DevicePads, u64) -> T) -> Option<T> {
+        let Some((device, lingering, generation)) = &self.device else {
+            return Some(f(&mut self.local.lock().unwrap(), 0));
+        };
+        let mut registry = lingering.0.lock().unwrap();
+        let pads = if create {
+            registry.entry(device.clone()).or_default().clone()
+        } else {
+            registry.get(device)?.clone()
+        };
+        let mut pads = pads.lock().unwrap();
+        drop(registry);
+        Some(f(&mut pads, *generation))
     }
 
     /// Creates the controller on first use, then updates it.
     pub fn pad(&mut self, id: u8, s: &PadState) -> Result<(), &'static str> {
-        let plugged = self.targets.iter().flatten().count();
-        let slot = self.targets.get_mut(id as usize).ok_or("bad_request")?;
-        if slot.is_none() {
-            let cb = self.on_rumble.clone();
-            let permit = match &self.budget {
-                Some((budget, who, each)) => {
-                    if plugged >= *each {
-                        return Err("pad_limit");
+        if id as usize >= MAX_CONTROLLERS { return Err("bad_request"); }
+        if self.ended { return Ok(()); }
+        self.with_pads(true, |pads, generation| {
+            if generation < pads.generation || (generation == pads.generation && pads.parked_until.is_some()) {
+                return Ok(());
+            }
+            let plugged = pads.targets.iter().flatten().count();
+            if generation > pads.generation {
+                for target in pads.targets.iter_mut().flatten() { target.update(&PadState::default()); }
+            }
+            pads.generation = generation;
+            pads.parked_until = None;
+            *pads.route.lock().unwrap() = Some(self.on_rumble.clone());
+            let slot = &mut pads.targets[id as usize];
+            if slot.is_none() {
+                let route = pads.route.clone();
+                let permit = match &self.budget {
+                    Some((budget, who, each)) => {
+                        if plugged >= *each {
+                            return Err("pad_limit");
+                        }
+                        Some(budget.take(*who).ok_or("pad_limit")?)
                     }
-                    Some(budget.take(*who).ok_or("pad_limit")?)
-                }
-                None => None,
-            };
-            let target = self.bus.plug(id, Box::new(move |lo, hi| cb(id, lo, hi))).ok_or("internal")?;
-            *slot = Some(match permit {
-                Some(permit) => Box::new(Counted(target, permit)),
-                None => target,
-            });
-        }
-        if slot.as_mut().is_some_and(|t| t.update(s)) {
-            Ok(())
-        } else {
-            *slot = None; // re-plug on the next message
-            Err("internal")
-        }
+                    None => None,
+                };
+                let target = self.bus.plug(id, Box::new(move |lo, hi| {
+                    let callback = route.lock().unwrap().clone();
+                    if let Some(callback) = callback { callback(id, lo, hi); }
+                })).ok_or("internal")?;
+                *slot = Some(match permit {
+                    Some(permit) => Box::new(Counted(target, permit)),
+                    None => target,
+                });
+            }
+            if slot.as_mut().is_some_and(|t| t.update(s)) {
+                Ok(())
+            } else {
+                *slot = None;
+                Err("internal")
+            }
+        }).expect("created when needed")
     }
 
     pub fn off(&mut self, id: u8) {
-        if let Some(slot) = self.targets.get_mut(id as usize) {
-            *slot = None;
+        self.with_pads(false, |pads, generation| {
+            if generation == pads.generation && pads.parked_until.is_none() {
+                if let Some(slot) = pads.targets.get_mut(id as usize) { *slot = None; }
+            }
+        });
+        if let Some((_, lingering, _)) = &self.device {
+            lingering.prune();
         }
     }
 
-    /// After a disconnect, keeps the controllers for `d` so a game doesn't drop them on a blip.
+    /// Keeps disconnected controllers neutral and plugged while other players are still present.
+    /// After the last player leaves, `d` is the minimum reconnect grace period.
     pub fn linger(&mut self, d: Duration) {
-        let targets: Vec<Box<dyn Target>> = std::mem::take(&mut self.targets).into_iter().flatten().collect();
-        if targets.is_empty() {
-            return;
-        }
-        match &self.device {
-            Some((dev, lingering)) => {
-                static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                let gen = GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                lingering.0.lock().unwrap().insert(dev.clone(), (gen, targets));
-                let (dev, lingering) = (dev.clone(), lingering.clone());
-                // Without a runtime (shutdown) there is nobody to wait for: the controllers just go.
-                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-                    lingering.0.lock().unwrap().remove(&dev);
-                    return;
-                };
-                runtime.spawn(async move {
-                    tokio::time::sleep(d).await;
-                    let mut m = lingering.0.lock().unwrap();
-                    if m.get(&dev).is_some_and(|(g, _)| *g == gen) {
-                        m.remove(&dev);
-                    }
-                });
+        self.ended = true;
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let until = tokio::time::Instant::now() + d;
+        let parked = self.with_pads(false, |pads, generation| {
+            if generation != pads.generation || pads.parked_until.is_some() { return false; }
+            if self.device.is_none() && pads.targets.iter().all(Option::is_none) { return false; }
+            *pads.route.lock().unwrap() = None;
+            for target in pads.targets.iter_mut().flatten() { target.update(&PadState::default()); }
+            pads.parked_until = Some(if runtime.is_some() { until } else { tokio::time::Instant::now() });
+            true
+        }).unwrap_or(false);
+        if !parked { return; }
+        if let Some((_, lingering, _)) = &self.device {
+            let lingering = lingering.clone();
+            if let Some(runtime) = runtime {
+                runtime.spawn(async move { tokio::time::sleep_until(until).await; lingering.prune(); });
+            } else {
+                lingering.prune();
             }
-            None => {
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(async move {
-                        tokio::time::sleep(d).await;
-                        drop(targets);
-                    });
-                }
+        } else {
+            let targets = std::mem::take(&mut self.local.get_mut().unwrap().targets);
+            if let Some(runtime) = runtime {
+                runtime.spawn(async move { tokio::time::sleep_until(until).await; drop(targets); });
             }
         }
     }
@@ -310,20 +364,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn reconnect_releases_lingering_before_new_plug() {
+    async fn reconnect_keeps_the_existing_target_while_others_play() {
         let log = Arc::new(Log::default());
         let lingering = Lingering::default();
         let bus: Arc<dyn Bus> = Arc::new(FakeBus(log.clone()));
-        let mut p1 = Pads::new(bus.clone(), Box::new(|_, _, _| {})).for_device("phone", lingering.clone());
-        p1.pad(0, &st(1)).unwrap();
-        p1.linger(Duration::from_secs(5));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        // the same phone reconnects: its old controller goes away at once, so a game never sees two
-        let mut p2 = Pads::new(bus, Box::new(|_, _, _| {})).for_device("phone", lingering.clone());
-        assert!(log.0.lock().unwrap().contains(&"unplug 0".to_string()));
-        p2.pad(0, &st(1)).unwrap();
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        assert_eq!(log.0.lock().unwrap().iter().filter(|l| *l == "unplug 0").count(), 1);
+        let device = |id| Pads::new(bus.clone(), Box::new(|_, _, _| {}))
+            .for_device(id, lingering.clone());
+        let mut first = device("first");
+        let mut second = device("second");
+        let mut third = device("third");
+        first.pad(0, &st(1)).unwrap();
+        second.pad(0, &st(2)).unwrap();
+        third.pad(0, &st(4)).unwrap();
+        first.linger(Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let mut returned = device("first");
+        let _preview = device("first");
+        returned.pad(0, &st(8)).unwrap();
+        first.pad(0, &st(16)).unwrap();
+        first.off(0);
+        assert_eq!(*log.0.lock().unwrap(), [
+            "plug 0", "update 0 1", "plug 0", "update 0 2", "plug 0", "update 0 4",
+            "update 0 0", "update 0 0", "update 0 8",
+        ]);
+
+        returned.linger(Duration::from_secs(5));
+        second.linger(Duration::from_secs(5));
+        third.linger(Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(log.0.lock().unwrap().iter().filter(|l| *l == "unplug 0").count(), 3);
     }
 
     #[test]

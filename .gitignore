@@ -82,3 +82,4 @@ cloud/blog/resources/
 # Fetched by the deploy workflow (pinned and hash-checked).
 cloud/site/public/editor/decap-cms.js
 host/src-tauri/vdd/
+host/src-tauri/helpers/

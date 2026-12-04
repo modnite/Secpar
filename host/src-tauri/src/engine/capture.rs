@@ -187,14 +187,27 @@ pub fn displays() -> Vec<Display> {
 /// The adapter that drives `display` (a device name; empty or unknown = the primary display),
 /// and a D3D11 device on it for capture, conversion and encoding.
 pub fn device(display: &str) -> Option<(ID3D11Device, ID3D11DeviceContext, IDXGIOutput1, i64)> {
+    let (adapter, output, luid) = adapter_for_display(display)?;
+    let (dev, ctx) = device_on(&adapter)?;
+    Some((dev, ctx, output.cast().ok()?, luid))
+}
+
+pub(super) fn adapter_for_display(display: &str) -> Option<(IDXGIAdapter1, IDXGIOutput, i64)> {
     let all = outputs();
     let pick = |want: &dyn Fn(&Display) -> bool| all.iter().find(|(_, o)| describe(o).is_some_and(|d| want(&d))).cloned();
     let (adapter, output) = pick(&|d| !display.is_empty() && d.id == display).or_else(|| pick(&|d| d.primary))?;
+    // SAFETY: GetDesc1 returns a plain descriptor for this enumerated adapter.
+    let luid = unsafe { adapter.GetDesc1().ok()? }.AdapterLuid;
+    let luid = ((luid.HighPart as i64) << 32) | luid.LowPart as i64;
+    Some((adapter, output, luid))
+}
+
+pub(super) fn device_on(adapter: &IDXGIAdapter1) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
     // SAFETY: COM/D3D calls with valid out-params.
     unsafe {
         let (mut dev, mut ctx) = (None, None);
         D3D11CreateDevice(
-            &adapter,
+            adapter,
             D3D_DRIVER_TYPE_UNKNOWN,
             Default::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
@@ -220,9 +233,7 @@ pub fn device(display: &str) -> Option<(ID3D11Device, ID3D11DeviceContext, IDXGI
         if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
             let _ = mt.SetMultithreadProtected(true);
         }
-        let luid = adapter.GetDesc1().ok()?.AdapterLuid;
-        let luid = ((luid.HighPart as i64) << 32) | luid.LowPart as i64;
-        Some((dev, ctx, output.cast().ok()?, luid))
+        Some((dev, ctx))
     }
 }
 
@@ -425,7 +436,7 @@ mod tests {
     fn shared_capture_converts_correctly_on_an_independent_encoder_device() {
         let (a,source_ctx,_,_) = device("").expect("capture D3D11 device");
         let (b,ctx,_,_) = device("").expect("encoder D3D11 device");
-        let source=shared_test_texture(&a);
+        let source=Arc::new(shared_test_texture(&a));
         {
             let _write=TextureAccess::lock(&source.0).unwrap();
             // SAFETY: submit initialization before handing off the shared resource.
