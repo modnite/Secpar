@@ -1,26 +1,26 @@
 {
   "windows": {
-    "version": "4.2.0-r48",
-    "url": "https://github.com/modnite/Secpar/releases/download/v4.2.0-r48/Secpar-Windows-x64-setup.exe",
-    "size": 9017241,
-    "sha256": "91fcbc3ac63b4e4c7556b3771c14ed1c7964a2b278202d0acfd1f411eab77a68"
+    "version": "4.2.0-r49",
+    "url": "https://github.com/modnite/Secpar/releases/download/v4.2.0-r49/Secpar-Windows-x64-setup.exe",
+    "size": 9018055,
+    "sha256": "06c15bcaf5b39fcb5f2543cf667537a43789220935ac540022dc2c1a8d133a51"
   },
   "linux": {
-    "version": "4.2.0-r48",
-    "url": "https://github.com/modnite/Secpar/releases/download/v4.2.0-r48/Secpar-Linux-x64.AppImage",
+    "version": "4.2.0-r49",
+    "url": "https://github.com/modnite/Secpar/releases/download/v4.2.0-r49/Secpar-Linux-x64.AppImage",
     "size": 9828856,
-    "sha256": "c1e6d3cbed48b79344e0587dcd10a18b715998a80ff9b51dde6d4a7c1ef334e8"
+    "sha256": "1f349d643540ba02e227cbbd5d647231472f10013e472d49c95f0322e27cbcc6"
   },
   "android": {
-    "version": "4.2.0-r48",
-    "url": "https://github.com/modnite/Secpar/releases/download/v4.2.0-r48/Secpar.apk",
-    "size": 1988999,
-    "sha256": "4d8d8c1a52b292596f71b91e764d500b644c9206925e5306ba456bb2edee405c"
+    "version": "4.2.0-r49",
+    "url": "https://github.com/modnite/Secpar/releases/download/v4.2.0-r49/Secpar.apk",
+    "size": 1988995,
+    "sha256": "f8d6ca08f9588eb5bf30b8aa0e3ada6a83006fc20e026f794483797d1cfb4e29"
   },
   "arch": {
-    "version": "4.2.0-r48",
-    "url": "https://github.com/modnite/Secpar/releases/download/v4.2.0-r48/Secpar-Linux-x64.pkg.tar.zst",
-    "size": 6111093,
-    "sha256": "dc35ac9754c11ef77526f377c23350c59d44d13d86b69f8312fdd59edadc19c4"
+    "version": "4.2.0-r49",
+    "url": "https://github.com/modnite/Secpar/releases/download/v4.2.0-r49/Secpar-Linux-x64.pkg.tar.zst",
+    "size": 6111132,
+    "sha256": "cdd8f42652c8bd76c97d83f2480cbb52abf599fa7944b15c8df2795cc847b3e6"
   }
 }
