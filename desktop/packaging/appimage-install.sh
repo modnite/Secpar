@@ -22,4 +22,20 @@ quoted=$(printf '%s' "$app_home/Secpar.AppImage" | sed 's/\\/\\\\/g; s/"/\\"/g; 
 printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Secpar' "Exec=\"$quoted\"" 'Icon=com.secpar.desktop' 'StartupWMClass=secpar-desktop' 'Terminal=false' 'Categories=Network;RemoteAccess;' > "$data_home/applications/com.secpar.desktop.desktop"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$data_home/applications" >/dev/null 2>&1 || true
 command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
-exec "$app_home/Secpar.AppImage" --restarted
+# Downloaded updates are not needed once installed. Unlinking one that is still running is safe.
+updates="${XDG_CACHE_HOME:-"$HOME/.cache"}/secpar/updates"
+[ -d "$updates" ] && find "$updates" -maxdepth 1 -name 'Secpar-*.AppImage' -type f -delete 2>/dev/null || true
+# Start the installed copy detached and end here. The AppImage runtime running this script keeps
+# its mount and process alive while anything holds the mount: an exec would keep it as the app's
+# parent, and an inherited descriptor (the runtime's fd 1023) would pin it. Close every inherited
+# descriptor and drop this mount's environment before starting the new copy.
+set +e
+app="$app_home/Secpar.AppImage"
+if command -v bash >/dev/null 2>&1; then
+    env -u LD_LIBRARY_PATH -u APPDIR -u APPIMAGE -u ARGV0 -u OWD bash -c '
+        for fd in /proc/$$/fd/*; do n=${fd##*/}; [ "$n" -gt 2 ] 2>/dev/null && eval "exec $n<&-"; done
+        exec setsid -f "$0" --restarted </dev/null >/dev/null 2>&1' "$app"
+else
+    env -u LD_LIBRARY_PATH -u APPDIR -u APPIMAGE -u ARGV0 -u OWD setsid -f "$app" --restarted </dev/null >/dev/null 2>&1
+fi
+exit 0
