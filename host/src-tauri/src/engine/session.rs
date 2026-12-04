@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 /// Enforce the host's advertised resolution/frame-rate ceiling for every client.
 pub fn quality_limit(profile: &str, w:u32, h:u32, fps:u32)->(u32,u32,u32) {
-    let (mw,mh,mfps)=match profile {"battery"=>(1280,720,60),"smooth"=>(1920,1080,60),"sharp"=>(2560,1440,60),"2160p60"=>(3840,2160,60),_=>(0,0,0)};
+    let (mw,mh,mfps)=match profile {"battery"=>(1280,720,60),"smooth"=>(1920,1080,120),"sharp"=>(2560,1440,120),"2160p60"=>(3840,2160,120),_=>(0,0,0)};
     if mw==0 {return (w,h,fps)}
     (if w==0 {mw}else{w.min(mw)},if h==0 {mh}else{h.min(mh)},fps.min(mfps))
 }

@@ -34,7 +34,7 @@ struct Encoder {
 fn candidates(options: &VideoOptions) -> Vec<Encoder> {
     let mut result = Vec::new();
     let kbps = options.kbps.clamp(500, 100_000);
-    let gop = options.fps.clamp(1, 240) * 2;
+    let gop = options.fps.clamp(1, 120) * 2;
     for codec in &options.codecs {
         match codec.as_str() {
             "hevc" => {
@@ -174,7 +174,7 @@ fn description(
     native: (u32, u32),
     packed: bool,
 ) -> String {
-    let fps = options.fps.clamp(1, 240);
+    let fps = options.fps.clamp(1, 120);
     let resolution = if options.width == 0 || options.height == 0 {
         String::new()
     } else {
@@ -269,7 +269,7 @@ impl Capture {
         // PipeWire may offer DMA-BUF buffers (with GPU-specific modifiers) that this pipeline can't
         // allocate: "error alloc buffers: Invalid argument". The next variant asks for copies instead.
         let mut failures = Vec::new();
-        for variant in source_variants(&source, options.fps.clamp(1, 240), (portal.width, portal.height)) {
+        for variant in source_variants(&source, options.fps.clamp(1, 120), (portal.width, portal.height)) {
             match Self::from_source(&variant, (portal.width, portal.height), options.clone(), Some(portal.clone())) {
                 Ok(capture) => return Ok(capture),
                 Err(error) => failures.push(error),
@@ -332,7 +332,7 @@ impl Capture {
                 packed,
                 native,
                 size: if packed { packed_size(native, &options) } else { fit(native, (options.width, options.height)) },
-                fps: options.fps.clamp(1, 240),
+                fps: options.fps.clamp(1, 120),
                 first: None,
                 source: source.to_string(),
                 options: options.clone(),
