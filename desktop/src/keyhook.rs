@@ -6,7 +6,12 @@
 //! The hook lives on its own thread with its own message loop: Windows calls a low-level hook on
 //! the thread that set it, and gives up on it (passing the key on, and after repeated timeouts
 //! removing the hook without a word) when that thread is busy. On the window thread, drawing the
-//! stream starved it, so Win, Alt+Tab and Ctrl+Esc stayed on the client while the log said "on".
+//! stream starved it.
+//!
+//! Windows calls no low-level keyboard hook (Secpar's or any other program's) while the window in
+//! front is registered for raw keyboard input, which winit does for Secpar's window. Then Win,
+//! Alt+Tab and Ctrl+Esc stayed on the client on every PC. While the hook is up, the window's raw
+//! keyboard registration is removed; it is put back when the hook comes down.
 use crate::keys::{Escape, EscapeKeys, Filter};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -14,7 +19,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -157,47 +162,49 @@ fn handle(message: u32, info: &KBDLLHOOKSTRUCT) -> bool {
     active.dispatch(info.vkCode as u16, down, now_ms(), BEAT.load(Ordering::Relaxed))
 }
 
-/// What the hook saw while it was up, written to the client log when it comes down: every event
-/// counted, and the non-typing keys (modifiers, Win, Esc, Tab, function and system keys) listed with
-/// their flags and verdict. Letters, digits and punctuation are never recorded.
-static TRACE: Mutex<(u32, Vec<String>)> = Mutex::new((0, Vec::new()));
-
-fn trace(message: u32, info: &KBDLLHOOKSTRUCT, swallow: bool) {
-    let typing = matches!(info.vkCode, 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2);
-    let Ok(mut t) = TRACE.try_lock() else { return };
-    t.0 += 1;
-    if !typing && t.1.len() < 80 {
-        let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
-        t.1.push(format!(
-            "{:#04x}{}{}{}{}",
-            info.vkCode,
-            if up { "u" } else { "d" },
-            if info.flags & LLKHF_INJECTED != 0 { "i" } else { "" },
-            if info.dwExtraInfo != 0 { format!("x{:x}", info.dwExtraInfo) } else { String::new() },
-            if swallow { "S" } else { "P" },
-        ));
-    }
-}
-
-/// The trace of the hook that just came down, for the client log.
-pub fn take_trace() -> String {
-    let Ok(mut t) = TRACE.lock() else { return String::new() };
-    let (count, keys) = std::mem::take(&mut *t);
-    format!("hook saw {count} events; keys (d/u down/up, i injected, x extra info, S sent to host, P passed here): {}", keys.join(" "))
-}
-
 unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && lparam != 0 {
         // SAFETY: for HC_ACTION the system passes a valid KBDLLHOOKSTRUCT.
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let swallow = std::panic::catch_unwind(|| handle(wparam as u32, info)).unwrap_or(false);
-        trace(wparam as u32, info, swallow);
         if swallow {
             return 1;
         }
     }
     // SAFETY: forwards the untouched arguments.
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// The window whose raw keyboard registration is lifted while a hook is up.
+static CAPTURED: AtomicIsize = AtomicIsize::new(0);
+
+/// Raw keyboard input for `hwnd`. While the window in front is registered for raw keyboard input
+/// (winit registers Secpar's window), Windows calls no low-level keyboard hook at all, so Win,
+/// Alt+Tab and Ctrl+Esc stay on this computer. The registration is removed while the keys go to
+/// the host and put back the way winit made it afterwards; Secpar reads no raw keyboard events.
+fn register_keyboard(hwnd: HWND, on: bool) -> bool {
+    use windows_sys::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_DEVNOTIFY, RIDEV_REMOVE};
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x06,
+        dwFlags: if on { RIDEV_DEVNOTIFY } else { RIDEV_REMOVE },
+        hwndTarget: if on { hwnd } else { std::ptr::null_mut() },
+    };
+    // SAFETY: one initialised device of the size passed.
+    unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+}
+
+fn capture_window(hwnd: usize) {
+    if hwnd != 0 && register_keyboard(std::ptr::null_mut(), false) {
+        CAPTURED.store(hwnd as isize, Ordering::SeqCst);
+    }
+}
+
+fn release_window() {
+    let hwnd = CAPTURED.swap(0, Ordering::SeqCst);
+    if hwnd != 0 {
+        register_keyboard(hwnd as HWND, true);
+    }
 }
 
 /// Owns the hook. Dropping it removes the hook and lifts every key the host still holds.
@@ -271,6 +278,13 @@ impl KeyHook {
             }
             return None;
         };
+        #[cfg(test)]
+        let capture = std::env::var_os("SECPAR_TEST_NO_CAPTURE").is_none();
+        #[cfg(not(test))]
+        let capture = true;
+        if capture {
+            capture_window(hwnd);
+        }
         Some(Self { thread: Some(thread), _not_send: PhantomData })
     }
     pub fn take_outcomes(&self) -> Vec<Outcome> {
@@ -288,6 +302,7 @@ impl KeyHook {
 impl Drop for KeyHook {
     fn drop(&mut self) {
         HANDLE.store(0, Ordering::SeqCst);
+        release_window();
         if let Some((id, thread)) = self.thread.take() {
             // SAFETY: posts WM_QUIT to the hook thread, which then removes the hook and ends.
             unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) };
@@ -480,6 +495,24 @@ mod tests {
     #[ignore]
     fn injected_win_reaches_the_host_through_the_real_hook() {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        // The app opens SDL's gamepad subsystem first (see gamepad::sdl), so the test does too.
+        let sdl_first = std::env::var_os("SECPAR_TEST_WITH_SDL").is_some_and(|v| v != "after");
+        let start_sdl = || {
+            // Like the app's controller thread: open SDL, then keep polling it.
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                use crate::gamepad::Source as _;
+                let mut sdl = crate::gamepad::sdl::Sdl::open();
+                let _ = tx.send(sdl.is_some());
+                let end = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < end {
+                    if let Some(sdl) = sdl.as_mut() { sdl.poll(); }
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            });
+            eprintln!("SDL gamepad subsystem open: {}", rx.recv().unwrap());
+        };
+        if sdl_first { start_sdl(); }
         let log: Log = Arc::default();
         let sink_log = log.clone();
         let hook = KeyHook::install_with(7, EscapeKeys::default(), true, Box::new(move |v| {
@@ -487,6 +520,10 @@ mod tests {
             true
         }), || {}, |_| true)
         .expect("hook installs");
+        if std::env::var_os("SECPAR_TEST_WITH_SDL").is_some_and(|v| v == "after") {
+            start_sdl();
+            std::thread::sleep(Duration::from_millis(500));
+        }
         let key = |vk: u16, flags: u32| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0x5B, dwFlags: flags | KEYEVENTF_EXTENDEDKEY, time: 0, dwExtraInfo: 0 } },
@@ -508,7 +545,93 @@ mod tests {
         drop(hook);
         let pairs = pairs(&log);
         assert!(pairs.starts_with(&[(0x5B, true), (0x5B, false)]), "the host got Win down and up: {pairs:?}");
-        let trace = take_trace();
-        assert!(trace.contains("0x5bdiS") && trace.contains("0x5buiS"), "{trace}");
+    }
+
+    /// The case that failed on every PC: Secpar's window is in front and registered for raw keyboard
+    /// input as winit does it (SECPAR_TEST_RAW=notify). Win alone and Win+R sent from another thread
+    /// must reach the host and open nothing locally. With SECPAR_TEST_NO_CAPTURE the registration
+    /// stays and the local Start menu opens: the bug.
+    /// Touches the real desktop: `cargo test --lib own_window -- --ignored`.
+    #[test]
+    #[ignore]
+    fn system_keys_reach_the_host_when_secpar_is_in_front() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        let class: Vec<u16> = "SecparKeyTest\0".encode_utf16().collect();
+        // SAFETY: a plain window class and window owned by this test thread.
+        let hwnd = unsafe {
+            let wc = WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), lpszClassName: class.as_ptr(), hInstance: GetModuleHandleW(std::ptr::null()), ..std::mem::zeroed() };
+            RegisterClassW(&wc);
+            CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 400, 300, std::ptr::null_mut(), std::ptr::null_mut(), wc.hInstance, std::ptr::null())
+        };
+        assert!(!hwnd.is_null());
+        if let Some(flags) = std::env::var_os("SECPAR_TEST_RAW") {
+            // Raw keyboard input for the window, as winit registers it.
+            use windows_sys::Win32::UI::Input::*;
+            let flags = match flags.to_str() { Some("sink") => RIDEV_DEVNOTIFY | RIDEV_INPUTSINK, _ => RIDEV_DEVNOTIFY };
+            let devices = [
+                RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: flags, hwndTarget: hwnd },
+                RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: flags, hwndTarget: hwnd },
+            ];
+            assert_ne!(unsafe { RegisterRawInputDevices(devices.as_ptr(), 2, size_of::<RAWINPUTDEVICE>() as u32) }, 0);
+        }
+        if std::env::var_os("SECPAR_TEST_WITH_SDL").is_some() {
+            // The app's controller thread: SDL opened and polled while the window is in front.
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                use crate::gamepad::Source as _;
+                let mut sdl = crate::gamepad::sdl::Sdl::open();
+                let _ = tx.send(sdl.is_some());
+                let end = Instant::now() + Duration::from_secs(6);
+                while Instant::now() < end {
+                    if let Some(sdl) = sdl.as_mut() { sdl.poll(); }
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            });
+            eprintln!("SDL open: {}", rx.recv().unwrap());
+        }
+        let key = |vk: u16, up: bool| {
+            let ext = matches!(vk, 0x5B | 0x5C);
+            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 } | if ext { KEYEVENTF_EXTENDEDKEY } else { 0 }, time: 0, dwExtraInfo: 0 } } }
+        };
+        let pump = |ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                heartbeat();
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                // SAFETY: this thread's queue, so the test window handles its messages.
+                while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                    unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
+                }
+                if let Some(active) = HOOK.lock().unwrap().as_mut() { active.flush(); }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // A key press lets this process take the foreground, as a click on the stream does.
+        let shift = [key(0x10, false), key(0x10, true)];
+        unsafe { SendInput(2, shift.as_ptr(), size_of::<INPUT>() as i32) };
+        unsafe { SetForegroundWindow(hwnd) };
+        pump(300);
+        assert_eq!(unsafe { GetForegroundWindow() }, hwnd, "the test window is in front");
+        let log: Log = Arc::default();
+        let sink_log = log.clone();
+        let hook = KeyHook::install_with(hwnd as usize, EscapeKeys::default(), true, Box::new(move |v| { sink_log.lock().unwrap().push(v); true }), || {}, is_foreground).expect("hook installs");
+        // Injected keys other than Win stay on this computer by design (laptop Fn functions), so
+        // only Win and Win+letter can be checked with SendInput.
+        let chords: [&[u16]; 2] = [&[0x5B], &[0x5B, 0x52]];
+        for chord in chords {
+            let mut inputs: Vec<INPUT> = chord.iter().map(|vk| key(*vk, false)).collect();
+            inputs.extend(chord.iter().rev().map(|vk| key(*vk, true)));
+            let sent = std::thread::spawn(move || unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) });
+            pump(600);
+            assert_eq!(sent.join().unwrap() as usize, chord.len() * 2);
+            assert_eq!(unsafe { GetForegroundWindow() }, hwnd, "nothing opened locally for {chord:x?}; host got {:x?}", pairs(&log));
+        }
+        drop(hook);
+        let pairs = pairs(&log);
+        // An injected R stays with the window (the app's window path sends it on); only Win is the hook's.
+        for vk in [0x5B] {
+            assert!(pairs.contains(&(vk, true)) && pairs.contains(&(vk, false)), "{vk:#x} reached the host: {pairs:x?}");
+        }
+        unsafe { DestroyWindow(hwnd) };
     }
 }

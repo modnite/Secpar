@@ -851,7 +851,7 @@ impl App {
             }
             if remove || !self.stream_active() {
                 self.hook = None;
-                secpar_client::connlog::note("keys", "keys", &format!("hook off; {}", keyhook::take_trace()), 0);
+                secpar_client::connlog::note("keys", "keys", "hook off", 0);
                 for m in self.input.keys_to_hook(false) {
                     self.send(Command::Input(m));
                 }
