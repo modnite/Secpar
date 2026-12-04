@@ -60,9 +60,11 @@ try {
         $changed=$true
     }
     $helpers = @('secpar-host-service','secpar-host-worker')
+    # Staged beside the config like vdd/ and referenced relatively: the bundler drops the drive
+    # letter of an absolute resource path, which breaks when the build folder is on another drive.
+    $stagedHelpers = Join-Path $repo 'host/src-tauri/helpers'
     foreach ($helper in $helpers) {
-        # Forward slashes: the bundler loses the drive letter of a backslashed absolute path.
-        $resources[((Join-Path $HostTarget "release/$helper.exe") -replace '\\','/')] = "$helper.exe"
+        $resources["helpers/$helper.exe"] = "$helper.exe"
     }
     $changed = $true
     if ($changed) {
@@ -84,8 +86,10 @@ try {
     # One installation with dedicated Windows executables for the privileged host roles.
     New-Item -ItemType Directory -Path (Join-Path $HostTarget 'release') -Force | Out-Null
     Copy-Item -LiteralPath $desktop -Destination (Join-Path $HostTarget 'release/secpar-desktop.exe') -Force
+    New-Item -ItemType Directory -Path $stagedHelpers -Force | Out-Null
     foreach ($helper in $helpers) {
         Copy-Item -LiteralPath (Join-Path $DesktopTarget "release/$helper.exe") -Destination (Join-Path $HostTarget "release/$helper.exe") -Force
+        Copy-Item -LiteralPath (Join-Path $DesktopTarget "release/$helper.exe") -Destination (Join-Path $stagedHelpers "$helper.exe") -Force
     }
     New-Item -ItemType Directory -Path (Join-Path $repo 'host/dist') -Force | Out-Null
     $env:CARGO_TARGET_DIR = $HostTarget
