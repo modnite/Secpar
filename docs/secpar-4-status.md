@@ -352,3 +352,11 @@ Dedicated VRAM and per-engine utilization are separate measurements.
 See delivery-status.md for the system GPU sample and installer checks.
 - r39 (2026-12-03): owner confirms the in-app updater reopened Secpar after updating, and latency
   stays low on the desktop (a game not yet tested).
+- 4.2.0-r47 (2026-12-04): Win, Alt+Tab, Ctrl+Esc and Win+letter reach the host from Windows clients
+  again. Cause, measured on NIGG10 and in the T480's log: while the window in front is registered
+  for raw keyboard input (winit registers Secpar's), Windows calls no low-level keyboard hook at all,
+  Secpar's or any other program's, so the hook saw 0 events during streams. The hook now lifts the
+  window's raw keyboard registration while it is up and restores it after. Test:
+  `cargo test --lib secpar_is_in_front -- --ignored` with SECPAR_TEST_RAW=notify (with
+  SECPAR_TEST_NO_CAPTURE it reproduces the bug). r42-r46 were steps toward this (window click
+  focus, hook thread, logging); the r46 key trace is removed.

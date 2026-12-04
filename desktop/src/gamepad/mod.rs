@@ -8,7 +8,7 @@ pub mod map;
 #[cfg(target_os = "linux")]
 pub mod evdev;
 #[cfg(windows)]
-mod sdl;
+pub(crate) mod sdl;
 #[cfg(windows)]
 pub mod xinput;
 
