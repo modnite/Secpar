@@ -313,6 +313,8 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   ignore the body and send a key frame). FFmpeg encoders (QSV, AMF, FFmpeg NVENC) and HEVC no
   longer refresh at all and recover with key frames. Verified on NIGG10: a decode started mid
   stream heals to the identical picture after the requested sweep.
+- r38 confirmed by the owner (2026-11-29): no pulsing on the LAN (T480 from NIGG10). Send logs from
+  both: 0 frames lost, 0 key frame and resend requests; NVENC 3-6 ms a frame.
 - NIGG10's machine PATH holds `C:\Program Files\WSL"` (a stray quote): Gradle's unit-test JVM
   fails to start ("Could not find or load main class Files\MPV"). Run the tests with that entry
   removed from the process PATH.
