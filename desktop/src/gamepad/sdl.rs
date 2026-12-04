@@ -223,4 +223,40 @@ mod tests {
             assert!(source.poll().iter().all(|(id, _)| *id != key));
         }
     }
+
+    /// Every controller type a Windows host creates, read back through SDL as a game would: A held,
+    /// left stick right and up, left trigger half way. Needs libVIIPER.dll beside the test and the
+    /// usbip-win2 driver: `cargo test --lib host_controller_kinds -- --ignored`.
+    #[test]
+    #[ignore]
+    fn host_controller_kinds_read_back_as_sent() {
+        use pc_remote_host::pad::{Bus, PadKind, PadState, Viiper};
+        let bus = Viiper::connect().expect("VIIPER and its driver");
+        let mut source = Sdl::open().expect("SDL gamepad subsystem");
+        let before: Vec<u64> = source.poll().into_iter().map(|(k, _)| k).collect();
+        let sent = PadState { btn: A, lt: 128, rt: 0, lx: 30000, ly: 30000, rx: 0, ry: 0 };
+        let kinds = [PadKind::X360, PadKind::Ds4, PadKind::DualSense];
+        for kind in kinds {
+            let mut pad = bus.plug_kind(0, kind, Box::new(|_, _| {})).expect("plug");
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            let mut seen = None;
+            while std::time::Instant::now() < end && seen.is_none() {
+                assert!(pad.update(&sent));
+                let all = source.poll();
+                seen = all.into_iter().find(|(k, s)| !before.contains(k) && s.btn & A != 0);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let (key, _) = seen.unwrap_or_else(|| panic!("{kind:?}: SDL saw no new pad with A held"));
+            // Read again once the device has settled.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(pad.update(&sent));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let (_, s) = source.poll().into_iter().find(|(k, _)| *k == key).expect("still there");
+            eprintln!("{kind:?}: btn {:#06x} lt {} lx {} ly {}", s.btn, s.lt, s.lx, s.ly);
+            assert!(s.lx > 20000 && s.ly > 20000, "{kind:?}: stick right and up, got {} {}", s.lx, s.ly);
+            assert!(s.lt > 100, "{kind:?}: analog trigger");
+            drop(pad);
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
+    }
 }

@@ -178,23 +178,9 @@ fn sony<Bt: Copy + Default>(s: &PadState, buttons: u32, dpad: u8, wide: impl Fn(
     }
 }
 
-/// The DualShock 4 d-pad is a hat: 0 up, clockwise to 7, 8 released.
-fn hat(btn: u16) -> u8 {
-    match (btn & UP != 0, btn & RIGHT != 0, btn & DOWN != 0, btn & LEFT != 0) {
-        (true, true, _, _) => 1,
-        (_, true, true, _) => 3,
-        (_, _, true, true) => 5,
-        (true, _, _, true) => 7,
-        (true, ..) => 0,
-        (_, true, ..) => 2,
-        (_, _, true, _) => 4,
-        (.., true) => 6,
-        _ => 8,
-    }
-}
-
 fn ds4(s: &PadState) -> SonyState<u16> {
-    sony(s, if s.btn & GUIDE != 0 { 0x0001 } else { 0 }, hat(s.btn), |b| b as u16)
+    // VIIPER takes the d-pad as a bit set (up, down, left, right as in XInput) and builds the hat.
+    sony(s, if s.btn & GUIDE != 0 { 0x0001 } else { 0 }, (s.btn & 0x0f) as u8, |b| b as u16)
 }
 
 fn dualsense(s: &PadState) -> SonyState<u32> {
@@ -429,7 +415,9 @@ impl Bus for Viiper {
     }
 
     fn kinds(&self) -> &[PadKind] {
-        &[PadKind::Ds4, PadKind::DualSense, PadKind::Ns2Pro]
+        // Switch 2 Pro is left out: it sends no input until a USB setup handshake that only SDL
+        // with libusb performs, so Windows games never saw it move (checked 2026-12-04).
+        &[PadKind::Ds4, PadKind::DualSense]
     }
 
     fn plug_kind(&self, _id: u8, kind: PadKind, rumble: Rumble) -> Option<Box<dyn Target>> {
@@ -509,14 +497,13 @@ mod tests {
         let s = PadState { btn: A | Y | UP | RIGHT | GUIDE, lt: 200, rt: 0, lx: -32768, ly: 32767, rx: 0, ry: -32768 };
         let d = ds4(&s);
         assert_eq!(d.buttons, 0x20 | 0x80 | 0x400 | 0x0001);
-        assert_eq!((d.dpad, d.l2, d.lx, d.ly, d.ry), (1, 200, -128, -128, 127));
+        assert_eq!((d.dpad, d.l2, d.lx, d.ly, d.ry), (0x09, 200, -128, -128, 127));
         let d = dualsense(&s);
         assert_eq!(d.buttons, 0x20 | 0x80 | 0x400 | 0x1_0000);
         assert_eq!(d.dpad, 0x09);
         let n = ns2(&s);
         assert_eq!(n.buttons, 0x1 | 0x8 | 0x800 | 0x200 | 0x2000 | 0x1_0000);
         assert_eq!((n.lx, n.ly, n.ry), (0, 4095, 0));
-        assert_eq!(hat(0), 8);
     }
 
     /// Needs libVIIPER.dll beside the test binary and the usbip-win2 driver; skipped otherwise.

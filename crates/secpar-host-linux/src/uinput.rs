@@ -504,6 +504,20 @@ impl Bus for UinputBus {
         let device = Device::create(id, rumble).ok()?;
         Some(Box::new(PadDevice::new(device)))
     }
+
+    /// DualShock 4 and DualSense through /dev/uhid when this user may use it.
+    fn kinds(&self) -> &[secpar_host_core::pad::PadKind] {
+        use secpar_host_core::pad::PadKind;
+        if crate::uhid::available() { &[PadKind::Ds4, PadKind::DualSense] } else { &[] }
+    }
+
+    fn plug_kind(&self, id: u8, kind: secpar_host_core::pad::PadKind, rumble: Rumble) -> Option<Box<dyn Target>> {
+        use secpar_host_core::pad::PadKind;
+        match kind {
+            PadKind::Ds4 | PadKind::DualSense => crate::uhid::plug(id, kind, rumble),
+            _ => self.plug(id, rumble),
+        }
+    }
 }
 
 #[cfg(test)]

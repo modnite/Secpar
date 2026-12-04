@@ -360,3 +360,12 @@ See delivery-status.md for the system GPU sample and installer checks.
   `cargo test --lib secpar_is_in_front -- --ignored` with SECPAR_TEST_RAW=notify (with
   SECPAR_TEST_NO_CAPTURE it reproduces the bug). r42-r46 were steps toward this (window click
   focus, hook thread, logging); the r46 key trace is removed.
+- 4.2.0-r48 (2026-12-04), all platforms: Linux hosts create DualShock 4 and DualSense through
+  /dev/uhid (hid-playstation binds them; the Arch package grants /dev/uhid and /dev/uinput to the
+  seat user). Switch 2 Pro removed: on Windows it sends no input without a USB setup handshake.
+  The DualShock 4 d-pad mapping is fixed (it read "right" at rest); every kind reads back through
+  SDL as sent. The Windows hosting worker restarts the tray when it is not running. OMV drops the
+  Wrangler trace store daily at 04:30 (/etc/cron.d/secpar-trace-cleanup).
+  r48 also stops the Windows host stepping the stream down to smaller sizes (the owner saw 1080p
+  fall to 540p on Android): bitrate and FEC still adapt, and a slow encoder costs frame rate, not
+  resolution. Linux hosts never stepped down.

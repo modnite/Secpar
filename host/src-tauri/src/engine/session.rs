@@ -1,7 +1,7 @@
 //! One PRS stream to one phone: the UDP socket, PROBE address learning, video/audio threads,
 //! input, REPORT-driven bitrate and the 5 s timeout. Dropping it ends everything.
 
-use super::bitrate::{notch_size, notches_below, Bitrate, Target};
+use super::bitrate::{notch_size, Bitrate, Target};
 use super::capture::{self, SharedCapture};
 use super::convert::{fit, Convert};
 use super::encode::{codec_name, parse_codec, Encoder};
@@ -654,7 +654,9 @@ impl Video {
             // after a loss: the rest of the stream recovers with key frames instead.
             if cost.0.elapsed() >= Duration::from_secs(3) {
                 let avg = if cost.2 == 0 { Duration::ZERO } else { cost.1 / cost.2 };
-                let max_notch = notches_below(self.base.1).len() as u8;
+                // The stream keeps the size the person chose (owner, 2026-12-04): a slow encoder
+                // costs frame rate, never resolution.
+                let max_notch = 0u8;
                 if !settings.no_refresh && self.enc.refreshing() && avg * 10 > interval * 6 {
                     crate::log::line(&format!("stream: gradual refresh slows this encoder ({:.0} ms a frame); recovering with key frames instead", avg.as_secs_f64() * 1000.));
                     settings.no_refresh = true;
@@ -1272,7 +1274,9 @@ impl StreamSession {
         }
         sh.punch(p.cands.iter().copied());
         // step-down notches follow the size actually streamed
-        let mut br = Bitrate::new(p.max_kbps, notches_below(info.base.1).len() as u8);
+        // No resolution notches: the controller adapts bitrate and FEC only, so the picture never
+        // drops to a smaller size on its own (owner, 2026-12-04).
+        let mut br = Bitrate::new(p.max_kbps, 0);
         let ssh = sh.clone();
         let sender = std::thread::spawn(move || {
             while let Ok((packets, due)) = out_rx.recv() {

@@ -60,11 +60,18 @@ sent meanwhile is held and applied when it does.
 ![Desktop Client settings with the Controllers group](screenshots/secpar4/client-settings-controllers-800x860.png)
 ![Android Settings, Controls, with Appears as](screenshots/secpar4/android-settings-controls-1080x2400.png)
 
-Client settings have "Appears as" under Controllers: Xbox 360 (default), DualShock 4, DualSense
-or Switch 2 Pro. It applies from the next connection. Hosts that cannot create the chosen kind,
-such as Linux hosts and older Secpar versions, use Xbox 360. Many Windows games read only Xbox
-controllers; the others suit games and launchers that support them, such as Steam Input. Switch 2
-Pro rumble is not passed back yet.
+Client settings have "Appears as" under Controllers: Xbox 360 (default), DualShock 4 or
+DualSense. It applies from the next connection. Windows hosts create all three with VIIPER.
+Linux hosts create DualShock 4 and DualSense through `/dev/uhid` when the signed-in user may use
+it (the Arch package grants that; see docs/linux.md), and the kernel's hid-playstation driver
+binds them as Sony pads with rumble. Hosts that cannot create the chosen kind, and older Secpar
+versions, use Xbox 360. Many Windows games read only Xbox controllers; PlayStation pads suit
+games and launchers that support them, such as Steam Input.
+
+Checked 2026-12-04: on NIGG10 each kind read back through SDL as sent (A, left stick right and
+up, left trigger); on a Linux 7.1 kernel both PlayStation pads bound to hid-playstation. A Switch
+2 Pro was tried and dropped: it sends no input until a USB setup handshake that Windows games do
+not perform.
 
 When a client disconnects, its virtual controllers stay plugged in with all inputs released. The
 same client can reclaim them while another remote controller is in use or within five seconds
