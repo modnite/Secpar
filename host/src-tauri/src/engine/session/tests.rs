@@ -1,21 +1,23 @@
 use super::*;
 
 #[test]
-fn idle_frames_keep_two_slot_cadence_when_timer_wakeups_vary() {
-    let interval=Duration::from_nanos(16_666_667);
-    let origin=Instant::now();let mut sent=origin;let mut sent_slot=0;
-    let jitter=[700i64,-400,900,-600,300,-700];
-    let mut count=0;
-    for slot in 1..=120 {
-        let due=origin+interval*slot;
-        let us=jitter[(slot as usize-1)%jitter.len()];
-        let woke=if us>=0 {due+Duration::from_micros(us as u64)} else {due-Duration::from_micros((-us) as u64)};
-        if idle_repeat_due(Duration::from_secs(1),woke.duration_since(sent),interval) {
-            assert_eq!(slot-sent_slot,2);sent=woke;sent_slot=slot;count+=1;
+fn idle_frames_are_capped_independently_of_stream_rate() {
+    for fps in [30, 60, 120] {
+        let interval = stream_interval(fps, None);
+        let mut sent = Duration::ZERO;
+        let mut count = 0;
+        for slot in 1..=fps * 3 {
+            let now = interval * slot;
+            if idle_repeat_due(now - sent, false) {
+                sent = now;
+                count += 1;
+            }
         }
+        assert!((5..=6).contains(&count), "{fps} fps stream sent {count} repeats in 3 s");
     }
-    assert_eq!(count,60);
-    assert!(idle_repeat_due(Duration::from_millis(100),Duration::ZERO,interval));
+    assert!(!idle_repeat_due(Duration::from_millis(499), false));
+    assert!(idle_repeat_due(Duration::from_millis(500), false));
+    assert!(idle_repeat_due(Duration::ZERO, true));
 }
 
 #[test]
@@ -303,7 +305,12 @@ fn loopback_streams_full_colour_frames() {
 }
 
 fn loopback(chroma444: bool) {
-    let p = Params { w: 1280, h: 720, fps: 60, codecs: vec!["h264".into()], max_kbps: 10000, audio: true, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444 };
+    let (w, h, max_kbps) = if std::env::var_os("SECPAR_TEST_NATIVE_RESOLUTION").is_some() {
+        (0, 0, 40_000)
+    } else {
+        (1280, 720, 10_000)
+    };
+    let p = Params { w, h, fps: 60, codecs: vec!["h264".into()], max_kbps, audio: true, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444 };
     let notify: Notify = Arc::new(|_| {});
     let (ready, session) = match StreamSession::start(p, IpAddr::from([127, 0, 0, 1]), notify, Box::new(|_| {})) {
         Ok(r) => r,
@@ -387,7 +394,7 @@ fn loopback(chroma444: bool) {
                 // waiting for a keyframe: skip
             } else {
                 need_key = false;
-                decodable.push((next_id, key, at.saturating_sub(cap)));
+                decodable.push((next_id, key, at.saturating_sub(cap), at));
             }
             next_id += 1;
         }
@@ -415,11 +422,12 @@ fn loopback(chroma444: bool) {
         decodable.len() as f64 / secs,
         lat.get(lat.len() / 2).copied().unwrap_or(0)
     );
-    assert!(decodable.len() >= 120, "only {} frames", decodable.len());
+    assert!(decodable.len() >= 12, "only {} decodable frames", decodable.len());
     assert!(decodable[0].1, "decoding starts at a keyframe");
-    // Desktop Duplication only produces frames when the screen changes, so a still desktop gives
-    // fewer than the display rate: this checks frames keep flowing through FEC, not the PC's activity.
-    assert!(done.len() as f64 / secs > 20.0, "frame rate through FEC: {:.1} fps", done.len() as f64 / secs);
+    // The desktop can be static, with only two keepalives per second. Test that video still
+    // recovers through packet loss within a few keepalives, regardless of desktop activity.
+    let max_gap = decodable.windows(2).map(|p| p[1].3.saturating_sub(p[0].3)).max().unwrap();
+    assert!(max_gap < 2_500_000, "stalled for {max_gap} us between decodable frames");
     assert!(p95 < 50_000, "capture→receive p95 {p95} µs");
     drop(session);
 }

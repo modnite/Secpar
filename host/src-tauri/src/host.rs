@@ -163,6 +163,7 @@ impl HostSession {
         let mut inp = input::Input::with_rect(input::SendInputEmitter, self.rect.clone());
         let gate = self.gate.clone();
         let mut checked = None;
+        let mut pad_results = [None; pad::MAX_CONTROLLERS];
         Box::new(move |m| {
             if let Some(g) = &gate {
                 if gate_blocked(g, &mut checked) || !matches!(guest::verdict(&m, g), guest::Verdict::Allow) {
@@ -171,13 +172,21 @@ impl HostSession {
             }
             match m {
             ClientMsg::Pad { id, btn, lt, rt, lx, ly, rx, ry } => {
-                if let Some(p) = pads.lock().unwrap().as_mut() {
-                    let _ = p.pad(id, &pad::PadState { btn, lt, rt, lx, ly, rx, ry });
+                let result = pads.lock().unwrap().as_mut().ok_or("bus_unavailable")
+                    .and_then(|p| p.pad(id, &pad::PadState { btn, lt, rt, lx, ly, rx, ry }));
+                if let Some(last) = pad_results.get_mut(id as usize) {
+                    if *last != Some(result) {
+                        *last = Some(result);
+                        crate::log::line(&format!("stream: gamepad {id}: {}", result.err().unwrap_or("accepted")));
+                    }
                 }
             }
             ClientMsg::PadOff { id } => {
                 if let Some(p) = pads.lock().unwrap().as_mut() {
                     p.off(id);
+                }
+                if let Some(last) = pad_results.get_mut(id as usize) {
+                    *last = None;
                 }
             }
             m => {

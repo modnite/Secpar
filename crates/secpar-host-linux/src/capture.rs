@@ -3,7 +3,7 @@
 use crate::portal::Portal;
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::AppSink;
-use std::{sync::Arc, time::Duration};
+use std::{sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
 
 #[derive(Clone)]
 pub struct VideoOptions {
@@ -315,9 +315,14 @@ impl Capture {
                 .and_then(|e| e.downcast::<AppSink>().ok())
             else {
                 failures.push(format!("{}: missing encoded output",encoder.factory));
-                discard(pipeline, encoder.factory);
+                let _ = pipeline.set_state(gst::State::Null);
                 continue;
             };
+            if is_va(encoder.factory) && !reserve_va_chain(&VA_CHAINS) {
+                failures.push(format!("{}: VA encoder memory limit reached for this host process", encoder.factory));
+                let _ = pipeline.set_state(gst::State::Null);
+                continue;
+            }
             if pipeline.set_state(gst::State::Playing).is_err() {
                 failures.push(format!("{}: {}",encoder.factory,pipeline_error(&pipeline).unwrap_or_else(||"could not start capture".into())));
                 discard(pipeline, encoder.factory);
@@ -383,7 +388,13 @@ impl Capture {
     }
     pub fn set_size(&mut self, wanted: (u32, u32)) -> Option<(u32, u32)> {
         // A packed stream's two caps (Y444 and the relabelled frame) change together with a new chain.
-        if self.packed || replaces_chain_on_resize(self.encoder_name, parked_chains()) {
+        if is_va(self.encoder_name) {
+            if VA_CHAINS.load(Ordering::Relaxed) >= MAX_VA_CHAINS {
+                return None;
+            }
+            return self.set_size_by_new_chain(wanted);
+        }
+        if self.packed {
             return self.set_size_by_new_chain(wanted);
         }
         self.set_size_in_place(wanted)
@@ -499,20 +510,24 @@ fn pipeline_error(pipeline: &gst::Pipeline) -> Option<String> {
 }
 /// Pipelines of VA encoders that were stopped but not torn down; see `discard`.
 static PARKED: std::sync::Mutex<Vec<gst::Pipeline>> = std::sync::Mutex::new(Vec::new());
-/// Idle parked chains the host keeps before it resizes a VA stream in place again (about 10 MB each).
-const MAX_PARKED: usize = 24;
-fn parked_chains() -> usize {
-    PARKED.lock().map_or(MAX_PARKED, |p| p.len())
+/// Bound active and parked VA chains together, including failed startups.
+const MAX_VA_CHAINS: usize = 8;
+static VA_CHAINS: AtomicUsize = AtomicUsize::new(0);
+
+fn is_va(encoder: &str) -> bool {
+    encoder.starts_with("va")
 }
-/// Whether a size change builds a new chain instead of renegotiating the running encoder.
-fn replaces_chain_on_resize(encoder: &str, parked: usize) -> bool {
-    encoder.starts_with("va") && parked < MAX_PARKED
+
+fn reserve_va_chain(chains: &AtomicUsize) -> bool {
+    chains.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        (n < MAX_VA_CHAINS).then_some(n + 1)
+    }).is_ok()
 }
 /// Stops a chain that is no longer used. Tearing down a VA encoder aborts the process on Intel's iHD driver
 /// ("free(): invalid pointer" in vaDestroyContext), so one disconnect would end the whole app. A VA chain is
 /// paused and parked instead, freed when the host exits; the others are torn down.
 fn discard(pipeline: gst::Pipeline, encoder: &str) {
-    if encoder.starts_with("va") {
+    if is_va(encoder) {
         let _ = pipeline.set_state(gst::State::Paused);
         if let Ok(mut parked) = PARKED.lock() {
             parked.push(pipeline);
@@ -694,13 +709,13 @@ mod tests {
         assert!(worked > 0, "no variant captured");
     }
     #[test]
-    fn a_va_encoder_is_never_renegotiated_in_place() {
-        assert!(replaces_chain_on_resize("vah264enc", 0));
-        assert!(replaces_chain_on_resize("vah265enc", MAX_PARKED - 1));
-        assert!(!replaces_chain_on_resize("vah264enc", MAX_PARKED), "parked chains are bounded");
-        assert!(!replaces_chain_on_resize("x264enc", 0));
-        assert!(!replaces_chain_on_resize("nvh264enc", 0));
-        assert!(!replaces_chain_on_resize("openh264enc", 0));
+    fn va_chain_budget_includes_every_attempt_that_can_keep_gpu_surfaces() {
+        let chains = AtomicUsize::new(0);
+        for _ in 0..MAX_VA_CHAINS {
+            assert!(reserve_va_chain(&chains));
+        }
+        assert!(!reserve_va_chain(&chains));
+        assert_eq!(chains.load(Ordering::Relaxed), MAX_VA_CHAINS);
     }
     #[test]
     fn every_source_variant_is_pinned_to_the_display_size() {

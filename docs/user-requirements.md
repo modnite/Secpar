@@ -289,3 +289,20 @@ Release-shape corrections, 2026-11-15 (the owner's questions, verbatim intent):
 - "I am not ready until I say I am ready": keep working and shipping verified
   increments; do not present anything as finished or as a release until the owner
   says so. Say plainly what is proven, on which machine, and what is not.
+
+2026-12-03: Desktop Settings labels are Client and Host. Paired devices
+starts collapsed at the bottom of Computers and expands upward. The
+Windows window must redraw on stream disconnect while retaining its low
+idle GPU use. The themed installer should launch Secpar after interactive
+setup and preserve automatic reopening after in-app updates. The Windows
+host replacement for ViGEmBus must preserve game compatibility, controller
+order and reconnect behavior, and must keep or improve input latency.
+
+The Windows installer should theme the title bar, borders and buttons.
+Controls must render correctly on the first visible frame. Remove the
+teal stripe along the left edge. Keep automatic launch and silent
+update compatibility. Bundle the Windows virtual controller driver
+with setup if it can be installed safely in the same operation.
+Desktop Client settings needs a dropdown for the controller model
+that the remote host presents. Keep the choice separate from the
+client's physical controller and respect the host's supported models.

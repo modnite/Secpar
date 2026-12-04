@@ -1,4 +1,5 @@
 use crate::picture::Picture;
+use super::AsyncFault;
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
 use gstreamer_video::{VideoFrameRef, VideoInfo};
@@ -8,7 +9,25 @@ use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicBool, Orderin
 #[derive(Debug)]
 pub enum Failure { Backpressure, Device }
 
-struct Pending { pts: u64, generation: u64, submitted: Instant }
+struct Pending { pts: u64, generation: u64, submitted: Instant, limit: Duration }
+
+#[derive(Default)]
+struct DecodeTimes(VecDeque<(Instant, bool)>);
+
+impl DecodeTimes {
+    fn record(&mut self, now: Instant, slow: bool) -> bool {
+        if self.0.back().is_some_and(|(at, _)| now.duration_since(*at) > Duration::from_secs(1)) {
+            self.0.clear();
+        }
+        while self.0.front().is_some_and(|(at, _)| now.duration_since(*at) > Duration::from_millis(2500)) {
+            self.0.pop_front();
+        }
+        self.0.push_back((now, slow));
+        self.0.len() >= 8
+            && self.0.front().is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(2))
+            && self.0.iter().filter(|(_, slow)| *slow).count() * 4 >= self.0.len() * 3
+    }
+}
 
 pub struct Hardware {
     pipeline: gst::Pipeline,
@@ -21,6 +40,8 @@ pub struct Hardware {
     pending: Arc<Mutex<VecDeque<Pending>>>,
     failed: Arc<AtomicBool>,
     progressed: Arc<AtomicBool>,
+    slow: Arc<AtomicBool>,
+    times: Arc<Mutex<DecodeTimes>>,
 }
 impl Hardware {
     pub fn open(factory: &str) -> Result<Self, ()> {
@@ -30,38 +51,71 @@ impl Hardware {
         let input = pipeline.by_name("input").ok_or(())?.downcast::<AppSrc>().map_err(|_| ())?;
         let output = pipeline.by_name("output").ok_or(())?.downcast::<AppSink>().map_err(|_| ())?;
         let hardware = Self { pipeline, input, output, sequence:0, epoch:None, last_pts:None,
-            asynchronous:false, pending:Arc::new(Mutex::new(VecDeque::new())), failed:Arc::new(AtomicBool::new(false)), progressed:Arc::new(AtomicBool::new(false)) };
+            asynchronous:false, pending:Arc::new(Mutex::new(VecDeque::new())), failed:Arc::new(AtomicBool::new(false)), progressed:Arc::new(AtomicBool::new(false)),
+            slow:Arc::new(AtomicBool::new(false)), times:Arc::default() };
         hardware.pipeline.set_state(gst::State::Playing).map_err(|_| ())?;
         Ok(hardware)
     }
     /// Deliver pictures from the pipeline's output thread. Input never waits for a
     /// particular frame, and a final picture is delivered even if input goes idle.
-    pub fn enable_async_output(&mut self, deliver: impl Fn(u64, Picture)+Send+Sync+'static) {
+    pub fn enable_async_output(
+        &mut self,
+        deliver: impl Fn(u64, Picture) + Send + Sync + 'static,
+        wake_worker: impl Fn() + Send + Sync + 'static,
+    ) {
+        let wake_worker = Arc::new(wake_worker);
+        let wake_bus = wake_worker.clone();
+        let bus_failed = self.failed.clone();
+        if let Some(bus) = self.pipeline.bus() {
+            bus.set_sync_handler(move |_, message| {
+                if message.type_() == gst::MessageType::Error {
+                    bus_failed.store(true, Ordering::Release);
+                    wake_bus();
+                    return gst::BusSyncReply::Drop;
+                }
+                gst::BusSyncReply::Pass
+            });
+            if bus.pop_filtered(&[gst::MessageType::Error]).is_some() {
+                self.failed.store(true, Ordering::Release);
+            }
+        }
         let pending=self.pending.clone();
         let failed=self.failed.clone();
         let progressed=self.progressed.clone();
+        let slow=self.slow.clone();
+        let times=self.times.clone();
         self.output.set_callbacks(AppSinkCallbacks::builder().new_sample(move |sink| {
             let result=(|| {
                 let sample=sink.pull_sample().map_err(|_| gst::FlowError::Error)?;
                 let pts=sample.buffer().and_then(|b|b.pts()).ok_or(gst::FlowError::Error)?.nseconds();
                 let image=picture(&sample).map_err(|_| gst::FlowError::Error)?;
-                let generation={
+                let frame={
                     let mut queued=pending.lock().unwrap();
                     let at=queued.iter().position(|p|p.pts==pts).ok_or(gst::FlowError::Error)?;
-                    let generation=queued[at].generation;
-                    queued.drain(..=at);
-                    generation
+                    queued.drain(..=at).last().unwrap()
                 };
                 progressed.store(true,Ordering::Relaxed);
-                deliver(generation,image);
+                let now = Instant::now();
+                let exceeded = times.lock().unwrap().record(now, now.duration_since(frame.submitted) > frame.limit);
+                if exceeded && !slow.swap(true, Ordering::AcqRel) {
+                    wake_worker();
+                }
+                deliver(frame.generation,image);
                 Ok(gst::FlowSuccess::Ok)
             })();
-            if result.is_err() {failed.store(true,Ordering::Relaxed);}
+            if result.is_err() { failed.store(true, Ordering::Release); wake_worker(); }
             result
         }).build());
         self.asynchronous=true;
     }
     pub fn take_progress(&self)->bool {self.progressed.swap(false,Ordering::Relaxed)}
+    pub(super) fn async_fault(&self) -> Option<AsyncFault> {
+        if self.failed.load(Ordering::Acquire) {
+            Some(AsyncFault::Device)
+        } else {
+            self.slow.load(Ordering::Acquire).then_some(AsyncFault::Slow)
+        }
+    }
     pub fn reset(&mut self)->Result<(),()> {
         // READY stops streaming callbacks and flushes appsrc/appsink and the DPB.
         // Clear metadata only after those callbacks have stopped.
@@ -69,6 +123,8 @@ impl Hardware {
         self.pending.lock().unwrap().clear();
         self.failed.store(false,Ordering::Relaxed);
         self.progressed.store(false,Ordering::Relaxed);
+        self.slow.store(false,Ordering::Relaxed);
+        self.times.lock().unwrap().0.clear();
         self.epoch=None;self.last_pts=None;
         self.pipeline.set_state(gst::State::Playing).map_err(|_| ())?;
         Ok(())
@@ -101,7 +157,7 @@ impl Hardware {
         data.set_duration(gst::ClockTime::from_nseconds(1_000_000_000/fps.clamp(1,240) as u64));
         if self.asynchronous {
             // Publish metadata before push_buffer: output may run immediately.
-            self.pending.lock().unwrap().push_back(Pending{pts,generation,submitted:Instant::now()});
+            self.pending.lock().unwrap().push_back(Pending{pts,generation,submitted:Instant::now(),limit:Duration::from_secs_f64(1.5 / fps.clamp(1,240) as f64)});
         }
         self.input.push_buffer(buffer).map_err(|_| Failure::Device)?;
         if self.asynchronous {return Ok(None);}

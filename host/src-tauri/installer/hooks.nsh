@@ -5,6 +5,7 @@
 !define PCR_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define PCR_FW_RULE "Secpar Host"
 !define PCR_SVC "Secpar"
+Var SecparStartAfterClose
 
 !include "${__FILEDIR__}\icon-resource.nsh"
 
@@ -36,9 +37,16 @@ Function SecparRepairShortcuts
   secpar_icons_done:
 FunctionEnd
 
+Function SecparStartService
+  nsExec::Exec 'sc.exe start "${PCR_SVC}"'
+FunctionEnd
+
 ; The interactive finish page may create its desktop link after POSTINSTALL.
 Function .onGUIEnd
   Call SecparRepairShortcuts
+  ${If} $SecparStartAfterClose == 1
+    Call SecparStartService
+  ${EndIf}
 FunctionEnd
 
 ; Stop the service (it ends its server) and the tray before the files are replaced. Runs before
@@ -70,8 +78,10 @@ FunctionEnd
       Goto pcr_wait_stop
     ${EndIf}
   pcr_stopped:
-  ; one program now: the window, the service and its server are all secpar-desktop.exe
+  ; Stop current host roles and executables from earlier installations.
   nsExec::Exec 'taskkill.exe /F /IM secpar-desktop.exe'
+  nsExec::Exec 'taskkill.exe /F /IM secpar-host-worker.exe'
+  nsExec::Exec 'taskkill.exe /F /IM secpar-host-service.exe'
   nsExec::Exec 'taskkill.exe /F /IM secpar-host.exe'
   ; 2.x: the elevated start task and the per-user autostart are replaced by the service
   nsExec::Exec 'schtasks.exe /Delete /TN "Secpar" /F'
@@ -90,17 +100,30 @@ FunctionEnd
 
   ; Phones reach the agent on TCP 48999 (TLS, token-authenticated) and stream over UDP (48998 when free).
   nsExec::Exec 'netsh advfirewall firewall delete rule name="${PCR_FW_RULE}"'
-  nsExec::Exec 'netsh advfirewall firewall add rule name="${PCR_FW_RULE}" dir=in action=allow protocol=TCP localport=48999 program="$INSTDIR\secpar-desktop.exe" profile=any'
-  nsExec::Exec 'netsh advfirewall firewall add rule name="${PCR_FW_RULE}" dir=in action=allow protocol=UDP program="$INSTDIR\secpar-desktop.exe" profile=any'
+  !if "${PRODUCTNAME}" == "Secpar"
+    StrCpy $2 "secpar-host-worker.exe"
+  !else
+    StrCpy $2 "secpar-desktop.exe"
+  !endif
+  nsExec::Exec 'netsh advfirewall firewall add rule name="${PCR_FW_RULE}" dir=in action=allow protocol=TCP localport=48999 program="$INSTDIR\$2" profile=any'
+  nsExec::Exec 'netsh advfirewall firewall add rule name="${PCR_FW_RULE}" dir=in action=allow protocol=UDP program="$INSTDIR\$2" profile=any'
 
   ; The service: starts at boot (before sign-in), restarts after a crash.
   DetailPrint "Registering the Secpar service…"
   nsExec::Exec 'sc.exe query "${PCR_SVC}"'
   Pop $0
   ${If} $0 == 0
-    nsExec::Exec 'sc.exe config "${PCR_SVC}" binPath= "\"$INSTDIR\secpar-desktop.exe\" --service" start= auto obj= LocalSystem'
+    !if "${PRODUCTNAME}" == "Secpar"
+      nsExec::Exec 'sc.exe config "${PCR_SVC}" binPath= "\"$INSTDIR\secpar-host-service.exe\"" start= auto obj= LocalSystem'
+    !else
+      nsExec::Exec 'sc.exe config "${PCR_SVC}" binPath= "\"$INSTDIR\secpar-desktop.exe\" --service" start= auto obj= LocalSystem'
+    !endif
   ${Else}
-    nsExec::Exec 'sc.exe create "${PCR_SVC}" binPath= "\"$INSTDIR\secpar-desktop.exe\" --service" start= auto obj= LocalSystem DisplayName= "Secpar"'
+    !if "${PRODUCTNAME}" == "Secpar"
+      nsExec::Exec 'sc.exe create "${PCR_SVC}" binPath= "\"$INSTDIR\secpar-host-service.exe\"" start= auto obj= LocalSystem DisplayName= "Secpar"'
+    !else
+      nsExec::Exec 'sc.exe create "${PCR_SVC}" binPath= "\"$INSTDIR\secpar-desktop.exe\" --service" start= auto obj= LocalSystem DisplayName= "Secpar"'
+    !endif
   ${EndIf}
   nsExec::Exec 'sc.exe description "${PCR_SVC}" "Lets your paired devices see and control this computer, including the sign-in screen."'
   ; Signed-in users may start and stop it, so the tray can Quit and Restart Secpar as one program.
@@ -115,8 +138,14 @@ FunctionEnd
   RMDir /r "$INSTDIR\stream"
   RMDir /r "$INSTDIR\engine"
   RMDir /r "$%PROGRAMDATA%\Secpar\engine"
-  nsExec::Exec 'sc.exe start "${PCR_SVC}"'
   Call SecparRepairShortcuts
+  ; A GUI setup leaves launch to Finish. If the user declines the UI, start the
+  ; service after its window closes. Silent setup has no .onGUIEnd callback.
+  ${If} ${Silent}
+    Call SecparStartService
+  ${Else}
+    StrCpy $SecparStartAfterClose 1
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
@@ -126,6 +155,8 @@ FunctionEnd
     nsExec::Exec 'taskkill.exe /F /IM secpar-desktop.exe'
   !endif
   nsExec::Exec 'sc.exe delete "${PCR_SVC}"'
+  nsExec::Exec 'taskkill.exe /F /IM secpar-host-worker.exe'
+  nsExec::Exec 'taskkill.exe /F /IM secpar-host-service.exe'
   nsExec::Exec 'taskkill.exe /F /IM secpar-host.exe'
   nsExec::Exec 'netsh advfirewall firewall delete rule name="${PCR_FW_RULE}"'
   nsExec::Exec 'schtasks.exe /Delete /TN "Secpar" /F'

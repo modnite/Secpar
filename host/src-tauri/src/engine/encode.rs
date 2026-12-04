@@ -46,6 +46,14 @@ impl Encoder {
         if secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.encoder backend={choice} preset={}",settings.preset);}
         Ok(Self{backend,codec,size})
     }
+    /// Native NVENC waits for completion. FFmpeg copies to its own input on the same
+    /// immediate context, which orders the copy before the next converter draw.
+    pub fn retains_conversion_input(&self) -> bool {
+        #[cfg(not(feature = "ffmpeg"))]
+        { matches!(&self.backend, Backend::MediaFoundation(_)) }
+        #[cfg(feature = "ffmpeg")]
+        { false }
+    }
     pub fn codec(&self)->Codec {self.codec}
     /// Heals a client's loss without a key frame (a refresh sweep), when the encoder can.
     pub fn recover(&mut self)->bool {

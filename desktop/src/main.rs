@@ -48,6 +48,16 @@ fn main() -> eframe::Result {
     {
         let _ = pc_remote_host::win::sys::register_send_verb();
     }
+    #[cfg(windows)]
+    if std::env::args().any(|arg| arg == "--hidden") {
+        let show = secpar_desktop::run_cold_tray(_instance.activation());
+        if show {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).arg("--restarted").spawn();
+            }
+        }
+        return Ok(());
+    }
     // One Secpar per machine: a second launch shows the running window instead.
     #[cfg(target_os = "linux")]
     if !secpar_desktop::instance_linux::acquire() {

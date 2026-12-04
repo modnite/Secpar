@@ -2,11 +2,6 @@
 
 use crate::agent::Outbox;
 use std::time::Duration;
-use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
-use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::*;
-
 const WIDTH: u32 = 320;
 
 pub fn scaled_size(w: u32, h: u32) -> (u32, u32) {
@@ -50,63 +45,13 @@ fn is_black(bgra: &[u8]) -> bool {
     bgra.as_chunks::<4>().0.iter().step_by(97).all(|p| p[0] < 4 && p[1] < 4 && p[2] < 4)
 }
 
-/// One BGRA frame of the primary display via DXGI Desktop Duplication. Every resource
-/// is created for this call and released after it, so nothing is held between thumbnails.
-fn capture() -> Option<(Vec<u8>, u32, u32, usize)> {
-    crate::win::desk::follow();
-    // SAFETY: COM/D3D calls with valid out-params; the mapped staging texture is only read
-    // between Map and Unmap.
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let (adapter, output) = (0..)
-            .map_while(|i| factory.EnumAdapters1(i).ok())
-            .flat_map(|a| (0..).map_while(move |j| a.EnumOutputs(j).ok().map(|o| (a.clone(), o))))
-            .find(|(_, o)| o.GetDesc().is_ok_and(|d| d.DesktopCoordinates.left == 0 && d.DesktopCoordinates.top == 0))?;
-        let (mut dev, mut ctx) = (None, None);
-        D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).ok()?;
-        let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev?, ctx?);
-        let dup = output.cast::<IDXGIOutput1>().ok()?.DuplicateOutput(&dev).ok()?;
-        // The first frame after DuplicateOutput is often blank: wait (briefly) for a presented one
-        let mut tex: Option<ID3D11Texture2D> = None;
-        for attempt in 0..6 {
-            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut res = None;
-            if dup.AcquireNextFrame(if attempt == 0 { 500 } else { 100 }, &mut info, &mut res).is_err() {
-                break; // nothing new on a static desktop: let the caller fall back
-            }
-            if info.LastPresentTime != 0 {
-                tex = res.and_then(|r| r.cast().ok());
-                break;
-            }
-            let _ = dup.ReleaseFrame();
-        }
-        let tex = tex?;
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        tex.GetDesc(&mut desc);
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.BindFlags = 0;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        desc.MiscFlags = 0;
-        let mut staging = None;
-        dev.CreateTexture2D(&desc, None, Some(&mut staging)).ok()?;
-        let staging = staging?;
-        ctx.CopyResource(&staging, &tex);
-        let _ = dup.ReleaseFrame();
-        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).ok()?;
-        let pitch = map.RowPitch as usize;
-        let bytes = std::slice::from_raw_parts(map.pData as *const u8, pitch * desc.Height as usize).to_vec();
-        ctx.Unmap(&staging, 0);
-        Some((bytes, desc.Width, desc.Height, pitch))
-    }
-}
-
-/// DXGI first; GDI when DXGI gives nothing or a blank image (static desktop, some drivers).
+/// Take previews without opening a GPU capture device, even on a black desktop.
 fn grab() -> Option<(Vec<u8>, u32, u32, usize)> {
-    capture().filter(|(b, ..)| !is_black(b)).or_else(capture_gdi)
+    crate::win::desk::follow();
+    capture_gdi().filter(|(b, ..)| !is_black(b))
 }
 
-/// Primary display via GDI BitBlt, as top-down BGRA.
+/// Primary display downscaled by GDI directly into a thumbnail-sized system-memory DIB.
 fn capture_gdi() -> Option<(Vec<u8>, u32, u32, usize)> {
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
@@ -116,24 +61,49 @@ fn capture_gdi() -> Option<(Vec<u8>, u32, u32, usize)> {
         if w <= 0 || h <= 0 {
             return None;
         }
+        let (tw, th) = scaled_size(w as u32, h as u32);
         let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
         let mem = CreateCompatibleDC(Some(screen));
-        let bmp = CreateCompatibleBitmap(screen, w, h);
-        let old = SelectObject(mem, bmp.into());
-        let ok = BitBlt(mem, 0, 0, w, h, Some(screen), 0, 0, SRCCOPY | CAPTUREBLT).is_ok();
-        let mut bi = BITMAPINFO::default();
-        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bi.bmiHeader.biWidth = w;
-        bi.bmiHeader.biHeight = -h; // top-down
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        let mut buf = vec![0u8; (w * h * 4) as usize];
-        let lines = if ok { GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr().cast()), &mut bi, DIB_RGB_COLORS) } else { 0 };
-        SelectObject(mem, old);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(mem);
+        let result = (|| {
+            if mem.is_invalid() {
+                return None;
+            }
+            let mut bi = BITMAPINFO::default();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = tw as i32;
+            bi.bmiHeader.biHeight = -(th as i32);
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(Some(mem), &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let old = SelectObject(mem, bmp.into());
+            let result = if !old.is_invalid() && !bits.is_null() {
+                let _ = SetStretchBltMode(mem, HALFTONE);
+                let _ = SetBrushOrgEx(mem, 0, 0, None);
+                if StretchBlt(mem, 0, 0, tw as i32, th as i32, Some(screen), 0, 0, w, h, SRCCOPY | CAPTUREBLT).as_bool() && GdiFlush().as_bool() {
+                    let pitch = tw as usize * 4;
+                    let bytes = std::slice::from_raw_parts(bits.cast::<u8>(), pitch * th as usize).to_vec();
+                    Some((bytes, tw, th, pitch))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if !old.is_invalid() {
+                SelectObject(mem, old);
+            }
+            let _ = DeleteObject(bmp.into());
+            result
+        })();
+        if !mem.is_invalid() {
+            let _ = DeleteDC(mem);
+        }
         ReleaseDC(None, screen);
-        (lines == h).then_some((buf, w as u32, h as u32, w as usize * 4))
+        result
     }
 }
 
@@ -193,6 +163,17 @@ mod tests {
         let j = jpeg(&rgb, 320, 180).unwrap();
         assert_eq!(&j[..2], &[0xFF, 0xD8]);
         assert_eq!(&j[j.len() - 2..], &[0xFF, 0xD9]);
+    }
+
+    #[test]
+    #[ignore = "requires an unlocked Windows desktop with visible content"]
+    fn gdi_captures_the_thumbnail_without_dxgi() {
+        let (pixels, w, h, pitch) = capture_gdi().expect("GDI thumbnail on an unlocked desktop");
+        assert_eq!(w, WIDTH);
+        assert_eq!(pitch, WIDTH as usize * 4);
+        assert_eq!(pixels.len(), pitch * h as usize);
+        assert!(!is_black(&pixels), "GDI thumbnail is blank");
+        eprintln!("GDI thumbnail: {w}x{h}, {} bytes of BGRA", pixels.len());
     }
 
     #[test]

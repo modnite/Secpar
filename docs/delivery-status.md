@@ -1210,3 +1210,264 @@ bounds remain. Recovery and fallback reasons are logged without media content.
 This corrects permanent fallback on a temporary backlog; it is not confirmation
 that every reported hitch has the same cause. Non-UI build/package checks only;
 physical testing remains with the user. Android audio is unchanged.
+
+## 2026-12-01 — Coral, Windows controllers and GPU allocation
+
+NIGG10, `D:\secpar-coral-win-review`, base `20b18cf204ca104ed51af6d450545a34ab620e18`.
+The Windows client builds SDL 3.4.20 for gamepad input. The Windows host still
+uses ViGEmBus. The Direct3D renderer releases stream resources on disconnect
+and requests smaller allocator blocks. Cached host encoder choices bypass
+D3D11 device creation.
+`scripts/build-windows-release.ps1` built the x64 test installer with FFmpeg and
+GPU isolation. `cargo test --release --locked --manifest-path desktop/Cargo.toml --features ffmpeg,gpu-isolation --lib gamepad:: -- --test-threads=1`
+passed 21 tests, including SDL virtual input and disconnect. Physical pad
+support, VRAM savings and the source of frame doubling still need verification.
+
+## 2026-12-02 — Coral, Windows host idle GPU load
+
+NIGG10, `D:\secpar-coral-win-review`, base `20b18cf204ca104ed51af6d450545a34ab620e18`.
+The installed build logged 2–4 new captures and 58–59 sends per second with a
+viewer connected. Of the sends, 55–56 were repeats. Windows measured a 44.9%
+peak on the host's video-encode engine in a separate three-second sample.
+
+The revised host sends ordinary repeats at most twice per second and lets
+joins and recovery requests bypass the limit. A still picture can recover
+with one keyframe. Additional capture subscribers reuse the existing device.
+The native GDI thumbnail test produced a 320×180, 230,400-byte bitmap on
+NIGG10. The full-resolution DXGI thumbnail path remains a fallback.
+
+Windows x64 installer built with `scripts/build-windows-release.ps1`. Host
+tests with `--no-default-features --features ffmpeg,gpu-isolation` passed 6
+thumbnail tests and 17 session tests, with 2 session tests ignored. The RTX
+2060 hardware loopbacks passed in 4:2:0 and 4:4:4 under simulated packet loss.
+Game stability, installed VRAM savings, and other GPU vendors remain unverified.
+
+Owner confirmation, 2026-12-02: Windows-to-Windows controller forwarding works
+with the controller connected by USB and Bluetooth. The owner also reports
+lower RAM usage. That observation has no matched before-and-after measurement.
+
+## 2026-12-02 Controller reconnects and tray indicator
+
+Coral, NIGG10, D:/secpar-coral-win-review, base
+20b18cf204ca104ed51af6d450545a34ab620e18.
+
+Desktop and Android clear held controller input when Secpar loses focus.
+The host keeps the same virtual controller when that client reconnects
+while other remote controllers are active, or during the five-second
+grace period. Windows and the game assign the initial player numbers.
+The Windows and Linux tray implementations display a mint dot while
+viewers are connected. Hovering shows the incoming viewer count.
+
+The 21 Windows desktop gamepad tests and seven Windows host pad tests
+passed. The three-client test retained the disconnected controller
+beyond five seconds and reused it on reconnect. All 394 Android unit
+tests passed. The tray artwork and tooltip test passed for icon sizes
+of 16, 22, 32, and 44 pixels. A four-player game, physical focus changes,
+Linux runtime behavior, and live tray transitions still need verification.
+
+## 2026-12-02 Linux and Android test builds, NIGG10 update
+
+Coral, NIGG10, base 20b18cf204ca104ed51af6d450545a34ab620e18.
+
+The optimized Linux executable built in Ubuntu 24.04 WSL using
+cargo build --release --locked --manifest-path desktop/Cargo.toml --bin secpar-desktop.
+X250 resolved its shared libraries with ldd. The Linux desktop suite had
+177 passes, eight ignored tests and two known native decoder recovery failures.
+The gamepad and tray tests passed. A private Linux test archive is on Samba.
+
+The Android debug APK built with :app:assembleNonRootDebug. All 394 unit tests
+passed, and the APK launched and responded in the existing Android emulator.
+Physical streaming and release signing still need verification.
+
+NIGG10 installed the authorized Windows test build. Its executable matched
+the built hash, the app window responded, and the Secpar service listened on
+TCP 48999. The X250 stream performance issue remains open.
+
+## 2026-12-02 GPU allocation lifetime and Linux decoder recovery
+
+Coral, NIGG10 and Ubuntu 24.04 WSL, base
+20b18cf204ca104ed51af6d450545a34ab620e18.
+
+Windows drops unused DXGI capture textures after 500 ms without a new
+picture, retaining active leases and one spare. Encoder imports no longer
+keep retired capture slots alive. Four Windows capture tests passed,
+including the independent-device conversion and keyed-mutex checks.
+
+Linux bounds the VA driver workaround to eight started or parked chains
+per host process. After the limit, new sessions try the available
+non-VA encoders and an existing VA stream keeps its size. The Linux client
+now receives pipeline errors when idle and measures completed-frame
+latency. The 179 desktop tests passed, including both decoder recovery
+regressions. Eight tests were ignored.
+
+Android creates full-colour upload buffers and textures for the path
+actually used, and creates the intermediate RGB texture only for scaling.
+394 unit tests passed. The Android review emulator verified individual
+full-colour pixels after encoding, decoding and rendering a frame via
+the CPU-upload path. Android release packaging now errors without
+release signing, and version.txt matches the r38 manifests.
+
+The optimized Windows and Linux test builds were staged privately on
+Samba. The Android debug build stayed local. Physical before-and-after
+GPU memory, gaming stability and X250 streaming performance remain open.
+
+X250 also produced a private Arch secpar 4.2.0.r38-1 package via
+SECPAR_RELEASE_TAG=v4.2.0-r38 python3 desktop/packaging/archpkg.py.
+pacman read its metadata and the packaged ELF matched the Linux test
+binary's SHA256. The package is on Samba. It was not installed.
+
+## 2026-12-02 Windows process roles and idle GPU initialization
+
+Coral, NIGG10 (Windows 10 19045), D:/secpar-coral-win-review,
+base 20b18cf204ca104ed51af6d450545a34ab620e18.
+
+With the GPU-memory test build installed and one viewer connected,
+the RTX 2060 reported 2217 to 2250 MiB dedicated usage of 6144 MiB.
+Windows attributed 145 MiB to the host worker and 64.4 MiB to the UI
+in the initial sample. A later sample put the host near 158 MiB. These
+are observations under the installed build, without a matched comparison.
+
+Windows host settings now use DXGI adapter metadata. They do not open
+a D3D device or start an encoder probe. The streaming host applies GPU
+scheduling priority when the first video pipeline starts.
+Both encoder settings tests passed.
+
+The NSIS installer includes three executables with distinct PE descriptions
+for the UI, boot service and streaming host. Extraction confirmed the
+names and matching binaries. The sign-in hosting model and the service's
+worker job remain in use. The service no longer polls tasklist for its own
+name. The live build and connection were left intact. Task Manager
+grouping and before-and-after VRAM remain to be checked after installation.
+
+## 2026-12-02 Windows connected VRAM measurements
+
+Coral, NIGG10, D:/secpar-coral-win-review, base
+20b18cf204ca104ed51af6d450545a34ab620e18.
+
+The owner reported that older whole-card readings ranged from 10 to
+22 percent while games still crashed. The new target is 3 to 5 percent
+of dedicated VRAM for Secpar with a viewer connected.
+
+The lower-memory installer uses one D3D11 device for capture and
+encoding. Native NVENC and the FFmpeg bridge reuse a single
+conversion target. The Media Foundation backend retains its ring.
+Static capture retires its final unused texture after two seconds.
+
+Measured peaks for the isolated loopback host process on the RTX
+2060 were 109.2/128.5 MiB for the previous two-device path and
+46.7/53.7 MiB for the new shared-device path at 720p (4:2:0/4:4:4).
+The new host peaked at 56.4/125.9 MiB at 1920x1080. Three concurrent
+hardware sessions and a replacement viewer received video. The
+FFmpeg NVENC full-colour loopback also passed. These are mostly
+static loopbacks with simulated packet loss. Installed end-to-end
+VRAM with the UI and a viewer, high-motion streaming and game
+stability still need a matched run. The installed host's viewer
+was left connected.
+
+## 2026-12-02 Renderer-free Windows tray and installer ordering
+
+Coral, NIGG10 Windows 10 19045, Ubuntu WSL and X250, base
+20b18cf204ca104ed51af6d450545a34ab620e18.
+
+Windows autostart uses the Win32 notification area without constructing
+an eframe window or graphics device. Closing an inactive window returns
+to that tray. Active streams and pending file operations retain the
+existing behavior. The native tray still lists incoming viewers and
+polls host status on a separate thread. Seven Windows GPU counter
+samples showed no GPU memory or engine rows for the standalone tray
+fixture, which answered its open signal. The visible desktop UI still
+uses its existing graphics renderer. T480 runtime testing is pending.
+
+Decoder capability checks on Windows and Linux now wait until streaming.
+Windows thumbnails use GDI without a DXGI fallback. All six thumbnail
+tests, including real capture on NIGG10, passed. Linux desktop tests had
+179 passes and eight ignores. X250 packaged the optimized binary for
+Arch and verified its dependency relocations and installed-file hash.
+
+Android interrupts delayed relay startup when a stream closes and clears
+the renderer and decoder callback references. The updated debug APK
+passes 394 unit tests and the full-colour pixel test on the review
+emulator. Real device lifecycle profiling is pending.
+
+Interactive setup defers the service startup until its Finish action
+or window closure. A silent install starts hosting after the file
+operations. The current installer rebuilt with that change. A separate
+unprivileged NSIS fixture passed install, upgrade, a forced rollback
+and uninstall in a scratch folder. Its interactive auto-close emitted
+one completion signal. The fixture did not change the installed Secpar
+service, registry or updater. The new package has not been installed.
+
+## 2026-12-02 Windows CPU-rendered idle window
+
+Coral measured the visible Secpar settings window on NIGG10. Dedicated
+GPU memory was 64.4 MiB with hardware Direct3D 12 and 16.1 MiB with WARP.
+The CPU/GDI review window used zero dedicated and shared GPU memory at
+idle. It kept the same window handle when it switched to Direct3D 12
+for a synthetic stream, reached 72.1 MiB of dedicated GPU memory during
+that test and returned to zero on disconnect. The review build captured
+the running settings window. The standard Windows desktop test suite
+passed 196 tests, with eight ignored.
+
+The `windows-software-ui` Cargo feature enables this path in a Windows
+test build. The separate `windows-software-review` feature adds the
+synthetic stream and screenshot controls. Real streaming, the tray
+transition and the active fallback on Windows 10 hardware still need
+validation. The installed application and host service were kept in place.
+The optimized x64 test installer was staged in the Samba release share
+under `Secpar-r38-Coral-CPU-Idle-Test-2026-12-02`. Its copied hash matched
+the local build, and its payload contains the desktop, service and
+host worker without the review executable.
+
+## 2026-12-03 NIGG10 hosting and relaunch follow-up
+
+The owner confirmed zero GPU activity while Secpar was idle and reported
+about 14% GPU activity while hosting 1080p. A later NIGG10 sample put
+whole-card dedicated use around 2.4–2.6 GiB on its 6 GiB RTX 2060.
+Windows attributed 3D activity of up to 33% to Client Server Runtime
+Process and Video Encode activity of up to 3% to the Secpar host worker
+over ten reads. One process-memory sample reported about 58 MiB for the
+host worker and 95 MiB for Client Server Runtime Process. Some Windows
+10 process-memory readings exceeded card capacity, so they cannot
+account for the card total. Four NVIDIA driver recoveries were logged
+December 1–2. The retained Secpar log starts after those events.
+
+The staged package uses the existing Tauri NSIS installer with modified
+hooks. The owner wants Secpar to auto-launch after installation and
+reopen after an in-app update. The Finish page still owns interactive
+launch. The service updater uses `/S /UPDATE`, which starts the service
+in the silent hook, and the existing user-session helper handles
+reopening. The scratch NSIS fixture confirmed the silent callback
+sequence and the separate explicit relaunch switch. A real in-app
+version-to-version update still needs validation.
+
+## 2026-12-03 Windows reconnect redraw, device layout and controller input
+
+The owner reported that the last stream frame stayed on screen on
+disconnect and confirmed that GPU utilization and VRAM were acceptable.
+The DXGI swap chain now presents on a separate child window. On NIGG10,
+a synthetic stream displayed colour bars, accepted a real mouse click
+on its menu and restored the Settings screen after disconnect. Windows
+kept the same parent handle. Dedicated GPU memory measured 0 MiB before
+the stream, 72.1 MiB during it and 0 MiB after it.
+
+Desktop Settings uses Client and Host. Paired devices is collapsed on
+entering Computers and expands upwards from the bottom of the page.
+Both states were captured at 640 × 400. Desktop controller reports now
+go from the capture thread to the session without a UI repaint. The
+worker polls focused controllers every 4 ms and preserves button
+edges when reports back up. Windows passed 197 desktop tests and Linux
+passed 180 under WSL, with eight ignored on each. Physical USB and
+Bluetooth latency remains unmeasured.
+
+The dark and mint setup uses a custom NSIS presentation. An isolated
+fixture launched exactly once via Finish. A silent upgrade retained
+its data and left launch to the updater. The installed Secpar service
+and driver were kept in place. The Windows controller backend comparison
+verified signed VIIPER and usbip-win2 packages and exercised four targets
+through the VIIPER C API with attachment disabled. Game enumeration,
+player slots, rumble and latency still need an attached test.
+
+The themed x64 test package is staged under
+`Secpar-r38-Coral-Redraw-Theme-Test-2026-12-03` in the Samba release share.
+The copied file and all three packaged executables matched their build
+outputs. The themed package has not been installed on NIGG10.

@@ -72,14 +72,14 @@ object PadInput {
  * `pad`. [firstId] is the lowest pad id they may use (the on-screen pad keeps 0).
  */
 @Composable
-fun PhysicalPadsEffect(send: (Msg) -> Unit, incoming: Flow<Msg>?, enabled: Boolean, firstId: Int = 0) {
+fun PhysicalPadsEffect(send: (Msg) -> Unit, incoming: Flow<Msg>?, enabled: Boolean, firstId: Int = 0, keepOnDispose: Boolean = false) {
     val ctx = LocalContext.current
     val activity = ctx as? MainActivity
     val currentSend by rememberUpdatedState(send)
     val pads = remember(enabled, firstId) {
         if (enabled) PhysicalPads({ m -> currentSend(m) }, firstId) else null
     }
-    DisposableEffect(pads) {
+    DisposableEffect(pads, keepOnDispose) {
         activity?.physicalPads = pads
         val manager = ctx.getSystemService(Context.INPUT_SERVICE) as InputManager
         val listener = object : InputManager.InputDeviceListener {
@@ -90,7 +90,7 @@ fun PhysicalPadsEffect(send: (Msg) -> Unit, incoming: Flow<Msg>?, enabled: Boole
         if (pads != null) manager.registerInputDeviceListener(listener, null)
         onDispose {
             if (pads != null) manager.unregisterInputDeviceListener(listener)
-            pads?.releaseAll()
+            if (keepOnDispose) pads?.neutralize() else pads?.releaseAll()
             if (activity?.physicalPads === pads) activity?.physicalPads = null
         }
     }

@@ -43,10 +43,10 @@ class PackedRenderer(private val output: Surface, private val w: Int, private va
     /** luma (R8, w x 2h), uv (RG8, w/2 x h), cb and cr (R8, w/2 x h, planar decoders), rgb (w x h). */
     private val textures = IntArray(5)
     private val frameBuffer = IntArray(1)
-    private val luma = ByteBuffer.allocateDirect(w * h * 2)
-    private val uv = ByteBuffer.allocateDirect(w * h)
-    private val cb = ByteBuffer.allocateDirect((w / 2) * h)
-    private val cr = ByteBuffer.allocateDirect((w / 2) * h)
+    private val luma by lazy(LazyThreadSafetyMode.NONE) { ByteBuffer.allocateDirect(w * h * 2) }
+    private val uv by lazy(LazyThreadSafetyMode.NONE) { ByteBuffer.allocateDirect(w * h) }
+    private val cb by lazy(LazyThreadSafetyMode.NONE) { ByteBuffer.allocateDirect((w / 2) * h) }
+    private val cr by lazy(LazyThreadSafetyMode.NONE) { ByteBuffer.allocateDirect((w / 2) * h) }
     private var lastByte = ByteArray(1)
     /** How the chroma plane is laid out: [NV12], [NV21] or [PLANAR]. Decided from the first frames. */
     @Volatile private var mode = NV12
@@ -213,25 +213,6 @@ class PackedRenderer(private val output: Surface, private val w: Int, private va
         val vao = IntArray(1)
         GLES30.glGenVertexArrays(1, vao, 0)
         GLES30.glBindVertexArray(vao[0])
-        GLES30.glGenTextures(5, textures, 0)
-        val formats = arrayOf(
-            Triple(GLES30.GL_R8, w, h * 2), Triple(GLES30.GL_RG8, w / 2, h),
-            Triple(GLES30.GL_R8, w / 2, h), Triple(GLES30.GL_R8, w / 2, h), Triple(GLES30.GL_RGBA8, w, h))
-        for (i in 0..4) {
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0 + i)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[i])
-            val filter = if (i == 4) GLES30.GL_LINEAR else GLES30.GL_NEAREST
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, filter)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, filter)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-            GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, formats[i].first, formats[i].second, formats[i].third)
-        }
-        GLES30.glGenFramebuffers(1, frameBuffer, 0)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, frameBuffer[0])
-        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, textures[4], 0)
-        check(GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE) { "no picture buffer" }
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glUseProgram(unpack)
         for ((i, name) in listOf("luma", "uv", "cb", "cr").withIndex()) GLES30.glUniform1i(GLES30.glGetUniformLocation(unpack, name), i)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(unpack, "h"), h)
@@ -241,10 +222,40 @@ class PackedRenderer(private val output: Surface, private val w: Int, private va
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
     }
 
+    private fun texture(unit: Int, width: Int, height: Int, internal: Int): Int {
+        var name = textures[unit]
+        if (name == 0) {
+            GLES30.glGenTextures(1, textures, unit)
+            name = textures[unit]
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0 + unit)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, name)
+            val filter = if (unit == 4) GLES30.GL_LINEAR else GLES30.GL_NEAREST
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, filter)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, filter)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, internal, width, height)
+        }
+        return name
+    }
+
+    private fun bindPictureBuffer() {
+        if (frameBuffer[0] != 0) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, frameBuffer[0])
+            return
+        }
+        val rgb = texture(4, w, h, GLES30.GL_RGBA8)
+        GLES30.glGenFramebuffers(1, frameBuffer, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, frameBuffer[0])
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, rgb, 0)
+        check(GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE) { "no picture buffer" }
+    }
+
     private fun upload(unit: Int, width: Int, height: Int, format: Int, data: ByteBuffer) {
         data.position(0)
+        val name = texture(unit, width, height, if (format == GLES30.GL_RG) GLES30.GL_RG8 else GLES30.GL_R8)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0 + unit)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[unit])
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, name)
         GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, width, height, format, GLES30.GL_UNSIGNED_BYTE, data)
     }
 
@@ -259,9 +270,6 @@ class PackedRenderer(private val output: Surface, private val w: Int, private va
                 upload(3, w / 2, h, GLES30.GL_RED, cr)
             } else upload(1, w / 2, h, GLES30.GL_RG, uv)
         }
-        // Pass 1: each picture pixel to RGB, once.
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, frameBuffer[0])
-        GLES30.glViewport(0, 0, w, h)
         GLES30.glUseProgram(unpack)
         GLES30.glUniform1i(unpackMode, m)
         timed { unpackOnce(unpack) }
@@ -299,7 +307,7 @@ class PackedRenderer(private val output: Surface, private val w: Int, private va
             EGL14.eglSwapBuffers(display, surface)
             drawn++
         } else {
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, frameBuffer[0])
+            bindPictureBuffer()
             GLES30.glViewport(0, 0, w, h)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
             present()

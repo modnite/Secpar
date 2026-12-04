@@ -343,3 +343,10 @@ On 2026-11-21 the Cloudflare account ran out of the free plan's 100,000 Worker r
   requests a day each); the service holds `GET /v1/host/owner-pairings?wait=25` until a device asks.
   Apps whose live channel is connected poll only every 10 minutes. Old hosts and an old service
   still work with either side.
+
+## NIGG10 CPU idle window confirmation (2026-12-03)
+
+The owner confirmed zero idle GPU activity with the staged Windows
+build and reported about 14% GPU activity while hosting 1080p.
+Dedicated VRAM and per-engine utilization are separate measurements.
+See delivery-status.md for the system GPU sample and installer checks.

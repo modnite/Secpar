@@ -157,7 +157,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) { desktopCapture?.lostFocus(); physicalPads?.releaseAll() } else desktopCapture?.gainedFocus()
+        if (!hasFocus) { desktopCapture?.lostFocus(); physicalPads?.neutralize() } else desktopCapture?.gainedFocus()
         if (hasFocus) refreshWindowInsets()
     }
 

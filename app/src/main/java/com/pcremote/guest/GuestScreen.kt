@@ -2,22 +2,17 @@ package com.pcremote.guest
 
 import android.widget.Toast
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
-import com.pcremote.MainActivity
 import com.pcremote.agent.AgentState
 import com.pcremote.agent.Msg
 import com.pcremote.modes.AgentSession
-import kotlinx.coroutines.launch
 
 /**
- * Stream screen parts that only apply to a friend's computer: the host's error frames, the end of the
- * session, and the controllers plugged into this device. Does nothing for a paired computer.
+ * Reports errors and disconnections when streaming a friend's computer.
  */
 @Composable
 fun GuestSessionEffects(session: AgentSession, onEnded: () -> Unit) {
@@ -40,13 +35,4 @@ fun GuestSessionEffects(session: AgentSession, onEnded: () -> Unit) {
             end()
         }
     }
-    GuestControllers(session)
-}
-
-@Composable
-private fun GuestControllers(session: AgentSession) {
-    val state by session.conn.state.collectAsState()
-    // The welcome lists `pad` only when the grant allows controllers.
-    val allowed = (state as? AgentState.Online)?.caps?.contains("pad") == true
-    com.pcremote.modes.PhysicalPadsEffect(session::send, session.conn.incoming, allowed)
 }

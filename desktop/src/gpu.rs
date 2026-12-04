@@ -15,6 +15,8 @@ pub type Handle = Arc<Mutex<Shared>>;
 mod d3d;
 #[cfg(windows)]
 pub use d3d::choose as choose_renderer;
+#[cfg(all(windows, feature = "windows-software-ui"))]
+pub(crate) use d3d::new as new_hardware_renderer;
 
 /// The window draws with Direct3D 12, so decoded frames are shared with it rather than with OpenGL.
 static DIRECT3D: AtomicBool = AtomicBool::new(false);
@@ -74,6 +76,15 @@ pub fn new(cc: &eframe::CreationContext) -> Option<Handle> {
 
 pub fn submit(handle: &Handle, picture: Picture) {
     handle.lock().unwrap().pending = Some(picture);
+}
+
+pub fn clear_stream(handle: &Handle) {
+    let mut shared = handle.lock().unwrap();
+    shared.pending = None;
+    #[cfg(windows)]
+    {
+        shared.d3d = None;
+    }
 }
 
 pub fn failed(handle: &Handle) -> bool {

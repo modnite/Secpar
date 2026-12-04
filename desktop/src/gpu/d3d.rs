@@ -313,9 +313,14 @@ pub fn choose(options: &mut eframe::NativeOptions) {
     if std::env::var("SECPAR_RENDERER").is_ok_and(|v| v.eq_ignore_ascii_case("opengl")) {
         return;
     }
+    let software = cfg!(feature = "ui-review")
+        && std::env::var_os("SECPAR_REVIEW_SOFTWARE_UI").is_some();
     let descriptor = || wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, ..Default::default() };
-    let wanted = crate::video::adapter_ids();
+    let wanted = if software { None } else { crate::video::adapter_ids() };
     let pick = move |adapters: &[wgpu::Adapter]| -> Option<wgpu::Adapter> {
+        if software {
+            return adapters.iter().find(|a| a.get_info().device_type == wgpu::DeviceType::Cpu).cloned();
+        }
         let hardware: Vec<&wgpu::Adapter> = adapters.iter().filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu).collect();
         let same = hardware.iter().find(|a| {
             let i = a.get_info();
@@ -325,6 +330,7 @@ pub fn choose(options: &mut eframe::NativeOptions) {
     };
     let found = pick(&wgpu::Instance::new(&descriptor()).enumerate_adapters(wgpu::Backends::DX12));
     let Some(adapter) = found else {
+        assert!(!software, "The Direct3D 12 software adapter is unavailable");
         eprintln!("secpar: no Direct3D 12 adapter; drawing with OpenGL");
         return;
     };
@@ -332,10 +338,17 @@ pub fn choose(options: &mut eframe::NativeOptions) {
     options.renderer = eframe::Renderer::Wgpu;
     // One frame in flight, not two: a stream frame reaches the screen a refresh sooner.
     options.wgpu_options.desired_maximum_frame_latency = Some(1);
+    let setup = egui_wgpu::WgpuSetupCreateNew::default();
+    let default_device = setup.device_descriptor.clone();
     options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
         instance_descriptor: descriptor(),
         native_adapter_selector: Some(Arc::new(move |adapters, _| pick(adapters).ok_or_else(|| "no Direct3D 12 adapter".to_string()))),
-        ..Default::default()
+        device_descriptor: Arc::new(move |adapter| {
+            let mut device = default_device(adapter);
+            device.memory_hints = wgpu::MemoryHints::MemoryUsage;
+            device
+        }),
+        ..setup
     });
 }
 

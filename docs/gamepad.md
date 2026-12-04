@@ -7,21 +7,22 @@ Xbox 360 controllers. A client sends the `pad` messages described in `docs/proto
 
 | Client | Source | Notes |
 | --- | --- | --- |
-| Windows | XInput (`xinput1_4.dll`, loaded at run time) | Up to four controllers, polled at about 125 Hz. Reads the Guide button and sends rumble back. |
+| Windows | SDL3 gamepad input | Up to four controllers, polled at about 125 Hz. Captures mapped buttons and returns rumble where supported. |
 | Linux | `/dev/input/event*` (evdev) | Up to four controllers. Rumble through force feedback when the pad supports it. |
 | Android | Android input events | Bluetooth and USB controllers in Screen, Remote and Gamepad modes. Rumble goes to the controller's own motors. |
 | macOS | none yet | The on-screen pad on Android still works. |
 
-Controllers are read only while a stream is on screen and the Secpar window has focus. When
-focus is lost or the stream ends, the host gets `pad.off` for every controller, so nothing stays held.
+Losing focus releases buttons and centers sticks while leaving the controller connected on the
+host. Unplugging the controller or dropping its Bluetooth connection removes it from the host.
 Only changes are sent. A held state is repeated every 250 ms and a change is repeated twice
 quickly, because input travels over UDP.
 
 ### Windows
 
-XInput covers Xbox controllers and anything that presents as one: Steam Input, DS4Windows,
-8BitDo in XInput mode and similar. A bare DualShock or DualSense is not an XInput device.
-Use Steam Input or DS4Windows to pass it. Secpar does not read `Windows.Gaming.Input`, to keep the installer small.
+Secpar includes SDL3's controller mappings and HID drivers for controllers such as DualShock,
+DualSense and supported Nintendo pads. Connect the controller through Windows over USB or Bluetooth.
+The client falls back to XInput if SDL's gamepad subsystem cannot start. ViGEmBus is needed only on
+a Windows host, where it creates the controller that games see.
 
 ### Linux
 
@@ -53,13 +54,13 @@ The Windows installer does not bundle ViGEmBus, because it is a kernel driver fr
 project. Install it from the ViGEmBus releases page (Nefarius). The host checks for it on every
 connection, so no restart is needed after installing.
 
-Each client device gets up to four controllers, ids 0 to 3. Controllers from one device are
-released at once when it reconnects, and kept for 5 s after a dropped connection.
+When a client disconnects, its virtual controllers stay plugged in with all inputs released. The
+same client can reclaim them while another remote controller is in use or within five seconds
+after leaving. Windows and the game determine the initial player numbers.
 
 ## Not covered
 
 - macOS clients.
-- DualShock and DualSense on Windows without a wrapper.
 - Motion sensors, touchpads and gyro of any pad.
 - A Windows PC that hosts a friend while you stream another PC with a controller: the virtual
   controllers the host creates look like real XInput controllers to your own client.

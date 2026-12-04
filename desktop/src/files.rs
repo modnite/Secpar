@@ -587,6 +587,12 @@ impl Panel {
         self.message.clear();
         self.view.conn = Conn::Connecting;
     }
+    #[cfg(windows)]
+    pub fn has_pending_work(&self) -> bool {
+        self.pending.is_some() || self.dialog.is_some()
+            || self.view.transfers.iter().any(|transfer| !transfer.finished())
+    }
+
     /// Ends the connection. Anything still moving is cancelled and its partial file removed.
     pub fn close(&mut self) {
         if let Some(session) = self.session.take() {
