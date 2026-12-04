@@ -157,11 +157,41 @@ fn handle(message: u32, info: &KBDLLHOOKSTRUCT) -> bool {
     active.dispatch(info.vkCode as u16, down, now_ms(), BEAT.load(Ordering::Relaxed))
 }
 
+/// What the hook saw while it was up, written to the client log when it comes down: every event
+/// counted, and the non-typing keys (modifiers, Win, Esc, Tab, function and system keys) listed with
+/// their flags and verdict. Letters, digits and punctuation are never recorded.
+static TRACE: Mutex<(u32, Vec<String>)> = Mutex::new((0, Vec::new()));
+
+fn trace(message: u32, info: &KBDLLHOOKSTRUCT, swallow: bool) {
+    let typing = matches!(info.vkCode, 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2);
+    let Ok(mut t) = TRACE.try_lock() else { return };
+    t.0 += 1;
+    if !typing && t.1.len() < 80 {
+        let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
+        t.1.push(format!(
+            "{:#04x}{}{}{}{}",
+            info.vkCode,
+            if up { "u" } else { "d" },
+            if info.flags & LLKHF_INJECTED != 0 { "i" } else { "" },
+            if info.dwExtraInfo != 0 { format!("x{:x}", info.dwExtraInfo) } else { String::new() },
+            if swallow { "S" } else { "P" },
+        ));
+    }
+}
+
+/// The trace of the hook that just came down, for the client log.
+pub fn take_trace() -> String {
+    let Ok(mut t) = TRACE.lock() else { return String::new() };
+    let (count, keys) = std::mem::take(&mut *t);
+    format!("hook saw {count} events; keys (d/u down/up, i injected, x extra info, S sent to host, P passed here): {}", keys.join(" "))
+}
+
 unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && lparam != 0 {
         // SAFETY: for HC_ACTION the system passes a valid KBDLLHOOKSTRUCT.
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let swallow = std::panic::catch_unwind(|| handle(wparam as u32, info)).unwrap_or(false);
+        trace(wparam as u32, info, swallow);
         if swallow {
             return 1;
         }
@@ -478,5 +508,7 @@ mod tests {
         drop(hook);
         let pairs = pairs(&log);
         assert!(pairs.starts_with(&[(0x5B, true), (0x5B, false)]), "the host got Win down and up: {pairs:?}");
+        let trace = take_trace();
+        assert!(trace.contains("0x5bdiS") && trace.contains("0x5buiS"), "{trace}");
     }
 }
