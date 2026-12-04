@@ -3,6 +3,10 @@
 //! here and sent to the host as key events. The hook is removed on focus loss, disconnect,
 //! window close, error or panic. A stuck hook would take the keyboard from the user, so the
 //! callback also passes every key through when the window thread stops sending heartbeats.
+//! The hook lives on its own thread with its own message loop: Windows calls a low-level hook on
+//! the thread that set it, and gives up on it (passing the key on, and after repeated timeouts
+//! removing the hook without a word) when that thread is busy. On the window thread, drawing the
+//! stream starved it, so Win, Alt+Tab and Ctrl+Esc stayed on the client while the log said "on".
 use crate::keys::{Escape, EscapeKeys, Filter};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -140,8 +144,15 @@ fn handle(message: u32, info: &KBDLLHOOKSTRUCT) -> bool {
             return false;
         }
     }
-    // Never wait for the window thread: a held lock means pass the key through.
-    let Ok(mut guard) = HOOK.try_lock() else { return false };
+    // The window thread holds the lock only briefly; never wait long for it.
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let mut guard = loop {
+        match HOOK.try_lock() {
+            Ok(guard) => break guard,
+            Err(_) if Instant::now() < deadline => std::thread::yield_now(),
+            Err(_) => return false,
+        }
+    };
     let Some(active) = guard.as_mut() else { return false };
     active.dispatch(info.vkCode as u16, down, now_ms(), BEAT.load(Ordering::Relaxed))
 }
@@ -160,7 +171,11 @@ unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
 }
 
 /// Owns the hook. Dropping it removes the hook and lifts every key the host still holds.
-pub struct KeyHook(PhantomData<*const ()>);
+pub struct KeyHook {
+    /// The hook thread: its id for WM_QUIT, and its handle to wait for.
+    thread: Option<(u32, std::thread::JoinHandle<()>)>,
+    _not_send: PhantomData<*const ()>,
+}
 impl KeyHook {
     /// `wake` runs on a helper thread when the window should look at `take_outcomes` soon.
     pub fn install(hwnd: usize, escape: EscapeKeys, keyboard: bool, sink: Sink, wake: impl Fn() + Send + 'static) -> Option<Self> {
@@ -191,16 +206,42 @@ impl KeyHook {
             foreground,
             tripped: false,
         });
-        // SAFETY: a global low-level hook needs no DLL; the callback runs on this thread.
-        let handle = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), GetModuleHandleW(std::ptr::null()), 0) };
-        if handle.is_null() {
+        let (ready_tx, ready_rx) = mpsc::channel::<Option<u32>>();
+        let thread = std::thread::Builder::new().name("secpar-keyhook".into()).spawn(move || {
+            // SAFETY: a global low-level hook needs no DLL; the callback runs on this thread.
+            let handle = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), GetModuleHandleW(std::ptr::null()), 0) };
+            if handle.is_null() {
+                let _ = ready_tx.send(None);
+                return;
+            }
+            HANDLE.store(handle as isize, Ordering::SeqCst);
+            // SAFETY: plain query of this thread's id.
+            let _ = ready_tx.send(Some(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }));
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            // SAFETY: this thread's own queue; WM_QUIT from Drop ends the loop.
+            while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            // SAFETY: the handle came from SetWindowsHookExW on this thread and is removed once.
+            unsafe { UnhookWindowsHookEx(handle) };
+        });
+        let installed = thread.ok().and_then(|thread| match ready_rx.recv() {
+            Ok(Some(id)) => Some((id, thread)),
+            _ => {
+                let _ = thread.join();
+                None
+            }
+        });
+        let Some(thread) = installed else {
             if let Ok(mut g) = HOOK.lock() {
                 *g = None;
             }
             return None;
-        }
-        HANDLE.store(handle as isize, Ordering::SeqCst);
-        Some(Self(PhantomData))
+        };
+        Some(Self { thread: Some(thread), _not_send: PhantomData })
     }
     pub fn take_outcomes(&self) -> Vec<Outcome> {
         HOOK.lock().ok().and_then(|mut g| g.as_mut().map(|a| std::mem::take(&mut a.outcomes))).unwrap_or_default()
@@ -216,10 +257,11 @@ impl KeyHook {
 }
 impl Drop for KeyHook {
     fn drop(&mut self) {
-        let handle = HANDLE.swap(0, Ordering::SeqCst);
-        if handle != 0 {
-            // SAFETY: the handle came from SetWindowsHookExW and is removed once.
-            unsafe { UnhookWindowsHookEx(handle as _) };
+        HANDLE.store(0, Ordering::SeqCst);
+        if let Some((id, thread)) = self.thread.take() {
+            // SAFETY: posts WM_QUIT to the hook thread, which then removes the hook and ends.
+            unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) };
+            let _ = thread.join();
         }
         let active = HOOK.lock().ok().and_then(|mut g| g.take());
         if let Some(mut active) = active {
@@ -400,14 +442,14 @@ mod tests {
     }
 
     /// End to end through Windows: a Win key injected like a laptop driver's re-injected key goes
-    /// through the real low-level hook to the host and never reaches this computer's shell.
+    /// through the real low-level hook to the host and never reaches this computer's shell, while
+    /// the thread that installed the hook is too busy to pump messages.
     /// Touches the real desktop (if it fails, the local Start menu opens): run it on its own with
     /// `cargo test --lib injected_win -- --ignored`.
     #[test]
     #[ignore]
     fn injected_win_reaches_the_host_through_the_real_hook() {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
         let log: Log = Arc::default();
         let sink_log = log.clone();
         let hook = KeyHook::install_with(7, EscapeKeys::default(), true, Box::new(move |v| {
@@ -420,21 +462,19 @@ mod tests {
             Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0x5B, dwFlags: flags | KEYEVENTF_EXTENDEDKEY, time: 0, dwExtraInfo: 0 } },
         };
         let inputs = [key(0x5B, 0), key(0x5B, KEYEVENTF_KEYUP)];
+        // Sent from another thread, like a real keyboard: Windows must reach the hook on its own.
         // SAFETY: two initialised keyboard inputs of the size passed.
-        let sent = unsafe { SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32) };
-        assert_eq!(sent, 2);
-        // The hook runs on this thread, inside its message loop.
+        let sent = std::thread::spawn(move || unsafe { SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32) });
+        let sent = { std::thread::sleep(Duration::from_millis(1)); sent };
+        // This thread stays busy and never pumps messages, like a window thread drawing the stream.
+        // The hook has its own thread, so Windows still calls it.
         let end = Instant::now() + Duration::from_millis(500);
         while Instant::now() < end {
             heartbeat();
-            let mut msg: MSG = unsafe { std::mem::zeroed() };
-            // SAFETY: pumps this thread's queue so Windows can call the hook.
-            while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
-                unsafe { TranslateMessage(&msg); DispatchMessageW(&msg) };
-            }
             if let Some(active) = HOOK.lock().unwrap().as_mut() { active.flush(); }
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(sent.join().unwrap(), 2);
         drop(hook);
         let pairs = pairs(&log);
         assert!(pairs.starts_with(&[(0x5B, true), (0x5B, false)]), "the host got Win down and up: {pairs:?}");
