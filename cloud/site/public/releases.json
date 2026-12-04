@@ -1,9 +1,9 @@
 {
   "windows": {
-    "version": "4.2.0-r44",
-    "url": "https://github.com/modnite/Secpar/releases/download/v4.2.0-r44/Secpar-Windows-x64-setup.exe",
-    "size": 9014363,
-    "sha256": "90ed62c76f3e6c526854aecd16daffa4675b55bc6b2b6d22e93320bc93c3ea43"
+    "version": "4.2.0-r45",
+    "url": "https://github.com/modnite/Secpar/releases/download/v4.2.0-r45/Secpar-Windows-x64-setup.exe",
+    "size": 9017406,
+    "sha256": "eb4bb23733caa6ab06669b1920b50094ea0034abe65d00940dd5b8122a2d043c"
   },
   "linux": {
     "version": "4.2.0-r41",
