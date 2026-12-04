@@ -61,7 +61,8 @@ try {
     }
     $helpers = @('secpar-host-service','secpar-host-worker')
     foreach ($helper in $helpers) {
-        $resources[(Join-Path $HostTarget "release/$helper.exe")] = "$helper.exe"
+        # Forward slashes: the bundler loses the drive letter of a backslashed absolute path.
+        $resources[((Join-Path $HostTarget "release/$helper.exe") -replace '\\','/')] = "$helper.exe"
     }
     $changed = $true
     if ($changed) {
