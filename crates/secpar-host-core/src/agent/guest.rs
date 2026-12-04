@@ -242,7 +242,7 @@ pub fn verdict(m: &ClientMsg, gate: &Gate) -> Verdict {
         Key { down: false, .. } | MouseButton { down: false, .. } => Allow,
         MouseMove { .. } | MouseButton { .. } | MouseScroll { .. } | MousePos { .. } => quiet(gate.mouse()),
         Key { .. } | Text { .. } => quiet(gate.keyboard()),
-        Pad { .. } | PadOff { .. } => quiet(gate.has("gamepad")),
+        Pad { .. } | PadOff { .. } | PadKind { .. } => quiet(gate.has("gamepad")),
         ClipSub { .. } | Clip { .. } => need("clipboard"),
         FileBegin { .. } | FileEnd { .. } | FileAccept { .. } | FileReject { .. } | FileCancel { .. } => need("files"),
         StreamStart { .. } | StreamDisplay { .. } | StreamSize { .. } | StreamCand { .. } => need("view"),
@@ -284,6 +284,7 @@ pub(crate) fn caps(all: &[String], gate: &Gate) -> Vec<String> {
             "files" => gate.has("files"),
             "fsbrowse" => gate.has("browse") && gate.has("files"),
             "pad" => gate.has("gamepad"),
+            c if c.starts_with("pad.") => gate.has("gamepad"),
             "thumb" => gate.view(),
             // Path-test probes: part of streaming, so with view.
             "pathprobe" => gate.view(),

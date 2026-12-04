@@ -350,3 +350,5 @@ The owner confirmed zero idle GPU activity with the staged Windows
 build and reported about 14% GPU activity while hosting 1080p.
 Dedicated VRAM and per-engine utilization are separate measurements.
 See delivery-status.md for the system GPU sample and installer checks.
+- r39 (2026-12-03): owner confirms the in-app updater reopened Secpar after updating, and latency
+  stays low on the desktop (a game not yet tested).

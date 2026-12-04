@@ -1,16 +1,16 @@
-//! Windows end to end: a ViGEm virtual pad stands in for a physical controller, the client's
+//! Windows end to end: a VIIPER virtual pad stands in for a physical controller, the client's
 //! XInput capture reads it, the messages go through the wire format into the host's pad code, and
-//! a second virtual pad appears whose state XInput reads back. Needs ViGEmBus; skipped without it.
+//! a second virtual pad appears whose state XInput reads back. Needs libVIIPER.dll beside the test and the usbip-win2 driver; skipped without them.
 #![cfg(windows)]
 
-use pc_remote_host::pad::{Bus, PadState, Pads, ViGEm};
+use pc_remote_host::pad::{Bus, PadState, Pads, Viiper};
 use pc_remote_host::proto::ClientMsg;
 use secpar_desktop::gamepad::{logic::*, xinput::XInput, Source};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn wait<T>(mut f: impl FnMut() -> Option<T>) -> Option<T> {
-    let end = Instant::now() + Duration::from_secs(5);
+    let end = Instant::now() + Duration::from_secs(10);
     while Instant::now() < end {
         if let Some(v) = f() {
             return Some(v);
@@ -26,8 +26,8 @@ fn near(a: i16, b: i16) -> bool {
 
 #[test]
 fn physical_pad_to_host_pad_through_the_wire_format() {
-    let Some(bus) = ViGEm::connect() else {
-        eprintln!("ViGEmBus not installed: skipped");
+    let Some(bus) = Viiper::connect() else {
+        eprintln!("VIIPER unavailable: skipped");
         return;
     };
     let Some(mut xinput) = XInput::load() else { panic!("xinput1_4.dll must load on Windows") };
@@ -66,7 +66,7 @@ fn physical_pad_to_host_pad_through_the_wire_format() {
         last
     };
 
-    // ViGEm may publish its initial neutral state before the first update reaches XInput.
+    // The virtual pad may publish its initial neutral state before the first update reaches XInput.
     // Wait for the sent state, rather than treating that startup report as a failure.
     let (id, btn, lt, rt, lx, ly, rx, ry) = wait(|| {
         step(&mut xinput, true, &mut host_pads)

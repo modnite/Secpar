@@ -52,6 +52,9 @@ pub enum ClientMsg {
     },
     #[serde(rename = "pad.off")]
     PadOff { id: u8 },
+    /// What this connection's controllers appear as; sent only to hosts offering `pad.<kind>`.
+    #[serde(rename = "pad.kind")]
+    PadKind { kind: crate::pad::PadKind },
     #[serde(rename = "media.sub")]
     MediaSub { on: bool },
     #[serde(rename = "media.cmd")]
@@ -179,6 +182,7 @@ impl ClientMsg {
             ClientMsg::Text { .. } => "text",
             ClientMsg::Pad { .. } => "pad",
             ClientMsg::PadOff { .. } => "pad.off",
+            ClientMsg::PadKind { .. } => "pad.kind",
             ClientMsg::MediaSub { .. } => "media.sub",
             ClientMsg::MediaCmd { .. } => "media.cmd",
             ClientMsg::ClipSub { .. } => "clip.sub",
@@ -434,6 +438,7 @@ mod tests {
             }
         );
         assert_eq!(c(r#"{"t":"pad.off","id":0}"#), ClientMsg::PadOff { id: 0 });
+        assert_eq!(c(r#"{"t":"pad.kind","kind":"dualsense"}"#), ClientMsg::PadKind { kind: crate::pad::PadKind::DualSense });
         assert_eq!(
             c(r#"{"t":"media.sub","on":true}"#),
             ClientMsg::MediaSub { on: true }

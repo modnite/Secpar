@@ -162,4 +162,10 @@ FunctionEnd
   nsExec::Exec 'schtasks.exe /Delete /TN "Secpar" /F'
   DeleteRegValue HKCU "${PCR_RUN_KEY}" "Secpar"
   DeleteRegKey HKCU "Software\Classes\*\shell\Secpar.Send"
+  ; The virtual controller driver, only when Secpar installed it (not a separate usbip-win2).
+  ReadRegDWORD $0 HKLM "SOFTWARE\Secpar" "ControllerDriver"
+  ${If} $0 == 1
+    nsExec::Exec 'pnputil.exe /remove-device /deviceid "ROOT\USBIP_WIN2\UDE"'
+    DeleteRegValue HKLM "SOFTWARE\Secpar" "ControllerDriver"
+  ${EndIf}
 !macroend

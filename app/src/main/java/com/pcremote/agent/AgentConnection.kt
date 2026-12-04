@@ -109,6 +109,10 @@ object OkHttpWs : WsFactory {
  * One logical connection to a PC Remote Host. Tries [hosts] in order, authenticates with
  * `hello` or `pair`, pings while online, and reconnects with backoff after a drop until [close].
  */
+/** The `pad.kind` message for the chosen controller kind, when the host can create it. */
+internal fun padKindFor(kind: String, caps: Set<String>): Msg.PadKind? =
+    if (kind != "x360" && "pad.$kind" in caps) Msg.PadKind(kind) else null
+
 class AgentConnection(
     private val hosts: List<String>,
     private val port: Int,
@@ -324,6 +328,7 @@ class AgentConnection(
     @Synchronized
     private fun online(pc: PcInfo, caps: Set<String>) {
         _state.value = AgentState.Online(pc, caps)
+        padKindFor(com.pcremote.settings.PadKinds.current, caps)?.let { ws?.send(Wire.encode(it)) }
         pingJob?.cancel()
         val id = session
         pingJob = scope.launch {

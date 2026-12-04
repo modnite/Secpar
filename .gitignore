@@ -76,3 +76,4 @@ host/src-tauri/engine/
 host/src-tauri/tauri.encoder-build.conf.json
 host/src-tauri/vdd/
 host/src-tauri/helpers/
+host/src-tauri/viiper/

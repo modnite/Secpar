@@ -68,10 +68,11 @@ The host releases every key and button that is still held when a connection clos
 → {"t":"pad","id":0,"btn":4096,"lt":0,"rt":255,"lx":0,"ly":-32768,"rx":1200,"ry":0}
 ```
 - XInput state. `btn` is the XInput button mask; triggers are 0–255; sticks are int16.
-- The host creates a virtual Xbox 360 controller per `id` (0–3) on the first `pad` message, and removes it 5 s after the connection closes. A phone that reconnects within those 5 s replaces its old controllers at once. Windows uses ViGEm. Linux uses `/dev/uinput` and offers `pad` only when it can write to it (`docs/linux.md`).
+- The host creates a virtual Xbox 360 controller per `id` (0–3) on the first `pad` message, and removes it 5 s after the connection closes. A phone that reconnects within those 5 s replaces its old controllers at once. Windows uses VIIPER with the usbip-win2 driver. Linux uses `/dev/uinput` and offers `pad` only when it can write to it (`docs/linux.md`).
 - `pad` also arrives inside PRS `INPUT` events (`docs/stream-protocol.md`) and drives the same controllers.
 - Without a working controller driver the host answers `pad` with `error{code:"unsupported", of:"pad"}`.
 - `{"t":"pad.off","id":0}` removes it immediately.
+- `{"t":"pad.kind","kind":"ds4"}` sets what the connection's next controllers appear as: `x360`, `ds4`, `dualsense` or `ns2pro`. A host lists the kinds it can create besides Xbox 360 as capabilities `pad.ds4`, `pad.dualsense` and `pad.ns2pro`; clients send `pad.kind` only for a listed kind. Controllers already plugged, including ones kept from an earlier connection, keep their kind. Windows hosts create all four; Linux hosts create Xbox 360 only for now.
 - Host → client: `{"t":"rumble","id":0,"lo":0-255,"hi":0-255}`.
 - Which clients send `pad` from physical controllers, and what each host needs: `docs/gamepad.md`.
 

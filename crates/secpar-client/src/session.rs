@@ -82,6 +82,9 @@ pub struct Options {
     pub display: String,
     /// Ask for full colour (4:4:4 packed into a double-height frame).
     pub chroma444: bool,
+    /// What controllers appear as on the host (`x360`, `ds4`, `dualsense`, `ns2pro`). Sent only to
+    /// hosts that offer it as `pad.<kind>`; others create Xbox 360 controllers.
+    pub pad_kind: String,
     /// Relay credentials from the account, for a friend's computer: there is no relay key to
     /// ask with, and without a relay a friend behind a strict NAT gets no video at all.
     pub turn: Option<GuestTurn>,
@@ -107,6 +110,7 @@ impl Default for Options {
             clipboard: true,
             display: String::new(),
             chroma444: false,
+            pad_kind: String::new(),
             turn: None,
         }
     }
@@ -397,6 +401,12 @@ mod path_tests {
     }
 }
 
+/// The `pad.kind` message for a chosen controller kind, when the host can create it.
+fn pad_kind_message(kind:&str,caps:&[String])->Option<serde_json::Value> {
+    (!kind.is_empty() && kind!="x360" && caps.iter().any(|c|c.strip_prefix("pad.")==Some(kind)))
+        .then(||json!({"t":"pad.kind","kind":kind}))
+}
+
 /// Runs a paired control connection and its PRS stream until Stop, disconnect or UI closure.
 /// UI state is bounded/coalesced; a stalled UI cannot stop network keepalives.
 pub async fn run(
@@ -439,6 +449,7 @@ pub async fn run(
     let (peer, mut packets) = Peer::new(socket);
     let mut peer = peer;
     control::send(&mut conn.socket,json!({"t":"stream.start","w":options.width,"h":options.height,"fps":options.fps,"maxKbps":options.max_kbps,"codecs":["h264"],"audio":options.audio,"cands":cands,"display":options.display,"chroma":if options.chroma444 {"444"} else {""}})).await?;
+    if let Some(kind)=pad_kind_message(&options.pad_kind,&conn.caps) {control::send(&mut conn.socket,kind).await?;}
     let mut clipboard_enabled=options.clipboard;
     if clipboard_enabled {control::send(&mut conn.socket,json!({"t":"clip.sub","on":true})).await?;}
     let mut receiver = None::<Receiver>;
@@ -670,6 +681,14 @@ pub async fn run(
 #[cfg(test)]
 mod guest_tests {
     use super::*;
+    #[test]
+    fn pad_kind_is_sent_only_to_hosts_that_offer_it() {
+        let caps=|v:&[&str]|v.iter().map(|s|s.to_string()).collect::<Vec<_>>();
+        assert_eq!(pad_kind_message("ds4",&caps(&["pad","pad.ds4"])),Some(json!({"t":"pad.kind","kind":"ds4"})));
+        assert_eq!(pad_kind_message("ds4",&caps(&["pad"])),None);
+        assert_eq!(pad_kind_message("x360",&caps(&["pad","pad.ds4"])),None);
+        assert_eq!(pad_kind_message("",&caps(&["pad.ds4"])),None);
+    }
     #[test]
     fn refusals_of_one_message_do_not_end_the_session() {
         assert!(soft_error(&json!({"t":"error","code":"forbidden"})).is_some());

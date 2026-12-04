@@ -1,61 +1,27 @@
-//! Virtual Xbox 360 controllers (ViGEmBus), one per phone pad id. The portable part
-//! (`Pads`, `Bus`, `Target`, `Lingering`) lives in secpar-host-core and is shared with Linux.
+//! Virtual controllers (VIIPER with the usbip-win2 driver), one per client pad id. The portable
+//! part (`Pads`, `Bus`, `Target`, `Lingering`) lives in secpar-host-core and is shared with Linux.
 
 pub use secpar_host_core::pad::*;
 use std::sync::Arc;
 
-/// The real bus: ViGEmBus. None when the driver isn't installed (then `pad` isn't advertised).
-pub struct ViGEm(Arc<vigem_client::Client>);
+mod viiper;
+pub use viiper::Viiper;
 
-impl ViGEm {
-    pub fn connect() -> Option<Self> {
-        vigem_client::Client::connect().ok().map(|c| ViGEm(Arc::new(c)))
-    }
+/// The bus for this PC. None when VIIPER or its driver is missing (then `pad` isn't advertised).
+pub fn connect() -> Option<Arc<dyn Bus>> {
+    Viiper::connect().map(|v| Arc::new(v) as Arc<dyn Bus>)
 }
-
-struct X360(vigem_client::Xbox360Wired<Arc<vigem_client::Client>>);
 
 /// Whether virtual controllers can be created on this PC, and if not, why (shown in Hosting).
-/// Checked live, so installing the driver needs no restart.
 pub fn status() -> (bool, &'static str) {
-    status_for(ViGEm::connect().is_some())
+    status_for(viiper::available())
 }
 
-fn status_for(driver_found: bool) -> (bool, &'static str) {
-    if driver_found {
+fn status_for(ready: bool) -> (bool, &'static str) {
+    if ready {
         (true, "Gamepad ready")
     } else {
-        (false, "Gamepad unavailable: the ViGEmBus driver is not installed")
-    }
-}
-
-impl Bus for ViGEm {
-    fn plug(&self, _id: u8, rumble: Rumble) -> Option<Box<dyn Target>> {
-        let mut t = vigem_client::Xbox360Wired::new(self.0.clone(), vigem_client::TargetId::XBOX360_WIRED);
-        t.plugin().ok()?;
-        t.wait_ready().ok()?;
-        // The notification thread ends by itself when the target is unplugged.
-        if let Ok(n) = t.request_notification() {
-            n.spawn_thread(move |_, x| rumble(x.large_motor, x.small_motor));
-        }
-        Some(Box::new(X360(t)))
-    }
-}
-
-impl Target for X360 {
-    fn update(&mut self, s: &PadState) -> bool {
-        let g = vigem_client::XGamepad {
-            buttons: vigem_client::XButtons { raw: s.btn },
-            left_trigger: s.lt,
-            right_trigger: s.rt,
-            thumb_lx: s.lx,
-            thumb_ly: s.ly,
-            thumb_rx: s.rx,
-            thumb_ry: s.ry,
-        };
-        // Like the official ViGEmClient: only a gone target is a failure. ERROR_NO_MORE_ITEMS (259)
-        // just means no XInput reader has taken the previous report yet.
-        !matches!(self.0.update(&g), Err(vigem_client::Error::NotPluggedIn | vigem_client::Error::WinError(5)))
+        (false, "Gamepad unavailable: reinstall Secpar to restore the controller driver")
     }
 }
 
@@ -193,20 +159,7 @@ mod tests {
     fn status_text_names_the_missing_driver() {
         assert_eq!(status_for(true), (true, "Gamepad ready"));
         let (ok, text) = status_for(false);
-        assert!(!ok && text.contains("ViGEmBus"));
-        assert_eq!(status().0, ViGEm::connect().is_some());
-    }
-
-    #[test]
-    fn real_vigem_plug_update_unplug() {
-        let Some(bus) = ViGEm::connect() else {
-            eprintln!("ViGEmBus not installed: skipped");
-            return;
-        };
-        let mut t = bus.plug(0, Box::new(|_, _| {})).expect("plug");
-        for i in 0..50 {
-            assert!(t.update(&st(i)));
-        }
-        drop(t);
+        assert!(!ok && text.contains("controller driver"));
+        assert_eq!(status().0, viiper::available());
     }
 }

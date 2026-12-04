@@ -41,6 +41,8 @@ sealed interface Msg {
         val id: Int, val btn: Int, val lt: Int, val rt: Int, val lx: Int, val ly: Int, val rx: Int, val ry: Int,
     ) : Msg
     @Serializable @SerialName("pad.off") data class PadOff(val id: Int) : Msg
+    /** What this connection's controllers appear as; sent only to hosts offering `pad.<kind>`. */
+    @Serializable @SerialName("pad.kind") data class PadKind(val kind: String) : Msg
     @Serializable @SerialName("rumble") data class Rumble(val id: Int, val lo: Int, val hi: Int) : Msg
 
     @Serializable @SerialName("media.sub") data class MediaSub(val on: Boolean) : Msg
