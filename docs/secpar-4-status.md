@@ -433,3 +433,7 @@ See delivery-status.md for the system GPU sample and installer checks.
   250 ms over two minutes while the bitrate kept rising, because each step became the new normal.
   Android's trackpad moves its pointer at once and sends positions while the PC shows its
   pointer (relative moves stay for games that hide it), so the pointer no longer trails a round trip.
+- 4.2.0-r62 (2026-12-05, Windows; Linux and Android stay r61): Quick Sync without a low-power
+  mode (Bryan's PC: 20-28 ms a frame at 1920x804, about 35-50 fps) keeps two frames in flight so
+  the GPU starts the next while it finishes the last, for one frame more delay (owner's choice).
+  A still screen pushes the held picture out at the next slot. Other encoders are unchanged.

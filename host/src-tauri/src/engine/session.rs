@@ -554,6 +554,10 @@ impl Video {
         let mut source_clock = false;
         let mut last_send = Instant::now() - interval * 2;
         let mut sweep_remaining = 0u32;
+        // An encoder with two frames in flight (Quick Sync without low power) holds the newest
+        // picture until the next one goes in: on a still screen a repeat pushes it out at the
+        // next slot instead of the idle repeat half a second later.
+        let mut held = false;
         // Encoded units wait here for their send slot. Encoding never runs at the deadline.
         let mut prepared: std::collections::VecDeque<super::encode::Encoded> = std::collections::VecDeque::new();
         let mut prepared_packets: Option<Arc<Vec<(Header,Vec<u8>)>>> = None;
@@ -814,6 +818,7 @@ impl Video {
                                 secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Encode, timing);
                                 prepared.extend(outs);
                                 pending = false;
+                                held = !self.enc.fast();
                                 fails = 0;
                             }
                             Err(e) => {
@@ -849,7 +854,7 @@ impl Video {
             }
             let encode_now = prepared.is_empty();
             let repeat = encode_now && !pending;
-            if repeat && !idle_repeat_due(last_send.elapsed(), key_all || members.iter().any(|m| {
+            if repeat && !held && !idle_repeat_due(last_send.elapsed(), key_all || members.iter().any(|m| {
                 m.sh.idr.load(Ordering::Relaxed) || m.sh.sweep.load(Ordering::Relaxed)
             })) {
                 continue;
@@ -888,6 +893,7 @@ impl Video {
                 };
                 secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Encode, timing);
                 pending = false;
+                held = !repeat && !self.enc.fast();
                 prepared.extend(outs);
             }
             let Some(e) = prepared.pop_front() else { continue };

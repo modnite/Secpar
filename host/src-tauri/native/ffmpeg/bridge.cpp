@@ -112,7 +112,10 @@ struct Encoder {
             }
         } else if (qsv) {
             set("preset", quality == 2 ? "slow" : quality == 1 ? "medium" : "veryfast");
-            set("forced_idr","1"); set("async_depth","1"); set("low_delay_brc","1");
+            // Without low power (no fixed-function encoder) one frame took 20-28 ms on Bryan's
+            // GPU: about 35-50 fps. Two frames in flight let the GPU start the next while it
+            // finishes the last, for one frame more delay (owner's choice, 2026-12-05).
+            set("forced_idr","1"); set("async_depth",fallback ? "2" : "1"); set("low_delay_brc","1");
             set("low_power",fallback ? "0" : "1");
             low_power = !fallback;
             if (refresh) {
