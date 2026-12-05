@@ -36,6 +36,8 @@ enum Command {
     Revoke(String),
     Disconnect(String),
     Friend { id: String, keyboard: Option<bool>, mouse: Option<bool>, connect: Option<&'static str> },
+    /// Linux: the udev rule and modules for virtual controllers, after the system password prompt.
+    SetupControllers,
 }
 enum Event {
     Refresh(Result<(State, Value), String>),
@@ -111,6 +113,10 @@ impl Panel {
                                     .await
                                     .and_then(|v| serde_json::from_value(v).map_err(|_| "Invalid friends response".to_string())),
                             ),
+                            Command::SetupControllers => match tokio::task::spawn_blocking(setup_controllers).await.unwrap_or_else(|_| Err("Controller setup stopped".into())) {
+                                Ok(()) => Event::State(snapshot().await),
+                                Err(e) => Event::Error(e),
+                            },
                             Command::Disconnect(id) => {
                                 match local_host::call("disconnect_friend", json!({"id":id})).await {
                                     Ok(_) => Event::State(snapshot().await),
@@ -733,9 +739,20 @@ impl Panel {
                 self.setting_toggle(ui,&config,"allow_clip","Share clipboard","Allow clipboard exchange with paired devices.");
                 self.setting_toggle(ui,&config,"previews","Show desktop preview thumbnail","Your other devices and your friends see a small still of this screen. Off keeps it private.");
                 if let Some(ok @ false) = self.settings["pad"]["ok"].as_bool() {
+                    let setup = self.settings["pad"]["setup"].as_bool() == Some(true);
                     ui.horizontal(|ui| {
                         design::dot(ui, if ok { design::ACCENT } else { design::MUTED });
                         ui.label(egui::RichText::new(self.settings["pad"]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
+                        if setup {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add_enabled(!self.busy, egui::Button::new("Set up controllers").min_size(egui::vec2(0., design::CONTROL)))
+                                    .on_hover_text("Asks for the administrator password once, then lets Secpar create virtual controllers.")
+                                    .clicked()
+                                {
+                                    self.send(Command::SetupControllers);
+                                }
+                            });
+                        }
                     });
                 }
             });
@@ -801,4 +818,57 @@ async fn patch_config(patch: Value) -> Result<(), String> {
     }
     local_host::call("set_config", json!({"config":config})).await?;
     Ok(())
+}
+
+/// Root part of the controller setup. The same rule the Arch package installs, so the person at the
+/// seat may create Xbox 360 (uinput) and DualShock 4/DualSense (uhid) devices; both modules load at
+/// boot and now.
+#[cfg(any(target_os = "linux", test))]
+const CONTROLLER_SETUP: &str = r#"set -e
+mkdir -p /etc/udev/rules.d /etc/modules-load.d
+printf '%s
+' 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' 'KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"' > /etc/udev/rules.d/60-secpar-controllers.rules
+printf 'uinput
+uhid
+' > /etc/modules-load.d/secpar-controllers.conf
+modprobe uinput
+modprobe uhid
+udevadm control --reload
+udevadm trigger --action=change --sysname-match=uinput --sysname-match=uhid
+udevadm settle --timeout=5 || true"#;
+
+/// Runs [CONTROLLER_SETUP] as root through pkexec: the desktop's own password prompt, nothing else.
+#[cfg(target_os = "linux")]
+fn setup_controllers() -> Result<(), String> {
+    let pkexec = ["/usr/bin/pkexec", "/bin/pkexec"].into_iter().find(|p| std::path::Path::new(p).exists())
+        .ok_or("This system has no pkexec. Install polkit, or see docs/linux.md for the commands.")?;
+    let status = std::process::Command::new(pkexec).args(["/bin/sh", "-c", CONTROLLER_SETUP]).status()
+        .map_err(|_| "Could not ask for the administrator password")?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(126) | Some(127) => Err("Controller setup was cancelled".into()),
+        _ => Err("Controller setup failed".into()),
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn setup_controllers() -> Result<(), String> {
+    Err("Controller setup is only needed on Linux".into())
+}
+
+#[cfg(test)]
+mod controller_setup_tests {
+    #[test]
+    fn setup_writes_the_package_rule_and_parses() {
+        let package = include_str!("../packaging/archpkg.py");
+        for rule in [
+            r#"KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput""#,
+            r#"KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid""#,
+        ] {
+            assert!(package.contains(rule) && super::CONTROLLER_SETUP.contains(rule), "{rule}");
+        }
+        if std::path::Path::new("/bin/sh").exists() {
+            let ok = std::process::Command::new("/bin/sh").args(["-n", "-c", super::CONTROLLER_SETUP]).status().unwrap().success();
+            assert!(ok, "the setup script must parse");
+        }
+    }
 }

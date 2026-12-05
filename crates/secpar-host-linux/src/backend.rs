@@ -298,7 +298,13 @@ impl Backend {
                     {"id":"nvenc","name":"NVIDIA NVENC","available":nvenc,"reason":"No NVIDIA driver found"},
                     {"id":"software","name":"Software (x264)","available":true},
                 ]);
-                Ok(json!({"config":self.store.lock().unwrap().config(),"displays":[],"encoders":encoders,"pad":{"ok":pad.ok,"text":pad.text}}))
+                // Without the udev rule (AppImage installs) the window offers to set controllers up.
+                let pad = match (pad.ok, crate::uhid::available()) {
+                    (true, true) => json!({"ok":true,"text":pad.text}),
+                    (true, false) => json!({"ok":false,"setup":true,"text":"Xbox 360 controllers work. DualShock 4 and DualSense need controller setup."}),
+                    (false, _) => json!({"ok":false,"setup":true,"text":"Controllers need setup on this computer."}),
+                };
+                Ok(json!({"config":self.store.lock().unwrap().config(),"displays":[],"encoders":encoders,"pad":pad}))
             }
             "set_config" => {
                 let config: Config = serde_json::from_value(args["config"].clone())
@@ -874,8 +880,10 @@ mod tests {
         assert_eq!(caps.iter().any(|c| c == "pad"), uinput::available(), "pad only with /dev/uinput access");
         assert_eq!(caps.iter().any(|c| c == "thumb"), thumb::available());
         let config = r.host.command("get_config", Value::Null).await.unwrap();
-        assert_eq!(config["pad"]["ok"], json!(uinput::available()));
-        assert!(config["pad"]["text"].as_str().unwrap().starts_with("Gamepad"));
+        let ready = uinput::available() && crate::uhid::available();
+        assert_eq!(config["pad"]["ok"], json!(ready));
+        assert_eq!(config["pad"]["setup"].as_bool().unwrap_or(false), !ready, "setup is offered exactly when something is missing");
+        assert!(!config["pad"]["text"].as_str().unwrap().is_empty());
         assert_eq!(config["config"]["allow_files"], json!(false), "this rig turned it off");
         assert!(crate::store::Config::default().allow_files, "on by default, like the Windows host");
     }
