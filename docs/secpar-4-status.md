@@ -382,3 +382,8 @@ See delivery-status.md for the system GPU sample and installer checks.
   phones get the Meta key through SemWindowManager.requestMetaKeyEvent (as Moonlight does); the
   window manager lists Secpar as META_KEY while streaming. Measured with testufo on NIGG10: 60
   captured and sent a second for two viewers, encode up to 14 ms, the S23 presenting 59.5-59.9 fps.
+- 4.2.0-r51 (2026-12-05): Linux hosting settings offer Set up controllers when /dev/uinput or
+  /dev/uhid can't be written; it installs the package's udev rule and module list through pkexec.
+  The X250 got the rule by hand first and uhid_pads_bind passed there as the normal user. The button
+  itself is untested on a real system: the X250's uhid is held by Bluetooth, so it couldn't be
+  returned to the unset state.
