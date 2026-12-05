@@ -554,7 +554,7 @@ impl Panel {
                     if ready {
                         ui.label(egui::RichText::new("On").color(design::MUTED));
                     } else if ui.add(egui::Button::new("Set up").min_size(egui::vec2(0., design::CONTROL)))
-                        .on_hover_text("Lets your other devices wake this computer from sleep. Asks for the administrator password once.")
+                        .on_hover_text("Lets your other devices wake this computer from sleep over a network cable. Asks for the administrator password once.")
                         .clicked() { self.send(Command::SetupWake); }
                 });
             });
@@ -875,13 +875,13 @@ fn setup_controllers() -> Result<(), String> {
 }
 
 /// Wake on LAN, kept across restarts: a udev rule turns on magic-packet wake for wired cards (ethtool)
-/// and Wi-Fi cards (iw) as they appear, and NetworkManager is told to keep it. The same files the
-/// Arch package installs.
+/// as they appear, and NetworkManager is told to keep it. The same files the Arch package installs.
+/// Wi-Fi is left alone: with Wi-Fi wake on, the X250 (Intel 7265) froze going into deep sleep and
+/// needed a hard restart, where three sleeps earlier in the same boot had resumed normally.
 #[cfg(any(target_os = "linux", test))]
-const WAKE_RULE: &str = r#"ACTION=="add", SUBSYSTEM=="net", KERNEL=="e*", RUN+="/bin/sh -c 'command -v ethtool >/dev/null && ethtool -s %k wol g || true'"
-ACTION=="add", SUBSYSTEM=="ieee80211", RUN+="/bin/sh -c 'command -v iw >/dev/null && iw phy %k wowlan enable magic-packet || true'""#;
+const WAKE_RULE: &str = r#"ACTION=="add", SUBSYSTEM=="net", KERNEL=="e*", RUN+="/bin/sh -c 'command -v ethtool >/dev/null && ethtool -s %k wol g || true'""#;
 #[cfg(any(target_os = "linux", test))]
-const WAKE_NM: &str = "[connection-secpar-wake]\nethernet.wake-on-lan=magic\nwifi.wake-on-wlan=magic";
+const WAKE_NM: &str = "[connection-secpar-wake]\nethernet.wake-on-lan=magic";
 /// Root part of the Wake on LAN setup: the files above, then the same settings on the cards now.
 #[cfg(any(target_os = "linux", test))]
 fn wake_setup_script() -> String {
@@ -895,11 +895,12 @@ mkdir -p /etc/NetworkManager/conf.d
 printf '{WAKE_NM}\n' > /etc/NetworkManager/conf.d/60-secpar-wake.conf
 nmcli general reload conf >/dev/null 2>&1 || true
 fi
-for p in /sys/class/ieee80211/*; do [ -e "$p" ] && iw phy "${{p##*/}}" wowlan enable magic-packet >/dev/null 2>&1 || true; done
+for p in /sys/class/ieee80211/*; do [ -e "$p" ] && iw phy "${{p##*/}}" wowlan disable >/dev/null 2>&1 || true; done
 for n in /sys/class/net/e*; do [ -e "$n/device" ] && ethtool -s "${{n##*/}}" wol g >/dev/null 2>&1 || true; done"#)
 }
 
-/// Runs [wake_setup_script] as root through pkexec, like the controller setup.
+/// Runs [wake_setup_script] as root through pkexec, like the controller setup. It also turns Wi-Fi
+/// wake back off, which r57's setup had turned on.
 #[cfg(target_os = "linux")]
 fn setup_wake() -> Result<(), String> {
     let pkexec = ["/usr/bin/pkexec", "/bin/pkexec"].into_iter().find(|p| std::path::Path::new(p).exists())
@@ -917,17 +918,14 @@ fn setup_wake() -> Result<(), String> {
     Err("Wake on LAN setup is only needed on Linux".into())
 }
 
-/// Whether Secpar's wake rule is installed and every Wi-Fi card that can wake on a magic packet
-/// has it on now (the packaged rule takes effect from the next start). Wired cards can't be read
-/// without root, so the rule stands for them.
+/// Whether Secpar's current wake rule is installed (wired cards can't be read without root, so the
+/// rule stands for them). An r57 rule, which also turned on Wi-Fi wake, counts as not set up, so
+/// Set up replaces it.
 #[cfg(target_os = "linux")]
 fn wake_ready() -> bool {
-    let rule = ["/etc/udev/rules.d/60-secpar-wake.rules", "/usr/lib/udev/rules.d/60-secpar-wake.rules"].iter().any(|p| std::path::Path::new(p).exists());
-    rule && std::fs::read_dir("/sys/class/ieee80211").into_iter().flatten().flatten().all(|phy| {
-        let iw = |what: &[&str]| std::process::Command::new("iw").arg("phy").arg(phy.file_name()).args(what).output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        !iw(&["info"]).contains("wake up on magic packet") || !iw(&["wowlan", "show"]).contains("WoWLAN is disabled")
-    })
+    ["/etc/udev/rules.d/60-secpar-wake.rules", "/usr/lib/udev/rules.d/60-secpar-wake.rules"].iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .any(|rule| !rule.contains("wowlan"))
 }
 #[cfg(not(target_os = "linux"))]
 fn wake_ready() -> bool { true }

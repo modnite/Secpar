@@ -179,7 +179,11 @@ private fun ComputersPage(
         items(rows, key = { it.key }) { row ->
             when (row) {
                 is ComputerRow.Saved -> SavedCard(row.card, thumbs[row.card.id], implemented, a, ComputerList.viewers(row.card, account.computers))
-                is ComputerRow.FromAccount -> AccountCard(row.computer, thumbs[row.computer.id], account.connecting, acts)
+                // The account may still call a computer online for 90 s after it went to sleep; Wake
+                // comes from this phone's own pairing of it.
+                is ComputerRow.FromAccount -> AccountCard(row.computer, thumbs[row.computer.id], account.connecting, acts,
+                    cards.firstOrNull { (it.fingerprint.isNotEmpty() && it.fingerprint == row.computer.certificateFp) || it.name.equals(row.computer.name, ignoreCase = true) }
+                        ?.takeIf { it.primary == PrimaryAction.WAKE }?.let { card -> { a.primary(card) } })
                 is ComputerRow.Friends -> FriendCard(row.computer, thumbs[row.computer.id], account, acts)
             }
         }
@@ -244,12 +248,15 @@ private fun CardFrame(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-private fun AccountCard(computer: OwnedComputer, thumb: ImageBitmap?, connecting: String?, acts: AccountActions) {
+private fun AccountCard(computer: OwnedComputer, thumb: ImageBitmap?, connecting: String?, acts: AccountActions, wake: (() -> Unit)? = null) {
     val status = ComputerList.status(computer)
     val ready = computer.linked && connecting == null
+    val wakeLabel = stringResource(R.string.pcr_wake)
     CardFrame {
         Screen(thumb, ready, stringResource(R.string.pcr_connect) + " " + computer.name) { acts.connect(computer) }
-        CardTitle(computer.name, ComputerList.platform(computer.platform), status)
+        CardTitle(computer.name, ComputerList.platform(computer.platform), status, menu = wake?.let { w -> { m: Modifier ->
+            AnchoredMenu(stringResource(R.string.pcr_more), listOf(MenuItem(R.drawable.lucide_zap, wakeLabel, onClick = w)), m)
+        } })
         // Who is on it now.
         if (computer.online && computer.viewers.isNotEmpty()) Text(computer.viewers.joinToString(", "), color = LocalMidnight.current.textDim,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)

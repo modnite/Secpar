@@ -48,15 +48,14 @@ with tempfile.TemporaryDirectory(prefix="secpar-archpkg-") as temp:
         'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"\n'
         'KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"\n')
     (work/"secpar-uhid.conf").write_text("uhid\n")
-    # Wake on LAN: magic-packet wake for wired (ethtool) and Wi-Fi (iw) cards as they appear, kept by
-    # NetworkManager. The window's Wake on LAN setup writes the same files on AppImage installs.
+    # Wake on LAN: magic-packet wake for wired cards (ethtool) as they appear, kept by NetworkManager.
+    # Not Wi-Fi: Wi-Fi wake froze an X250 going into deep sleep. The window's Wake on LAN setup writes
+    # the same files on AppImage installs.
     (work/"60-secpar-wake.rules").write_text(
         r"""ACTION=="add", SUBSYSTEM=="net", KERNEL=="e*", RUN+="/bin/sh -c 'command -v ethtool >/dev/null && ethtool -s %k wol g || true'"
-ACTION=="add", SUBSYSTEM=="ieee80211", RUN+="/bin/sh -c 'command -v iw >/dev/null && iw phy %k wowlan enable magic-packet || true'"
 """)
     (work/"60-secpar-wake.conf").write_text("""[connection-secpar-wake]
 ethernet.wake-on-lan=magic
-wifi.wake-on-wlan=magic
 """)
     (work/"PKGBUILD").write_text(f"""pkgname=secpar
 pkgver={VERSION}

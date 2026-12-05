@@ -406,3 +406,15 @@ See delivery-status.md for the system GPU sample and installer checks.
 - 4.2.0-r55 (2026-12-05, Windows and Linux): 12 px between the scrolling computer list and the
   Computers footer, so cut-off cards no longer run into the footer's edge (owner's report). Seen
   with the footer closed; the open-and-scrolled case is not yet checked on screen.
+- 4.2.0-r56 (2026-12-05, all): the desktop "…" menu on owned Windows/Linux computers has Lock,
+  Sleep, Sign out, Restart and Shut down (all but Lock confirm first). Lock and Sleep were seen
+  working on the X250 from NIGG10. Stream shortcuts in client settings are listed one per row.
+  Android's card menu sits on the name row.
+- 4.2.0-r57 (2026-12-05, all): Linux hosts report their network card MACs, Android refreshes
+  saved MACs on connect, and the offline X250 card offered Wake. Linux Hosting settings gained
+  Wake on LAN: Set up (pkexec), with the same files in the Arch package.
+- 2026-12-05: with Wi-Fi wake on (WoWLAN magic packet, Intel 7260), the X250 froze in deep sleep
+  and needed a hard reset; magic packets did not wake it. The owner removed the r57 wake files.
+- 4.2.0-r58 (2026-12-05, all): wake is for wired cards only; Set up turns Wi-Fi wake off and an
+  older Wi-Fi rule counts as not set up. Android account cards offer Wake when this phone's paired
+  copy of the computer is offline. Wired wake has not been tested (no cable on the X250).
