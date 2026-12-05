@@ -427,3 +427,9 @@ See delivery-status.md for the system GPU sample and installer checks.
   DMA-BUF frames with OpenGL on the integrated GPU that also draws and encodes. X250 with a WebGL
   globe page in Firefox: 5 to 9 fps before, 15 fps after (the GPU stays at its top clock). Static
   page with a constant redraw: 60 fps at 24 Mbps, Secpar about one CPU core, CPU half idle.
+- 4.2.0-r61 (2026-12-05, all): clients judge frame queueing against the smallest delay of the
+  last 30-60 s instead of 5-10 s, and start over when the route moves between relay and direct.
+  Trinidad to a friend's PC in Canada: a full-motion picture let the round trip creep from 78 to
+  250 ms over two minutes while the bitrate kept rising, because each step became the new normal.
+  Android's trackpad moves its pointer at once and sends positions while the PC shows its
+  pointer (relative moves stay for games that hide it), so the pointer no longer trails a round trip.

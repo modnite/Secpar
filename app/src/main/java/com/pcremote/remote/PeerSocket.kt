@@ -30,6 +30,8 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     @Volatile private var lastRelayed = false
     /** The peer's packets come through our TURN relay, so ours go back that way. */
     @Volatile var viaRelay = false; private set
+    @Volatile private var path = 0
+    override fun pathId() = path
     /** After a path switch, packets still arriving on the old path don't move the peer back. */
     @Volatile private var holdUntilNs = 0L
     @Volatile var turn: TurnClient? = null; private set
@@ -160,7 +162,7 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
         if (peer != null && System.nanoTime() < holdUntilNs) return
         val relayed = lastRelayed
         _route.value = if (relayed) "Relay" else "Direct"
-        if (f != peer || relayed != viaRelay) { Log.i(TAG, "peer ${if (peer == null) "found" else "moved"}: $f${if (relayed) " (relay)" else ""}"); peer = f; viaRelay = relayed }
+        if (f != peer || relayed != viaRelay) { Log.i(TAG, "peer ${if (peer == null) "found" else "moved"}: $f${if (relayed) " (relay)" else ""}"); peer = f; viaRelay = relayed; path++ }
     }
 
     override fun otherPathReady() = peer != null && (viaRelay || turn != null)
@@ -171,7 +173,7 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     }
 
     override fun switchPath() {
-        viaRelay = !viaRelay
+        viaRelay = !viaRelay; path++
         holdUntilNs = System.nanoTime() + 2_000_000_000L
         _route.value = if (viaRelay) "Relay" else "Direct"
         Log.i(TAG, "switched to the ${if (viaRelay) "relay" else "direct path"}: it answered faster")

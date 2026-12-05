@@ -18,6 +18,8 @@ interface Transport {
     fun sendOther(b: ByteArray) {}
     /** Moves sending to the other path; arrivals on the old one don't move it back for a moment. */
     fun switchPath() {}
+    /** Changes whenever packets start taking another route. */
+    fun pathId(): Int = 0
     fun backlog(): Int = 0
     fun droppedPackets(): Int = 0
     fun close()
@@ -50,6 +52,7 @@ class Receiver(
     private val input = InputSender()
     private val assembler = FrameAssembler(::delivered, ::requestIdr, ::requestResend, onRecover = ::requestSweep)
     private val queue = QueueDelay()
+    private var queuePath = 0
 
     private val _cursor = MutableStateFlow(Cursor(0, 0, false))
     val cursor: StateFlow<Cursor> = _cursor
@@ -251,6 +254,7 @@ class Receiver(
             jitterUs += (kotlin.math.abs(d) - jitterUs) / 16
         }
         prevArrival = f.receivedUs; prevCapture = f.header.captureUs
+        transport.pathId().let { if (it != queuePath) { queuePath = it; queue.reset() } }
         queue.add(f.header.captureUs, f.firstUs)
         lastFrameId = f.id; statFrames++
         listener.onFrame(f)

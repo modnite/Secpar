@@ -245,6 +245,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
         onDispose { activity?.streamChords = null }
     }
     val trackpad = remember { TrackpadModel(settings.pointerSpeed, settings.naturalScroll) }
+    val pointer = remember(pipe) { LocalPointer() }
     val direct = remember { DirectTouchModel(settings.naturalScroll) }
     toolbar.mouseCaptured = captured
     toolbar.canCaptureMouse = false
@@ -319,12 +320,19 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             val cur by remember(pipe) { pipe?.cursor ?: MutableStateFlow(Cursor(0, 0, false)) }.collectAsState()
             val shape = cursorShape
             val sx = pic.w.toFloat() / streaming.w; val sy = pic.h.toFloat() / streaming.h
+            // trackpad moves draw the pointer here at once; the PC's report takes over once the finger rests
+            val latest by rememberUpdatedState(cur)
+            LaunchedEffect(cur) { pointer.host(cur, android.os.SystemClock.uptimeMillis()) }
+            val local = pointer.shown
+            LaunchedEffect(local) { if (local != null) { delay(LocalPointer.SETTLE_MS + 50); pointer.host(latest, android.os.SystemClock.uptimeMillis()) } }
+            val at = local ?: cur
             // zoomed trackpad: the view follows the pointer
-            LaunchedEffect(cur, toolbar.trackpad) {
-                if (toolbar.trackpad && zoom.isZoomed && cur.visible)
-                    zoom.follow(pic.left + cur.x * sx, pic.top + cur.y * sy, minOf(box.width, box.height) * 0.12f)
+            LaunchedEffect(at, toolbar.trackpad) {
+                if (toolbar.trackpad && zoom.isZoomed && at.visible)
+                    zoom.follow(pic.left + at.x * sx, pic.top + at.y * sy, minOf(box.width, box.height) * 0.12f)
             }
             Canvas(Modifier.fillMaxSize()) {
+                val cur = at
                 if (!cur.visible || hardwarePointerInView) return@Canvas
                 withTransform({ translate(zoom.tx, zoom.ty); scale(zoom.scale, zoom.scale, Offset.Zero) }) {
                 if (shape != null) {
@@ -396,7 +404,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                                         }
                                         ch.pressed && ch.positionChanged() -> {
                                             if ((p - ch.previousPosition).getDistance() > 2f) hold?.cancel()
-                                            emit(if (toolbar.trackpad) trackpad.move(id, p.x, p.y, t) else direct.move(fx, fy, p.x, p.y, p.y - ch.previousPosition.y))
+                                            emit(if (toolbar.trackpad) pointer.map(trackpad.move(id, p.x, p.y, t), streaming.w, streaming.h, android.os.SystemClock.uptimeMillis()) else direct.move(fx, fy, p.x, p.y, p.y - ch.previousPosition.y))
                                         }
                                         !ch.pressed && ch.previousPressed -> { hold?.cancel(); emit(if (toolbar.trackpad) trackpad.up(id, t) else direct.up(t)) }
                                     }
