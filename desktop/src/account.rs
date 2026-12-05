@@ -251,6 +251,63 @@ pub fn remote_computers<'a>(computers: &'a [OwnedComputer], local: Option<&str>)
     shown
 }
 pub fn pairing_with(name: &str) -> String { format!("Pairing with {name}…") }
+/// Power actions in a computer card's menu, with the host's names for them.
+const POWER_ACTIONS: [(&str, &str); 5] = [("lock", "Lock"), ("sleep", "Sleep"), ("signout", "Sign out"), ("restart", "Restart"), ("shutdown", "Shut down")];
+fn power_label(action: &str) -> &'static str { POWER_ACTIONS.iter().find(|(a, _)| *a == action).map_or("Power", |(_, l)| l) }
+/// How a power action went, and a credential to keep if the computer had to be paired first.
+pub struct PowerDone { note: String, paired: Option<(String, String, Computer)> }
+/// Connects to an owned computer, asks it for one power action and reports the answer.
+fn run_power(connection: OwnedConnection, action: &'static str, name: String, ctx: eframe::egui::Context) -> std::sync::mpsc::Receiver<PowerDone> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let label = power_label(action);
+        let done = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Err(_) => PowerDone { note: format!("Could not send {} to {name}", label.to_lowercase()), paired: None },
+            Ok(runtime) => runtime.block_on(async {
+                let device = crate::device_name();
+                let (connected, paired) = match connection {
+                    OwnedConnection::Cached { computer, .. } => (Connected::reconnect(computer, &device).await, None),
+                    OwnedConnection::Pair { owner, id, pairing } => {
+                        let connected = Connected::pair_lan_first(pairing, &device).await;
+                        let paired = connected.as_ref().ok().map(|c| (owner, id, c.computer.clone()));
+                        (connected, paired)
+                    }
+                };
+                let note = match connected {
+                    Err(error) => crate::files::explain(&error, &name).0,
+                    // A first pairing lists no capabilities; any other answer must offer power.
+                    Ok(c) if !c.caps.is_empty() && !c.caps.iter().any(|cap| cap == "power") => format!("{name} can't take power actions. Update Secpar there."),
+                    Ok(mut c) => power_answer(&mut c.socket, action, &name, label).await,
+                };
+                PowerDone { note, paired }
+            }),
+        };
+        let _ = tx.send(done);
+        ctx.request_repaint();
+    });
+    rx
+}
+async fn power_answer(socket: &mut secpar_client::control::Socket, action: &str, name: &str, label: &str) -> String {
+    use secpar_client::control;
+    if control::send(socket, json!({"t": "power", "a": action})).await.is_err() {
+        return format!("Could not send {} to {name}", label.to_lowercase());
+    }
+    let answer = async {
+        loop {
+            match control::next(socket).await {
+                Ok(v) if v["t"] == "ok" && v["of"] == "power" => return Ok(()),
+                Ok(v) if v["t"] == "error" => return Err(v["msg"].as_str().unwrap_or("the action failed").to_string()),
+                Ok(_) => continue,
+                // Sleep, restart and shut down may close the connection before an answer.
+                Err(_) => return Ok(()),
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(10), answer).await {
+        Ok(Ok(())) | Err(_) => format!("{label} sent to {name}"),
+        Ok(Err(error)) => format!("{name} could not {}: {error}", label.to_lowercase()),
+    }
+}
 pub enum OwnedConnection {
     /// `id` is the account's id for the computer. The credential's own id is the host's, a different one.
     Cached { owner: String, id: String, computer: Computer },
@@ -331,6 +388,11 @@ pub struct Panel {
     /// The next owned connection is for the Files page, not for a stream.
     files_wanted: bool,
     pub files_connection: Option<OwnedConnection>,
+    /// The next owned connection carries a power action: (action, computer name, where to repaint).
+    power_wanted: Option<(&'static str, String, eframe::egui::Context)>,
+    /// A power action picked from a card's menu, waiting for Confirm: (id, name, action).
+    power_pick: Option<(String, String, &'static str)>,
+    power_done: Option<std::sync::mpsc::Receiver<PowerDone>>,
     pub signed_out: bool,
     /// A saved sign-in is still being checked. The Computers page shows nothing clickable until
     /// it settles, so the list doesn't change under the pointer (a click meant for one computer
@@ -404,6 +466,9 @@ impl Panel {
                     }else{vec![]},
                     owned_connection: None,
                     files_wanted: false,
+                    power_wanted: None,
+                    power_pick: None,
+                    power_done: None,
                     files_connection: None,
                     signed_out: false,
                     restoring: false,
@@ -494,6 +559,9 @@ impl Panel {
             computers: vec![],
             owned_connection: None,
             files_wanted: false,
+            power_wanted: None,
+            power_pick: None,
+            power_done: None,
             files_connection: None,
             signed_out: false,
             restoring: true,
@@ -615,11 +683,19 @@ impl Panel {
     pub fn forget_computer(&mut self) {
         self.send(Command::ForgetComputer);
     }
-    pub fn connect_owned(&mut self, id: String) { self.files_wanted = false; self.send(Command::ConnectOwned(id)); }
+    /// Asks the account worker for a connection to an owned computer, then sends it a power action.
+    fn start_power(&mut self, ctx: &eframe::egui::Context, id: String, name: String, action: &'static str) {
+        self.note.clear();
+        self.files_wanted = false;
+        self.power_wanted = Some((action, name, ctx.clone()));
+        self.send(Command::ConnectOwned(id));
+    }
+    pub fn connect_owned(&mut self, id: String) { self.files_wanted = false; self.power_wanted = None; self.send(Command::ConnectOwned(id)); }
     /// Same as `connect_owned`, but the credential goes to the Files page instead of a stream.
     pub fn connect_owned_for_files(&mut self, id: String) {
         self.note.clear();
         self.files_wanted = true;
+        self.power_wanted = None;
         self.send(Command::ConnectOwned(id));
     }
     /// What the account worker last said, such as pairing progress or why a request failed.
@@ -739,7 +815,7 @@ impl Panel {
             let shown = remote_computers(&self.computers,self.local_id());
             // Your computers first, then friends' computers you are paired with,
             // all as tiles with their screens.
-            struct Tile { name: String, status: String, color: egui::Color32, platform: &'static str, preview: Option<egui::TextureHandle>, connect: bool, files: bool, friend: Option<usize>, id: String, manual: bool }
+            struct Tile { name: String, status: String, color: egui::Color32, platform: &'static str, preview: Option<egui::TextureHandle>, connect: bool, files: bool, friend: Option<usize>, id: String, manual: bool, power: bool }
             let platform_name = |p: &str| match p { "windows" => "Windows", "linux" => "Linux", "macos" => "macOS", _ => "" };
             let mut tiles: Vec<Tile> = shown.iter().map(|computer| {
                 let presence = if computer.online == 1 { Presence::Online } else { Presence::Offline };
@@ -754,6 +830,8 @@ impl Panel {
                     connect: !self.busy && computer.linked == 1 && computer.online == 1,
                     files: !self.busy && computer.linked == 1 && computer.online == 1,
                     friend: None, id: computer.id.clone(), manual: false,
+                    // Windows and Linux hosts take power actions from their owner's devices.
+                    power: !self.busy && computer.linked == 1 && computer.online == 1 && matches!(computer.platform.as_str(), "windows" | "linux"),
                 }
             }).collect();
             // A computer paired here directly gives way to the same computer listed through a friend.
@@ -761,7 +839,7 @@ impl Panel {
             if let Some((id, name)) = self.manual.clone().filter(|(_, name)| !listed_by_friend(name)) {
                 tiles.push(Tile {
                     name, status: "Paired on this device".into(), color: design::OK, platform: "",
-                    preview: self.textures.get(&id).cloned(), connect: !self.busy, files: !self.busy, friend: None, id, manual: true,
+                    preview: self.textures.get(&id).cloned(), connect: !self.busy, files: !self.busy, friend: None, id, manual: true, power: false,
                 });
             }
             if !waiting {
@@ -770,26 +848,33 @@ impl Panel {
                     tiles.push(Tile {
                         name: computer.name.clone(), status: format!("@{} · {}", computer.owner_handle, computer.access()), color: design::OK,
                         platform: platform_name(&computer.platform), preview: self.textures.get(&computer.id).cloned(),
-                        connect: enabled, files: enabled, friend: Some(index), id: computer.id.clone(), manual: false,
+                        connect: enabled, files: enabled, friend: Some(index), id: computer.id.clone(), manual: false, power: false,
                     });
                 }
             }
             let (count, width) = crate::card::columns(ui.available_width());
             let mut actions = Vec::new();
             let mut forget = false;
+            let mut power_pick = None;
             for row in tiles.chunks(count) {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = crate::card::TILE_GAP;
                     for tile in row {
                         let mut menu = |ui: &mut egui::Ui| {
                             ui.menu_button("…", |ui| {
-                                if ui.button("Forget on this device").clicked() { forget = true; ui.close(); }
+                                if tile.manual {
+                                    if ui.button("Forget on this device").clicked() { forget = true; ui.close(); }
+                                } else {
+                                    for (action, label) in POWER_ACTIONS {
+                                        if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
+                                    }
+                                }
                             });
                         };
                         let card = crate::card::Card {
                             name: &tile.name, status: Some((tile.status.as_str(), tile.color)), platform: tile.platform, preview: tile.preview.as_ref(),
                             connect: Some(tile.connect), files: Some(tile.files),
-                            menu: if tile.manual { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
+                            menu: if tile.manual || tile.power { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
                         };
                         actions.push((tile.friend, tile.id.clone(), tile.manual, crate::card::tile(ui, card, width)));
                     }
@@ -828,6 +913,31 @@ impl Panel {
                 }
             }
             let none_of_ours = shown.is_empty();
+            // Lock acts at once; the others end what is running there, so they ask first.
+            match power_pick {
+                Some((id, name, "lock")) => self.start_power(ui.ctx(), id, name, "lock"),
+                Some(pick) => self.power_pick = Some(pick),
+                None => {}
+            }
+            if let Some((id, name, action)) = self.power_pick.clone() {
+                let label = power_label(action);
+                egui::Modal::new(egui::Id::new("power-confirm")).show(ui.ctx(), |ui| {
+                    ui.heading(format!("{label} {name}?"));
+                    ui.add_space(8.);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() { self.power_pick = None; }
+                        if ui.add(crate::design::primary(label)).clicked() {
+                            self.power_pick = None;
+                            self.start_power(ui.ctx(), id.clone(), name.clone(), action);
+                        }
+                    });
+                });
+            }
+            if let Some(done) = self.power_done.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                self.power_done = None;
+                self.note = done.note;
+                if let Some((owner, id, computer)) = done.paired { self.remember_owned(owner, id, computer); }
+            }
             ui.spacing_mut().item_spacing.y=8.;
             if none_of_ours && self.friend_computers.is_empty() { ui.label(egui::RichText::new(if self.computers.is_empty() {NO_COMPUTERS}else{NO_OTHER_COMPUTERS}).color(design::MUTED)); }
             if let Some(id)=connect { self.connect_owned(id); }
@@ -899,7 +1009,8 @@ impl Panel {
                 Event::StorageNote(note) => self.storage_note = Some(note),
                 Event::Owned(computers) => self.computers = computers,
                 Event::OwnedConnection(connection) => {
-                    if std::mem::take(&mut self.files_wanted) { self.files_connection = Some(connection); }
+                    if let Some((action, name, ctx)) = self.power_wanted.take() { self.power_done = Some(run_power(connection, action, name, ctx)); }
+                    else if std::mem::take(&mut self.files_wanted) { self.files_connection = Some(connection); }
                     else { self.owned_connection = Some(connection); }
                 }
             }

@@ -215,9 +215,9 @@ private fun statusText(s: ComputerStatus) = stringResource(when (s) {
     ComputerStatus.HOST_UPDATE_REQUIRED -> R.string.pcr_host_update_required
 })
 
-/** Dot, name 14 bold, status 12 muted, platform at the right. */
+/** Dot, name 14 bold, status 12 muted, platform at the right, then the card's "…" menu on the name line. */
 @Composable
-private fun CardTitle(name: String, platform: String, status: ComputerStatus, endPad: androidx.compose.ui.unit.Dp = 0.dp) {
+private fun CardTitle(name: String, platform: String, status: ComputerStatus, menu: (@Composable (Modifier) -> Unit)? = null) {
     val c = LocalMidnight.current
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
         Box(Modifier.padding(top = 6.dp)) { StatusDot(statusColor(status)) }
@@ -228,7 +228,8 @@ private fun CardTitle(name: String, platform: String, status: ComputerStatus, en
         }
         if (platform.isNotEmpty()) Text(platform, color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1,
             modifier = Modifier.padding(start = 8.dp, top = 2.dp))
-        Spacer(Modifier.width(endPad))
+        // The 48dp touch target overhangs a 36dp slot centred on the name line, so the row keeps its height.
+        if (menu != null) Box(Modifier.width(36.dp).height(20.dp), contentAlignment = Alignment.Center) { menu(Modifier.requiredSize(48.dp)) }
     }
 }
 
@@ -305,13 +306,14 @@ private fun SavedCard(card: PcCardUi, thumb: ImageBitmap?, implemented: Set<Mode
             if (confirmForget) a.remove(card) else confirmForget = true
         })
     }
-    Box {
     CardFrame {
         // The screen is the Connect button; an offline computer that can be woken wakes instead.
         val tapToWake = !card.online && card.primary == PrimaryAction.WAKE
         Screen(thumb.takeIf { card.online }, card.online || tapToWake,
             stringResource(if (tapToWake) R.string.pcr_wake else R.string.pcr_connect) + " " + card.name) { a.primary(card) }
-        CardTitle(card.name, card.os.substringBefore(' '), ComputerList.status(card), endPad = 36.dp)
+        CardTitle(card.name, ComputerList.platform(card.os.substringBefore(' ')), ComputerList.status(card)) { m ->
+            AnchoredMenu(stringResource(R.string.pcr_more), items, m)
+        }
         // Who is on it now, as the account last heard from the computer.
         if (viewers.isNotEmpty()) Text(viewers.joinToString(", "), color = LocalMidnight.current.textDim,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -319,9 +321,6 @@ private fun SavedCard(card: PcCardUi, thumb: ImageBitmap?, implemented: Set<Mode
             modes.forEach { m -> GlyphTile(m.iconRes(), stringResource(m.label()), Modifier.weight(1f)) { a.open(card, m) } }
             if (card.locked && card.canUnlock) GlyphTile(R.drawable.lucide_fingerprint, stringResource(R.string.pcr_unlock), Modifier.weight(1f), onClick = unlock)
         }
-    }
-    // The 48dp touch target sits over the card's top right corner; the dots line up with the name row.
-    AnchoredMenu(stringResource(R.string.pcr_more), items, Modifier.align(Alignment.TopEnd).offset(y = (-2).dp))
     }
 }
 

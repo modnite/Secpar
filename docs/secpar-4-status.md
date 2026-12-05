@@ -403,3 +403,6 @@ See delivery-status.md for the system GPU sample and installer checks.
   icon has a fixed id from the install path and removes a dead process's icon on start; after
   taskkill /F and a restart NIGG10 showed one icon. Not yet seen: a real request answered from a
   toast, and a toast closing when the request is answered in the window.
+- 4.2.0-r55 (2026-12-05, Windows and Linux): 12 px between the scrolling computer list and the
+  Computers footer, so cut-off cards no longer run into the footer's edge (owner's report). Seen
+  with the footer closed; the open-and-scrolled case is not yet checked on screen.
