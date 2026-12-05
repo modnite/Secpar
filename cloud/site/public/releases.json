@@ -12,10 +12,10 @@
     "sha256": "10900c7586612196a973f9a4caaceb5ac4c44fbc46bdf987324f1944cf44f6e4"
   },
   "android": {
-    "version": "4.2.0-r58",
-    "url": "https://github.com/modnite/Secpar/releases/download/v4.2.0-r58/Secpar.apk",
-    "size": 1990139,
-    "sha256": "bd6b434e6888d40c6b183ace939b16681cc336e736d3781ff227e2c526ba1167"
+    "version": "4.2.0-r59",
+    "url": "https://github.com/modnite/Secpar/releases/download/v4.2.0-r59/Secpar.apk",
+    "size": 1991743,
+    "sha256": "00314f2b66a88aee0d4a05a6836356d6c00cd41caa32a7133fa5c929447fa572"
   },
   "arch": {
     "version": "4.2.0-r58",
