@@ -1723,7 +1723,9 @@ impl App {
                         egui::TopBottomPanel::bottom("paired-devices-footer")
                             .resizable(false)
                             .show_separator_line(false)
-                            .frame(egui::Frame::NONE)
+                            // A gap above it, so cards cut off by the scrolling list end in space
+                            // rather than running into the footer's edge.
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin { top: 12, ..Default::default() }))
                             .show_inside(ui, |ui| self.footer_ui(ui, max_list_height));
                         ui.add_space(8.);
                         // Narrow windows keep the Android-style card order and scroll as one list.
