@@ -387,3 +387,4 @@ See delivery-status.md for the system GPU sample and installer checks.
   The X250 got the rule by hand first and uhid_pads_bind passed there as the normal user. The button
   itself is untested on a real system: the X250's uhid is held by Bluetooth, so it couldn't be
   returned to the unset state.
+- 2026-12-05: the owner confirmed the Windows key reaches the host from the T480 and NIGG10 (r51).

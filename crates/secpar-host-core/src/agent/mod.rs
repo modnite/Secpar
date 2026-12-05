@@ -187,9 +187,12 @@ impl Ctx {
         id
     }
 
-    /// The first message that is more than a preview request makes the session count as connected.
+    /// The first message that is more than background upkeep makes the session count as connected.
+    /// Preview pictures, network checks, the controller type and the clipboard subscription come
+    /// from apps that only show this computer in their list (Android sends the controller type on
+    /// every connection), so they never make anyone "connected".
     pub fn used(&self, id: u64, m: &ClientMsg) {
-        if matches!(m, ClientMsg::ThumbSub { .. } | ClientMsg::Net) || !self.in_use.lock().unwrap().insert(id) {
+        if is_background(m) || !self.in_use.lock().unwrap().insert(id) {
             return;
         }
         if let Some((dev, _)) = self.sessions.lock().unwrap().get(&id) {
@@ -202,6 +205,25 @@ impl Ctx {
         if let Some((dev, _)) = self.sessions.lock().unwrap().remove(&id).filter(|_| was_used) {
             let _ = self.events.send(Event::Disconnected { device: dev });
         }
+    }
+}
+
+/// Messages an app sends without anyone using this computer.
+fn is_background(m: &ClientMsg) -> bool {
+    matches!(m, ClientMsg::ThumbSub { .. } | ClientMsg::Net | ClientMsg::PadKind { .. } | ClientMsg::ClipSub { .. })
+}
+
+#[cfg(test)]
+mod connected_tests {
+    use super::*;
+
+    #[test]
+    fn previews_and_settings_never_count_as_connected() {
+        for m in [ClientMsg::ThumbSub { on: true }, ClientMsg::Net, ClientMsg::PadKind { kind: crate::pad::PadKind::Ds4 }, ClientMsg::ClipSub { on: true }] {
+            assert!(is_background(&m), "{m:?}");
+        }
+        assert!(!is_background(&ClientMsg::Key { vk: 0x41, down: true }));
+        assert!(!is_background(&ClientMsg::MediaSub { on: true }));
     }
 }
 
