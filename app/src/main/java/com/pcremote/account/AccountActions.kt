@@ -10,6 +10,8 @@ class AccountActions(
     val signOut: () -> Unit = {},
     val refresh: () -> Unit = {},
     val connect: (OwnedComputer) -> Unit = {},
+    /** Lock, sleep, restart and the like; connects through the account first when needed. */
+    val power: (OwnedComputer, com.pcremote.agent.Msg) -> Unit = { _, _ -> },
     val cancelConnect: () -> Unit = {},
     val dismissError: () -> Unit = {},
     val friend: (FriendAction, String) -> Unit = { _, _ -> },

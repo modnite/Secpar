@@ -300,6 +300,17 @@ class MainActivity : ComponentActivity() {
                                         nav.navigate(Routes.mode(id, Mode.SCREEN))
                                     }
                                 },
+                                power = { computer, m ->
+                                    account.connect(computer) { _ ->
+                                        lifecycleScope.launch {
+                                            when (home.sendPower(computer.id, m)) {
+                                                true -> android.widget.Toast.makeText(this@MainActivity, getString(R.string.pcr_pw_sent, computer.name), android.widget.Toast.LENGTH_SHORT).show()
+                                                false -> account.showError(getString(R.string.pcr_pw_unsupported, computer.name))
+                                                null -> account.showError(getString(R.string.pcr_pw_no_answer, computer.name))
+                                            }
+                                        }
+                                    }
+                                },
                                 cancelConnect = account::cancelConnection,
                                 dismissError = { account.dismissError() },
                                 friend = account::friendAction, note = account::showNote,

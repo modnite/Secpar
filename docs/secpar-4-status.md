@@ -418,3 +418,7 @@ See delivery-status.md for the system GPU sample and installer checks.
 - 4.2.0-r58 (2026-12-05, all): wake is for wired cards only; Set up turns Wi-Fi wake off and an
   older Wi-Fi rule counts as not set up. Android account cards offer Wake when this phone's paired
   copy of the computer is offline. Wired wake has not been tested (no cable on the X250).
+- 4.2.0-r59 (2026-12-05, Android; desktop stays r58): account cards of your own online Windows and
+  Linux computers have Power in their "…" menu. It pairs through the account when this phone has no
+  credential yet, then sends the action. Seen: after forgetting the X250 on the phone, Power › Lock
+  on its account card paired, the X250 reported locked, and the card came back as a paired card.

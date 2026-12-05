@@ -252,10 +252,20 @@ private fun AccountCard(computer: OwnedComputer, thumb: ImageBitmap?, connecting
     val status = ComputerList.status(computer)
     val ready = computer.linked && connecting == null
     val wakeLabel = stringResource(R.string.pcr_wake)
+    val powerLabel = stringResource(R.string.pcr_power)
+    var power by remember { mutableStateOf(false) }
+    if (power) com.pcremote.modes.PowerSheet(computer.name, { acts.power(computer, it) }) { power = false }
+    // Power for your own Windows and Linux computers; the host still checks it is you.
+    val canPower = computer.online && computer.linked && connecting == null &&
+        computer.platform.lowercase().let { it.startsWith("windows") || it.startsWith("linux") }
+    val items = buildList {
+        if (canPower) add(MenuItem(R.drawable.lucide_power, powerLabel) { power = true })
+        wake?.let { add(MenuItem(R.drawable.lucide_zap, wakeLabel, onClick = it)) }
+    }
     CardFrame {
         Screen(thumb, ready, stringResource(R.string.pcr_connect) + " " + computer.name) { acts.connect(computer) }
-        CardTitle(computer.name, ComputerList.platform(computer.platform), status, menu = wake?.let { w -> { m: Modifier ->
-            AnchoredMenu(stringResource(R.string.pcr_more), listOf(MenuItem(R.drawable.lucide_zap, wakeLabel, onClick = w)), m)
+        CardTitle(computer.name, ComputerList.platform(computer.platform), status, menu = items.takeIf { it.isNotEmpty() }?.let { list -> { m: Modifier ->
+            AnchoredMenu(stringResource(R.string.pcr_more), list, m)
         } })
         // Who is on it now.
         if (computer.online && computer.viewers.isNotEmpty()) Text(computer.viewers.joinToString(", "), color = LocalMidnight.current.textDim,
