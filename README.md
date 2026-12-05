@@ -22,7 +22,7 @@ Each package is one app. On Windows and Linux the same app hosts this computer a
 - **Friends.** Add people by username and select their computers to connect. For each friend, choose Ask first or Any time, and allow keyboard, mouse and file browsing separately; Ask first needs one approval, from the notification or the app. Keyboard and mouse changes reach a connected friend within seconds. Friends are kept on your account, so they follow you to every device.
 - **Files and clipboard.** Browse a computer's files and copy them either way. Copied text is shared while you are connected.
 - **Sound and controllers.** The computer's sound plays on the connecting device, and controllers attached to that device work on the computer.
-- **Power.** Lock, sleep, sign out, restart or shut down your computers from Android.
+- **Power.** Lock, sleep, sign out, restart or shut down your computers from Android or another computer.
 - **Privacy.** Turn off previews and no device or friend gets a still of your screen.
 - **Tray.** Hosting runs while Secpar is open or in the tray. Quitting Secpar from the tray ends hosting.
 

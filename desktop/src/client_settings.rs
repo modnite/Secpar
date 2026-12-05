@@ -114,7 +114,19 @@ impl Settings {
                     for keys in keys::EscapeKeys::ALL {ui.selectable_value(&mut self.escape,keys,keys.label());}
                 });
             });
-            ui.label(egui::RichText::new(format!("{}+  W full screen   Q disconnect   S menu",self.escape.label())).size(12.).color(design::MUTED));
+            // The release keys combine with a letter for the other stream shortcuts.
+            let full=ui.available_width();
+            let value=design::value_width(ui);
+            for (action,key) in [("Full screen","W"),("Disconnect","Q"),("Show or hide the Secpar button","S")] {
+                ui.allocate_ui_with_layout(egui::vec2(full,20.),egui::Layout::left_to_right(egui::Align::Center),|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2((full-value-8.).max(60.),20.),egui::Layout::left_to_right(egui::Align::Center),|ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(action).size(12.).color(design::MUTED)).truncate());
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
+                        ui.label(egui::RichText::new(format!("{}+{key}",self.escape.label())).size(12.).color(design::MUTED));
+                    });
+                });
+            }
             ui.add_space(4.);
         });
         design::group(ui,"Controllers",|ui| {
