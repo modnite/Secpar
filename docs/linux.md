@@ -55,6 +55,10 @@ uhid
 
 followed by `modprobe uinput uhid`, `udevadm control --reload` and `udevadm trigger` for both devices. On a system without polkit, do the same by hand as root.
 
+### Wake on LAN
+
+The host lists the MAC addresses of its network cards (those with a `device` link in `/sys/class/net`, so not bridges, Docker or VPN interfaces) in `welcome`, and Android keeps them for **Wake**. For the card to answer a magic packet while asleep, the Arch package installs `/usr/lib/udev/rules.d/60-secpar-wake.rules` (wired cards: `ethtool -s <card> wol g`; Wi-Fi cards: `iw phy <phy> wowlan enable magic-packet`) and `/usr/lib/NetworkManager/conf.d/60-secpar-wake.conf` (`ethernet.wake-on-lan=magic`, `wifi.wake-on-wlan=magic`). Without them (an AppImage install), or while a Wi-Fi card's wake is still off, Hosting settings show **Wake on LAN: Set up**. It writes the same files under `/etc` through `pkexec` and turns wake on for the cards straight away. Wi-Fi wake works only on cards that list "wake up on magic packet" in `iw phy`, and only while the computer stays connected to the network as it sleeps.
+
 Each controller appears as "Microsoft X-Box 360 pad" (045e:028e), so SDL, Steam and Proton map it without setup. The d-pad is a hat, the triggers are `ABS_Z` and `ABS_RZ`, and the sticks follow the kernel Xbox driver (up is negative). The phone's pad stays plugged in for 5 s after it disconnects and is removed at once when the same phone reconnects.
 
 ### Files

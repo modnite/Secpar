@@ -38,6 +38,8 @@ enum Command {
     Friend { id: String, keyboard: Option<bool>, mouse: Option<bool>, connect: Option<&'static str> },
     /// Linux: the udev rule and modules for virtual controllers, after the system password prompt.
     SetupControllers,
+    /// Linux: Wake on LAN for the network cards, after the system password prompt.
+    SetupWake,
 }
 enum Event {
     Refresh(Result<(State, Value), String>),
@@ -45,6 +47,8 @@ enum Event {
     Friends(Result<Vec<FriendRow>, String>),
     Pair(Result<String, String>),
     Error(String),
+    /// Wake on LAN was set up (Linux); whether it is on now.
+    Wake(bool),
 }
 pub struct Panel {
     tx: mpsc::Sender<Command>,
@@ -66,6 +70,8 @@ pub struct Panel {
     paired_open: bool,
     last_refresh: Instant,
     sample: bool,
+    /// Linux: Wake on LAN is set up here. Checked once when the settings show, and after setup.
+    wake_ready: Option<bool>,
 }
 impl Panel {
     pub fn new(ctx: egui::Context) -> Self {
@@ -115,6 +121,10 @@ impl Panel {
                             ),
                             Command::SetupControllers => match tokio::task::spawn_blocking(setup_controllers).await.unwrap_or_else(|_| Err("Controller setup stopped".into())) {
                                 Ok(()) => Event::State(snapshot().await),
+                                Err(e) => Event::Error(e),
+                            },
+                            Command::SetupWake => match tokio::task::spawn_blocking(|| setup_wake().map(|()| wake_ready())).await.unwrap_or_else(|_| Err("Wake on LAN setup stopped".into())) {
+                                Ok(ready) => Event::Wake(ready),
                                 Err(e) => Event::Error(e),
                             },
                             Command::Disconnect(id) => {
@@ -172,6 +182,7 @@ impl Panel {
             paired_open: sample && std::env::var_os("SECPAR_REVIEW_PAIRED_OPEN").is_some(),
             last_refresh: Instant::now() - Duration::from_secs(10),
             sample,
+            wake_ready: None,
         }
     }
     /// Takes in the host's answers and refreshes its state every few seconds.
@@ -206,6 +217,7 @@ impl Panel {
                     }
                 }
                 Event::Pair(Err(e)) | Event::Error(e) => self.error = e,
+                Event::Wake(ready) => self.wake_ready = Some(ready),
             }
         }
         if !self.busy && !self.refreshing && self.last_refresh.elapsed() > Duration::from_secs(5) {
@@ -523,10 +535,28 @@ impl Panel {
                 if !pad_ok {ui.horizontal(|ui| {
                     design::dot(ui,design::MUTED);
                     ui.label(egui::RichText::new(pad_text).size(12.).color(design::MUTED));
+                    if self.settings["pad"]["setup"].as_bool() == Some(true) {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new("Set up controllers").min_size(egui::vec2(0., design::CONTROL)))
+                                .on_hover_text("Asks for the administrator password once, then lets Secpar create virtual controllers.")
+                                .clicked() { self.send(Command::SetupControllers); }
+                        });
+                    }
                 });}
             });
             design::group(ui, "Startup", |ui| {
                 self.setting_toggle(ui, &config, "autostart", "Start in tray", "Open Secpar in the tray when you sign in, so this computer can be reached.");
+                #[cfg(target_os = "linux")]
+                let ready = *self.wake_ready.get_or_insert_with(wake_ready);
+                #[cfg(not(target_os = "linux"))]
+                let ready = self.wake_ready.unwrap_or(true);
+                design::row(ui, "Wake on LAN", |ui| {
+                    if ready {
+                        ui.label(egui::RichText::new("On").color(design::MUTED));
+                    } else if ui.add(egui::Button::new("Set up").min_size(egui::vec2(0., design::CONTROL)))
+                        .on_hover_text("Lets your other devices wake this computer from sleep. Asks for the administrator password once.")
+                        .clicked() { self.send(Command::SetupWake); }
+                });
             });
         });
     }
@@ -844,6 +874,64 @@ fn setup_controllers() -> Result<(), String> {
     Err("Controller setup is only needed on Linux".into())
 }
 
+/// Wake on LAN, kept across restarts: a udev rule turns on magic-packet wake for wired cards (ethtool)
+/// and Wi-Fi cards (iw) as they appear, and NetworkManager is told to keep it. The same files the
+/// Arch package installs.
+#[cfg(any(target_os = "linux", test))]
+const WAKE_RULE: &str = r#"ACTION=="add", SUBSYSTEM=="net", KERNEL=="e*", RUN+="/bin/sh -c 'command -v ethtool >/dev/null && ethtool -s %k wol g || true'"
+ACTION=="add", SUBSYSTEM=="ieee80211", RUN+="/bin/sh -c 'command -v iw >/dev/null && iw phy %k wowlan enable magic-packet || true'""#;
+#[cfg(any(target_os = "linux", test))]
+const WAKE_NM: &str = "[connection-secpar-wake]\nethernet.wake-on-lan=magic\nwifi.wake-on-wlan=magic";
+/// Root part of the Wake on LAN setup: the files above, then the same settings on the cards now.
+#[cfg(any(target_os = "linux", test))]
+fn wake_setup_script() -> String {
+    format!(r#"set -e
+mkdir -p /etc/udev/rules.d
+cat > /etc/udev/rules.d/60-secpar-wake.rules <<'SECPAR'
+{WAKE_RULE}
+SECPAR
+if [ -d /etc/NetworkManager ]; then
+mkdir -p /etc/NetworkManager/conf.d
+printf '{WAKE_NM}\n' > /etc/NetworkManager/conf.d/60-secpar-wake.conf
+nmcli general reload conf >/dev/null 2>&1 || true
+fi
+for p in /sys/class/ieee80211/*; do [ -e "$p" ] && iw phy "${{p##*/}}" wowlan enable magic-packet >/dev/null 2>&1 || true; done
+for n in /sys/class/net/e*; do [ -e "$n/device" ] && ethtool -s "${{n##*/}}" wol g >/dev/null 2>&1 || true; done"#)
+}
+
+/// Runs [wake_setup_script] as root through pkexec, like the controller setup.
+#[cfg(target_os = "linux")]
+fn setup_wake() -> Result<(), String> {
+    let pkexec = ["/usr/bin/pkexec", "/bin/pkexec"].into_iter().find(|p| std::path::Path::new(p).exists())
+        .ok_or("This system has no pkexec. Install polkit, or see docs/linux.md for the commands.")?;
+    let status = std::process::Command::new(pkexec).args(["/bin/sh", "-c", &wake_setup_script()]).status()
+        .map_err(|_| "Could not ask for the administrator password")?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(126) | Some(127) => Err("Wake on LAN setup was cancelled".into()),
+        _ => Err("Wake on LAN setup failed".into()),
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn setup_wake() -> Result<(), String> {
+    Err("Wake on LAN setup is only needed on Linux".into())
+}
+
+/// Whether Secpar's wake rule is installed and every Wi-Fi card that can wake on a magic packet
+/// has it on now (the packaged rule takes effect from the next start). Wired cards can't be read
+/// without root, so the rule stands for them.
+#[cfg(target_os = "linux")]
+fn wake_ready() -> bool {
+    let rule = ["/etc/udev/rules.d/60-secpar-wake.rules", "/usr/lib/udev/rules.d/60-secpar-wake.rules"].iter().any(|p| std::path::Path::new(p).exists());
+    rule && std::fs::read_dir("/sys/class/ieee80211").into_iter().flatten().flatten().all(|phy| {
+        let iw = |what: &[&str]| std::process::Command::new("iw").arg("phy").arg(phy.file_name()).args(what).output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        !iw(&["info"]).contains("wake up on magic packet") || !iw(&["wowlan", "show"]).contains("WoWLAN is disabled")
+    })
+}
+#[cfg(not(target_os = "linux"))]
+fn wake_ready() -> bool { true }
+
 #[cfg(test)]
 mod controller_setup_tests {
     #[test]
@@ -854,6 +942,16 @@ mod controller_setup_tests {
             r#"KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid""#,
         ] {
             assert!(package.contains(rule) && super::CONTROLLER_SETUP.contains(rule), "{rule}");
+        }
+        for line in super::WAKE_RULE.lines() {
+            assert!(package.contains(line), "the package must install the same wake rule: {line}");
+        }
+        for line in super::WAKE_NM.lines() {
+            assert!(package.contains(line), "the package must install the same NetworkManager wake settings: {line}");
+        }
+        if std::path::Path::new("/bin/sh").exists() {
+            let ok = std::process::Command::new("/bin/sh").args(["-n", "-c", &super::wake_setup_script()]).status().unwrap().success();
+            assert!(ok, "the wake setup script must parse");
         }
         if std::path::Path::new("/bin/sh").exists() {
             let ok = std::process::Command::new("/bin/sh").args(["-n", "-c", super::CONTROLLER_SETUP]).status().unwrap().success();

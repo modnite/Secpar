@@ -78,6 +78,12 @@ class HomeController(private val ctx: Context, private val scope: CoroutineScope
                 live.value = live.value + (pc.id to st)
                 if (st is AgentState.Online && "thumb" in st.caps) c.send(Msg.ThumbSub(true))
                 if (st is AgentState.Online && "net" in st.caps) c.send(Msg.NetReq)
+                // Keep the computer's network addresses for Wake: pairing may have had none (older Linux hosts).
+                if (st is AgentState.Online && st.pc.macs.isNotEmpty()) launch(kotlinx.coroutines.Dispatchers.IO) {
+                    store.all().firstOrNull { it.id == pc.id }?.takeIf { it.macs.toSet() != st.pc.macs.toSet() }?.let {
+                        store.upsert(it.copy(macs = st.pc.macs)); refreshStore()
+                    }
+                }
             }
         }
         jobs += scope.launch {
