@@ -40,26 +40,20 @@ Install a player that supports MPRIS (most do). The phone shows the player that 
 
 ### Gamepad
 
-The host offers `pad` only when it can write to `/dev/uinput`. Hosting settings show one of these lines:
+The host offers `pad` when it can write to `/dev/uinput` (Xbox 360), and `pad.ds4` and `pad.dualsense` when it can also write to `/dev/uhid`. Both are checked on every connection, so no restart is needed after setup.
 
-- `Gamepad ready`
-- `Gamepad unavailable: no write access to /dev/uinput (see docs/linux.md)`
-- `Gamepad unavailable: /dev/uinput is missing (load the uinput kernel module)`
-
-Most distributions give `/dev/uinput` to root only. To allow the users in the `input` group, add the rule below as `/etc/udev/rules.d/60-secpar-uinput.rules`, add your user to that group, then log in again:
+The Arch package installs `/usr/lib/udev/rules.d/60-secpar-controllers.rules`, which gives the person signed in at the seat `/dev/uinput` and `/dev/uhid`, and loads `uhid` at boot. Without that rule (an AppImage install), Hosting settings say what is missing and show **Set up controllers**. It runs the setup below as root through `pkexec`, so the desktop's own administrator password prompt is the only thing that appears:
 
 ```
-KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"
-```
-
-Run `sudo udevadm control --reload && sudo udevadm trigger /dev/uinput` to apply it without a restart. If the file is missing, run `sudo modprobe uinput`, and put `uinput` in `/etc/modules-load.d/uinput.conf` to load it at every boot.
-
-The Arch package installs `/usr/lib/udev/rules.d/60-secpar-controllers.rules`, which gives the person signed in at the seat `/dev/uinput` and `/dev/uhid`, and loads `uhid` at boot. With an AppImage, add the same rule by hand for DualShock 4 and DualSense:
-
-```
+# /etc/udev/rules.d/60-secpar-controllers.rules
 KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
 KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"
+# /etc/modules-load.d/secpar-controllers.conf
+uinput
+uhid
 ```
+
+followed by `modprobe uinput uhid`, `udevadm control --reload` and `udevadm trigger` for both devices. On a system without polkit, do the same by hand as root.
 
 Each controller appears as "Microsoft X-Box 360 pad" (045e:028e), so SDL, Steam and Proton map it without setup. The d-pad is a hat, the triggers are `ABS_Z` and `ABS_RZ`, and the sticks follow the kernel Xbox driver (up is negative). The phone's pad stays plugged in for 5 s after it disconnects and is removed at once when the same phone reconnects.
 
