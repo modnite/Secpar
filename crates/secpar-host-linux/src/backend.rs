@@ -48,6 +48,20 @@ fn desktop_user() -> String {
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "secpar".into())
 }
+/// MAC addresses of the network cards (wired and Wi-Fi), for Wake on LAN from clients. Virtual
+/// interfaces (bridges, Docker, VPN) have no `device` link in sysfs and are left out.
+fn macs(net: &std::path::Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(net).into_iter().flatten().flatten()
+        .filter(|e| e.path().join("device").exists())
+        .filter_map(|e| std::fs::read_to_string(e.path().join("address")).ok())
+        .map(|a| a.trim().to_ascii_uppercase())
+        .filter(|a| a.len() == 17 && a != "00:00:00:00:00:00")
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Runs one power action for the signed-in user's session.
 fn power(action: &str) -> Result<(), &'static str> {
     let session = std::env::var("XDG_SESSION_ID").unwrap_or_default();
@@ -385,7 +399,7 @@ impl Handlers for Backend {
             id: self.store.lock().unwrap().id().into(),
             name: self.name.clone(),
             user: std::env::var("USER").unwrap_or_default(),
-            macs: vec![],
+            macs: macs(std::path::Path::new("/sys/class/net")),
             os: "linux".into(),
         };
         Box::pin(async move { pc })
@@ -837,6 +851,23 @@ impl Drop for OwnerSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn macs_lists_network_cards_only() {
+        let dir = std::env::temp_dir().join(format!("secpar-macs-{}", std::process::id()));
+        let card = |name: &str, mac: &str, device: bool| {
+            let d = dir.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("address"), format!("{mac}
+")).unwrap();
+            if device { std::fs::create_dir_all(d.join("device")).unwrap(); }
+        };
+        card("wlan0", "5c:51:4f:c3:d9:f8", true);
+        card("enp0s25", "68:f7:28:f0:ec:71", true);
+        card("docker0", "6e:f6:9f:a0:1b:85", false);
+        card("lo", "00:00:00:00:00:00", false);
+        assert_eq!(super::macs(&dir), vec!["5C:51:4F:C3:D9:F8".to_string(), "68:F7:28:F0:EC:71".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
     use secpar_host_core::agent::OutboxRx;
     use secpar_host_core::proto::parse_binary;
