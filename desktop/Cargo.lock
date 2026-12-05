@@ -3814,7 +3814,7 @@ dependencies = [
 
 [[package]]
 name = "secpar-desktop"
-version = "4.2.0-r51"
+version = "4.2.0-r52"
 dependencies = [
  "base64",
  "bytemuck",
@@ -3866,7 +3866,7 @@ dependencies = [
 
 [[package]]
 name = "secpar-host"
-version = "4.2.0-r51"
+version = "4.2.0-r52"
 dependencies = [
  "base64",
  "cc",

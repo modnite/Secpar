@@ -1695,6 +1695,8 @@ impl App {
                                 self.account.connect_owned_for_files(id);
                                 self.page=Page::Files;
                             }
+                            // Nothing below may move under the pointer while the sign-in settles.
+                            if self.account.restoring { return; }
                             // Signed in, the link-paired computer is a tile in the grid above.
                             let tiled = self.account.user.is_some();
                             if tiled {

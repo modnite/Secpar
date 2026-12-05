@@ -304,6 +304,8 @@ pub enum Event {
     Busy(bool),
     Restored(Computer),
     ForgotComputer,
+    /// No saved sign-in to check (sent once at startup).
+    NothingToRestore,
     StorageNote(String),
     Owned(Vec<OwnedComputer>),
     OwnedConnection(OwnedConnection),
@@ -330,6 +332,12 @@ pub struct Panel {
     files_wanted: bool,
     pub files_connection: Option<OwnedConnection>,
     pub signed_out: bool,
+    /// A saved sign-in is still being checked. The Computers page shows nothing clickable until
+    /// it settles, so the list doesn't change under the pointer (a click meant for one computer
+    /// landed on a friend's computer that appeared in its place).
+    pub restoring: bool,
+    /// An unreachable account service holds the page at most this long before the form shows.
+    restore_until: Instant,
     previews: previews::Previews,
     textures: previews::Cache<eframe::egui::TextureHandle>,
     friends: Vec<Friend>,
@@ -398,6 +406,8 @@ impl Panel {
                     files_wanted: false,
                     files_connection: None,
                     signed_out: false,
+                    restoring: false,
+                    restore_until: Instant::now(),
                     previews: previews::Previews::inert(),
                     textures: review_textures(&ctx),
                     forgot_computer: false,
@@ -486,6 +496,8 @@ impl Panel {
             files_wanted: false,
             files_connection: None,
             signed_out: false,
+            restoring: true,
+            restore_until: Instant::now() + Duration::from_secs(10),
             previews: previews::Previews::new(preview_ctx),
             textures: Default::default(),
             forgot_computer: false,
@@ -710,6 +722,14 @@ impl Panel {
         use crate::design;
         use eframe::egui;
         ui.add_space(4.);
+        if self.restoring && Instant::now() >= self.restore_until {
+            self.restoring = false;
+        }
+        if self.restoring {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+            ui.label(egui::RichText::new("Signing in…").color(design::MUTED));
+            return None;
+        }
         if self.user.is_none() {
             self.sign_in_ui(ui);
         }
@@ -823,7 +843,9 @@ impl Panel {
                     if let Ok(state) = &state { self.local_computer = state.computer.clone(); }
                     self.host = Some(state);
                 }
+                Event::NothingToRestore => self.restoring = false,
                 Event::SignedOut(note) => {
+                    self.restoring = false;
                     self.computers.clear();
                     self.owned_connection = None;
                     self.files_connection = None;
@@ -853,6 +875,7 @@ impl Panel {
                     blocked,
                     note,
                 } => {
+                    self.restoring = false;
                     self.user = Some(user);
                     self.signed_out = false;
                     self.friends = friends;
@@ -1857,6 +1880,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                 }
             }
             let token=match vault::load(CREDENTIAL) { Ok(t)=>t,Err(note)=>{let _=events.send(Event::Message(note)).await;None} };
+            if token.is_none() { let _=events.send(Event::NothingToRestore).await; ctx.request_repaint(); }
             let client=match Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).connect_timeout(Duration::from_secs(8)).build() { Ok(c)=>c,Err(_)=>{let _=events.send(Event::SignedOut("Could not start secure account networking".into())).await;ctx.request_repaint();return} };
             // The local service may be slow to answer. Nothing else waits for it.
             { let host_events=events.clone(); let host_ctx=ctx.clone(); tokio::spawn(async move { let _=host_events.send(Event::Host(local_host::state().await)).await; host_ctx.request_repaint(); }); }
