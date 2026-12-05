@@ -401,6 +401,8 @@ class AccountController(
 
     fun dismissError() { mutable.value = state.value.copy(error = null) }
 
+    fun showError(text: String) { mutable.value = state.value.copy(error = text) }
+
     fun showNote(text: String) { mutable.value = state.value.copy(note = text) }
 
     /** Add by username, accept a request, or change the lists. Refreshes the lists afterwards. */
