@@ -134,10 +134,12 @@ pub fn show(alert: Alert, _answers: tokio::sync::mpsc::Sender<crate::account::Co
     });
     let script = TOAST_SCRIPT;
     let xml = toast_xml(&alert, &key);
+    let tag = toast_tag(&alert.id);
     std::thread::spawn(move || {
         let _ = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
             .env("SECPAR_TOAST", xml)
+            .env("SECPAR_TOAST_TAG", tag)
             .creation_flags(0x0800_0000)
             .output();
     });
@@ -166,19 +168,99 @@ pub fn show(alert: Alert, answers: tokio::sync::mpsc::Sender<crate::account::Com
         let help = Command::new("notify-send").arg("--help").output();
         let Ok(help) = help else { return };
         let actions = String::from_utf8_lossy(&help.stdout).contains("--action");
-        let out = Command::new("notify-send")
-            .args(notify_send_args(&alert, actions))
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
-        if let Ok(out) = out {
-            let chosen = String::from_utf8_lossy(&out.stdout);
-            if let Some(answer) = Answer::parse(chosen.trim()).filter(|a| *a == alert.yes || *a == alert.no) {
-                let _ = answers.blocking_send(crate::account::Command::Answer(answer, alert.id));
+        let mut args = notify_send_args(&alert, actions);
+        if actions {
+            args.insert(0, "-p".into());
+        }
+        // Line buffered, so the id arrives before the answer does.
+        let line_buffered = Command::new("stdbuf").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        let mut command = if line_buffered { let mut c = Command::new("stdbuf"); c.args(["-oL", "notify-send"]); c } else { Command::new("notify-send") };
+        let Ok(mut child) = command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return };
+        let Some(stdout) = child.stdout.take() else { return };
+        let mut chosen = None;
+        for line in std::io::BufRead::lines(std::io::BufReader::new(stdout)).map_while(Result::ok) {
+            let line = line.trim();
+            if let Ok(number) = line.parse::<u32>() {
+                open_notifications().lock().unwrap().insert(alert.id.clone(), number);
+            } else if let Some(answer) = Answer::parse(line).filter(|a| *a == alert.yes || *a == alert.no) {
+                chosen = Some(answer);
             }
+        }
+        let _ = child.wait();
+        open_notifications().lock().unwrap().remove(&alert.id);
+        if let Some(answer) = chosen {
+            let _ = answers.blocking_send(crate::account::Command::Answer(answer, alert.id));
         }
     });
 }
+#[cfg(target_os = "linux")]
+fn open_notifications() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+    static OPEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> = std::sync::OnceLock::new();
+    OPEN.get_or_init(Default::default)
+}
+/// Takes a request's notification off the screen once it has been answered anywhere.
+#[cfg(target_os = "linux")]
+pub fn clear(id: &str) {
+    let Some(number) = open_notifications().lock().unwrap().remove(id) else { return };
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("gdbus")
+            .args(["call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications",
+                "--method", "org.freedesktop.Notifications.CloseNotification", &number.to_string()])
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .status();
+    });
+}
+#[cfg(windows)]
+pub fn clear(id: &str) {
+    use std::os::windows::process::CommandExt;
+    let tag = toast_tag(id);
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", CLEAR_SCRIPT])
+            .env("SECPAR_TOAST_TAG", tag)
+            .creation_flags(0x0800_0000)
+            .output();
+    });
+}
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn clear(_id: &str) {}
+/// A short tag for a request's toast. Older Windows 10 builds take at most 16 characters.
+#[cfg(any(windows, test))]
+fn toast_tag(id: &str) -> String {
+    hex(&ring::digest::digest(&ring::digest::SHA256, id.as_bytes()).as_ref()[..8])
+}
+#[cfg(windows)]
+const CLEAR_SCRIPT: &str = "[void][Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];\
+    [Windows.UI.Notifications.ToastNotificationManager]::History.Remove($env:SECPAR_TOAST_TAG,'requests','com.secpar.host')";
+#[cfg(windows)]
+fn answered_event() -> Vec<u16> { "Local\\SecparAnswered".encode_utf16().chain([0]).collect() }
+/// The process a toast button started tells the open window that a request was answered.
+#[cfg(windows)]
+pub fn signal_answered() {
+    use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE}};
+    // SAFETY: a valid null-terminated name; the handle is closed here.
+    unsafe {
+        let event = OpenEventW(EVENT_MODIFY_STATE, 0, answered_event().as_ptr());
+        if !event.is_null() {
+            SetEvent(event);
+            CloseHandle(event);
+        }
+    }
+}
+/// True once after a toast button answered a request in another process.
+#[cfg(windows)]
+pub fn take_answered() -> bool {
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{CreateEventW, WaitForSingleObject}};
+    struct Event(usize);
+    static EVENT: std::sync::OnceLock<Event> = std::sync::OnceLock::new();
+    // SAFETY: an auto-reset event with a valid null-terminated name, kept for the life of the app.
+    let event = EVENT.get_or_init(|| Event(unsafe { CreateEventW(std::ptr::null(), 0, 0, answered_event().as_ptr()) } as usize));
+    event.0 != 0 && unsafe { WaitForSingleObject(event.0 as _, 0) } == WAIT_OBJECT_0
+}
+#[cfg(not(windows))]
+pub fn signal_answered() {}
+#[cfg(not(windows))]
+pub fn take_answered() -> bool { false }
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn show(_alert: Alert, _answers: tokio::sync::mpsc::Sender<crate::account::Command>) {}
 
@@ -201,6 +283,7 @@ const TOAST_SCRIPT:&str = "$ErrorActionPreference='Stop';\
         $d=New-Object Windows.Data.Xml.Dom.XmlDocument;$d.LoadXml($env:SECPAR_TOAST);\
         $t=New-Object Windows.UI.Notifications.ToastNotification $d;\
         $t.ExpirationTime=[DateTimeOffset]::Now.AddMinutes(5);\
+        if($env:SECPAR_TOAST_TAG){$t.Tag=$env:SECPAR_TOAST_TAG;$t.Group='requests'};\
         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('com.secpar.host').Show($t)";
 
 #[cfg(any(windows,test))]
@@ -222,6 +305,19 @@ pub fn update_notice(title:&str,body:&str) {
 }
 #[cfg(not(target_os="linux"))]
 pub fn info(_title:&str,_body:&str) {}
+/// A notice that is on screen before this returns, for a process that exits straight after.
+#[cfg(windows)]
+pub fn notice_now(title:&str,body:&str) {
+    use std::os::windows::process::CommandExt;
+    let _=std::process::Command::new("powershell.exe")
+        .args(["-NoProfile","-NonInteractive","-WindowStyle","Hidden","-Command",TOAST_SCRIPT])
+        .env("SECPAR_TOAST",notice_xml(title,body)).creation_flags(0x0800_0000).output();
+}
+#[cfg(not(windows))]
+pub fn notice_now(title:&str,body:&str) {
+    // notify-send runs in the background on Linux, so this one is waited for.
+    let _=std::process::Command::new("notify-send").args(["-a","Secpar","--",title,body]).status();
+}
 #[cfg(target_os="linux")]
 pub fn update_notice(title:&str,body:&str) {info(title,body);}
 #[cfg(not(any(windows,target_os="linux")))]

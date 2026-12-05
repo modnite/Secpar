@@ -5,7 +5,7 @@ mod friend_previews;
 mod alerts;
 pub use account::answer_link;
 /// A plain system notification, for the answer process that has no window.
-pub fn notice(title: &str, body: &str) { alerts::info(title, body); }
+pub fn notice(title: &str, body: &str) { alerts::notice_now(title, body); }
 mod card;
 mod awake;
 use std::time::Instant;
@@ -228,10 +228,6 @@ fn initial_page() -> Page {
     if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|page| page.starts_with("hosting")) {
         return Page::Hosting;
     }
-    #[cfg(feature = "ui-review")]
-    if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|page| page.starts_with("friends")) {
-        return Page::Friends;
-    }
     #[cfg(feature="ui-review")]
     if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.starts_with("client-settings")) {return Page::ClientSettings;}
     #[cfg(feature="ui-review")]
@@ -240,12 +236,13 @@ fn initial_page() -> Page {
     if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.starts_with("settings")) {return Page::Settings;}
     Page::Computers
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Footer { Connected, Friends, Paired }
 #[derive(PartialEq)]
 enum Page {
     Computers,
     Files,
     Hosting,
-    Friends,
     Settings,
     ClientSettings,
 }
@@ -564,6 +561,54 @@ impl App {
     }
     /// Reconnects to the computer this device remembers. Account computers pair themselves.
     /// Pairing by link, for a computer with no account behind it.
+    /// Computers' footer: who is connected, friends and paired devices, each a collapsed line with
+    /// its count. One opens at a time, above the lines, so the computers keep the page.
+    fn footer_ui(&mut self, ui: &mut egui::Ui, max_list_height: f32) {
+        let key = egui::Id::new("computers-footer");
+        let owner = self.account.user.as_ref().map(|u| u.handle.clone());
+        let signed_in = self.account.user.is_some();
+        let mut open: Option<Footer> = ui.ctx().data(|d| d.get_temp(key))
+            .or_else(|| self.hosting.review_paired_open().then_some(Footer::Paired));
+        if open == Some(Footer::Friends) && !signed_in { open = None; }
+        let connected = self.hosting.connected_count(ui.ctx(), owner.as_deref());
+        let mut sections = vec![(Footer::Connected, "Connected to this computer", connected)];
+        if signed_in { sections.push((Footer::Friends, "Friends", self.account.friends_count())); }
+        sections.push((Footer::Paired, "Paired devices", self.hosting.paired_count()));
+        design::surface().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(section) = open {
+                egui::ScrollArea::vertical().id_salt(("computers-footer-list", section as u8))
+                    .max_height(max_list_height).show(ui, |ui| {
+                        // Room between rows, so one row's buttons do not sit on the next row's.
+                        ui.spacing_mut().item_spacing.y = 10.;
+                        match section {
+                            Footer::Connected => self.hosting.connected_list_ui(ui, owner.as_deref()),
+                            Footer::Friends => self.account.friends_list_ui(ui),
+                            Footer::Paired => self.hosting.paired_list_ui(ui, !signed_in),
+                        }
+                    });
+                ui.add_space(6.);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.;
+                for (section, title, count) in sections {
+                    let text = if count > 0 { format!("{title} ({count})") } else { title.to_string() };
+                    let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(12.), design::MUTED);
+                    let (rect, header) = ui.allocate_exact_size(egui::vec2(20. + galley.size().x, 18.), egui::Sense::click());
+                    let shown = open == Some(section);
+                    let colour = if shown || header.hovered() { design::TEXT } else { design::MUTED };
+                    icons::paint(ui, if shown { icons::Icon::ChevronDown } else { icons::Icon::Chevron },
+                        egui::Rect::from_min_size(egui::pos2(rect.min.x, rect.center().y - 8.), egui::vec2(16., 16.)), colour);
+                    ui.painter().text(egui::pos2(rect.min.x + 20., rect.center().y), egui::Align2::LEFT_CENTER, &text, egui::FontId::proportional(12.), colour);
+                    header.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::CollapsingHeader, true, &text));
+                    if header.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        open = if shown { None } else { Some(section) };
+                    }
+                }
+            });
+        });
+        ui.ctx().data_mut(|d| match open { Some(section) => d.insert_temp(key, section), None => d.remove::<Footer>(key) });
+    }
     fn pairing_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         design::surface().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1498,7 +1543,6 @@ impl App {
                         let tab = ((ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.).clamp(60., 100.);
                         for (page, label) in [
                             (Page::Computers, "Computers"),
-                            (Page::Friends, "Friends"),
                             (Page::Settings, "Settings"),
                         ] {
                             if page == Page::Hosting && !cfg!(any(windows, target_os = "linux")) {
@@ -1566,7 +1610,7 @@ impl App {
         }
 
         if self.page != Page::Computers || self.command.is_some() {
-            self.hosting.collapse_paired_devices();
+            ctx.data_mut(|d| d.remove::<Footer>(egui::Id::new("computers-footer")));
         }
         egui::CentralPanel::default()
             .frame(
@@ -1645,8 +1689,6 @@ impl App {
                             self.client.files_dir = dir;
                             self.client.save();
                         }
-                    } else if self.page == Page::Friends {
-                        self.account.ui(ui);
                     } else if matches!(self.page, Page::Settings | Page::ClientSettings | Page::Hosting) {
                         let settings_scroll=egui::ScrollArea::vertical().id_salt("settings-page").auto_shrink([false, false]);
                         // Sections on the left, the chosen section's rows on the right.
@@ -1682,13 +1724,13 @@ impl App {
                             .resizable(false)
                             .show_separator_line(false)
                             .frame(egui::Frame::NONE)
-                            .show_inside(ui, |ui| {
-                                self.hosting.paired_devices_ui(ui, self.account.user.is_none(), max_list_height);
-                            });
+                            .show_inside(ui, |ui| self.footer_ui(ui, max_list_height));
                         ui.add_space(8.);
                         // Narrow windows keep the Android-style card order and scroll as one list.
                         let shown = egui::ScrollArea::vertical().id_salt("computers-page").auto_shrink([false, false]).show(ui, |ui| {
                             self.account.manual = self.computer.as_ref().filter(|_| self.computer_account.is_none()).map(|c| (c.id.clone(), c.name.clone()));
+                            // Someone waiting for an answer comes first.
+                            if !self.account.restoring { self.account.requests_ui(ui); }
                             if let Some(id) = self.account.computers_ui(ui) {
                                 let name=self.account.computers.iter().find(|c|c.id==id).map(|c|c.name.clone()).unwrap_or_default();
                                 self.files.wait_for(&id, &name);
@@ -1731,9 +1773,6 @@ impl App {
                                 if forget { self.account.forget_computer(); }
                                 if connect.connect { self.start(ctx); }
                             }
-                            // Who may use this computer, and who is on it now.
-                            ui.add_space(12.);
-                            self.hosting.connected_devices_ui(ui, self.account.user.as_ref().map(|u| u.handle.as_str()));
                             // Without an account a computer is still paired by its link, kept out of the way.
                             if self.account.user.is_none() {
                                 ui.add_space(8.);

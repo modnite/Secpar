@@ -1017,31 +1017,49 @@ impl Panel {
             }
         });
     }
-    fn requests_ui(&mut self, ui: &mut eframe::egui::Ui) {
+    /// Computers › Requests: people waiting for an answer, to use a computer or to be friends.
+    /// An answer here, in a notification or on another device clears it everywhere.
+    pub fn requests_ui(&mut self, ui: &mut eframe::egui::Ui) {
         use eframe::egui;
         let own = self.user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
-        let waiting: Vec<Incoming> = self.requests.iter().filter(|r| r.owner == own && r.state == "pending").cloned().collect();
+        let mut waiting: Vec<(String, String, Answer, Answer)> = self.requests.iter()
+            .filter(|r| r.owner == own && r.state == "pending")
+            .map(|r| (r.id.clone(), format!("@{} wants to use {}", r.guest_handle, r.computer_name.as_deref().unwrap_or("your computer")), Answer::AllowConnection, Answer::DenyConnection))
+            .collect();
+        waiting.extend(self.friends.iter().filter(|f| f.state == "pending" && f.requester != own)
+            .map(|f| (f.id.clone(), format!("@{} wants to be your friend", f.handle), Answer::AcceptFriend, Answer::DeclineFriend)));
+        if self.user.is_none() || waiting.is_empty() {
+            return;
+        }
         let mut answered = None;
-        for request in waiting {
-            ui.horizontal(|ui| {
-                let computer = request.computer_name.clone().unwrap_or_else(|| "your computer".into());
-                ui.add(egui::Label::new(format!("@{} wants to use {computer}", request.guest_handle)).truncate());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!self.busy, egui::Button::new("Deny")).clicked() {
-                        self.send(Command::Answer(Answer::DenyConnection, request.id.clone()));
-                        answered = Some(request.id.clone());
-                    }
-                    if ui.add_enabled(!self.busy, egui::Button::new("Allow")).clicked() {
-                        self.send(Command::Answer(Answer::AllowConnection, request.id.clone()));
-                        answered = Some(request.id.clone());
-                    }
+        crate::design::group(ui, "Requests", |ui| {
+            ui.spacing_mut().item_spacing.y = 10.;
+            for (id, text, yes, no) in waiting {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(crate::design::CONTROL);
+                    ui.add(egui::Label::new(text).truncate());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(!self.busy, egui::Button::new(no.label())).clicked() {
+                            answered = Some((no, id.clone()));
+                        }
+                        if ui.add_enabled(!self.busy, crate::design::primary(yes.label()).min_size(egui::vec2(72., crate::design::CONTROL))).clicked() {
+                            answered = Some((yes, id.clone()));
+                        }
+                    });
                 });
-            });
-        }
+            }
+        });
+        ui.add_space(8.);
         // An answered request leaves at once rather than at the next refresh.
-        if let Some(id) = answered {
+        if let Some((answer, id)) = answered {
+            self.send(Command::Answer(answer, id.clone()));
             self.requests.retain(|r| r.id != id);
+            if matches!(answer, Answer::DeclineFriend) { self.friends.retain(|f| f.id != id); }
         }
+    }
+    /// Accepted friends, for the count on Computers.
+    pub fn friends_count(&self) -> usize {
+        self.friends.iter().filter(|f| f.state == "accepted").count()
     }
     /// The waiting line and the permission choice for a friend's computer. True when one is showing,
     /// and the list of computers stays hidden meanwhile.
@@ -1153,33 +1171,19 @@ impl Panel {
             }
         });
     }
-    pub fn ui(&mut self, ui: &mut eframe::egui::Ui) {
+    /// Computers › Friends: finding people, friends and what each may do on this account's computers.
+    pub fn friends_list_ui(&mut self, ui: &mut eframe::egui::Ui) {
         use eframe::egui;
-        ui.add_space(4.);
-        if self.user.is_none() {
-            ui.weak("Sign in on Computers.");
-        } else {
-            self.requests_ui(ui);
+        if self.user.is_some() {
             self.people_ui(ui);
             ui.add_space(8.);
-            if self.friends.is_empty() {
+            let own = self.user.as_ref().unwrap().id.clone();
+            // Requests to this account are answered under Requests at the top of the page.
+            let friends: Vec<Friend> = self.friends.iter().filter(|f| !(f.state == "pending" && f.requester != own)).cloned().collect();
+            if friends.is_empty() {
                 ui.weak("No friends yet");
             }
-            let own = self.user.as_ref().unwrap().id.clone();
-            let friends = self.friends.clone();
-            // Only the friend list scrolls; navigation and primary actions stay visible.
-            egui::ScrollArea::vertical()
-                .id_salt("friends-list")
-                .max_height(
-                    (ui.available_height()
-                        - if self.blocked.is_empty() && self.note.is_empty() {
-                            0.
-                        } else {
-                            48.
-                        })
-                    .max(60.),
-                )
-                .show(ui, |ui| {
+            ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.;
                     for (index, friend) in friends.into_iter().enumerate() {
                         if index > 0 {
@@ -1801,13 +1805,21 @@ async fn next_wake(rx: &mut mpsc::Receiver<Command>, tick: Duration, sync_fut: &
     })
 }
 #[derive(Default)]
-struct Seen { friends: std::collections::HashSet<String>, requests: std::collections::HashSet<String>, primed: bool, connected: std::collections::HashSet<String>, connected_primed: bool }
+struct Seen { friends: std::collections::HashSet<String>, requests: std::collections::HashSet<String>, primed: bool, connected: std::collections::HashSet<String>, connected_primed: bool,
+    /// Requests with a notification on screen, so it goes once the request is answered anywhere.
+    shown: std::collections::HashSet<String> }
+/// Ids of the requests still waiting for this account's answer.
+fn waiting_ids(me: &str, friends: &[Friend], requests: &[Incoming]) -> std::collections::HashSet<String> {
+    friends.iter().filter(|f| f.state == "pending" && f.requester != me).map(|f| f.id.clone())
+        .chain(requests.iter().filter(|r| r.owner == me && r.state == "pending").map(|r| r.id.clone())).collect()
+}
 /// Alerts for requests this account has not been told about yet. Friend requests that were already
 /// waiting when the app started are not announced again, because they carry no time.
 fn new_alerts(me: &str, friends: &[Friend], requests: &[Incoming], seen: &mut Seen) -> Vec<crate::alerts::Alert> {
     let mut out = vec![];
     for f in friends.iter().filter(|f| f.state == "pending" && f.requester != me) {
         if seen.friends.insert(f.id.clone()) && seen.primed {
+            seen.shown.insert(f.id.clone());
             out.push(crate::alerts::Alert {
                 title: "Friend request".into(),
                 body: format!("@{} wants to be your friend", f.handle),
@@ -1820,6 +1832,7 @@ fn new_alerts(me: &str, friends: &[Friend], requests: &[Incoming], seen: &mut Se
     seen.primed = true;
     for r in requests.iter().filter(|r| r.owner == me && r.state == "pending") {
         if seen.requests.insert(r.id.clone()) {
+            seen.shown.insert(r.id.clone());
             out.push(crate::alerts::Alert {
                 title: "Connection request".into(),
                 body: format!("@{} wants to use {}", r.guest_handle, r.computer_name.as_deref().unwrap_or("your computer")),
@@ -1855,6 +1868,7 @@ pub fn answer_link(uri: &str) -> Result<String, String> {
             .map_err(|_| "Could not start secure account networking".to_string())?;
         let api = Api { client, token: Some(token), base: ORIGIN.into() };
         api.answer(answer, &id).await.map_err(|(_, note)| note)?;
+        crate::alerts::signal_answered();
         Ok(match answer { Answer::AllowConnection => "Allowed", Answer::DenyConnection => "Denied", Answer::AcceptFriend => "Friend added", Answer::DeclineFriend => "Declined" }.into())
     })
 }
@@ -2041,6 +2055,8 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                     continue;
                 }
                 if matches!(command,Some(Command::Changed)) { command=None; next_friend_computers=Instant::now(); next_alerts=Instant::now(); }
+                // A notification button answered in its own process: show the result here at once.
+                if crate::alerts::take_answered() { next_alerts=Instant::now(); }
                 if let Some(command)=command {
                     let _=events.send(Event::Busy(true)).await;
                     let skip_refresh=matches!(&command,Command::Remember(_)|Command::ForgetComputer|Command::HostRefresh|Command::LinkHost|Command::UnlinkHost|Command::ConnectOwned(_)|Command::RememberOwned{..});
@@ -2123,10 +2139,13 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                         Command::RequestGuest{..}|Command::CancelGuest=>Ok(String::new()),
                         Command::Search(_)=>Ok(String::new()),
                         Command::SetVisible(visible)=>api.call(Method::PUT,"/v1/me/visibility",Some(json!({"visible":visible}))).await.map(|_| String::new()),
-                        Command::Answer(answer,id)=>api.answer(answer,&id).await.map(|_| match answer {
+                        Command::Answer(answer,id)=>api.answer(answer,&id).await.map(|_| {
+                            // Its notification closes and every list catches up now, not at the next poll.
+                            crate::alerts::clear(&id); seen.shown.remove(&id); next_alerts=Instant::now();
+                            match answer {
                             Answer::AllowConnection=>"Request allowed".into(),Answer::DenyConnection=>"Request denied".into(),
                             Answer::AcceptFriend=>"Friend added".into(),Answer::DeclineFriend=>String::new(),
-                        }),
+                        }}),
                         Command::Action(action)=>{
                             match action_request(&action) {
                                 Err(note)=>Err((StatusCode::BAD_REQUEST,note)),
@@ -2238,6 +2257,9 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                         Ok((friends,requests))=>{
                             pending_requests=requests.iter().any(|r| r.owner==me && r.state=="pending");
                             for alert in new_alerts(&me,&friends,&requests,&mut seen) { crate::alerts::show(alert,tx_alerts.clone()); }
+                            // Answered here, in a notification or on another device: its notification goes too.
+                            let waiting=waiting_ids(&me,&friends,&requests);
+                            seen.shown.retain(|id| { let keep=waiting.contains(id); if !keep { crate::alerts::clear(id); } keep });
                             for note in new_connections(&me,&requests,&mut seen) { crate::alerts::info("Friend connected",&note); }
                             let _=events.send(Event::Live{friends,requests}).await;
                         }

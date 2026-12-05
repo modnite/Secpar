@@ -18,7 +18,7 @@ Each package is one app. On Windows and Linux the same app hosts this computer a
 
 ## What it does
 
-- **Computers.** Every computer signed in to your account, with a still of its screen and who is using it. Paired devices are listed beneath, with Disconnect and Remove. Connect directly on your network or across the internet, or through Secpar's relay when a direct route is blocked. Up to three devices can stream from one computer at once.
+- **Computers.** Every computer signed in to your account, with a still of its screen and who is using it. Below them on a desktop: who is connected now (one line per person), your friends, and paired devices, each folded into one line until you open it. Requests to connect or to be friends wait at the top of Computers, and answering one in a notification clears it everywhere. Connect directly on your network or across the internet, or through Secpar's relay when a direct route is blocked. Up to three devices can stream from one computer at once.
 - **Friends.** Add people by username and select their computers to connect. For each friend, choose Ask first or Any time, and allow keyboard, mouse and file browsing separately; Ask first needs one approval, from the notification or the app. Keyboard and mouse changes reach a connected friend within seconds. Friends are kept on your account, so they follow you to every device.
 - **Files and clipboard.** Browse a computer's files and copy them either way. Copied text is shared while you are connected.
 - **Sound and controllers.** The computer's sound plays on the connecting device, and controllers attached to that device work on the computer.
