@@ -224,10 +224,12 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
         if (streaming != null) {
             activity?.desktopInput = desktop
             activity?.desktopCapture = capture
+            activity?.captureMetaKey(true)
             capture.setRequested(true)
         }
         onDispose {
             capture.setRequested(false)
+            if (streaming != null) activity?.captureMetaKey(false)
             if (activity?.desktopInput === desktop) { activity.desktopInput = null; activity.desktopCapture = null }
         }
     }

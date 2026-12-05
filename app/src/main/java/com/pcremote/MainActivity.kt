@@ -137,6 +137,20 @@ class MainActivity : ComponentActivity() {
     }
 
     var desktopCapture: com.pcremote.stream2.DesktopCapture? = null
+
+    /**
+     * Samsung's system keeps the Windows (Meta) key for itself (it opens the app drawer) unless the
+     * focused app asks for it. Moonlight does the same through SemWindowManager.requestMetaKeyEvent;
+     * other phones deliver the key to the app as it is.
+     */
+    fun captureMetaKey(on: Boolean) {
+        runCatching {
+            val cls = Class.forName("com.samsung.android.view.SemWindowManager")
+            val manager = cls.getMethod("getInstance").invoke(null) ?: return
+            cls.getDeclaredMethod("requestMetaKeyEvent", android.content.ComponentName::class.java, Boolean::class.javaPrimitiveType)
+                .invoke(manager, componentName, on)
+        }
+    }
     private var captureShortcutKey: Int? = null
     /** Set by the stream screen: Ctrl+Alt+Q / Ctrl+Alt+S from a hardware keyboard. */
     var streamChords: ((com.pcremote.stream2.StreamChord) -> Unit)? = null
