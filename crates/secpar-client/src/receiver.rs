@@ -262,11 +262,16 @@ impl Assembler {
 }
 
 /// How much later than usual video frames arrive: capture (host clock) to first packet (client
-/// clock), minus the smallest such gap of the last 5-10 s. The clocks' offset cancels out; a
-/// rising value is a queue filling somewhere on the path, before it overflows into loss.
+/// clock), minus the smallest such gap of the last 30-60 s. The clocks' offset cancels out; a
+/// rising value is a queue filling somewhere on the path, before it overflows into loss. The
+/// window is long because a queue can fill slowly: with a 5-10 s window, a round trip creeping
+/// from 80 to 250 ms over two minutes became the new normal at every step and never showed.
+/// Clock drift over a minute stays within a few ms.
+const QUEUE_BUCKET: Duration = Duration::from_secs(30);
+
 pub struct QueueDelay {
     start: Instant,
-    /// Smallest gap in the previous and the current 5 s bucket, µs.
+    /// Smallest gap in the previous and the current bucket, µs.
     base: [Option<i64>; 2],
     bucket_at: Instant,
     sum: i64,
@@ -281,7 +286,7 @@ impl QueueDelay {
             return;
         }
         let gap = arrived.saturating_duration_since(self.start).as_micros() as i64 - capture_us as i64;
-        if arrived.saturating_duration_since(self.bucket_at) >= Duration::from_secs(5) {
+        if arrived.saturating_duration_since(self.bucket_at) >= QUEUE_BUCKET {
             self.base = [self.base[1], None];
             self.bucket_at = arrived;
         }
@@ -289,6 +294,10 @@ impl QueueDelay {
         let base = self.base.iter().flatten().copied().min().unwrap_or(gap);
         self.sum += gap - base;
         self.n += 1;
+    }
+    /// A new route (relay or direct) has its own usual delay: measure from scratch.
+    pub fn reset(&mut self, now: Instant) {
+        (self.base, self.bucket_at, self.sum, self.n) = ([None, None], now, 0, 0);
     }
     /// The average since the last call, ms (0 without frames).
     pub fn take_ms(&mut self) -> u16 {
@@ -316,6 +325,29 @@ mod queue_tests {
         }
         assert!(q.take_ms() >= 15);
         assert_eq!(q.take_ms(), 0, "reset after each report");
+    }
+
+    #[test]
+    fn a_slowly_filling_queue_shows_and_a_new_route_starts_over() {
+        let start = Instant::now();
+        let mut q = QueueDelay::new(start);
+        // 60 fps, the path 1 ms slower every second: past the 25 ms line within 30 s
+        let mut at = None;
+        for i in 0..60 * 60u64 {
+            let late = i * 1_000 / 60;
+            q.add(i * 16_667, start + Duration::from_micros(i * 16_667 + 40_000 + late));
+            if i % 6 == 5 && q.take_ms() >= 25 && at.is_none() {
+                at = Some(i / 60);
+            }
+        }
+        assert!(at.is_some_and(|s| s <= 30), "seen after {at:?} s");
+        // the route moves to a path 50 ms longer: not a queue
+        let t = start + Duration::from_secs(61);
+        q.reset(t);
+        for i in 0..120u64 {
+            q.add(61_000_000 + i * 16_667, t + Duration::from_micros(i * 16_667 + 90_000));
+        }
+        assert_eq!(q.take_ms(), 0);
     }
 }
 
