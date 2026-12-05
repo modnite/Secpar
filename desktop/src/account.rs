@@ -1859,6 +1859,8 @@ fn new_connections(me: &str, requests: &[Incoming], seen: &mut Seen) -> Vec<Stri
 }
 /// Runs when a toast button starts this program with a signed link. It answers and exits.
 pub fn answer_link(uri: &str) -> Result<String, String> {
+    // This process skips the window's start-up, so TLS needs its provider here or the first request aborts.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let key = crate::alerts::key().ok_or("Secure storage is unavailable")?;
     let (answer, id) = crate::alerts::verify(&key, uri).ok_or("This link is not valid")?;
     let token = vault::load(CREDENTIAL)?.ok_or("Sign in to Secpar first")?;

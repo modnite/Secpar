@@ -67,7 +67,12 @@ impl Tray {
         let quit = MenuItem::new("Quit Secpar", true, None);
         menu.append_items(&[&open, &disconnect, &restart, &PredefinedMenuItem::separator(), &quit])
             .ok()?;
+        // An update or restart ends the old process without removing its icon, which then stays
+        // until the pointer passes over it. A fixed id lets this one remove it first.
+        let guid = icon_guid();
+        remove_left_icon(guid);
         let tray = TrayIconBuilder::new()
+            .with_guid(guid)
             .with_tooltip(crate::tray_status::tooltip(0))
             .with_icon(idle_icon.clone())
             .with_menu(Box::new(menu.clone()))
@@ -310,5 +315,29 @@ mod tests {
         assert!(run_cold(handle), "the notification area should honor the open signal");
         signal.join().unwrap();
         unsafe { CloseHandle(handle as _) };
+    }
+}
+/// The tray icon's id. Windows ties an icon id to one program file, so it comes from this
+/// installation's path: two copies in different places never claim each other's icon.
+fn icon_guid() -> u128 {
+    let path = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let digest = ring::digest::digest(&ring::digest::SHA256, format!("secpar-tray:{path}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest.as_ref()[..16]);
+    // A version 4 layout, as Windows expects of an id it did not make.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    u128::from_be_bytes(bytes)
+}
+/// Removes the icon an earlier Secpar left behind when it was stopped from outside.
+fn remove_left_icon(guid: u128) {
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_GUID, NIM_DELETE, NOTIFYICONDATAW};
+    // SAFETY: a zeroed NOTIFYICONDATAW with its size and id set is a valid delete request.
+    unsafe {
+        let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.uFlags = NIF_GUID;
+        data.guidItem = windows_sys::core::GUID::from_u128(guid);
+        Shell_NotifyIconW(NIM_DELETE, &data);
     }
 }
