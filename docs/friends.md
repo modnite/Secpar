@@ -77,8 +77,12 @@ Browsing the host's disks (`fs.list`, `fs.get`) is never allowed for a friend. A
 
 ## Friends page controls
 
-Sign in and sign out on Computers. Friends keeps Refresh. Android separates friend
-requests, connection requests and accepted friends. Search has its own expandable
+Sign in and sign out on Computers. On Windows and Linux, friends are a folded section at
+the bottom of Computers, next to Connected to this computer and Paired devices. Friend and
+connection requests wait at the top of Computers. A notification's Allow or Deny answers in
+its own process, then signals the open window to refresh; the window closes the
+notification of any request answered elsewhere. Android keeps a Friends tab with Refresh
+and separates friend requests, connection requests and accepted friends. Search has its own expandable
 section. Visibility and notification switches are in Friend settings.
 
 The glyphs beside an accepted friend's name show keyboard access, mouse access and

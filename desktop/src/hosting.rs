@@ -559,84 +559,73 @@ impl Panel {
         });
     }
 
-    pub fn connected_devices_ui(&mut self, ui: &mut egui::Ui, owner: Option<&str>) {
-        self.pump(&ui.ctx().clone());
-        // Who is using this computer now, friends and the owner's own devices, always in view.
-        if let Some(state) = self.state.clone() {
-            if !state.friends.is_empty() || state.devices.iter().any(|d| d.connected) {
-                design::group(ui, "Connected to this computer", |ui| {
-                    ui.spacing_mut().item_spacing.y = 10.;
-                    for friend in &state.friends {
-                        let mut disconnect = false;
-                        Self::device_row(ui, &friend.name, "Friend", true, &mut |ui| {
-                            disconnect = ui.add_enabled(!self.busy, egui::Button::new("Disconnect")).clicked();
-                        });
-                        if disconnect { self.send(Command::Disconnect(friend.id.clone())); }
-                    }
-                    for device in state.devices.iter().filter(|d| d.connected) {
-                        let mut disconnect = false;
-                        // Who it is first; which of their devices second.
-                        Self::device_row(ui, owner.unwrap_or(&device.name), if owner.is_some() { &device.name } else { "Your device" }, true, &mut |ui| {
-                            disconnect = ui.add_enabled(!self.busy, egui::Button::new("Disconnect")).clicked();
-                        });
-                        if disconnect { self.send(Command::Disconnect(device.id.clone())); }
-                    }
-                });
-                ui.add_space(8.);
-            }
+    /// Who is on this computer now, one row per person: the owner's devices are named together,
+    /// and a friend counts once however many of their devices are on.
+    fn connected_rows(&self, owner: Option<&str>) -> Vec<(String, String, Vec<String>)> {
+        let Some(state) = self.state.as_ref() else { return vec![] };
+        let mut rows: Vec<(String, String, Vec<String>)> = state.friends.iter()
+            .map(|f| (f.name.clone(), "Friend".into(), vec![f.id.clone()])).collect();
+        let own: Vec<&Device> = state.devices.iter().filter(|d| d.connected).collect();
+        if !own.is_empty() {
+            let names = own.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ");
+            let ids = own.iter().map(|d| d.id.clone()).collect();
+            rows.push(match owner {
+                Some(owner) => (owner.into(), names, ids),
+                None => (names, if own.len() > 1 { "Your devices".into() } else { "Your device".into() }, ids),
+            });
+        }
+        rows
+    }
+
+    pub fn connected_count(&mut self, ctx: &egui::Context, owner: Option<&str>) -> usize {
+        self.pump(ctx);
+        self.connected_rows(owner).len()
+    }
+
+    pub fn paired_count(&self) -> usize {
+        self.state.as_ref().map_or(0, |s| s.devices.len())
+    }
+
+    pub fn connected_list_ui(&mut self, ui: &mut egui::Ui, owner: Option<&str>) {
+        let rows = self.connected_rows(owner);
+        if rows.is_empty() {
+            ui.label(egui::RichText::new("No one is connected").color(design::MUTED));
+        }
+        for (who, detail, ids) in rows {
+            let mut disconnect = false;
+            Self::device_row(ui, &who, &detail, true, &mut |ui| {
+                disconnect = ui.add_enabled(!self.busy, egui::Button::new("Disconnect")).clicked();
+            });
+            if disconnect { for id in ids { self.send(Command::Disconnect(id)); } }
         }
     }
 
-    pub fn collapse_paired_devices(&mut self) {
-        self.paired_open = false;
-    }
-
-    pub fn paired_devices_ui(&mut self, ui: &mut egui::Ui, signed_out: bool, max_list_height: f32) {
-        let count = self.state.as_ref().map_or(0, |s| s.devices.len());
-        design::surface().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if self.paired_open {
-                egui::ScrollArea::vertical().id_salt("paired-devices-list")
-                    .max_height(max_list_height).show(ui, |ui| {
-                        // Room between rows, so one row's buttons do not sit on the next row's.
-                        ui.spacing_mut().item_spacing.y = 10.;
-                        match self.state.clone() {
-                            Some(state) => {
-                                if state.devices.is_empty() {
-                                    ui.label(egui::RichText::new("No paired devices").color(design::MUTED));
-                                }
-                                for device in state.devices {
-                                    let mut remove = false;
-                                    Self::device_row(ui, &device.name, if device.connected { "Connected" } else { "Paired" }, device.connected, &mut |ui| {
-                                        remove = ui.add_enabled(!self.busy, egui::Button::new("Remove")).clicked();
-                                    });
-                                    if remove { self.revoke = Some(device.clone()); }
-                                }
-                            }
-                            None => { ui.label(egui::RichText::new("Hosting unavailable").color(design::MUTED)); }
-                        }
-                        if signed_out {
-                            let mut pair = false;
-                            Self::device_row(ui, "New device", "", false, &mut |ui| {
-                                pair = ui.add_enabled(self.state.is_some() && !self.busy, egui::Button::new("Pair a device")).clicked();
-                            });
-                            if pair { self.pairing = true; self.link.clear(); self.qr = None; self.send(Command::Pair); }
-                        }
+    pub fn paired_list_ui(&mut self, ui: &mut egui::Ui, signed_out: bool) {
+        match self.state.clone() {
+            Some(state) => {
+                if state.devices.is_empty() {
+                    ui.label(egui::RichText::new("No paired devices").color(design::MUTED));
+                }
+                for device in state.devices {
+                    let mut remove = false;
+                    Self::device_row(ui, &device.name, if device.connected { "Connected" } else { "Paired" }, device.connected, &mut |ui| {
+                        remove = ui.add_enabled(!self.busy, egui::Button::new("Remove")).clicked();
                     });
-                ui.add_space(6.);
+                    if remove { self.revoke = Some(device.clone()); }
+                }
             }
-            let (rect, header) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.), egui::Sense::click());
-            crate::icons::paint(ui, if self.paired_open { crate::icons::Icon::ChevronDown } else { crate::icons::Icon::Chevron },
-                egui::Rect::from_min_size(rect.min, egui::vec2(16., 16.)), design::MUTED);
-            ui.painter().text(egui::pos2(rect.min.x + 20., rect.center().y), egui::Align2::LEFT_CENTER,
-                if count > 0 { format!("Paired devices ({count})") } else { "Paired devices".into() },
-                egui::FontId::proportional(12.), design::MUTED);
-            header.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::CollapsingHeader, true, "Paired devices"));
-            if header.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                self.paired_open = !self.paired_open;
-            }
-        });
+            None => { ui.label(egui::RichText::new("Hosting unavailable").color(design::MUTED)); }
+        }
+        if signed_out {
+            let mut pair = false;
+            Self::device_row(ui, "New device", "", false, &mut |ui| {
+                pair = ui.add_enabled(self.state.is_some() && !self.busy, egui::Button::new("Pair a device")).clicked();
+            });
+            if pair { self.pairing = true; self.link.clear(); self.qr = None; self.send(Command::Pair); }
+        }
     }
+    /// Layout review: start with the paired devices open.
+    pub fn review_paired_open(&self) -> bool { self.paired_open }
     fn encoder_ui(&mut self, ui:&mut egui::Ui, config:&Value) {
         let choices=self.settings["encoders"].as_array().cloned().unwrap_or_default();
         if choices.is_empty() {return;}
