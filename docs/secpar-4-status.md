@@ -373,3 +373,12 @@ See delivery-status.md for the system GPU sample and installer checks.
   had gone (focus loss on Android, or the last client leaving): VIIPER removes a bus 5 s after its
   last device, and the host kept using the removed bus, so each new pad failed ("gamepad 0:
   internal" in a loop). The host now makes a new bus when that happens; test viiper_bus_recovers.
+- 4.2.0-r50 (2026-12-05): Android went back to the computers list when the host ended a stream
+  after its control connection dropped (the goodbye arrives before the phone notices the drop); it
+  now asks for the stream again. Checked live: NIGG10's service restarted for the update while the
+  S23 streamed, and the stream came back on its own after 8 s. The Windows host turned gradual
+  refresh off after the first frames of a new encoder ran 11-14 ms on NVENC, so every loss became a
+  key frame (the pulsing); it now judges only a busy stream against the whole frame time. Samsung
+  phones get the Meta key through SemWindowManager.requestMetaKeyEvent (as Moonlight does); the
+  window manager lists Secpar as META_KEY while streaming. Measured with testufo on NIGG10: 60
+  captured and sent a second for two viewers, encode up to 14 ms, the S23 presenting 59.5-59.9 fps.
