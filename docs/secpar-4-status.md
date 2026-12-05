@@ -388,3 +388,18 @@ See delivery-status.md for the system GPU sample and installer checks.
   itself is untested on a real system: the X250's uhid is held by Bluetooth, so it couldn't be
   returned to the unset state.
 - 2026-12-05: the owner confirmed the Windows key reaches the host from the T480 and NIGG10 (r51).
+- 4.2.0-r52 (2026-12-05): a device or friend counts as connected only after its first message
+  other than previews, network, controller kind or clipboard subscription (test
+  previews_and_settings_never_count_as_connected); checked on NIGG10 with the S23 on its list, then
+  streaming, then back. The desktop computer list waits up to 10 s for the saved sign-in.
+- 4.2.0-r53 (2026-12-05): desktop Computers has Requests at the top (connection and friend
+  requests, Allow/Deny) and three folded lines at the bottom: Connected to this computer, Friends
+  and Paired devices. The Friends tab is gone on desktop; Android keeps its own. One row per
+  connected person: the X250 hosting NIGG10 and the S23 showed "modnite  NIGG10, SM-S911B" with one
+  Disconnect. Answered requests close their notification (Windows toast by tag, Linux by id).
+- 4.2.0-r54 (2026-12-05, Windows and Linux; Android stays r53): a toast's Allow/Deny never
+  registered because answer mode skipped the rustls provider and aborted (0xC0000409) on its first
+  request. A signed deny link for a made-up id now exits 0 after the account call. The Windows tray
+  icon has a fixed id from the install path and removes a dead process's icon on start; after
+  taskkill /F and a restart NIGG10 showed one icon. Not yet seen: a real request answered from a
+  toast, and a toast closing when the request is answered in the window.
