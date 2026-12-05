@@ -114,7 +114,11 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             val sock = nextSock.getAndSet(null) ?: com.pcremote.remote.PeerSocket()
             lateinit var created: PrsPipeline
             created = PrsPipeline(ready, session.conn.connectedHost ?: session.pc.allHosts.first(), sock, surface!!.surface, session.pc.relay,
-                { m -> session.send(m) }, failed, onEnded = { if (pipe === created && !moving.get()) scope.launch { onBack() } },
+                // The host ends a stream when its control connection drops (a relay or Wi-Fi blip):
+                // the goodbye often arrives before this phone notices the drop. Ask for the stream
+                // again rather than leaving the computer; the control connection reconnects by
+                // itself, and a computer that is really gone shows the failure with Retry and Back.
+                { m -> session.send(m) }, failed, onEnded = { if (pipe === created && !moving.get()) scope.launch { attempt++ } },
                 appVsyncOffsetNs = (ctx as? Activity)?.window?.decorView?.display?.appVsyncOffsetNanos ?: 0L,
                 onFullColourTooSlow = { scope.launch {
                     if (dropFullColour.get()?.invoke() == true) android.widget.Toast.makeText(ctx,
