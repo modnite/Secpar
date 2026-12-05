@@ -657,7 +657,11 @@ impl Video {
                 // The stream keeps the size the person chose (owner, 2026-12-04): a slow encoder
                 // costs frame rate, never resolution.
                 let max_notch = 0u8;
-                if !settings.no_refresh && self.enc.refreshing() && avg * 10 > interval * 6 {
+                // Judged on a busy stream only, against the whole frame time: the first frames of a
+                // new encoder and a few frames of a still desktop ran 11-14 ms on NIGG10's NVENC
+                // (8 ms after), and losing gradual refresh there turned every loss into a key
+                // frame, which pulsed on a lossy link.
+                if !settings.no_refresh && self.enc.refreshing() && cost.2 >= 90 && avg * 100 > interval * 85 {
                     crate::log::line(&format!("stream: gradual refresh slows this encoder ({:.0} ms a frame); recovering with key frames instead", avg.as_secs_f64() * 1000.));
                     settings.no_refresh = true;
                     applied.notch = u8::MAX; // reopens the encoder below
