@@ -189,7 +189,10 @@ fn description(
     // GPU frames (DMA-BUF) are imported by OpenGL (EGL) and colour-converted on the GPU, then read back as
     // the encoder's format, for any encoder. System-memory frames convert on the CPU. The last caps filter
     // is named "size": changing its caps resizes the running stream (see `Capture::set_size`).
-    let convert = if source.contains("memory:DMABuf") { "glupload ! glcolorconvert ! gldownload" } else { "videoconvert" };
+    // CPU conversion and scaling use up to four threads: one thread held an X250 to about 27 frames a second.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+    let (convert, scale) = (format!("videoconvert n-threads={threads}"), format!("videoscale n-threads={threads}"));
+    let convert = if source.contains("memory:DMABuf") { "glupload ! glcolorconvert ! gldownload".to_string() } else { convert.clone() };
     let convert = if packed {
         // 4:4:4 packed: Y444 at width w (a multiple of 4) has its Y, Cb and Cr planes one after another,
         // which is byte for byte a w by 2h NV12 frame holding Y, then Cb, then Cr pairs in the chroma
@@ -199,9 +202,9 @@ fn description(
         // rawvideoparse's buffers in the wrong layout (scrambled colours on an X250); passing them
         // through videoconvert first gives them frames they read correctly, and costs others nothing.
         let (w, h) = packed_size(native, options);
-        format!("{convert} ! videoscale ! videorate drop-only=true ! capsfilter name=size caps=video/x-raw,format=Y444,colorimetry=bt709,framerate={fps}/1,width={w},height={h} ! rawvideoparse use-sink-caps=false format=nv12 width={w} height={} framerate={fps}/1 colorimetry=bt709 ! videoconvert ! video/x-raw,format=NV12", h * 2)
+        format!("{convert} ! {scale} ! videorate drop-only=true ! capsfilter name=size caps=video/x-raw,format=Y444,colorimetry=bt709,framerate={fps}/1,width={w},height={h} ! rawvideoparse use-sink-caps=false format=nv12 width={w} height={} framerate={fps}/1 colorimetry=bt709 ! videoconvert n-threads={threads} ! video/x-raw,format=NV12", h * 2)
     } else {
-        format!("{convert} ! videoscale ! videorate drop-only=true ! capsfilter name=size caps=video/x-raw,format={},framerate={fps}/1{resolution}",encoder.raw)
+        format!("{convert} ! {scale} ! videorate drop-only=true ! capsfilter name=size caps=video/x-raw,format={},framerate={fps}/1{resolution}",encoder.raw)
     };
     format!("{source} ! queue name=isolate leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! {convert} ! {} name=encoder {} ! {parser} config-interval=-1 ! {caps},stream-format=byte-stream,alignment=au ! appsink name=output sync=false max-buffers=2 drop=false enable-last-sample=false",encoder.factory,encoder.properties)
 }
@@ -210,7 +213,11 @@ fn description(
 /// an X250 the VA import of its DMA-BUF frames also fails on a driver size mismatch, and converting
 /// system frames on the GPU measured slower than on the CPU, so frames are copied. `keepalive-time`
 /// resends the last frame while the screen is still: Wayland only sends frames when something changes.
-fn source_variants(base: &str, fps: u32, native: (u32, u32)) -> Vec<String> {
+///
+/// `gpu_first` puts GPU (DMA-BUF) frames first. That suits a separate graphics card. On integrated graphics
+/// the same chip draws the desktop, converts the frames and encodes them: an X250 showing a WebGL page
+/// streamed 5 to 9 frames a second converting on the GPU and 9 to 13 copying, so copies come first there.
+fn source_variants(base: &str, fps: u32, native: (u32, u32), gpu_first: bool) -> Vec<String> {
     let keepalive = (2000 / fps.max(1)).max(10);
     // The source is pinned to the display's own size. Without this the size a client asks for travels
     // upstream through the converters, pipewiresrc offers it to the compositor and the whole PipeWire
@@ -224,8 +231,9 @@ fn source_variants(base: &str, fps: u32, native: (u32, u32)) -> Vec<String> {
         sizes.push(String::new());
     }
     for fixed in &sizes {
-        all.push(("dmabuf", format!("{base} keepalive-time={keepalive} ! video/x-raw(memory:DMABuf),format=DMA_DRM{fixed}")));
-        all.push(("copy", format!("{base} always-copy=true keepalive-time={keepalive} ! video/x-raw{fixed}")));
+        let dmabuf = ("dmabuf", format!("{base} keepalive-time={keepalive} ! video/x-raw(memory:DMABuf),format=DMA_DRM{fixed}"));
+        let copy = ("copy", format!("{base} always-copy=true keepalive-time={keepalive} ! video/x-raw{fixed}"));
+        if gpu_first { all.extend([dmabuf, copy]) } else { all.extend([copy, dmabuf]) }
         all.push(("plain", format!("{base} keepalive-time={keepalive} ! video/x-raw(ANY){fixed}")));
     }
     // SECPAR_CAPTURE=dmabuf|copy|plain forces one way of taking the frames (for comparing them)
@@ -233,6 +241,11 @@ fn source_variants(base: &str, fps: u32, native: (u32, u32)) -> Vec<String> {
         all.retain(|(name, _)| *name == only);
     }
     all.into_iter().map(|(_, v)| v).collect()
+}
+/// A separate graphics card that encodes (NVENC): its frames stay on the GPU. Otherwise the graphics are
+/// integrated and frames are copied first (see `source_variants`).
+fn gpu_converts() -> bool {
+    ["nvh264enc", "nvh265enc"].iter().any(|f| gst::ElementFactory::find(f).is_some())
 }
 /// Caps fields that pin a source to one size; nothing when the size is not known.
 pub(crate) fn pinned(size: (u32, u32)) -> String {
@@ -269,7 +282,7 @@ impl Capture {
         // PipeWire may offer DMA-BUF buffers (with GPU-specific modifiers) that this pipeline can't
         // allocate: "error alloc buffers: Invalid argument". The next variant asks for copies instead.
         let mut failures = Vec::new();
-        for variant in source_variants(&source, options.fps.clamp(1, 120), (portal.width, portal.height)) {
+        for variant in source_variants(&source, options.fps.clamp(1, 120), (portal.width, portal.height), gpu_converts()) {
             match Self::from_source(&variant, (portal.width, portal.height), options.clone(), Some(portal.clone())) {
                 Ok(capture) => return Ok(capture),
                 Err(error) => failures.push(error),
@@ -554,7 +567,7 @@ mod tests {
         assert!(gpu.contains("glupload ! glcolorconvert ! gldownload"), "{gpu}");
         assert!(!gpu.contains("videoconvert"), "{gpu}");
         let cpu = description("pipewiresrc ! video/x-raw", enc, &sample_options(), (1366, 768), false);
-        assert!(cpu.contains("videoconvert ! videoscale"), "{cpu}");
+        assert!(cpu.contains("videoconvert n-threads=") && cpu.contains("videoscale n-threads="), "{cpu}");
         assert!(!cpu.contains("glupload"), "{cpu}");
     }
     #[test]
@@ -564,9 +577,12 @@ mod tests {
             let d = description(source, enc, &sample_options(), (1366, 768), false);
             assert!(d.contains("capsfilter name=size caps=video/x-raw,format=NV12,framerate=60/1"), "{d}");
         }
-        let v = source_variants("pipewiresrc fd=3 path=7", 60, (1366, 768));
+        let v = source_variants("pipewiresrc fd=3 path=7", 60, (1366, 768), true);
         assert_eq!(v.len(), 6);
         assert!(v[0].contains("memory:DMABuf") && v[1].contains("always-copy=true") && v[2].contains("video/x-raw(ANY)"));
+        // integrated graphics: copies first, GPU frames next
+        let v = source_variants("pipewiresrc fd=3 path=7", 60, (1366, 768), false);
+        assert!(v[0].contains("always-copy=true") && v[1].contains("memory:DMABuf") && v[2].contains("video/x-raw(ANY)"));
         assert!(v.iter().all(|s| s.contains("keepalive-time=33")), "{v:?}");
     }
     #[test]
@@ -699,7 +715,7 @@ mod tests {
         let base = format!("pipewiresrc fd={} path={} do-timestamp=true", portal.fd(), portal.node_id);
         let options = VideoOptions { width: 0, height: 0, fps: 30, kbps: 6000, codecs: vec!["h264".into()], encoder: "auto".into(), preset: "fast".into(), chroma444: false };
         let mut worked = 0;
-        for variant in source_variants(&base, options.fps, (portal.width, portal.height)) {
+        for variant in source_variants(&base, options.fps, (portal.width, portal.height), gpu_converts()) {
             let label = variant.split(" ! ").skip(1).collect::<Vec<_>>().join(" ! ");
             match Capture::from_source(&variant, (portal.width, portal.height), options.clone(), Some(portal.clone())) {
                 Ok(c) => { worked += 1; eprintln!("OK   [{}] {}x{} via {}", label, c.size().0, c.size().1, c.encoder_name()); break; }
@@ -719,7 +735,7 @@ mod tests {
     }
     #[test]
     fn every_source_variant_is_pinned_to_the_display_size() {
-        let all = source_variants("pipewiresrc fd=3 path=7", 60, (1366, 768));
+        let all = source_variants("pipewiresrc fd=3 path=7", 60, (1366, 768), false);
         for variant in &all[..3] {
             assert!(variant.contains(",width=1366,height=768"), "{variant}");
         }
@@ -728,7 +744,7 @@ mod tests {
             assert!(!variant.contains("width="), "{variant}");
         }
         // an unknown size pins nothing instead of asking for 0x0
-        for variant in source_variants("pipewiresrc fd=3 path=7", 60, (0, 0)) {
+        for variant in source_variants("pipewiresrc fd=3 path=7", 60, (0, 0), true) {
             assert!(!variant.contains("width="), "{variant}");
         }
         assert_eq!(pinned((1920, 1080)), ",width=1920,height=1080");

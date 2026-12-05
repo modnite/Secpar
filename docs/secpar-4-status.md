@@ -422,3 +422,8 @@ See delivery-status.md for the system GPU sample and installer checks.
   Linux computers have Power in their "…" menu. It pairs through the account when this phone has no
   credential yet, then sends the action. Seen: after forgetting the X250 on the phone, Power › Lock
   on its account card paired, the X250 reported locked, and the card came back as a paired card.
+- 4.2.0-r60 (2026-12-05, Linux; Windows stays r58, Android r59): hosts without an NVIDIA encoder take
+  copied frames first and convert and scale them on up to four CPU threads, instead of converting
+  DMA-BUF frames with OpenGL on the integrated GPU that also draws and encodes. X250 with a WebGL
+  globe page in Firefox: 5 to 9 fps before, 15 fps after (the GPU stays at its top clock). Static
+  page with a constant redraw: 60 fps at 24 Mbps, Secpar about one CPU core, CPU half idle.
