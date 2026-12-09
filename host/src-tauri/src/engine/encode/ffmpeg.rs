@@ -9,6 +9,7 @@ unsafe extern "C" {
     fn secpar_avcodec_bitrate(enc:*mut c_void,kbps:u32)->i32;
     fn secpar_avcodec_error(status:i32,text:*mut c_char,size:u32);
     fn secpar_avcodec_fast(enc:*mut c_void)->bool;
+    fn secpar_avcodec_slots(enc:*mut c_void)->u32;
     fn secpar_avcodec_close(enc:*mut c_void);
 }
 fn checked(status:i32)->windows::core::Result<()> {
@@ -50,6 +51,11 @@ impl Encoder {
     pub fn fast(&self)->bool {
         // SAFETY: a live encoder owned by this wrapper.
         unsafe {secpar_avcodec_fast(self.raw.as_ptr())}
+    }
+    /// Input surfaces: 2 when Quick Sync's two frames in flight each have their own.
+    pub fn slots(&self)->u32 {
+        // SAFETY: a live encoder owned by this wrapper.
+        unsafe {secpar_avcodec_slots(self.raw.as_ptr())}
     }
     pub fn encode(&mut self,texture:&ID3D11Texture2D,stamp:u64,key:bool)->windows::core::Result<Vec<Encoded>> {
         // SAFETY: GPU resource remains live until the bridge enqueues its copy.
