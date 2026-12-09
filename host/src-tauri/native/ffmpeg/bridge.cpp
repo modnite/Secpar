@@ -24,17 +24,44 @@ struct Encoder {
     AVBufferRef* device = nullptr;
     AVPacket* packet = nullptr;
     ComPtr<ID3D11DeviceContext> context;
-    // The one hardware frame, taken from the pool once and sent again for every picture.
-    AVFrame* frame = nullptr;
-    AVFrame* mapped = nullptr;
+    // The input frames, each taken from the pool once and sent again and again. Usually one;
+    // two when Quick Sync keeps two frames in flight, used in turn (see `open`).
+    AVFrame* frames[2] = {};
+    AVFrame* mapped[2] = {};
+    unsigned slots = 1;
+    unsigned next = 0;
     bool qsv = false;
     /// QSV opened in low-power (fixed-function VDENC) mode, its fast path.
     bool low_power = false;
     bool relaxed_rate_control = false;
     unsigned fps = 0;
-    ~Encoder() { av_frame_free(&mapped); av_frame_free(&frame); av_packet_free(&packet); avcodec_free_context(&codec); av_buffer_unref(&device); }
+    ~Encoder() {
+        for (unsigned i = 0; i < 2; i++) { av_frame_free(&mapped[i]); av_frame_free(&frames[i]); }
+        av_packet_free(&packet); avcodec_free_context(&codec); av_buffer_unref(&device);
+    }
+    /// Takes input frame `i` from the pool (and, for QSV, maps it to its D3D11 texture).
+    int prepare(unsigned i) {
+        if (frames[i]) return 0;
+        frames[i] = av_frame_alloc();
+        if (!frames[i]) return AVERROR(ENOMEM);
+        int status = av_hwframe_get_buffer(codec->hw_frames_ctx,frames[i],0);
+        if (status >= 0 && qsv) {
+            mapped[i] = av_frame_alloc();
+            if (!mapped[i]) status = AVERROR(ENOMEM);
+            else {
+                mapped[i]->format = AV_PIX_FMT_D3D11;
+                status = av_hwframe_map(mapped[i],frames[i],AV_HWFRAME_MAP_WRITE | AV_HWFRAME_MAP_OVERWRITE);
+            }
+        }
+        if (status < 0) { av_frame_free(&mapped[i]); av_frame_free(&frames[i]); }
+        return status;
+    }
+    /// `pair`: Quick Sync without low power keeps two frames in flight. With one input surface
+    /// the next picture would be copied over the one still being encoded (a frame could show
+    /// parts of both), so it gets two surfaces used in turn. With `pair` false it shares one.
     int open(ID3D11Device* dev, const char* backend, unsigned format, unsigned w,
-             unsigned h, unsigned rate, unsigned kbps, unsigned quality, bool refresh, bool fallback = false) {
+             unsigned h, unsigned rate, unsigned kbps, unsigned quality, bool refresh, bool fallback = false,
+             bool pair = false) {
         if (!dev || !backend || !w || !h || !rate || !kbps || format > 2 ||
             w > INT_MAX || h > INT_MAX || kbps > INT_MAX / 1000) return AVERROR(EINVAL);
         const char* names[] = {"h264", "hevc", "av1"};
@@ -86,8 +113,10 @@ struct Encoder {
         frames->width = w; frames->height = h;
         // A single render-target texture backs the hardware frames.
         // NV12 array textures without decoder binding are rejected by D3D11 drivers, and QSV
-        // refuses a larger pool. The one frame is taken once and reused (see `send`).
-        frames->initial_pool_size = 1;
+        // refused a fixed pool of four. The one frame is taken once and reused (see `send`).
+        // Two surfaces come from QSV's dynamic pool (size 0): separate textures, not an array.
+        slots = qsv && fallback && pair ? 2 : 1;
+        frames->initial_pool_size = slots == 2 ? 0 : 1;
         if (!qsv) {
             auto* textures=static_cast<AVD3D11VAFramesContext*>(frames->hwctx);
             textures->BindFlags=D3D11_BIND_RENDER_TARGET;
@@ -114,7 +143,9 @@ struct Encoder {
             set("preset", quality == 2 ? "slow" : quality == 1 ? "medium" : "veryfast");
             // Without low power (no fixed-function encoder) one frame took 20-28 ms on Bryan's
             // GPU: about 35-50 fps. Two frames in flight let the GPU start the next while it
-            // finishes the last, for one frame more delay (owner's choice, 2026-12-05).
+            // finishes the last, for one frame more delay (owner's choice, 2026-12-05). The
+            // frame before the last is always finished when a picture is copied in (FFmpeg
+            // waits for the oldest once two are queued), so two input surfaces never collide.
             set("forced_idr","1"); set("async_depth",fallback ? "2" : "1"); set("low_delay_brc","1");
             set("low_power",fallback ? "0" : "1");
             low_power = !fallback;
@@ -140,6 +171,9 @@ struct Encoder {
         // Treat misspelled/unimplemented options as errors instead of silently changing latency.
         if (status >= 0 && av_dict_count(options)) status = AVERROR_OPTION_NOT_FOUND;
         av_dict_free(&options);
+        // Both surfaces up front, so a driver that cannot make the second fails here and the
+        // caller can open with one instead.
+        for (unsigned i = 0; status >= 0 && i < slots; i++) status = prepare(i);
         return status;
     }
     int send(ID3D11Texture2D* texture, uint64_t stamp, bool key) {
@@ -147,34 +181,20 @@ struct Encoder {
         // QSV keeps a reference to each input frame until the next one is sent, so taking a new
         // frame from the one-surface pool every time failed on the second picture. Like
         // Sunshine, take the frame once and send it again for every picture.
-        int status = 0;
-        if (!frame) {
-            frame = av_frame_alloc();
-            if (!frame) return AVERROR(ENOMEM);
-            status = av_hwframe_get_buffer(codec->hw_frames_ctx,frame,0);
-            if (status >= 0 && qsv) {
-                mapped = av_frame_alloc();
-                if (!mapped) status = AVERROR(ENOMEM);
-                else {
-                    mapped->format = AV_PIX_FMT_D3D11;
-                    status = av_hwframe_map(mapped,frame,AV_HWFRAME_MAP_WRITE | AV_HWFRAME_MAP_OVERWRITE);
-                }
-            }
-            if (status < 0) { av_frame_free(&mapped); av_frame_free(&frame); return status; }
-        }
-        AVFrame* gpu = qsv ? mapped : frame;
-        if (status >= 0) {
-            auto* destination = reinterpret_cast<ID3D11Texture2D*>(gpu->data[0]);
-            if (!destination) status = AVERROR(EINVAL);
-            else {
-                context->CopySubresourceRegion(destination,static_cast<UINT>(reinterpret_cast<uintptr_t>(gpu->data[1])),0,0,0,texture,0,nullptr);
-                frame->pts = static_cast<int64_t>(stamp);
-                frame->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-                frame->color_range=codec->color_range; frame->colorspace=codec->colorspace;
-                frame->color_primaries=codec->color_primaries; frame->color_trc=codec->color_trc;
-                status = avcodec_send_frame(codec,frame);
-            }
-        }
+        const unsigned slot = next;
+        int status = prepare(slot);
+        if (status < 0) return status;
+        AVFrame* frame = frames[slot];
+        AVFrame* gpu = qsv ? mapped[slot] : frame;
+        auto* destination = reinterpret_cast<ID3D11Texture2D*>(gpu->data[0]);
+        if (!destination) return AVERROR(EINVAL);
+        context->CopySubresourceRegion(destination,static_cast<UINT>(reinterpret_cast<uintptr_t>(gpu->data[1])),0,0,0,texture,0,nullptr);
+        frame->pts = static_cast<int64_t>(stamp);
+        frame->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        frame->color_range=codec->color_range; frame->colorspace=codec->colorspace;
+        frame->color_primaries=codec->color_primaries; frame->color_trc=codec->color_trc;
+        status = avcodec_send_frame(codec,frame);
+        if (status >= 0) next = (slot + 1) % slots;
         return status;
     }
 };
@@ -188,13 +208,17 @@ void* secpar_avcodec_open(ID3D11Device* dev, const char* backend, unsigned codec
         // low-latency usage when ultra-low-latency is rejected. Within each, gradual refresh is
         // tried first: a fast encoder without it beats a slow one with it.
         const bool retry = backend && ((std::strcmp(backend,"qsv")==0 && codec<2) || (std::strcmp(backend,"amf")==0 && codec==0));
+        // Without low power, QSV is tried with two input surfaces before sharing one.
         for (bool fallback : {false, true}) {
             if (fallback && !retry) break;
             for (bool refresh : {true, false}) {
                 if (refresh && !allow_refresh) continue;
-                encoder = std::make_unique<Encoder>();
-                *status = encoder->open(dev,backend,codec,w,h,fps,kbps,quality,refresh,fallback);
-                if (*status >= 0) return encoder.release();
+                for (bool pair : {true, false}) {
+                    if (pair && !fallback) continue;
+                    encoder = std::make_unique<Encoder>();
+                    *status = encoder->open(dev,backend,codec,w,h,fps,kbps,quality,refresh,fallback,pair);
+                    if (*status >= 0) return encoder.release();
+                }
             }
         }
         return nullptr;
@@ -225,5 +249,7 @@ int secpar_avcodec_bitrate(void* ptr, unsigned kbps) noexcept {
 void secpar_avcodec_error(int status, char* text, unsigned size) noexcept { av_strerror(status,text,size); }
 /// False only for QSV that had to open without low-power mode (much slower on older Intel GPUs).
 bool secpar_avcodec_fast(void* ptr) noexcept { auto* enc=static_cast<Encoder*>(ptr); return !enc->qsv || enc->low_power; }
+/// Input surfaces in use: 2 when frames in flight each have their own, otherwise 1.
+unsigned secpar_avcodec_slots(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->slots; }
 void secpar_avcodec_close(void* ptr) noexcept { delete static_cast<Encoder*>(ptr); }
 }

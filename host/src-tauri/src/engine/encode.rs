@@ -42,7 +42,15 @@ impl Encoder {
             _=>return Err(windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32),format!("Encoder '{choice}' is unavailable in this build or on this GPU"))),
         };
         let slow={#[cfg(feature="ffmpeg")] {matches!(&backend,Backend::Ffmpeg(e) if !e.fast())} #[cfg(not(feature="ffmpeg"))] {false}};
-        crate::log::line(&format!("stream: encoder {choice} {}x{} {codec:?}{}",size.0,size.1,if slow {" (no low-power mode on this GPU)"} else {""}));
+        // Two frames in flight: each with its own input surface, or sharing one (a frame could
+        // then show parts of two pictures).
+        let slots={#[cfg(feature="ffmpeg")] {match &backend {Backend::Ffmpeg(e)=>e.slots(),_=>1}} #[cfg(not(feature="ffmpeg"))] {1}};
+        let note=match (slow,slots) {
+            (false,_)=>"",
+            (true,2)=>" (no low-power mode on this GPU; two frames in flight, two input surfaces)",
+            (true,_)=>" (no low-power mode on this GPU; two frames in flight share one input surface)",
+        };
+        crate::log::line(&format!("stream: encoder {choice} {}x{} {codec:?}{note}",size.0,size.1));
         if secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.encoder backend={choice} preset={}",settings.preset);}
         Ok(Self{backend,codec,size})
     }
