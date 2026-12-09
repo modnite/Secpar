@@ -1,6 +1,8 @@
 //! The real agent handlers: one `HostSession` per phone, composed from the feature modules.
 
 use crate::agent::{BoxFut, Handlers, Outbox, Session};
+use secpar_host_core::agent::{guest, GuestAdmission};
+use secpar_host_core::guest_policy::Gate;
 use crate::proto::{ClientMsg, PcInfo, ServerMsg};
 use crate::store::Store;
 use crate::files::{self, Incoming, Outgoing};
@@ -12,16 +14,66 @@ use std::sync::{Arc, Mutex};
 pub struct Host {
     pub store: Arc<Mutex<Store>>,
     pub outgoing: Outgoing,
-    /// None when the ViGEmBus driver isn't installed.
-    pads: Option<Arc<dyn pad::Bus>>,
+    /// None until the controller driver has been found. Looked up again on every connection, so
+    /// installing the driver later needs no restart.
+    pads: Mutex<Option<Arc<dyn pad::Bus>>>,
     lingering: pad::Lingering,
     pub net: Arc<Mutex<net::NetStatus>>,
+    /// None when the host is not linked to an account that could vouch for a friend.
+    guests: Option<Arc<GuestAdmission>>,
+    /// One count of virtual controllers for the whole PC, owner and friends together.
+    pad_budget: Arc<pad::Budget>,
 }
 
 impl Host {
-    pub fn new(store: Arc<Mutex<Store>>) -> Self {
-        let pads = pad::ViGEm::connect().map(|b| Arc::new(b) as Arc<dyn pad::Bus>);
-        Host { store, outgoing: Outgoing::default(), pads, lingering: Default::default(), net: Arc::default() }
+    pub fn new(store: Arc<Mutex<Store>>, guests: Option<Arc<GuestAdmission>>, net: Arc<Mutex<net::NetStatus>>) -> Self {
+        let host = Host { store, outgoing: Outgoing::default(), pads: Mutex::new(None), lingering: Default::default(), net, guests, pad_budget: Arc::default() };
+        host.bus();
+        host
+    }
+
+    fn bus(&self) -> Option<Arc<dyn pad::Bus>> {
+        let mut pads = self.pads.lock().unwrap();
+        if pads.is_none() {
+            *pads = pad::connect();
+        }
+        pads.clone()
+    }
+
+    fn build(&self, device: &str, out: Outbox, gate: Option<Gate>) -> Box<dyn Session> {
+        let dir = self.store.lock().unwrap().files_dir();
+        let pads = self.bus().map(|bus| {
+            let out = out.clone();
+            Pads::new(bus, Box::new(move |id, lo, hi| {
+                out.send(ServerMsg::Rumble { id, lo, hi });
+            }))
+            .for_device(device, self.lingering.clone())
+            .with_budget(
+                self.pad_budget.clone(),
+                if gate.is_some() { pad::Who::Friend } else { pad::Who::Owner },
+                if gate.is_some() { pad::MAX_PER_FRIEND } else { pad::MAX_CONTROLLERS },
+            )
+        });
+        let rect = input::Rect::default();
+        Box::new(HostSession {
+            input: input::Input::with_rect(input::SendInputEmitter, rect.clone()),
+            rect,
+            out,
+            media: None,
+            store: self.store.clone(),
+            incoming: files::incoming(dir.into()),
+            outgoing: self.outgoing.clone(),
+            sending: Default::default(),
+            clip: None,
+            sid: u64::from_le_bytes(crate::store::random::<8>()),
+            pads: Arc::new(Mutex::new(pads)),
+            thumb: None,
+            net: self.net.clone(),
+            stream: None,
+            screen: None,
+            gate,
+            checked: None,
+        })
     }
 }
 
@@ -34,9 +86,10 @@ impl Handlers for Host {
     }
 
     fn caps(&self) -> Vec<String> {
-        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse"].map(String::from).to_vec();
-        if self.pads.is_some() {
+        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe"].map(String::from).to_vec();
+        if let Some(bus) = self.bus() {
             c.push("pad".into());
+            c.extend(bus.kinds().iter().map(|k| format!("pad.{}", k.name())));
         }
         c
     }
@@ -46,38 +99,33 @@ impl Handlers for Host {
     }
 
     fn session(&self, device: &str, out: Outbox) -> Box<dyn Session> {
-        let dir = self.store.lock().unwrap().files_dir();
-        let pads = self.pads.clone().map(|bus| {
-            let out = out.clone();
-            Pads::new(bus, Box::new(move |id, lo, hi| {
-                out.send(ServerMsg::Rumble { id, lo, hi });
-            }))
-            .for_device(device, self.lingering.clone())
-        });
-        Box::new(HostSession {
-            input: input::Input::new(input::SendInputEmitter),
-            out,
-            media: None,
-            store: self.store.clone(),
-            incoming: Incoming::new(dir.into()),
-            outgoing: self.outgoing.clone(),
-            clip: None,
-            sid: u64::from_le_bytes(crate::store::random::<8>()),
-            pads: Arc::new(Mutex::new(pads)),
-            thumb: None,
-            net: self.net.clone(),
-            stream: None,
-        })
+        self.build(device, out, None)
+    }
+
+    fn guests(&self) -> Option<Arc<GuestAdmission>> {
+        self.guests.clone()
+    }
+
+    /// Friends are always welcome; each friend's own settings decide what they may do.
+    fn guest_refusal(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn guest_session(&self, gate: &Gate, guest: &str, out: Outbox) -> Option<Box<dyn Session>> {
+        Some(self.build(&format!("guest:{guest}"), out, Some(gate.clone())))
     }
 }
 
 pub struct HostSession {
     input: input::Input<input::SendInputEmitter>,
+    /// The display this session streams, shared by its agent input, stream input and stream.
+    rect: input::Rect,
     out: Outbox,
     media: Option<tokio::task::JoinHandle<()>>,
     store: Arc<Mutex<Store>>,
     incoming: Incoming,
     outgoing: Outgoing,
+    sending: secpar_host_core::files::Sending,
     clip: Option<tokio::task::JoinHandle<()>>,
     /// Tags this phone's clipboard writes so they are not echoed back to it.
     sid: u64,
@@ -86,6 +134,23 @@ pub struct HostSession {
     thumb: Option<tokio::task::JoinHandle<()>>,
     net: Arc<Mutex<net::NetStatus>>,
     stream: Option<StreamSession>,
+    /// This session's hold on the virtual display while it streams (setting on, driver installed).
+    screen: Option<crate::win::vdd::Lease>,
+    /// Set for a friend's session. Everything that reaches the PC asks it first.
+    gate: Option<Gate>,
+    checked: Option<std::time::Instant>,
+}
+
+/// True once a friend's gate is closed. Reads the lock state at most every 20 ms, and an
+/// unreadable state counts as locked, so a friend never types into the lock screen.
+fn gate_blocked(gate: &Gate, last: &mut Option<std::time::Instant>) -> bool {
+    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(20)) {
+        *last = Some(std::time::Instant::now());
+        if win::desk::locked_or_unknown() {
+            gate.close_because("locked");
+        }
+    }
+    !gate.is_open()
 }
 
 impl HostSession {
@@ -96,20 +161,38 @@ impl HostSession {
     /// Input arriving over PRS: the same handling as the agent's, on the stream's thread.
     fn stream_input(&self) -> crate::engine::session::InputSink {
         let pads = self.pads.clone();
-        let mut inp = input::Input::new(input::SendInputEmitter);
-        Box::new(move |m| match m {
+        let mut inp = input::Input::with_rect(input::SendInputEmitter, self.rect.clone());
+        let gate = self.gate.clone();
+        let mut checked = None;
+        let mut pad_results = [None; pad::MAX_CONTROLLERS];
+        Box::new(move |m| {
+            if let Some(g) = &gate {
+                if gate_blocked(g, &mut checked) || !matches!(guest::verdict(&m, g), guest::Verdict::Allow) {
+                    return;
+                }
+            }
+            match m {
             ClientMsg::Pad { id, btn, lt, rt, lx, ly, rx, ry } => {
-                if let Some(p) = pads.lock().unwrap().as_mut() {
-                    let _ = p.pad(id, &pad::PadState { btn, lt, rt, lx, ly, rx, ry });
+                let result = pads.lock().unwrap().as_mut().ok_or("bus_unavailable")
+                    .and_then(|p| p.pad(id, &pad::PadState { btn, lt, rt, lx, ly, rx, ry }));
+                if let Some(last) = pad_results.get_mut(id as usize) {
+                    if *last != Some(result) {
+                        *last = Some(result);
+                        crate::log::line(&format!("stream: gamepad {id}: {}", result.err().unwrap_or("accepted")));
+                    }
                 }
             }
             ClientMsg::PadOff { id } => {
                 if let Some(p) = pads.lock().unwrap().as_mut() {
                     p.off(id);
                 }
+                if let Some(last) = pad_results.get_mut(id as usize) {
+                    *last = None;
+                }
             }
             m => {
                 let _ = inp.handle(&m);
+            }
             }
         })
     }
@@ -144,6 +227,16 @@ impl Session for HostSession {
     fn on_msg(&mut self, m: ClientMsg) -> Option<ServerMsg> {
         let of = m.t();
         let err = |code: &str, msg: &str| Some(ServerMsg::error(code, msg, Some(of)));
+        if let Some(g) = &self.gate {
+            // The agent already filtered this. These never run for a friend, whatever the grant says.
+            if matches!(m, ClientMsg::Power { .. } | ClientMsg::Unlock { .. } | ClientMsg::FsList { .. } | ClientMsg::FsGet { .. }
+                | ClientMsg::Net | ClientMsg::MediaSub { .. } | ClientMsg::MediaCmd { .. } | ClientMsg::ThumbSub { .. }) {
+                return err("forbidden", "This is not allowed for a friend.");
+            }
+            if gate_blocked(g, &mut self.checked) {
+                return None;
+            }
+        }
         match m {
             ClientMsg::MouseMove { .. }
             | ClientMsg::MouseButton { .. }
@@ -177,13 +270,15 @@ impl Session for HostSession {
                 })
             }
             ClientMsg::ThumbSub { on } => {
+                // The owner can keep this screen private: then no device or friend gets a still.
+                let on = on && self.store.lock().unwrap().config().previews;
                 let out = self.out.clone();
                 toggle(&mut self.thumb, on, || thumb::subscribe(out));
                 None
             }
             ClientMsg::Pad { id, btn, lt, rt, lx, ly, rx, ry } => {
                 let mut pads = self.pads.lock().unwrap();
-                let Some(p) = pads.as_mut() else { return err("unsupported", "gamepad driver (ViGEmBus) is not installed") };
+                let Some(p) = pads.as_mut() else { return err("unsupported", "controller driver is not installed") };
                 p.pad(id, &pad::PadState { btn, lt, rt, lx, ly, rx, ry }).err().and_then(|c| err(c, "gamepad error"))
             }
             ClientMsg::PadOff { id } => {
@@ -192,15 +287,35 @@ impl Session for HostSession {
                 }
                 None
             }
-            ClientMsg::StreamStart { w, h, fps, codecs, max_kbps, audio, cands, display } => {
+            ClientMsg::PadKind { kind } => {
+                if let Some(p) = self.pads.lock().unwrap().as_mut() {
+                    p.set_kind(kind);
+                }
+                None
+            }
+            ClientMsg::StreamStart { w, h, fps, codecs, max_kbps, audio, cands, display, chroma } => {
                 self.stream = None; // a restart from this phone replaces its stream
+                // The virtual display exists only while someone streams: added before capture starts.
+                let (virtual_on, size) = {
+                    let store = self.store.lock().unwrap();
+                    (store.config().virtual_display, crate::win::vdd::parse_size(&store.config().virtual_size))
+                };
+                if !virtual_on {
+                    self.screen = None;
+                } else if self.screen.is_none() && crate::win::vdd::available() {
+                    match crate::win::vdd::lease(size) {
+                        Ok(lease) => self.screen = Some(lease),
+                        Err(e) => crate::log::line(&format!("virtual display: {e}")),
+                    }
+                }
                 let cands = cands.iter().filter_map(|c| c.parse().ok()).collect();
                 let st = self.net.lock().unwrap().clone();
                 let public = st.public.filter(|_| st.upnp).and_then(|ip| ip.parse().ok());
                 let (fps, max_kbps) = (if fps == 0 { 60 } else { fps }, if max_kbps == 0 { 20000 } else { max_kbps });
                 let (w,h,fps)=crate::engine::session::quality_limit(&self.store.lock().unwrap().config().max_quality,w,h,fps);
                 let display = if display.is_empty() { self.store.lock().unwrap().config().display.clone() } else { display };
-                let p = Params { w, h, fps, codecs, max_kbps, audio, cands, public, display };
+                let encoder=self.store.lock().unwrap().config().encoder.clone();
+                let p = Params { w, h, fps, codecs, max_kbps, encoder, audio, cands, public, display, gate: self.gate.clone(), rect: self.rect.clone(), chroma444: chroma == "444" };
                 let out = self.out.clone();
                 let notify: crate::engine::session::Notify = Arc::new(move |m| {
                     out.send(m);
@@ -216,11 +331,18 @@ impl Session for HostSession {
             }
             ClientMsg::StreamStop => {
                 self.stream = None;
+                self.screen = None;
                 None
             }
             ClientMsg::StreamDisplay { id } => {
                 if let Some(s) = &self.stream {
                     s.switch_display(id);
+                }
+                None
+            }
+            ClientMsg::StreamSize { w, h } => {
+                if let Some(s) = &self.stream {
+                    s.resize(w, h);
                 }
                 None
             }
@@ -231,9 +353,25 @@ impl Session for HostSession {
                     // the phone relays: relay too, so both ends talk relay-to-relay (carrier NATs)
                     let (sh, store, out) = (s.shared(), self.store.clone(), self.out.clone());
                     std::thread::spawn(move || {
-                        let Some((server, user, pass)) = crate::remote::turn_server(&store) else { return };
-                        if let Some(r) = sh.start_turn(server, user, pass) {
-                            out.send(ServerMsg::StreamCand { c: r.to_string() });
+                        // Each step is logged: when the device's relay gets no answer, this says why.
+                        let Some(server) = crate::remote::turn_server(&store) else {
+                            crate::log::line("stream: no relay credentials for this PC");
+                            return;
+                        };
+                        let mut relayed = sh.start_turn(server.addr, server.user.clone(), server.pass.clone());
+                        if relayed.is_none() {
+                            // Offices often block UDP to the relay but leave TLS on 443 open.
+                            crate::log::line(&format!("stream: no relay allocation from {} over UDP; trying TLS", server.addr));
+                            if let Some((host, port)) = server.tls.clone() {
+                                relayed = sh.start_turn_tls(host, port, server.user, server.pass);
+                            }
+                        }
+                        match relayed {
+                            Some(r) => {
+                                crate::log::line(&format!("stream: relayed at {r}, sent to the device"));
+                                out.send(ServerMsg::StreamCand { c: r.to_string() });
+                            }
+                            None => crate::log::line("stream: no relay allocation over UDP or TLS"),
                         }
                     });
                 }
@@ -286,10 +424,11 @@ impl Session for HostSession {
                     return Some(ServerMsg::FileError { id, code: "denied".into() });
                 };
                 let out = self.out.clone();
+                let alive = self.sending.start(&id);
                 tokio::task::spawn_blocking(move || {
                     let Some(key) = files::parse_uuid(&id) else { return };
-                    match files::stream(&path, &key, offset, &mut |f| out.send_bin_blocking(f)) {
-                        Ok(sha256) => out.send(ServerMsg::FileEnd { id, sha256 }),
+                    match files::stream(&path, &key, offset, &mut |f| alive.load(std::sync::atomic::Ordering::Acquire) && out.send_bin_blocking(f)) {
+                        Ok(sha256) => out.send_after_bin_blocking(ServerMsg::FileEnd { id, sha256 }),
                         Err(_) => out.send(ServerMsg::FileError { id, code: "denied".into() }),
                     };
                 });
@@ -300,6 +439,7 @@ impl Session for HostSession {
                 None
             }
             ClientMsg::FileCancel { id } => {
+                self.sending.cancel(&id);
                 self.incoming.cancel(&id);
                 self.outgoing.lock().unwrap().remove(&id);
                 None
@@ -313,13 +453,14 @@ impl Session for HostSession {
                     Err(e) => err("denied", &e.to_string()),
                 }
             }
-            ClientMsg::FsGet { path } => {
+            ClientMsg::FsGet { path, batch } => {
                 if !self.store.lock().unwrap().config().allow_files {
                     return err("unsupported", "file transfer is off on this PC");
                 }
                 let (outgoing, out) = (self.outgoing.clone(), self.out.clone());
                 tokio::task::spawn_blocking(move || match files::offer_tree(&outgoing, std::path::Path::new(&path)) {
-                    Ok(offers) => offers.into_iter().for_each(|m| {
+                    Ok(offers) => offers.into_iter().for_each(|mut m| {
+                        if let ServerMsg::FileOffer { batch: tag, .. } = &mut m { *tag = batch; }
                         out.send(m);
                     }),
                     Err(e) => {

@@ -1,6 +1,16 @@
 //! Platform-independent STUN discovery and TURN relay, shared by hosts and clients.
+pub mod link;
+pub mod natpmp;
+pub mod reach;
 pub mod stun;
 pub mod turn;
+#[cfg(feature = "tls")]
+pub mod turn_tls;
+pub mod upnp;
+pub mod wlan;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+pub mod relay_auth;
 fn random<const N: usize>() -> [u8; N] {
     use ring::rand::SecureRandom;
     let mut out = [0; N];

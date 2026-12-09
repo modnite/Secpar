@@ -1,0 +1,462 @@
+//! REPORT-driven adaptive bitrate and FEC (docs/stream-protocol.md, "Adaptive bitrate").
+
+use std::time::Duration;
+
+pub const FLOOR_KBPS: u32 = 2000;
+/// Resolution notches the stream steps down through at the floor.
+pub const NOTCHES: [u32; 4] = [1080, 900, 720, 540];
+
+const CUT_EVERY: Duration = Duration::from_millis(300);
+const RAISE_AFTER: Duration = Duration::from_secs(1);
+/// Streams start here (or at maxKbps if lower) and climb while the link is clean: starting at
+/// the cap floods slower paths (a relayed 4G link) before the first REPORT can react.
+pub const START_KBPS: u32 = 12_000;
+/// Below this, loss alone doesn't cut the bitrate: on lossy radio paths loss stays the same
+/// whatever the rate (it isn't congestion), so FEC answers it. Queueing (RTT) still cuts.
+pub const LOSS_CUT_ABOVE: u32 = 6_000;
+/// Every size change reopens the encoder with a key frame, a visible pulse: a notch down only
+/// after this long queueing at the floor, and back up only after a long clean stretch, so one
+/// Wi-Fi hiccup doesn't cost six restarts.
+const STEP_DOWN_AFTER: Duration = Duration::from_secs(6);
+/// A notch back up once the link has been clean this long with room above the floor.
+const STEP_UP_AFTER: Duration = Duration::from_secs(30);
+
+/// Full colour (4:4:4) is sent as a frame twice the picture's height, so it needs about twice the
+/// bits for the same sharpness. Below about 0.07 bits per encoded pixel a 4:2:0 picture looks much
+/// better than a soupy 4:4:4 one (1080p at 60 fps: about 17 Mbps).
+pub fn full_colour_fits(kbps: u32, (w, h): (u32, u32), fps: u32) -> bool {
+    kbps as u64 * 1000 * 100 >= w as u64 * h as u64 * 2 * fps.max(1) as u64 * 7
+}
+/// Extra delay of video frames (ms above the smallest seen recently, measured by the client from
+/// capture to first packet) that means a queue is filling: two reports in a row cut the bitrate
+/// before the queue overflows into loss or a long delay.
+pub const QUEUE_LINE_MS: u16 = 25;
+
+/// The host's own part of the delay the client measures (capture to first packet): encoding and
+/// waiting to send, above its smallest of the last 5-10 s. It comes off the client's queueing
+/// figure, so a slow encoder isn't taken for a full network queue: a lower bitrate doesn't make
+/// it faster, and only blurs the picture.
+#[derive(Default)]
+pub struct HostDelay {
+    base: [Option<u64>; 2],
+    bucket_at: u64,
+    sum: u64,
+    n: u64,
+}
+
+impl HostDelay {
+    /// One frame: captured and sent at these host-clock times (µs).
+    pub fn add(&mut self, capture_us: u64, sent_us: u64) {
+        if capture_us == 0 || sent_us < capture_us {
+            return;
+        }
+        let delay = sent_us - capture_us;
+        if sent_us.saturating_sub(self.bucket_at) >= 5_000_000 {
+            self.base = [self.base[1], None];
+            self.bucket_at = sent_us;
+        }
+        self.base[1] = Some(self.base[1].map_or(delay, |b| b.min(delay)));
+        let base = self.base.iter().flatten().copied().min().unwrap_or(delay);
+        self.sum += delay - base;
+        self.n += 1;
+    }
+
+    /// The average since the last call, ms (0 without frames).
+    pub fn take_ms(&mut self) -> u16 {
+        let ms = if self.n == 0 { 0 } else { self.sum / self.n / 1000 };
+        (self.sum, self.n) = (0, 0);
+        ms.min(u16::MAX as u64) as u16
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub kbps: u32,
+    pub fec: u8,
+    /// How many resolution notches below the requested size.
+    pub notch: u8,
+}
+
+pub struct Bitrate {
+    t: Target,
+    max: u32,
+    max_notch: u8,
+    /// Loss of the last three reports (100 ms each), newest last.
+    loss: Vec<u16>,
+    min_rtt: u16,
+    /// Smoothed RTT (EWMA, 1/8 per report), ms.
+    srtt: f64,
+    /// Consecutive reports with the smoothed RTT above the congestion line.
+    high_rtt: u8,
+    /// Consecutive reports with the client's frame queueing delay above [`QUEUE_LINE_MS`].
+    high_queue: u8,
+    /// The client measures queueing (a report showed some): congestion is judged by that alone. A
+    /// relayed path's round trip swings by 70 ms with no queue at all, and judging by it cut a clean
+    /// 200 ms path to the floor and two sizes down.
+    measures_queue: bool,
+    last_cut: Option<Duration>,
+    good_since: Option<Duration>,
+    floor_since: Option<Duration>,
+    clean_since: Option<Duration>,
+}
+
+impl Bitrate {
+    /// `max_notch`: how many notches below the start height exist (see [notch_size]).
+    pub fn new(max_kbps: u32, max_notch: u8) -> Self {
+        let max = max_kbps.max(500);
+        Bitrate {
+            t: Target { kbps: max.min(START_KBPS), fec: 15, notch: 0 },
+            max,
+            max_notch,
+            loss: Vec::new(),
+            min_rtt: u16::MAX,
+            srtt: 0.0,
+            high_rtt: 0,
+            high_queue: 0,
+            measures_queue: false,
+            last_cut: None,
+            good_since: None,
+            floor_since: None,
+            clean_since: None,
+        }
+    }
+
+    pub fn target(&self) -> Target {
+        self.t
+    }
+
+    fn floor(&self) -> u32 {
+        FLOOR_KBPS.min(self.max)
+    }
+
+    /// Feeds one REPORT (`now` is any monotonic time); returns the new target when it changed.
+    pub fn on_report(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16) -> Option<Target> {
+        self.on_report_queue(now, loss_permille, rtt_ms, 0)
+    }
+
+    /// [`Bitrate::on_report`] with the client's frame queueing delay (ms; 0 from clients that
+    /// don't measure it).
+    pub fn on_report_queue(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16) -> Option<Target> {
+        self.on_report_net(now, loss_permille, rtt_ms, queue_ms, 0)
+    }
+
+    /// [`Bitrate::on_report_queue`] with the host's own share of that delay ([`HostDelay`]) taken
+    /// off the client's figure.
+    pub fn on_report_net(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16, host_ms: u16) -> Option<Target> {
+        self.measures_queue |= queue_ms > 0;
+        let queue_ms = queue_ms.saturating_sub(host_ms);
+        let before = self.t;
+        self.high_queue = if queue_ms >= QUEUE_LINE_MS { self.high_queue.saturating_add(1) } else { 0 };
+        if rtt_ms > 0 {
+            self.min_rtt = self.min_rtt.min(rtt_ms);
+            self.srtt = if self.srtt == 0.0 { rtt_ms as f64 } else { self.srtt + (rtt_ms as f64 - self.srtt) / 8.0 };
+        }
+        self.loss.push(loss_permille);
+        if self.loss.len() > 3 {
+            self.loss.remove(0);
+        }
+        let avg_loss = self.loss.iter().map(|&l| l as u32).sum::<u32>() / self.loss.len() as u32;
+        // Queueing, not jitter: the smoothed RTT stays above the line for 300 ms. The line scales with
+        // the path (a 50 ms relay path jitters more than a 3 ms LAN).
+        let line = self.min_rtt as f64 + 30f64.max(self.min_rtt as f64 / 2.0);
+        self.high_rtt = if self.min_rtt != u16::MAX && self.srtt > line { self.high_rtt.saturating_add(1) } else { 0 };
+        let congested = (self.high_rtt >= 3 && !self.measures_queue) || self.high_queue >= 2;
+        let can_cut = self.last_cut.is_none_or(|t| now.saturating_sub(t) >= CUT_EVERY);
+
+        if self.loss.len() == 3 && avg_loss > 20 && can_cut {
+            let fec = if avg_loss > 100 { 50 } else { 25 };
+            if congested || self.t.kbps > LOSS_CUT_ABOVE {
+                let floor = if congested { self.floor() } else { LOSS_CUT_ABOVE.min(self.max) };
+                self.cut(now, 0.75);
+                self.t.kbps = self.t.kbps.max(floor);
+            } else {
+                self.loss.clear(); // judged: random loss, answered with FEC
+            }
+            self.t.fec = self.t.fec.max(fec);
+        } else if congested && can_cut {
+            self.cut(now, 0.85);
+        } else if loss_permille < 5 && !congested && queue_ms < QUEUE_LINE_MS {
+            let since = *self.good_since.get_or_insert(now);
+            if now.saturating_sub(since) >= RAISE_AFTER {
+                self.t.kbps = ((self.t.kbps as f64 * 1.10) as u32).min(self.max);
+                self.t.fec = self.t.fec.saturating_sub(5).max(5);
+                self.good_since = Some(now);
+            }
+        } else {
+            self.good_since = None;
+        }
+
+        let clean = loss_permille < 5 && !congested;
+        if self.t.kbps <= self.floor() && congested {
+            // still queueing at the floor: fewer pixels is the only lever left
+            let since = *self.floor_since.get_or_insert(now);
+            if now.saturating_sub(since) >= STEP_DOWN_AFTER && self.t.notch < self.max_notch {
+                self.t.notch += 1;
+                self.floor_since = Some(now);
+            }
+        } else if self.t.kbps > self.floor() {
+            self.floor_since = None;
+            // recovered: clean for a while with at least 3x the floor -> a notch back up
+            if loss_permille < 5 && !congested {
+                let since = *self.clean_since.get_or_insert(now);
+                if self.t.notch > 0 && self.t.kbps >= 3 * self.floor() && now.saturating_sub(since) >= STEP_UP_AFTER {
+                    self.t.notch -= 1;
+                    self.clean_since = Some(now);
+                }
+            } else {
+                self.clean_since = None;
+            }
+        }
+        (self.t != before).then_some(self.t)
+    }
+
+    fn cut(&mut self, now: Duration, by: f64) {
+        self.t.kbps = ((self.t.kbps as f64 * by) as u32).max(self.floor());
+        self.last_cut = Some(now);
+        self.good_since = None;
+        self.loss.clear();
+    }
+}
+
+/// Notches strictly below the start height.
+pub fn notches_below(h: u32) -> Vec<u32> {
+    NOTCHES.into_iter().filter(|&n| n < h).collect()
+}
+
+/// Stream size at `notch` for a stream that started at `w`×`h` (even dimensions, same aspect).
+pub fn notch_size(w: u32, h: u32, notch: u8) -> (u32, u32) {
+    match notch.checked_sub(1).and_then(|i| notches_below(h).get(i as usize).copied()) {
+        None => (w, h),
+        Some(nh) => (((w as u64 * nh as u64 / h as u64) as u32) & !1, nh),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(v: u64) -> Duration {
+        Duration::from_millis(v)
+    }
+
+    #[test]
+    fn starts_below_the_cap() {
+        assert_eq!(Bitrate::new(50000, 3).target().kbps, START_KBPS);
+        assert_eq!(Bitrate::new(8000, 3).target().kbps, 8000);
+    }
+
+    #[test]
+    fn loss_over_300ms_cuts_by_quarter_and_raises_fec() {
+        let mut b = Bitrate::new(START_KBPS, 3);
+        assert_eq!(b.on_report(ms(100), 30, 10), None, "one report is not 300 ms");
+        assert_eq!(b.on_report(ms(200), 30, 10), None);
+        assert_eq!(b.on_report(ms(300), 30, 10), Some(Target { kbps: 9000, fec: 25, notch: 0 }));
+        // the window restarts after a cut
+        assert_eq!(b.on_report(ms(400), 30, 10), None);
+    }
+
+    #[test]
+    fn stable_for_1s_raises_by_10_percent_up_to_max() {
+        let mut b = Bitrate::new(20000, 3);
+        for i in 1..=3 {
+            b.on_report(ms(i * 100), 30, 10);
+        }
+        assert_eq!(b.target().kbps, 9000);
+        let mut t = 400;
+        while b.target().kbps == 9000 {
+            b.on_report(ms(t), 0, 10);
+            t += 100;
+        }
+        assert_eq!(b.target(), Target { kbps: 9900, fec: 20, notch: 0 });
+        assert!(t - 400 >= 1000, "raised after {} ms", t - 400);
+        for _ in 0..1000 {
+            b.on_report(ms(t), 0, 10);
+            t += 100;
+        }
+        assert_eq!(b.target().kbps, 20000, "never above maxKbps");
+        assert_eq!(b.target().fec, 5);
+    }
+
+    #[test]
+    fn sustained_rtt_rise_is_congestion() {
+        let mut b = Bitrate::new(20000, 3);
+        b.on_report(ms(100), 0, 10);
+        let mut t = 100;
+        let mut cut_at = None;
+        while cut_at.is_none() && t < 3000 {
+            t += 100;
+            if b.on_report(ms(t), 0, 200).is_some() {
+                cut_at = Some(t);
+            }
+        }
+        assert_eq!(b.target().kbps, 10200);
+        assert!(cut_at.unwrap() >= 400, "needs the smoothed RTT high for 300 ms");
+    }
+
+    #[test]
+    fn frame_queueing_cuts_before_rtt_or_loss_do() {
+        let mut b = Bitrate::new(20000, 3);
+        let mut t = 0;
+        for _ in 0..30 {
+            t += 100;
+            b.on_report_queue(ms(t), 0, 10, 2);
+        }
+        let start = b.target().kbps;
+        assert_eq!(b.on_report_queue(ms(t + 100), 0, 10, 40), None, "one report is a spike");
+        let cut = b.on_report_queue(ms(t + 200), 0, 10, 40).expect("two reports of queueing cut");
+        assert!(cut.kbps < start && cut.kbps >= start * 8 / 10, "{} from {start}", cut.kbps);
+        assert_eq!(b.on_report_queue(ms(t + 300), 0, 10, 40), None, "cuts are spaced");
+        // single spikes between clean reports never cut; they only hold the rate where it is
+        let mut c = Bitrate::new(20000, 3);
+        for i in 1..=40u64 {
+            c.on_report_queue(ms(i * 100), 0, 10, if i % 2 == 0 { 40 } else { 3 });
+        }
+        assert_eq!(c.target().kbps, START_KBPS);
+    }
+
+    #[test]
+    fn a_swinging_relay_round_trip_without_queueing_is_not_congestion() {
+        // 150-220 ms through a relay, the client's queueing a few ms: the rate keeps rising.
+        let mut b = Bitrate::new(20000, 3);
+        for i in 1..=100u64 {
+            let rtt = if i % 10 < 5 { 150 } else { 220 };
+            b.on_report_queue(ms(i * 100), 0, rtt, 1 + (i % 3) as u16 * 4);
+        }
+        assert_eq!(b.target().notch, 0);
+        assert!(b.target().kbps > START_KBPS, "{}", b.target().kbps);
+        // A real queue on that path still cuts.
+        let before = b.target().kbps;
+        b.on_report_queue(ms(10_100), 0, 220, 60);
+        b.on_report_queue(ms(10_200), 0, 220, 60);
+        assert!(b.target().kbps < before);
+    }
+
+    #[test]
+    fn a_slow_encoder_is_not_a_network_queue() {
+        // The client sees 35 ms of extra delay, 33 of them spent encoding on the host.
+        let mut b = Bitrate::new(20000, 3);
+        for i in 1..=50u64 {
+            b.on_report_net(ms(i * 100), 0, 120, 35, 33);
+        }
+        assert_eq!(b.target().notch, 0);
+        assert!(b.target().kbps >= START_KBPS, "{}", b.target().kbps);
+        // A queue on the path itself still cuts.
+        let before = b.target().kbps;
+        b.on_report_net(ms(5100), 0, 120, 70, 10);
+        b.on_report_net(ms(5200), 0, 120, 70, 10);
+        assert!(b.target().kbps < before);
+        // The host's share is measured against its own usual delay.
+        let mut d = HostDelay::default();
+        for i in 0..10u64 {
+            d.add(i * 16_000, i * 16_000 + 12_000);
+        }
+        d.add(200_000, 245_000);
+        assert_eq!(d.take_ms(), 3, "one frame 33 ms late among eleven");
+        assert_eq!(d.take_ms(), 0);
+    }
+
+    #[test]
+    fn mobile_jitter_is_not_congestion() {
+        // a 50 ms relay path with spikes to 110 ms every few reports
+        let mut b = Bitrate::new(20000, 3);
+        for i in 1..=200u64 {
+            let rtt = if i % 4 == 0 { 110 } else { 50 };
+            b.on_report(ms(i * 100), 0, rtt);
+        }
+        assert_eq!(b.target().kbps, 20000, "climbs to the cap despite the spikes");
+        assert_eq!(b.target().notch, 0);
+    }
+
+    #[test]
+    fn clean_at_the_floor_climbs_instead_of_stepping_down() {
+        let mut b = Bitrate::new(START_KBPS, 3);
+        b.on_report(ms(100), 0, 10);
+        let mut t = 100;
+        while b.target().kbps > FLOOR_KBPS {
+            t += 100;
+            b.on_report(ms(t), 100, 300);
+        }
+        // queueing gone: the smoothed RTT needs a few reports to settle back
+        for _ in 0..30 {
+            t += 100;
+            b.on_report(ms(t), 0, 10);
+        }
+        for _ in 0..50 {
+            t += 100;
+            b.on_report(ms(t), 0, 10);
+        }
+        assert_eq!(b.target().notch, 0);
+        assert!(b.target().kbps > FLOOR_KBPS);
+        assert!(full_colour_fits(18_000, (1920, 1080), 60) && !full_colour_fits(10_000, (1920, 1080), 60));
+    }
+
+    #[test]
+    fn resolution_steps_back_up_after_recovery() {
+        let mut b = Bitrate::new(20000, 3);
+        b.on_report(ms(100), 0, 10);
+        let mut t = 100;
+        while b.target().notch == 0 {
+            t += 100;
+            b.on_report(ms(t), 100, 300);
+        }
+        assert_eq!(b.target().notch, 1);
+        let (clean, mut steps) = (t, 0);
+        while b.target().notch > 0 && steps < 2000 {
+            t += 100;
+            steps += 1;
+            b.on_report(ms(t), 0, 10);
+        }
+        assert_eq!(b.target().notch, 0, "back to full size once clean");
+        assert!(t - clean >= 30_000, "not before half a minute clean: {}", t - clean);
+    }
+
+    #[test]
+    fn queueing_at_the_floor_steps_down_after_6s() {
+        let mut b = Bitrate::new(4000, 3);
+        b.on_report(ms(100), 0, 10);
+        let mut t = 100;
+        while b.target().kbps > FLOOR_KBPS {
+            t += 100;
+            b.on_report(ms(t), 100, 300);
+        }
+        let at_floor = t;
+        while b.target().notch == 0 {
+            t += 100;
+            b.on_report(ms(t), 100, 300);
+        }
+        assert_eq!(t - at_floor, 6000);
+        assert_eq!(b.target().kbps, FLOOR_KBPS);
+        for _ in 0..200 {
+            t += 100;
+            b.on_report(ms(t), 100, 300);
+        }
+        assert_eq!(b.target().notch, 3, "stops at the last notch");
+    }
+
+    #[test]
+    fn random_loss_raises_fec_and_keeps_the_picture() {
+        // 10% loss on a radio path, no queueing: cut to the loss-insensitive rate, then hold with FEC
+        let mut b = Bitrate::new(START_KBPS, 3);
+        for i in 1..=300u64 {
+            b.on_report(ms(i * 100), 100, 30);
+        }
+        assert_eq!(b.target().kbps, LOSS_CUT_ABOVE);
+        assert_eq!(b.target().fec, 25);
+        assert_eq!(b.target().notch, 0);
+        for i in 301..=400u64 {
+            b.on_report(ms(i * 100), 200, 30);
+        }
+        assert_eq!(b.target().fec, 50);
+        assert_eq!(b.target().notch, 0);
+    }
+
+    #[test]
+    fn notch_sizes() {
+        assert_eq!(notch_size(1920, 1080, 0), (1920, 1080));
+        assert_eq!(notch_size(1920, 1080, 1), (1600, 900));
+        assert_eq!(notch_size(1920, 1080, 3), (960, 540));
+        assert_eq!(notch_size(2560, 1440, 1), (1920, 1080));
+        assert_eq!(notch_size(1280, 720, 1), (960, 540));
+        assert_eq!(notches_below(720).len(), 1);
+    }
+}

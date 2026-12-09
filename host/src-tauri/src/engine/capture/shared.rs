@@ -8,12 +8,25 @@ use std::{
         Condvar, Mutex, OnceLock, Weak,
     },
     thread::JoinHandle,
+    time::Instant,
 };
 
 type Registry = Mutex<HashMap<String, Weak<Source>>>;
 fn registry() -> &'static Registry {
     static SOURCES: OnceLock<Registry> = OnceLock::new();
     SOURCES.get_or_init(Default::default)
+}
+
+/// Keep outstanding leases and, during short pauses, one spare for resumed motion.
+fn trim_capture_buffers(buffers: &mut Vec<Arc<FrameTexture>>, keep_spare: bool) {
+    let mut spare = !keep_spare;
+    buffers.retain(|buffer| {
+        if Arc::strong_count(buffer) != 1 {
+            true
+        } else {
+            !std::mem::replace(&mut spare, true)
+        }
+    });
 }
 
 #[derive(Default)]
@@ -23,6 +36,7 @@ struct Latest {
     shape_version: u64,
     epoch: u64,
     size: (u32, u32),
+    refresh: Option<(u32,u32)>,
     texture: Option<Arc<FrameTexture>>,
     capture_us: u64,
     pointer: Option<Pointer>,
@@ -56,7 +70,7 @@ pub struct SharedCapture {
 impl SharedCapture {
     pub fn open(display: &str) -> Option<Self> {
         let mut sources = registry().lock().unwrap();
-        let (dev, ctx, output, luid) = device(display)?;
+        let (adapter, output, luid) = adapter_for_display(display)?;
         let display = describe(&output)?;
         if let Some(source) = sources
             .get(&display.id)
@@ -66,6 +80,8 @@ impl SharedCapture {
             source.subscribers.fetch_add(1, Ordering::Relaxed);
             return Some(Self::subscribe(source));
         }
+        let output = output.cast::<IDXGIOutput1>().ok()?;
+        let (dev, ctx) = device_on(&adapter)?;
         // Every client and MF encoder shares this same protected D3D device.
         let protected: ID3D11Multithread = dev.cast().ok()?;
         unsafe {
@@ -99,12 +115,14 @@ impl SharedCapture {
             {
                 let mut latest = source.latest.lock().unwrap();
                 latest.size = size;
+                latest.refresh = first.refresh_rate();
                 latest.epoch = 1;
             }
             let (dev, ctx) = (source.dev.clone(), source.ctx.clone());
             drop(source);
             let mut capture = Capture::new(Some(first), move || Dxgi::open(&dev, &ctx, &output));
             let mut buffers: Vec<Arc<FrameTexture>> = Vec::new();
+            let mut last_image = Instant::now();
             #[cfg(test)]
             let acquire_wait = Duration::from_millis(std::env::var("SECPAR_TEST_DXGI_WAIT_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0));
             #[cfg(not(test))]
@@ -116,6 +134,13 @@ impl SharedCapture {
                 }
                 if let Some(dup) = capture.dup.as_mut() {
                     dup.copy = None;
+                    if buffers.len() > 1 {
+                        let still_for = last_image.elapsed();
+                        let keep_spare = still_for < Duration::from_secs(2);
+                        if still_for >= Duration::from_millis(500) && (!keep_spare || buffers.len() > 2) {
+                            trim_capture_buffers(&mut buffers, keep_spare);
+                        }
+                    }
                     dup.copy = buffers
                         .iter()
                         .find(|buffer| Arc::strong_count(buffer) == 1)
@@ -138,6 +163,7 @@ impl SharedCapture {
                     if reinit {
                         latest.epoch += 1;
                         latest.size = capture.size().unwrap_or(latest.size);
+                        latest.refresh = capture.refresh_rate();
                         latest.texture = None;
                         // Old-dimension buffers cannot be recycled into a new
                         // duplication. Outstanding viewer leases remain valid.
@@ -145,11 +171,13 @@ impl SharedCapture {
                     }
                     if let Some(frame) = frame {
                         if let Some(texture) = frame.tex {
+                            last_image = Instant::now();
                             if !buffers.iter().any(|buffer| Arc::ptr_eq(buffer, &texture)) {
                                 buffers.push(texture.clone());
                             }
                             latest.texture = Some(texture);
                             latest.capture_us = frame.capture_us;
+                            secpar_stream::timing::mark(secpar_stream::timing::Stage::Capture);
                             latest.image += 1;
                         }
                         if frame.pointer.is_some() {
@@ -199,6 +227,7 @@ impl SharedCapture {
             self.source.display.clone(),
         )
     }
+    pub fn refresh_rate(&self) -> Option<(u32,u32)> { self.source.latest.lock().unwrap().refresh }
     pub fn size(&self) -> Option<(u32, u32)> {
         Some(self.source.latest.lock().unwrap().size)
     }

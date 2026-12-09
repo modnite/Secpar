@@ -13,9 +13,20 @@ struct Device {
     connected: bool,
 }
 #[derive(Clone, Default, Deserialize)]
+struct FriendRow {
+    id: String,
+    handle: String,
+    connect: String,
+    keyboard: bool,
+    mouse: bool,
+}
+#[derive(Clone, Default, Deserialize)]
 struct State {
     name: String,
     devices: Vec<Device>,
+    /// Friends with a running session. Not paired devices.
+    #[serde(default)]
+    friends: Vec<Device>,
     locked: bool,
 }
 enum Command {
@@ -23,19 +34,32 @@ enum Command {
     Pair,
     Patch(Value),
     Revoke(String),
+    Disconnect(String),
+    Friend { id: String, keyboard: Option<bool>, mouse: Option<bool>, connect: Option<&'static str> },
+    /// Linux: the udev rule and modules for virtual controllers, after the system password prompt.
+    SetupControllers,
+    /// Linux: Wake on LAN for the network cards, after the system password prompt.
+    SetupWake,
 }
 enum Event {
+    Refresh(Result<(State, Value), String>),
     State(Result<(State, Value), String>),
+    Friends(Result<Vec<FriendRow>, String>),
     Pair(Result<String, String>),
     Error(String),
+    /// Wake on LAN was set up (Linux); whether it is on now.
+    Wake(bool),
 }
 pub struct Panel {
     tx: mpsc::Sender<Command>,
     events: mpsc::Receiver<Event>,
     state: Option<State>,
     settings: Value,
+    /// Every friend of the account and what each may do. Empty when the host is not linked.
+    friend_rows: Vec<FriendRow>,
     error: String,
     busy: bool,
+    refreshing: bool,
     pairing: bool,
     settings_open: bool,
     account_open: bool,
@@ -43,8 +67,11 @@ pub struct Panel {
     expires: Instant,
     qr: Option<qrcode::QrCode>,
     revoke: Option<Device>,
+    paired_open: bool,
     last_refresh: Instant,
     sample: bool,
+    /// Linux: Wake on LAN is set up here. Checked once when the settings show, and after setup.
+    wake_ready: Option<bool>,
 }
 impl Panel {
     pub fn new(ctx: egui::Context) -> Self {
@@ -61,7 +88,7 @@ impl Panel {
                 runtime.block_on(async move {
                     while let Some(command) = commands.recv().await {
                         let event = match command {
-                            Command::Refresh => Event::State(snapshot().await),
+                            Command::Refresh => Event::Refresh(snapshot().await),
                             Command::Pair => Event::Pair(
                                 local_host::call("new_qr", Value::Null).await.and_then(|v| {
                                     let link = v["link"]
@@ -87,6 +114,25 @@ impl Panel {
                                     Err(e) => Event::Error(e),
                                 }
                             }
+                            Command::Friend { id, keyboard, mouse, connect } => Event::Friends(
+                                local_host::call("host_friend_set", json!({"id":id,"keyboard":keyboard,"mouse":mouse,"connect":connect}))
+                                    .await
+                                    .and_then(|v| serde_json::from_value(v).map_err(|_| "Invalid friends response".to_string())),
+                            ),
+                            Command::SetupControllers => match tokio::task::spawn_blocking(setup_controllers).await.unwrap_or_else(|_| Err("Controller setup stopped".into())) {
+                                Ok(()) => Event::State(snapshot().await),
+                                Err(e) => Event::Error(e),
+                            },
+                            Command::SetupWake => match tokio::task::spawn_blocking(|| setup_wake().map(|()| wake_ready())).await.unwrap_or_else(|_| Err("Wake on LAN setup stopped".into())) {
+                                Ok(ready) => Event::Wake(ready),
+                                Err(e) => Event::Error(e),
+                            },
+                            Command::Disconnect(id) => {
+                                match local_host::call("disconnect_friend", json!({"id":id})).await {
+                                    Ok(_) => Event::State(snapshot().await),
+                                    Err(e) => Event::Error(e),
+                                }
+                            }
                         };
                         if events.send(event).await.is_err() {
                             break;
@@ -105,16 +151,25 @@ impl Panel {
             events: rx,
             state: sample.then(|| State {
                 name: "Studio PC".into(),
-                devices: vec![Device {
-                    id: "sample".into(),
-                    name: "Android phone".into(),
-                    connected: false,
-                }],
+                devices: vec![
+                    Device { id: "sample".into(), name: "Pixel 8".into(), connected: true },
+                    Device { id: "laptop".into(), name: "Laptop".into(), connected: false },
+                ],
+                friends: Vec::new(),
                 locked: false,
             }),
-            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","allow_files":true,"allow_clip":true,"anywhere":false},"displays":[]}),
+            friend_rows: if sample {
+                vec![
+                    FriendRow { id: "a".into(), handle: "Jamie".into(), connect: "always".into(), keyboard: true, mouse: true },
+                    FriendRow { id: "b".into(), handle: "Riley".into(), connect: "ask".into(), keyboard: true, mouse: false },
+                ]
+            } else {
+                Vec::new()
+            },
+            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_clip":true,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080"},"vdd":true,"displays":[],"encoders":[{"id":"nvenc","name":"NVIDIA NVENC","available":true},{"id":"ffmpeg-nvenc","name":"NVIDIA NVENC (FFmpeg)","available":true},{"id":"ffmpeg-amf","name":"AMD AMF","available":false,"reason":"Not available on this GPU"},{"id":"ffmpeg-qsv","name":"Intel Quick Sync","available":false,"reason":"Not available on this GPU"}],"pad":{"ok":true,"text":"Gamepad ready"}}),
             error: String::new(),
             busy: false,
+            refreshing: false,
             pairing: sample
                 && std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("pair")),
             settings_open: sample
@@ -124,36 +179,29 @@ impl Panel {
             expires: Instant::now(),
             qr: None,
             revoke: None,
+            paired_open: sample && std::env::var_os("SECPAR_REVIEW_PAIRED_OPEN").is_some(),
             last_refresh: Instant::now() - Duration::from_secs(10),
             sample,
+            wake_ready: None,
         }
     }
-    fn send(&mut self, command: Command) {
-        if self.sample {
-            return;
-        }
-        if self.tx.try_send(command).is_ok() {
-            self.busy = true;
-        }
-    }
-    pub fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        account: &mut crate::account::Panel,
-    ) {
+    /// Takes in the host's answers and refreshes its state every few seconds.
+    fn pump(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
-            self.busy = false;
+            let refresh=matches!(&event,Event::Refresh(_));
+            if refresh {self.refreshing=false;} else {self.busy=false;}
             match event {
-                Event::State(Ok((state, config))) => {
+                Event::State(Ok((state, config))) | Event::Refresh(Ok((state, config))) => {
                     self.state = Some(state);
+                    self.friend_rows = config["friend_rows"].as_array().map(|rows| rows.iter().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect()).unwrap_or_default();
                     self.settings = config;
                     self.error.clear();
                 }
-                Event::State(Err(e)) => {
-                    self.state = None;
+                Event::State(Err(e)) | Event::Refresh(Err(e)) => {
                     self.error = e;
                 }
+                Event::Friends(Ok(rows)) => self.friend_rows = rows,
+                Event::Friends(Err(e)) => self.error = e,
                 Event::Pair(Ok(link)) => {
                     match qrcode::QrCode::with_error_correction_level(
                         link.as_bytes(),
@@ -169,16 +217,93 @@ impl Panel {
                     }
                 }
                 Event::Pair(Err(e)) | Event::Error(e) => self.error = e,
+                Event::Wake(ready) => self.wake_ready = Some(ready),
             }
         }
-        if !self.busy && self.last_refresh.elapsed() > Duration::from_secs(5) {
+        if !self.busy && !self.refreshing && self.last_refresh.elapsed() > Duration::from_secs(5) {
             self.last_refresh = Instant::now();
             self.send(Command::Refresh);
         }
         ctx.request_repaint_after(Duration::from_secs(1));
-        ui.heading("Hosting");
+    }
+    pub fn open_settings(&mut self) {self.settings_open=true;}
+    /// Keeps the host's state fresh while the window is hidden, for the tray.
+    pub fn tick(&mut self, ctx: &egui::Context) {self.pump(ctx);}
+    /// Who is connected to this computer now: (id, label). Friends by username; the owner's own
+    /// devices by the owner's username and the device.
+    pub fn viewers(&self, owner: Option<&str>) -> Vec<(String, String)> {
+        let Some(state) = &self.state else { return Vec::new() };
+        state.friends.iter().map(|f| (f.id.clone(), format!("{} (friend)", f.name)))
+            .chain(state.devices.iter().filter(|d| d.connected).map(|d| (d.id.clone(), match owner {
+                Some(owner) => format!("{owner} on {}", d.name),
+                None => d.name.clone(),
+            })))
+            .collect()
+    }
+    /// Ends that friend's or device's session on this computer.
+    pub fn disconnect(&mut self, id: String) {self.send(Command::Disconnect(id));}
+    fn send(&mut self, command: Command) {
+        if self.sample {
+            return;
+        }
+        let refresh=matches!(&command,Command::Refresh);
+        if self.tx.try_send(command).is_ok() {
+            if refresh {self.refreshing=true;} else {self.busy=true;}
+        }
+    }
+    /// Settings content shares the parent's scroll area and has no back navigation.
+    pub fn inline_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, account: &mut crate::account::Panel) {
+        self.ui_inner(ui, ctx, account, true);
+    }
+    pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, account: &mut crate::account::Panel) -> bool {
+        self.ui_inner(ui, ctx, account, false)
+    }
+    fn ui_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        account: &mut crate::account::Panel,
+        inline: bool,
+    ) -> bool {
+        let mut back=false;
+        self.pump(ctx);
+        if account.user.is_some() {
+            self.pairing=false;
+            self.link.clear();
+            self.qr=None;
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        if inline {
+            // Settings, This computer: what it is and whether it hosts, as rows.
+            ui.spacing_mut().item_spacing.y = 8.;
+            design::group(ui, "This computer", |ui| {
+                let name = self.state.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "This computer".into());
+                design::row(ui, "Name", |ui| { ui.label(egui::RichText::new(name).color(design::MUTED)); });
+                let status = match &self.state {
+                    Some(state) if state.locked => "Locked",
+                    Some(_) => "Hosting",
+                    None if cfg!(windows) => "Hosting service unavailable",
+                    None => "Not hosting",
+                };
+                design::row(ui, "Status", |ui| { ui.label(egui::RichText::new(status).color(design::MUTED)); });
+                design::row(ui, "Hosting account", |ui| {
+                    if ui.add(egui::Button::new("Manage").min_size(egui::vec2(96., design::CONTROL))).clicked() { self.account_open = true; }
+                });
+            });
+        } else {
+        ui.horizontal(|ui| {
+            back=design::back_button(ui);
+            ui.heading(if self.settings_open {"Host settings"}else{"Paired devices"});
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
+                ui.menu_button("Manage",|ui| {
+                    if ui.button(if self.settings_open {"Paired devices"}else{"Host settings"}).clicked(){self.settings_open=!self.settings_open;ui.close();}
+                    if ui.button("Account").clicked(){self.account_open=true;ui.close();}
+                });
+            });
+        });
+        }
         ui.add_space(if self.settings_open { 0. } else { 8. });
-        if !self.settings_open {
+        if !inline && !self.settings_open {
             design::surface().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -199,20 +324,22 @@ impl Panel {
                         )
                         .strong(),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                self.state.is_some() && !self.busy,
-                                design::primary("Pair a device"),
-                            )
-                            .clicked()
-                        {
-                            self.pairing = true;
-                            self.link.clear();
-                            self.qr = None;
-                            self.send(Command::Pair);
-                        }
-                    });
+                    if account.user.is_none() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    self.state.is_some() && !self.busy,
+                                    design::primary("Pair a device"),
+                                )
+                                .clicked()
+                            {
+                                self.pairing = true;
+                                self.link.clear();
+                                self.qr = None;
+                                self.send(Command::Pair);
+                            }
+                        });
+                    }
                 });
                 if let Some(state) = &self.state {
                     ui.label(
@@ -234,33 +361,22 @@ impl Panel {
             ui.colored_label(Color32::from_rgb(255, 170, 120), &self.error);
         }
         ui.add_space(if self.settings_open { 0. } else { 10. });
-        if cfg!(target_os = "linux") {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Local network hosting").color(design::MUTED));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Account").clicked() { self.account_open = true; }
-                });
-            });
-            ui.add_space(6.);
-            ui.label("Paired devices");
-        } else {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.settings_open, false, "Paired devices");
-                ui.selectable_value(&mut self.settings_open, true, "Settings");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Account").clicked() {
-                        self.account_open = true;
-                    }
-                });
-            });
-        }
-        ui.add_space(2.);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if self.settings_open {
-                self.settings_ui(ui);
-            } else if let Some(state) = self.state.clone() {
+        let mut contents = |ui: &mut egui::Ui| {
+            if inline || self.settings_open { self.settings_ui(ui); }
+            if !inline && !self.settings_open { if let Some(state) = self.state.clone() {
                 if state.devices.is_empty() {
                     ui.label(egui::RichText::new("No paired devices").color(design::MUTED));
+                }
+                for friend in &state.friends {
+                    ui.horizontal(|ui| {
+                        design::dot(ui, design::ACCENT);
+                        ui.label(format!("{} (friend)", friend.name));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled(!self.busy, egui::Button::new("Disconnect")).clicked() {
+                                self.send(Command::Disconnect(friend.id.clone()));
+                            }
+                        });
+                    });
                 }
                 for device in state.devices {
                     ui.horizontal(|ui| {
@@ -292,8 +408,10 @@ impl Panel {
                         });
                     });
                 }
+            } else { ui.label(egui::RichText::new("Hosting unavailable").color(design::MUTED)); }
             }
-        });
+        };
+        if inline { contents(ui); } else { egui::ScrollArea::vertical().show(ui, contents); }
         if self.account_open {
             egui::Modal::new(egui::Id::new("hosting-account")).show(ctx, |ui| {
                 ui.set_width(420_f32.min(ctx.content_rect().width() - 48.));
@@ -341,8 +459,6 @@ impl Panel {
                     });
                     ui.vertical(|ui| {
                         ui.set_width(176.);
-                        ui.label("Scan in Secpar on Android.");
-                        ui.add_space(12.);
                         if ui
                             .add_enabled(
                                 !self.link.is_empty(),
@@ -384,7 +500,6 @@ impl Panel {
             egui::Modal::new(egui::Id::new("remove-host-device")).show(ctx, |ui| {
                 ui.heading("Remove paired device?");
                 ui.label(&device.name);
-                ui.label("Its connection will close and it will need to pair again.");
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
                         self.revoke = None;
@@ -396,62 +511,273 @@ impl Panel {
                 });
             });
         }
+        back
+    }
+    /// Linux hosting settings: the encoder, what paired devices may do, and whether a gamepad can
+    /// be offered. The screen is picked in the system's sharing prompt, so there is no display row.
+    fn linux_settings_ui(&mut self, ui: &mut egui::Ui) {
+        let config = self.settings["config"].clone();
+        let pad_ok = self.settings["pad"]["ok"].as_bool().unwrap_or(false);
+        let pad_text = self.settings["pad"]["text"].as_str().unwrap_or("Gamepad status unknown").to_string();
+        ui.add_enabled_ui(self.state.is_some() && !self.busy, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.;
+            design::group(ui, "Picture", |ui| {
+                self.quality_ui(ui, &config);
+                self.encoder_ui(ui, &config);
+                self.setting_toggle(ui, &config, "pointer_in_picture", "Show host cursor", "");
+                ui.label(egui::RichText::new("Changes apply to the next connection.").size(12.).color(design::MUTED));
+            });
+            design::group(ui, "Who can use it", |ui| {
+                self.setting_toggle(ui, &config, "allow_files", "Receive and browse files", "Allow paired devices to send files to this computer and to browse it.");
+                self.setting_toggle(ui, &config, "allow_clip", "Share clipboard", "Allow clipboard exchange with paired devices.");
+                self.setting_toggle(ui, &config, "previews", "Show desktop preview thumbnail", "Your other devices and your friends see a small still of this screen. Off keeps it private.");
+
+                if !pad_ok {ui.horizontal(|ui| {
+                    design::dot(ui,design::MUTED);
+                    ui.label(egui::RichText::new(pad_text).size(12.).color(design::MUTED));
+                    if self.settings["pad"]["setup"].as_bool() == Some(true) {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new("Set up controllers").min_size(egui::vec2(0., design::CONTROL)))
+                                .on_hover_text("Asks for the administrator password once, then lets Secpar create virtual controllers.")
+                                .clicked() { self.send(Command::SetupControllers); }
+                        });
+                    }
+                });}
+            });
+            design::group(ui, "Startup", |ui| {
+                self.setting_toggle(ui, &config, "autostart", "Start in tray", "Open Secpar in the tray when you sign in, so this computer can be reached.");
+                #[cfg(target_os = "linux")]
+                let ready = *self.wake_ready.get_or_insert_with(wake_ready);
+                #[cfg(not(target_os = "linux"))]
+                let ready = self.wake_ready.unwrap_or(true);
+                design::row(ui, "Wake on LAN", |ui| {
+                    if ready {
+                        ui.label(egui::RichText::new("On").color(design::MUTED));
+                    } else if ui.add(egui::Button::new("Set up").min_size(egui::vec2(0., design::CONTROL)))
+                        .on_hover_text("Lets your other devices wake this computer from sleep over a network cable. Asks for the administrator password once.")
+                        .clicked() { self.send(Command::SetupWake); }
+                });
+            });
+        });
+    }
+    /// The most a connecting device may ask for. Both hosts apply it to their own stream engine.
+    fn quality_ui(&mut self, ui: &mut egui::Ui, config: &Value) {
+        let width = design::value_width(ui);
+        let mut quality = config["max_quality"].as_str().unwrap_or("auto").to_string();
+        let old = quality.clone();
+        let choices = [("auto", "No limit"), ("battery", "1280 × 720 · 60 fps"), ("smooth", "1920 × 1080 · 60 fps"), ("sharp", "2560 × 1440 · 60 fps"), ("2160p60", "3840 × 2160 · 60 fps")];
+        let label = choices.iter().find(|(value, _)| *value == quality).map(|(_, label)| *label).unwrap_or("Custom");
+        design::row(ui, "Quality limit", |ui| {
+            egui::ComboBox::from_id_salt("host-quality").width(width).selected_text(label).show_ui(ui, |ui| {
+                for (value, label) in choices { ui.selectable_value(&mut quality, value.into(), label); }
+            });
+        });
+        if quality != old { self.send(Command::Patch(json!({"max_quality": quality}))); }
+    }
+    /// Computers › Paired devices: who may use this computer and who is on it now. Each row is the
+    /// name, its state, then its buttons on the same line.
+    fn device_row(ui: &mut egui::Ui, name: &str, state: &str, on: bool, buttons: &mut dyn FnMut(&mut egui::Ui)) {
+        ui.horizontal(|ui| {
+            ui.set_min_height(design::CONTROL);
+            design::dot(ui, if on { design::ACCENT } else { design::MUTED });
+            ui.add(egui::Label::new(name).truncate());
+            ui.label(egui::RichText::new(state).size(12.).color(design::MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.;
+                buttons(ui)
+            });
+        });
+    }
+
+    /// Who is on this computer now, one row per person: the owner's devices are named together,
+    /// and a friend counts once however many of their devices are on.
+    fn connected_rows(&self, owner: Option<&str>) -> Vec<(String, String, Vec<String>)> {
+        let Some(state) = self.state.as_ref() else { return vec![] };
+        let mut rows: Vec<(String, String, Vec<String>)> = state.friends.iter()
+            .map(|f| (f.name.clone(), "Friend".into(), vec![f.id.clone()])).collect();
+        let own: Vec<&Device> = state.devices.iter().filter(|d| d.connected).collect();
+        if !own.is_empty() {
+            let names = own.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ");
+            let ids = own.iter().map(|d| d.id.clone()).collect();
+            rows.push(match owner {
+                Some(owner) => (owner.into(), names, ids),
+                None => (names, if own.len() > 1 { "Your devices".into() } else { "Your device".into() }, ids),
+            });
+        }
+        rows
+    }
+
+    pub fn connected_count(&mut self, ctx: &egui::Context, owner: Option<&str>) -> usize {
+        self.pump(ctx);
+        self.connected_rows(owner).len()
+    }
+
+    pub fn paired_count(&self) -> usize {
+        self.state.as_ref().map_or(0, |s| s.devices.len())
+    }
+
+    pub fn connected_list_ui(&mut self, ui: &mut egui::Ui, owner: Option<&str>) {
+        let rows = self.connected_rows(owner);
+        if rows.is_empty() {
+            ui.label(egui::RichText::new("No one is connected").color(design::MUTED));
+        }
+        for (who, detail, ids) in rows {
+            let mut disconnect = false;
+            Self::device_row(ui, &who, &detail, true, &mut |ui| {
+                disconnect = ui.add_enabled(!self.busy, egui::Button::new("Disconnect")).clicked();
+            });
+            if disconnect { for id in ids { self.send(Command::Disconnect(id)); } }
+        }
+    }
+
+    pub fn paired_list_ui(&mut self, ui: &mut egui::Ui, signed_out: bool) {
+        match self.state.clone() {
+            Some(state) => {
+                if state.devices.is_empty() {
+                    ui.label(egui::RichText::new("No paired devices").color(design::MUTED));
+                }
+                for device in state.devices {
+                    let mut remove = false;
+                    Self::device_row(ui, &device.name, if device.connected { "Connected" } else { "Paired" }, device.connected, &mut |ui| {
+                        remove = ui.add_enabled(!self.busy, egui::Button::new("Remove")).clicked();
+                    });
+                    if remove { self.revoke = Some(device.clone()); }
+                }
+            }
+            None => { ui.label(egui::RichText::new("Hosting unavailable").color(design::MUTED)); }
+        }
+        if signed_out {
+            let mut pair = false;
+            Self::device_row(ui, "New device", "", false, &mut |ui| {
+                pair = ui.add_enabled(self.state.is_some() && !self.busy, egui::Button::new("Pair a device")).clicked();
+            });
+            if pair { self.pairing = true; self.link.clear(); self.qr = None; self.send(Command::Pair); }
+        }
+    }
+    /// Layout review: start with the paired devices open.
+    pub fn review_paired_open(&self) -> bool { self.paired_open }
+    fn encoder_ui(&mut self, ui:&mut egui::Ui, config:&Value) {
+        let choices=self.settings["encoders"].as_array().cloned().unwrap_or_default();
+        if choices.is_empty() {return;}
+        let mut backend=config["encoder"]["backend"].as_str().unwrap_or("auto").to_string();
+        let mut preset=config["encoder"]["preset"].as_str().unwrap_or("fast").to_string();
+        let old=(backend.clone(),preset.clone());
+        let width=design::value_width(ui);
+        let selected=if backend=="auto" {"Automatic"} else {
+            choices.iter().find(|c|c["id"].as_str()==Some(&backend)).and_then(|c|c["name"].as_str()).unwrap_or("Encoder unavailable")
+        };
+        design::row(ui,"Encoder",|ui| {
+            egui::ComboBox::from_id_salt("host-encoder").width(width).selected_text(selected).show_ui(ui,|ui| {
+                ui.selectable_value(&mut backend,"auto".into(),"Automatic");
+                for choice in &choices {
+                    let id=choice["id"].as_str().unwrap_or("");
+                    let name=choice["name"].as_str().unwrap_or(id);
+                    let enabled=choice["available"].as_bool().unwrap_or(false);
+                    let response=ui.add_enabled(enabled,egui::Button::new(name).selected(backend==id));
+                    if response.clicked() {backend=id.into();}
+                    if let Some(reason) = choice["reason"].as_str().filter(|reason| !reason.is_empty()) {
+                        response.on_hover_text(reason);
+                    }
+                }
+            }).response.on_hover_text("Applies to the next connection.");
+        });
+        let effective=if backend=="auto" {choices.iter().find(|c|c["available"].as_bool()==Some(true)).and_then(|c|c["id"].as_str()).unwrap_or("")}else{&backend};
+        if cfg!(windows) && effective=="nvenc" {
+            // NVIDIA's own encoder offers its whole preset range.
+            let current=match preset.as_str(){"balanced"=>"p4".to_string(),"quality"=>"p7".to_string(),"fast"=>"p1".to_string(),p=>p.to_string()};
+            let label=|id:&str| match id {"p1"=>"P1 · fastest".to_string(),"p7"=>"P7 · best quality".to_string(),p=>p.to_uppercase()};
+            let mut chosen=current.clone();
+            design::row(ui,"Encoder preset",|ui| {
+                egui::ComboBox::from_id_salt("host-encoder-preset").width(width).selected_text(label(&current)).show_ui(ui,|ui| {
+                    for id in ["p1","p2","p3","p4","p5","p6","p7"] {ui.selectable_value(&mut chosen,id.to_string(),label(id));}
+                });
+            });
+            if chosen!=current {preset=chosen;}
+        } else if effective!="media-foundation" {
+            let labels=if effective.contains("nvenc") {["P1 · fastest","P4 · balanced","P7 · best quality"]}
+                else if effective.contains("qsv") {["Very fast","Medium","Slow"]}else{["Speed","Balanced","Quality"]};
+            let index=match preset.as_str(){"balanced"|"p3"|"p4"|"p5"=>1,"quality"|"p6"|"p7"=>2,_=>0};
+            design::row(ui,"Encoder preset",|ui| {
+                egui::ComboBox::from_id_salt("host-encoder-preset").width(width).selected_text(labels[index]).show_ui(ui,|ui| {
+                    for (id,label) in ["fast","balanced","quality"].into_iter().zip(labels) {ui.selectable_value(&mut preset,id.into(),label);}
+                });
+            });
+        }
+        if old!=(backend.clone(),preset.clone()) {self.send(Command::Patch(json!({"encoder":{"backend":backend,"preset":preset}})));}
     }
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        if cfg!(target_os = "linux") {
+            return self.linux_settings_ui(ui);
+        }
         let config = self.settings["config"].clone();
         ui.add_enabled_ui(self.state.is_some() && !self.busy, |ui| {
             ui.spacing_mut().item_spacing.y = 4.;
-            design::surface().inner_margin(10).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("Streaming").strong());
-                ui.add_space(6.);
-                ui.columns(2, |columns| {
-                    let left = &mut columns[0];
-                    left.label(egui::RichText::new("Display").size(12.).color(design::MUTED));
-                    let mut display = config["display"].as_str().unwrap_or("").to_string();
-                    let old = display.clone();
-                    let selected = if display.is_empty() { "Primary display" } else {
-                        self.settings["displays"].as_array().into_iter().flatten()
-                            .find(|d| d["id"].as_str() == Some(&display))
-                            .and_then(|d| d["name"].as_str()).unwrap_or("Display unavailable")
-                    };
-                    egui::ComboBox::from_id_salt("host-display").width(left.available_width())
-                        .selected_text(selected).show_ui(left, |ui| {
-                            ui.selectable_value(&mut display, String::new(), "Primary display");
-                            for d in self.settings["displays"].as_array().into_iter().flatten() {
-                                if let (Some(id), Some(name)) = (d["id"].as_str(), d["name"].as_str()) {
-                                    ui.selectable_value(&mut display, id.into(), name);
-                                }
+            ui.spacing_mut().item_spacing.y = 8.;
+            design::group(ui, "Picture", |ui| {
+                let width = design::value_width(ui);
+                let mut display = config["display"].as_str().unwrap_or("").to_string();
+                let old = display.clone();
+                let selected = if display.is_empty() { "Primary display".to_string() } else {
+                    self.settings["displays"].as_array().into_iter().flatten()
+                        .find(|d| d["id"].as_str() == Some(&display))
+                        .and_then(|d| d["name"].as_str()).unwrap_or("Display unavailable").to_string()
+                };
+                let displays = self.settings["displays"].clone();
+                design::row(ui, "Display", |ui| {
+                    egui::ComboBox::from_id_salt("host-display").width(width).selected_text(selected).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut display, String::new(), "Primary display");
+                        for d in displays.as_array().into_iter().flatten() {
+                            if let (Some(id), Some(name)) = (d["id"].as_str(), d["name"].as_str()) {
+                                ui.selectable_value(&mut display, id.into(), name);
                             }
-                        });
-                    if display != old { self.send(Command::Patch(json!({"display":display}))); }
-                    let right = &mut columns[1];
-                    right.label(egui::RichText::new("Quality limit").size(12.).color(design::MUTED));
-                    let mut quality = config["max_quality"].as_str().unwrap_or("auto").to_string();
-                    let old = quality.clone();
-                    let choices = [("auto", "No limit"), ("battery", "1280 × 720 · 30 fps"), ("smooth", "1920 × 1080 · 60 fps"), ("sharp", "2560 × 1440 · 60 fps"), ("2160p60", "3840 × 2160 · 60 fps")];
-                    let label = choices.iter().find(|(value,_)| *value == quality).map(|(_,label)| *label).unwrap_or("Custom");
-                    egui::ComboBox::from_id_salt("host-quality").width(right.available_width())
-                        .selected_text(label).show_ui(right, |ui| {
-                            for (value,label) in choices { ui.selectable_value(&mut quality,value.into(),label); }
-                        });
-                    if quality != old { self.send(Command::Patch(json!({"max_quality":quality}))); }
+                        }
+                    });
                 });
+                if display != old { self.send(Command::Patch(json!({"display":display}))); }
+                if self.settings["vdd"].as_bool() == Some(true) {
+                    self.setting_toggle(ui, &config, "virtual_display", "Virtual display while streaming", "");
+                    if config["virtual_display"].as_bool() == Some(true) {
+                        let mut size = config["virtual_size"].as_str().unwrap_or("1920x1080").to_string();
+                        let old = size.clone();
+                        design::row(ui, "Virtual display size", |ui| {
+                            egui::ComboBox::from_id_salt("virtual-size").width(width).selected_text(size.replace('x', " × ")).show_ui(ui, |ui| {
+                                for (w, h) in [(1280, 720), (1366, 768), (1600, 900), (1920, 1080), (1920, 1200), (2560, 1440), (2560, 1600), (3840, 2160)] {
+                                    ui.selectable_value(&mut size, format!("{w}x{h}"), format!("{w} × {h}"));
+                                }
+                            });
+                        });
+                        if size != old { self.send(Command::Patch(json!({"virtual_size": size}))); }
+                    }
+                }
+                self.quality_ui(ui, &config);
+                self.encoder_ui(ui, &config);
+                ui.label(egui::RichText::new("Changes apply to the next connection.").size(12.).color(design::MUTED));
             });
-            ui.add_space(4.);
-            ui.columns(2, |columns| {
-                design::surface().inner_margin(10).show(&mut columns[0], |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(egui::RichText::new("Device access").strong());
-                    self.setting_toggle(ui,&config,"allow_files","Receive files","Allow paired devices to send files to this computer.");
-                    self.setting_toggle(ui,&config,"allow_clip","Share clipboard","Allow clipboard exchange with paired devices.");
-                });
-                design::surface().inner_margin(10).show(&mut columns[1], |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(egui::RichText::new("Connections & startup").strong());
-                    self.setting_toggle(ui,&config,"anywhere","Router ports","Use UPnP to request a router port for direct remote connections. Relay connections are separate.");
-                    self.setting_toggle(ui,&config,"autostart","Start in tray","Open Secpar in the system tray when you sign in. The hosting service runs independently.");
-                });
+            design::group(ui, "Who can use it", |ui| {
+                self.setting_toggle(ui,&config,"allow_files","Receive files","Allow paired devices to send files to this computer.");
+                self.setting_toggle(ui,&config,"allow_clip","Share clipboard","Allow clipboard exchange with paired devices.");
+                self.setting_toggle(ui,&config,"previews","Show desktop preview thumbnail","Your other devices and your friends see a small still of this screen. Off keeps it private.");
+                if let Some(ok @ false) = self.settings["pad"]["ok"].as_bool() {
+                    let setup = self.settings["pad"]["setup"].as_bool() == Some(true);
+                    ui.horizontal(|ui| {
+                        design::dot(ui, if ok { design::ACCENT } else { design::MUTED });
+                        ui.label(egui::RichText::new(self.settings["pad"]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
+                        if setup {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add_enabled(!self.busy, egui::Button::new("Set up controllers").min_size(egui::vec2(0., design::CONTROL)))
+                                    .on_hover_text("Asks for the administrator password once, then lets Secpar create virtual controllers.")
+                                    .clicked()
+                                {
+                                    self.send(Command::SetupControllers);
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+            design::group(ui, "Connections and startup", |ui| {
+                self.setting_toggle(ui,&config,"anywhere","Router ports","Use UPnP to request a router port for direct remote connections. Relay connections are separate.");
+                self.setting_toggle(ui,&config,"autostart","Start in tray","Open Secpar in the system tray when you sign in. The hosting service runs independently.");
             });
         });
     }
@@ -464,61 +790,11 @@ impl Panel {
         help: &str,
     ) {
         let mut value = config[key].as_bool().unwrap_or(false);
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), 28.),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.label(label).on_hover_text(help);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (rect, mut response) =
-                        ui.allocate_exact_size(egui::vec2(34., 28.), egui::Sense::click());
-                    if response.clicked() {
-                        value = !value;
-                        response.mark_changed();
-                    }
-                    response.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::Checkbox,
-                            ui.is_enabled(),
-                            value,
-                            label,
-                        )
-                    });
-                    let track = egui::Rect::from_center_size(rect.center(), egui::vec2(32., 18.));
-                    let fill = if value {
-                        design::ACCENT
-                    } else {
-                        egui::Color32::from_rgb(62, 73, 87)
-                    };
-                    ui.painter().rect_filled(track, 9, fill);
-                    let x = if value {
-                        track.right() - 9.
-                    } else {
-                        track.left() + 9.
-                    };
-                    ui.painter().circle_filled(
-                        egui::pos2(x, track.center().y),
-                        6.,
-                        if value {
-                            egui::Color32::from_rgb(7, 38, 30)
-                        } else {
-                            egui::Color32::from_rgb(205, 216, 226)
-                        },
-                    );
-                    if response.has_focus() {
-                        ui.painter().rect_stroke(
-                            rect.expand(2.),
-                            5,
-                            egui::Stroke::new(1_f32, design::ACCENT),
-                            egui::StrokeKind::Outside,
-                        );
-                    }
-                    if response.on_hover_text(help).changed() {
-                        self.send(Command::Patch(json!({key:value})));
-                    }
-                });
-            },
-        );
+        let changed = design::row(ui, label, |ui| design::switch(ui, &mut value, label));
+        if changed {
+            self.send(Command::Patch(json!({ key: value })));
+        }
+        let _ = help;
     }
 }
 fn paint_qr(ui: &mut egui::Ui, qr: &qrcode::QrCode) {
@@ -544,7 +820,11 @@ fn paint_qr(ui: &mut egui::Ui, qr: &qrcode::QrCode) {
 async fn snapshot() -> Result<(State, Value), String> {
     let state = serde_json::from_value(local_host::call("get_state", Value::Null).await?)
         .map_err(|_| "Invalid hosting state")?;
-    let config = local_host::call("get_config", Value::Null).await?;
+    let mut config = local_host::call("get_config", Value::Null).await?;
+    // Friends come from the account. A PC that is not linked, or is offline, simply has none to show.
+    if let Ok(rows) = local_host::call("host_friends", Value::Null).await {
+        config["friend_rows"] = rows;
+    }
     Ok((state, config))
 }
 async fn patch_config(patch: Value) -> Result<(), String> {
@@ -557,4 +837,123 @@ async fn patch_config(patch: Value) -> Result<(), String> {
     }
     local_host::call("set_config", json!({"config":config})).await?;
     Ok(())
+}
+
+/// Root part of the controller setup. The same rule the Arch package installs, so the person at the
+/// seat may create Xbox 360 (uinput) and DualShock 4/DualSense (uhid) devices; both modules load at
+/// boot and now.
+#[cfg(any(target_os = "linux", test))]
+const CONTROLLER_SETUP: &str = r#"set -e
+mkdir -p /etc/udev/rules.d /etc/modules-load.d
+printf '%s
+' 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' 'KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"' > /etc/udev/rules.d/60-secpar-controllers.rules
+printf 'uinput
+uhid
+' > /etc/modules-load.d/secpar-controllers.conf
+modprobe uinput
+modprobe uhid
+udevadm control --reload
+udevadm trigger --action=change --sysname-match=uinput --sysname-match=uhid
+udevadm settle --timeout=5 || true"#;
+
+/// Runs [CONTROLLER_SETUP] as root through pkexec: the desktop's own password prompt, nothing else.
+#[cfg(target_os = "linux")]
+fn setup_controllers() -> Result<(), String> {
+    let pkexec = ["/usr/bin/pkexec", "/bin/pkexec"].into_iter().find(|p| std::path::Path::new(p).exists())
+        .ok_or("This system has no pkexec. Install polkit, or see docs/linux.md for the commands.")?;
+    let status = std::process::Command::new(pkexec).args(["/bin/sh", "-c", CONTROLLER_SETUP]).status()
+        .map_err(|_| "Could not ask for the administrator password")?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(126) | Some(127) => Err("Controller setup was cancelled".into()),
+        _ => Err("Controller setup failed".into()),
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn setup_controllers() -> Result<(), String> {
+    Err("Controller setup is only needed on Linux".into())
+}
+
+/// Wake on LAN, kept across restarts: a udev rule turns on magic-packet wake for wired cards (ethtool)
+/// as they appear, and NetworkManager is told to keep it. The same files the Arch package installs.
+/// Wi-Fi is left alone: with Wi-Fi wake on, the X250 (Intel 7265) froze going into deep sleep and
+/// needed a hard restart, where three sleeps earlier in the same boot had resumed normally.
+#[cfg(any(target_os = "linux", test))]
+const WAKE_RULE: &str = r#"ACTION=="add", SUBSYSTEM=="net", KERNEL=="e*", RUN+="/bin/sh -c 'command -v ethtool >/dev/null && ethtool -s %k wol g || true'""#;
+#[cfg(any(target_os = "linux", test))]
+const WAKE_NM: &str = "[connection-secpar-wake]\nethernet.wake-on-lan=magic";
+/// Root part of the Wake on LAN setup: the files above, then the same settings on the cards now.
+#[cfg(any(target_os = "linux", test))]
+fn wake_setup_script() -> String {
+    format!(r#"set -e
+mkdir -p /etc/udev/rules.d
+cat > /etc/udev/rules.d/60-secpar-wake.rules <<'SECPAR'
+{WAKE_RULE}
+SECPAR
+if [ -d /etc/NetworkManager ]; then
+mkdir -p /etc/NetworkManager/conf.d
+printf '{WAKE_NM}\n' > /etc/NetworkManager/conf.d/60-secpar-wake.conf
+nmcli general reload conf >/dev/null 2>&1 || true
+fi
+for p in /sys/class/ieee80211/*; do [ -e "$p" ] && iw phy "${{p##*/}}" wowlan disable >/dev/null 2>&1 || true; done
+for n in /sys/class/net/e*; do [ -e "$n/device" ] && ethtool -s "${{n##*/}}" wol g >/dev/null 2>&1 || true; done"#)
+}
+
+/// Runs [wake_setup_script] as root through pkexec, like the controller setup. It also turns Wi-Fi
+/// wake back off, which r57's setup had turned on.
+#[cfg(target_os = "linux")]
+fn setup_wake() -> Result<(), String> {
+    let pkexec = ["/usr/bin/pkexec", "/bin/pkexec"].into_iter().find(|p| std::path::Path::new(p).exists())
+        .ok_or("This system has no pkexec. Install polkit, or see docs/linux.md for the commands.")?;
+    let status = std::process::Command::new(pkexec).args(["/bin/sh", "-c", &wake_setup_script()]).status()
+        .map_err(|_| "Could not ask for the administrator password")?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(126) | Some(127) => Err("Wake on LAN setup was cancelled".into()),
+        _ => Err("Wake on LAN setup failed".into()),
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn setup_wake() -> Result<(), String> {
+    Err("Wake on LAN setup is only needed on Linux".into())
+}
+
+/// Whether Secpar's current wake rule is installed (wired cards can't be read without root, so the
+/// rule stands for them). An r57 rule, which also turned on Wi-Fi wake, counts as not set up, so
+/// Set up replaces it.
+#[cfg(target_os = "linux")]
+fn wake_ready() -> bool {
+    ["/etc/udev/rules.d/60-secpar-wake.rules", "/usr/lib/udev/rules.d/60-secpar-wake.rules"].iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .any(|rule| !rule.contains("wowlan"))
+}
+#[cfg(not(target_os = "linux"))]
+fn wake_ready() -> bool { true }
+
+#[cfg(test)]
+mod controller_setup_tests {
+    #[test]
+    fn setup_writes_the_package_rule_and_parses() {
+        let package = include_str!("../packaging/archpkg.py");
+        for rule in [
+            r#"KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput""#,
+            r#"KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid""#,
+        ] {
+            assert!(package.contains(rule) && super::CONTROLLER_SETUP.contains(rule), "{rule}");
+        }
+        for line in super::WAKE_RULE.lines() {
+            assert!(package.contains(line), "the package must install the same wake rule: {line}");
+        }
+        for line in super::WAKE_NM.lines() {
+            assert!(package.contains(line), "the package must install the same NetworkManager wake settings: {line}");
+        }
+        if std::path::Path::new("/bin/sh").exists() {
+            let ok = std::process::Command::new("/bin/sh").args(["-n", "-c", &super::wake_setup_script()]).status().unwrap().success();
+            assert!(ok, "the wake setup script must parse");
+        }
+        if std::path::Path::new("/bin/sh").exists() {
+            let ok = std::process::Command::new("/bin/sh").args(["-n", "-c", super::CONTROLLER_SETUP]).status().unwrap().success();
+            assert!(ok, "the setup script must parse");
+        }
+    }
 }

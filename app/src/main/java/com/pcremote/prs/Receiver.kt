@@ -12,6 +12,14 @@ interface Transport {
     fun receive(buf: ByteArray, timeoutMs: Int): Int
     /** The packet just received authenticated: its source is the peer. */
     fun confirm() {}
+    /** The other path to the peer (direct or our relay) can carry a test probe. */
+    fun otherPathReady(): Boolean = false
+    /** One packet on the other path. */
+    fun sendOther(b: ByteArray) {}
+    /** Moves sending to the other path; arrivals on the old one don't move it back for a moment. */
+    fun switchPath() {}
+    /** Changes whenever packets start taking another route. */
+    fun pathId(): Int = 0
     fun backlog(): Int = 0
     fun droppedPackets(): Int = 0
     fun close()
@@ -42,7 +50,9 @@ class Receiver(
     private val sendLock = Any()
     private var seq = 0
     private val input = InputSender()
-    private val assembler = FrameAssembler(::delivered, ::requestIdr)
+    private val assembler = FrameAssembler(::delivered, ::requestIdr, ::requestResend, onRecover = ::requestSweep)
+    private val queue = QueueDelay()
+    private var queuePath = 0
 
     private val _cursor = MutableStateFlow(Cursor(0, 0, false))
     val cursor: StateFlow<Cursor> = _cursor
@@ -79,6 +89,11 @@ class Receiver(
     private var invalidPackets = 0
     private var processPeakUs = 0L
     @Volatile private var running = true
+    /** The host answers path-test probes (`pathprobe`): time the other path and move to it when quicker. */
+    @Volatile var pathTest = false
+    private val paths = PathTimes()
+    private var pathTestAtUs = 0L
+    private var switchedAtUs = Long.MIN_VALUE / 2
 
     fun run() {
         val buf = ByteArray(2048)
@@ -111,6 +126,17 @@ class Receiver(
     internal fun flush() { runCatching { outbox.submit {}.get() } }
 
     fun requestIdr() = later { send(Header(Prs.IDR), ByteArray(0)) }
+    /** A lost frame a refresh sweep can heal (hosts without one send a key frame). */
+    private fun requestSweep() = later { send(Header(Prs.IDR), byteArrayOf(1)) }
+
+    /** Asks the host for lost video packets again (hosts before 4.2.0-r21 ignore it). */
+    private fun requestResend(frameId: Int, frags: IntArray) {
+        val n = minOf(frags.size, 400)
+        val b = java.nio.ByteBuffer.allocate(4 + 2 * n).putInt(frameId)
+        for (i in 0 until n) b.putShort(frags[i].toShort())
+        val payload = b.array()
+        later { send(Header(Prs.NACK), payload) }
+    }
 
     fun sendInput(m: Msg) {
         val payload = input.payload(m) // ids assigned in call order
@@ -123,6 +149,14 @@ class Receiver(
 
     internal fun onPacket(buf: ByteArray, len: Int, nowUs: Long) {
         val (h, plain) = crypt.open(Crypt.HOST_TO_PHONE, buf, len) ?: run { invalidPackets++; return }
+        // A path-test reply came on the other path: timed, but the stream stays where it is.
+        if (h.typ == Prs.PROBE && (h.flags and Prs.PATH_TEST) != 0) {
+            if (plain.size >= 16) {
+                val echo = ByteBuffer.wrap(plain).getLong(8)
+                if (echo != 0L && nowUs - echo in 0..10_000_000) paths.other(((nowUs - echo) / 1000).toInt())
+            }
+            return
+        }
         transport.confirm()
         // Loss counts from the first video packet: before that the host punches to several
         // addresses, and those PROBEs' sequence numbers never reach us (they'd look like loss).
@@ -153,6 +187,8 @@ class Receiver(
                 val echo = b.getLong(8)
                 if (echo != 0L && nowUs - echo in 0..10_000_000) {
                     rttUs = nowUs - echo
+                    paths.current((rttUs / 1000).toInt())
+                    assembler.rttUs = rttUs
                     // A lifetime minimum freezes the clock estimate after an
                     // unusually fast probe. Host/phone clock drift and changed
                     // routes must not make live audio permanently look stale.
@@ -171,13 +207,27 @@ class Receiver(
     internal fun step(nowUs: Long) {
         assembler.tick(nowUs)
         // fast probing until video flows; back to fast if it stops (network change, host restart)
-        val gap = if (nowUs - lastVideoUs < 1_000_000) 1_000_000 else 200_000
+        val gap = if (nowUs - lastVideoUs < 1_000_000) 500_000 else 200_000
         if (nowUs - lastProbeUs >= gap) {
             lastProbeUs = nowUs
             send(Header(Prs.PROBE), ByteBuffer.allocate(16).putLong(nowUs).putLong(peerT).array())
         }
         if (nowUs - lastReportUs >= 100_000) { lastReportUs = nowUs; report() }
-        if (nowUs - lastStatsUs >= 1_000_000) {
+        // Every second, a probe on the other path; after a switch, ten seconds before testing again.
+        if (pathTest && nowUs - pathTestAtUs >= 1_000_000 && nowUs - switchedAtUs >= 10_000_000 && transport.otherPathReady()) {
+            pathTestAtUs = nowUs
+            val body = ByteBuffer.allocate(16).putLong(nowUs).putLong(peerT).array()
+            synchronized(sendLock) { transport.sendOther(crypt.seal(Crypt.PHONE_TO_HOST, Header(Prs.PROBE, flags = Prs.PATH_TEST, seq = seq++), body)) }
+            if (paths.otherFaster()) {
+                transport.switchPath()
+                switchedAtUs = nowUs
+                paths.clear()
+                // A normal probe on the new path moves the host's stream there.
+                lastProbeUs = nowUs
+                send(Header(Prs.PROBE), ByteBuffer.allocate(16).putLong(nowUs).putLong(peerT).array())
+            }
+        }
+        if (nowUs - lastStatsUs >= 500_000) {
             val secs = (nowUs - lastStatsUs) / 1e6
             _stats.value = Stats((rttUs / 1000).toInt(), lossPermille / 10f, (statBytes * 8 / 1000 / secs).toInt(),
                 (statFrames / secs).toInt(), assembler.dropped, (jitterUs / 1000).toInt(), decodeMs,
@@ -194,7 +244,7 @@ class Receiver(
             lossPermille = if (expected <= 0) 0 else ((expected - periodReceived).coerceAtLeast(0) * 1000L / expected).toInt().coerceAtMost(1000)
             periodStartSeq = maxSeq; periodReceived = 0
         }
-        send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt()))
+        send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt(), queue.takeMs()))
     }
 
     private fun delivered(f: Frame) {
@@ -204,6 +254,8 @@ class Receiver(
             jitterUs += (kotlin.math.abs(d) - jitterUs) / 16
         }
         prevArrival = f.receivedUs; prevCapture = f.header.captureUs
+        transport.pathId().let { if (it != queuePath) { queuePath = it; queue.reset() } }
+        queue.add(f.header.captureUs, f.firstUs)
         lastFrameId = f.id; statFrames++
         listener.onFrame(f)
     }
@@ -213,9 +265,10 @@ class Receiver(
     }
 
     companion object {
-        fun reportBytes(lastFrame: Int, lossPermille: Int, jitterMs: Int, decodeMs: Int, rttMs: Int): ByteArray =
+        /** Bytes 12-13: frame queueing delay, ms ([QueueDelay]); hosts before 4.2.0-r22 ignore it. */
+        fun reportBytes(lastFrame: Int, lossPermille: Int, jitterMs: Int, decodeMs: Int, rttMs: Int, queueMs: Int = 0): ByteArray =
             ByteBuffer.allocate(16).putInt(lastFrame).putShort(lossPermille.toShort())
                 .putShort(jitterMs.coerceIn(0, 65535).toShort()).putShort(decodeMs.coerceIn(0, 65535).toShort())
-                .putShort(rttMs.coerceIn(0, 65535).toShort()).putInt(0).array()
+                .putShort(rttMs.coerceIn(0, 65535).toShort()).putShort(queueMs.coerceIn(0, 65535).toShort()).putShort(0).array()
     }
 }

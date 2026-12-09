@@ -56,8 +56,7 @@ Distribution: keep debug/test builds local; publish only optimized release-profi
 packages with no debug binaries or test fixtures. Use x.x.x versions: first number
 for major milestones, second for features and bug fixes, third for minor fixes and
 visual polish. Preserve updater compatibility from the old preview versions.
-The user explicitly permits root to install and launch new Windows releases on
-this PC. Preserve PC Remote/Sunshine and other independent connections; subagents
+Ask before installing or launching a new Windows release on this PC. Preserve PC Remote and other independently installed remote desktop apps and connections; subagents
 must not modify running installations. Conserve agent usage; no more spawning
 without a new explicit need/authorization.
 
@@ -106,3 +105,48 @@ recovery still fails; do not call it fixed. Prioritize shared host regression an
 real audio recovery, then Linux decoder acceleration. Linux wordmark/logo look
 jagged: fix high-quality physical-pixel downsampling while retaining approved art.
 Additional prompts accumulate; never drop previous scope due to steering.
+
+Read docs/writing-style.md before app/site/help copy changes. User explicitly
+requires plain, original writing without canned AI phrasing or promotional fluff.
+
+For Windows Python text writes, specify UTF-8 and LF newlines (or write UTF-8
+bytes). Default newline conversion creates broad CRLF diffs; default encoding
+can corrupt punctuation. Keep patches focused.
+
+Glyph requirement, 2026-11-07: ALWAYS use an established, named icon/glyph library
+as the source for UI symbols. Prefer original library assets with a pinned version
+and license; never improvise icons from text characters or ad hoc painter strokes.
+Use a consistent family/weight/size across menus. Secpar triangle is approved brand
+art, not a generic UI glyph. User rejects current hand-drawn desktop menu symbols.
+
+
+Current engineering baseline,2026-11-10: the desktop product is one integrated
+Rust application. Desktop UI/client code is in desktop/ and hosting code is in
+host/src-tauri and crates/secpar-host-linux. The earlier separate upstream-worker
+prototype is not the production integration path. Use the latest released source
+and docs/delivery-status.md when resuming; older migration notes are historical.
+Keep desktop layout aligned with the Android client: three main tabs, narrow
+vertical cards and full-width settings groups. Android is a portrait list and a
+landscape grid. Linux Wayland system shortcuts belong to the focused stream and
+return to the local desktop for local menus or focus loss. Preserve the existing
+escape chord and host-side guest permission enforcement.
+
+Keep personal handovers, operational notes and machine-specific continuation
+instructions local and untracked. Publish code, licenses and product documentation.
+
+Secpar 4, current work since 2026-11-13 (branch secpar-4). This section overrides
+the 2026-11-10 engineering baseline above while working on that branch. Secpar 4
+is the Secpar 3 apps with Secpar's own host and client streaming engines; the
+embedded third-party engines tried in 4.0.0 were removed in 4.0.9 and must not
+return. Targets are Windows 10/11, Linux and Android; macOS and iOS are out of
+scope for 4. Read docs/secpar-4-status.md first. Update it after each result the
+owner confirms. A local, untracked HANDOVER.local.md in the repository root holds
+the machine paths and commands when it exists.
+
+Owner's corrections of 2026-11-14 and 2026-11-15, which govern how to work:
+work lean and stop proving what already works; the Android
+app used from work to reach the home PC comes first; reuse the services and keys
+Secpar 3 already runs, because Secpar 4 is an update and not a separate system;
+usage is tight, so no test rigs, no long reports, no speculative work. Commit only
+when asked and never push secpar-4 unless asked. The live account and relay
+services deploy from main, and each deploy needs the owner's go-ahead.

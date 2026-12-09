@@ -2,6 +2,10 @@
 
 pub const VERSION: u8 = 1;
 
+/// PROBE flag: a client timing another path. The host answers to the sender and keeps sending the
+/// stream where it was (hosts that list the `pathprobe` capability).
+pub const PATH_TEST: u8 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Type {
@@ -14,6 +18,8 @@ pub enum Type {
     Cursor = 7,
     Probe = 8,
     Bye = 9,
+    /// Client asks for lost video packets again ([`crate::nack`]).
+    Nack = 10,
 }
 
 impl Type {
@@ -28,6 +34,7 @@ impl Type {
             7 => Type::Cursor,
             8 => Type::Probe,
             9 => Type::Bye,
+            10 => Type::Nack,
             _ => return None,
         })
     }

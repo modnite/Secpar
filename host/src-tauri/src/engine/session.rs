@@ -1,14 +1,14 @@
 //! One PRS stream to one phone: the UDP socket, PROBE address learning, video/audio threads,
 //! input, REPORT-driven bitrate and the 5 s timeout. Dropping it ends everything.
 
-use super::bitrate::{notch_size, notches_below, Bitrate, Target};
+use super::bitrate::{notch_size, Bitrate, Target};
 use super::capture::{self, SharedCapture};
 use super::convert::{fit, Convert};
-use super::encode::{codec_name, codecs_available, parse_codec, Encoder};
+use super::encode::{codec_name, parse_codec, Encoder};
 use super::input::Dedup;
 use super::{audio, cursor, now_us, Com};
 use crate::proto::{ClientMsg, ServerMsg};
-use crate::remote::turn::{self, Turn};
+use secpar_network::link::{self, Link};
 use crate::prs::frame::{packetize, Codec, FrameHeader};
 use crate::prs::{Crypt, Dir, Header, Type};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 /// Enforce the host's advertised resolution/frame-rate ceiling for every client.
 pub fn quality_limit(profile: &str, w:u32, h:u32, fps:u32)->(u32,u32,u32) {
-    let (mw,mh,mfps)=match profile {"battery"=>(1280,720,30),"smooth"=>(1920,1080,60),"sharp"=>(2560,1440,60),"2160p60"=>(3840,2160,60),_=>(0,0,0)};
+    let (mw,mh,mfps)=match profile {"battery"=>(1280,720,60),"smooth"=>(1920,1080,120),"sharp"=>(2560,1440,120),"2160p60"=>(3840,2160,120),_=>(0,0,0)};
     if mw==0 {return (w,h,fps)}
     (if w==0 {mw}else{w.min(mw)},if h==0 {mh}else{h.min(mh)},fps.min(mfps))
 }
@@ -30,7 +30,6 @@ const IDR_EVERY: Duration = Duration::from_millis(250);
 /// Hole punching (docs/remote-protocol.md): PROBE every phone candidate this often, for this long.
 const PUNCH_EVERY: Duration = Duration::from_millis(100);
 const PUNCH_FOR: Duration = Duration::from_secs(10);
-const MAX_CANDS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct Params {
@@ -39,6 +38,7 @@ pub struct Params {
     pub fps: u32,
     pub codecs: Vec<String>,
     pub max_kbps: u32,
+    pub encoder: super::encode::Settings,
     pub audio: bool,
     /// The phone's PRS addresses to punch towards.
     pub cands: Vec<SocketAddr>,
@@ -46,10 +46,18 @@ pub struct Params {
     pub public: Option<IpAddr>,
     /// Windows device name of the display to stream; empty = primary.
     pub display: String,
+    /// Set for a friend's stream: frames stop when it closes, loses view, or the desktop locks.
+    pub gate: Option<secpar_host_core::guest_policy::Gate>,
+    /// Where this session's absolute input lands: set to the captured display while streaming.
+    pub rect: crate::input::Rect,
+    /// The client can show 4:4:4 packed into a double-height 4:2:0 frame (convert_ps).
+    pub chroma444: bool,
 }
 
-/// Packet rate through a TURN relay (see `Shared::send_paced`).
-const RELAY_PPS: u64 = 3_000;
+/// Packed 4:4:4 doubles the frame height; encoders handle up to 4096 in each direction.
+fn can_pack((w, h): (u32, u32)) -> bool {
+    w <= 4096 && h * 2 <= 4096
+}
 
 /// The UDP port streams use when it's free (mapped on the router by `net`).
 pub const STREAM_PORT: u16 = 48998;
@@ -67,17 +75,21 @@ pub struct Shared {
     peer: Mutex<Option<SocketAddr>>,
     stop: AtomicBool,
     idr: AtomicBool,
+    /// The client lost a frame and a refresh sweep heals it (IDR request with body [1]).
+    sweep: AtomicBool,
     target: Mutex<Target>,
-    cands: Mutex<Vec<SocketAddr>>,
-    punch_until: Mutex<Option<Instant>>,
     punch_every: Duration,
     punch_for: Duration,
-    /// Our own TURN allocation, when NATs need relay-to-relay (docs/remote-protocol.md).
-    turn: Mutex<Option<Arc<Turn>>>,
-    /// Peers whose packets arrived through `turn`: replies go back the same way.
-    via_relay: Mutex<std::collections::HashSet<SocketAddr>>,
+    /// Phone candidates, the punching window and our own TURN allocation (shared with every host).
+    link: Arc<Link>,
     /// A display the phone asked to switch to (`stream.display`), picked up by the video thread.
     switch: Mutex<Option<String>>,
+    /// A size the client asked for (`stream.size`), picked up by the video thread.
+    resize: Mutex<Option<(u32, u32)>>,
+    /// Sealed video packets of the last frames, sent again when the client asks (`Type::Nack`).
+    history: Mutex<secpar_stream::nack::History>,
+    /// This host's own encode-and-send delay, taken off the client's queueing reports.
+    host_delay: Mutex<secpar_host_core::bitrate::HostDelay>,
 }
 
 fn hdr(typ: Type, frame_id: u32) -> Header {
@@ -94,33 +106,26 @@ impl Shared {
             peer: Mutex::new(None),
             stop: AtomicBool::new(false),
             idr: AtomicBool::new(false),
+            sweep: AtomicBool::new(false),
             target: Mutex::new(target),
-            cands: Mutex::default(),
-            punch_until: Mutex::default(),
             punch_every: PUNCH_EVERY,
             punch_for: PUNCH_FOR,
-            turn: Mutex::default(),
-            via_relay: Mutex::default(),
+            link: Arc::new(Link::new()),
             switch: Mutex::default(),
+            resize: Mutex::default(),
+            history: Mutex::default(),
+            host_delay: Mutex::default(),
         }
     }
 
     /// Adds phone candidates and (re)starts the punching window.
     pub fn punch(&self, add: impl IntoIterator<Item = SocketAddr>) {
-        let mut c = self.cands.lock().unwrap();
-        for a in add {
-            if c.len() < MAX_CANDS && !c.contains(&a) {
-                c.push(a);
-            }
-        }
-        if !c.is_empty() {
-            *self.punch_until.lock().unwrap() = Some(Instant::now() + self.punch_for);
-        }
+        self.link.punch(add, self.punch_for);
     }
 
     /// Still looking for the phone: no authenticated PROBE yet and inside the window.
     fn punching(&self) -> bool {
-        self.peer().is_none() && self.punch_until.lock().unwrap().is_some_and(|t| Instant::now() < t)
+        self.link.punching(self.peer().is_some())
     }
 
     pub fn peer(&self) -> Option<SocketAddr> {
@@ -139,62 +144,46 @@ impl Shared {
     fn send_to(&self, to: SocketAddr, mut h: Header, plain: &[u8]) -> bool {
         h.seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let pkt = self.crypt.seal(Dir::HostToPhone, &h, plain);
-        if let (Some(t), SocketAddr::V4(v4)) = (self.turn(), to) {
-            if self.via_relay.lock().unwrap().contains(&to) {
-                return self.sock.send_to(&t.wrap(v4, &pkt), t.server).is_ok();
-            }
+        if matches!(h.typ, Type::Video | Type::Fec) {
+            self.history.lock().unwrap().record(h.frame_id, h.frag, h.count, &pkt);
         }
-        self.sock.send_to(&pkt, to).is_ok()
+        self.link.transmit(&self.sock, to, &pkt)
     }
 
-    fn turn(&self) -> Option<Arc<Turn>> {
-        self.turn.lock().unwrap().clone()
+    /// Sends the packets a client lost again, as they were sealed the first time.
+    fn resend(&self, frame_id: u32, frags: &[u16]) -> usize {
+        let Some(to) = self.peer() else { return 0 };
+        let pkts = self.history.lock().unwrap().take(frame_id, frags);
+        for pkt in &pkts {
+            self.link.throttle(&to);
+            self.link.transmit(&self.sock, to, pkt);
+        }
+        pkts.len()
     }
 
     /// Punching PROBE to one candidate: direct, and through our relay when we have one.
     fn punch_one(&self, to: SocketAddr) {
         self.send_to(to, hdr(Type::Probe, 0), &probe(0));
-        if let (Some(t), SocketAddr::V4(v4)) = (self.turn(), to) {
-            if turn::is_public(&v4) && !self.via_relay.lock().unwrap().contains(&to) {
-                let mut h = hdr(Type::Probe, 0);
-                h.seq = self.seq.fetch_add(1, Ordering::Relaxed);
-                let _ = self.sock.send_to(&t.wrap(v4, &self.crypt.seal(Dir::HostToPhone, &h, &probe(0))), t.server);
-            }
+        if self.link.turn().is_some() {
+            let mut h = hdr(Type::Probe, 0);
+            h.seq = self.seq.fetch_add(1, Ordering::Relaxed);
+            self.link.transmit_punch_copy(&self.sock, to, &self.crypt.seal(Dir::HostToPhone, &h, &probe(0)));
         }
     }
 
     /// Allocates our own relay (blocking, ~100 ms), permits the phone's candidates and keeps the
     /// allocation alive until the stream stops. Returns the relayed address to tell the phone.
     pub fn start_turn(self: &Arc<Self>, server: SocketAddr, user: String, pass: String) -> Option<std::net::SocketAddrV4> {
-        if self.turn().is_some() {
-            return None;
-        }
-        let t = Arc::new(Turn::new(server, user, pass).with_diagnostics(crate::log::line));
-        *self.turn.lock().unwrap() = Some(t.clone()); // the receive loop now routes the server's answers to it
-        let Some(relayed) = t.allocate(&self.sock) else {
-            *self.turn.lock().unwrap() = None;
-            crate::log::line("turn: allocation failed");
-            return None;
-        };
-        let v4 = |c: &Vec<SocketAddr>| c.iter().filter_map(|a| if let SocketAddr::V4(v) = a { Some(*v) } else { None }).collect::<Vec<_>>();
-        let cands = self.cands.lock().unwrap().clone();
-        t.permit(&self.sock, &v4(&cands));
-        crate::log::line(&format!("turn: relaying at {relayed}"));
         let weak = Arc::downgrade(self);
-        std::thread::spawn(move || loop {
-            for _ in 0..240 {
-                std::thread::sleep(Duration::from_secs(1));
-                let Some(sh) = weak.upgrade() else { return };
-                if sh.stopped() {
-                    t.refresh(&sh.sock, 0); // free the allocation now
-                    return;
-                }
-            }
-            let Some(sh) = weak.upgrade() else { return };
-            t.refresh(&sh.sock, 600);
-            let cands = sh.cands.lock().unwrap().clone();
-            t.permit(&sh.sock, &v4(&cands));
-        });
+        let relayed = self.link.start_turn(&self.sock, move || weak.upgrade().is_none_or(|sh| sh.stopped()), server, user, pass, Some(crate::log::line))?;
+        self.punch(std::iter::empty());
+        Some(relayed)
+    }
+
+    /// [`Shared::start_turn`] over TLS, for networks that block UDP to the relay.
+    pub fn start_turn_tls(self: &Arc<Self>, host: String, port: u16, user: String, pass: String) -> Option<std::net::SocketAddrV4> {
+        let weak = Arc::downgrade(self);
+        let relayed = self.link.start_turn_tls(&self.sock, move || weak.upgrade().is_none_or(|sh| sh.stopped()), host, port, user, pass, Some(crate::log::line))?;
         self.punch(std::iter::empty());
         Some(relayed)
     }
@@ -202,33 +191,27 @@ impl Shared {
     /// A new phone candidate: punch to it, and permit it on our relay if we have one.
     pub fn add_cand(self: &Arc<Self>, a: SocketAddr) {
         self.punch([a]);
-        if let (Some(t), SocketAddr::V4(v4)) = (self.turn(), a) {
-            let sh = self.clone();
-            std::thread::spawn(move || t.permit(&sh.sock, &[v4]));
-        }
+        self.link.permit_in_background(&self.sock, a);
     }
 
     /// One frame's packets, spread over at most ~4 ms so a burst doesn't overflow Wi-Fi queues.
-    /// Through a TURN relay, at most [`RELAY_PPS`] packets a second instead: relays drop bursts
+    /// Through a TURN relay, at most [`link::RELAY_PPS`] packets a second instead: relays drop bursts
     /// above their packet-rate limit (Cloudflare: 5–10 kpps per allocation), which keyframes hit.
-    fn send_paced(&self, pkts: &[(Header, Vec<u8>)]) {
-        if self.peer().is_some_and(|p| self.via_relay.lock().unwrap().contains(&p)) {
-            let t0 = Instant::now();
-            for (i, (h, p)) in pkts.iter().enumerate() {
-                let due = t0 + Duration::from_micros(i as u64 * 1_000_000 / RELAY_PPS);
-                if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                    if wait > Duration::from_micros(500) {
-                        std::thread::sleep(wait);
-                    }
-                }
+    fn send_paced_at(&self, pkts: &[(Header, Vec<u8>)], frame_due: Instant) {
+        if self.peer().is_some_and(|p| self.link.is_relayed(&p)) {
+            if let Some(wait)=frame_due.checked_duration_since(Instant::now()) {std::thread::sleep(wait);}
+            link::send_relay_paced(pkts, |(h, p)| {
                 self.send(*h, p);
-            }
+            });
             return;
         }
-        let groups = if pkts.len() <= 8 { 1 } else { 4 };
-        let t0 = Instant::now();
-        for (g, chunk) in pkts.chunks(pkts.len().div_ceil(groups).max(1)).enumerate() {
-            if let Some(wait) = (t0 + Duration::from_millis(g as u64)).checked_duration_since(Instant::now()) {
+        let (width, offset) = video_packet_schedule(pkts);
+        let lead=Duration::from_millis(3-offset);
+        // Finish systematic data at the frame deadline, not several ms after it.
+        // A late encoder still retains packet spacing rather than bursting.
+        let first=frame_due.checked_sub(lead).unwrap_or(frame_due).max(Instant::now());
+        for (g, chunk) in pkts.chunks(width).enumerate() {
+            if let Some(wait) = (first + Duration::from_millis(g as u64)).checked_duration_since(Instant::now()) {
                 std::thread::sleep(wait);
             }
             for (h, p) in chunk {
@@ -238,9 +221,62 @@ impl Shared {
     }
 }
 
+/// Without loss, the last systematic shard completes the frame. Keep its batch
+/// at 3 ms for every frame size; otherwise small frames arrive immediately and
+/// larger ones arrive 2–3 ms later despite identical encoder frame spacing.
+/// Parity after that batch retains its spacing for recovery.
+fn video_packet_schedule(pkts: &[(Header, Vec<u8>)]) -> (usize, u64) {
+    let groups = if pkts.len() <= 8 { 1 } else { 4 };
+    let width = pkts.len().div_ceil(groups).max(1);
+    let last_data = pkts.iter().rposition(|(h, _)| h.typ == Type::Video)
+        .unwrap_or(pkts.len().saturating_sub(1));
+    (width, 3 - (last_data / width) as u64)
+}
+
+fn encoded_packets(id:u32,e:&super::encode::Encoded,codec:Codec,fec:usize)->Vec<(Header,Vec<u8>)> {
+    let fh=FrameHeader{len:e.data.len() as u32,capture_us:e.capture_us,keyframe:e.key,refresh:e.refresh,codec};
+    let timing=secpar_stream::timing::begin();
+    let packets=packetize(id,&fh,&e.data,fec);
+    secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Packetize,timing);
+    packets
+}
+
+fn idle_repeat_due(since_send: Duration, recovery_requested: bool) -> bool {
+    recovery_requested || since_send >= Duration::from_millis(500)
+}
+
+/// Near-equal display rates are matched (e.g. 59.94 rather than 60) so a
+/// nominal stream clock cannot slowly run ahead of the captured display.
+fn stream_interval(fps: u32, refresh: Option<(u32,u32)>) -> Duration {
+    let fps = fps.max(1) as u128;
+    if let Some((num,den)) = refresh.filter(|(n,d)| *n>0 && *d>0) {
+        let (num,den) = (num as u128,den as u128);
+        let divisor = num.div_ceil(fps*den).max(1);
+        let requested = fps*den*divisor;
+        if num <= requested && num*100 >= requested*99 {
+            return Duration::from_nanos((1_000_000_000*den*divisor/num) as u64);
+        }
+    }
+    Duration::from_nanos((1_000_000_000/fps) as u64)
+}
+
+fn source_deadline(capture_us:u64, clock_us:u64, now:Instant, budget:Duration) -> Option<Instant> {
+    let age = Duration::from_micros(clock_us.checked_sub(capture_us)?);
+    if age > budget { return None; } // initial duplication can contain an old still image
+    now.checked_sub(age)?.checked_add(budget)
+}
+
+fn source_in_slot(capture_us:u64, clock_us:u64, now:Instant, slot:Instant) -> bool {
+    let target = if slot >= now { clock_us.saturating_add((slot-now).as_micros() as u64) }
+        else { clock_us.saturating_sub((now-slot).as_micros() as u64) };
+    // Tolerate small compositor timestamp variation, not a whole older frame.
+    capture_us.saturating_add(2_000) >= target
+}
+
 /// REPORT plaintext: (lossPermille, rttMs).
-fn parse_report(p: &[u8]) -> Option<(u16, u16)> {
-    (p.len() >= 16).then(|| (u16::from_be_bytes([p[4], p[5]]), u16::from_be_bytes([p[10], p[11]])))
+/// (loss ‰, RTT ms, frame queueing delay ms: bytes 12-13, zero from clients before 4.2.0-r22).
+fn parse_report(p: &[u8]) -> Option<(u16, u16, u16)> {
+    (p.len() >= 16).then(|| (u16::from_be_bytes([p[4], p[5]]), u16::from_be_bytes([p[10], p[11]]), u16::from_be_bytes([p[12], p[13]])))
 }
 
 fn probe(echo: u64) -> [u8; 16] {
@@ -250,23 +286,24 @@ fn probe(echo: u64) -> [u8; 16] {
     p
 }
 
-/// The receive loop: runs until BYE, `timeout` of silence (punching extends it), or `stop`.
+/// The receive loop: runs until BYE, `timeout` of silence (new candidates and relay setup extend
+/// it), or `stop`.
 pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, timeout: Duration) {
     let start = Instant::now();
     let (mut wait, mut next_punch) = (Duration::ZERO, start);
     let (mut last_rx, mut last_idr, mut probe_seq) = (Instant::now(), None::<Instant>, None::<u32>);
     let mut dedup = Dedup::default();
     let (mut input_pkts, mut input_log) = (0u64, Instant::now());
+    let (mut resent, mut resent_log) = (0u64, Instant::now());
     let mut buf = [0u8; 2048];
     loop {
         let punching = sh.punching();
-        if sh.stopped() || (last_rx.elapsed() >= timeout && !punching) {
+        if sh.stopped() || (last_rx.elapsed() >= timeout && !punching && !sh.link.searching()) {
             break;
         }
         let now = Instant::now();
         if punching && now >= next_punch {
-            let cands = sh.cands.lock().unwrap().clone();
-            for to in cands {
+            for to in sh.link.cands() {
                 sh.punch_one(to);
             }
             next_punch = now + sh.punch_every;
@@ -278,26 +315,24 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
         }
         // Errors include Windows' WSAECONNRESET after an ICMP "port unreachable": keep going.
         let Ok((n, mut from)) = sh.sock.recv_from(&mut buf) else { continue };
-        let relayed = match sh.turn() {
-            Some(t) if from == t.server => match t.on_packet(&buf[..n]) {
-                Some((peer, data)) => {
-                    from = SocketAddr::V4(peer);
-                    Some(data)
-                }
-                None => continue, // a TURN answer, delivered to the waiting request
-            },
-            _ => None,
-        };
+        let Some((peer, relayed)) = sh.link.unwrap(from, &buf[..n]) else { continue }; // else a TURN answer, delivered to the waiting request
+        from = peer;
         let pkt = relayed.as_deref().unwrap_or(&buf[..n]);
         if crate::remote::stun::is_stun(pkt) {
             continue; // a late STUN answer
         }
         let Some((h, p)) = sh.crypt.open(Dir::PhoneToHost, pkt) else { continue };
-        if relayed.is_some() && sh.via_relay.lock().unwrap().insert(from) {
+        if relayed.is_some() && sh.link.mark_relayed(from) {
             crate::log::line(&format!("turn: phone {from} reached us through the relay"));
         }
         last_rx = Instant::now();
         match h.typ {
+            Type::Probe if p.len() >= 16 && h.flags & secpar_stream::header::PATH_TEST != 0 => {
+                // A client timing another path: answer there, the stream stays put.
+                let mut r = hdr(Type::Probe, 0);
+                r.flags = secpar_stream::header::PATH_TEST;
+                sh.send_to(from, r, &probe(u64::from_be_bytes(p[..8].try_into().unwrap())));
+            }
             Type::Probe if p.len() >= 16 && probe_seq.is_none_or(|s| h.seq > s) => {
                 probe_seq = Some(h.seq);
                 let prev = sh.peer.lock().unwrap().replace(from);
@@ -320,10 +355,11 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 evs.into_iter().for_each(&mut *input)
             }
             Type::Report => {
-                if let Some((loss, rtt)) = parse_report(&p) {
-                    if let Some(t) = br.on_report(start.elapsed(), loss, rtt) {
+                if let Some((loss, rtt, queue)) = parse_report(&p) {
+                    let host = sh.host_delay.lock().unwrap().take_ms();
+                    if let Some(t) = br.on_report_net(start.elapsed(), loss, rtt, queue, host) {
                         if t.notch != sh.target.lock().unwrap().notch || t.kbps * 4 < sh.target.lock().unwrap().kbps * 3 {
-                            crate::log::line(&format!("bitrate: {} kbps, fec {}%, notch {} (loss {loss}‰, rtt {rtt} ms)", t.kbps, t.fec, t.notch));
+                            crate::log::line(&format!("bitrate: {} kbps, fec {}%, notch {} (loss {loss}‰, rtt {rtt} ms, queue {queue} ms)", t.kbps, t.fec, t.notch));
                         }
                         *sh.target.lock().unwrap() = t;
                     }
@@ -331,7 +367,19 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
             }
             Type::Idr if last_idr.is_none_or(|t| t.elapsed() >= IDR_EVERY) => {
                 last_idr = Some(Instant::now());
-                sh.idr.store(true, Ordering::Relaxed);
+                // [1]: a lost frame that a refresh sweep can heal; empty: a real key frame.
+                if p.first() == Some(&1) { sh.sweep.store(true, Ordering::Relaxed) } else { sh.idr.store(true, Ordering::Relaxed) }
+                if secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_request");}
+            }
+            Type::Nack => {
+                if let Some((frame_id, frags)) = secpar_stream::nack::decode(&p) {
+                    let sent = sh.resend(frame_id, &frags);
+                    resent += sent as u64;
+                    if resent_log.elapsed() >= Duration::from_secs(10) && resent > 0 {
+                        crate::log::line(&format!("stream: resent {resent} lost packets in the last 10 s"));
+                        (resent, resent_log) = (0, Instant::now());
+                    }
+                }
             }
             Type::Bye => break,
             _ => {}
@@ -352,8 +400,9 @@ struct ReadyInfo {
 }
 
 impl ReadyInfo {
-    fn msg(&self, (w, h): (u32, u32)) -> ServerMsg {
+    fn msg(&self, (w, h): (u32, u32), packed: bool) -> ServerMsg {
         ServerMsg::StreamReady {
+            chroma: packed.then(|| "444".into()),
             codec: codec_name(self.codec).into(),
             w,
             h,
@@ -378,6 +427,8 @@ struct Video {
     fps: u32,
     /// The display being captured.
     shown: capture::Display,
+    /// Frames carry 4:4:4 packed: the encoder's frame is twice the picture's height.
+    packed: bool,
 }
 
 impl Video {
@@ -386,159 +437,765 @@ impl Video {
         let err = |code: &str, msg: &str| ServerMsg::StreamError { code: code.into(), msg: msg.into() };
         crate::win::desk::wake_display(); // a display asleep from inactivity has nothing to capture
         let cap = SharedCapture::open(&p.display).ok_or_else(|| err("capture_failed", "the desktop can't be captured right now (locked?)"))?;
-        let (dev, ctx, luid, shown) = cap.device();
-        let avail = codecs_available(luid);
-        let codec = p
-            .codecs
-            .iter()
-            .filter_map(|c| parse_codec(c))
-            .find(|c| avail.contains(c))
-            .ok_or_else(|| err("no_encoder", "this PC's GPU can't encode any codec the phone decodes"))?;
-        let base = fit(cap.size().unwrap_or((1,1)), (p.w, p.h));
-        let fps = p.fps.clamp(1, 240);
-        let enc = Encoder::new(&dev, luid, codec, base, fps, kbps).map_err(|e| err("no_encoder", &e.message()))?;
-        Ok(Video { dev, ctx, luid, cap, enc, base, fps, shown })
+        let (capture_dev, capture_ctx, luid, shown) = cap.device();
+        let (dev, ctx) = if capture::isolated_gpu() {
+            // Conversion and encoding get their own device, avoiding DXGI
+            // capture's immediate-context lock while the encoder waits for output.
+            let (dev, ctx, _, adapter) = capture::device(&shown.id)
+                .ok_or_else(|| err("no_encoder", "the encoder GPU device could not be opened"))?;
+            if adapter != luid { return Err(err("no_encoder", "capture and encoder GPUs do not match")); }
+            (dev, ctx)
+        } else { (capture_dev, capture_ctx) };
+        let base=fit(cap.size().unwrap_or((1,1)),(p.w,p.h));
+        let fps=p.fps.clamp(1, 120);
+        let mut failure="No supported client codec".to_string();
+        let mut encoder=None;
+        // 4:4:4 first when asked for; an encoder that refuses the taller frame falls back to 4:2:0.
+        // Only when the client's bitrate can carry the taller frame; a soupy 4:4:4 looks worse than 4:2:0.
+        let fits = secpar_host_core::bitrate::full_colour_fits(p.max_kbps, base, fps);
+        if p.chroma444 && !fits {
+            crate::log::line(&format!("stream: full colour needs more than {} kbps at this size; using 4:2:0", p.max_kbps));
+        }
+        let tries: &[bool] = if p.chroma444 && fits && can_pack(base) { &[true, false] } else { &[false] };
+        'tries: for &packed in tries {
+            let frame = if packed { (base.0, base.1 * 2) } else { base };
+            // The client's first codec that opens, unless the GPU can only run it in its slow mode
+            // and a later one runs in its fast mode (HEVC on older Intel GPUs: about 30 fps).
+            let mut slow=None;
+            for codec in p.codecs.iter().filter_map(|c|parse_codec(c)) {
+                match Encoder::selected(&dev,luid,codec,frame,fps,kbps,&p.encoder) {
+                    Ok(found) if found.fast()=>{encoder=Some((found,packed));break 'tries;}
+                    Ok(found)=>{if slow.is_none(){slow=Some(found);}}
+                    Err(error)=>failure=error.message(),
+                }
+            }
+            if let Some(found)=slow {encoder=Some((found,packed));break 'tries;}
+        }
+        let (enc,packed)=encoder.ok_or_else(||err("no_encoder",&failure))?;
+        Ok(Video { dev, ctx, luid, cap, enc, base, fps, shown, packed })
     }
 
-    fn shown(&self, notify: &Notify) {
-        *crate::input::STREAM_RECT.lock().unwrap() = Some(self.shown.rect);
-        notify(ServerMsg::StreamDisplays { list: capture::displays(), current: self.shown.id.clone() });
+    /// The picture the client shows: the encoder's frame without the packing.
+    fn picture(&self) -> (u32, u32) {
+        let (w, h) = self.enc.size;
+        if self.packed { (w, h / 2) } else { (w, h) }
     }
 
-    fn run(mut self, sh: &Shared, ready: &ReadyInfo, notify: &Notify, p: &Params) {
-        self.shown(notify);
-        let interval = Duration::from_secs(1) / self.fps;
-        let (mut last_enc, mut pending) = (Instant::now(), false);
-        // Token bucket: at most `fps` frames per second on average, bursts of 2. A fixed frame
-        // clock would beat against the display's own refresh and hold frames up to a frame.
-        let (mut tokens, mut refill) = (2.0f64, Instant::now());
+    /// After a failed encode: logs it and opens the encoder again, so one bad frame does not end
+    /// the stream. False when the encoder can't be reopened or keeps failing.
+    fn recover(&mut self, e: &windows::core::Error, fails: &mut u32, kbps: u32, settings: &super::encode::Settings) -> bool {
+        *fails += 1;
+        crate::log::line(&format!("stream: encode failed ({}): {}", *fails, e.message()));
+        if *fails > 3 {
+            crate::log::line("stream: the encoder keeps failing; ending the stream");
+            return false;
+        }
+        match Encoder::selected(&self.dev, self.luid, self.enc.codec(), self.enc.size, self.fps, kbps, settings) {
+            Ok(enc) => {
+                self.enc = enc;
+                true
+            }
+            Err(e) => {
+                crate::log::line(&format!("stream: the encoder could not be reopened: {}", e.message()));
+                false
+            }
+        }
+    }
+
+    fn converter(&self, input: (u32, u32)) -> Option<Convert> {
+        Convert::for_stream(&self.dev, &self.ctx, input, self.picture(), self.packed,
+            self.enc.retains_conversion_input()).ok()
+    }
+
+    fn info(&self) -> GroupInfo {
+        GroupInfo { shown: self.shown.id.clone(), codec: self.enc.codec(), packed: self.packed, fps: self.fps, base: self.base, picture: self.picture() }
+    }
+
+    /// Points the viewer's input at the display and lists the displays, with the pointer's shape.
+    fn show_to(&self, m: &Member, shape: &Option<ServerMsg>) {
+        *m.p.rect.lock().unwrap() = Some(self.shown.rect);
+        (m.notify)(ServerMsg::StreamDisplays { list: capture::displays(), current: self.shown.id.clone() });
+        if let Some(s) = shape {
+            (m.notify)(s.clone());
+        }
+    }
+
+    /// A `stream.ready` when the viewer's picture changed (or `always`, after a display switch).
+    fn announce(&self, m: &mut Member, always: bool) {
+        let now = (self.enc.codec(), self.picture(), self.packed);
+        if always || m.announced != Some(now) {
+            m.ready.codec = now.0;
+            (m.notify)(m.ready.msg(now.1, now.2));
+            m.announced = Some(now);
+        }
+    }
+
+    fn run(mut self, group: &Group, mut members: Vec<Member>) {
+        // A host on Wi-Fi: no background scans while it streams (12-29% loss seen on a T480).
+        let _wlan = secpar_network::wlan::hold(Some(crate::log::line));
+        // The host's encoder settings: the same in every viewer's parameters.
+        let mut settings = members[0].p.encoder.clone();
+        // Encode time while gradual refresh is on: on some Intel GPUs it costs half the frame rate.
+        let mut cost = (Instant::now(), Duration::ZERO, 0u32);
+        // Size steps taken because encoding took too long for the frame rate, and since when it
+        // has been fast enough again. Capture waits for encoding, so a slow encoder caps the frame
+        // rate (Bryan's busy Intel GPU: 23 ms a frame, 40 fps); a smaller picture keeps 60.
+        let (mut speed_notch, mut fast_since) = (0u8, None::<Instant>);
+        // Since when the bitrate has been too low for full colour (see below).
+        let mut thin_since: Option<Instant> = None;
+        let mut interval = stream_interval(self.fps, self.cap.refresh_rate());
+        let mut work_budget = interval.min(Duration::from_millis(10));
+        let mut pending = false;
+        // One send per frame interval, sampled from the newest captured image. Sending on DXGI
+        // delivery made arrival spacing follow capture jitter, which a client on a fixed refresh
+        // turns into held and doubled pictures.
+        let mut next_due = Instant::now();
+        let mut started = false;
+        let mut source_clock = false;
+        let mut last_send = Instant::now() - interval * 2;
+        let mut sweep_remaining = 0u32;
+        // An encoder with two frames in flight (Quick Sync without low power) holds the newest
+        // picture until the next one goes in: on a still screen a repeat pushes it out at the
+        // next slot instead of the idle repeat half a second later.
+        let mut held = false;
+        // Encoded units wait here for their send slot. Encoding never runs at the deadline.
+        let mut prepared: std::collections::VecDeque<super::encode::Encoded> = std::collections::VecDeque::new();
+        let mut prepared_packets: Option<Arc<Vec<(Header,Vec<u8>)>>> = None;
         let mut img: Option<Arc<capture::FrameTexture>> = None;
         let mut conv: Option<Convert> = None;
         let (mut frame_id, mut cap_us) = (0u32, 0u64);
-        let mut applied = *sh.target.lock().unwrap();
-        let mut last_cursor = None;
-        while !sh.stopped() {
-            let t = *sh.target.lock().unwrap();
-            if let Some(id) = sh.switch.lock().unwrap().take().filter(|id| *id != self.shown.id) {
-                // same codec (the phone's decoder is set up for it), then the current notch below
-                let p = Params { display: id, codecs: vec![codec_name(self.enc.codec()).into()], ..p.clone() };
-                if let Ok(v) = Video::open(&p, t.kbps) {
-                    crate::log::line(&format!("stream: switched to {}", v.shown.id));
-                    self = v;
-                    (img, conv, pending, last_cursor) = (None, None, false, None);
-                    applied.notch = 0;
-                    sh.idr.store(true, Ordering::Relaxed);
-                    notify(ready.msg(self.enc.size));
-                    self.shown(notify);
-                    let [l, t, r, b] = self.shown.rect;
-                    // SAFETY: plain cursor move; the pointer follows the view to the new display.
-                    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos((l + r) / 2, (t + b) / 2) };
+        let mut applied = combined(&members);
+        let (mut pointer_visible, mut hotspot) = (true, (0i32, 0i32));
+        // The pointer's shape, for viewers that join later.
+        let mut shape: Option<ServerMsg> = None;
+        let mut want = (members[0].p.w, members[0].p.h);
+        let mut lats: Vec<u64> = Vec::new();
+        let mut fails = 0u32;
+        let mut key_all = false;
+        let mut st = Pace::new();
+        for m in &mut members {
+            self.announce(m, false);
+            self.show_to(m, &shape);
+        }
+        loop {
+            st.maybe_log();
+            let joined = std::mem::take(&mut *group.joining.lock().unwrap());
+            for mut m in joined {
+                self.announce(&mut m, false);
+                self.show_to(&m, &shape);
+                members.push(m);
+                crate::log::line(&format!("stream: a viewer joined the {} stream ({} watching)", self.shown.id, members.len()));
+            }
+            members.retain(Member::keep);
+            if members.is_empty() {
+                if group.close(false) {
+                    break;
+                }
+                continue;
+            }
+            for m in &mut members {
+                // A viewer starts on a key frame: the first one after its address is known.
+                if !m.started && !m.key_asked && m.sh.peer().is_some() {
+                    m.key_asked = true;
+                    key_all = true;
+                }
+            }
+            let mut t = combined(&members);
+            // Fewer pixels when this host's encoder can't keep the frame rate (below).
+            t.notch = t.notch.max(speed_notch);
+            if members.len() == 1 {
+                let (new_display, new_size, mp) = {
+                    let m = &members[0];
+                    let d = m.sh.switch.lock().unwrap().take().filter(|id| *id != self.shown.id);
+                    let s = m.sh.resize.lock().unwrap().take().filter(|s| *s != want);
+                    (d, s, m.p.clone())
+                };
+                if new_display.is_some() || new_size.is_some() {
+                    want = new_size.unwrap_or(want);
+                    let changed_display = new_display.is_some();
+                    // same codec (the decoder is set up for it), then the current notch below
+                    let p = Params { display: new_display.unwrap_or_else(|| self.shown.id.clone()), w: want.0, h: want.1, codecs: vec![codec_name(self.enc.codec()).into()], ..mp };
+                    if let Ok(v) = Video::open(&p, t.kbps) {
+                        crate::log::line(&format!("stream: switched to {}", v.shown.id));
+                        self = v;
+                        interval = stream_interval(self.fps, self.cap.refresh_rate());
+                        work_budget = interval.min(Duration::from_millis(10));
+                        source_clock = false;
+                        prepared.clear();
+                        prepared_packets = None;
+                        (img, conv, pending, members[0].cursor) = (None, None, false, None);
+                        applied.notch = 0;
+                        key_all = true;
+                        *group.info.lock().unwrap() = self.info();
+                        self.announce(&mut members[0], true);
+                        self.show_to(&members[0], &shape);
+                        if changed_display {
+                            let [l, t, r, b] = self.shown.rect;
+                            // SAFETY: move only for an explicitly selected display, never a stream resize.
+                            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos((l + r) / 2, (t + b) / 2) };
+                        }
+                    }
+                }
+            } else {
+                // A shared picture keeps its size until one viewer has it alone. A viewer moving
+                // to another display leaves for that display's pipeline.
+                let mut i = 0;
+                while i < members.len() {
+                    let id = members[i].sh.switch.lock().unwrap().take().filter(|id| *id != self.shown.id);
+                    match id {
+                        Some(id) => {
+                            let mut m = members.remove(i);
+                            m.p.display = id;
+                            (m.announced, m.started, m.key_asked, m.cursor) = (None, false, false, None);
+                            place(m);
+                        }
+                        None => i += 1,
+                    }
+                }
+            }
+            // Gradual refresh that makes the encoder too slow for the frame rate (Quick Sync on
+            // Bryan's PC: 28 ms a frame at 1920x804, 12-18 ms without) is worse than a key frame
+            // after a loss: the rest of the stream recovers with key frames instead.
+            if cost.0.elapsed() >= Duration::from_secs(3) {
+                let avg = if cost.2 == 0 { Duration::ZERO } else { cost.1 / cost.2 };
+                // The stream keeps the size the person chose (owner, 2026-12-04): a slow encoder
+                // costs frame rate, never resolution.
+                let max_notch = 0u8;
+                // Judged on a busy stream only, against the whole frame time: the first frames of a
+                // new encoder and a few frames of a still desktop ran 11-14 ms on NIGG10's NVENC
+                // (8 ms after), and losing gradual refresh there turned every loss into a key
+                // frame, which pulsed on a lossy link.
+                if !settings.no_refresh && self.enc.refreshing() && cost.2 >= 90 && avg * 100 > interval * 85 {
+                    crate::log::line(&format!("stream: gradual refresh slows this encoder ({:.0} ms a frame); recovering with key frames instead", avg.as_secs_f64() * 1000.));
+                    settings.no_refresh = true;
+                    applied.notch = u8::MAX; // reopens the encoder below
+                } else if cost.2 > 0 && avg * 10 > interval * 8 && speed_notch < max_notch {
+                    speed_notch += 1;
+                    fast_since = None;
+                    crate::log::line(&format!("stream: encoding takes {:.0} ms a frame, too slow for {} fps; one size down", avg.as_secs_f64() * 1000., self.fps));
+                } else if speed_notch > 0 && cost.2 > 0 && avg * 10 < interval * 4 {
+                    if fast_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(30) {
+                        speed_notch -= 1;
+                        fast_since = None;
+                        crate::log::line(&format!("stream: encoding has room again ({:.0} ms a frame); one size up", avg.as_secs_f64() * 1000.));
+                    }
+                } else {
+                    fast_since = None;
+                }
+                cost = (Instant::now(), Duration::ZERO, 0);
+            }
+            // Full colour needs about twice the bits. When the link stays too thin for it, the rest
+            // of the stream is 4:2:0: one restart instead of a soupy picture.
+            if self.packed {
+                if secpar_host_core::bitrate::full_colour_fits(t.kbps, notch_size(self.base.0, self.base.1, t.notch), self.fps) {
+                    thin_since = None;
+                } else if thin_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5) {
+                    crate::log::line(&format!("stream: {} kbps is too little for full colour; switching to 4:2:0", t.kbps));
+                    self.packed = false;
+                    applied.notch = u8::MAX; // reopens the encoder below
                 }
             }
             if t.notch != applied.notch {
                 let size = notch_size(self.base.0, self.base.1, t.notch);
-                match Encoder::new(&self.dev, self.luid, self.enc.codec(), size, self.fps, t.kbps) {
+                let frame = if self.packed { (size.0, size.1 * 2) } else { size };
+                match Encoder::selected(&self.dev, self.luid, self.enc.codec(), frame, self.fps, t.kbps, &settings) {
                     Ok(e) => {
                         self.enc = e;
+                        prepared.clear();
+                        prepared_packets = None;
                         conv = None;
-                        notify(ready.msg(size));
+                        *group.info.lock().unwrap() = self.info();
+                        for m in &mut members {
+                            self.announce(m, true);
+                        }
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        crate::log::line(&format!("stream: no encoder at the new size: {}", e.message()));
+                        break;
+                    }
                 }
             } else if t.kbps != applied.kbps {
                 let _ = self.enc.set_bitrate(t.kbps);
             }
             applied = t;
 
-            let now = Instant::now();
-            tokens = (tokens + now.duration_since(refill).as_secs_f64() * self.fps as f64).min(2.0);
-            refill = now;
-            let due = if tokens >= 1.0 { now } else { now + interval.mul_f64(1.0 - tokens) };
-            if !(pending && now >= due) {
-                // DXGI's own timeouts run on the coarse system tick: sleep precisely, poll with 0.
-                let got = if pending {
-                    std::thread::sleep(due - now);
-                    self.cap.next(Duration::ZERO) // the newest image at the deadline
-                } else {
-                    // nothing new for two frame times: send the last image again
-                    poll(&mut self.cap, (last_enc + interval * 2).max(due), sh)
-                };
-                if std::mem::take(&mut self.cap.reinit) {
-                    conv = None;
-                    sh.idr.store(true, Ordering::Relaxed);
+            // Pull the newest capture without waiting, then convert and encode it at once. The
+            // send deadline then only pays for packetising, so arrival spacing is the grid.
+            // The pointer straight from Windows, every pass: capture reports pointer moves late on
+            // some displays (a virtual display gets them only with new frames), so the drawn cursor
+            // trailed behind. Capture still says whether it is visible and gives its shape.
+            let mut at = windows::Win32::Foundation::POINT::default();
+            // SAFETY: plain out-param call. It fails off the input desktop; capture's position is used then.
+            let polled = unsafe { windows::Win32::UI::WindowsAndMessaging::GetPhysicalCursorPos(&mut at) }.is_ok();
+            if polled {
+                // Desktop pixels → the picture: the pointer's hot spot, where clients put the shape's hotspot.
+                let [l, t, r, b] = self.shown.rect;
+                let (pw, ph) = self.picture();
+                let inside = at.x >= l && at.x < r && at.y >= t && at.y < b;
+                let c = ((at.x - l) * pw as i32 / (r - l).max(1), (at.y - t) * ph as i32 / (b - t).max(1), inside && pointer_visible);
+                for m in &mut members {
+                    m.pointer(c);
                 }
-                if let Some(f) = &got {
-                    let desk = self.cap.size().unwrap_or(self.base);
-                    if let Some(p) = &f.pointer {
-                        let (sw, sh_) = self.enc.size;
-                        let c = (p.x * sw as i32 / desk.0.max(1) as i32, p.y * sh_ as i32 / desk.1.max(1) as i32, p.visible);
-                        if last_cursor != Some(c) {
-                            last_cursor = Some(c);
-                            sh.send(hdr(Type::Cursor, 0), &cursor::packet(c.0, c.1, c.2));
+            }
+            if let Some(f) = self.cap.next(Duration::ZERO) {
+                let desk = self.cap.size().unwrap_or(self.base);
+                if let Some(p) = &f.pointer {
+                    pointer_visible = p.visible;
+                    if !polled {
+                        // Positions are for the picture, not a packed (4:4:4) frame twice its height.
+                        let (sw, sh_) = self.picture();
+                        // Capture gives the shape's top-left corner; clients place the hot spot.
+                        let c = ((p.x + hotspot.0) * sw as i32 / desk.0.max(1) as i32, (p.y + hotspot.1) * sh_ as i32 / desk.1.max(1) as i32, p.visible);
+                        for m in &mut members {
+                            m.pointer(c);
                         }
                     }
-                    if let Some(png) = f.shape.as_ref().and_then(|s| cursor::png(s).map(|p| (p, s.hx, s.hy))) {
-                        notify(ServerMsg::CursorShape { png: STANDARD.encode(&png.0), hx: png.1, hy: png.2 });
+                }
+                if let Some(s) = &f.shape {
+                    hotspot = (s.hx, s.hy);
+                }
+                if let Some(png) = f.shape.as_ref().and_then(|s| cursor::png(s).map(|p| (p, s.hx, s.hy))) {
+                    let msg = ServerMsg::CursorShape { png: STANDARD.encode(&png.0), hx: png.1, hy: png.2 };
+                    for m in &members {
+                        (m.notify)(msg.clone());
                     }
-                    if f.tex.is_some() {
-                        img = f.tex.clone();
-                        cap_us = f.capture_us;
-                        pending = true;
+                    shape = Some(msg);
+                }
+                if f.tex.is_some() {
+                    st.captured += 1;
+                    img = f.tex.clone();
+                    cap_us = f.capture_us;
+                    pending = true;
+                    if !source_clock {
+                        if let Some(due) = source_deadline(cap_us, now_us(), Instant::now(), work_budget) {
+                            next_due = due;
+                            source_clock = true;
+                            if secpar_stream::timing::enabled() { eprintln!("frame_timing stage=host.source_clock budget_us={} period_ns={}", work_budget.as_micros(), interval.as_nanos()); }
+                        } else if !started {
+                            next_due = Instant::now() + work_budget;
+                        }
+                        started = true;
                     }
                 }
-                if Instant::now() < due || (got.is_some() && !pending) {
-                    continue; // early, or only the pointer moved
+            }
+            if std::mem::take(&mut self.cap.reinit) {
+                conv = None;
+                interval = stream_interval(self.fps, self.cap.refresh_rate());
+                work_budget = interval.min(Duration::from_millis(10));
+                source_clock = false;
+                key_all = true;
+            }
+            let watched = members.iter().any(|m| m.sh.peer().is_some());
+            // Sample the source slot, not an old capture encoded early and held
+            // for a send timer. Faster capture rates keep only their newest image.
+            let encode_due = next_due.checked_sub(work_budget).unwrap_or(next_due);
+            let now = Instant::now();
+            // A frame not sent yet also counts when it is at most one interval old. A game that
+            // presents its own 60 fps drifts against this grid; requiring its frames to land inside
+            // each slot turned about every other one into a repeat (30 fps from a 60 fps game).
+            let unsent_fresh = pending && now_us().saturating_sub(cap_us) <= interval.as_micros() as u64;
+            let current = !source_clock || unsent_fresh || source_in_slot(cap_us, now_us(), now, encode_due);
+            if pending && prepared.is_empty() && watched && now >= encode_due && current {
+                if let (Some(src), Some(size)) = (img.as_ref(), self.cap.size()) {
+                    if conv.is_none() {
+                        conv = self.converter(size);
+                    }
+                    let timing = secpar_stream::timing::begin();
+                    if let Some(nv12) = conv.as_mut().and_then(|c| {let t0=Instant::now();let r=c.convert_frame(src).ok();st.convert.add(t0.elapsed());r}) {
+                        secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Convert, timing);
+                        let timing = secpar_stream::timing::begin();
+                        let (join, asked) = take_key(&members, &mut key_all);
+                        // A loss heals with a refresh sweep where the encoder can start one.
+                        let force = join || (asked && !self.enc.recover());
+                        if force { sweep_remaining = 0; }
+                        else if asked { sweep_remaining = (self.fps / 2).max(10); }
+                        if force && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_encode repeat=false");}
+                        let t0 = Instant::now();
+                        let encoded = self.enc.encode(&nv12, cap_us, force);
+                        { let took = t0.elapsed(); st.encode.add(took); cost.1 += took; cost.2 += 1; }
+                        match encoded {
+                            Ok(outs) => {
+                                secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Encode, timing);
+                                prepared.extend(outs);
+                                pending = false;
+                                held = !self.enc.fast();
+                                fails = 0;
+                            }
+                            Err(e) => {
+                                if !self.recover(&e, &mut fails, t.kbps, &settings) {
+                                    break;
+                                }
+                                key_all = true; // a new encoder starts with a key frame
+                            }
+                        }
+                    }
                 }
             }
-            // Due: the newest image, or the last one again (keeps the phone's decoder flowing).
-            let repeat = !pending;
-            pending = false;
-            last_enc = Instant::now();
-            tokens -= 1.0;
-            let Some(src) = img.as_ref().filter(|_| sh.peer().is_some()) else { continue };
-            let Some(size) = self.cap.size() else { continue };
-            #[cfg(test)] let trace_start = Instant::now();
-            if conv.is_none() {
-                conv = Convert::new(&self.dev, &self.ctx, size, self.enc.size).ok();
+            if prepared_packets.is_none() {
+                if let Some(e)=prepared.front() {prepared_packets=Some(Arc::new(encoded_packets(frame_id,e,self.enc.codec(),t.fec as usize)));}
             }
-            let Some(nv12) = conv.as_mut().and_then(|c| c.convert(src).ok()) else { continue };
-            #[cfg(test)] let trace_convert = trace_start.elapsed();
-            let force = sh.idr.swap(false, Ordering::Relaxed);
-            let Ok(outs) = self.enc.encode(&nv12, if repeat { now_us() } else { cap_us }, force) else { break };
-            #[cfg(test)] let trace_encode = trace_start.elapsed();
-            for e in outs {
-                let fh = FrameHeader { len: e.data.len() as u32, capture_us: e.capture_us, keyframe: e.key, codec: self.enc.codec() };
-                sh.send_paced(&packetize(frame_id, &fh, &e.data, t.fec as usize));
-                frame_id = frame_id.wrapping_add(1);
+            let first_due=prepared_packets.as_deref().map(|packets| {
+                let (_,offset)=video_packet_schedule(packets);
+                next_due.checked_sub(Duration::from_millis(3-offset)).unwrap_or(next_due)
+            }).unwrap_or(next_due);
+            let now = Instant::now();
+            if now < first_due {
+                // DXGI's own timeouts run on the coarse system tick: poll at 1 ms.
+                std::thread::sleep((first_due - now).min(Duration::from_millis(1)));
+                continue;
             }
-            #[cfg(test)] if frame_id.is_multiple_of(60) {
-                eprintln!("video timing frame={frame_id} convert={trace_convert:?} encode={:?} send={:?} repeat={repeat}", trace_encode-trace_convert, trace_start.elapsed()-trace_encode);
+            // Due: send a fresh picture, or a keepalive when the last picture is still on screen.
+            secpar_stream::timing::mark(secpar_stream::timing::Stage::Selected);
+            let frame_due=next_due;
+            next_due += interval;
+            if next_due <= now {
+                next_due = now + interval;
+                source_clock = false; // reacquire the capture phase after a real stall
             }
+            let encode_now = prepared.is_empty();
+            let repeat = encode_now && !pending;
+            if repeat && !held && !idle_repeat_due(last_send.elapsed(), key_all || members.iter().any(|m| {
+                m.sh.idr.load(Ordering::Relaxed) || m.sh.sweep.load(Ordering::Relaxed)
+            })) {
+                continue;
+            }
+            if encode_now {
+                let (Some(src), Some(size)) = (img.as_ref().filter(|_| watched), self.cap.size()) else { continue };
+                if conv.is_none() {
+                    conv = self.converter(size);
+                }
+                let timing = secpar_stream::timing::begin();
+                let Some(nv12) = conv.as_mut().and_then(|c| {let t0=Instant::now();let r=c.convert_frame(src).ok();st.convert.add(t0.elapsed());r}) else { continue };
+                secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Convert, timing);
+                let timing = secpar_stream::timing::begin();
+                let (join, asked) = take_key(&members, &mut key_all);
+                // A sweep needs a run of frames. Finish recovery in one frame on a still screen.
+                let force = join || (repeat && (asked || sweep_remaining > 0)) || (asked && !self.enc.recover());
+                if force { sweep_remaining = 0; }
+                else if asked { sweep_remaining = (self.fps / 2).max(10); }
+                if force && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_encode repeat=true");}
+                let stamp = if pending { cap_us } else { now_us() };
+                let t0 = Instant::now();
+                let encoded = self.enc.encode(&nv12, stamp, force);
+                { let took = t0.elapsed(); st.encode.add(took); cost.1 += took; cost.2 += 1; }
+                let outs = match encoded {
+                    Ok(outs) => {
+                        fails = 0;
+                        outs
+                    }
+                    Err(e) => {
+                        if !self.recover(&e, &mut fails, t.kbps, &settings) {
+                            break;
+                        }
+                        key_all = true;
+                        continue;
+                    }
+                };
+                secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Encode, timing);
+                pending = false;
+                held = !repeat && !self.enc.fast();
+                prepared.extend(outs);
+            }
+            let Some(e) = prepared.pop_front() else { continue };
+            if e.key && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_output");}
+            secpar_stream::timing::mark(secpar_stream::timing::Stage::Encoded);
+            let packets=prepared_packets.take().unwrap_or_else(||Arc::new(encoded_packets(frame_id,&e,self.enc.codec(),t.fec as usize)));
+            let timing=secpar_stream::timing::begin();
+            for m in &mut members {
+                m.deliver(&packets, frame_due, e.key);
+            }
+            st.sent += 1;
+            st.repeats += repeat as u32;
+            sweep_remaining = sweep_remaining.saturating_sub(1);
+            secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Send,timing);
+            secpar_stream::timing::mark(secpar_stream::timing::Stage::Sent);
+            last_send = Instant::now();
+            if !repeat {
+                let age = now_us().saturating_sub(e.capture_us);
+                if secpar_stream::timing::enabled() {
+                    lats.push(age);
+                    if lats.len() == 300 {
+                        let mut s = lats.clone(); s.sort_unstable();
+                        let g = |p: f64| s[((s.len() - 1) as f64 * p).round() as usize];
+                        eprintln!("frame_timing stage=host.capture_to_sent n={} p50_us={} p95_us={} max_us={}", s.len(), g(0.5), g(0.95), s.last().copied().unwrap_or(0));
+                        lats.clear();
+                    }
+                }
+            }
+            frame_id = frame_id.wrapping_add(1);
         }
-        sh.stop.store(true, Ordering::Relaxed);
+        group.close(true);
+        for m in &members {
+            m.sh.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Starts a pipeline for its first viewer and lets others join it.
+    fn lead(self, first: Member) {
+        let group = Arc::new(Group { info: Mutex::new(self.info()), joining: Mutex::default(), closed: AtomicBool::new(false) });
+        GROUPS.lock().unwrap().push(group.clone());
+        self.run(&group, vec![first]);
     }
 }
 
-/// The next capture event, or None at `until`.
-fn poll(cap: &mut SharedCapture, until: Instant, sh: &Shared) -> Option<capture::GpuFrame> {
-    loop {
-        let f = cap.next(Duration::ZERO);
-        if f.is_some() || Instant::now() >= until || sh.stopped() {
-            return f;
+/// Packets of one frame, and when its sending should finish.
+type Outgoing = (Arc<Vec<(Header, Vec<u8>)>>, Instant);
+
+/// One viewer of a pipeline: its own socket, keys, address and messages, fed by the shared encoder.
+struct Member {
+    sh: Arc<Shared>,
+    p: Params,
+    notify: Notify,
+    ready: ReadyInfo,
+    /// To this viewer's sending thread, which paces the packets out.
+    out: std::sync::mpsc::SyncSender<Outgoing>,
+    /// What its last `stream.ready` said; None when it needs a new one.
+    announced: Option<(Codec, (u32, u32), bool)>,
+    /// Frames go out from the first key frame on: a viewer that joins mid-stream can't decode before it.
+    started: bool,
+    key_asked: bool,
+    cursor: Option<(i32, i32, bool)>,
+}
+
+impl Member {
+    /// Still watching. Checked before every frame: a friend never follows the owner onto the lock screen.
+    fn keep(&self) -> bool {
+        if self.sh.stopped() {
+            return false;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        if let Some(g) = &self.p.gate {
+            if crate::win::desk::locked_or_unknown() {
+                g.close_because("locked");
+            }
+            if !g.view() {
+                self.sh.stop.store(true, Ordering::Relaxed);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn pointer(&mut self, c: (i32, i32, bool)) {
+        if self.cursor != Some(c) && self.sh.send(hdr(Type::Cursor, 0), &cursor::packet(c.0, c.1, c.2)) {
+            self.cursor = Some(c);
+        }
+    }
+
+    fn deliver(&mut self, packets: &Arc<Vec<(Header, Vec<u8>)>>, due: Instant, key: bool) {
+        if self.sh.peer().is_none() || !(self.started || key) {
+            return;
+        }
+        self.started = true;
+        // Full only when its sending is a few frames behind; the client asks for what it missed.
+        let _ = self.out.try_send((packets.clone(), due));
+    }
+}
+
+/// What the shared encoder runs at: the lowest bitrate and size any viewer's link takes, and the
+/// most FEC any asks for.
+fn combined(members: &[Member]) -> Target {
+    let mut t = *members[0].sh.target.lock().unwrap();
+    for m in &members[1..] {
+        let o = *m.sh.target.lock().unwrap();
+        t.kbps = t.kbps.min(o.kbps);
+        t.notch = t.notch.max(o.notch);
+        t.fec = t.fec.max(o.fec);
+    }
+    t
+}
+
+/// A key frame when any viewer asked for one.
+/// (a key frame is needed: a viewer joined or asked for one; a viewer lost a frame that a refresh
+/// sweep can heal).
+fn take_key(members: &[Member], all: &mut bool) -> (bool, bool) {
+    let (mut key, mut sweep) = (std::mem::take(all), false);
+    for m in members {
+        key |= m.sh.idr.swap(false, Ordering::Relaxed);
+        sweep |= m.sh.sweep.swap(false, Ordering::Relaxed);
+    }
+    (key, sweep)
+}
+
+/// Viewers of one display share its capture and one encoder: a T480's Quick Sync ran two 60 fps
+/// encodes but not three. Viewers joining wait in `joining` for the video thread.
+struct Group {
+    info: Mutex<GroupInfo>,
+    joining: Mutex<Vec<Member>>,
+    closed: AtomicBool,
+}
+
+#[derive(Clone)]
+struct GroupInfo {
+    shown: String,
+    codec: Codec,
+    packed: bool,
+    fps: u32,
+    base: (u32, u32),
+    picture: (u32, u32),
+}
+
+static GROUPS: Mutex<Vec<Arc<Group>>> = Mutex::new(Vec::new());
+
+impl GroupInfo {
+    /// A viewer can watch this pipeline: same display, a codec it decodes, 4:4:4 only if it shows it.
+    fn fits(&self, p: &Params, shown: Option<&str>) -> bool {
+        shown == Some(self.shown.as_str())
+            && p.codecs.iter().filter_map(|c| parse_codec(c)).any(|c| c == self.codec)
+            && (!self.packed || p.chroma444)
+    }
+}
+
+impl Group {
+    /// Hands the viewer back when the pipeline closed in the meantime.
+    fn add(&self, m: Member) -> Result<(), Member> {
+        let mut joining = self.joining.lock().unwrap();
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(m);
+        }
+        joining.push(m);
+        Ok(())
+    }
+
+    /// Takes the pipeline off the list. Without `force`, only while nobody is joining.
+    fn close(&self, force: bool) -> bool {
+        let mut groups = GROUPS.lock().unwrap();
+        let mut joining = self.joining.lock().unwrap();
+        if !force && !joining.is_empty() {
+            return false;
+        }
+        self.closed.store(true, Ordering::Relaxed);
+        groups.retain(|g| !std::ptr::eq(g.as_ref(), self));
+        for m in joining.drain(..) {
+            m.sh.stop.store(true, Ordering::Relaxed);
+        }
+        true
+    }
+}
+
+/// The display a stream of `display` captures (empty or unknown: the primary one).
+fn shown_for(display: &str) -> Option<String> {
+    let all = capture::displays();
+    all.iter().find(|d| !display.is_empty() && d.id == display).or_else(|| all.iter().find(|d| d.primary)).map(|d| d.id.clone())
+}
+
+/// The open pipeline a viewer with these parameters can join.
+fn find_group(p: &Params) -> Option<(Arc<Group>, GroupInfo)> {
+    let shown = shown_for(&p.display);
+    let groups = GROUPS.lock().unwrap();
+    groups.iter().find_map(|g| {
+        let info = g.info.lock().unwrap().clone();
+        (!g.closed.load(Ordering::Relaxed) && info.fits(p, shown.as_deref())).then(|| (g.clone(), info))
+    })
+}
+
+/// Puts a viewer into the pipeline already streaming its display, or starts one for it.
+fn place(m: Member) {
+    let m = match find_group(&m.p) {
+        Some((g, _)) => match g.add(m) {
+            Ok(()) => return,
+            Err(m) => m,
+        },
+        None => m,
+    };
+    std::thread::spawn(move || {
+        let _com = Com::init();
+        let _prio = Realtime::enter();
+        let kbps = m.sh.target.lock().unwrap().kbps;
+        match Video::open(&m.p, kbps) {
+            Ok(v) => v.lead(m),
+            Err(e) => {
+                crate::log::line(&format!("stream: no pipeline for {}: {e:?}", m.p.display));
+                m.sh.stop.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+/// Ten seconds of the video thread in one log line: where a host short of frames loses them
+/// (capture, conversion, encoding), without the frame-timing build.
+struct Pace {
+    since: Instant,
+    captured: u32,
+    sent: u32,
+    repeats: u32,
+    convert: Spread,
+    encode: Spread,
+}
+
+#[derive(Default)]
+struct Spread {
+    n: u32,
+    total: Duration,
+    max: Duration,
+}
+
+impl Spread {
+    fn add(&mut self, d: Duration) {
+        self.n += 1;
+        self.total += d;
+        self.max = self.max.max(d);
+    }
+    fn text(&self) -> String {
+        let avg = if self.n == 0 { 0. } else { self.total.as_secs_f64() * 1000. / self.n as f64 };
+        format!("{avg:.1} ms avg, {:.1} max", self.max.as_secs_f64() * 1000.)
+    }
+}
+
+impl Pace {
+    fn new() -> Self {
+        Pace { since: Instant::now(), captured: 0, sent: 0, repeats: 0, convert: Spread::default(), encode: Spread::default() }
+    }
+    fn maybe_log(&mut self) {
+        let secs = self.since.elapsed().as_secs_f64();
+        if secs < 10. {
+            return;
+        }
+        crate::log::line(&format!(
+            "stream: per second {:.0} captured, {:.0} sent ({:.0} repeats); convert {}; encode {}",
+            self.captured as f64 / secs, self.sent as f64 / secs, self.repeats as f64 / secs, self.convert.text(), self.encode.text()
+        ));
+        *self = Pace::new();
+    }
+}
+
+/// Frame-pacing scheduling for the video thread: a 1 ms system timer so
+/// sleeps land on the frame deadline (the default tick is 15.6 ms), and the "Games" MMCSS class
+/// so a busy desktop doesn't delay capture and encode.
+struct Realtime(Option<usize>);
+
+impl Realtime {
+    fn enter() -> Realtime {
+        use windows::core::w;
+        use windows::Win32::Media::timeBeginPeriod;
+        use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+        let mut task = 0u32;
+        // SAFETY: plain calls with a valid out pointer; undone in Drop.
+        unsafe {
+            timeBeginPeriod(1);
+            let h = AvSetMmThreadCharacteristicsW(w!("Games"), &mut task).ok();
+            Realtime(h.map(|h| h.0 as usize))
+        }
+    }
+}
+
+impl Drop for Realtime {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Media::timeEndPeriod;
+        use windows::Win32::System::Threading::AvRevertMmThreadCharacteristics;
+        // SAFETY: balances the calls in enter.
+        unsafe {
+            if let Some(h) = self.0.take() {
+                let _ = AvRevertMmThreadCharacteristics(HANDLE(h as *mut _));
+            }
+            timeEndPeriod(1);
+        }
     }
 }
 
 /// `stream.ready` candidates: LAN addresses, the UPnP-mapped public one, the STUN-reflexive one.
 fn host_cands(lan: &[String], port: u16, public: Option<IpAddr>, reflexive: Option<SocketAddr>) -> Vec<String> {
-    let mut v: Vec<String> = lan.iter().map(|ip| format!("{ip}:{port}")).collect();
-    // UPnP maps only the fixed port
-    v.extend(public.filter(|_| port == STREAM_PORT).map(|ip| SocketAddr::new(ip, port).to_string()));
-    v.extend(reflexive.map(|a| a.to_string()));
-    let mut seen = std::collections::HashSet::new();
-    v.retain(|c| seen.insert(c.clone()));
-    v
+    link::host_cands(lan, port, STREAM_PORT, public, reflexive) // UPnP maps only the fixed port
 }
 
 static ACTIVE: OnceLock<Arc<secpar_host_core::limits::StreamSlots>> = OnceLock::new();
@@ -546,6 +1203,7 @@ static ACTIVE: OnceLock<Arc<secpar_host_core::limits::StreamSlots>> = OnceLock::
 pub struct StreamSession {
     sh: Arc<Shared>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    rect: crate::input::Rect,
 }
 
 impl StreamSession {
@@ -569,45 +1227,79 @@ impl StreamSession {
         shared._stream_slot = Some(permit);
         let sh = Arc::new(shared);
 
-        // The video thread opens its pipeline, reports the codec and size it got, then waits for
-        // the full `stream.ready` (it repeats it on resolution changes).
+        // A display already streaming to another viewer: join its pipeline. Otherwise a video
+        // thread opens one, reports the codec and size it got, then waits for its first viewer.
+        let join = find_group(&p);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<ReadyInfo>(1);
-        let (vsh, vp, vn) = (sh.clone(), p.clone(), notify.clone());
-        let video = std::thread::spawn(move || {
-            let _com = Com::init();
-            let kbps = vsh.target.lock().unwrap().kbps;
-            match Video::open(&vp, kbps) {
-                Ok(v) => {
-                    let _ = tx.send(Ok((v.enc.codec(), v.fps, v.base)));
-                    if let Ok(ready) = ready_rx.recv() {
-                        v.run(&vsh, &ready, &vn, &vp);
+        let (first_tx, first_rx) = std::sync::mpsc::sync_channel::<Member>(1);
+        if join.is_none() {
+            let vp = p.clone();
+            let kbps = sh.target.lock().unwrap().kbps;
+            std::thread::spawn(move || {
+                let _com = Com::init();
+                let _prio = Realtime::enter();
+                static GPU_PRIORITY: std::sync::Once = std::sync::Once::new();
+                GPU_PRIORITY.call_once(|| crate::log::line(&crate::win::gpu_priority::raise()));
+                match Video::open(&vp, kbps) {
+                    Ok(v) => {
+                        let _ = tx.send(Ok(v.info()));
+                        if let Ok(m) = first_rx.recv() {
+                            v.lead(m);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
                     }
                 }
-                Err(e) => {
-                    let _ = tx.send(Err(e));
-                }
-            }
-        });
+            });
+        }
         // While the encoder opens: this socket's public address, for the phone to punch towards.
         let reflexive = (!bind.is_loopback()).then(|| crate::remote::stun::public_addr(&sh.sock)).flatten();
-        let (codec, fps, base) = match rx.recv() {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err(err("capture_failed", "video pipeline crashed")),
+        let info = match &join {
+            Some((_, info)) => info.clone(),
+            None => match rx.recv() {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(err("capture_failed", "video pipeline crashed")),
+            },
         };
         let lan = crate::commands::rank_ips(crate::win::sys::adapters().0);
         let cands = host_cands(&lan, port, p.public, reflexive);
-        let ready = ReadyInfo { codec, fps, port, session, key: STANDARD.encode(key), cands };
-        crate::log::line(&format!("stream: ready {codec:?} {}x{} on {port}, host cands {:?}, phone cands {:?}", base.0, base.1, ready.cands, p.cands));
-        let _ = ready_tx.send(ready.clone());
+        let ready = ReadyInfo { codec: info.codec, fps: info.fps, port, session, key: STANDARD.encode(key), cands };
+        let (w, h) = info.picture;
+        let shared = if join.is_some() { " (shared encoder)" } else { "" };
+        crate::log::line(&format!("stream: ready {:?} {w}x{h} on {port}{shared}, host cands {:?}, phone cands {:?}", info.codec, ready.cands, p.cands));
+        // Its own thread paces this viewer's packets out, so a slow one never holds up the others.
+        let (out, out_rx) = std::sync::mpsc::sync_channel::<Outgoing>(3);
+        let member = Member { sh: sh.clone(), p: p.clone(), notify: notify.clone(), ready: ready.clone(), out, announced: Some((info.codec, info.picture, info.packed)), started: false, key_asked: false, cursor: None };
+        match join {
+            Some((g, _)) => {
+                if let Err(m) = g.add(member) {
+                    place(m);
+                }
+            }
+            None => {
+                let _ = first_tx.send(member);
+            }
+        }
         sh.punch(p.cands.iter().copied());
         // step-down notches follow the size actually streamed
-        let mut br = Bitrate::new(p.max_kbps, notches_below(base.1).len() as u8);
-        let mut threads = vec![video];
+        // No resolution notches: the controller adapts bitrate and FEC only, so the picture never
+        // drops to a smaller size on its own (owner, 2026-12-04).
+        let mut br = Bitrate::new(p.max_kbps, 0);
+        let ssh = sh.clone();
+        let sender = std::thread::spawn(move || {
+            while let Ok((packets, due)) = out_rx.recv() {
+                ssh.send_paced_at(&packets, due);
+                if let Some(fh) = packets.first().filter(|(h, _)| h.typ == Type::Video && h.frag == 0).and_then(|(_, p)| FrameHeader::decode(p)) {
+                    ssh.host_delay.lock().unwrap().add(fh.capture_us, now_us());
+                }
+            }
+        });
+        let mut threads = vec![sender];
         let csh = sh.clone();
         threads.push(std::thread::spawn(move || control(&csh, &mut input, &mut br, TIMEOUT)));
-        if p.audio {
+        if p.audio && p.gate.as_ref().is_none_or(|g| g.has("audio")) {
             let ash = sh.clone();
             threads.push(std::thread::spawn(move || {
                 let _com = Com::init();
@@ -622,7 +1314,7 @@ impl StreamSession {
                 });
             }));
         }
-        Ok((ready.msg(base), StreamSession { sh, threads }))
+        Ok((ready.msg(info.picture, info.packed), StreamSession { sh, threads, rect: p.rect.clone() }))
     }
 
     /// A phone candidate from `stream.cand`: punch towards it too, restarting the window.
@@ -639,6 +1331,11 @@ impl StreamSession {
         *self.sh.switch.lock().unwrap() = Some(id);
     }
 
+    /// `stream.size`: change the stream's size without restarting it.
+    pub fn resize(&self, w: u32, h: u32) {
+        *self.sh.resize.lock().unwrap() = Some((w.min(7680), h.min(4320)));
+    }
+
     pub fn alive(&self) -> bool {
         !self.sh.stopped()
     }
@@ -651,7 +1348,7 @@ impl Drop for StreamSession {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
-        *crate::input::STREAM_RECT.lock().unwrap() = None;
+        *self.rect.lock().unwrap() = None;
     }
 }
 

@@ -103,7 +103,7 @@ Carrier NATs can give the same PC (or phone) a different public IP for different
 - **Peer addresses:** each side treats packets that arrive through its relay (ChannelData or Data indication) as coming from the peer address inside them, and sends back the same way: ChannelData when a channel is bound, otherwise a Send indication.
 
 ### TURN client details
-- **Server:** RFC 8656 over UDP to the first `turn:` URL with `transport=udp` from `/v1/turn` (normally `turn.cloudflare.com:3478`). Authentication uses long-term credentials:
+- **Server:** RFC 8656 over UDP to the first `turn:` URL with `transport=udp` from `/v1/turn` (normally `turn.cloudflare.com:3478`). When that allocation fails, clients use the `turns:` URL (port 443 preferred) over TLS, for networks that block UDP. STUN messages and ChannelData are then framed by their own lengths, ChannelData padded to four bytes (RFC 8656 section 3.1); the relay still reaches the other side over UDP. Authentication uses long-term credentials:
   1. a 401 reply brings `REALM` and `NONCE`;
   2. `MESSAGE-INTEGRITY` uses key = `MD5(username ":" realm ":" password)`.
 - **Steps:**
@@ -173,7 +173,7 @@ installed in its own directory. It uses Windows service `Secpar`, named pipe
 Its own newly generated PC ID, relay key and TLS identity prevent it from
 replacing PC Remote's existing relay connection. Legacy settings/identity
 migration is disabled. It does not stop or kill PC Remote or alter its firewall,
-registry entries, power settings, network adapters, shared drivers or Sunshine.
+registry entries, power settings, network adapters, shared drivers or the reference host.
 The gamepad feature reuses an existing ViGEmBus installation, if available.
 
 Install into the default Secpar Host directory, never the PC Remote directory.
@@ -224,7 +224,7 @@ an on-screen keyboard.
 
 Ctrl+F12 toggles physical mouse/keyboard forwarding between the PC and Android.
 Ctrl+Alt+Shift+Z remains a fallback toggle. Settings > Controls > Mouse capture
-shortcut offers Ctrl+F12, Ctrl+Shift+F12, or the Moonlight chord. The shorter
+shortcut offers Ctrl+F12, Ctrl+Shift+F12, or the the reference client chord. The shorter
 choices avoid the combinations in Samsung's published DeX system shortcut
 list, but user mappings and OEM versions can differ. These shortcuts are local
 to an active Secpar stream; other desktop shortcuts are not remapped.

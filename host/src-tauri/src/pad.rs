@@ -1,150 +1,27 @@
-//! Virtual Xbox 360 controllers (ViGEmBus), one per phone pad id.
+//! Virtual controllers (VIIPER with the usbip-win2 driver), one per client pad id. The portable
+//! part (`Pads`, `Bus`, `Target`, `Lingering`) lives in secpar-host-core and is shared with Linux.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+pub use secpar_host_core::pad::*;
+use std::sync::Arc;
 
-/// Controllers kept briefly after a phone disconnects, per device (with a generation stamp).
-#[derive(Clone, Default)]
-pub struct Lingering(Arc<Mutex<HashMap<String, Parked>>>);
+mod viiper;
+pub use viiper::Viiper;
 
-/// A disconnected phone's controllers and the generation that parked them.
-type Parked = (u64, Vec<Box<dyn Target>>);
-
-/// XInput state from a `pad` message.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PadState {
-    pub btn: u16,
-    pub lt: u8,
-    pub rt: u8,
-    pub lx: i16,
-    pub ly: i16,
-    pub rx: i16,
-    pub ry: i16,
+/// The bus for this PC. None when VIIPER or its driver is missing (then `pad` isn't advertised).
+pub fn connect() -> Option<Arc<dyn Bus>> {
+    Viiper::connect().map(|v| Arc::new(v) as Arc<dyn Bus>)
 }
 
-/// Rumble from a game: (lo = large motor, hi = small motor).
-pub type Rumble = Box<dyn Fn(u8, u8) + Send>;
-
-/// The controller bus; `plug` creates a controller that is unplugged when dropped.
-pub trait Bus: Send + Sync {
-    fn plug(&self, id: u8, rumble: Rumble) -> Option<Box<dyn Target>>;
+/// Whether virtual controllers can be created on this PC, and if not, why (shown in Hosting).
+pub fn status() -> (bool, &'static str) {
+    status_for(viiper::available())
 }
 
-pub trait Target: Send {
-    fn update(&mut self, s: &PadState) -> bool;
-}
-
-/// One session's controllers, ids 0..=3.
-pub struct Pads {
-    bus: Arc<dyn Bus>,
-    on_rumble: Arc<dyn Fn(u8, u8, u8) + Send + Sync>,
-    targets: [Option<Box<dyn Target>>; 4],
-    device: Option<(String, Lingering)>,
-}
-
-impl Pads {
-    pub fn new(bus: Arc<dyn Bus>, on_rumble: Box<dyn Fn(u8, u8, u8) + Send + Sync>) -> Self {
-        Pads { bus, on_rumble: on_rumble.into(), targets: Default::default(), device: None }
-    }
-
-    /// Ties these controllers to a phone: its lingering controllers from a previous connection
-    /// are released now, so a game never sees two controllers for one phone.
-    pub fn for_device(mut self, device: &str, lingering: Lingering) -> Self {
-        drop(lingering.0.lock().unwrap().remove(device));
-        self.device = Some((device.to_string(), lingering));
-        self
-    }
-
-    /// Creates the controller on first use, then updates it.
-    pub fn pad(&mut self, id: u8, s: &PadState) -> Result<(), &'static str> {
-        let slot = self.targets.get_mut(id as usize).ok_or("bad_request")?;
-        if slot.is_none() {
-            let cb = self.on_rumble.clone();
-            *slot = Some(self.bus.plug(id, Box::new(move |lo, hi| cb(id, lo, hi))).ok_or("internal")?);
-        }
-        if slot.as_mut().is_some_and(|t| t.update(s)) {
-            Ok(())
-        } else {
-            *slot = None; // re-plug on the next message
-            Err("internal")
-        }
-    }
-
-    pub fn off(&mut self, id: u8) {
-        if let Some(slot) = self.targets.get_mut(id as usize) {
-            *slot = None;
-        }
-    }
-
-    /// After a disconnect, keeps the controllers for `d` so a game doesn't drop them on a blip.
-    pub fn linger(&mut self, d: Duration) {
-        let targets: Vec<Box<dyn Target>> = std::mem::take(&mut self.targets).into_iter().flatten().collect();
-        if targets.is_empty() {
-            return;
-        }
-        match &self.device {
-            Some((dev, lingering)) => {
-                static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                let gen = GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                lingering.0.lock().unwrap().insert(dev.clone(), (gen, targets));
-                let (dev, lingering) = (dev.clone(), lingering.clone());
-                tokio::spawn(async move {
-                    tokio::time::sleep(d).await;
-                    let mut m = lingering.0.lock().unwrap();
-                    if m.get(&dev).is_some_and(|(g, _)| *g == gen) {
-                        m.remove(&dev);
-                    }
-                });
-            }
-            None => {
-                tokio::spawn(async move {
-                    tokio::time::sleep(d).await;
-                    drop(targets);
-                });
-            }
-        }
-    }
-}
-
-/// The real bus: ViGEmBus. None when the driver isn't installed (then `pad` isn't advertised).
-pub struct ViGEm(Arc<vigem_client::Client>);
-
-impl ViGEm {
-    pub fn connect() -> Option<Self> {
-        vigem_client::Client::connect().ok().map(|c| ViGEm(Arc::new(c)))
-    }
-}
-
-struct X360(vigem_client::Xbox360Wired<Arc<vigem_client::Client>>);
-
-impl Bus for ViGEm {
-    fn plug(&self, _id: u8, rumble: Rumble) -> Option<Box<dyn Target>> {
-        let mut t = vigem_client::Xbox360Wired::new(self.0.clone(), vigem_client::TargetId::XBOX360_WIRED);
-        t.plugin().ok()?;
-        t.wait_ready().ok()?;
-        // The notification thread ends by itself when the target is unplugged.
-        if let Ok(n) = t.request_notification() {
-            n.spawn_thread(move |_, x| rumble(x.large_motor, x.small_motor));
-        }
-        Some(Box::new(X360(t)))
-    }
-}
-
-impl Target for X360 {
-    fn update(&mut self, s: &PadState) -> bool {
-        let g = vigem_client::XGamepad {
-            buttons: vigem_client::XButtons { raw: s.btn },
-            left_trigger: s.lt,
-            right_trigger: s.rt,
-            thumb_lx: s.lx,
-            thumb_ly: s.ly,
-            thumb_rx: s.rx,
-            thumb_ry: s.ry,
-        };
-        // Like the official ViGEmClient: only a gone target is a failure. ERROR_NO_MORE_ITEMS (259)
-        // just means no XInput reader has taken the previous report yet.
-        !matches!(self.0.update(&g), Err(vigem_client::Error::NotPluggedIn | vigem_client::Error::WinError(5)))
+fn status_for(ready: bool) -> (bool, &'static str) {
+    if ready {
+        (true, "Gamepad ready")
+    } else {
+        (false, "Gamepad unavailable: reinstall Secpar to restore the controller driver")
     }
 }
 
@@ -222,20 +99,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn reconnect_releases_lingering_before_new_plug() {
+    async fn reconnect_keeps_the_existing_target_while_others_play() {
         let log = Arc::new(Log::default());
         let lingering = Lingering::default();
         let bus: Arc<dyn Bus> = Arc::new(FakeBus(log.clone()));
-        let mut p1 = Pads::new(bus.clone(), Box::new(|_, _, _| {})).for_device("phone", lingering.clone());
-        p1.pad(0, &st(1)).unwrap();
-        p1.linger(Duration::from_secs(5));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        // the same phone reconnects: its old controller goes away at once, so a game never sees two
-        let mut p2 = Pads::new(bus, Box::new(|_, _, _| {})).for_device("phone", lingering.clone());
-        assert!(log.0.lock().unwrap().contains(&"unplug 0".to_string()));
-        p2.pad(0, &st(1)).unwrap();
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        assert_eq!(log.0.lock().unwrap().iter().filter(|l| *l == "unplug 0").count(), 1);
+        let device = |id| Pads::new(bus.clone(), Box::new(|_, _, _| {}))
+            .for_device(id, lingering.clone());
+        let mut first = device("first");
+        let mut second = device("second");
+        let mut third = device("third");
+        first.pad(0, &st(1)).unwrap();
+        second.pad(0, &st(2)).unwrap();
+        third.pad(0, &st(4)).unwrap();
+        first.linger(Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let mut returned = device("first");
+        let _preview = device("first");
+        returned.pad(0, &st(8)).unwrap();
+        first.pad(0, &st(16)).unwrap();
+        first.off(0);
+        assert_eq!(*log.0.lock().unwrap(), [
+            "plug 0", "update 0 1", "plug 0", "update 0 2", "plug 0", "update 0 4",
+            "update 0 0", "update 0 0", "update 0 8",
+        ]);
+
+        returned.linger(Duration::from_secs(5));
+        second.linger(Duration::from_secs(5));
+        third.linger(Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(log.0.lock().unwrap().iter().filter(|l| *l == "unplug 0").count(), 3);
     }
 
     #[test]
@@ -264,15 +156,10 @@ mod tests {
     }
 
     #[test]
-    fn real_vigem_plug_update_unplug() {
-        let Some(bus) = ViGEm::connect() else {
-            eprintln!("ViGEmBus not installed: skipped");
-            return;
-        };
-        let mut t = bus.plug(0, Box::new(|_, _| {})).expect("plug");
-        for i in 0..50 {
-            assert!(t.update(&st(i)));
-        }
-        drop(t);
+    fn status_text_names_the_missing_driver() {
+        assert_eq!(status_for(true), (true, "Gamepad ready"));
+        let (ok, text) = status_for(false);
+        assert!(!ok && text.contains("controller driver"));
+        assert_eq!(status().0, viiper::available());
     }
 }

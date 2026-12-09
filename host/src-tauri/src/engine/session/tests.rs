@@ -1,14 +1,60 @@
 use super::*;
+
+#[test]
+fn idle_frames_are_capped_independently_of_stream_rate() {
+    for fps in [30, 60, 120] {
+        let interval = stream_interval(fps, None);
+        let mut sent = Duration::ZERO;
+        let mut count = 0;
+        for slot in 1..=fps * 3 {
+            let now = interval * slot;
+            if idle_repeat_due(now - sent, false) {
+                sent = now;
+                count += 1;
+            }
+        }
+        assert!((5..=6).contains(&count), "{fps} fps stream sent {count} repeats in 3 s");
+    }
+    assert!(!idle_repeat_due(Duration::from_millis(499), false));
+    assert!(idle_repeat_due(Duration::from_millis(500), false));
+    assert!(idle_repeat_due(Duration::ZERO, true));
+}
+
+#[test]
+fn packet_schedule_finishes_systematic_data_at_the_same_offset_for_every_size() {
+    for size in [1, 1200, 4800, 8400, 9600, 20_000, 80_000, 160_000, 400_000] {
+        for fec in [5, 20, 50] {
+            let data:Vec<u8>=(0..size).map(|i|(i%251) as u8).collect();
+            let fh=FrameHeader{refresh: false, len:size as u32,capture_us:0,keyframe:true,codec:Codec::H264};
+            let packets=packetize(0,&fh,&data,fec);
+            let (width,offset)=video_packet_schedule(&packets);
+            let mut shards=vec![None;packets.len()];
+            let mut completed=None;
+            for (batch,chunk) in packets.chunks(width).enumerate() {
+                for (h,payload) in chunk {shards[h.frag as usize]=Some(payload.clone());}
+                if let Some(frame)=assemble(packets[0].0.k as usize,fec,shards.clone()) {
+                    completed=Some((offset+batch as u64,frame));break;
+                }
+            }
+            let (at,(header,payload))=completed.expect("a lossless frame must assemble");
+            assert_eq!(at,3,"size={size} fec={fec}");
+            assert_eq!(header,fh);assert_eq!(payload,data);
+            let batches=packets.len().div_ceil(width);
+            assert!(batches<=4);
+            assert!(offset+(batches-1) as u64<=4,"parity must remain within the pacing window");
+        }
+    }
+}
 use crate::prs::frame::assemble;
 use std::collections::BTreeMap;
 use std::sync::mpsc;
 
 #[test]
 fn host_quality_ceiling_limits_native_and_requested_sizes_without_upscaling() {
-    assert_eq!(quality_limit("smooth",0,0,120),(1920,1080,60));
-    assert_eq!(quality_limit("battery",3840,2160,60),(1280,720,30));
+    assert_eq!(quality_limit("smooth",0,0,120),(1920,1080,120));
+    assert_eq!(quality_limit("battery",3840,2160,60),(1280,720,60));
     assert_eq!(quality_limit("sharp",1280,720,30),(1280,720,30));
-    assert_eq!(quality_limit("2160p60",7680,4320,120),(3840,2160,60));
+    assert_eq!(quality_limit("2160p60",7680,4320,120),(3840,2160,120));
     assert_eq!(quality_limit("auto",0,0,120),(0,0,120));
 }
 
@@ -19,7 +65,7 @@ const KEY: [u8; 32] = [7; 32];
 #[ignore = "Requires an unlocked Windows desktop and hardware encoders; run explicitly"]
 fn concurrent_hardware_streams_deliver_independent_video() {
     fn start(codecs: Vec<String>) -> (StreamSession, Arc<AtomicBool>, std::thread::JoinHandle<u32>) {
-        let params=Params{w:640,h:360,fps:30,codecs,max_kbps:3000,audio:false,cands:vec![],public:None,display:String::new()};
+        let params=Params{w:640,h:360,fps:30,codecs,max_kbps:3000,audio:false,cands:vec![],public:None,display:String::new(),gate:None,encoder:Default::default(),rect:Default::default(),chroma444:false};
         let (ready,session)=StreamSession::start(params,IpAddr::from([127,0,0,1]),Arc::new(|_|{}),Box::new(|_|{})).expect("Concurrent hardware stream must start");
         let ServerMsg::StreamReady{port,session:sid,key,codec,..}=ready else {panic!("Missing stream readiness")};
         eprintln!("Concurrent hardware stream opened: {codec}");
@@ -40,7 +86,7 @@ fn concurrent_hardware_streams_deliver_independent_video() {
     let (second,stop_second,read_second)=start(vec!["h264".into()]);
     let (third,stop_third,read_third)=start(vec!["h264".into()]);
     assert_eq!(SharedCapture::active_source_count(),1,"All viewers share one monitor capture");
-    let overflow=Params{w:640,h:360,fps:30,codecs:vec!["h264".into()],max_kbps:3000,audio:false,cands:vec![],public:None,display:String::new()};
+    let overflow=Params{w:640,h:360,fps:30,codecs:vec!["h264".into()],max_kbps:3000,audio:false,cands:vec![],public:None,display:String::new(),gate:None,encoder:Default::default(),rect:Default::default(),chroma444:false};
     assert!(matches!(StreamSession::start(overflow,IpAddr::from([127,0,0,1]),Arc::new(|_|{}),Box::new(|_|{})),Err(ServerMsg::StreamError{code,..}) if code=="connection_limit"));
     std::thread::sleep(Duration::from_secs(1));
     stop_first.store(true,Ordering::Relaxed); let first_packets=read_first.join().unwrap(); drop(first);
@@ -53,6 +99,9 @@ fn concurrent_hardware_streams_deliver_independent_video() {
     assert!(second_packets>0,"Second session received no video");
     assert!(third_packets>0,"Third session received no video");
     assert!(replacement_packets>0,"Replacement session received no video");
+    // The last pipeline closes on its own thread just after its last viewer leaves.
+    let closing=Instant::now();
+    while SharedCapture::active_source_count()>0 && closing.elapsed()<Duration::from_secs(2) {std::thread::sleep(Duration::from_millis(10));}
     assert_eq!(SharedCapture::active_source_count(),0,"Capture stops after the last viewer leaves");
     eprintln!("Independent video packets received: {first_packets}, {second_packets}, {third_packets}; replacement {replacement_packets}");
 }
@@ -213,7 +262,12 @@ fn report_drives_bitrate_and_idr_is_rate_limited() {
         p.send(host_addr, Type::Report, &report);
     }
     p.send(host_addr, Type::Idr, &[]);
+    // the receive thread shares the machine with other tests: let every packet land, then wait for the target
     std::thread::sleep(Duration::from_millis(200));
+    let end = Instant::now() + Duration::from_secs(2);
+    while *sh.target.lock().unwrap() != (Target { kbps: 7500, fec: 25, notch: 0 }) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(*sh.target.lock().unwrap(), Target { kbps: 7500, fec: 25, notch: 0 });
     assert!(sh.idr.swap(false, Ordering::SeqCst));
     p.send(host_addr, Type::Idr, &[]);
@@ -221,7 +275,10 @@ fn report_drives_bitrate_and_idr_is_rate_limited() {
     assert!(!sh.idr.load(Ordering::SeqCst), "at most one keyframe per 250 ms");
     std::thread::sleep(Duration::from_millis(200));
     p.send(host_addr, Type::Idr, &[]);
-    std::thread::sleep(Duration::from_millis(100));
+    let end = Instant::now() + Duration::from_secs(2);
+    while !sh.idr.load(Ordering::SeqCst) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(sh.idr.load(Ordering::SeqCst));
     stop(&sh, t);
 }
@@ -238,14 +295,30 @@ struct Partial {
 /// drops 10% of media packets, rebuilds frames through FEC and asks for keyframes like the phone.
 #[test]
 fn loopback_streams_real_frames() {
-    let p = Params { w: 1280, h: 720, fps: 60, codecs: vec!["h264".into()], max_kbps: 10000, audio: true, cands: vec![], public: None, display: String::new() };
+    loopback(false);
+}
+
+/// The same with 4:4:4 packed: the encoder takes the double-height frame and the stream runs.
+#[test]
+fn loopback_streams_full_colour_frames() {
+    loopback(true);
+}
+
+fn loopback(chroma444: bool) {
+    let (w, h, max_kbps) = if std::env::var_os("SECPAR_TEST_NATIVE_RESOLUTION").is_some() {
+        (0, 0, 40_000)
+    } else {
+        (1280, 720, 10_000)
+    };
+    let p = Params { w, h, fps: 60, codecs: vec!["h264".into()], max_kbps, audio: true, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444 };
     let notify: Notify = Arc::new(|_| {});
     let (ready, session) = match StreamSession::start(p, IpAddr::from([127, 0, 0, 1]), notify, Box::new(|_| {})) {
         Ok(r) => r,
         Err(e) => return eprintln!("no stream on this PC: {e:?}"),
     };
-    let ServerMsg::StreamReady { codec, w, h, port, session: sid, key, .. } = ready else { panic!("{ready:?}") };
+    let ServerMsg::StreamReady { codec, w, h, port, session: sid, key, chroma, .. } = ready else { panic!("{ready:?}") };
     assert_eq!((codec.as_str(), w % 2, h % 2), ("h264", 0, 0));
+    assert_eq!(chroma.as_deref(), chroma444.then_some("444"), "4:4:4 is what was asked for");
     let key: [u8; 32] = STANDARD.decode(key).unwrap().try_into().unwrap();
     let host_addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let mut ph = Phone::new(&key, sid);
@@ -321,7 +394,7 @@ fn loopback_streams_real_frames() {
                 // waiting for a keyframe: skip
             } else {
                 need_key = false;
-                decodable.push((next_id, key, at.saturating_sub(cap)));
+                decodable.push((next_id, key, at.saturating_sub(cap), at));
             }
             next_id += 1;
         }
@@ -349,11 +422,12 @@ fn loopback_streams_real_frames() {
         decodable.len() as f64 / secs,
         lat.get(lat.len() / 2).copied().unwrap_or(0)
     );
-    assert!(decodable.len() >= 120, "only {} frames", decodable.len());
+    assert!(decodable.len() >= 12, "only {} decodable frames", decodable.len());
     assert!(decodable[0].1, "decoding starts at a keyframe");
-    // Desktop Duplication only produces frames when the screen changes, so a still desktop gives
-    // fewer than the display rate: this checks frames keep flowing through FEC, not the PC's activity.
-    assert!(done.len() as f64 / secs > 20.0, "frame rate through FEC: {:.1} fps", done.len() as f64 / secs);
+    // The desktop can be static, with only two keepalives per second. Test that video still
+    // recovers through packet loss within a few keepalives, regardless of desktop activity.
+    let max_gap = decodable.windows(2).map(|p| p[1].3.saturating_sub(p[0].3)).max().unwrap();
+    assert!(max_gap < 2_500_000, "stalled for {max_gap} us between decodable frames");
     assert!(p95 < 50_000, "capture→receive p95 {p95} µs");
     drop(session);
 }
@@ -428,9 +502,77 @@ fn ready_candidates_in_order() {
 fn packetization_throughput_diagnostic() {
     for size in [16_384, 65_536, 196_608] {
         let data=vec![123u8;size];
-        let header=FrameHeader {len:size as u32,capture_us:0,keyframe:false,codec:Codec::Hevc};
+        let header=FrameHeader {refresh: false, len:size as u32,capture_us:0,keyframe:false,codec:Codec::Hevc};
         let start=Instant::now();
         for i in 0..60 { std::hint::black_box(packetize(i,&header,&data,15)); }
         eprintln!("host packetize bytes={size} mean_ms={:.3}",start.elapsed().as_secs_f64()*1000.0/60.0);
     }
+}
+
+/// `stream.size` mid-stream: the video thread reopens the encoder at the new size and announces it
+/// with a fresh `stream.ready`, without the session ending.
+#[test]
+fn resize_mid_stream_announces_the_new_size() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(u32, u32)>::new()));
+    let log = seen.clone();
+    let notify: Notify = Arc::new(move |m| {
+        if let ServerMsg::StreamReady { w, h, .. } = m {
+            log.lock().unwrap().push((w, h));
+        }
+    });
+    let p = Params { w: 1280, h: 720, fps: 60, codecs: vec!["h264".into()], max_kbps: 10000, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444: false };
+    let (ready, session) = match StreamSession::start(p, IpAddr::from([127, 0, 0, 1]), notify, Box::new(|_| {})) {
+        Ok(r) => r,
+        Err(e) => return eprintln!("no stream on this PC: {e:?}"),
+    };
+    let ServerMsg::StreamReady { w, h, .. } = ready else { panic!("{ready:?}") };
+    session.resize(640, 360);
+    let start = Instant::now();
+    let got = loop {
+        let now = seen.lock().unwrap().iter().copied().find(|&(sw, sh)| (sw, sh) != (w, h) && sw <= 640 && sh <= 360);
+        if now.is_some() || start.elapsed() > Duration::from_secs(8) {
+            break now;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(got.is_some(), "no stream.ready at the new size (started at {w}x{h}, saw {:?})", seen.lock().unwrap());
+    assert!(session.alive(), "the session keeps running");
+    // and back to the display's native size
+    session.resize(0, 0);
+    let start = Instant::now();
+    let native = loop {
+        let now = seen.lock().unwrap().iter().skip(1).any(|&(sw, _)| sw > 640);
+        if now || start.elapsed() > Duration::from_secs(8) {
+            break now;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(native, "no stream.ready back at native size, saw {:?}", seen.lock().unwrap());
+    assert!(session.alive());
+}
+
+#[test]
+fn source_clock_follows_near_equal_display_rates_without_speeding_up_capture() {
+    assert_eq!(stream_interval(60,Some((60000,1001))),Duration::from_nanos(16_683_333));
+    assert_eq!(stream_interval(30,Some((60000,1001))),Duration::from_nanos(33_366_666));
+    assert_eq!(stream_interval(60,Some((144,1))),Duration::from_nanos(16_666_666));
+    assert_eq!(stream_interval(60,None),Duration::from_nanos(16_666_666));
+    assert_eq!(stream_interval(60,Some((60,0))),Duration::from_nanos(16_666_666));
+}
+#[test]
+fn source_clock_anchors_to_capture_instead_of_thread_wakeup() {
+    let now=Instant::now();let budget=Duration::from_millis(10);
+    let first=source_deadline(1_000_000,1_001_000,now,budget).unwrap();
+    let later=source_deadline(1_000_000,1_004_000,now+Duration::from_millis(3),budget).unwrap();
+    assert_eq!(first,later);
+    assert!(source_deadline(1_000_000,1_020_000,now,budget).is_none(),"old still image cannot choose the clock phase");
+    assert!(source_deadline(1_020_000,1_000_000,now,budget).is_none(),"future timestamp cannot choose the clock phase");
+}
+#[test]
+fn source_clock_samples_the_new_frame_when_capture_is_faster_than_the_stream() {
+    let now=Instant::now();let slot=now+Duration::from_millis(10);
+    assert!(!source_in_slot(1_000_000,1_000_000,now,slot),"do not encode the old image early");
+    assert!(source_in_slot(1_010_000,1_000_000,now,slot));
+    assert!(source_in_slot(1_008_500,1_011_000,now+Duration::from_millis(11),slot),"small compositor variation is allowed");
+    assert!(!source_in_slot(1_000_000,1_011_000,now+Duration::from_millis(11),slot));
 }

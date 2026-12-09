@@ -22,11 +22,11 @@ interface Pipeline {
 
 sealed interface StreamUi {
     data object Connecting : StreamUi
-    data class Streaming(val codec: String, val w: Int, val h: Int) : StreamUi
+    data class Streaming(val codec: String, val w: Int, val h: Int, val fps: Int = 0) : StreamUi
     data class Failed(val code: String, val msg: String) : StreamUi
 }
 
-data class StreamRequest(val w: Int, val h: Int, val fps: Int, val maxKbps: Int, val audio: Boolean = true, val display: String = "")
+data class StreamRequest(val w: Int, val h: Int, val fps: Int, val maxKbps: Int, val audio: Boolean = true, val display: String = "", val fullColour: Boolean = false)
 
 /**
  * Drives one Screen session over the agent: `stream.start` → `stream.ready` → pipeline; follows
@@ -51,6 +51,19 @@ class StreamController(
     private var listen: Job? = null
     private var timeout: Job? = null
 
+    /**
+     * Asks for the same stream in normal colour: full colour asked more of this device than it can
+     * give at this size (a Chromecast decodes 1080p full colour at about 42 frames a second).
+     */
+    fun dropFullColour(): Boolean {
+        val r = request ?: return false
+        if (!r.fullColour) return false
+        request = r.copy(fullColour = false)
+        timeout?.cancel(); teardown(); send(Msg.StreamStop)
+        ask()
+        return true
+    }
+
     fun start(r: StreamRequest) {
         request = r
         if (listen == null) listen = scope.launch { incoming.collect(::onMsg) }
@@ -66,7 +79,7 @@ class StreamController(
         timeout = scope.launch {
             val cands = prepare()
             repeat(maxOf(1, (timeoutMs / ASK_EVERY_MS).toInt())) {
-                send(Msg.StreamStart(r.w, r.h, r.fps, codecs, r.maxKbps, r.audio, cands, r.display))
+                send(Msg.StreamStart(r.w, r.h, r.fps, codecs, r.maxKbps, r.audio, cands, r.display, if (r.fullColour) "444" else ""))
                 delay(ASK_EVERY_MS)
                 if (session != null) return@launch
             }
@@ -86,7 +99,7 @@ class StreamController(
                     val codec = m.codec
                     pipeline = pipelines(m) { scope.launch { decoderFailed(codec) } }
                 }
-                _ui.value = StreamUi.Streaming(m.codec, m.w, m.h)
+                _ui.value = StreamUi.Streaming(m.codec, m.w, m.h, m.fps)
             }
             is Msg.StreamError -> if (_ui.value !is StreamUi.Streaming || m.code != "busy") {
                 timeout?.cancel(); teardown(); _ui.value = StreamUi.Failed(m.code, m.msg)
@@ -109,6 +122,9 @@ class StreamController(
         request = request?.copy(display = id)
         send(Msg.StreamDisplay(id))
     }
+
+    /** Asks the host to resize the running stream; it answers with a new `stream.ready`, no reconnect. */
+    fun selectSize(w: Int, h: Int) { send(Msg.StreamSize(w, h)) }
 
     fun stop() {
         timeout?.cancel(); listen?.cancel(); listen = null

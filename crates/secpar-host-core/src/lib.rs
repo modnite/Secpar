@@ -3,9 +3,17 @@ pub mod agent;
 pub mod account;
 pub mod account_link;
 pub mod audio;
+pub mod bitrate;
+pub mod files;
+pub mod guest_grant;
+pub mod guest_policy;
 pub mod limits;
+pub mod media;
+pub mod pad;
 pub mod pairing_codes;
 pub mod proto;
+pub mod relay;
+pub mod rendezvous;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Display {

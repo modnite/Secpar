@@ -4,7 +4,8 @@ package com.pcremote.stream2
 class DesktopCapture(private val releaseInput: () -> Unit, private val nativeCapture: (Boolean) -> Unit, val freePointer: Boolean) {
     constructor(releaseInput: () -> Unit, nativeCapture: (Boolean) -> Unit) : this(releaseInput, nativeCapture, false)
     var requested = false; private set
-    private var uiOpen = false
+    /** The stream menu or the key bar is open: keys belong to the app, not the computer. */
+    var uiOpen = false; private set
     private var focused = true
     val forwarding get() = requested && !uiOpen && focused
 
@@ -32,7 +33,7 @@ class DesktopCapture(private val releaseInput: () -> Unit, private val nativeCap
 
 enum class CaptureShortcut(val label: String) {
     CTRL_ALT_G("Ctrl+Alt+G"), CTRL_SHIFT_G("Ctrl+Shift+G"), CTRL_ALT_Z("Ctrl+Alt+Z"),
-    CTRL_F12("Ctrl+F12"), CTRL_SHIFT_F12("Ctrl+Shift+F12"), MOONLIGHT("Ctrl+Alt+Shift+Z");
+    CTRL_F12("Ctrl+F12"), CTRL_SHIFT_F12("Ctrl+Shift+F12"), CTRL_ALT_SHIFT_Z("Ctrl+Alt+Shift+Z");
     fun matches(key: Int, ctrl: Boolean, alt: Boolean, shift: Boolean, meta: Boolean): Boolean {
         if (!ctrl || meta) return false
         return when (this) {
@@ -41,7 +42,7 @@ enum class CaptureShortcut(val label: String) {
             CTRL_ALT_Z -> key == 54 && alt && !shift
             CTRL_F12 -> key == 142 && !alt && !shift
             CTRL_SHIFT_F12 -> key == 142 && !alt && shift
-            MOONLIGHT -> key == 54 && alt && shift
+            CTRL_ALT_SHIFT_Z -> key == 54 && alt && shift
         }
     }
 }

@@ -31,7 +31,11 @@ import okhttp3.Request
 import java.io.File
 
 data class Release(val version: String, val apkUrl: String, val sha256: String = "", val size: Long = 0)
-data class UpdateState(val release: Release? = null, val message: String = "Checking for updates...", val busy: Boolean = false)
+const val CHECKING = "Checking for updates…"
+const val UP_TO_DATE = "You’re up to date."
+const val CHECK_FAILED = "Could not check for updates. Try again."
+
+data class UpdateState(val release: Release? = null, val message: String = CHECKING, val busy: Boolean = false)
 
 /** Automatic discovery; installation always requires an explicit user action. */
 object Updater {
@@ -47,12 +51,30 @@ object Updater {
     internal fun confirm(intent: Intent) { pendingConfirmation.value = intent }
     private val operation = java.util.concurrent.atomic.AtomicBoolean(false)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** GitHub answers a share of anonymous requests with 429 or 5xx in bad spells, so retry a few times. */
+    private fun execute(request: Request, pauseMs: Long = 2_000): okhttp3.Response {
+        var attempt = 0
+        while (true) {
+            attempt++
+            val response = try {
+                http.newCall(request).execute()
+            } catch (e: java.io.IOException) {
+                if (attempt >= 4) throw e
+                Thread.sleep(pauseMs * attempt)
+                continue
+            }
+            if (response.isSuccessful || attempt >= 4 || !(response.code >= 500 || response.code == 429)) return response
+            response.close()
+            Thread.sleep(pauseMs * attempt)
+        }
+    }
+
     /** Select only this product's channel, never desktop/host releases. */
     fun parse(json: String): Release? = runCatching {
         val o = Json.parseToJsonElement(json).jsonObject
         if (o["draft"]?.jsonPrimitive?.content == "true") return null
         val tag = o["tag_name"]!!.jsonPrimitive.content
-        if (!Regex("v\\d+\\.\\d+\\.\\d+(?:-secpar-preview\\.\\d+)?").matches(tag)) return null
+        if (!Regex("v\\d+\\.\\d+\\.\\d+(?:-secpar-preview\\.\\d+|-r\\d+)?").matches(tag)) return null
         val apk = o["assets"]!!.jsonArray.map { it.jsonObject }
             .first { Regex("Secpar(?:-preview[0-9]+)?\\.apk").matches(it["name"]!!.jsonPrimitive.content) }
         val url = apk["browser_download_url"]!!.jsonPrimitive.content
@@ -76,7 +98,9 @@ object Updater {
             val clean = s.trimStart('v')
             val base = clean.substringBefore('-').split('.').map { it.toLongOrNull() ?: 0 }
             val preview = clean.substringAfter("-secpar", "").trimStart('-', '.').removePrefix("preview.").toLongOrNull()
-            return (base + listOf(0L, 0L, 0L)).take(3) + listOf(if (preview == null) 1L else 0L, preview ?: 0)
+            // A revision of a release: 4.2.0-r1 follows 4.2.0 and comes before 4.2.1.
+            val revision = Regex("-r(\\d+)$").find(clean)?.groupValues?.get(1)?.toLongOrNull() ?: 0
+            return (base + listOf(0L, 0L, 0L)).take(3) + listOf(if (preview == null) 1L else 0L, preview ?: 0, revision)
         }
         val a=v(latest); val b=v(current)
         for (i in a.indices) if (a[i] != b[i]) return a[i] > b[i]
@@ -90,7 +114,7 @@ object Updater {
         if (js.getPendingJob(JOB) == null) {
             js.schedule(JobInfo.Builder(JOB, ComponentName(ctx, UpdateJob::class.java))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPeriodic(6 * 3600 * 1000L)
+                .setPeriodic(3600 * 1000L)
                 .setPersisted(true)
                 .build())
         }
@@ -99,17 +123,17 @@ object Updater {
 
     fun checkNow(ctx: Context, done: () -> Unit = {}) {
         if (!operation.compareAndSet(false, true)) return done()
-        mutableState.value = mutableState.value.copy(message = "Checking for updates...", busy = true)
+        mutableState.value = mutableState.value.copy(message = CHECKING, busy = true)
         scope.launch {
             try {
-                val body = http.newCall(Request.Builder().url(LATEST).header("Accept", "application/vnd.github+json").build()).execute()
+                val body = execute(Request.Builder().url(LATEST).header("Accept", "application/vnd.github+json").build())
                     .use { check(it.isSuccessful) { "Update service unavailable. Try again later." }; it.body.string() }
                 val r = select(body, BuildConfig.VERSION_NAME.contains("secpar"))
                 val newer = r?.takeIf { isNewer(it.version, BuildConfig.VERSION_NAME) }
-                mutableState.value = UpdateState(newer, if (newer == null) "You're up to date." else "Secpar ${newer.version} is available.")
+                mutableState.value = UpdateState(newer, if (newer == null) UP_TO_DATE else "Secpar ${newer.version} is available.")
                 if (newer != null) notify(ctx, "Secpar ${newer.version} is available. Tap to review.", Intent(ctx, UpdatesActivity::class.java))
             } catch (_: Exception) {
-                mutableState.value = mutableState.value.copy(message = "Could not check for updates. Try again.", busy = false)
+                mutableState.value = mutableState.value.copy(message = CHECK_FAILED, busy = false)
             } finally {
                 operation.set(false)
                 android.os.Handler(android.os.Looper.getMainLooper()).post { done() }
@@ -121,17 +145,17 @@ object Updater {
         val r = state.value.release ?: return
         if (Build.VERSION.SDK_INT >= 26 && !ctx.packageManager.canRequestPackageInstalls()) {
             ctx.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.packageName)))
-            mutableState.value = state.value.copy(message = "Allow updates from Secpar, then tap Download & install again.")
+            mutableState.value = state.value.copy(message = "Allow updates from Secpar, then tap Download update again.")
             return
         }
         if (!operation.compareAndSet(false, true)) return
-        mutableState.value = state.value.copy(busy = true, message = "Downloading update...")
+        mutableState.value = state.value.copy(busy = true, message = "Downloading update…")
         scope.launch {
             val apk = File(ctx.cacheDir, "secpar-update.apk")
             try {
                 val digest = java.security.MessageDigest.getInstance("SHA-256")
                 var total = 0L
-                http.newCall(Request.Builder().url(r.apkUrl).build()).execute().use { resp ->
+                execute(Request.Builder().url(r.apkUrl).build()).use { resp ->
                     check(resp.isSuccessful) { "Download failed" }
                     apk.outputStream().use { out -> resp.body.byteStream().use { input ->
                         val buffer = ByteArray(65536)

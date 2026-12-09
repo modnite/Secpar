@@ -7,8 +7,12 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 const MAX_SHARDS: usize = 4096;
-const MAX_PENDING: usize = 4;
-const FRAME_TIMEOUT: Duration = Duration::from_millis(60);
+/// Incomplete frames waiting for their missing packets.
+const MAX_PENDING: usize = 12;
+/// Waiting for a frame's packets before asking for them again: reordering on Wi-Fi.
+const NACK_WAIT: Duration = Duration::from_millis(3);
+/// Asks per frame: the first NACK, then one more after about a round trip.
+const MAX_NACKS: u8 = 2;
 
 pub struct VideoFrame {
     pub id: u32,
@@ -20,40 +24,180 @@ struct Pending {
     p: usize,
     shards: Vec<Option<Vec<u8>>>,
     first: Instant,
+    nacks: u8,
+    nacked_at: Option<Instant>,
 }
 
-#[derive(Default)]
+impl Pending {
+    /// Missing fragments of the FEC blocks that can't be rebuilt yet.
+    fn missing(&self) -> Vec<u16> {
+        let mut out = vec![];
+        let mut at = 0;
+        for (kb, mb) in fec::layout(self.k, self.p) {
+            let block = &self.shards[at..at + kb + mb];
+            if block.iter().filter(|s| s.is_some()).count() < kb {
+                out.extend(block.iter().enumerate().filter(|(_, s)| s.is_none()).map(|(i, _)| (at + i) as u16));
+            }
+            at += kb + mb;
+        }
+        out
+    }
+}
+
+fn oldest_first(a: &u32, b: &u32) -> std::cmp::Ordering {
+    if a == b {
+        std::cmp::Ordering::Equal
+    } else if newer(*a, *b) {
+        std::cmp::Ordering::Greater
+    } else {
+        std::cmp::Ordering::Less
+    }
+}
+
+/// Frames from video packets, in order. A frame FEC can't rebuild is asked for again
+/// ([`Assembler::nacks`], `Type::Nack`) and later frames wait behind it; only when the repair
+/// window passes is it dropped, and then nothing but a keyframe is shown until one arrives.
 pub struct Assembler {
     pending: HashMap<u32, Pending>,
+    /// Complete frames waiting for an older incomplete one, with their first packet's arrival.
+    held: Vec<(VideoFrame, Instant)>,
+    /// (capture time on the host, µs; first packet's arrival) of each frame handed out, for the
+    /// client's queueing-delay measurement. Drained by the session.
+    pub arrivals: Vec<(u64, Instant)>,
+    /// Frames ready to hand out, oldest first.
+    ready: std::collections::VecDeque<VideoFrame>,
+    /// The newest frame handed out or dropped: packets of older frames are late.
     last: Option<u32>,
+    /// The newest frame any packet belonged to: an older incomplete frame has a gap.
+    newest: Option<u32>,
     need_key: bool,
+    /// The last frame handed out came from an encoder that refreshes gradually: a lost frame heals
+    /// by itself, so frames keep flowing and no key frame is asked for.
+    refreshing: bool,
+    /// A frame was lost on a refreshing stream: ask the host for a refresh sweep (sent as a key
+    /// frame request; the host answers with a sweep where it can).
+    pub recover: bool,
     pub dropped: u64,
+    /// Round-trip time to the host, for when to ask again and when to give up.
+    pub rtt: Duration,
 }
+impl Default for Assembler {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+            held: vec![],
+            arrivals: vec![],
+            ready: Default::default(),
+            last: None,
+            newest: None,
+            need_key: false,
+            refreshing: false,
+            recover: false,
+            dropped: 0,
+            rtt: Duration::from_millis(50),
+        }
+    }
+}
+/// How long a frame waits for one before it that sent no packet at all, in case it is only late.
+const GAP_WAIT: Duration = Duration::from_millis(30);
 fn newer(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
 }
 impl Assembler {
+    /// How long a frame may wait for lost packets: two round trips and a margin.
+    fn window(&self) -> Duration {
+        (self.rtt * 2 + Duration::from_millis(40)).clamp(Duration::from_millis(80), Duration::from_millis(300))
+    }
     pub fn tick(&mut self, now: Instant) {
-        let stale: Vec<_> = self
+        let window = self.window();
+        let mut stale: Vec<_> = self
             .pending
             .iter()
-            .filter(|(_, f)| now.saturating_duration_since(f.first) > FRAME_TIMEOUT)
+            .filter(|(_, f)| now.saturating_duration_since(f.first) > window)
             .map(|(id, _)| *id)
             .collect();
+        stale.sort_by(oldest_first);
         for id in stale {
             self.pending.remove(&id);
             self.drop_frame(id);
         }
+        self.release(now);
     }
     fn drop_frame(&mut self, id: u32) {
         if self.last.is_none_or(|last| newer(id, last)) {
             self.last = Some(id);
         }
-        self.need_key = true;
+        self.need_key |= !self.refreshing;
+        self.recover |= self.refreshing;
         self.dropped += 1;
     }
     pub fn needs_keyframe(&self) -> bool {
         self.need_key
+    }
+    /// The next frame waiting to be handed out (after [`Assembler::push`] or [`Assembler::tick`]).
+    pub fn pop(&mut self) -> Option<VideoFrame> {
+        self.ready.pop_front()
+    }
+    /// Lost packets to ask for again now: (frame id, fragment indices).
+    pub fn nacks(&mut self, now: Instant) -> Vec<(u32, Vec<u16>)> {
+        let again = (self.rtt + self.rtt / 2).max(Duration::from_millis(20));
+        let newest = self.newest;
+        let mut out = vec![];
+        for (id, f) in self.pending.iter_mut() {
+            let age = now.saturating_duration_since(f.first);
+            let gap = newest.is_some_and(|n| newer(n, *id)) || age > Duration::from_millis(20);
+            let due = match f.nacked_at {
+                None => gap && age >= NACK_WAIT,
+                Some(at) => f.nacks < MAX_NACKS && now.saturating_duration_since(at) >= again,
+            };
+            if !due {
+                continue;
+            }
+            let missing = f.missing();
+            if missing.is_empty() {
+                continue;
+            }
+            f.nacks += 1;
+            f.nacked_at = Some(now);
+            out.push((*id, missing));
+        }
+        out
+    }
+    /// Moves complete frames that no older incomplete frame blocks into `ready`, in order.
+    fn release(&mut self, now: Instant) {
+        self.held.sort_by(|a, b| oldest_first(&a.0.id, &b.0.id));
+        while let Some((first, arrived)) = self.held.first() {
+            if self.pending.keys().any(|id| newer(first.id, *id)) {
+                break;
+            }
+            // A frame between the last one handed out and this one sent no packet at all: lost
+            // whole (a small frame is one or two packets), or skipped by a host whose sending to
+            // this device fell behind. This one would decode against a picture never received and
+            // smear until the next key frame. Wait a moment for it, then count it lost.
+            let (id, key, arrived) = (first.id, first.header.keyframe, *arrived);
+            if let Some(last) = self.last.filter(|last| newer(id, last.wrapping_add(1))) {
+                if !self.need_key && !key && now.saturating_duration_since(arrived) < GAP_WAIT {
+                    break;
+                }
+                self.need_key |= !self.refreshing;
+                self.recover |= self.refreshing;
+                self.dropped += u64::from(id.wrapping_sub(last).wrapping_sub(1));
+            }
+            let (f, arrived) = self.held.remove(0);
+            if self.arrivals.len() < 1024 {
+                self.arrivals.push((f.header.capture_us, arrived));
+            }
+            if self.last.is_some_and(|last| !newer(f.id, last)) {
+                continue; // an older drop already moved past it
+            }
+            self.last = Some(f.id);
+            if self.need_key && !f.header.keyframe {
+                continue;
+            }
+            self.need_key = false;
+            self.refreshing = f.header.refresh;
+            self.ready.push_back(f);
+        }
     }
     pub fn push(&mut self, h: Header, data: Vec<u8>, now: Instant) -> Option<VideoFrame> {
         self.tick(now);
@@ -64,21 +208,28 @@ impl Assembler {
             || h.count as usize > MAX_SHARDS
             || h.frag >= h.count
             || self.last.is_some_and(|last| !newer(h.frame_id, last))
+            || self.held.iter().any(|(f, _)| f.id == h.frame_id)
         {
-            return None;
+            return self.pop();
         }
         let (k, p) = (h.k as usize, h.flags as usize);
         let layout = fec::layout(k, p);
         let count: usize = layout.iter().map(|(k, m)| k + m).sum();
         if count != h.count as usize {
-            return None;
+            return self.pop();
+        }
+        if self.newest.is_none_or(|n| newer(h.frame_id, n)) {
+            self.newest = Some(h.frame_id);
         }
         if !self.pending.contains_key(&h.frame_id) && self.pending.len() >= MAX_PENDING {
-            let id = *self.pending.iter().min_by_key(|(_, f)| f.first)?.0;
-            self.pending.remove(&id);
-            self.drop_frame(id);
+            let oldest = self.pending.keys().copied().min_by(oldest_first);
+            if let Some(id) = oldest {
+                self.pending.remove(&id);
+                self.drop_frame(id);
+                self.release(now);
+            }
             if self.last.is_some_and(|last| !newer(h.frame_id, last)) {
-                return None;
+                return self.pop();
             }
         }
         let f = self.pending.entry(h.frame_id).or_insert_with(|| Pending {
@@ -86,48 +237,117 @@ impl Assembler {
             p,
             shards: vec![None; count],
             first: now,
+            nacks: 0,
+            nacked_at: None,
         });
         if f.k != k || f.p != p || f.shards[h.frag as usize].is_some() {
-            return None;
+            return self.pop();
         }
         f.shards[h.frag as usize] = Some(data);
         let mut at = 0;
         for (kb, mb) in layout {
-            if f.shards[at..at + kb + mb]
-                .iter()
-                .filter(|s| s.is_some())
-                .count()
-                < kb
-            {
-                return None;
+            if f.shards[at..at + kb + mb].iter().filter(|s| s.is_some()).count() < kb {
+                return self.pop();
             }
             at += kb + mb;
         }
         let f = self.pending.remove(&h.frame_id)?;
-        let older: Vec<_> = self
-            .pending
-            .keys()
-            .filter(|id| newer(h.frame_id, **id))
-            .copied()
-            .collect();
-        for id in older {
-            self.pending.remove(&id);
-            self.drop_frame(id);
+        match frame::assemble(k, p, f.shards) {
+            Some((header, data)) => self.held.push((VideoFrame { id: h.frame_id, header, data }, f.first)),
+            None => self.drop_frame(h.frame_id),
         }
-        self.last = Some(h.frame_id);
-        let Some((header, data)) = frame::assemble(k, p, f.shards) else {
-            self.drop_frame(h.frame_id);
-            return None;
-        };
-        if self.need_key && !header.keyframe {
-            return None;
+        self.release(now);
+        self.pop()
+    }
+}
+
+/// How much later than usual video frames arrive: capture (host clock) to first packet (client
+/// clock), minus the smallest such gap of the last 30-60 s. The clocks' offset cancels out; a
+/// rising value is a queue filling somewhere on the path, before it overflows into loss. The
+/// window is long because a queue can fill slowly: with a 5-10 s window, a round trip creeping
+/// from 80 to 250 ms over two minutes became the new normal at every step and never showed.
+/// Clock drift over a minute stays within a few ms.
+const QUEUE_BUCKET: Duration = Duration::from_secs(30);
+
+pub struct QueueDelay {
+    start: Instant,
+    /// Smallest gap in the previous and the current bucket, µs.
+    base: [Option<i64>; 2],
+    bucket_at: Instant,
+    sum: i64,
+    n: i64,
+}
+impl QueueDelay {
+    pub fn new(start: Instant) -> Self {
+        Self { start, base: [None, None], bucket_at: start, sum: 0, n: 0 }
+    }
+    pub fn add(&mut self, capture_us: u64, arrived: Instant) {
+        if capture_us == 0 {
+            return;
         }
-        self.need_key = false;
-        Some(VideoFrame {
-            id: h.frame_id,
-            header,
-            data,
-        })
+        let gap = arrived.saturating_duration_since(self.start).as_micros() as i64 - capture_us as i64;
+        if arrived.saturating_duration_since(self.bucket_at) >= QUEUE_BUCKET {
+            self.base = [self.base[1], None];
+            self.bucket_at = arrived;
+        }
+        self.base[1] = Some(self.base[1].map_or(gap, |b| b.min(gap)));
+        let base = self.base.iter().flatten().copied().min().unwrap_or(gap);
+        self.sum += gap - base;
+        self.n += 1;
+    }
+    /// A new route (relay or direct) has its own usual delay: measure from scratch.
+    pub fn reset(&mut self, now: Instant) {
+        (self.base, self.bucket_at, self.sum, self.n) = ([None, None], now, 0, 0);
+    }
+    /// The average since the last call, ms (0 without frames).
+    pub fn take_ms(&mut self) -> u16 {
+        let ms = if self.n == 0 { 0 } else { self.sum / self.n / 1000 };
+        (self.sum, self.n) = (0, 0);
+        ms.clamp(0, u16::MAX as i64) as u16
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    #[test]
+    fn a_growing_queue_shows_and_a_steady_offset_does_not() {
+        let start = Instant::now();
+        let mut q = QueueDelay::new(start);
+        // host clock 7 s ahead, 3 ms path, a frame every 16 ms
+        for i in 0..60u64 {
+            q.add(7_000_000 + i * 16_000, start + Duration::from_micros(i * 16_000 + 3_000));
+        }
+        assert_eq!(q.take_ms(), 0);
+        // the path starts queueing: each frame 2 ms later than the one before
+        for i in 60..80u64 {
+            q.add(7_000_000 + i * 16_000, start + Duration::from_micros(i * 16_000 + 3_000 + (i - 59) * 2_000));
+        }
+        assert!(q.take_ms() >= 15);
+        assert_eq!(q.take_ms(), 0, "reset after each report");
+    }
+
+    #[test]
+    fn a_slowly_filling_queue_shows_and_a_new_route_starts_over() {
+        let start = Instant::now();
+        let mut q = QueueDelay::new(start);
+        // 60 fps, the path 1 ms slower every second: past the 25 ms line within 30 s
+        let mut at = None;
+        for i in 0..60 * 60u64 {
+            let late = i * 1_000 / 60;
+            q.add(i * 16_667, start + Duration::from_micros(i * 16_667 + 40_000 + late));
+            if i % 6 == 5 && q.take_ms() >= 25 && at.is_none() {
+                at = Some(i / 60);
+            }
+        }
+        assert!(at.is_some_and(|s| s <= 30), "seen after {at:?} s");
+        // the route moves to a path 50 ms longer: not a queue
+        let t = start + Duration::from_secs(61);
+        q.reset(t);
+        for i in 0..120u64 {
+            q.add(61_000_000 + i * 16_667, t + Duration::from_micros(i * 16_667 + 90_000));
+        }
+        assert_eq!(q.take_ms(), 0);
     }
 }
 
@@ -184,6 +404,9 @@ impl Receiver {
         self.replay.accept(h.seq).then_some((h, p))
     }
     pub fn seal(&mut self, typ: Type, plain: &[u8]) -> Option<Vec<u8>> {
+        self.seal_flags(typ, 0, plain)
+    }
+    pub fn seal_flags(&mut self, typ: Type, flags: u8, plain: &[u8]) -> Option<Vec<u8>> {
         if self.exhausted || plain.len() > secpar_stream::MAX_PLAIN {
             return None;
         }
@@ -197,7 +420,7 @@ impl Receiver {
             Dir::PhoneToHost,
             &Header {
                 typ,
-                flags: 0,
+                flags,
                 k: 0,
                 seq,
                 frame_id: 0,
@@ -217,7 +440,7 @@ mod tests {
         frame::packetize(
             id,
             &FrameHeader {
-                len: data.len() as u32,
+                refresh: false, len: data.len() as u32,
                 capture_us: 42,
                 keyframe: key,
                 codec: frame::Codec::H264,
@@ -244,6 +467,53 @@ mod tests {
         assert_eq!(frames[0].data, vec![37; 5000]);
     }
     #[test]
+    fn a_frame_that_never_arrived_holds_back_later_ones_until_a_key_frame() {
+        let mut a = Assembler::default();
+        let now = Instant::now();
+        let whole = |a: &mut Assembler, id, key, at| packets(id, key).into_iter().filter_map(|(h, b)| a.push(h, b, at)).map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(whole(&mut a, 1, true, now), vec![1]);
+        // Frame 2 sends nothing; frame 3 waits for it a moment, then is held back.
+        assert!(whole(&mut a, 3, false, now).is_empty(), "frame 3 must wait for frame 2");
+        assert!(!a.needs_keyframe());
+        a.tick(now + GAP_WAIT + Duration::from_millis(1));
+        assert!(a.pop().is_none(), "frame 3 would decode into smears");
+        assert!(a.needs_keyframe());
+        assert!(whole(&mut a, 4, false, now + Duration::from_millis(40)).is_empty());
+        assert_eq!(whole(&mut a, 5, true, now + Duration::from_millis(50)), vec![5]);
+        assert!(!a.needs_keyframe());
+        // A late frame that does arrive within the wait is handed out in order.
+        assert!(whole(&mut a, 7, false, now + Duration::from_millis(60)).is_empty());
+        assert_eq!(whole(&mut a, 6, false, now + Duration::from_millis(70)), vec![6, 7]);
+    }
+    #[test]
+    fn a_gradually_refreshing_stream_keeps_flowing_through_loss() {
+        let mut a = Assembler::default();
+        let now = Instant::now();
+        let refreshing = |id: u32, key: bool| {
+            let data = vec![37; 5000];
+            frame::packetize(id, &FrameHeader { refresh: true, len: data.len() as u32, capture_us: 42, keyframe: key, codec: frame::Codec::H264 }, &data, 30)
+        };
+        let whole = |a: &mut Assembler, id, key, at| refreshing(id, key).into_iter().filter_map(|(h, b)| a.push(h, b, at)).map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(whole(&mut a, 1, true, now), vec![1]);
+        // Frame 2 never arrives; frame 3 waits the usual moment, then decodes without a key frame.
+        assert!(whole(&mut a, 3, false, now).is_empty());
+        a.tick(now + GAP_WAIT + Duration::from_millis(1));
+        assert_eq!(a.pop().map(|f| f.id), Some(3));
+        assert!(!a.needs_keyframe());
+        // Frame 4 loses a packet for good; frame 5 follows once the repair window passes.
+        let mut four = refreshing(4, false);
+        four.retain(|(h, _)| h.typ == Type::Fec || h.frag != 0);
+        four.truncate(1);
+        for (h, b) in four {
+            a.push(h, b, now + Duration::from_millis(40));
+        }
+        assert!(whole(&mut a, 5, false, now + Duration::from_millis(41)).is_empty());
+        a.tick(now + Duration::from_millis(400));
+        assert_eq!(a.pop().map(|f| f.id), Some(5));
+        assert!(!a.needs_keyframe());
+        assert_eq!(a.dropped, 2);
+    }
+    #[test]
     fn timeout_requires_keyframe_and_bounds_pending_memory() {
         let mut a = Assembler::default();
         let now = Instant::now();
@@ -252,7 +522,7 @@ mod tests {
             a.push(h, b, now);
             assert!(a.pending.len() <= MAX_PENDING);
         }
-        a.tick(now + Duration::from_millis(61));
+        a.tick(now + Duration::from_millis(301));
         assert!(a.pending.is_empty());
         assert!(a.needs_keyframe());
         for (h, b) in packets(21, false) {
@@ -263,6 +533,39 @@ mod tests {
             got |= a.push(h, b, now).is_some();
         }
         assert!(got);
+        assert!(!a.needs_keyframe());
+    }
+    #[test]
+    fn lost_packets_are_asked_for_and_later_frames_wait_in_order() {
+        let mut a = Assembler::default();
+        let now = Instant::now();
+        let mut first = packets(1, true);
+        // Frame 1 loses more than FEC can rebuild: every data packet of its first block.
+        let lost: Vec<_> = first.iter().take_while(|(h, _)| h.typ == Type::Video).map(|(h, b)| (*h, b.clone())).collect();
+        first.retain(|(h, _)| !lost.iter().any(|(l, _)| l.frag == h.frag));
+        for (h, b) in first {
+            assert!(a.push(h, b, now).is_none());
+        }
+        // Frame 2 arrives whole and waits behind frame 1.
+        for (h, b) in packets(2, false) {
+            assert!(a.push(h, b, now).is_none(), "frame 2 must wait for frame 1");
+        }
+        let asked = a.nacks(now + Duration::from_millis(5));
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, 1);
+        assert!(lost.iter().all(|(h, _)| asked[0].1.contains(&h.frag)));
+        assert!(a.nacks(now + Duration::from_millis(6)).is_empty(), "not again before a round trip");
+        // The resent packets complete frame 1; frame 2 follows it.
+        let mut got = vec![];
+        for (h, b) in lost {
+            if let Some(f) = a.push(h, b, now + Duration::from_millis(30)) {
+                got.push(f.id);
+            }
+        }
+        while let Some(f) = a.pop() {
+            got.push(f.id);
+        }
+        assert_eq!(got, vec![1, 2]);
         assert!(!a.needs_keyframe());
     }
     #[test]

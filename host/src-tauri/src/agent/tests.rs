@@ -232,7 +232,7 @@ async fn revoke_closes_only_that_device() {
     let mut b = hello(&r, &b_tok).await;
     assert_eq!(recv(&mut a).await.unwrap()["t"], "welcome");
     assert_eq!(recv(&mut b).await.unwrap()["t"], "welcome");
-    assert_eq!(r.handle.connected().len(), 2);
+    assert_eq!(r.handle.registered().len(), 2);
 
     r.handle.revoke(&a_id);
     assert_eq!(recv(&mut a).await.unwrap()["code"], "revoked");
@@ -273,6 +273,41 @@ async fn concurrent_account_pairs_are_independent_and_unlink_preserves_manual_ac
     assert!(store.auth(&token_manual).is_ok());
     store.set_account_owner(Some("fixture-owner".into()));
     assert_eq!(store.auth(&token_a),Err("revoked")); assert_eq!(store.auth(&token_b),Err("revoked"));
+}
+
+/// Local Android integration fixture; never touches the installed host, display or input.
+#[tokio::test]
+#[ignore = "requires the explicitly started Android account bridge instrumented test"]
+async fn android_owner_pairing_fixture() {
+    use std::io::Write;
+    let path = std::path::PathBuf::from(std::env::var("SECPAR_ANDROID_OWNER_FIXTURE").expect("fixture output path required"));
+    assert!(path.is_absolute() && path.parent().unwrap().is_dir());
+    let done = path.with_extension("done");
+    assert!(!done.exists(), "Use a fresh fixture output path");
+    struct Cleanup(std::path::PathBuf, std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); let _ = std::fs::remove_file(&self.1); }
+    }
+    let r = rig("android-account-bridge", Duration::from_secs(60)).await;
+    let owner = "11111111-1111-4111-8111-111111111111";
+    let otp = {
+        let mut store = r.store.lock().unwrap();
+        store.set_account_owner(Some(owner.into()));
+        store.owner_otp("33333333-3333-4333-8333-333333333333", owner).unwrap()
+    };
+    let link = format!("secpar://pair?n=Review%20PC&h=10.0.2.2&p={}&fp={}&t={otp}&pc=pc", r.handle.addr.port(), r.fp);
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+    let _cleanup = Cleanup(path.clone(), done.clone());
+    output.write_all(json!({"link":link,"certificate_fp":r.fp}).to_string().as_bytes()).unwrap();
+    drop(output);
+    let deadline = std::time::Instant::now() + Duration::from_secs(110);
+    while !done.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(done.exists(), "Android bridge did not report completion");
+    let mut store = r.store.lock().unwrap();
+    assert_eq!(store.devices().len(), 1);
+    assert_eq!(store.set_account_owner(None).len(), 1, "The Android credential must carry owner provenance");
 }
 
 #[tokio::test]
@@ -462,7 +497,7 @@ mod relay {
         assert_eq!(env(&mut w).await, json!({"c":7,"m":{"t":"ok","of":"bin:3"}}));
         w.send(text_env(7, r#"{"t":"thumb.sub","on":true}"#)).await.unwrap();
         assert_eq!(env(&mut w).await, json!({"bin":[0, 0, 0, 7, 2, 0xFF, 0xD8]}), "binary frames carry the cid");
-        assert_eq!(r.handle.connected(), vec![dev.clone()]);
+        assert_eq!(r.handle.registered(), vec![dev.clone()]);
 
         // a second phone; the Worker closes it
         w.send(Message::text(r#"{"c":8,"o":"open"}"#)).await.unwrap();
@@ -493,10 +528,10 @@ mod relay {
         w.send(text_env(1, &json!({"t":"hello","v":1,"token":token,"device":"Pixel 8"}).to_string())).await.unwrap();
         env(&mut w).await;
         env(&mut w).await;
-        assert_eq!(r.handle.connected(), vec![dev]);
+        assert_eq!(r.handle.registered(), vec![dev]);
         w.send(close_env(1)).await.unwrap();
         assert_eq!(env(&mut w).await, json!({"c":1,"o":"close"}));
-        assert!(r.handle.connected().is_empty());
+        assert!(r.handle.registered().is_empty());
 
         drop(w); // the Worker socket drops: the host comes back after 1 s, now without `register`
         let t0 = std::time::Instant::now();

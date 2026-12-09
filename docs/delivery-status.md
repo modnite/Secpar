@@ -1,5 +1,534 @@
 # Secpar delivery record
 
+> Secpar 4 is a rebuild, not a 3.x patch. Its current state, decisions and checked
+> work are in [the Secpar 4 plan](secpar-4-plan.md). This file remains the 3.x
+> release record. The 3.x engine is no longer developed for the product.
+
+## 3.20.6: desktop identity fixes
+
+Published for Windows and Linux as 3.20.6. Android stays on 3.20.2. Not tested on the laptop.
+
+- A credential store that cannot be read no longer counts as a missing credential. Automatic
+  pairing waits instead of making another device entry on the host. This is the likely cause of
+  the repeated x250 entries on Windows; it has not been confirmed on the laptop.
+- Credentials saved or read in a run are kept for that run, so a failed save does not lead to
+  pairing again and previews can still use them.
+- This computer stays out of its own list when the local host answers with an error.
+- Scroll bars are solid, 10 px wide and sit beside the content. Checked in review captures at
+  420x640 and 640x400.
+
+Open: the second, offline x250 on the account is a separate enrollment with another host key.
+The account service can unlink a computer but cannot delete its record, so there is no clean way
+to remove it yet. Linux sound and shortcut reports are not diagnosed: the audio, shortcut and
+preview code is unchanged since 3.18.0 and needs the laptop's Audio details and the exact keys.
+
+
+## 3.18.0 release preparation
+
+Desktop follows Android's three main tabs and a narrow vertical window. Settings
+opens separate client, host and file pages. Host forms are full-width, names and
+controls share edges, and background refresh no longer disables the form.
+Friends drops duplicate account controls and uses labelled permission/policy glyphs.
+Android separates search, requests and friend rows.
+Android uses one column in portrait and two in landscape. Both orientations were
+reviewed in the owned emulator using the debug-only fixture.
+
+Wayland clients use compositor shortcut inhibition and native key ordering while
+a focused stream accepts input. Meta, Meta+E, Alt+Tab, two fullscreen escape chords
+and returning shortcuts to the local menu pass in an isolated GPU-backed KDE
+session. Physical laptop acceptance remains pending. Windows retains D3D11.
+
+Desktop video now travels directly from authenticated frame assembly to the
+decoder worker. Repaints consume the latest decoded image. Per-connection routes
+keep old callbacks separate. UI-event delivery remains as a fallback. Real TLS,
+WebSocket and authenticated UDP tests preserve video/audio delivery, keepalives
+and route recovery through a6.3-second UI pause. Real H.264 route isolation and
+negotiated-rate budget tests pass. Audio algorithms and host encoding settings
+are unchanged. Physical frame pacing still needs comparison on the laptop.
+
+Update discovery and OS notices run independently of painting, including tray use.
+Each release is notified once per process. Installation still requires the user.
+Friend discovery needs sharing/relay heartbeat data absent from3.16.8 hosts.
+
+Windows desktop tests:190 passed,7 ignored. Linux desktop tests:173 passed,8 ignored.
+Android release signing and manifest checks pass; debug review screens are excluded.
+The Windows notifier now uses the installed shortcut identity. Windows reports
+notifications disabled for this app on the test PC; its setting was left unchanged.
+Release draft packages have matching local and uploaded SHA-256 checksums.
+Windows installer:3,844,664 bytes. Linux AppImage:8,677,880 bytes.
+Android APK:8,655,454 bytes, existing signing certificate, version code544.
+Publication and the Windows installation await approval. The installed host is unchanged.
+
+
+## WINDOWS HARDWARE DECODE (branch claude/hwdecode, based on 3.16.7, not released)
+
+- The Windows client decoded with OpenH264 only: 17.4 ms median per 1080p frame and a
+  full core at 60 fps. It now decodes on the GPU through the Media Foundation DXVA
+  decoder (D3D11 device manager, low latency mode, NV12 surfaces, copied to the NV12
+  shader path). Code in desktop/src/video/dxva.rs, chosen by the existing Decoder setting
+  (Automatic, Hardware (D3D11), Software). The stream menu and stats strip show the
+  active decoder. A failed frame flushes the decoder and asks for a keyframe, three in a
+  row or a lost device switch to OpenH264 at the next keyframe.
+- Measured here (RTX 2060, recorded host stream, 1080p60, release build): decode median
+  4.0 ms and p95 7.8 ms against 17.4 and 22.4 ms in software. Hardware pictures are
+  identical to OpenH264 pictures, frame for frame.
+- The client only negotiates H.264. The decoder also takes HEVC and AV1 but this PC has
+  no HEVC or AV1 decoder MFT installed, so those paths are not verified.
+- desktop/tests/capture_stream.rs records real host output for the measurements.
+
+## SLOW CONNECTION SETUP (branch claude/slow-connect, based on 3.16.6, not released)
+
+Report: the Windows desktop took very long to connect to a Linux host (Files, previews, stream).
+Android and the Linux desktop were fast.
+
+Cause: `Connected::pair` and `reconnect` tried the addresses of a computer one after another, 6 s
+each, and the relay only after all of them. Windows waits about 21 s for a SYN to a dead address
+and the client cut that at 6 s, so every dead address cost 6 s. A Linux host listed its Docker,
+Podman and libvirt bridges and VPN addresses after the real one, and a long list made the link
+unusable (the client refuses more than 16 addresses). Android already raced its routes with a
+200 ms stagger and a 2 s limit. A Linux client waits just as long on a dead address that has a
+route (measured on OMV). The Linux desktop was probably fast against a Windows host because that host
+lists two or three live addresses (not measured from the user's laptop).
+
+Fix (client, crates/secpar-client/src/route.rs and control.rs):
+- Routes start staggered (200 ms for the first four, 100 ms after) and run side by side. A failure
+  starts the next at once. The first to finish wins and the rest are dropped.
+- A TCP connect to a LAN address stops after 2.5 s, the whole open after 5 s. The relay opens at
+  1 s, or at 0 when the last connection used it or the link asks for it. A working LAN never
+  contacts it.
+- Only one route at a time may speak after it opens, so a one-time pairing code is spent once.
+- Names (the relay) are resolved and IPv6 and IPv4 race, so a dead IPv6 route cannot hold up IPv4.
+- The route that worked is remembered per computer (in memory) and tried first next time.
+  Files, previews and the stream all go through the same code.
+- After `paired` on a LAN address the client waits 750 ms (was 2 s) for the remote-access
+  credentials. A host with remote access sends them in the same breath.
+- `Timing` holds every delay, so tests run in tens of milliseconds.
+
+Fix (hosts): the Linux host leaves out Docker, Podman, libvirt and other bridge interfaces (unless
+nothing else is left) and interfaces that are down. Both hosts cut the list to 16 and list each
+address once. The link format is unchanged. `SECPAR_HOST_PORT` lets a test host use another port.
+
+Measured, Windows client to a Linux host on OMV (isolated test host) with dead addresses ahead
+of the real one, 3 runs each, ms. Before then after.
+- 3 dead first: pair 20053, 20037, 20028 then 1373, 1378, 1370. Reconnect 18025, 18035, 18020
+  then 618, 605, 612 (new process). Same process, route remembered: 2 to 4.
+- 15 dead first (one run before): pair 92183 then 2558, 2570, 2571. Reconnect 90091 and 90156
+  then 1807, 1814, 1816.
+- Real address first, 15 bridges behind it: pair 2009 to 2021 then 759 to 769 (the rest is the
+  remote-credentials wait). Reconnect 2 to 6, unchanged.
+Installed Windows host on this PC with 3 dead addresses ahead: pair about 18030 then 617 to 621,
+reconnect 18021 to 18038 then 3 to 5. A link as the Windows host really advertises it was already
+fast and stays so (pair 8, reconnect 4).
+Linux client on OMV, 3 blackholed addresses ahead: pair 20008 to 20010 then 1355 and 1356,
+reconnect 18005 to 18008 then 1 to 2 (route remembered).
+
+Tests: route.rs (7, paused clock), control.rs route_tests (9, real sockets with listeners that
+never answer) and one name test. Not verified: the user's own laptop link (its address list is
+unknown), the relay path over the real Worker, the desktop pages on screen, the remembered route
+across app restarts (it is not stored).
+Dev tool: crates/secpar-client/examples/connect_probe.rs times pair and reconnect against a host.
+
+## DESKTOP FILES (branch claude/desktop-files, based on 3.16.4, not released)
+
+The desktop app has a Files page. Pick a computer, browse it with breadcrumbs and Back,
+download a file or folder to a save folder, upload files or folders (picker or drag and drop),
+see progress and plain errors. Files a computer offers (Send to Secpar) are received too, on the
+Files connection or on a quiet one opened while streaming. SHA-256 is checked both ways.
+Protocol and state machine: crates/secpar-client/src/files.rs (Engine, no I/O, 27 tests).
+Page: desktop/src/files.rs. Pickers: desktop/src/dialogs.rs (Windows common dialogs through
+windows-sys, kdialog or zenity on Linux). No new crates.
+The Computers page no longer lists the computer you host from.
+Verified against real hosts with crates/secpar-client/examples/files_probe.rs (250 KB, 800 KB,
+10 MB, both directions, SHA-256 compared) and through the real page with the ui-review
+live hook: Windows host on this PC and a Linux host on OMV. See desktop/README.md.
+
+## LINUX HOST PARITY (branch feat/linux-host-parity, not released)
+
+The Linux host now offers `thumb`, `media`, `pad`, `files` and `fsbrowse` like the
+Windows host. File transfer, the gamepad bus logic and the media types moved into
+secpar-host-core; the Windows host re-exports them. Verified: Windows host 134 tests,
+core 63, Linux host 73 (6 ignored by design), desktop 50 on Linux. A real uinput device,
+a real private D-Bus session bus with a fake MPRIS player and a real JPEG pipeline ran on
+the OMV box. Not verified: the portal preview and MPRIS with real KDE, wpctl or pactl
+output from a real mixer, a game reading the virtual pad, the new Settings tab on screen.
+Details and the udev rule: docs/linux.md.
+
+
+## UPSTREAM MIGRATION FOUNDATION —2026-11-07
+
+New worktree work/secpar-upstream-engine, branch feat/upstream-streaming-migration
+at42db09b (pushed), draft PR https://github.com/modnite/Secpar/pull/1.
+Foundation e5b7fec; fc6f614 merges Android3.12.1;42db09b adds actual interop.
+Pinned the reference desktop client6.2.0, the reference Android client12.2, the reference host2026.914.233613; Artemis
+20.2.6/Apollo0.4.6 retained as references. Prefer mature upstream media paths as
+whole components. User says choose whichever is better, not a mandated fork.
+Linux full upstream Qt release worker BUILT, no media alterations.511 tracked
+source files audited against pinned/patched checkout. Stripped worker2.2MiB;
+runtime libraries still need packaging. Small patches
+only Secpar executable/settings identity and Alt+F. Actual isolated --version and
+stream --help pass; settings under temporary .config/Secpar/SecparStream.conf.
+No installed the reference client/Secpar state touched. This is NOT yet product integration.
+Real upstream host/client interoperability PASS: pinned official the reference host AppImage
+SHA6f80297a853bcf8cda114ff131b5c0a8c9a4d96a2a9c3dee1f04c39c54206846,
+custom-named the reference desktop client worker, two private X displays, separate Pulse sinks.
+Incorrect PIN rejected, correct separate client authenticated, actual frames
+received/decoded/rendered, generated500Hz tone verified at client output monitor.
+640x360/30 software fixture; NOT hardware/1080p/X250 performance evidence.511 source
+files audited after both integration patches; media/crypto implementations unchanged.
+Managed pairing flag exits Qt CLI after success/failure; standard settings flush.
+Same rejected client identity can hit pending-session409 on immediate retry; broker
+must handle bounded cleanup/retry, never silently rotate identities. Next code is
+host supervision/ownership authorization/product wiring, not more custom PRS tuning.
+Android original native core/JNI and audio renderer build as a private optional
+library for ARM64/x86-64; actual JNI initialization passes on owned5556. Complete
+upstream decoder/input/activity integration and ownership/pairing bridge remain.
+Next: supervised the reference host with separate state/ports, per-device authenticated
+engine pairing broker, one-app packaging, UI integration and remote routing.
+All-OS keep-awake while connected and stream-only Android PiP are required gates.
+User adds: slowdown correlates with received bitrate falling below1Mbps. Compare
+actual received rate, target bitrate, loss and received FPS; no custom PRS tuning.
+Do not call comparison/compilation/JNI smoke a hardware performance acceptance.
+
+## CURRENT — Android3.12.1, desktop3.12.0,2026-11-07
+
+Android https://github.com/modnite/Secpar/releases/tag/v3.12.1, source/tag5babf27.
+Footer below Disconnect now uses explicit11sp font,16sp line height, zero letter
+spacing and no font padding. Actual debug menu mouse gate/render reviewed; final
+R8/non-debuggable APK code529 cold-launches on owned5556 with unchanged certificate.
+APK24,128,404 bytes SHA845ed484b2ca622fa373431d8748ce553e6e02e627c7c85b94c86863328981d8.
+No streaming/audio/PiP code changed in this patch. Stream-only PiP and all-OS
+keep-awake are pending integration gates, not claimed delivered in3.12.1.
+Website deployment42406886847 PASS; live releases.json verified Android3.12.1,
+Windows/Linux3.12.0 with correct digests. Debug/core harness artifacts stay LOCAL.
+Windows installed host remains3.11.0; no service restart during this work.
+
+## PREVIOUS — 3.12.0 DESKTOP PUBLISHED,2026-11-07
+
+https://github.com/modnite/Secpar/releases/tag/v3.12.0, source/tag66a75c4.
+Windows/Linux3.12.0; Android stays3.11.1 (unchanged engines). All four portable
+CI42369602992 jobs PASS; website deployment42370081936 PASS. Live releases.json
+advertises these per-platform versions. Windows remains installed3.11.0; no host
+restart needed for this Linux client update. Preserve active remote connections.
+
+Reproduced paused-UI transport blockage with pinned TLS/WebSocket/authenticated
+UDP: original bounded event queue stalled keepalives. New bounded/coalesced state,
+discardable telemetry/media and keyframe recovery keep network processing alive.
+A6.3-second paused-UI test exceeds the host watchdog, retains probes/audio callback,
+recovers on IDR and discovers a changed endpoint. Re-probes after2s packet silence.
+This reproduces a real bug; protected host diagnostics do not prove that this was
+the cause of the user's exact outage. Read was approved, filtered/address-redacted
+locally; no settings, permissions or running host services changed.
+
+Desktop audio now reaches the UNCHANGED Audio engine on a dedicated thread,
+independent of UI repaint. Bounded16 compressed packets, stale200ms discard,
+separate per-session routes and output retry.12 client tests pass on both systems;
+32 Windows desktop/36 Linux desktop tests pass (platform gates separately).
+Actual isolated Pulse output gate passes240 generated Opus packets across600ms
+silence with zero UI polling and deliberately broken ALSA. Final AppImage passes
+accepted audio/silence/fallback gates and native Wayland rendering. Windows worker
+opens shared default output using silence only. No user audio recorded.
+
+Assets in D:/Secpar-CI/publish-3.12.0:
+- Windows6,659,571 bytes SHA a7e2f32952469a400237fdc7c92a56b4cddb38c4b472d0c1edfc0d92a83712d2
+- Linux22,657,528 bytes SHA d3f1f8bd16a0080ce7fe415a21ba1c877b2d1acbc35ff369010000109bc6e426
+Optimized releases, no debug/test fixtures. User CONFIRMS Linux audio continues
+and connection survives covering/minimizing20s. Glyphs approved. New correction:
+1080p video poor with EITHER decoder,720p usable but Windows text has colour fringe.
+Keep1080p performance open across decoder paths. Android footer metrics in progress.
+No local Windows release builds remain running during the user's retest.
+
+## PRIORITY — upstream streaming engine migration,2026-11-07
+
+Latest user:720p also hitches with either decoder, so it is not smooth60fps.
+Explicit instruction to use Artemis/Apollo/reference client/host code directly.
+Stop extending custom PRS/VA renderer; retain prototype branch as parked work.
+Investigate/pin upstream client+host sources, replace mature media/input paths as
+whole components rather than reimplementing their scheduling. Preserve accounts,
+owned pairing, LAN-first/remote access, compact UI, three remote viewers and one
+installed app per desktop OS. Android stays client-only. Do not change installed
+services or publish migration as complete based only on compilation.
+Android footer explicit11sp/16sp/zero letter-spacing fix published in3.12.1; real
+emulator mouse open/close/disconnect gate PASS. Software BT.601 conversion
+mismatch with Windows BT.709 identified; no rushed converter patch added.
+
+## PARKED — native Linux GPU presentation (isolated, NOT ACTIVE)
+
+User stats before3.12:1080p60 Direct, RTT3ms,0.8Mbps,21.9 received FPS,
+software(VA-API too slow), later no authenticated packets. Hardware performance
+remains OPEN. Legacy VA path reads back/converts RGB then uploads a UI texture.
+Branch feat/linux-native-renderer at19d7d59, separate work/secpar-native-renderer.
+Modules are TEST-ONLY: production has not switched renderers. Implemented retained
+VA NV12 DMA-BUF export, EGL plane importer with fence retirement, GPU YUV shader.
+Six FD/layout tests and five importer tests pass;16 software GL/GLES render cases
+verify colors, crop, padding and orientation. No GPU on OMV; actual VA/EGL import,
+full integration, GPU lifetime and sustained X250 throughput remain UNVERIFIED.
+Asynchronous NV12 decoder stage also tested: eight dependent H.264 frames decode
+without output draining, retaining only the latest sample with correct capture PTS
+and frame duration. Test uses CPU decoder; VA output remains unverified. No
+per-input100ms output wait in this stage. GL sync support checked before import.
+See docs/linux-native-renderer-prototype.md in that branch. Do not advertise
+software fallback or shader fixtures as hardware acceleration/performance proof.
+
+## PREVIOUS — 3.11.1 PUBLISHED, 2026-11-07
+
+https://github.com/modnite/Secpar/releases/tag/v3.11.1, source/tag669baef.
+Original Lucide0.468.0 icons now replace hand-drawn menu symbols on desktop and
+Material menu symbols on Android. Desktop PNGs use DPI-aware Lanczos filtering;
+Android uses generated vectors preserving SVG geometry. Pin and ISC license in
+assets/icons/lucide; notices included in APK, Windows/Linux packages and desktop
+README for internal Mac archives. Corner button stays above Android backdrop;
+real injected-mouse open/close/disconnect test PASS. Native640x400 screenshot and
+Android vector menu screenshot reviewed. Linux optimized AppImage renders via
+Wayland. Android R8/non-debuggable code528, unchanged certificate. Streaming/audio
+engines unchanged in this release. All4 CI42367431921 jobs PASS. Live website
+releases.json points to3.11.1 for all platforms; download digests match staging.
+Windows still installed3.11.0 with active streams; do not interrupt for glyph patch.
+
+Assets:
+- Windows6,643,672 bytes SHA f5504167952528bd81633768ef02627d6aec35285b04d364e02c9eda58b0fc3d
+- Linux22,645,240 bytes SHA0c62972ec17aa5b07693391e8e7d20299572e8bda56f01753615d11e29af4f4a
+- Android24,128,404 bytes SHA6c413f314cc0d0e80c3b968c7407ffa62774e1ae7024b4d254cba67763ff6a2e
+Windows installer UI payload matches host/src-tauri/unified/secpar-desktop.exe;
+CI shares D:/Secpar-CI/target and overwrites that cache, so do not compare later
+cached binaries against staged payloads. Use isolated release targets next time.
+
+## CURRENT — 3.11.0 PUBLISHED, 2026-11-07
+
+Public https://github.com/modnite/Secpar/releases/tag/v3.11.0. Runtime836c4c0;
+tag/release branch c8c46ce adds TEST-ONLY scheduling fixes. One Windows unified
+installer6,631,410 bytes, one Linux unified AppImage22,608,376 bytes, Android
+APK24,112,203 bytes (code527), checksums published. Optimized/stripped packages;
+no review fixtures/PDBs. Installer UI payload matches build; host matches except
+expected Tauri UNK→NSS bundle marker. Android keeps the same signing certificate.
+
+SHA256:
+- Windows46f51281e50aa68fd503f0d9204550bf6d3e4bc0392cf75e7b4c569dc932879b
+- Linux1221cc689d8ecd3c4ec7daf4f8298b4c3e7daf77ca271b70f027819469c07bde
+- Android ebfd8cc39e5858c50ada06d5b3382048902b9c8a022b430921d500814f082e70
+
+Website release deployment42352132073 PASS; live releases.json advertises3.11.0
+for all three platforms with matching digests. Help live at secpar.win/help/;
+desktop and390px mobile layouts visually checked. Actual menu screenshots at
+outputs/ui-review/stream-menu-640x400.png and android-stream-menu-3.11.png.
+
+Final Linux package passes native Wayland rendering, three real generated-audio
+output/silence/ALSA-fallback gates, monitor discovery with external tools excluded,
+Wayland clipboard exchange, and real delayed native decode→software recovery.
+Android release cold-launch passes on owned5556. Latest13 Android instrumentation
+checks PASS. User S23 and X250 acceptance of NEW changes remains pending.
+
+CI42351875638: Windows/Linux PASS; Mac tests/builds PASS but packaging FAIL (below).
+Earlier run exposed test-order assumptions: TCP clipboard/control may arrive after
+UDP video; account fixtures must initialize their own TLS provider. Corrected in
+c8c46ce; no production changes/rebuild needed. Windows core26/client10 also pass.
+
+Windows3.11.0 installed after user approved administrator prompt. Installed UI
+and host hashes exactly match verified installer payloads. Secpar service RUNNING,
+IPC responds, all4 paired devices preserved,1 device now connected. Desktop app
+is running. Do not restart/replace it for further verification.
+Mac CI tests and optimized x64/arm64 compilation passed; packaging failed because
+portable workflow omitted SECPAR_RELEASE_TAG after build.rs became version-driven.
+Workflow now reads Cargo version into GITHUB_ENV for BOTH compile and packaging.
+No Mac package published; fixed workflow still needs a CI run.
+Next acceptance: Automatic decoder on X250 (Software confirmed smooth workaround),
+Windows↔Linux text clipboard/Ctrl+V, Windows→KDE host, local corner menu interaction.
+Do not repeat accepted3.10.1 audio/alignment checks. Android engines untouched.
+
+
+## IN PROGRESS — 3.11.0 candidates, 2026-11-07
+
+User wants ONE top-left translucent stream menu in WINDOWED AND FULLSCREEN on
+all clients. Desktop streaming toolbar and Android right-edge handle removed;
+Android More keys contains shortcut/media submenus; Disconnect is the final red row.
+Flat icon rows and submenus follow the reviewed Parsec reference. Optional stats
+float separately: negotiated resolution/FPS, actual decoder, route and measured
+RTT/receive bitrate/FPS. Display/fullscreen, clipboard and Audio live in the menu.
+Ctrl+C/X/V were intercepted by egui as Copy/Cut/Paste; new input handling forwards
+remote chords. Text clipboard now uses a separate secpar-clipboard worker on both
+desktop clients and Linux host; OS operations never run on video/UI thread. First
+clipboard is seeded, not exported; remote writes suppress echoes;1MB limit. Existing
+Linux profiles migrate clipboard support once, later explicit opt-out preserved.
+Windows/Linux real control+UDP integration proves bidirectional clipboard and
+optional host audio errors do not kill video. Persistent connection errors with
+Copy error replace silent list return. Linux host capture errors retain encoder/
+plugin details; async audio errors no longer spin forever. Native monitor discovery
+replaces pactl dependency and never falls back to microphone; isolated native
+monitor gate passes with PATH excluding all external tools.
+
+IMPORTANT new Linux3.10.1 regression feedback: ~2fps video remains choppy with
+audio OFF. User confirms SOFTWARE decoding RESTORES smooth playback. Hardware
+sample probe proved only compatibility. Added sustained actual-frame-budget native
+decode fallback using negotiated FPS; real delayed GStreamer native pipeline test
+recovers at fresh software keyframe. Physical Automatic fallback still unverified.
+Do not undo accepted desktop-service audio or Android alignment baseline.
+
+Gates: latest flat-list Android menu passes13 instrumentation checks, including
+injected dock mouse clicks, PiP, return alignment and video surface pacing;
+252 JVM checks passed before the UI-only revision. Windows32 pass/1 keychain
+ignored. Native Linux desktop36 pass/4 environment checks ignored by default;
+host17 pass/1 native-monitor check explicitly passes separately. Transport10 pass.
+Actual isolated Sway/Wayland clipboard Unicode/multiline/echo check passes.
+Desktop640x400 and Android1024x700 screenshots reviewed; no clipped main-menu
+controls. All packages versioned3.11.0, Android code527. Production packages and
+final bundled-runtime gates are next. No public3.11 release/install yet.
+Original Secpar3.9 Windows service remains running; preserve connected sessions.
+
+Research completed: Parsec overlay/stats, immersive mode, hotkeys, connectivity,
+feature matrix; original Secpar help in cloud/site/public/help, linked from menus
+and site. docs/writing-style.md + AGENTS persist anti-fluff writing requirements.
+No copied articles/screenshots or fake metrics. Claude remains macOS owner.
+Linux remote relay connector/media, friends/controllers remain later scope.
+
+## UNRELEASED — shared relay control, after accepted3.10.1
+
+Added secpar_host_core::agent::relay::serve: Worker envelopes to real authenticated
+agent sessions,16 pending/authenticated control peers, per-peer bounded queues,
+16MiB global inbound/outbound queued-byte budgets,5s socket write timeout,
+heartbeat/disconnect handling and cancellation cleanup. Session close shares the
+reply queue so it cannot overtake an auth error. Revocation remains per device.
+Shared session registry now unregisters via RAII even when its future is aborted.
+Five new in-memory transport tests exercise actual core auth/session lifecycle,
+revocation isolation, stalled-writer cancellation, socket EOF, framing/budget and
+pending-peer limits. Core26 tests PASS on Windows AND native Linux. No real Worker
+connection/TLS/NAT tested here; no platform activation and no release/install.
+NEXT: Linux relay registration/reconnect connector, owner/manual relay bootstrap
+links and media STUN/TURN routing, preserving existing device auth and3.10.1 engines.
+Claude may reuse the shared mux for macOS; coordinate shared-file integration.
+
+## ACCEPTED BASELINE — 3.10.1, 2026-11-07
+
+User physically confirms BOTH fixes: Linux stream audio plays; Android Home stays
+aligned after returning from YouTube with PiP. These are USER-ACCEPTED, not pending.
+Preserve3.10.1 Android engines/window restoration and Linux desktop-service output.
+No repeat acceptance questions. Next: Linux remote HOST relay/STUN/TURN, followed
+by physical controller forwarding and remaining friends/guest/multiplayer scope.
+Windows3.9 host remains installed; do not restart it while connected. Claude owns
+macOS native host in its separate checkout. New prompts accumulate.
+
+## CURRENT — 3.10.1 PUBLISHED, 2026-11-07
+
+- Website release refresh42343540816 passed. User asked for3.10.1 Linux audio
+  and Android return-layout acceptance; await replies without repeating questions.
+- Public https://github.com/modnite/Secpar/releases/tag/v3.10.1, source3505eee;
+  tag/branch release/3.10.1 pushed. Android APK + one Linux host/client AppImage,
+  stripped optimized builds only. Public GitHub asset digests matched staging.
+- Android code526, unchanged signing identity, R8/non-debuggable; final APK embeds
+  source3505eee metadata.12 instrumentation +252 JVM tests pass; release cold-launch
+  checked on owned5556. Physical S23/YouTube asymmetric-return acceptance pending.
+- Linux now uses desktop PulseAudio/PipeWire service FIRST, ALSA fallback. User's
+  exact3.10 error was "no usable audio output format found" and Retry stayed silent.
+  Linux32 unit checks pass/4 environment cases ignored by default; all3 output
+  gates explicitly pass with final AppImage libraries. Monitor proves generated
+  audio before/after600ms silence with broken ALSA, plus ALSA compatibility path.
+  Unavailable desktop service -> synthetic ALSA null fallback also verified.
+  Final optimized AppImage launches/renders via native Wayland/EGL. Physical CachyOS
+  audio remains pending. Windows30 unit checks pass/1 keychain ignored.
+- No new Windows installer this release. Existing Windows3.9 host left running;
+  Android/Linux clients remain compatible. Android audio/video, desktop video,
+  network and Windows host streaming engines unchanged. Latest remote-host auth
+  groundwork remains in source but Linux relay/anywhere hosting is not enabled.
+- Stage D:/Secpar-CI/publish-3.10.1. Exact SHA256:
+  Secpar.apk: 8a051ce99e6d45badbadb99f90fda0ae3dee757894fc2055ecb4ebc3c3829060
+  Secpar-Linux-x64.AppImage: f1869ca708439ab93a15cb41a6075171275d4d727e7f239be56e5e95b583579c
+
+## CURRENT — 3.10.1 candidates, 2026-11-07
+
+- User rejects3.10 Linux audio: exact error "no usable audio output format found";
+  Retry remains silent. Default CPAL Linux backend is ALSA, not KDE's selected
+  desktop service. New Linux output uses GStreamer pulsesink via PulseAudio or
+  PipeWire's Pulse-compatible service FIRST; ALSA compatibility is fallback.
+  Existing video, network, Android audio and Windows host engines unchanged.
+- Real isolated tests: broken ALSA default + live desktop service renders generated
+  Opus before/after600ms silence (96000 frames,0 decode errors); unavailable Pulse
+  service falls back to synthetic ALSA null PCM. Separate real ALSA/Pulse monitor
+  gate still passes. New script verifies requested tests exist (version changes
+  change executable hash; NEVER accept an exact filter running0 tests).
+- Linux32 unit checks pass/4 environment gates ignored by default; all3 relevant
+  output gates explicitly passed separately. No physical laptop acceptance yet.
+- Android user reports Home shifted right and header under status bar on return
+  with YouTube PiP; force-stop fixes. Refresh actual insets on resume/focus/config/
+  PiP exit and restore system bars only outside immersive stream. Explicit stream
+  window ownership prevents normal-home repair from showing bars during streaming.
+- Baseline3.10 fails lingering-immersive-bars resume check; candidate passes.
+  Synthetic stale inset injection recovers on BOTH baseline and candidate, so it
+  is not proof of exact Samsung side-offset root cause.12 layout/nav/PiP/input/video
+  instrumentation cases +252 JVM tests pass; portrait checking/online render saved
+  outputs/ui-review/home-insets-{checking,connected}-1080x2340.png. Samsung acceptance
+  remains pending. Lean Android3.10.1/code526 built/signed/cold-launch verified on
+  owned5556 only; phone untouched. Keep debug local. Release not published yet.
+
+## CURRENT — 3.10.0 published; physical acceptance pending
+
+- FOLLOW-UP after3.10 (not released): shared secpar-network::relay_auth now matches
+  Worker/Windows HMAC vectors. Linux ticket uses ticket:<pc>:<device> with existing
+  master and device auth retained. Windows subset5 and actual Linux13 host tests
+  pass; network9 pass/1 live-STUN ignored. No relay enabled or engine changed yet.
+  Linux backend wiring, registration, bounded transport and NAT/media remain next.
+- Public release: https://github.com/modnite/Secpar/releases/tag/v3.10.0,
+  tag/source929ec17, branch release/3.10.0. Website refresh42319008952 passed.
+- Desktop: windowed free native pointer, capture only in fullscreen, Alt+F toggle;
+  local controls and popup layers excluded from remote input. Video engine unchanged.
+- Linux audio: AppImage uses host ALSA/Pulse/PipeWire libraries; all native PCM
+  formats supported, visible output failure and Retry audio without reconnect.
+  Isolated Arch test reproduces old package's missing ALSA plugin; candidate sends
+  actual decoded Opus through native output to a synthetic Pulse sink/monitor.
+  96000 input frames,0 dropped,85306 audible; monitor confirms nonzero audio.
+  Virtual fixture uses norewinds=1 to avoid null sink's artificial2-second blocks;
+  production output buffering was NOT retuned. Physical CachyOS audio not accepted yet.
+- Android: reproduced double navigation pop from retained outgoing stream callback,
+  leaving empty NavHost. Guard exact entry identity and provide Home fallback.
+  252 JVM tests and10 navigation/PiP/input/video instrumentation tests pass; optimized
+  APK cold-launch/background-return smoke passes. Exact S23/YouTube trigger and
+  long-duration recovery still require user acceptance. Streaming engines unchanged.
+- Windows29 desktop checks pass/1 keychain ignored; final extra real egui video-layer
+  versus foreground-popup hit-test passed separately. Linux32 desktop checks pass/
+  2 ignored, plus real native audio output and Wayland launch checks.
+- Optimized packages verified against public asset digests. APK code525, signing
+  unchanged, non-debuggable/R8, no review fixtures. Windows stripped/no debug sections.
+  Stage D:/Secpar-CI/publish-3.10.0. SHA256:
+  APK17b9375c12871360380e115e023a178fadd7b53f931748c342a388246b4d525b;
+  Linux3f6c2938bc8954b6f34921b8588a2024756770b8df55632e66cb30df35fbb82d;
+  Windows1631e72bc810d09f312c69ec280542b0a0f5269135fe3b2fad3d023798dd8e81.
+- Windows STILL INSTALLED3.9.0, account flow physically accepted. One active session
+  observed; do NOT install/restart3.10 while connected. Android/Linux3.10 work with
+  host3.9. User was asked for Linux audio/free-pointer/Alt+F and Android YouTube/PiP
+  return acceptance; last async tool output truncated, avoid immediately repeating.
+- Screenshot: outputs/ui-review/client-settings-640x400.png, actual native Linux
+  renderer in isolated synthetic environment, visually reviewed and shown to user.
+- Claude owns separate macOS checkout; shared fixes now committed, coordinate before
+  integration. Linux remote HOST relay/STUN/TURN remains unimplemented and next.
+- Controller support: Windows virtual Xbox/per-device isolation and Android touch
+  gamepad exist. Physical USB/Bluetooth forwarding on both clients, Linux/macOS
+  virtual pads and real4-player/rumble tests remain unfinished. Three stream slots
+  do not establish complete controller multiplayer.
+
+## Verified: Windows installed and account flow accepted
+
+Windows3.9 installer exit0; installed host/UI versions and hashes match staged
+release payloads, Secpar service running. Desktop launched and automatically
+linked the host: account state linked/owner-present/online with no error. User
+physically confirms Android3.9 sign-in shows the Windows PC and connects without
+QR. Account milestone is accepted end to end. Next is Linux outside-LAN hosting;
+preserve working Windows/Android engines and Claude's separate macOS scope.
+
+## Latest: 3.9.0 published, Windows approval pending
+
+Source99b8762 and branch release/3.9.0 published with optimized Android/Windows/Linux
+packages and verified checksums. Website refresh42308784762 passed. Account-owned
+desktop enrollment/access and Android integration included.252 Android units,
+five final audio gates, actual final Android/native-host owner TLS/reconnect/logout,
+optimized APK live approval-start/cancel and native Linux Wayland launch pass.
+Bridge account HTTP is scripted; live account-holder approval remains pending.
+Linux remote hosting and Mac hosting remain incomplete. Working engine source is
+unchanged from the approved Android3.8/Windows3.7 baseline.
+
+Windows3.9 installer is awaiting actual OS UAC approval (session41501); user asked
+asynchronously after consent.exe confirmed. Do not claim installed yet. Before
+launch0 active Secpar devices checked twice; original PC Remote/the reference host stopped
+state preserved. Phone and5554 untouched.5556 remains running after automatic
+review blocked a combined notes-save/shutdown command ('blocked by policy').
+Use docs/next-milestone.md NEWEST entry for exact artifact checksums and next steps.
+
 ## User preferences
 
 - Deliver completed results and keep working through the agreed app-family scope.
@@ -152,7 +681,7 @@
   path is now physically verified; no external Camera app is required for this check.
 
 - Android video pacing work (Preview 14): the user reports periodic video slowdown
-  and catch-up while audio stays synchronized, with Moonlight on the laptop smooth.
+  and catch-up while audio stays synchronized, with the reference client on the laptop smooth.
   Read-only S23 logs show c2.qti.hevc.decoder.low_latency at 1920×1080/120fps.
   Identified that every decoded picture was immediately sent to the surface and
   overflow discarded compressed frames without gating dependent P frames until
@@ -230,7 +759,7 @@
   Physical S23 host-fix test requested asynchronously. Do not install/restart the
   live Windows service or physical phone to force that result.
 - User confirms Desktop Development 6: video and cursor are perfect on the S23.
-  Rare slight audio crackle/slowdown remains and is absent in Moonlight. This is
+  Rare slight audio crackle/slowdown remains and is absent in the reference client. This is
   treated as a Secpar audio defect, not a general device/network limitation.
 - Android Preview 17 work corrects ignored/partial AudioTrack writes, false frame
   accounting and dropped MediaCodec input when busy. It primes 30 ms, preserves
@@ -254,7 +783,7 @@
   User asked to test Preview 17 via the new in-app updater. The physical phone and
   installed Windows service have not been modified by tools.
 - Preview 17 physical result: occasional hiccups produce permanent music lag;
-  video stays synchronized and Moonlight does not hiccup on the same desktop.
+  video stays synchronized and the reference client does not hiccup on the same desktop.
   Read-only S23 logs show 60–70 ms queued PCM, up to eight pending packets, 15
   underruns, six overflow packets and six observed audio gaps. No short writes or
   decoder input waits in that session. Do not claim Preview 17 fixed audio.
@@ -366,7 +895,7 @@ This list is a work record, not a claim that the app family is complete.
 
 - 2026-11-06: 3.1.0 Windows release built from optimized release profiles for both UI and host (6,501,246-byte installer). Isolated native tray check passed hidden→Open and minimized→Open. Desktop tests: 20 passed, one OS-vault integration check ignored. Installer payloads matched release binaries (expected NSIS marker patch only), transparent content-addressed ICO included, no debug/review binaries or PDBs. Shortcut icon repair covers upgrades and the finish-page desktop shortcut. Linux launcher identity/cache and Mac versioned-icon packaging corrected; native Mac runtime remains unverified. Installation/publication pending. User release/version rules are in docs/versioning.md.
 
-- 2026-11-06: Windows 3.1.0 published, then installed successfully on this PC (installer exit 0). Installed UI/host both report 3.1.0; UI launched and Secpar service is running. Both public Desktop and all-users Start-menu shortcuts explicitly reference the installed transparent, content-addressed Secpar ICO. Independent PC Remote/Sunshine not modified.
+- 2026-11-06: Windows 3.1.0 published, then installed successfully on this PC (installer exit 0). Installed UI/host both report 3.1.0; UI launched and Secpar service is running. Both public Desktop and all-users Start-menu shortcuts explicitly reference the installed transparent, content-addressed Secpar ICO. Independent PC Remote/the reference host not modified.
 - Android 3.2.0 / code 520: floating capture bubble removed; capture and PiP actions are full-width, single-line controls inside the panel. PiP keeps the video SurfaceView, releases remote input and hides local controls; hiding/dismissing the stream ends control. Native emulator entry/return/input tests passed (three earlier checks; two final PiP lifecycle checks). All 205 unit tests passed, including encrypted wake-link storage, request validation and migration of existing HA preferences. Optional HTTPS wake POST supports router/NAS/helper endpoints without requiring HA; local wake also sends directed subnet broadcasts. Release R8/vital lint passed; same signing certificate and package identity retained; APK is non-debuggable and review activities absent. Physical S23 PiP/remote wake still need user testing. Publication pending final UI review.
 - Linux native hosting work is preserved on linux-host: owner pairing over pinned TLS, portal-consented monitor capture and keyboard/mouse through KDE Wayland, GStreamer hardware candidates with software fallback, system-output audio, authenticated PRS transport in the same desktop executable. Ten native host tests and 20 desktop tests passed on OMV; optimized combined executable built. Synthetic capture test uses videotestsrc, never the server's screen or input. Real KDE consent/streaming is unverified. Remote relay/account hosting, guest sessions, distribution/update integration and macOS hosting remain unfinished. Do not publish client-only archives as completed desktop apps.
 
@@ -451,3 +980,495 @@ This list is a work record, not a claim that the app family is complete.
   corrupt storage and encrypted-grant relocation. No existing streaming/input/audio
   sources changed. Not integrated into the UI or released; controller/home/session
   integration and an actual account-to-host test remain required.
+
+- Android account UI/controller/store integration implemented locally.252 JVM tests
+  pass, eight layout/input/PiP/video instrumented cases pass, and an actual pinned
+  TLS owner pairing/reconnect/sign-out between Android5556 and an isolated native
+  Windows test host passes. Backend responses in that bridge are scripted; no live
+  user account/auth claim. Two storage/lifecycle bugs from one bounded read-only
+  agent review fixed, plus explicit account credential routing beside manual pairs.
+  No audio/video engine changes, no installed-app updates or published artifacts.
+  Compact600x420 and360x640 screenshots saved with synthetic names. Additional
+  cancellation-generation/expiry fixes unit-tested after the instrumented gate;
+  final production APK still needs rebuilding and matching native account release.
+
+- Linux host latency and resize (branch claude/linux-perf, not released). The 3.16.5
+  lag came from the VA encoders, not from the embedded pointer. They ask upstream if
+  the source is live when the caps arrive, pipewiresrc says no at that moment, and the
+  encoder then holds every frame back by four. The chain now answers that query itself.
+  Loopback pointer jump to decoded frame on the headless KDE session (Intel iHD,
+  1366x768): 223 ms before, 76 ms after (about 35 ms of that is the test decoder).
+  3.16.4 has the same delay on all content, the client drawn pointer only hid it.
+  A client size change used to reach pipewiresrc, which reconnected its stream. On a
+  virtual KWin output that resized the screen and the video stalled (3.16.4 too). The
+  source is pinned to the display size, reconfigure events stop at the queue, a VA
+  encoder gets a new chain on a size change instead of renegotiating (destroying its
+  context aborts the process on the iHD driver), and a panic in the video thread ends
+  the stream with an error. The abort itself was not reproduced here: this iHD does not
+  abort. Real Android app on emulator-5556, HEVC, nine live size changes: host stays up
+  and every size is right. Tools and numbers: test/linux-perf/README.md.
+
+## Controllers from physical pads (branch claude/gamepad, not released)
+
+Before this the Android app only had the on-screen pad, and neither desktop client read any
+physical controller. Now the Windows client reads XInput, the Linux client reads evdev and
+Android forwards Bluetooth and USB controllers in Screen, Remote and Gamepad modes. Details:
+docs/gamepad.md. The Windows host looks for ViGEmBus on every connection and Hosting says when
+it is missing. (Since 4.2.0-r40 the Windows host uses VIIPER and the usbip-win2 driver, both
+installed with Secpar; ViGEmBus is no longer used.) The desktop client shows a notice when a controller is plugged in and the host
+cannot create virtual pads. New `session::Event::Rumble` and `Event::PadSupport` carry the
+host's rumble and ability to the UI. The wire protocol is unchanged.
+Verified on real hosts: Windows XInput capture and rumble through ViGEmBus on this PC
+(desktop/tests/gamepad_windows.rs). Linux capture to the host's real uinput virtual pad and
+rumble back, with fake uinput pads on the OMV box (as root, test only).
+Android: unit tests, plus the debug app on emulator-5556 against this PC's Windows host. An injected
+gamepad key in Gamepad mode created a virtual pad on the host and leaving the screen removed it.
+Not verified: a physical controller of any kind, macOS, DualShock without a wrapper on Windows.
+
+- Files page slow through the account path (branch claude/files-slow, not released). The
+  LAN connection itself takes 40 to 60 ms from a Windows PC to a Linux host (TLS, upgrade
+  and hello are each a few ms). The time went into the account path around it: every
+  Open asked the account for the computer list first, the account worker held commands
+  behind a 30 s sync, pairing was polled every 2 to 3 s, and a second connection was made
+  next to the preview's. Now a saved credential connects at once, the sync and pairing
+  run beside commands, pairing is automatic in the background (300 ms polls), the Files
+  page takes the preview's connection, LAN addresses on this network start first and the
+  last working route is kept on disk. A timing log (docs/account-owned-access.md) shows
+  every step. Numbers and what was not measured are in the commit message.
+
+- Stream keyboard and fullscreen (branch claude/stream-keys, not released). Fullscreen is now
+  a property of the stream: the app window never goes fullscreen, and leaving a stream by any
+  route restores the window's size and position. On Windows a low-level keyboard hook, up only
+  while a stream is on screen with focus and the keys going to the host, sends Win, Alt+Tab,
+  Alt+F4 and the other system shortcuts to the host first, with a heartbeat watchdog and
+  release of held keys on removal. The client's own hotkeys moved behind the escape keys
+  (Ctrl+Alt by default, changeable in Settings, Keyboard). Details and what cannot be
+  intercepted (Ctrl+Alt+Del, Linux grabs): docs/stream-keyboard.md. Verified with unit tests
+  on Windows and the OMV box, a real window driven through the fullscreen rules, and the real
+  hook fed synthetic events. Not verified: real Alt+Tab or Win swallowing on a live desktop
+  against a real host.
+
+## Header layout follow-up (not released)
+Refresh, account sign-in/sign-out and updates use labelled Lucide glyph buttons in
+the common header. Removed repeated Android tab titles and the duplicate friend
+permission list from desktop host settings. Friend permissions remain in Friends.
+Android debug build and desktop checks pass; running Android/Windows fixture
+screenshots reviewed. Published3.18.0 assets and installed apps are unchanged.
+
+User playback acceptance: controller input latency improved, but frame pacing is
+still uneven on Linux AND Android when playing games from the Windows host.
+Direct decoder delivery is not a complete pacing fix. Compare shared Windows
+capture/encoding cadence and packet arrival before assuming a Linux-only cause.
+
+## Android audio recovery follow-up (private candidate)
+Android playback no longer flushes solely because AudioTrack's cumulative underrun
+counter increases. Fresh PCM resumes through the existing track; capture-age and
+queue deadlines still bound latency, and stale audio and codec failures retain
+recovery paths. The shared deadline replaces the earlier 40 ms age-only discard.
+All five real Android decoder/output tests passed, including three-minute playback,
+silence, video switching, decoder failure and exact decoded-sample preservation.
+Physical Galaxy S23 validation: steady speaker volume and no cutouts, confirmed
+again by the user. Preserve this audio baseline while addressing frame pacing.
+The private candidate is not a public release. Frame pacing remains unresolved;
+keep the next public release on hold pending its validation.
+
+
+## Desktop Files follow-up (not released)
+The Files page uses compact Lucide file/folder/download controls, a bounded folder
+navigation menu, aligned transfer rows and a persistent Cancel downloads action.
+The action rejects queued and late children of cancelled folder requests, removes
+partial files and cancels the active host file worker. Uploads and later explicit
+downloads remain independent. Optional request batch tags and the `fsbatch` capability
+preserve older clients; older hosts require reconnecting before another download
+after cancel-all because they cannot identify late folder children.
+
+Verified: 31 client file tests, 15 shared host file tests, eight protocol tests and
+30 desktop file tests passed (one existing real-host test remains ignored). Native
+isolated Windows fixtures reviewed at 420×640 and 640×400 with an active folder
+and queued children; a layout regression also checks cancellation/upload controls
+against their clipping rectangles. Linux handler changes are present but have not
+been compiled or physically tested in this pass. No installed app or service was
+restarted. The public release remains blocked on Android and Linux frame pacing.
+
+
+Desktop navigation follow-up (not released): Files is a visible action on owned,
+manually paired and shared computer cards, and returns to Computers. Shared files
+retain the existing guest permission request. Settings keeps Client and Host groups
+expanded in one vertical scroll, including paired-device management. Four card
+tests pass, including independent Files/Connect click targets at narrow and wide
+widths. Native sample layouts reviewed at 420x640 and 640x400 for cards and both
+settings groups. No installed app, engine or version changes in this follow-up.
+
+
+## Windows hardware encoder integration (3.20.0 draft)
+The FFmpeg-enabled host excludes Media Foundation encoding. It saves backend and
+preset choices, uses native NVENC on NVIDIA by default, and includes FFmpeg NVENC,
+AMF and Quick Sync. Codec selection and encoder recreation use the saved settings.
+The dependency build pins the reference host, its matching FFmpeg/SDK patches, and Intel's
+static dispatcher. See encoding-backends.md for build instructions and limits.
+
+On an RTX2060, native NVENC and FFmpeg NVENC each passed five functional checks:
+H264/HEVC headers and forced keyframes, bitrate changes, preset output and settings
+compatibility. Both also passed actual two-viewer decoding and shrink/grow tests,
+with no detected corruption or decode errors. AMD/Intel hardware validation remains
+open. These results do not establish remote presentation pacing.
+
+The normal optimized 3.20.0 release artifacts are in a GitHub draft: Windows
+installer 4,179,440 bytes, Linux AppImage 8,681,976 bytes, Android APK 8,656,466 bytes.
+The installed Windows footprint is 10,087,854 bytes including its uninstaller and
+notices; its executable is 9,884,160 bytes. Debug binaries and static archives are
+excluded. The Windows and Android artifacts are installed for validation. There
+is no separate private build cycle. Android and Linux gameplay pacing acceptance
+is still required before publication; packet-arrival measurements are insufficient.
+
+Linux's decoding/presentation implementation and Android's transport are unchanged.
+The Linux package includes the shared desktop UI changes. Android retains the
+accepted audio fixes. Neither package constitutes a full the reference client engine migration.
+Client and Host settings remain expanded; Files is available on computer cards.
+The encoder form was reviewed at 420x640 and 640x400 logical pixels.
+
+CI test corrections preserve the relay's minimum rate interval without imposing
+an upper scheduling deadline, verify direct packets leave its gate unchanged, and
+wait for ViGEm's first updated XInput report instead of its neutral startup report.
+The relay and controller checks pass locally. Full cross-platform CI is in progress.
+
+## 3.20.1 public release preparation
+
+The user now requests public optimized releases after package checks, with manual
+client updates and physical testing by the user. This supersedes the publication
+hold recorded above. Non-UI changes no longer get additional local self-test
+cycles; UI changes retain local visual/layout checks.
+
+Windows audio capture uses the same Pro Audio MMCSS task as the reference host. Registration
+is scoped to its capture thread, reverts when it exits, and falls back to normal
+scheduling if unavailable. Four existing host audio tests passed before the latest
+workflow instruction. The observed audio dips have not been declared fixed.
+Android adds timing-only reset reasons without changing its playback algorithm.
+Linux includes the shared UI and version update; its host encoder, client decoder
+and presentation path are unchanged. Test Linux against the updated Windows host.
+The cross-platform CI run with the macOS loopback setup passed on Windows, Linux,
+macOS x64 and the macOS ARM cross-build. Actual Mac hosting remains unverified.
+
+3.20.1 is now public with Windows installer, Linux AppImage and Android APK;
+uploaded asset SHA-256 digests match local packages. Client installation/testing
+is left to the user. No audio/pacing acceptance is claimed. Linux and macOS media
+engine improvements remain active work, not completed by the Windows changes.
+
+## Android 3.20.2 audio recovery
+
+Separate the80ms output-queue limit from a160ms maximum incoming packet age.
+Startup expiration measures time spent buffering locally, rather than including
+network transit. This prevents a delayed packet from immediately expiring the
+small reserve being rebuilt after a hiccup. Video and all desktop media paths are
+unchanged. Windows and Linux remain3.20.1. Audio packet loss itself is not repaired
+by this change; physical confirmation is left to the user. No local functional
+self-test cycle was run, following the latest workflow instruction.
+
+## Linux3.20.3 decoder input/output separation
+
+VA-API frame submission no longer waits up to100ms for each packet's output.
+Decoded pictures arrive through the GStreamer appsink callback, including the last
+picture before input goes idle. Host capture timestamps and negotiated frame
+intervals replace synthetic100fps timestamps. Output pictures carry their input
+generation so callbacks from discarded work cannot overwrite a newer stream.
+Both pending GPU work and compressed input are bounded; a stalled decoder still
+falls back to software. The synchronous wait remains only in the capability probe.
+
+GPU-to-CPU NV12 readback remains. This is not a full the reference client decoder/renderer
+migration or a verified1080p performance fix. Publish after compilation/package
+checks and let the user test the X250, following the non-UI workflow.
+Android3.20.2 feedback: volume dips gone, audio much improved, occasional hitches
+remain. Preserve this recovery behavior; do not call all audio problems resolved.
+
+Linux3.20.3 is published after optimized compilation and matching package checksums.
+The site serves Linux3.20.3, Android3.20.2 and Windows3.20.1 independently. Physical
+Linux acceptance is pending. Android logs also show encoded-audio queue overflow;
+retain that as a lead for the occasional remaining hitches, not a proven diagnosis.
+
+## Linux3.20.4 controller feedback cleanup
+
+User reports1080p VA-API works until a Bluetooth controller connects, even idle,
+while using5GHz Wi-Fi;720p remains stable. This is not a proven decode ceiling or
+2.4GHz interference. A focus-loss comparison is pending to isolate active input.
+Avoid uploading or stopping an already-stopped Linux force-feedback effect for
+repeated zero-rumble requests. A failed stop write remains retryable; nonzero
+refresh behavior is unchanged. This removes redundant kernel/Bluetooth output
+work, but its effect on this reported video slowdown is unverified. No decoder,
+video pacing or audio changes; user tests the public non-UI update.
+
+## Linux3.20.5 decoder backlog recovery
+
+User confirms decoder changes in the supplied timing log were manual; do not
+mislabel them as automatic fallback. Maximized and subsequently smaller windows
+can also become choppy, so fullscreen alone is not an established cause.
+
+Separate transient hardware-queue pressure from a device failure. On pressure,
+flush the pipeline safely and request a fresh keyframe while retaining VA-API.
+Actual decoded output resets consecutive failures. Three recoveries within five
+seconds, repeated recovery without output, a failed reset, or device errors still
+select software. Existing queue
+bounds remain. Recovery and fallback reasons are logged without media content.
+This corrects permanent fallback on a temporary backlog; it is not confirmation
+that every reported hitch has the same cause. Non-UI build/package checks only;
+physical testing remains with the user. Android audio is unchanged.
+
+## 2026-12-01 — Coral, Windows controllers and GPU allocation
+
+NIGG10, `D:\secpar-coral-win-review`, base `20b18cf204ca104ed51af6d450545a34ab620e18`.
+The Windows client builds SDL 3.4.20 for gamepad input. The Windows host still
+used ViGEmBus then (replaced by VIIPER in 4.2.0-r40). The Direct3D renderer releases stream resources on disconnect
+and requests smaller allocator blocks. Cached host encoder choices bypass
+D3D11 device creation.
+`scripts/build-windows-release.ps1` built the x64 test installer with FFmpeg and
+GPU isolation. `cargo test --release --locked --manifest-path desktop/Cargo.toml --features ffmpeg,gpu-isolation --lib gamepad:: -- --test-threads=1`
+passed 21 tests, including SDL virtual input and disconnect. Physical pad
+support, VRAM savings and the source of frame doubling still need verification.
+
+## 2026-12-02 — Coral, Windows host idle GPU load
+
+NIGG10, `D:\secpar-coral-win-review`, base `20b18cf204ca104ed51af6d450545a34ab620e18`.
+The installed build logged 2–4 new captures and 58–59 sends per second with a
+viewer connected. Of the sends, 55–56 were repeats. Windows measured a 44.9%
+peak on the host's video-encode engine in a separate three-second sample.
+
+The revised host sends ordinary repeats at most twice per second and lets
+joins and recovery requests bypass the limit. A still picture can recover
+with one keyframe. Additional capture subscribers reuse the existing device.
+The native GDI thumbnail test produced a 320×180, 230,400-byte bitmap on
+NIGG10. The full-resolution DXGI thumbnail path remains a fallback.
+
+Windows x64 installer built with `scripts/build-windows-release.ps1`. Host
+tests with `--no-default-features --features ffmpeg,gpu-isolation` passed 6
+thumbnail tests and 17 session tests, with 2 session tests ignored. The RTX
+2060 hardware loopbacks passed in 4:2:0 and 4:4:4 under simulated packet loss.
+Game stability, installed VRAM savings, and other GPU vendors remain unverified.
+
+Owner confirmation, 2026-12-02: Windows-to-Windows controller forwarding works
+with the controller connected by USB and Bluetooth. The owner also reports
+lower RAM usage. That observation has no matched before-and-after measurement.
+
+## 2026-12-02 Controller reconnects and tray indicator
+
+Coral, NIGG10, D:/secpar-coral-win-review, base
+20b18cf204ca104ed51af6d450545a34ab620e18.
+
+Desktop and Android clear held controller input when Secpar loses focus.
+The host keeps the same virtual controller when that client reconnects
+while other remote controllers are active, or during the five-second
+grace period. Windows and the game assign the initial player numbers.
+The Windows and Linux tray implementations display a mint dot while
+viewers are connected. Hovering shows the incoming viewer count.
+
+The 21 Windows desktop gamepad tests and seven Windows host pad tests
+passed. The three-client test retained the disconnected controller
+beyond five seconds and reused it on reconnect. All 394 Android unit
+tests passed. The tray artwork and tooltip test passed for icon sizes
+of 16, 22, 32, and 44 pixels. A four-player game, physical focus changes,
+Linux runtime behavior, and live tray transitions still need verification.
+
+## 2026-12-02 Linux and Android test builds, NIGG10 update
+
+Coral, NIGG10, base 20b18cf204ca104ed51af6d450545a34ab620e18.
+
+The optimized Linux executable built in Ubuntu 24.04 WSL using
+cargo build --release --locked --manifest-path desktop/Cargo.toml --bin secpar-desktop.
+X250 resolved its shared libraries with ldd. The Linux desktop suite had
+177 passes, eight ignored tests and two known native decoder recovery failures.
+The gamepad and tray tests passed. A private Linux test archive is on Samba.
+
+The Android debug APK built with :app:assembleNonRootDebug. All 394 unit tests
+passed, and the APK launched and responded in the existing Android emulator.
+Physical streaming and release signing still need verification.
+
+NIGG10 installed the authorized Windows test build. Its executable matched
+the built hash, the app window responded, and the Secpar service listened on
+TCP 48999. The X250 stream performance issue remains open.
+
+## 2026-12-02 GPU allocation lifetime and Linux decoder recovery
+
+Coral, NIGG10 and Ubuntu 24.04 WSL, base
+20b18cf204ca104ed51af6d450545a34ab620e18.
+
+Windows drops unused DXGI capture textures after 500 ms without a new
+picture, retaining active leases and one spare. Encoder imports no longer
+keep retired capture slots alive. Four Windows capture tests passed,
+including the independent-device conversion and keyed-mutex checks.
+
+Linux bounds the VA driver workaround to eight started or parked chains
+per host process. After the limit, new sessions try the available
+non-VA encoders and an existing VA stream keeps its size. The Linux client
+now receives pipeline errors when idle and measures completed-frame
+latency. The 179 desktop tests passed, including both decoder recovery
+regressions. Eight tests were ignored.
+
+Android creates full-colour upload buffers and textures for the path
+actually used, and creates the intermediate RGB texture only for scaling.
+394 unit tests passed. The Android review emulator verified individual
+full-colour pixels after encoding, decoding and rendering a frame via
+the CPU-upload path. Android release packaging now errors without
+release signing, and version.txt matches the r38 manifests.
+
+The optimized Windows and Linux test builds were staged privately on
+Samba. The Android debug build stayed local. Physical before-and-after
+GPU memory, gaming stability and X250 streaming performance remain open.
+
+X250 also produced a private Arch secpar 4.2.0.r38-1 package via
+SECPAR_RELEASE_TAG=v4.2.0-r38 python3 desktop/packaging/archpkg.py.
+pacman read its metadata and the packaged ELF matched the Linux test
+binary's SHA256. The package is on Samba. It was not installed.
+
+## 2026-12-02 Windows process roles and idle GPU initialization
+
+Coral, NIGG10 (Windows 10 19045), D:/secpar-coral-win-review,
+base 20b18cf204ca104ed51af6d450545a34ab620e18.
+
+With the GPU-memory test build installed and one viewer connected,
+the RTX 2060 reported 2217 to 2250 MiB dedicated usage of 6144 MiB.
+Windows attributed 145 MiB to the host worker and 64.4 MiB to the UI
+in the initial sample. A later sample put the host near 158 MiB. These
+are observations under the installed build, without a matched comparison.
+
+Windows host settings now use DXGI adapter metadata. They do not open
+a D3D device or start an encoder probe. The streaming host applies GPU
+scheduling priority when the first video pipeline starts.
+Both encoder settings tests passed.
+
+The NSIS installer includes three executables with distinct PE descriptions
+for the UI, boot service and streaming host. Extraction confirmed the
+names and matching binaries. The sign-in hosting model and the service's
+worker job remain in use. The service no longer polls tasklist for its own
+name. The live build and connection were left intact. Task Manager
+grouping and before-and-after VRAM remain to be checked after installation.
+
+## 2026-12-02 Windows connected VRAM measurements
+
+Coral, NIGG10, D:/secpar-coral-win-review, base
+20b18cf204ca104ed51af6d450545a34ab620e18.
+
+The owner reported that older whole-card readings ranged from 10 to
+22 percent while games still crashed. The new target is 3 to 5 percent
+of dedicated VRAM for Secpar with a viewer connected.
+
+The lower-memory installer uses one D3D11 device for capture and
+encoding. Native NVENC and the FFmpeg bridge reuse a single
+conversion target. The Media Foundation backend retains its ring.
+Static capture retires its final unused texture after two seconds.
+
+Measured peaks for the isolated loopback host process on the RTX
+2060 were 109.2/128.5 MiB for the previous two-device path and
+46.7/53.7 MiB for the new shared-device path at 720p (4:2:0/4:4:4).
+The new host peaked at 56.4/125.9 MiB at 1920x1080. Three concurrent
+hardware sessions and a replacement viewer received video. The
+FFmpeg NVENC full-colour loopback also passed. These are mostly
+static loopbacks with simulated packet loss. Installed end-to-end
+VRAM with the UI and a viewer, high-motion streaming and game
+stability still need a matched run. The installed host's viewer
+was left connected.
+
+## 2026-12-02 Renderer-free Windows tray and installer ordering
+
+Coral, NIGG10 Windows 10 19045, Ubuntu WSL and X250, base
+20b18cf204ca104ed51af6d450545a34ab620e18.
+
+Windows autostart uses the Win32 notification area without constructing
+an eframe window or graphics device. Closing an inactive window returns
+to that tray. Active streams and pending file operations retain the
+existing behavior. The native tray still lists incoming viewers and
+polls host status on a separate thread. Seven Windows GPU counter
+samples showed no GPU memory or engine rows for the standalone tray
+fixture, which answered its open signal. The visible desktop UI still
+uses its existing graphics renderer. T480 runtime testing is pending.
+
+Decoder capability checks on Windows and Linux now wait until streaming.
+Windows thumbnails use GDI without a DXGI fallback. All six thumbnail
+tests, including real capture on NIGG10, passed. Linux desktop tests had
+179 passes and eight ignores. X250 packaged the optimized binary for
+Arch and verified its dependency relocations and installed-file hash.
+
+Android interrupts delayed relay startup when a stream closes and clears
+the renderer and decoder callback references. The updated debug APK
+passes 394 unit tests and the full-colour pixel test on the review
+emulator. Real device lifecycle profiling is pending.
+
+Interactive setup defers the service startup until its Finish action
+or window closure. A silent install starts hosting after the file
+operations. The current installer rebuilt with that change. A separate
+unprivileged NSIS fixture passed install, upgrade, a forced rollback
+and uninstall in a scratch folder. Its interactive auto-close emitted
+one completion signal. The fixture did not change the installed Secpar
+service, registry or updater. The new package has not been installed.
+
+## 2026-12-02 Windows CPU-rendered idle window
+
+Coral measured the visible Secpar settings window on NIGG10. Dedicated
+GPU memory was 64.4 MiB with hardware Direct3D 12 and 16.1 MiB with WARP.
+The CPU/GDI review window used zero dedicated and shared GPU memory at
+idle. It kept the same window handle when it switched to Direct3D 12
+for a synthetic stream, reached 72.1 MiB of dedicated GPU memory during
+that test and returned to zero on disconnect. The review build captured
+the running settings window. The standard Windows desktop test suite
+passed 196 tests, with eight ignored.
+
+The `windows-software-ui` Cargo feature enables this path in a Windows
+test build. The separate `windows-software-review` feature adds the
+synthetic stream and screenshot controls. Real streaming, the tray
+transition and the active fallback on Windows 10 hardware still need
+validation. The installed application and host service were kept in place.
+The optimized x64 test installer was staged in the Samba release share
+under `Secpar-r38-Coral-CPU-Idle-Test-2026-12-02`. Its copied hash matched
+the local build, and its payload contains the desktop, service and
+host worker without the review executable.
+
+## 2026-12-03 NIGG10 hosting and relaunch follow-up
+
+The owner confirmed zero GPU activity while Secpar was idle and reported
+about 14% GPU activity while hosting 1080p. A later NIGG10 sample put
+whole-card dedicated use around 2.4–2.6 GiB on its 6 GiB RTX 2060.
+Windows attributed 3D activity of up to 33% to Client Server Runtime
+Process and Video Encode activity of up to 3% to the Secpar host worker
+over ten reads. One process-memory sample reported about 58 MiB for the
+host worker and 95 MiB for Client Server Runtime Process. Some Windows
+10 process-memory readings exceeded card capacity, so they cannot
+account for the card total. Four NVIDIA driver recoveries were logged
+December 1–2. The retained Secpar log starts after those events.
+
+The staged package uses the existing Tauri NSIS installer with modified
+hooks. The owner wants Secpar to auto-launch after installation and
+reopen after an in-app update. The Finish page still owns interactive
+launch. The service updater uses `/S /UPDATE`, which starts the service
+in the silent hook, and the existing user-session helper handles
+reopening. The scratch NSIS fixture confirmed the silent callback
+sequence and the separate explicit relaunch switch. A real in-app
+version-to-version update still needs validation.
+
+## 2026-12-03 Windows reconnect redraw, device layout and controller input
+
+The owner reported that the last stream frame stayed on screen on
+disconnect and confirmed that GPU utilization and VRAM were acceptable.
+The DXGI swap chain now presents on a separate child window. On NIGG10,
+a synthetic stream displayed colour bars, accepted a real mouse click
+on its menu and restored the Settings screen after disconnect. Windows
+kept the same parent handle. Dedicated GPU memory measured 0 MiB before
+the stream, 72.1 MiB during it and 0 MiB after it.
+
+Desktop Settings uses Client and Host. Paired devices is collapsed on
+entering Computers and expands upwards from the bottom of the page.
+Both states were captured at 640 × 400. Desktop controller reports now
+go from the capture thread to the session without a UI repaint. The
+worker polls focused controllers every 4 ms and preserves button
+edges when reports back up. Windows passed 197 desktop tests and Linux
+passed 180 under WSL, with eight ignored on each. Physical USB and
+Bluetooth latency remains unmeasured.
+
+The dark and mint setup uses a custom NSIS presentation. An isolated
+fixture launched exactly once via Finish. A silent upgrade retained
+its data and left launch to the updater. The installed Secpar service
+and driver were kept in place. The Windows controller backend comparison
+verified signed VIIPER and usbip-win2 packages and exercised four targets
+through the VIIPER C API with attachment disabled. Game enumeration,
+player slots, rumble and latency still need an attached test.
+
+The themed x64 test package is staged under
+`Secpar-r38-Coral-Redraw-Theme-Test-2026-12-03` in the Samba release share.
+The copied file and all three packaged executables matched their build
+outputs. The themed package has not been installed on NIGG10.

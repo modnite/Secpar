@@ -1,29 +1,115 @@
 //! Account credentials remain on this worker; UI events never contain a bearer token.
-use crate::{local_host, vault};
+use crate::{local_host, previews, vault};
 use reqwest::{Client, Method, StatusCode};
-use secpar_client::control::Computer;
+use secpar_client::control::{Computer, Connected};
 use secpar_client::pairing::Pairing;
-use serde::Deserialize;
+use secpar_client::connlog;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const ORIGIN: &str = "https://accounts.secpar.win";
 const CREDENTIAL: &str = "account-session";
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct User {
     pub id: String,
     pub handle: String,
+    #[serde(default)]
+    pub visible: bool,
 }
+/// One registered user who chose to appear in search.
+#[derive(Clone, Deserialize)]
+pub struct Person {
+    pub handle: String,
+    pub cursor: String,
+    pub relation: String,
+}
+/// A connection request waiting for this account's answer.
+#[derive(Clone, Deserialize)]
+pub struct Incoming {
+    pub id: String,
+    pub owner: String,
+    pub guest_handle: String,
+    #[serde(default)]
+    pub computer_name: Option<String>,
+    pub requested: String,
+    pub state: String,
+    /// A friend's app watching the computer's card thumbnail (1), not using the computer.
+    #[serde(default)]
+    pub preview: u8,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Answer { AllowConnection, DenyConnection, AcceptFriend, DeclineFriend }
+fn default_input() -> String { "view".into() }
+fn default_connect() -> String { "ask".into() }
 #[derive(Clone, Deserialize)]
 pub struct Friend {
     pub id: String,
     pub handle: String,
     pub state: String,
     pub requester: String,
+    #[serde(default = "default_input")]
+    pub input: String,
+    #[serde(default = "default_connect")]
+    pub connect: String,
+    /// Set by a service that allows keyboard and mouse apart. Absent means `input` decides both.
+    #[serde(default)]
+    pub keyboard: Option<bool>,
+    #[serde(default)]
+    pub mouse: Option<bool>,
+    /// Whether this friend may browse your files. An older service leaves it out.
+    #[serde(default)]
+    pub browse: Option<bool>,
 }
-#[derive(Clone, Deserialize)]
+impl Friend {
+    pub fn keyboard(&self) -> bool { self.keyboard.unwrap_or(self.input == "full") }
+    pub fn mouse(&self) -> bool { self.mouse.unwrap_or(self.input == "full") }
+    pub fn browse(&self) -> bool { self.browse.unwrap_or(false) }
+}
+/// What this friend may do on the computers you host. Shown beside the name.
+pub fn friend_summary(friend: &Friend) -> String {
+    let control = match (friend.keyboard(), friend.mouse()) {
+        (true, true) => "Keyboard and mouse",
+        (true, false) => "Keyboard only",
+        (false, true) => "Mouse only",
+        (false, false) => "View only",
+    };
+    format!("{} · {control}", if friend.connect == "always" { "Any time" } else { "Ask first" })
+}
+/// The account and its computers as last heard from the service. Kept beside the client settings so
+/// that, when the service cannot be reached, the computers still show and connect with their saved
+/// keys on this network. Holds no secrets: the keys stay in the system's credential store.
+#[derive(Deserialize, Serialize)]
+struct Known {
+    user: User,
+    computers: Vec<OwnedComputer>,
+}
+fn known_path() -> Option<std::path::PathBuf> {
+    crate::client_settings::path().map(|p| p.with_file_name("account-known.json"))
+}
+fn load_known() -> Option<Known> {
+    serde_json::from_slice(&std::fs::read(known_path()?).ok()?).ok()
+}
+/// Saves the list when it changed since the last save; `last` holds what was written.
+fn save_known(user: &User, computers: &[OwnedComputer], last: &mut String) {
+    let Ok(text) = serde_json::to_string(&Known { user: user.clone(), computers: computers.to_vec() }) else { return };
+    if text == *last { return; }
+    if let Some(path) = known_path() {
+        if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+        if std::fs::write(&path, &text).is_ok() { *last = text; }
+    }
+}
+fn forget_known() {
+    if let Some(path) = known_path() { let _ = std::fs::remove_file(path); }
+}
+pub(crate) const UNREACHABLE: &str = "Secpar can't reach its account service right now. Your computers on this network still connect.";
+
+#[derive(Clone, Deserialize, Serialize)]
 pub struct OwnedComputer {
     pub id: String,
     pub name: String,
@@ -31,9 +117,200 @@ pub struct OwnedComputer {
     pub certificate_fp: Option<String>,
     pub linked: u8,
     pub online: u8,
+    /// Who is using it now, as its host reported. An older service leaves this out.
+    #[serde(default)]
+    pub viewers: Vec<String>,
+}
+/// A computer of an accepted friend that is online and lets friends connect.
+#[derive(Clone, Deserialize)]
+pub struct FriendComputer {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub platform: String,
+    pub owner_handle: String,
+    /// What the owner lets this account do there. An older service leaves these out.
+    #[serde(default = "default_connect")]
+    pub connect: String,
+    #[serde(default)]
+    pub keyboard: bool,
+    #[serde(default)]
+    pub mouse: bool,
+    /// Whether the owner lets you browse this computer's files.
+    #[serde(default)]
+    pub browse: bool,
+}
+impl FriendComputer {
+    /// The owner's settings for you, in the words of the friends list.
+    pub fn access(&self) -> String {
+        let control = match (self.keyboard, self.mouse) {
+            (true, true) => "Keyboard and mouse",
+            (true, false) => "Keyboard only",
+            (false, true) => "Mouse only",
+            (false, false) => "View only",
+        };
+        format!("{} · {control}", if self.connect == "always" { "Any time" } else { "Ask first" })
+    }
+}
+/// What a friend session needs once the owner said yes. The grant works once for 60 seconds.
+pub struct Grant {
+    pub relay: String,
+    pub pc: String,
+    pub grant: String,
+    pub name: String,
+    pub owner_handle: String,
+    pub permissions: Vec<String>,
+    /// Relay credentials from the account, for when the two networks cannot reach each other.
+    pub turn: Option<secpar_client::session::GuestTurn>,
+}
+impl Grant {
+    pub fn allows(&self, permission: &str) -> bool { self.permissions.iter().any(|p| p == permission) }
+}
+/// How a request for a friend's computer is going.
+pub enum Guest {
+    Waiting(String),
+    Refused(String),
+    Grant(Grant),
+}
+/// What a click on a friend's computer asks for. Keyboard and mouse are always asked for: the
+/// account service keeps only what the owner allows right now, and the host follows later changes
+/// in the owner's Friends tab, so a settings list that is a few seconds old cannot leave them out.
+pub fn connect_permissions(_computer: &FriendComputer) -> Vec<String> {
+    ["view", "audio", "gamepad", "clipboard", "keyboard", "mouse"].map(String::from).to_vec()
+}
+pub const PERMISSION_LABELS: [&str; 5] = ["View", "Audio", "Keyboard and mouse", "Controller", "Clipboard"];
+pub const PERMISSION_DEFAULTS: [bool; 5] = [true, true, true, false, false];
+const PERMISSIONS: [&str; 7] = ["view", "audio", "gamepad", "keyboard", "mouse", "clipboard", "files"];
+/// The permission names for the five checkboxes: View, Audio, Keyboard and mouse, Controller, Clipboard.
+pub fn guest_permissions(flags: [bool; 5]) -> Vec<String> {
+    let mut list = Vec::new();
+    for (on, names) in flags.iter().zip([&["view"][..], &["audio"], &["keyboard", "mouse"], &["gamepad"], &["clipboard"]]) {
+        if *on { list.extend(names.iter().map(|n| n.to_string())); }
+    }
+    list
+}
+fn valid_handle(handle: &str) -> bool {
+    (1..=30).contains(&handle.len()) && handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+/// The permission list from a request row. The service stores lists as JSON text.
+fn permission_list(value: &Value) -> Option<Vec<String>> {
+    let list: Vec<String> = match value {
+        Value::String(text) => serde_json::from_str(text).ok()?,
+        Value::Array(_) => serde_json::from_value(value.clone()).ok()?,
+        _ => return None,
+    };
+    (list.len() <= 7 && list.iter().all(|p| PERMISSIONS.contains(&p.as_str()))).then_some(list)
+}
+/// Plain words for a request that ended without a session.
+fn guest_refusal(state: &str, owner: &str, was_approved: bool) -> String {
+    match (state, was_approved) {
+        ("rejected" | "revoked", false) => format!("@{owner} said no."),
+        ("rejected" | "revoked", true) => "Access was removed.".into(),
+        _ => "This request was already used. Ask again.".into(),
+    }
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Presence { Online, Offline, Streaming, Locked }
+/// Status text and dot colour for a computer card. Online is OK, streaming is ACCENT, locked and
+/// "Host update required" are WARN, offline is MUTED.
+pub fn computer_status(linked: bool, presence: Presence) -> (&'static str, eframe::egui::Color32) {
+    use crate::design::{ACCENT, MUTED, OK, WARN};
+    if !linked { return ("Host update required", WARN); }
+    match presence {
+        Presence::Streaming => ("Streaming", ACCENT),
+        Presence::Locked => ("Locked", WARN),
+        Presence::Online => ("Online", OK),
+        Presence::Offline => ("Offline", MUTED),
+    }
+}
+pub const NO_COMPUTERS: &str = "No computers yet";
+pub const NO_OTHER_COMPUTERS: &str = "No other computers yet";
+/// The computers you can connect to. The one this app is hosting from is left out: you are already
+/// on it and cannot connect to yourself.
+/// This machine's name, lowercased, as hosts report it to the account.
+fn this_computer_name() -> Option<String> {
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME").ok();
+    #[cfg(not(windows))]
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok().or_else(|| std::env::var("HOSTNAME").ok());
+    name.map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty())
+}
+pub fn remote_computers<'a>(computers: &'a [OwnedComputer], local: Option<&str>) -> Vec<&'a OwnedComputer> {
+    // One tile per computer: an installation enrolled twice keeps its name, so the
+    // record that is online and linked stands for it.
+    let mut shown: Vec<&OwnedComputer> = Vec::new();
+    // This computer is never one to connect to, whichever of its records the account has.
+    let here = local.and_then(|id| computers.iter().find(|c| c.id == id)).map(|c| c.name.to_lowercase()).or_else(this_computer_name);
+    for computer in computers.iter().filter(|c| local != Some(c.id.as_str()) && Some(c.name.to_lowercase()) != here) {
+        let rank = |c: &OwnedComputer| (c.online, c.linked);
+        match shown.iter_mut().find(|s| s.name.to_lowercase() == computer.name.to_lowercase()) {
+            Some(slot) => if rank(computer) > rank(slot) { *slot = computer; },
+            None => shown.push(computer),
+        }
+    }
+    shown
+}
+pub fn pairing_with(name: &str) -> String { format!("Pairing with {name}…") }
+/// Power actions in a computer card's menu, with the host's names for them.
+const POWER_ACTIONS: [(&str, &str); 5] = [("lock", "Lock"), ("sleep", "Sleep"), ("signout", "Sign out"), ("restart", "Restart"), ("shutdown", "Shut down")];
+fn power_label(action: &str) -> &'static str { POWER_ACTIONS.iter().find(|(a, _)| *a == action).map_or("Power", |(_, l)| l) }
+/// How a power action went, and a credential to keep if the computer had to be paired first.
+pub struct PowerDone { note: String, paired: Option<(String, String, Computer)> }
+/// Connects to an owned computer, asks it for one power action and reports the answer.
+fn run_power(connection: OwnedConnection, action: &'static str, name: String, ctx: eframe::egui::Context) -> std::sync::mpsc::Receiver<PowerDone> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let label = power_label(action);
+        let done = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Err(_) => PowerDone { note: format!("Could not send {} to {name}", label.to_lowercase()), paired: None },
+            Ok(runtime) => runtime.block_on(async {
+                let device = crate::device_name();
+                let (connected, paired) = match connection {
+                    OwnedConnection::Cached { computer, .. } => (Connected::reconnect(computer, &device).await, None),
+                    OwnedConnection::Pair { owner, id, pairing } => {
+                        let connected = Connected::pair_lan_first(pairing, &device).await;
+                        let paired = connected.as_ref().ok().map(|c| (owner, id, c.computer.clone()));
+                        (connected, paired)
+                    }
+                };
+                let note = match connected {
+                    Err(error) => crate::files::explain(&error, &name).0,
+                    // A first pairing lists no capabilities; any other answer must offer power.
+                    Ok(c) if !c.caps.is_empty() && !c.caps.iter().any(|cap| cap == "power") => format!("{name} can't take power actions. Update Secpar there."),
+                    Ok(mut c) => power_answer(&mut c.socket, action, &name, label).await,
+                };
+                PowerDone { note, paired }
+            }),
+        };
+        let _ = tx.send(done);
+        ctx.request_repaint();
+    });
+    rx
+}
+async fn power_answer(socket: &mut secpar_client::control::Socket, action: &str, name: &str, label: &str) -> String {
+    use secpar_client::control;
+    if control::send(socket, json!({"t": "power", "a": action})).await.is_err() {
+        return format!("Could not send {} to {name}", label.to_lowercase());
+    }
+    let answer = async {
+        loop {
+            match control::next(socket).await {
+                Ok(v) if v["t"] == "ok" && v["of"] == "power" => return Ok(()),
+                Ok(v) if v["t"] == "error" => return Err(v["msg"].as_str().unwrap_or("the action failed").to_string()),
+                Ok(_) => continue,
+                // Sleep, restart and shut down may close the connection before an answer.
+                Err(_) => return Ok(()),
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(10), answer).await {
+        Ok(Ok(())) | Err(_) => format!("{label} sent to {name}"),
+        Ok(Err(error)) => format!("{name} could not {}: {error}", label.to_lowercase()),
+    }
 }
 pub enum OwnedConnection {
-    Cached { owner: String, computer: Computer },
+    /// `id` is the account's id for the computer. The credential's own id is the host's, a different one.
+    Cached { owner: String, id: String, computer: Computer },
     Pair { owner: String, id: String, pairing: Pairing },
 }
 pub enum Action {
@@ -42,13 +319,19 @@ pub enum Action {
     Remove(String),
     Block(String),
     Unblock(String),
+    /// Keyboard and mouse ("view" or "full") and connect policy ("ask" or "always") for one friend.
+    Setting { id: String, input: Option<&'static str>, connect: Option<&'static str> },
+    /// Keyboard and mouse, each on its own.
+    Input { id: String, keyboard: Option<bool>, mouse: Option<bool>, browse: Option<bool> },
 }
 pub enum Command {
+    /// The account service says something changed: fetch the lists again, quietly.
+    Changed,
     HostRefresh,
     LinkHost,
     UnlinkHost,
-    SignIn,
-    Cancel,
+    /// One call of the in-app sign-in form.
+    Auth(crate::signin::Request),
     Refresh,
     Action(Action),
     SignOut,
@@ -56,14 +339,18 @@ pub enum Command {
     ForgetComputer,
     ConnectOwned(String),
     RememberOwned { owner: String, id: String, computer: Computer },
+    Search(String),
+    SetVisible(bool),
+    Answer(Answer, String),
+    RequestGuest { computer: FriendComputer, permissions: Vec<String> },
+    CancelGuest,
+    ForgetOwned { owner: String, id: String },
 }
 pub enum Event {
     Host(Result<local_host::State, String>),
     SignedOut(String),
-    Waiting {
-        code: String,
-        url: String,
-    },
+    /// The answer to a sign-in form call. `result` carries the words to show on failure.
+    Auth { route: &'static str, result: Result<(), String> },
     SignedIn {
         user: User,
         friends: Vec<Friend>,
@@ -74,31 +361,77 @@ pub enum Event {
     Busy(bool),
     Restored(Computer),
     ForgotComputer,
+    /// No saved sign-in to check (sent once at startup).
+    NothingToRestore,
     StorageNote(String),
     Owned(Vec<OwnedComputer>),
     OwnedConnection(OwnedConnection),
+    Directory(Result<Vec<Person>, String>),
+    Live { friends: Vec<Friend>, requests: Vec<Incoming> },
+    FriendComputers(Vec<FriendComputer>),
+    /// A new picture for a friend computer card, or `None` when the preview ended.
+    FriendPreview { id: String, image: Option<eframe::egui::ColorImage> },
+    Guest(Guest),
 }
 
 pub struct Panel {
     host: Option<Result<local_host::State, String>>,
+    /// The account id of this computer from the last answer of the local host. A later failed
+    /// answer does not clear it, so this computer stays out of its own list.
+    local_computer: Option<String>,
     pub restored_computer: Option<Computer>,
     pub forgot_computer: bool,
     pub storage_note: Option<String>,
     pub user: Option<User>,
     pub computers: Vec<OwnedComputer>,
     pub owned_connection: Option<OwnedConnection>,
+    /// The next owned connection is for the Files page, not for a stream.
+    files_wanted: bool,
+    pub files_connection: Option<OwnedConnection>,
+    /// The next owned connection carries a power action: (action, computer name, where to repaint).
+    power_wanted: Option<(&'static str, String, eframe::egui::Context)>,
+    /// A power action picked from a card's menu, waiting for Confirm: (id, name, action).
+    power_pick: Option<(String, String, &'static str)>,
+    power_done: Option<std::sync::mpsc::Receiver<PowerDone>>,
     pub signed_out: bool,
+    /// A saved sign-in is still being checked. The Computers page shows nothing clickable until
+    /// it settles, so the list doesn't change under the pointer (a click meant for one computer
+    /// landed on a friend's computer that appeared in its place).
+    pub restoring: bool,
+    /// An unreachable account service holds the page at most this long before the form shows.
+    restore_until: Instant,
+    previews: previews::Previews,
+    textures: previews::Cache<eframe::egui::TextureHandle>,
     friends: Vec<Friend>,
     blocked: Vec<User>,
-    waiting: Option<(String, String)>,
+    form: crate::signin::Form,
+    /// Pictures from friends' previews waiting to become textures.
+    friend_frames: Vec<(String, Option<eframe::egui::ColorImage>)>,
     note: String,
-    code: String,
+    query: String,
+    asked: Option<String>,
+    query_at: Option<Instant>,
+    people: Vec<Person>,
+    requests: Vec<Incoming>,
+    friend_computers: Vec<FriendComputer>,
+    /// The computer paired on this device by link or QR (id, name), drawn as a tile with the others.
+    pub manual: Option<(String, String)>,
+    /// What was pressed on that tile: connect, files, forget.
+    pub manual_clicked: (bool, bool, bool),
+    guest_choice: Option<(FriendComputer, [bool; 5])>,
+    guest_waiting: Option<String>,
+    /// Set by the window: a session is open, so no second one starts.
+    pub session_open: bool,
+    /// Taken by the window, which opens the session.
+    pub guest_grant: Option<Grant>,
     busy: bool,
     tx: mpsc::Sender<Command>,
     events: mpsc::Receiver<Event>,
 }
 impl Panel {
     pub fn new(ctx: eframe::egui::Context) -> Self {
+        #[allow(unused_variables)]
+        let preview_ctx = ctx.clone();
         let (tx, events) = {
             #[cfg(feature = "ui-review")]
             if std::env::var_os("SECPAR_REVIEW_SCREENSHOT_TO").is_some() {
@@ -122,15 +455,33 @@ impl Panel {
                     )),
                     restored_computer: None,
                     computers: if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("owned")) {
-                        [("00000000-0000-4000-8000-000000000010","Studio PC","windows",1),("00000000-0000-4000-8000-000000000011","Linux laptop","linux",1),("00000000-0000-4000-8000-000000000012","Workshop","linux",0)].into_iter().map(|(id,name,platform,online)|OwnedComputer{id:id.into(),name:name.into(),platform:platform.into(),certificate_fp:Some("ab".repeat(32)),linked:1,online}).collect()
+                        let long=std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("long"));
+                        let mut list=vec![("00000000-0000-4000-8000-000000000010","Studio PC","windows",1),("00000000-0000-4000-8000-000000000011","Linux laptop","linux",1),("00000000-0000-4000-8000-000000000012","Workshop","linux",0)];
+                        if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("only")) { list.truncate(1); }
+                        if long {
+                            list[1].1="Brother's Gaming Laptop (Linux)";
+                            list.extend([("00000000-0000-4000-8000-000000000013","Living room media center","windows",1),("00000000-0000-4000-8000-000000000014","Dad's old desktop","windows",0),("00000000-0000-4000-8000-000000000015","Office build server","linux",1),("00000000-0000-4000-8000-000000000016","Garage PC","windows",1)]);
+                        }
+                        list.into_iter().map(|(id,name,platform,online)|OwnedComputer{id:id.into(),name:name.into(),platform:platform.into(),certificate_fp:Some("ab".repeat(32)),linked:1,online,viewers:vec![]}).collect()
                     }else{vec![]},
                     owned_connection: None,
+                    files_wanted: false,
+                    power_wanted: None,
+                    power_pick: None,
+                    power_done: None,
+                    files_connection: None,
                     signed_out: false,
+                    restoring: false,
+                    restore_until: Instant::now(),
+                    previews: previews::Previews::inert(),
+                    textures: review_textures(&ctx),
                     forgot_computer: false,
+                    local_computer: None,
                     storage_note: None,
                     user: sample.then(|| User {
                         id: own.clone(),
                         handle: "Player".into(),
+                        visible: true,
                     }),
                     friends: if sample {
                         vec![
@@ -139,28 +490,62 @@ impl Panel {
                                 handle: "Jamie".into(),
                                 state: "accepted".into(),
                                 requester: own.clone(),
+                                input: "view".into(),
+                                connect: "ask".into(),
+                                keyboard: None,
+                                mouse: None,
+                                browse: None,
                             },
                             Friend {
                                 id: "00000000-0000-4000-8000-000000000003".into(),
                                 handle: "Morgan".into(),
                                 state: "pending".into(),
                                 requester: "00000000-0000-4000-8000-000000000003".into(),
+                                input: "view".into(),
+                                connect: "ask".into(),
+                                keyboard: None,
+                                mouse: None,
+                                browse: None,
                             },
                             Friend {
                                 id: "00000000-0000-4000-8000-000000000004".into(),
                                 handle: "Riley".into(),
                                 state: "pending".into(),
                                 requester: own.clone(),
+                                input: "view".into(),
+                                connect: "ask".into(),
+                                keyboard: None,
+                                mouse: None,
+                                browse: None,
                             },
                         ]
                     } else {
                         vec![]
                     },
                     blocked: vec![],
-                    waiting: None,
+                    form: Default::default(),
+                    friend_frames: Vec::new(),
                     note: String::new(),
-                    code: String::new(),
+                    query: String::new(),
+                    asked: None,
+                    query_at: None,
+                    people: vec![],
+                    requests: vec![],
                     busy: false,
+                    friend_computers: if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("owned")) {
+                        vec![
+                            FriendComputer { id: "00000000-0000-4000-8000-000000000020".into(), name: "Jamie's desktop".into(), platform: "windows".into(), owner_handle: "Jamie".into(), connect: "always".into(), keyboard: true, mouse: true, browse: false },
+                            FriendComputer { id: "00000000-0000-4000-8000-000000000021".into(), name: "Riley's laptop".into(), platform: "linux".into(), owner_handle: "Riley".into(), connect: "ask".into(), keyboard: false, mouse: false, browse: false },
+                        ]
+                    } else {
+                        Vec::new()
+                    },
+                    manual: None,
+                    manual_clicked: (false, false, false),
+                    guest_choice: None,
+                    guest_waiting: None,
+                    session_open: false,
+                    guest_grant: None,
                     tx,
                     events: rx,
                 };
@@ -169,22 +554,121 @@ impl Panel {
         };
         Self {
             host: None,
+            local_computer: None,
             restored_computer: None,
             computers: vec![],
             owned_connection: None,
+            files_wanted: false,
+            power_wanted: None,
+            power_pick: None,
+            power_done: None,
+            files_connection: None,
             signed_out: false,
+            restoring: true,
+            restore_until: Instant::now() + Duration::from_secs(10),
+            previews: previews::Previews::new(preview_ctx),
+            textures: Default::default(),
             forgot_computer: false,
             storage_note: None,
             user: None,
             friends: vec![],
             blocked: vec![],
-            waiting: None,
+            form: Default::default(),
+            friend_frames: Vec::new(),
             note: String::new(),
-            code: String::new(),
+            query: String::new(),
+            asked: None,
+            query_at: None,
+            people: vec![],
+            requests: vec![],
+            friend_computers: Vec::new(),
+            manual: None,
+            manual_clicked: (false, false, false),
+            guest_choice: None,
+            guest_waiting: None,
+            session_open: false,
+            guest_grant: None,
             busy: false,
             tx,
             events,
         }
+    }
+    /// A friend's permissions from Secpar 3, each changed in place: mouse,
+    /// keyboard, and when they may connect.
+    /// The friend's controls, drawn in `order` (0 Connect, 1 Keyboard, 2 Mouse, 3 Files). The
+    /// permissions are glyph buttons, named on hover and to screen readers.
+    fn permission_controls(&mut self, ui: &mut eframe::egui::Ui, friend: &Friend, order: &[u8]) {
+        for item in order {
+            match item {
+                0 => self.connect_choice(ui, friend, 112.),
+                item => self.permission_switch(ui, friend, *item),
+            }
+        }
+    }
+    fn permission_switch(&mut self, ui: &mut eframe::egui::Ui, friend: &Friend, item: u8) {
+        use eframe::egui;
+                let busy = self.busy;
+                let switch = |ui: &mut egui::Ui, on: bool, icon: crate::icons::Icon, label: &str| -> bool {
+                    let button = egui::Button::new("").selected(on).min_size(egui::vec2(crate::design::CONTROL + 4., crate::design::CONTROL));
+                    let response = ui.add_enabled(!busy, button).on_hover_text(if on { format!("{label} allowed") } else { format!("{label} not allowed") });
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, !busy, on, label));
+                    let rect = response.rect;
+                    crate::icons::paint(ui, icon, egui::Rect::from_center_size(rect.center(), egui::vec2(16., 16.)), if on { crate::design::ACCENT } else { crate::design::MUTED });
+                    response.clicked()
+                };
+                if item == 2 && switch(ui, friend.mouse(), crate::icons::Icon::Mouse, "Mouse") {
+                    self.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: None, mouse: Some(!friend.mouse()), browse: None }));
+                }
+                if item == 1 && switch(ui, friend.keyboard(), crate::icons::Icon::Keyboard, "Keyboard") {
+                    self.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: Some(!friend.keyboard()), mouse: None, browse: None }));
+                }
+                if item == 3 && switch(ui, friend.browse(), crate::icons::Icon::Folder, "Files") {
+                    self.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: None, mouse: None, browse: Some(!friend.browse()) }));
+                }
+    }
+    fn connect_choice(&mut self, ui: &mut eframe::egui::Ui, friend: &Friend, width: f32) {
+        use eframe::egui;
+                let current = if friend.connect == "always" { "Any time" } else { "Ask first" };
+                egui::ComboBox::from_id_salt(("connect", &friend.id))
+                    .width(width - 8.)
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for (value, label) in [("always", "Any time"), ("ask", "Ask first")] {
+                            if ui.selectable_label(friend.connect == value, label).clicked() && friend.connect != value {
+                                self.send(Command::Action(Action::Setting { id: friend.id.clone(), input: None, connect: Some(value) }));
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("When this friend may connect");
+    }
+    /// Settings, Account: who is signed in, whether others can find them, and Sign out.
+    pub fn account_ui(&mut self, ui: &mut eframe::egui::Ui) {
+        use crate::design;
+        use eframe::egui;
+        design::group(ui, "Account", |ui| {
+            match self.user.clone() {
+                Some(user) => {
+                    design::row(ui, "Signed in as", |ui| { ui.label(egui::RichText::new(format!("@{}", user.handle)).color(design::MUTED)); });
+                    let mut visible = user.visible;
+                    let changed = ui.add_enabled_ui(!self.busy, |ui| design::switch_row(ui, &mut visible, "Show me in search")).inner;
+                    if changed { self.send(Command::SetVisible(visible)); }
+                    design::row(ui, "This device", |ui| {
+                        if ui.add_enabled(!self.busy, egui::Button::new("Sign out").min_size(egui::vec2(96., design::CONTROL))).clicked() {
+                            self.send(Command::SignOut);
+                        }
+                    });
+                }
+                None => { ui.label(egui::RichText::new("Not signed in. Sign in on Computers.").color(design::MUTED)); ui.add_space(6.); }
+            }
+        });
+    }
+    pub fn toolbar(&mut self,ui:&mut eframe::egui::Ui)->bool {
+        let signed_in=self.user.is_some();
+        let auth=crate::icons::button(ui,if signed_in {crate::icons::Icon::Exit}else{crate::icons::Icon::SignIn},if signed_in {"Sign out"}else{"Sign in"},!self.busy);
+        if auth && signed_in {self.send(Command::SignOut);}
+        if crate::icons::button(ui,crate::icons::Icon::Refresh,"Refresh",signed_in && !self.busy){self.send(Command::Refresh);}
+        auth && !signed_in
     }
     fn send(&mut self, command: Command) {
         if self.tx.try_send(command).is_ok() {
@@ -199,78 +683,301 @@ impl Panel {
     pub fn forget_computer(&mut self) {
         self.send(Command::ForgetComputer);
     }
-    pub fn connect_owned(&mut self, id: String) { self.send(Command::ConnectOwned(id)); }
+    /// Asks the account worker for a connection to an owned computer, then sends it a power action.
+    fn start_power(&mut self, ctx: &eframe::egui::Context, id: String, name: String, action: &'static str) {
+        self.note.clear();
+        self.files_wanted = false;
+        self.power_wanted = Some((action, name, ctx.clone()));
+        self.send(Command::ConnectOwned(id));
+    }
+    pub fn connect_owned(&mut self, id: String) { self.files_wanted = false; self.power_wanted = None; self.send(Command::ConnectOwned(id)); }
+    /// Same as `connect_owned`, but the credential goes to the Files page instead of a stream.
+    pub fn connect_owned_for_files(&mut self, id: String) {
+        self.note.clear();
+        self.files_wanted = true;
+        self.power_wanted = None;
+        self.send(Command::ConnectOwned(id));
+    }
+    /// What the account worker last said, such as pairing progress or why a request failed.
+    pub fn note(&self) -> &str { &self.note }
+    /// Computers the Files page can open: the other computers on the account and one paired by hand.
+    pub fn picks(&self, manual: Option<&Computer>) -> Vec<crate::files::Pick> {
+        let mut out: Vec<crate::files::Pick> = if self.user.is_some() {
+            remote_computers(&self.computers, self.local_id()).into_iter()
+                .map(|c| crate::files::Pick { id: c.id.clone(), name: c.name.clone(), ready: c.online == 1 && c.linked == 1, saved: None })
+                .collect()
+        } else { vec![] };
+        if let Some(c) = manual.filter(|c| out.iter().all(|p| p.id != c.id)) {
+            out.push(crate::files::Pick { id: c.id.clone(), name: c.name.clone(), ready: true, saved: Some(c.clone()) });
+        }
+        out
+    }
     pub fn remember_owned(&mut self, owner: String, id: String, computer: Computer) {
         self.send(Command::RememberOwned { owner, id, computer });
     }
-    pub fn computers_ui(&mut self, ui: &mut eframe::egui::Ui) {
+    /// Drops a saved credential the computer no longer accepts, so the next connection pairs again.
+    pub fn forget_owned(&mut self, owner: String, id: String) {
+        self.send(Command::ForgetOwned { owner, id });
+    }
+    /// Takes new preview frames and tells the preview worker which computers to watch. A computer
+    /// being streamed, this computer and offline ones get no preview.
+    pub fn sync_previews(&mut self, ctx: &eframe::egui::Context, streaming: Option<&str>, manual: Option<&Computer>) {
+        let local = match &self.host { Some(Ok(state)) => state.computer.as_deref(), _ => self.local_computer.as_deref() };
+        let owner = self.user.as_ref().map(|user| user.id.as_str());
+        let shown = |c: &OwnedComputer| c.online == 1 && c.linked == 1 && Some(c.id.as_str()) != local && Some(c.id.as_str()) != streaming;
+        let targets = owner.map(|owner| {
+            self.computers.iter().filter(|c| shown(c)).filter_map(|c| {
+                let fingerprint = secpar_client::pairing::fingerprint(c.certificate_fp.as_deref()?).ok()?;
+                Some(previews::Target { id: c.id.clone(), key: owned_key(owner, &c.id).ok()?, fingerprint })
+            }).collect::<Vec<_>>()
+        });
+        let mut targets = targets.unwrap_or_default();
+        // A computer paired by link or QR on this device is watched the same way, from its saved credential.
+        let manual = manual.filter(|c| Some(c.id.as_str()) != streaming && targets.iter().all(|t| t.id != c.id));
+        if let Some(c) = manual {
+            targets.push(previews::Target { id: c.id.clone(), key: "paired-computer".into(), fingerprint: c.fingerprint });
+        }
+        self.previews.set(previews::Wanted { targets });
+        let mut updates = self.previews.take();
+        updates.extend(std::mem::take(&mut self.friend_frames));
+        self.textures.apply(updates, |id, image| ctx.load_texture(format!("preview {id}"), image, eframe::egui::TextureOptions::LINEAR));
+        let computers = &self.computers;
+        let manual_id = manual.map(|c| c.id.as_str());
+        let friends = &self.friend_computers;
+        self.textures.retain(|id| manual_id == Some(id) || computers.iter().any(|c| c.id == id && shown(c)) || friends.iter().any(|c| c.id == id));
+    }
+    /// The newest preview picture of a computer, if it gave one.
+    pub fn preview(&self, id: &str) -> Option<&eframe::egui::TextureHandle> {
+        self.textures.get(id)
+    }
+    /// The computer this app hosts from, when the local host is linked to the account.
+    pub fn local_id(&self) -> Option<&str> {
+        match &self.host { Some(Ok(state)) => state.computer.as_deref(), _ => self.local_computer.as_deref() }
+    }
+    /// Computers that friends share with you, drawn like your own.
+    fn friend_cards(&mut self, ui: &mut eframe::egui::Ui) {
         use crate::design;
-        use eframe::egui;
-        design::page_header(ui,"Computers",|ui| {
-            if let Some(user) = self.user.clone() {
-                if ui.add_enabled(!self.busy,egui::Button::new("Sign out")).clicked() { self.send(Command::SignOut); }
-                ui.add(egui::Label::new(user.handle).truncate());
-            } else if ui.add_enabled(!self.busy && self.waiting.is_none(),egui::Button::new("Sign in")).clicked() {
-                self.send(Command::SignIn);
+        for computer in self.friend_computers.clone() {
+            let platform = match computer.platform.as_str() { "windows" => "Windows", "linux" => "Linux", "macos" => "macOS", _ => "" };
+            let status = format!("@{} · {}", computer.owner_handle, computer.access());
+            let enabled = !self.busy && !self.session_open;
+            let preview = self.textures.get(&computer.id).cloned();
+            let clicked = crate::card::show(ui, crate::card::Card { name: &computer.name, status: Some((status.as_str(), design::OK)), platform, preview: preview.as_ref(), connect: Some(enabled), files: Some(enabled), menu: None });
+            if clicked.files {
+                // Browsing a friend's disks is never allowed. Sending files to them is, with the files permission.
+                let owner = computer.owner_handle.clone();
+                if self.tx.try_send(Command::RequestGuest { computer, permissions: vec!["files".to_string()] }).is_ok() {
+                    self.guest_waiting = Some(owner);
+                }
+            } else if clicked.connect {
+                self.connect_friend(computer);
+            }
+        }
+    }
+    /// Asks the owner's account for access to a friend's computer and connects once it is given.
+    fn connect_friend(&mut self, computer: FriendComputer) {
+        let owner = computer.owner_handle.clone();
+        let permissions = connect_permissions(&computer);
+        if self.tx.try_send(Command::RequestGuest { computer, permissions }).is_ok() {
+            self.guest_waiting = Some(owner);
+        } else {
+            self.note = "An account request is already in progress. Please wait.".into();
+        }
+    }
+    /// The sign in, sign up and recovery form.
+    pub fn sign_in_ui(&mut self, ui: &mut eframe::egui::Ui) {
+        crate::design::surface().inner_margin(12).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(request) = self.form.ui(ui, self.busy) {
+                self.send(Command::Auth(request));
             }
         });
-        ui.add_space(6.);
-        if let Some((code,url)) = self.waiting.clone() {
-            design::surface().show(ui,|ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Confirm in your browser:"); ui.strong(code);
-                    if ui.button("Open browser").clicked() { std::thread::spawn(move || { let _=open::that(url); }); }
-                    if ui.button("Cancel").clicked() { self.send(Command::Cancel); }
-                });
-            });
+    }
+    pub fn computers_ui(&mut self, ui: &mut eframe::egui::Ui) -> Option<String> {
+        let mut files = None;
+        use crate::design;
+        use eframe::egui;
+        ui.add_space(4.);
+        if self.restoring && Instant::now() >= self.restore_until {
+            self.restoring = false;
+        }
+        if self.restoring {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+            ui.label(egui::RichText::new("Signing in…").color(design::MUTED));
+            return None;
+        }
+        if self.user.is_none() {
+            self.sign_in_ui(ui);
         }
         if self.user.is_some() {
-            let local = self.host.as_ref().and_then(|state|state.as_ref().ok()).and_then(|state|state.computer.as_deref());
             let mut connect = None;
-            egui::ScrollArea::vertical().id_salt("owned-computers").max_height((ui.available_height()-82.).max(80.)).show(ui,|ui| {
-                for computer in &self.computers {
-                    let is_local = local == Some(computer.id.as_str());
-                    design::surface().inner_margin(8).show(ui,|ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            design::dot(ui,if computer.online==1 || is_local {design::ACCENT} else {design::MUTED});
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y=2.;
-                                ui.add(egui::Label::new(egui::RichText::new(&computer.name).strong()).truncate());
-                                ui.label(egui::RichText::new(if is_local {"This computer"} else if computer.online==1 {"Online"} else {"Offline"}).size(12.).color(design::MUTED));
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                                if !is_local && ui.add_enabled(!self.busy && computer.linked==1,design::primary("Connect")).clicked() { connect=Some(computer.id.clone()); }
-                                let platform=match computer.platform.as_str(){"windows"=>"Windows","linux"=>"Linux","macos"=>"macOS",_=>""};
-                                ui.label(egui::RichText::new(platform).size(12.).color(design::MUTED));
-                            });
-                        });
+            let waiting = self.guest_flow_ui(ui);
+            let shown = remote_computers(&self.computers,self.local_id());
+            // Your computers first, then friends' computers you are paired with,
+            // all as tiles with their screens.
+            struct Tile { name: String, status: String, color: egui::Color32, platform: &'static str, preview: Option<egui::TextureHandle>, connect: bool, files: bool, friend: Option<usize>, id: String, manual: bool, power: bool }
+            let platform_name = |p: &str| match p { "windows" => "Windows", "linux" => "Linux", "macos" => "macOS", _ => "" };
+            let mut tiles: Vec<Tile> = shown.iter().map(|computer| {
+                let presence = if computer.online == 1 { Presence::Online } else { Presence::Offline };
+                let (status, color) = computer_status(computer.linked == 1, presence);
+                // Who is on it now, after its state.
+                let status = if computer.online == 1 && !computer.viewers.is_empty() {
+                    format!("{} · {}", computer.viewers.join(", "), status)
+                } else { status.to_string() };
+                Tile {
+                    name: computer.name.clone(), status, color, platform: platform_name(&computer.platform),
+                    preview: self.textures.get(&computer.id).filter(|_| computer.online == 1).cloned(),
+                    connect: !self.busy && computer.linked == 1 && computer.online == 1,
+                    files: !self.busy && computer.linked == 1 && computer.online == 1,
+                    friend: None, id: computer.id.clone(), manual: false,
+                    // Windows and Linux hosts take power actions from their owner's devices.
+                    power: !self.busy && computer.linked == 1 && computer.online == 1 && matches!(computer.platform.as_str(), "windows" | "linux"),
+                }
+            }).collect();
+            // A computer paired here directly gives way to the same computer listed through a friend.
+            let listed_by_friend = |name: &str| self.friend_computers.iter().any(|c| c.name.eq_ignore_ascii_case(name));
+            if let Some((id, name)) = self.manual.clone().filter(|(_, name)| !listed_by_friend(name)) {
+                tiles.push(Tile {
+                    name, status: "Paired on this device".into(), color: design::OK, platform: "",
+                    preview: self.textures.get(&id).cloned(), connect: !self.busy, files: !self.busy, friend: None, id, manual: true, power: false,
+                });
+            }
+            if !waiting {
+                for (index, computer) in self.friend_computers.iter().enumerate() {
+                    let enabled = !self.busy && !self.session_open;
+                    tiles.push(Tile {
+                        name: computer.name.clone(), status: format!("@{} · {}", computer.owner_handle, computer.access()), color: design::OK,
+                        platform: platform_name(&computer.platform), preview: self.textures.get(&computer.id).cloned(),
+                        connect: enabled, files: enabled, friend: Some(index), id: computer.id.clone(), manual: false, power: false,
                     });
                 }
-                if self.computers.is_empty() { ui.label(egui::RichText::new("No computers linked yet").color(design::MUTED)); }
-            });
+            }
+            let (count, width) = crate::card::columns(ui.available_width());
+            let mut actions = Vec::new();
+            let mut forget = false;
+            let mut power_pick = None;
+            for row in tiles.chunks(count) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = crate::card::TILE_GAP;
+                    for tile in row {
+                        let mut menu = |ui: &mut egui::Ui| {
+                            ui.menu_button("…", |ui| {
+                                if tile.manual {
+                                    if ui.button("Forget on this device").clicked() { forget = true; ui.close(); }
+                                } else {
+                                    for (action, label) in POWER_ACTIONS {
+                                        if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
+                                    }
+                                }
+                            });
+                        };
+                        let card = crate::card::Card {
+                            name: &tile.name, status: Some((tile.status.as_str(), tile.color)), platform: tile.platform, preview: tile.preview.as_ref(),
+                            connect: Some(tile.connect), files: Some(tile.files),
+                            menu: if tile.manual || tile.power { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
+                        };
+                        actions.push((tile.friend, tile.id.clone(), tile.manual, crate::card::tile(ui, card, width)));
+                    }
+                });
+                ui.add_space(crate::card::TILE_GAP);
+            }
+            for (friend, id, manual, action) in actions {
+                if manual {
+                    self.manual_clicked = (action.connect, action.files, forget);
+                    continue;
+                }
+                match friend {
+                    None => {
+                        if action.connect { connect = Some(id.clone()); }
+                        if action.files { files = Some(id); }
+                    }
+                    Some(index) => {
+                        let Some(computer) = self.friend_computers.get(index).cloned() else { continue };
+                        if action.files {
+                            // Browsing a friend's disks is never allowed. Sending files to them is, with the files permission.
+                            let owner = computer.owner_handle.clone();
+                            let permissions = if computer.browse { vec!["files".to_string(), "browse".to_string()] } else { vec!["files".to_string()] };
+                            if self.tx.try_send(Command::RequestGuest { computer, permissions }).is_ok() {
+                                self.guest_waiting = Some(owner);
+                            }
+                        } else if action.connect {
+                            let owner = computer.owner_handle.clone();
+                            let permissions = connect_permissions(&computer);
+                            if self.tx.try_send(Command::RequestGuest { computer, permissions }).is_ok() {
+                                self.guest_waiting = Some(owner);
+                            } else {
+                                self.note = "An account request is already in progress. Please wait.".into();
+                            }
+                        }
+                    }
+                }
+            }
+            let none_of_ours = shown.is_empty();
+            // Lock acts at once; the others end what is running there, so they ask first.
+            match power_pick {
+                Some((id, name, "lock")) => self.start_power(ui.ctx(), id, name, "lock"),
+                Some(pick) => self.power_pick = Some(pick),
+                None => {}
+            }
+            if let Some((id, name, action)) = self.power_pick.clone() {
+                let label = power_label(action);
+                egui::Modal::new(egui::Id::new("power-confirm")).show(ui.ctx(), |ui| {
+                    ui.heading(format!("{label} {name}?"));
+                    ui.add_space(8.);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() { self.power_pick = None; }
+                        if ui.add(crate::design::primary(label)).clicked() {
+                            self.power_pick = None;
+                            self.start_power(ui.ctx(), id.clone(), name.clone(), action);
+                        }
+                    });
+                });
+            }
+            if let Some(done) = self.power_done.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                self.power_done = None;
+                self.note = done.note;
+                if let Some((owner, id, computer)) = done.paired { self.remember_owned(owner, id, computer); }
+            }
+            ui.spacing_mut().item_spacing.y=8.;
+            if none_of_ours && self.friend_computers.is_empty() { ui.label(egui::RichText::new(if self.computers.is_empty() {NO_COMPUTERS}else{NO_OTHER_COMPUTERS}).color(design::MUTED)); }
             if let Some(id)=connect { self.connect_owned(id); }
             if !self.note.is_empty() { ui.label(&self.note); }
             ui.add_space(6.);
         }
+        files
     }
     pub fn poll(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Host(state) => self.host = Some(state),
+                Event::Host(state) => {
+                    if let Ok(state) = &state { self.local_computer = state.computer.clone(); }
+                    self.host = Some(state);
+                }
+                Event::NothingToRestore => self.restoring = false,
                 Event::SignedOut(note) => {
+                    self.restoring = false;
                     self.computers.clear();
                     self.owned_connection = None;
+                    self.files_connection = None;
                     self.signed_out = true;
                     self.user = None;
                     self.friends.clear();
+                    self.requests.clear();
+                    self.friend_computers.clear();
+                    self.guest_choice = None;
+                    self.guest_waiting = None;
+                    self.guest_grant = None;
+                    self.people.clear();
+                    self.asked = None;
                     self.blocked.clear();
-                    self.waiting = None;
+                    self.form.reset();
                     self.note = note;
                 }
-                Event::Waiting { code, url } => {
-                    self.waiting = Some((code, url));
-                    self.note.clear();
+                Event::Auth { route, result } => {
+                    self.busy = false;
+                    if let Some(next) = self.form.done(route, result) {
+                        self.send(Command::Auth(next));
+                    }
                 }
                 Event::SignedIn {
                     user,
@@ -278,20 +985,34 @@ impl Panel {
                     blocked,
                     note,
                 } => {
+                    self.restoring = false;
                     self.user = Some(user);
+                    self.signed_out = false;
                     self.friends = friends;
                     self.blocked = blocked;
-                    self.waiting = None;
+                    self.form.reset();
                     self.note = note;
-                    self.code.clear();
+                    self.asked = None;
                 }
+                Event::Directory(Ok(people)) => self.people = people,
+                Event::Directory(Err(note)) => { self.people.clear(); self.note = note; }
+                Event::Live { friends, requests } => { self.friends = friends; self.requests = requests; }
+                Event::FriendComputers(list) => self.friend_computers = list,
+                Event::FriendPreview { id, image } => self.friend_frames.push((id, image)),
+                Event::Guest(Guest::Waiting(owner)) => { self.guest_waiting = Some(owner); self.note.clear(); }
+                Event::Guest(Guest::Refused(note)) => { self.guest_waiting = None; self.note = note; }
+                Event::Guest(Guest::Grant(grant)) => { self.guest_waiting = None; self.note.clear(); self.guest_grant = Some(grant); }
                 Event::Message(note) => self.note = note,
                 Event::Busy(busy) => self.busy = busy,
                 Event::Restored(computer) => self.restored_computer = Some(computer),
                 Event::ForgotComputer => self.forgot_computer = true,
                 Event::StorageNote(note) => self.storage_note = Some(note),
                 Event::Owned(computers) => self.computers = computers,
-                Event::OwnedConnection(connection) => self.owned_connection = Some(connection),
+                Event::OwnedConnection(connection) => {
+                    if let Some((action, name, ctx)) = self.power_wanted.take() { self.power_done = Some(run_power(connection, action, name, ctx)); }
+                    else if std::mem::take(&mut self.files_wanted) { self.files_connection = Some(connection); }
+                    else { self.owned_connection = Some(connection); }
+                }
             }
         }
     }
@@ -302,11 +1023,6 @@ impl Panel {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("This computer").size(15.).strong());
-                ui.label(
-                    egui::RichText::new("Friend sharing off")
-                        .size(12.)
-                        .color(design::MUTED),
-                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if cfg!(windows)
                         && ui
@@ -372,7 +1088,7 @@ impl Panel {
                                     !self.busy && self.user.is_some(),
                                     egui::Button::new("Link my account"),
                                 )
-                                .on_disabled_hover_text("Sign in under Friends to link this host.")
+                                .on_disabled_hover_text("Sign in on Computers to link this host.")
                                 .clicked()
                             {
                                 self.send(Command::LinkHost);
@@ -412,108 +1128,180 @@ impl Panel {
             }
         });
     }
-    pub fn ui(&mut self, ui: &mut eframe::egui::Ui) {
+    /// Computers › Requests: people waiting for an answer, to use a computer or to be friends.
+    /// An answer here, in a notification or on another device clears it everywhere.
+    pub fn requests_ui(&mut self, ui: &mut eframe::egui::Ui) {
         use eframe::egui;
-        crate::design::page_header(ui, "Friends", |ui| {
-            if let Some(user) = &self.user {
-                let handle = user.handle.clone();
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Sign out"))
-                    .clicked()
-                {
-                    self.send(Command::SignOut);
-                }
-                ui.add(egui::Label::new(handle).truncate());
+        let own = self.user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
+        let mut waiting: Vec<(String, String, Answer, Answer)> = self.requests.iter()
+            .filter(|r| r.owner == own && r.state == "pending")
+            .map(|r| (r.id.clone(), format!("@{} wants to use {}", r.guest_handle, r.computer_name.as_deref().unwrap_or("your computer")), Answer::AllowConnection, Answer::DenyConnection))
+            .collect();
+        waiting.extend(self.friends.iter().filter(|f| f.state == "pending" && f.requester != own)
+            .map(|f| (f.id.clone(), format!("@{} wants to be your friend", f.handle), Answer::AcceptFriend, Answer::DeclineFriend)));
+        if self.user.is_none() || waiting.is_empty() {
+            return;
+        }
+        let mut answered = None;
+        crate::design::group(ui, "Requests", |ui| {
+            ui.spacing_mut().item_spacing.y = 10.;
+            for (id, text, yes, no) in waiting {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(crate::design::CONTROL);
+                    ui.add(egui::Label::new(text).truncate());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(!self.busy, egui::Button::new(no.label())).clicked() {
+                            answered = Some((no, id.clone()));
+                        }
+                        if ui.add_enabled(!self.busy, crate::design::primary(yes.label()).min_size(egui::vec2(72., crate::design::CONTROL))).clicked() {
+                            answered = Some((yes, id.clone()));
+                        }
+                    });
+                });
             }
         });
         ui.add_space(8.);
-        if self.user.is_none() {
-            if let Some((code, url)) = self.waiting.clone() {
-                ui.label("Confirm this code in your browser");
-                ui.heading(code);
+        // An answered request leaves at once rather than at the next refresh.
+        if let Some((answer, id)) = answered {
+            self.send(Command::Answer(answer, id.clone()));
+            self.requests.retain(|r| r.id != id);
+            if matches!(answer, Answer::DeclineFriend) { self.friends.retain(|f| f.id != id); }
+        }
+    }
+    /// Accepted friends, for the count on Computers.
+    pub fn friends_count(&self) -> usize {
+        self.friends.iter().filter(|f| f.state == "accepted").count()
+    }
+    /// The waiting line and the permission choice for a friend's computer. True when one is showing,
+    /// and the list of computers stays hidden meanwhile.
+    fn guest_flow_ui(&mut self, ui: &mut eframe::egui::Ui) -> bool {
+        use eframe::egui;
+        {
+            if let Some(owner) = self.guest_waiting.clone() {
                 ui.horizontal(|ui| {
-                    if ui.button("Open browser").clicked() {
-                        std::thread::spawn(move || {
-                            let _ = open::that(url);
-                        });
-                    }
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Cancel"))
-                        .clicked()
-                    {
-                        self.send(Command::Cancel);
-                    }
+                    ui.add(egui::Label::new(format!("Waiting for @{owner}")).truncate());
+                    ui.spinner();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            let _ = self.tx.try_send(Command::CancelGuest);
+                            self.guest_waiting = None;
+                        }
+                    });
                 });
-            } else {
-                ui.label("Sign in to add friends.");
-                ui.add_space(8.);
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new("Sign in").min_size(egui::vec2(100., 32.)),
-                    )
-                    .clicked()
-                {
-                    self.send(Command::SignIn);
-                }
-                ui.hyperlink_to("Create an account", format!("{ORIGIN}/auth/register"));
+                return true;
             }
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Copy my friend code").clicked() {
-                    ui.ctx().copy_text(self.user.as_ref().unwrap().id.clone());
-                    self.note = "Friend code copied".into();
+            if let Some((computer, mut flags)) = self.guest_choice.clone() {
+                ui.add(egui::Label::new(format!("{} (@{})", computer.name, computer.owner_handle)).truncate());
+                for (flag, label) in flags.iter_mut().zip(PERMISSION_LABELS) {
+                    ui.checkbox(flag, label);
                 }
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Refresh"))
-                    .clicked()
-                {
-                    self.send(Command::Refresh);
+                let permissions = guest_permissions(flags);
+                let (mut ask, mut cancel) = (false, false);
+                ui.horizontal(|ui| {
+                    ask = ui.add_enabled(!permissions.is_empty(), egui::Button::new("Request access")).clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+                if ask {
+                    let owner = computer.owner_handle.clone();
+                    if self.tx.try_send(Command::RequestGuest { computer, permissions }).is_ok() {
+                        self.guest_waiting = Some(owner);
+                    } else {
+                        self.note = "An account request is already in progress. Please wait.".into();
+                    }
+                    self.guest_choice = None;
+                } else if cancel {
+                    self.guest_choice = None;
+                } else {
+                    self.guest_choice = Some((computer, flags));
                 }
-            });
+                return true;
+            }
+        }
+        false
+    }
+    fn friend_computers_ui(&mut self, ui: &mut eframe::egui::Ui) {
+        use eframe::egui;
+        egui::CollapsingHeader::new("Friends' computers").default_open(true).show(ui, |ui| {
+            if self.guest_flow_ui(ui) {
+                return;
+            }
+            if self.friend_computers.is_empty() {
+                ui.weak("No friends' computers online");
+            }
+            for computer in self.friend_computers.clone() {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(&computer.name).truncate());
+                    ui.label(egui::RichText::new(format!("@{}", computer.owner_handle)).size(12.).color(crate::design::MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(!self.session_open, egui::Button::new("Connect")).clicked() {
+                            self.connect_friend(computer.clone());
+                        }
+                    });
+                });
+            }
+        });
+    }
+    fn people_ui(&mut self, ui: &mut eframe::egui::Ui) {
+        use eframe::egui;
+        egui::CollapsingHeader::new("Find people").default_open(self.friends.is_empty()).show(ui, |ui| {
+            let width = ui.available_width().max(80.);
+            let edit = ui.add_sized(
+                [width, crate::design::CONTROL],
+                egui::TextEdit::singleline(&mut self.query).hint_text("Search by username").margin(egui::vec2(10., 7.)),
+            );
+            if edit.changed() {
+                self.query_at = Some(Instant::now());
+            }
+            let wanted = self.query.trim().to_string();
+            if self.asked.as_deref() != Some(&wanted) {
+                if self.query_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(300)) {
+                    self.asked = Some(wanted.clone());
+                    self.query_at = None;
+                    let _ = self.tx.try_send(Command::Search(wanted));
+                } else {
+                    ui.ctx().request_repaint_after(Duration::from_millis(300));
+                }
+            }
+            if self.people.is_empty() {
+                ui.weak("No one found");
+            }
+            for person in self.people.clone() {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(format!("@{}", person.handle)).truncate());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match person.relation.as_str() {
+                        "none" => {
+                            if ui.add_enabled(!self.busy, egui::Button::new("Add")).clicked() {
+                                self.send(Command::Action(Action::Invite(person.handle.clone())));
+                            }
+                        }
+                        "friend" => { ui.label(egui::RichText::new("Friend").size(12.).color(crate::design::MUTED)); }
+                        "requested" => { crate::icons::status(ui,crate::icons::Icon::Help,"Request sent",false); }
+                        _ => { ui.label(egui::RichText::new("Sent you a request").size(12.).color(crate::design::MUTED)); }
+                    });
+                });
+            }
+        });
+    }
+    /// Computers › Friends: finding people, friends and what each may do on this account's computers.
+    pub fn friends_list_ui(&mut self, ui: &mut eframe::egui::Ui) {
+        use eframe::egui;
+        if self.user.is_some() {
+            self.people_ui(ui);
             ui.add_space(8.);
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 80.).max(80.);
-                ui.add_sized(
-                    [width, crate::design::CONTROL],
-                    egui::TextEdit::singleline(&mut self.code)
-                        .hint_text("Paste a friend code")
-                        .margin(egui::vec2(10., 7.)),
-                );
-                if ui
-                    .add_enabled(
-                        !self.busy && !self.code.trim().is_empty(),
-                        egui::Button::new("Add").min_size(egui::vec2(72., crate::design::CONTROL)),
-                    )
-                    .clicked()
-                {
-                    self.send(Command::Action(Action::Invite(self.code.clone())));
-                }
-            });
-            ui.add_space(8.);
-            if self.friends.is_empty() {
+            let own = self.user.as_ref().unwrap().id.clone();
+            // Requests to this account are answered under Requests at the top of the page.
+            let friends: Vec<Friend> = self.friends.iter().filter(|f| !(f.state == "pending" && f.requester != own)).cloned().collect();
+            if friends.is_empty() {
                 ui.weak("No friends yet");
             }
-            let own = self.user.as_ref().unwrap().id.clone();
-            let friends = self.friends.clone();
-            // Only the friend list scrolls; navigation and primary actions stay visible.
-            egui::ScrollArea::vertical()
-                .id_salt("friends-list")
-                .max_height(
-                    (ui.available_height()
-                        - if self.blocked.is_empty() && self.note.is_empty() {
-                            0.
-                        } else {
-                            48.
-                        })
-                    .max(60.),
-                )
-                .show(ui, |ui| {
+            ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.;
                     for (index, friend) in friends.into_iter().enumerate() {
                         if index > 0 {
                             ui.separator();
                         }
+                        // A narrow window puts a friend's permissions on their own line.
+                        let narrow = ui.available_width() < 520.;
                         ui.horizontal(|ui| {
                             let (avatar, _) =
                                 ui.allocate_exact_size(egui::vec2(32., 32.), egui::Sense::hover());
@@ -535,7 +1323,10 @@ impl Panel {
                                 egui::FontId::proportional(14.),
                                 crate::design::ACCENT,
                             );
-                            ui.add(egui::Label::new(&friend.handle).truncate());
+                            let controls = if friend.state == "accepted" && !narrow { 300. } else { 128. };
+                            ui.allocate_ui_with_layout(egui::vec2((ui.available_width()-controls).max(48.),32.),egui::Layout::left_to_right(egui::Align::Center),|ui| {
+                                ui.add(egui::Label::new(&friend.handle).truncate());
+                            });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -560,12 +1351,8 @@ impl Panel {
                                             ui.close();
                                         }
                                     });
-                                    if friend.state == "accepted" {
-                                        ui.label(
-                                            egui::RichText::new("Friend")
-                                                .size(12.)
-                                                .color(crate::design::MUTED),
-                                        );
+                                    if friend.state == "accepted" && !narrow {
+                                        self.permission_controls(ui, &friend, &[3, 2, 1, 0]);
                                     }
                                     if friend.state == "pending" {
                                         if friend.requester != own {
@@ -581,12 +1368,19 @@ impl Panel {
                                                 )));
                                             }
                                         } else {
-                                            ui.weak("Request sent");
+                                            ui.label(egui::RichText::new("Request sent").size(12.).color(crate::design::MUTED));
                                         }
                                     }
                                 },
                             );
                         });
+                        if friend.state == "accepted" && narrow {
+                            // One row under the name, in the same order as on a wide window.
+                            ui.horizontal(|ui| {
+                                ui.add_space(40.);
+                                self.permission_controls(ui, &friend, &[0, 1, 2, 3]);
+                            });
+                        }
                     }
                 });
         }
@@ -614,21 +1408,8 @@ impl Panel {
         }
     }
 }
-#[derive(Deserialize)]
-struct Device {
-    device_code: String,
-    user_code: String,
-    verification_uri_complete: String,
-    expires_in: u64,
-    interval: u64,
-}
-struct Pending {
-    secret: String,
-    expires: Instant,
-    next: Instant,
-    interval: Duration,
-}
-struct Api {
+#[derive(Clone)]
+pub(crate) struct Api {
     client: Client,
     token: Option<String>,
     base: String,
@@ -677,19 +1458,31 @@ impl Api {
             let code = data["error"].as_str().unwrap_or("request_failed");
             // Map known error codes, never display raw HTTP bodies or credential-bearing URLs.
             let message = match code {
-                "authorization_pending" => "authorization_pending",
-                "slow_down" => "slow_down",
                 "session_expired" | "sign_in_required" => "Your session expired. Sign in again.",
                 "host_already_linked" => "This host is linked to another account. Unlink it first.",
                 "host_challenge_expired_or_used" => "Host linking expired. Please try again.",
                 "invalid_host_proof" => {
                     "The host identity could not be verified. Update Secpar and try again."
                 }
-                "account_unavailable" => "Friend code was not found or is unavailable.",
-                "cannot_friend_yourself" => "That is your own friend code.",
+                "account_unavailable" => "No one with that username can be added.",
                 "rate_limited" => "Too many attempts. Please wait and try again.",
-                "device_code_expired_or_used" => "Sign-in expired. Please start again.",
+                // The service words these for people. Take its text when it is short and plain.
+                "invalid_password" | "invalid_email" | "invalid_username" | "username_taken" | "bad_credentials" | "invalid_code"
+                | "mail_unavailable" | "mail_failed"
+                    if data["message"].as_str().is_some_and(|m| m.len() <= 200 && !m.chars().any(char::is_control)) =>
+                {
+                    data["message"].as_str().unwrap_or_default()
+                }
                 "incoming_request_not_found" => "This friend request is no longer available.",
+                "input_not_allowed" => "This friend may not use the keyboard or mouse.",
+                "request_not_pending" => "This request was already answered or has expired.",
+                "request_not_found" => "This request is no longer available.",
+                "friend_access_required" => "You are not friends with this person any more.",
+                "access_expired_or_revoked" => "Access was removed or the request ran out.",
+                "host_not_sharing" => "That computer is offline, or it needs the latest Secpar.",
+                "grant_not_available" => "This request was already used. Ask again.",
+                "intended_guest_required" => "This request belongs to someone else.",
+                "invalid_permissions" => "Choose what you want to do first.",
                 _ => "The account request failed. Please try again.",
             };
             return Err((status, message.into()));
@@ -710,7 +1503,7 @@ impl Api {
         if self.token.is_none() {
             return Err((
                 StatusCode::BAD_REQUEST,
-                "Sign in under Friends first".into(),
+                "Sign in on Computers first".into(),
             ));
         }
         let state = host("host_account_state", Value::Null)
@@ -769,6 +1562,94 @@ impl Api {
         }
         Ok(computers)
     }
+    async fn friend_computers(&self) -> Result<Vec<FriendComputer>, (StatusCode, String)> {
+        let bad = || (StatusCode::BAD_GATEWAY, "Invalid list of friends' computers".to_string());
+        let rows: Vec<Value> = serde_json::from_value(self.call(Method::GET, "/v1/friend-computers", None).await?).map_err(|_| bad())?;
+        if rows.len() > 256 {
+            return Err(bad());
+        }
+        // A computer this app cannot read is left out; the others still show.
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| serde_json::from_value::<FriendComputer>(row).ok())
+            .filter(|c| path_id(&c.id).is_ok() && c.name.len() <= 320 && c.platform.len() <= 16 && valid_handle(&c.owner_handle))
+            .collect())
+    }
+    /// Ask a friend for access. Answers the request id, its state and the permissions the service kept.
+    pub(crate) async fn request_access(&self, computer: &str, permissions: &[String]) -> Result<(String, String, u64, Vec<String>), (StatusCode, String)> {
+        self.request(computer, permissions, false).await
+    }
+    /// A view-only request for a computer's card thumbnail, which the owner's apps don't announce.
+    pub(crate) async fn request_preview(&self, computer: &str) -> Result<(String, String, u64, Vec<String>), (StatusCode, String)> {
+        self.request(computer, &["view".to_string()], true).await
+    }
+    async fn request(&self, computer: &str, permissions: &[String], preview: bool) -> Result<(String, String, u64, Vec<String>), (StatusCode, String)> {
+        let computer = path_id(computer).map_err(|note| (StatusCode::BAD_REQUEST, note))?;
+        if permissions.is_empty() || permissions.iter().any(|p| !PERMISSIONS.contains(&p.as_str())) {
+            return Err((StatusCode::BAD_REQUEST, "Choose what you want to do first.".into()));
+        }
+        let value = self.call(Method::POST, "/v1/requests", Some(json!({"computer": computer, "permissions": permissions, "preview": preview}))).await?;
+        let bad = || (StatusCode::BAD_GATEWAY, "Invalid request response".to_string());
+        let id = value["id"].as_str().filter(|id| path_id(id).is_ok()).ok_or_else(bad)?.to_string();
+        let state = value["state"].as_str().ok_or_else(bad)?.to_string();
+        let kept = permission_list(&value["permissions"]).unwrap_or_else(|| permissions.to_vec());
+        Ok((id, state, value["expires_in"].as_u64().unwrap_or(300), kept))
+    }
+    /// The state of a request and the permissions the owner approved, once there are any.
+    async fn request_state(&self, id: &str) -> Result<(String, Option<Vec<String>>), (StatusCode, String)> {
+        let id = path_id(id).map_err(|note| (StatusCode::BAD_REQUEST, note))?;
+        let row = self.call(Method::GET, &format!("/v1/requests/{id}"), None).await?;
+        let state = row["state"].as_str().ok_or((StatusCode::BAD_GATEWAY, "Invalid request response".to_string()))?.to_string();
+        Ok((state, permission_list(&row["approved"])))
+    }
+    pub(crate) async fn claim(&self, id: &str, computer: &FriendComputer, permissions: Vec<String>) -> Result<Grant, (StatusCode, String)> {
+        let id = path_id(id).map_err(|note| (StatusCode::BAD_REQUEST, note))?;
+        let value = self.call(Method::POST, &format!("/v1/requests/{id}/claim"), None).await?;
+        let bad = || (StatusCode::BAD_GATEWAY, "Invalid connection grant".to_string());
+        let grant = value["grant"].as_str().filter(|g| !g.is_empty() && g.len() <= 4096).ok_or_else(bad)?;
+        let pc = value["host"]["pc"].as_str().ok_or_else(bad)?;
+        let relay = value["host"]["relay"].as_str().ok_or_else(bad)?;
+        // The relay and computer id are checked here, so a bad answer never reaches the session.
+        secpar_client::control::guest_url(relay, pc).map_err(|note| (StatusCode::BAD_GATEWAY, note))?;
+        // Without a relay a friend behind a strict NAT gets no video; joining still works without one.
+        let turn = self.call(Method::POST, "/v1/devices/relay", None).await.ok().and_then(|v| {
+            let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
+            Some(secpar_client::session::GuestTurn { server: text("server")?, user: text("username")?, pass: text("credential")? })
+        });
+        Ok(Grant { relay: relay.into(), pc: pc.into(), grant: grant.into(), name: computer.name.clone(), owner_handle: computer.owner_handle.clone(), permissions, turn })
+    }
+    async fn live(&self) -> Result<(Vec<Friend>, Vec<Incoming>), (StatusCode, String)> {
+        let friends = serde_json::from_value(self.call(Method::GET, "/v1/friends", None).await?)
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "Invalid friend list".into()))?;
+        let requests = serde_json::from_value(self.call(Method::GET, "/v1/requests", None).await?)
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "Invalid request list".into()))?;
+        Ok((friends, requests))
+    }
+    async fn search(&self, query: &str) -> Result<Vec<Person>, (StatusCode, String)> {
+        let name = query.trim().trim_start_matches('@').to_ascii_lowercase();
+        if !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') || name.len() > 30 {
+            return Ok(vec![]);
+        }
+        let path = if name.is_empty() { "/v1/directory".to_string() } else { format!("/v1/directory?q={name}") };
+        serde_json::from_value(self.call(Method::GET, &path, None).await?)
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "Invalid search response".into()))
+    }
+    /// Answer a friend request or a connection request. Ids come from the account service or a signed link.
+    async fn answer(&self, answer: Answer, id: &str) -> Result<(), (StatusCode, String)> {
+        let id = path_id(id).map_err(|note| (StatusCode::BAD_REQUEST, note))?;
+        match answer {
+            Answer::AcceptFriend => { self.call(Method::POST, &format!("/v1/friends/{id}/accept"), None).await?; }
+            Answer::DeclineFriend => { self.call(Method::DELETE, &format!("/v1/friends/{id}"), None).await?; }
+            Answer::DenyConnection => { self.call(Method::POST, &format!("/v1/requests/{id}/revoke"), None).await?; }
+            Answer::AllowConnection => {
+                let row = self.call(Method::GET, &format!("/v1/requests/{id}"), None).await?;
+                let permissions: Vec<String> = row["requested"].as_str().and_then(|r| serde_json::from_str(r).ok())
+                    .ok_or((StatusCode::BAD_GATEWAY, "Invalid request response".to_string()))?;
+                self.call(Method::POST, &format!("/v1/requests/{id}/approve"), Some(json!({"permissions": permissions}))).await?;
+            }
+        }
+        Ok(())
+    }
     async fn snapshot(&self) -> Result<(User, Vec<Friend>, Vec<User>), (StatusCode, String)> {
         let user = serde_json::from_value(self.call(Method::GET, "/v1/me", None).await?)
             .map_err(|_| (StatusCode::BAD_GATEWAY, "Invalid account profile".into()))?;
@@ -790,29 +1671,324 @@ fn path_id(value: &str) -> Result<&str, String> {
             }
         })
     {
-        return Err("Paste your friend's complete friend code.".into());
+        return Err(USERNAME_ERROR.into());
     }
     Ok(value)
 }
-fn owned_key(owner: &str, id: &str) -> Result<String,String> {
+pub const USERNAME_ERROR: &str = "Enter a username of 3 to 30 letters, numbers or underscores.";
+/// The line that tells people which name to give their friends.
+pub fn you_are(handle: &str) -> String { format!("You are @{handle}") }
+/// A username as the server expects it: trimmed, one leading @ removed, lower case. Only letters,
+/// digits and underscore survive, so the result is safe to place in a URL path.
+fn clean_username(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    let name = name.strip_prefix('@').unwrap_or(name).to_ascii_lowercase();
+    if (3..=30).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        Ok(name)
+    } else {
+        Err(USERNAME_ERROR.into())
+    }
+}
+/// The verb and path for one friend or block change. Invite takes a username, the rest take account ids.
+fn action_request(action: &Action) -> Result<(Method, String), String> {
+    Ok(match action {
+        Action::Invite(name) => (Method::PUT, format!("/v1/friends/by-username/{}", clean_username(name)?)),
+        Action::Accept(id) => (Method::POST, format!("/v1/friends/{}/accept", path_id(id)?)),
+        Action::Remove(id) => (Method::DELETE, format!("/v1/friends/{}", path_id(id)?)),
+        Action::Block(id) => (Method::PUT, format!("/v1/blocks/{}", path_id(id)?)),
+        Action::Unblock(id) => (Method::DELETE, format!("/v1/blocks/{}", path_id(id)?)),
+        Action::Setting { id, .. } | Action::Input { id, .. } => (Method::PUT, format!("/v1/friends/{}/settings", path_id(id)?)),
+    })
+}
+fn action_body(action: &Action) -> Option<Value> {
+    match action {
+        Action::Setting { input, connect, .. } => Some(json!({"input": input, "connect": connect})),
+        Action::Input { keyboard, mouse, browse, .. } => Some(match browse {
+            Some(browse) => json!({"keyboard": keyboard, "mouse": mouse, "browse": browse}),
+            None => json!({"keyboard": keyboard, "mouse": mouse}),
+        }),
+        _ => None,
+    }
+}
+pub(crate) fn owned_key(owner: &str, id: &str) -> Result<String,String> {
     path_id(owner)?; path_id(id)?;
     Ok(format!("owned-pairing:{owner}:{id}"))
 }
-struct PendingPair {
-    id: String, owner: String, computer: String, fingerprint: [u8;32],
-    expires: Instant, next: Instant,
+struct PendingGuest {
+    id: String,
+    computer: FriendComputer,
+    permissions: Vec<String>,
+    expires: Instant,
+    next: Instant,
+    approved: bool,
 }
-async fn synchronize_owned(api: &Api, owner: &str, enroll: bool, events: &mpsc::Sender<Event>) -> bool {
-    let _ = events.send(Event::Host(api.ensure_host_via(owner,enroll,local_host::call).await.map_err(|(_,note)|note))).await;
-    match api.computers().await {
-        Ok(computers) => { let _ = events.send(Event::Owned(computers)).await; }
-        Err((StatusCode::UNAUTHORIZED,note)) => { let _=events.send(Event::SignedOut(note)).await; return false; }
-        Err((_,note)) => { let _ = events.send(Event::Message(note)).await; }
+/// The credential saved for an account computer by an earlier connection.
+fn saved_owned(owner: &str, id: &str) -> Option<Computer> {
+    read_owned(owner, id).ok().flatten()
+}
+/// Err when the credential store could not be read. That is not the same as having no credential:
+/// pairing again would leave one more device entry on the computer every time it happens.
+fn read_owned(owner: &str, id: &str) -> Result<Option<Computer>, ()> {
+    let key = owned_key(owner, id).map_err(|_| ())?;
+    match vault::load(&key) {
+        Ok(Some(value)) => Ok(serde_json::from_str(&value).ok()),
+        Ok(None) => Ok(None),
+        Err(_) => Err(()),
     }
-    true
+}
+fn fingerprint_of(c: &OwnedComputer) -> Option<[u8; 32]> {
+    c.certificate_fp.as_deref().and_then(|fp| secpar_client::pairing::fingerprint(fp).ok())
+}
+/// How an account computer is opened.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Plan {
+    /// The saved credential goes straight to the connection. Its pinned fingerprint is checked by
+    /// the TLS handshake itself, so the account is not asked first.
+    UseSaved,
+    /// No usable credential: ask the account to have the computer make one.
+    AskAccount,
+}
+/// Chooses between the saved credential and the account. `known` is the computer list from the
+/// last sync (empty before the first one). Only what the account has already said can rule the
+/// credential out: the computer is no longer linked, or has another identity now.
+pub(crate) fn plan_open(known: &[OwnedComputer], id: &str, saved: Option<&[u8; 32]>) -> Plan {
+    let Some(saved) = saved else { return Plan::AskAccount };
+    match known.iter().find(|c| c.id == id) {
+        Some(c) if c.linked != 1 => Plan::AskAccount,
+        Some(c) if fingerprint_of(c).is_some_and(|fp| fp != *saved) => Plan::AskAccount,
+        // A list that exists but lacks the computer: it was removed from the account.
+        None if !known.is_empty() => Plan::AskAccount,
+        _ => Plan::UseSaved,
+    }
+}
+/// How long to wait before asking the account whether the computer has answered a pairing
+/// request. Quick at first, because the computer usually answers within a few seconds.
+pub(crate) fn pair_poll_delay(waited: Duration) -> Duration {
+    if waited < Duration::from_secs(6) { Duration::from_millis(300) }
+    else if waited < Duration::from_secs(20) { Duration::from_millis(800) }
+    else { Duration::from_secs(2) }
+}
+const AUTO_PAIR_LIMIT: Duration = Duration::from_secs(45);
+const AUTO_PAIR_BACKOFF: Duration = Duration::from_secs(300);
+/// The next online computer of the account that has no credential on this device yet. Each one is
+/// tried again only after the backoff, so a computer that cannot answer does not cause a request
+/// every half minute.
+pub(crate) fn plan_auto_pair<'a>(list: &'a [OwnedComputer], local: Option<&str>, saved: &dyn Fn(&str) -> Option<[u8; 32]>, tried: &HashMap<String, Instant>, now: Instant) -> Option<&'a OwnedComputer> {
+    list.iter().find(|c| {
+        c.online == 1
+            && c.linked == 1
+            && Some(c.id.as_str()) != local
+            && fingerprint_of(c).is_some_and(|fp| saved(&c.id) != Some(fp))
+            && tried.get(&c.id).map_or(true, |at| now.saturating_duration_since(*at) >= AUTO_PAIR_BACKOFF)
+    })
+}
+fn ms(since: Instant) -> u64 { since.elapsed().as_millis() as u64 }
+/// Opens an account computer: reuses a saved credential unless the account has said it is out of
+/// date, or asks the computer for a new one through the account.
+async fn connect_owned(api: &Api, owner: &str, id: &str, known: &[OwnedComputer], saved: &impl Fn(&str, &str) -> Option<Computer>, pending_pair: &mut Option<PendingPair>, events: &mpsc::Sender<Event>) -> Result<String, (StatusCode, String)> {
+    let started = Instant::now();
+    let credential = saved(owner, id);
+    if plan_open(known, id, credential.as_ref().map(|c| &c.fingerprint)) == Plan::UseSaved {
+        if let Some(credential) = credential {
+            *pending_pair = None;
+            connlog::note(id, "credential", &format!("saved host={}", connlog::short_label(&credential.id)), ms(started));
+            let _ = events.send(Event::OwnedConnection(OwnedConnection::Cached { owner: owner.into(), id: id.into(), computer: credential })).await;
+            return Ok(String::new());
+        }
+    }
+    let fetched = Instant::now();
+    let computers = api.computers().await?;
+    connlog::note(id, "account_fetch", "computers", ms(fetched));
+    let Some(computer) = computers.into_iter().find(|c| c.id == id && c.linked == 1) else {
+        return Err((StatusCode::NOT_FOUND, "This computer is no longer linked to your account".into()));
+    };
+    let Some(fingerprint) = fingerprint_of(&computer) else {
+        return Err((StatusCode::BAD_GATEWAY, "This computer has no verified host identity".into()));
+    };
+    if let Some(credential) = credential.filter(|saved| saved.fingerprint == fingerprint) {
+        *pending_pair = None;
+        let _ = events.send(Event::OwnedConnection(OwnedConnection::Cached { owner: owner.into(), id: id.into(), computer: credential })).await;
+        return Ok(String::new());
+    }
+    let asked = Instant::now();
+    let value = api.call(Method::POST, "/v1/owner-pairings", Some(json!({"computer": id, "device": crate::device_name()}))).await?;
+    connlog::note(id, "pair_request", "posted", ms(asked));
+    let Some(request) = value["id"].as_str().filter(|id| path_id(id).is_ok()) else {
+        return Err((StatusCode::BAD_GATEWAY, "Invalid pairing response".into()));
+    };
+    *pending_pair = Some(PendingPair { id: request.into(), owner: owner.into(), computer: id.into(), fingerprint, expires: Instant::now() + Duration::from_secs(120), next: Instant::now() + pair_poll_delay(Duration::ZERO), since: Instant::now() });
+    let _ = events.send(Event::Message(pairing_with(&computer.name))).await;
+    Ok(String::new())
+}
+#[cfg(test)]
+impl Api {
+    /// A client for a scripted account worker on a local port.
+    pub(crate) fn for_test(base: String) -> Self {
+        Api { client: Client::new(), token: Some("d".repeat(64)), base }
+    }
+}
+/// `connect_owned` with the saved credential given directly, for tests.
+#[cfg(test)]
+pub(crate) async fn connect_owned_for_test(api: &Api, owner: &str, id: &str, known: &[OwnedComputer], saved: Option<Computer>, pending_pair: &mut Option<PendingPair>, events: &mpsc::Sender<Event>) -> Result<String, (StatusCode, String)> {
+    connect_owned(api, owner, id, known, &|_: &str, _: &str| saved.clone(), pending_pair, events).await
+}
+/// Pairs with one of the account's computers without anyone asking: the account passes a request to
+/// the computer, the computer answers with a one-use link, and this connects once to spend it.
+/// The device credential that comes out is returned to be saved. Nothing is shown.
+async fn auto_pair(api: Api, id: String, fingerprint: [u8; 32], limit: Duration) -> AutoOut {
+    let begun = Instant::now();
+    let result: Result<Computer, String> = async {
+        let asked = Instant::now();
+        let device = crate::device_name();
+        let value = api.call(Method::POST, "/v1/owner-pairings", Some(json!({"computer": id, "device": device}))).await.map_err(|(_, note)| note)?;
+        connlog::note(&id, "pair_request", "auto", ms(asked));
+        let request = value["id"].as_str().filter(|r| path_id(r).is_ok()).ok_or("Invalid pairing response")?.to_string();
+        let waiting = Instant::now();
+        let answer = loop {
+            tokio::time::sleep(pair_poll_delay(waiting.elapsed())).await;
+            if waiting.elapsed() > limit {
+                let _ = api.call(Method::DELETE, &format!("/v1/owner-pairings/{request}"), None).await;
+                return Err("The computer did not answer".to_string());
+            }
+            match api.call(Method::GET, &format!("/v1/owner-pairings/{request}"), None).await {
+                Ok(value) if value["state"] == "pending" => {}
+                Ok(value) => break value,
+                Err((status, _)) if status.is_server_error() => {}
+                Err((_, note)) => return Err(note),
+            }
+        };
+        connlog::note(&id, "pair_wait", "answered", ms(waiting));
+        let pairing = answer["link"].as_str().and_then(|link| Pairing::parse(link).ok())
+            .filter(|pairing| pairing.fingerprint == fingerprint && answer["certificate_fp"].as_str().and_then(|fp| secpar_client::pairing::fingerprint(fp).ok()) == Some(fingerprint))
+            .ok_or("Computer identity did not match its account registration")?;
+        let mut connected = Connected::pair_lan_first(pairing, &device).await?;
+        let computer = connected.computer.clone();
+        let _ = connected.socket.close(None).await;
+        Ok(computer)
+    }.await;
+    connlog::note(&id, "auto_pair", if result.is_ok() { "saved" } else { "failed" }, ms(begun));
+    AutoOut { id, result }
+}
+pub(crate) struct AutoOut {
+    id: String,
+    result: Result<Computer, String>,
+}
+pub(crate) struct PendingPair {
+    id: String, owner: String, computer: String, fingerprint: [u8;32],
+    expires: Instant, next: Instant, since: Instant,
+}
+/// What one sync of the account's computers found.
+struct SyncOut {
+    host: Result<local_host::State, String>,
+    computers: Result<Vec<OwnedComputer>, (StatusCode, String)>,
+}
+/// The local host check and the computer list run side by side, so a slow local service does not
+/// hold up the list, and the list does not wait for the host.
+async fn synchronize_owned(api: Api, owner: String, enroll: bool) -> SyncOut {
+    let started = Instant::now();
+    let out = gather(
+        async { api.ensure_host_via(&owner, enroll, local_host::call).await.map_err(|(_, note)| note) },
+        api.computers(),
+    ).await;
+    connlog::note("account", "account_fetch", "sync", ms(started));
+    out
+}
+async fn gather(host: impl Future<Output = Result<local_host::State, String>>, computers: impl Future<Output = Result<Vec<OwnedComputer>, (StatusCode, String)>>) -> SyncOut {
+    let (host, computers) = tokio::join!(host, computers);
+    SyncOut { host, computers }
+}
+type Background<T> = Option<Pin<Box<dyn Future<Output = T>>>>;
+enum Wake {
+    Command(Command),
+    Tick,
+    Sync(SyncOut),
+    Auto(AutoOut),
+}
+/// What the worker does next: a command, the end of a background job, or just the clock. A job in
+/// the background (the sync, an automatic pairing) never holds up a command. None when the app is
+/// closing.
+async fn next_wake(rx: &mut mpsc::Receiver<Command>, tick: Duration, sync_fut: &mut Background<SyncOut>, auto_fut: &mut Background<AutoOut>) -> Option<Wake> {
+    Some(tokio::select! {
+        command = rx.recv() => Wake::Command(command?),
+        _ = tokio::time::sleep(tick) => Wake::Tick,
+        out = async { sync_fut.as_mut().expect("guarded").await }, if sync_fut.is_some() => Wake::Sync(out),
+        out = async { auto_fut.as_mut().expect("guarded").await }, if auto_fut.is_some() => Wake::Auto(out),
+    })
+}
+#[derive(Default)]
+struct Seen { friends: std::collections::HashSet<String>, requests: std::collections::HashSet<String>, primed: bool, connected: std::collections::HashSet<String>, connected_primed: bool,
+    /// Requests with a notification on screen, so it goes once the request is answered anywhere.
+    shown: std::collections::HashSet<String> }
+/// Ids of the requests still waiting for this account's answer.
+fn waiting_ids(me: &str, friends: &[Friend], requests: &[Incoming]) -> std::collections::HashSet<String> {
+    friends.iter().filter(|f| f.state == "pending" && f.requester != me).map(|f| f.id.clone())
+        .chain(requests.iter().filter(|r| r.owner == me && r.state == "pending").map(|r| r.id.clone())).collect()
+}
+/// Alerts for requests this account has not been told about yet. Friend requests that were already
+/// waiting when the app started are not announced again, because they carry no time.
+fn new_alerts(me: &str, friends: &[Friend], requests: &[Incoming], seen: &mut Seen) -> Vec<crate::alerts::Alert> {
+    let mut out = vec![];
+    for f in friends.iter().filter(|f| f.state == "pending" && f.requester != me) {
+        if seen.friends.insert(f.id.clone()) && seen.primed {
+            seen.shown.insert(f.id.clone());
+            out.push(crate::alerts::Alert {
+                title: "Friend request".into(),
+                body: format!("@{} wants to be your friend", f.handle),
+                id: f.id.clone(),
+                yes: Answer::AcceptFriend,
+                no: Answer::DeclineFriend,
+            });
+        }
+    }
+    seen.primed = true;
+    for r in requests.iter().filter(|r| r.owner == me && r.state == "pending") {
+        if seen.requests.insert(r.id.clone()) {
+            seen.shown.insert(r.id.clone());
+            out.push(crate::alerts::Alert {
+                title: "Connection request".into(),
+                body: format!("@{} wants to use {}", r.guest_handle, r.computer_name.as_deref().unwrap_or("your computer")),
+                id: r.id.clone(),
+                yes: Answer::AllowConnection,
+                no: Answer::DenyConnection,
+            });
+        }
+    }
+    out
+}
+/// One notice per friend who started using one of this account's computers, whether they were let
+/// in at any time or approved. Sessions already running when the app started are not announced.
+fn new_connections(me: &str, requests: &[Incoming], seen: &mut Seen) -> Vec<String> {
+    let mut out = vec![];
+    for r in requests.iter().filter(|r| r.owner == me && r.state == "claimed") {
+        // Thumbnail sessions come again after every reconnect and use nothing.
+        if seen.connected.insert(r.id.clone()) && seen.connected_primed && r.preview == 0 {
+            out.push(format!("@{} is using {}.", r.guest_handle, r.computer_name.as_deref().unwrap_or("your computer")));
+        }
+    }
+    seen.connected_primed = true;
+    out
+}
+/// Runs when a toast button starts this program with a signed link. It answers and exits.
+pub fn answer_link(uri: &str) -> Result<String, String> {
+    // This process skips the window's start-up, so TLS needs its provider here or the first request aborts.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let key = crate::alerts::key().ok_or("Secure storage is unavailable")?;
+    let (answer, id) = crate::alerts::verify(&key, uri).ok_or("This link is not valid")?;
+    let token = vault::load(CREDENTIAL)?.ok_or("Sign in to Secpar first")?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Could not start networking")?;
+    runtime.block_on(async {
+        let client = Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).build()
+            .map_err(|_| "Could not start secure account networking".to_string())?;
+        let api = Api { client, token: Some(token), base: ORIGIN.into() };
+        api.answer(answer, &id).await.map_err(|(_, note)| note)?;
+        crate::alerts::signal_answered();
+        Ok(match answer { Answer::AllowConnection => "Allowed", Answer::DenyConnection => "Denied", Answer::AcceptFriend => "Friend added", Answer::DeclineFriend => "Declined" }.into())
+    })
 }
 pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiver<Event>) {
     let (tx, mut rx) = mpsc::channel(16);
+    let tx_alerts = tx.clone();
+    let tx_changes = tx.clone();
     let (events, output) = mpsc::channel(32);
     std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -831,31 +2007,174 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                 }
             }
             let token=match vault::load(CREDENTIAL) { Ok(t)=>t,Err(note)=>{let _=events.send(Event::Message(note)).await;None} };
+            if token.is_none() { let _=events.send(Event::NothingToRestore).await; ctx.request_repaint(); }
             let client=match Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).connect_timeout(Duration::from_secs(8)).build() { Ok(c)=>c,Err(_)=>{let _=events.send(Event::SignedOut("Could not start secure account networking".into())).await;ctx.request_repaint();return} };
-            let _=events.send(Event::Host(local_host::state().await)).await;
+            // The local service may be slow to answer. Nothing else waits for it.
+            { let host_events=events.clone(); let host_ctx=ctx.clone(); tokio::spawn(async move { let _=host_events.send(Event::Host(local_host::state().await)).await; host_ctx.request_repaint(); }); }
             ctx.request_repaint();
-            let mut api=Api{client,token,base:ORIGIN.into()}; let mut pending: Option<Pending>=None;
+            let mut api=Api{client,token,base:ORIGIN.into()};
             let mut pending_pair: Option<PendingPair> = None;
+            let mut pending_guest: Option<PendingGuest> = None;
+            let mut friend_tasks = crate::friend_previews::Tasks::default();
+            let mut next_friend_computers = Instant::now();
+            let mut was_focused = true;
+            let mut live: Option<(String, tokio::task::JoinHandle<()>)> = None;
             let mut signed_owner: Option<String> = None;
             let mut suppressed_owner = vault::load("host-auto-link-disabled").ok().flatten();
             let mut next_owned = Instant::now();
+            let mut next_alerts = Instant::now();
+            let mut pending_requests = false;
+            let mut seen = Seen::default();
+            let mut known: Vec<OwnedComputer> = vec![];
+            let mut local_id: Option<String> = None;
+            let storage_logged: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+            // The first sync says which computer is this one. Until then nothing is paired by itself.
+            let mut synced = false;
+            let mut sync_fut: Background<SyncOut> = None;
+            let mut auto_fut: Background<AutoOut> = None;
+            let mut auto_for: Option<String> = None;
+            let mut want_after_auto: Option<String> = None;
+            let mut auto_tried: HashMap<String, Instant> = HashMap::new();
+            // When the saved sign-in could not be checked at startup, the next attempt.
+            let mut retry_sign_in: Option<Instant> = None;
+            // The signed-in account, and the last account and computer list written to disk.
+            let mut me: Option<User> = None;
+            let mut known_saved = String::new();
             if api.token.is_some() {
-                match api.snapshot().await {
-                    Ok((user,friends,blocked))=>{signed_owner=Some(user.id.clone());next_owned=Instant::now();let _=events.send(Event::SignedIn{user,friends,blocked,note:String::new()}).await;}
+                // The profile and the computer list are independent: one round trip, not two.
+                let started = Instant::now();
+                // Friends' computers come in the same round trip, so they show with the owner's own.
+                let (snapshot, computers, shared) = tokio::join!(api.snapshot(), api.computers(), api.friend_computers());
+                connlog::note("account", "account_fetch", "startup", ms(started));
+                match snapshot {
+                    Ok((user,friends,blocked))=>{
+                        signed_owner=Some(user.id.clone());next_owned=Instant::now();me=Some(user.clone());
+                        if let Ok(list)=computers { known=list.clone(); let _=events.send(Event::Owned(list)).await; }
+                        let _=events.send(Event::SignedIn{user,friends,blocked,note:String::new()}).await;
+                        if let Ok(list)=shared { friend_tasks.sync(&api,&list,&events,&ctx); let _=events.send(Event::FriendComputers(list)).await; next_friend_computers=Instant::now()+Duration::from_secs(4); }
+                    }
                     Err((status,note))=>{
-                        if status==StatusCode::UNAUTHORIZED {api.token=None;let _=vault::forget(CREDENTIAL);}
-                        let _=events.send(Event::SignedOut(note)).await;
+                        if status==StatusCode::UNAUTHORIZED {api.token=None;let _=vault::forget(CREDENTIAL);forget_known();let _=events.send(Event::SignedOut(note)).await;}
+                        else {
+                            // Busy or unreachable (429, 5xx, offline): the saved sign-in stays and is tried again,
+                            // and the computers last heard of stay in reach on this network meanwhile.
+                            retry_sign_in=Some(Instant::now()+Duration::from_secs(30));
+                            match load_known() {
+                                Some(last)=>{
+                                    signed_owner=Some(last.user.id.clone());me=Some(last.user.clone());next_owned=Instant::now()+Duration::from_secs(120);
+                                    known=last.computers.clone();
+                                    let _=events.send(Event::Owned(last.computers)).await;
+                                    let _=events.send(Event::SignedIn{user:last.user,friends:Vec::new(),blocked:Vec::new(),note:UNREACHABLE.into()}).await;
+                                }
+                                None=>{let _=events.send(Event::SignedOut(note)).await;}
+                            }
+                        }
                     }
                 }
                 ctx.request_repaint();
             }
-            let mut timer=tokio::time::interval(Duration::from_secs(1));
             loop {
-                let command=tokio::select! { command=rx.recv()=>{let Some(command)=command else {break};Some(command)}, _=timer.tick()=>None };
+                if let Some(user)=&me { save_known(user,&known,&mut known_saved); }
+                if retry_sign_in.is_some_and(|at|Instant::now()>=at) {
+                    retry_sign_in=None;
+                    if api.token.is_some() {
+                        let (snapshot, computers, shared) = tokio::join!(api.snapshot(), api.computers(), api.friend_computers());
+                        match snapshot {
+                            Ok((user,friends,blocked))=>{
+                                signed_owner=Some(user.id.clone());next_owned=Instant::now();me=Some(user.clone());
+                                if let Ok(list)=computers { known=list.clone(); let _=events.send(Event::Owned(list)).await; }
+                                let _=events.send(Event::SignedIn{user,friends,blocked,note:String::new()}).await;
+                                if let Ok(list)=shared { friend_tasks.sync(&api,&list,&events,&ctx); let _=events.send(Event::FriendComputers(list)).await; next_friend_computers=Instant::now()+Duration::from_secs(4); }
+                                ctx.request_repaint();
+                            }
+                            Err((StatusCode::UNAUTHORIZED,note))=>{api.token=None;signed_owner=None;me=None;let _=vault::forget(CREDENTIAL);forget_known();let _=events.send(Event::SignedOut(note)).await;}
+                            Err(_)=>retry_sign_in=Some(Instant::now()+Duration::from_secs(60)),
+                        }
+                    }
+                }
+                // While a pairing is under way the loop looks at it often. Otherwise once a second is plenty.
+                let tick = if pending_pair.is_some() || auto_fut.is_some() { Duration::from_millis(150) } else { Duration::from_secs(1) };
+                let Some(wake) = next_wake(&mut rx, tick, &mut sync_fut, &mut auto_fut).await else { break };
+                let mut command=None;
+                match wake {
+                    Wake::Command(c)=>command=Some(c),
+                    Wake::Tick=>{}
+                    Wake::Sync(out)=>{
+                        sync_fut=None;
+                        if api.token.is_some() {
+                            synced=true;
+                            if let Ok(state)=&out.host { local_id=state.computer.clone(); }
+                            let _ = events.send(Event::Host(out.host)).await;
+                            match out.computers {
+                                Ok(list)=>{ known=list.clone(); let _ = events.send(Event::Owned(list)).await; }
+                                Err((StatusCode::UNAUTHORIZED,note))=>{
+                                    let _=events.send(Event::SignedOut(note)).await;
+                                    api.token=None; signed_owner=None; pending_pair=None; let _=vault::forget(CREDENTIAL);
+                                }
+                                Err((_,note))=>{ let _ = events.send(Event::Message(note)).await; }
+                            }
+                            ctx.request_repaint();
+                        }
+                    }
+                    Wake::Auto(out)=>{
+                        auto_fut=None; auto_for=None;
+                        let wanted=want_after_auto.take().filter(|id| *id==out.id);
+                        match (out.result, signed_owner.clone()) {
+                            (Ok(computer), Some(owner))=>{
+                                if let Ok(key)=owned_key(&owner,&out.id) {
+                                    match serde_json::to_string(&computer).map_err(|_|"Could not remember this computer".to_string()).and_then(|v| vault::save(&key,&v)) {
+                                        Ok(())=>{}, Err(note)=>{ let _=events.send(Event::StorageNote(note)).await; }
+                                    }
+                                }
+                                if wanted.is_some() { let _=events.send(Event::OwnedConnection(OwnedConnection::Cached{owner,id:out.id,computer})).await; }
+                            }
+                            (Err(note),_)=>{ if wanted.is_some() { let _=events.send(Event::Message(note)).await; } }
+                            (Ok(_),None)=>{}
+                        }
+                        let _=events.send(Event::Busy(false)).await;
+                        ctx.request_repaint();
+                    }
+                }
+                if let Some(Command::Search(query))=&command {
+                    if api.token.is_some() { let _=events.send(Event::Directory(api.search(query).await.map_err(|(_,note)|note))).await; ctx.request_repaint(); }
+                    continue;
+                }
+                if matches!(command,Some(Command::RequestGuest{..})|Some(Command::CancelGuest)) {
+                    pending_guest=None;
+                    if let Some(Command::RequestGuest{computer,permissions})=command {
+                        let refused=match api.request_access(&computer.id,&permissions).await {
+                            Ok((id,state,expires_in,kept))=>{
+                                let mut p=PendingGuest{id,computer,permissions:kept,expires:Instant::now()+Duration::from_secs(expires_in.clamp(1,600)),next:Instant::now()+Duration::from_secs(2),approved:false};
+                                if state=="approved" {
+                                    p.approved=true;
+                                    match api.claim(&p.id,&p.computer,p.permissions.clone()).await {
+                                        Ok(grant)=>{let _=events.send(Event::Guest(Guest::Grant(grant))).await;None},
+                                        Err(e)=>Some(e),
+                                    }
+                                } else {
+                                    let _=events.send(Event::Guest(Guest::Waiting(p.computer.owner_handle.clone()))).await;
+                                    pending_guest=Some(p);
+                                    None
+                                }
+                            }
+                            Err(e)=>Some(e),
+                        };
+                        if let Some((status,note))=refused {
+                            if status==StatusCode::UNAUTHORIZED {api.token=None;signed_owner=None;let _=vault::forget(CREDENTIAL);let _=events.send(Event::SignedOut(note)).await;}
+                            else {let _=events.send(Event::Guest(Guest::Refused(note))).await;}
+                        }
+                    }
+                    ctx.request_repaint();
+                    continue;
+                }
+                if matches!(command,Some(Command::Changed)) { command=None; next_friend_computers=Instant::now(); next_alerts=Instant::now(); }
+                // A notification button answered in its own process: show the result here at once.
+                if crate::alerts::take_answered() { next_alerts=Instant::now(); }
                 if let Some(command)=command {
                     let _=events.send(Event::Busy(true)).await;
                     let skip_refresh=matches!(&command,Command::Remember(_)|Command::ForgetComputer|Command::HostRefresh|Command::LinkHost|Command::UnlinkHost|Command::ConnectOwned(_)|Command::RememberOwned{..});
                     let result: Result<String,(StatusCode,String)>= match command {
+                        Command::Changed=>Ok(String::new()),
                         Command::HostRefresh=>{let _=events.send(Event::Host(local_host::state().await)).await;let _=events.send(Event::Message(String::new())).await;Ok(String::new())},
                         Command::LinkHost=>match api.link_host().await {
                             Ok(state)=>{suppressed_owner=None;let _=vault::forget("host-auto-link-disabled");let _=events.send(Event::Host(Ok(state))).await;let _=events.send(Event::Message("Host linked. Friend access remains off.".into())).await;Ok(String::new())},
@@ -867,37 +2186,33 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                                 Err(e)=>Err((StatusCode::BAD_GATEWAY,e))
                             }
                         },
-                        Command::SignIn=>{
-                            pending=None;
-                            api.token=None;
-                            let _=vault::forget(CREDENTIAL);
-                            match api.call(Method::POST,"/auth/device",Some(json!({"name":"Secpar Desktop"}))).await {
-                                Ok(data)=>match serde_json::from_value::<Device>(data) {
-                                    Ok(device)=>{
-                                        // The approval destination is pinned, including path. Never open a server-supplied arbitrary URL.
-                                        let expected=format!("{ORIGIN}/activate?code={}",device.user_code);
-                                        if device.verification_uri_complete!=expected || device.user_code.len()!=8 || !device.user_code.bytes().all(|c|c.is_ascii_uppercase()||c.is_ascii_digit()) {
-                                            Err((StatusCode::BAD_GATEWAY,"Invalid device approval response".into()))
-                                        } else {
-                                            let interval=Duration::from_secs(device.interval.clamp(5,60));
-                                            pending=Some(Pending{secret:device.device_code,expires:Instant::now()+Duration::from_secs(device.expires_in.min(600)),next:Instant::now()+interval,interval});
-                                            let _=events.send(Event::Waiting{code:device.user_code,url:expected.clone()}).await;
-                                            let _=open::that(&expected);
-                                            Ok(String::new())
+                        Command::Auth(request)=>{
+                            let route=request.route();
+                            match api.call(Method::POST,&format!("/v1/app/{route}"),Some(request.body())).await {
+                                Ok(data) if route=="sign-in"=>{
+                                    let token=data["token"].as_str().unwrap_or("");
+                                    if token.len()!=64 || !token.bytes().all(|b|b.is_ascii_hexdigit()) {
+                                        let _=events.send(Event::Auth{route,result:Err("The account service sent an invalid session.".into())}).await;
+                                    } else {
+                                        let note=vault::save(CREDENTIAL,token).err().unwrap_or_default();api.token=Some(token.into());
+                                        match api.snapshot().await {
+                                            Ok((user,friends,blocked))=>{signed_owner=Some(user.id.clone());next_owned=Instant::now();me=Some(user.clone());let _=events.send(Event::SignedIn{user,friends,blocked,note}).await;},
+                                            Err((status,note))=>{if status==StatusCode::UNAUTHORIZED{api.token=None;let _=vault::forget(CREDENTIAL);}let _=events.send(Event::Auth{route,result:Err(note)}).await;}
                                         }
-                                    },Err(_)=>Err((StatusCode::BAD_GATEWAY,"Invalid sign-in response".into()))
-                                },Err(e)=>Err(e)
+                                    }
+                                }
+                                Ok(_)=>{let _=events.send(Event::Auth{route,result:Ok(())}).await;}
+                                Err((_,note))=>{let _=events.send(Event::Auth{route,result:Err(note)}).await;}
                             }
+                            Ok(String::new())
                         }
-                        Command::Cancel=>{pending=None;let _=events.send(Event::SignedOut(String::new())).await;Ok(String::new())}
                         Command::SignOut=>{
-                            pending=None;
                             pending_pair=None;
                             signed_owner=None;
                             // Revoke remotely first. Offline logout still forgets locally and reports the limit.
                             let revoked=if api.token.is_some(){api.call(Method::POST,"/auth/logout",None).await.is_ok()}else{true};
                             api.token=None;
-                            let note=match vault::forget(CREDENTIAL){Err(note)=>note,Ok(()) if !revoked=>"Signed out here. Could not revoke the remote session while offline.".into(),_=>String::new()};
+                            forget_known();me=None;known.clear();known_saved.clear();let note=match vault::forget(CREDENTIAL){Err(note)=>note,Ok(()) if !revoked=>"Signed out here. Could not revoke the remote session while offline.".into(),_=>String::new()};
                             let _=events.send(Event::SignedOut(note)).await;Ok(String::new())
                         }
                         Command::Remember(computer)=>{
@@ -914,47 +2229,40 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                                 }
                             }
                         }
-                        Command::ConnectOwned(id)=>{
-                            if let Some(old)=pending_pair.take() { let _=api.call(Method::DELETE,&format!("/v1/owner-pairings/{}",old.id),None).await; }
-                            if let Some(owner)=signed_owner.clone().filter(|_| api.token.is_some()) {
-                                match api.computers().await {
-                                    Ok(computers)=>match computers.into_iter().find(|c| c.id==id && c.linked==1) {
-                                        Some(computer)=>{
-                                            let fp=computer.certificate_fp.as_deref().and_then(|fp| secpar_client::pairing::fingerprint(fp).ok());
-                                            if let Some(fingerprint)=fp {
-                                                let saved=owned_key(&owner,&id).ok().and_then(|key| vault::load(&key).ok().flatten()).and_then(|value|serde_json::from_str::<Computer>(&value).ok()).filter(|saved|saved.fingerprint==fingerprint);
-                                                if let Some(computer)=saved {
-                                                    pending_pair=None;
-                                                    let _=events.send(Event::OwnedConnection(OwnedConnection::Cached{owner,computer})).await;
-                                                    Ok(String::new())
-                                                } else {
-                                                    match api.call(Method::POST,"/v1/owner-pairings",Some(json!({"computer":id,"device":crate::device_name()}))).await {
-                                                        Ok(value)=>{
-                                                            if let Some(request)=value["id"].as_str().filter(|id|path_id(id).is_ok()) {
-                                                                pending_pair=Some(PendingPair{id:request.into(),owner,computer:id,fingerprint,expires:Instant::now()+Duration::from_secs(120),next:Instant::now()+Duration::from_secs(2)});
-                                                                let _=events.send(Event::Message(format!("Waiting for {}…",computer.name))).await;
-                                                                Ok(String::new())
-                                                            }else{Err((StatusCode::BAD_GATEWAY,"Invalid pairing response".into()))}
-                                                        }
-                                                        Err(e)=>Err(e)
-                                                    }
-                                                }
-                                            }else{Err((StatusCode::BAD_GATEWAY,"This computer has no verified host identity".into()))}
-                                        }
-                                        None=>Err((StatusCode::NOT_FOUND,"This computer is no longer linked to your account".into()))
-                                    }
-                                    Err(e)=>Err(e)
-                                }
-                            }else{Err((StatusCode::UNAUTHORIZED,"Sign in to connect to your computers".into()))}
+                        Command::ForgetOwned{owner,id}=>{
+                            if signed_owner.as_deref()==Some(&owner) { if let Ok(key)=owned_key(&owner,&id) { let _=vault::forget(&key); } }
+                            Ok(String::new())
                         }
-                        Command::Refresh=>Ok(String::new()),
+                        Command::ConnectOwned(id)=>{
+                            // Withdrawing an old request is not on the way to the new connection.
+                            if let Some(old)=pending_pair.take() { let api=api.clone(); tokio::spawn(async move { let _=api.call(Method::DELETE,&format!("/v1/owner-pairings/{}",old.id),None).await; }); }
+                            match signed_owner.clone().filter(|_| api.token.is_some()) {
+                                Some(_) if auto_for.as_deref()==Some(id.as_str())=>{
+                                    // The computer is being paired in the background already: wait for that.
+                                    want_after_auto=Some(id.clone());
+                                    let name=known.iter().find(|c| c.id==id).map(|c| c.name.clone()).unwrap_or_default();
+                                    let _=events.send(Event::Message(pairing_with(&name))).await;
+                                    Ok(String::new())
+                                }
+                                Some(owner)=>connect_owned(&api,&owner,&id,&known,&saved_owned,&mut pending_pair,&events).await,
+                                None=>Err((StatusCode::UNAUTHORIZED,"Sign in to connect to your computers".into())),
+                            }
+                        }
+                        Command::Refresh=>{next_friend_computers=Instant::now();Ok(String::new())},
+                        Command::RequestGuest{..}|Command::CancelGuest=>Ok(String::new()),
+                        Command::Search(_)=>Ok(String::new()),
+                        Command::SetVisible(visible)=>api.call(Method::PUT,"/v1/me/visibility",Some(json!({"visible":visible}))).await.map(|_| String::new()),
+                        Command::Answer(answer,id)=>api.answer(answer,&id).await.map(|_| {
+                            // Its notification closes and every list catches up now, not at the next poll.
+                            crate::alerts::clear(&id); seen.shown.remove(&id); next_alerts=Instant::now();
+                            match answer {
+                            Answer::AllowConnection=>"Request allowed".into(),Answer::DenyConnection=>"Request denied".into(),
+                            Answer::AcceptFriend=>"Friend added".into(),Answer::DeclineFriend=>String::new(),
+                        }}),
                         Command::Action(action)=>{
-                            let (method,id,suffix)=match &action {
-                                Action::Invite(id)=>(Method::PUT,id,""),Action::Accept(id)=>(Method::POST,id,"/accept"),Action::Remove(id)=>(Method::DELETE,id,""),Action::Block(id)=>(Method::PUT,id,""),Action::Unblock(id)=>(Method::DELETE,id,"")
-                            };
-                            match path_id(id) {
+                            match action_request(&action) {
                                 Err(note)=>Err((StatusCode::BAD_REQUEST,note)),
-                                Ok(id)=>{let collection=if matches!(action,Action::Block(_)|Action::Unblock(_)){"blocks"}else{"friends"};api.call(method,&format!("/v1/{collection}/{id}{suffix}"),None).await.map(|_| if matches!(action,Action::Invite(_)){"Friend request sent".into()}else{String::new()})}
+                                Ok((method,path))=>api.call(method,&path,action_body(&action)).await.map(|_| if matches!(action,Action::Invite(_)){"Friend request sent".into()}else{String::new()})
                             }
                         }
                     };
@@ -964,44 +2272,122 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                             else {let _=events.send(Event::Message(note)).await;}
                         }
                         Ok(note) if api.token.is_some()&&!skip_refresh=>match api.snapshot().await {
-                            Ok((user,friends,blocked))=>{signed_owner=Some(user.id.clone());next_owned=Instant::now();let _=events.send(Event::SignedIn{user,friends,blocked,note}).await;}
+                            Ok((user,friends,blocked))=>{signed_owner=Some(user.id.clone());next_owned=Instant::now();me=Some(user.clone());let _=events.send(Event::SignedIn{user,friends,blocked,note}).await;}
                             Err((status,note))=>{if status==StatusCode::UNAUTHORIZED{api.token=None;let _=vault::forget(CREDENTIAL);let _=events.send(Event::SignedOut(note)).await;}else{let _=events.send(Event::Message(note)).await;}}
                         },_=>{}
                     }
                     let _=events.send(Event::Busy(false)).await;ctx.request_repaint();
                 }
-                if pending.as_ref().is_some_and(|p| Instant::now()>=p.next) {
-                    let p=pending.as_mut().unwrap();
-                    if Instant::now()>=p.expires {pending=None;let _=events.send(Event::SignedOut("Sign-in expired. Try again.".into())).await;ctx.request_repaint();continue;}
-                    p.next=Instant::now()+p.interval;
-                    match api.call(Method::POST,"/auth/device/token",Some(json!({"device_code":p.secret}))).await {
-                        Ok(data)=>{
-                            let token=data["access_token"].as_str().unwrap_or("");
-                            if token.len()!=64 || !token.bytes().all(|b|b.is_ascii_hexdigit()) {pending=None;let _=events.send(Event::SignedOut("Invalid account session".into())).await;}
-                            else {
-                                let note=vault::save(CREDENTIAL,token).err().unwrap_or_default();api.token=Some(token.into());pending=None;
-                                match api.snapshot().await {Ok((user,friends,blocked))=>{signed_owner=Some(user.id.clone());next_owned=Instant::now();let _=events.send(Event::SignedIn{user,friends,blocked,note}).await;},Err((status,note))=>{if status==StatusCode::UNAUTHORIZED{api.token=None;let _=vault::forget(CREDENTIAL);}let _=events.send(Event::SignedOut(note)).await;}}
-                            }
-                        }
-                        Err((_,code)) if code=="authorization_pending"=>{},
-                        Err((_,code)) if code=="slow_down"=>{p.interval+=Duration::from_secs(5);p.next=Instant::now()+p.interval;},
-                        Err((status,note)) if status.is_server_error()=>{let _=events.send(Event::Message(note)).await;},
-                        Err((_,note))=>{pending=None;let _=events.send(Event::SignedOut(note)).await;}
+                if api.token.is_none() { friend_tasks.stop(); pending_pair=None; pending_guest=None; signed_owner=None; next_friend_computers=Instant::now(); sync_fut=None; auto_fut=None; auto_for=None; want_after_auto=None; known.clear(); local_id=None; synced=false; }
+                // The live channel follows the signed-in session.
+                match (api.token.clone().filter(|_| signed_owner.is_some()), &live) {
+                    (Some(token), Some((current, _))) if *current == token => {}
+                    (Some(token), _) => {
+                        if let Some((_, task)) = live.take() { task.abort(); crate::account_events::LIVE.store(false, std::sync::atomic::Ordering::Relaxed); }
+                        live = Some((token.clone(), tokio::spawn(crate::account_events::run(token, tx_changes.clone()))));
+                    }
+                    (None, Some(_)) => { if let Some((_, task)) = live.take() { task.abort(); crate::account_events::LIVE.store(false, std::sync::atomic::Ordering::Relaxed); } }
+                    (None, None) => {}
+                }
+                // Changes arrive on the live channel. Polling is only the fallback: every ten minutes
+                // while the channel is up; otherwise every minute in front, at once on looking at it
+                // again, and every five minutes behind other windows.
+                let channel=crate::account_events::is_live();
+                let focused=ctx.input(|i| i.viewport().focused.unwrap_or(true) && !i.viewport().minimized.unwrap_or(false));
+                if focused && !was_focused { next_friend_computers=Instant::now(); }
+                was_focused=focused;
+                if signed_owner.is_some() && api.token.is_some() && Instant::now()>=next_friend_computers {
+                    next_friend_computers=Instant::now()+Duration::from_secs(if channel {600} else if focused {60} else {300});
+                    let (shared,own)=tokio::join!(api.friend_computers(),api.computers());
+                    if let Ok(list)=own { known=list.clone(); let _=events.send(Event::Owned(list)).await; }
+                    match shared {
+                        Ok(list)=>{friend_tasks.sync(&api,&list,&events,&ctx);let _=events.send(Event::FriendComputers(list)).await;}
+                        Err((StatusCode::UNAUTHORIZED,note))=>{api.token=None;signed_owner=None;pending_pair=None;pending_guest=None;let _=vault::forget(CREDENTIAL);let _=events.send(Event::SignedOut(note)).await;}
+                        Err(_)=>{}
                     }
                     ctx.request_repaint();
                 }
-                if api.token.is_none() { pending_pair=None; signed_owner=None; }
-                if let Some(owner)=signed_owner.as_deref().filter(|_| api.token.is_some() && Instant::now()>=next_owned) {
-                    next_owned=Instant::now()+Duration::from_secs(30);
-                    if !synchronize_owned(&api,owner,suppressed_owner.as_deref()!=Some(owner),&events).await { api.token=None; signed_owner=None; pending_pair=None;let _=vault::forget(CREDENTIAL); }
+                if pending_guest.as_ref().is_some_and(|p|Instant::now()>=p.next) {
+                    let mut p=pending_guest.take().unwrap();
+                    p.next=Instant::now()+Duration::from_secs(2);
+                    let owner=p.computer.owner_handle.clone();
+                    if Instant::now()>=p.expires {
+                        let _=events.send(Event::Guest(Guest::Refused(format!("@{owner} did not answer.")))).await;
+                    } else {
+                        match api.request_state(&p.id).await {
+                            Ok((state,_)) if state=="pending"=>{pending_guest=Some(p);},
+                            Ok((state,approved)) if state=="approved"=>{
+                                p.approved=true;
+                                if let Some(list)=approved {p.permissions=list;}
+                                match api.claim(&p.id,&p.computer,p.permissions.clone()).await {
+                                    Ok(grant)=>{let _=events.send(Event::Guest(Guest::Grant(grant))).await;},
+                                    Err((status,_)) if status.is_server_error() && status!=StatusCode::BAD_GATEWAY =>{pending_guest=Some(p);},
+                                    Err((_,note))=>{let _=events.send(Event::Guest(Guest::Refused(note))).await;},
+                                }
+                            }
+                            Ok((state,_))=>{let _=events.send(Event::Guest(Guest::Refused(guest_refusal(&state,&owner,p.approved)))).await;},
+                            Err((status,_)) if status.is_server_error()=>{pending_guest=Some(p);},
+                            Err((StatusCode::UNAUTHORIZED,note))=>{api.token=None;signed_owner=None;pending_pair=None;let _=vault::forget(CREDENTIAL);let _=events.send(Event::SignedOut(note)).await;},
+                            Err((_,note))=>{let _=events.send(Event::Guest(Guest::Refused(note))).await;},
+                        }
+                    }
                     ctx.request_repaint();
                 }
+                if sync_fut.is_none() {
+                    if let Some(owner)=signed_owner.clone().filter(|_| api.token.is_some() && Instant::now()>=next_owned) {
+                        next_owned=Instant::now()+Duration::from_secs(if channel {600} else {120});
+                        let enroll=suppressed_owner.as_deref()!=Some(owner.as_str());
+                        sync_fut=Some(Box::pin(synchronize_owned(api.clone(),owner,enroll)));
+                    }
+                }
+                // Computers of the account that this device has no credential for are paired in the
+                // background, so opening one later needs no pairing.
+                if synced && auto_fut.is_none() && pending_pair.is_none() {
+                    if let Some(owner)=signed_owner.as_deref().filter(|_| api.token.is_some()) {
+                        // A store that cannot be read counts as holding the credential: nothing is
+                        // paired by itself until it can be read again.
+                        let saved=|id:&str| match read_owned(owner,id) {
+                            Ok(found)=>found.map(|c| c.fingerprint),
+                            Err(())=>{
+                                if storage_logged.borrow_mut().insert(id.to_string()) { connlog::note(id,"credential","storage unavailable, automatic pairing held",0); }
+                                known.iter().find(|c| c.id==id).and_then(fingerprint_of)
+                            }
+                        };
+                        if let Some(next)=plan_auto_pair(&known,local_id.as_deref(),&saved,&auto_tried,Instant::now()).cloned() {
+                            if let Some(fingerprint)=fingerprint_of(&next) {
+                                auto_tried.insert(next.id.clone(),Instant::now());
+                                auto_for=Some(next.id.clone());
+                                auto_fut=Some(Box::pin(auto_pair(api.clone(),next.id,fingerprint,AUTO_PAIR_LIMIT)));
+                            }
+                        }
+                    }
+                }
+                if let Some(me)=signed_owner.clone().filter(|_| api.token.is_some() && Instant::now()>=next_alerts) {
+                    // While someone is waiting for an answer, look again soon, so a request answered
+                    // from the notification leaves this window quickly too.
+                    next_alerts=Instant::now()+Duration::from_secs(if channel {600} else if pending_requests {5} else {60});
+                    match api.live().await {
+                        Ok((friends,requests))=>{
+                            pending_requests=requests.iter().any(|r| r.owner==me && r.state=="pending");
+                            for alert in new_alerts(&me,&friends,&requests,&mut seen) { crate::alerts::show(alert,tx_alerts.clone()); }
+                            // Answered here, in a notification or on another device: its notification goes too.
+                            let waiting=waiting_ids(&me,&friends,&requests);
+                            seen.shown.retain(|id| { let keep=waiting.contains(id); if !keep { crate::alerts::clear(id); } keep });
+                            for note in new_connections(&me,&requests,&mut seen) { crate::alerts::info("Friend connected",&note); }
+                            let _=events.send(Event::Live{friends,requests}).await;
+                        }
+                        Err((StatusCode::UNAUTHORIZED,note))=>{api.token=None;signed_owner=None;pending_pair=None;let _=vault::forget(CREDENTIAL);let _=events.send(Event::SignedOut(note)).await;}
+                        Err(_)=>{}
+                    }
+                    ctx.request_repaint();
+                }
+                if api.token.is_none() { seen=Seen::default(); }
                 if pending_pair.as_ref().is_some_and(|p|Instant::now()>=p.next) {
                     let p=pending_pair.as_mut().unwrap();
                     if Instant::now()>=p.expires {
                         pending_pair=None;let _=events.send(Event::Message("Computer did not respond. Check that Secpar is open there.".into())).await;
                     } else {
-                        p.next=Instant::now()+Duration::from_secs(2);
+                        p.next=Instant::now()+pair_poll_delay(p.since.elapsed());
                         match api.call(Method::GET,&format!("/v1/owner-pairings/{}",p.id),None).await {
                             Ok(value) if value["state"]=="pending"=>{},
                             Ok(value)=>{
@@ -1022,6 +2408,10 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
     });
     (tx, output)
 }
+
+#[cfg(test)]
+#[path = "connect_speed_tests.rs"]
+mod speed_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1053,11 +2443,216 @@ mod tests {
         assert!(owned_key(alice,"../../paired-computer").is_err());
     }
     #[test]
-    fn friend_codes_cannot_inject_account_paths() {
+    fn account_ids_cannot_inject_account_paths() {
         assert!(path_id("d0d12c4d-13f1-4fbc-b113-a89d901ac34b").is_ok());
         for code in ["../me", "abcd/../../blocks", "", "a".repeat(36).as_str()] {
             assert!(path_id(code).is_err());
         }
+    }
+    #[test]
+    fn usernames_are_cleaned_before_they_reach_a_path() {
+        assert_eq!(clean_username("  @River_2\n").unwrap(), "river_2");
+        assert_eq!(clean_username("RIVER").unwrap(), "river");
+        assert_eq!(clean_username(&"A".repeat(30)).unwrap(), "a".repeat(30));
+        for bad in ["", "  ", "@", "@@river", "ab", "ri ver", "ri-ver", "../me", "river/accept", "river?x=1",
+            "river#x", "%2e%2e", "river%2f", "r\u{131}ver", "\u{ff52}iver", "river\u{0}", &"a".repeat(31),
+            "d0d12c4d-13f1-4fbc-b113-a89d901ac34b"] {
+            assert!(clean_username(bad).is_err(), "{bad:?}");
+        }
+    }
+    #[test]
+    fn friend_actions_build_fixed_paths() {
+        let id = "d0d12c4d-13f1-4fbc-b113-a89d901ac34b";
+        let line = |a: Action| action_request(&a).map(|(m, p)| format!("{m} {p}"));
+        assert_eq!(line(Action::Invite(" @Bob_Smith ".into())).unwrap(), "PUT /v1/friends/by-username/bob_smith");
+        assert_eq!(line(Action::Accept(id.into())).unwrap(), format!("POST /v1/friends/{id}/accept"));
+        assert_eq!(line(Action::Remove(id.into())).unwrap(), format!("DELETE /v1/friends/{id}"));
+        assert_eq!(line(Action::Block(id.into())).unwrap(), format!("PUT /v1/blocks/{id}"));
+        assert_eq!(line(Action::Unblock(id.into())).unwrap(), format!("DELETE /v1/blocks/{id}"));
+        // A username is not an account id and an id is not a username.
+        assert!(line(Action::Accept("river".into())).is_err());
+        assert!(line(Action::Block("river".into())).is_err());
+        assert!(line(Action::Invite(id.into())).is_err());
+        assert!(line(Action::Invite("../me".into())).is_err());
+        assert!(line(Action::Remove("../me".into())).is_err());
+    }
+    #[test]
+    fn friend_settings_use_a_fixed_path_and_body() {
+        let id = "d0d12c4d-13f1-4fbc-b113-a89d901ac34b";
+        let action = Action::Setting { id: id.into(), input: Some("full"), connect: None };
+        let (method, path) = action_request(&action).unwrap();
+        assert_eq!((method, path.as_str()), (Method::PUT, format!("/v1/friends/{id}/settings").as_str()));
+        assert_eq!(action_body(&action), Some(json!({"input": "full", "connect": null})));
+        assert!(action_request(&Action::Setting { id: "../me".into(), input: None, connect: Some("ask") }).is_err());
+        assert_eq!(action_body(&Action::Block(id.into())), None);
+    }
+    #[test]
+    fn what_a_friend_may_do_is_shown_in_short_words() {
+        let mut f = friend("a", "accepted", "a");
+        assert_eq!(friend_summary(&f), "Ask first · View only");
+        f.input = "full".into();
+        f.connect = "always".into();
+        assert_eq!(friend_summary(&f), "Any time · Keyboard and mouse");
+        f.keyboard = Some(true);
+        f.mouse = Some(false);
+        assert_eq!(friend_summary(&f), "Any time · Keyboard only");
+        assert_eq!(action_body(&Action::Input { id: "a".into(), keyboard: None, mouse: Some(true), browse: None }), Some(json!({"keyboard": null, "mouse": true})));
+    }
+    #[test]
+    fn old_servers_without_settings_read_as_view_only_and_ask() {
+        let f: Friend = serde_json::from_str(r#"{"id":"a","handle":"b","state":"accepted","requester":"a"}"#).unwrap();
+        assert_eq!((f.input.as_str(), f.connect.as_str()), ("view", "ask"));
+        let u: User = serde_json::from_str(r#"{"id":"a","handle":"b"}"#).unwrap();
+        assert!(!u.visible);
+    }
+    fn friend(id: &str, state: &str, requester: &str) -> Friend {
+        Friend { id: id.into(), handle: id.into(), state: state.into(), requester: requester.into(), input: "view".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None }
+    }
+    #[test]
+    fn a_friend_who_connects_is_announced_once_and_not_on_start() {
+        let mut seen = Seen::default();
+        assert!(new_connections("me", &[incoming("old", "me", "claimed")], &mut seen).is_empty(), "already running at start");
+        let mut using = incoming("new", "me", "claimed");
+        using.requested = "[\"view\",\"keyboard\",\"mouse\"]".into();
+        let got = new_connections("me", &[incoming("old", "me", "claimed"), using.clone(), incoming("pending", "me", "pending"), incoming("theirs", "other", "claimed")], &mut seen);
+        assert_eq!(got, vec!["@bob is using Studio.".to_string()]);
+        assert!(new_connections("me", &[using], &mut seen).is_empty(), "only once");
+        let mut thumbnail = incoming("thumbnail", "me", "claimed");
+        thumbnail.preview = 1;
+        assert!(new_connections("me", &[thumbnail], &mut seen).is_empty(), "a card thumbnail");
+        assert_eq!(new_connections("me", &[incoming("viewer", "me", "claimed")], &mut seen).len(), 1, "a view-only friend is announced");
+    }
+    fn incoming(id: &str, owner: &str, state: &str) -> Incoming {
+        Incoming { id: id.into(), owner: owner.into(), guest_handle: "bob".into(), computer_name: Some("Studio".into()), requested: "[\"view\"]".into(), state: state.into(), preview: 0 }
+    }
+    #[test]
+    fn alerts_fire_once_and_skip_requests_that_were_waiting_at_start() {
+        let mut seen = Seen::default();
+        let waiting = [friend("old", "pending", "old")];
+        assert!(new_alerts("me", &waiting, &[], &mut seen).is_empty());
+        let both = [friend("old", "pending", "old"), friend("new", "pending", "new"), friend("mine", "pending", "me"), friend("pal", "accepted", "pal")];
+        let got = new_alerts("me", &both, &[incoming("r1", "me", "pending"), incoming("r2", "me", "approved"), incoming("r3", "other", "pending")], &mut seen);
+        let titles: Vec<_> = got.iter().map(|a| (a.title.as_str(), a.id.as_str(), a.yes)).collect();
+        assert_eq!(titles, vec![("Friend request", "new", Answer::AcceptFriend), ("Connection request", "r1", Answer::AllowConnection)]);
+        assert_eq!(got[1].body, "@bob wants to use Studio");
+        assert!(new_alerts("me", &both, &[incoming("r1", "me", "pending")], &mut seen).is_empty());
+    }
+    #[test]
+    fn a_connection_request_waiting_at_start_is_announced() {
+        let mut seen = Seen::default();
+        let got = new_alerts("me", &[], &[incoming("r1", "me", "pending")], &mut seen);
+        assert_eq!(got.len(), 1);
+    }
+    fn api_for(base: String) -> Api {
+        Api { base, client: Client::builder().timeout(Duration::from_secs(5)).build().unwrap(), token: Some("d".repeat(64)) }
+    }
+    #[test]
+    fn search_asks_the_directory_with_a_clean_lower_case_name() {
+        let (base, server) = server(vec![
+            ("GET /v1/directory?q=bob_1 ", r#"[{"handle":"Bob_1","name":"x","cursor":"bob_1","relation":"none"}]"#.into()),
+            ("GET /v1/directory ", "[]".into()),
+        ]);
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let api = api_for(base);
+            let found = api.search(" @Bob_1 ").await.unwrap();
+            assert_eq!((found[0].handle.as_str(), found[0].relation.as_str()), ("Bob_1", "none"));
+            // Text that is not a username never reaches the URL.
+            assert!(api.search("a/../b").await.unwrap().is_empty());
+            assert!(api.search("a b").await.unwrap().is_empty());
+            assert!(api.search(&"x".repeat(31)).await.unwrap().is_empty());
+            assert!(api.search("").await.unwrap().is_empty());
+        });
+        server.join().unwrap();
+    }
+    #[test]
+    fn answers_call_the_request_routes_in_order() {
+        let id = "d0d12c4d-13f1-4fbc-b113-a89d901ac34b";
+        let (base, server) = server(vec![
+            (&*Box::leak(format!("GET /v1/requests/{id} ").into_boxed_str()), format!(r#"{{"id":"{id}","requested":"[\"view\",\"audio\"]"}}"#)),
+            (&*Box::leak(format!("POST /v1/requests/{id}/approve ").into_boxed_str()), r#"{"state":"approved"}"#.into()),
+            (&*Box::leak(format!("POST /v1/requests/{id}/revoke ").into_boxed_str()), r#"{"state":"revoked"}"#.into()),
+            (&*Box::leak(format!("POST /v1/friends/{id}/accept ").into_boxed_str()), r#"{"state":"accepted"}"#.into()),
+            (&*Box::leak(format!("DELETE /v1/friends/{id} ").into_boxed_str()), r#"{"removed":true}"#.into()),
+        ]);
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let api = api_for(base);
+            for a in [Answer::AllowConnection, Answer::DenyConnection, Answer::AcceptFriend, Answer::DeclineFriend] {
+                api.answer(a, id).await.unwrap();
+            }
+            assert!(api.answer(Answer::AllowConnection, "../../me").await.is_err());
+        });
+        server.join().unwrap();
+    }
+    #[test]
+    fn the_five_checkboxes_become_permission_names() {
+        assert_eq!(guest_permissions(PERMISSION_DEFAULTS), ["view", "audio", "keyboard", "mouse"]);
+        assert_eq!(guest_permissions([true, false, false, true, true]), ["view", "gamepad", "clipboard"]);
+        assert!(guest_permissions([false; 5]).is_empty());
+        assert!(guest_permissions([true; 5]).iter().all(|p| PERMISSIONS.contains(&p.as_str())));
+    }
+    #[test]
+    fn host_refusals_have_plain_words() {
+        assert_eq!(guest_refusal("revoked", "sam", false), "@sam said no.");
+        assert_eq!(guest_refusal("rejected", "sam", false), "@sam said no.");
+        assert_eq!(guest_refusal("revoked", "sam", true), "Access was removed.");
+        assert!(guest_refusal("claimed", "sam", true).contains("already used"));
+    }
+    #[test]
+    fn permission_lists_come_as_text_or_arrays_and_unknown_names_are_dropped() {
+        assert_eq!(permission_list(&json!("[\"audio\",\"view\"]")).unwrap(), ["audio", "view"]);
+        assert_eq!(permission_list(&json!(["view"])).unwrap(), ["view"]);
+        assert!(permission_list(&json!("[\"root\"]")).is_none());
+        assert!(permission_list(&Value::Null).is_none());
+        assert!(valid_handle("river_2") && !valid_handle("a/b") && !valid_handle("") && !valid_handle(&"x".repeat(31)));
+    }
+    #[test]
+    fn the_friend_flow_calls_the_request_routes_in_order() {
+        let id = "d0d12c4d-13f1-4fbc-b113-a89d901ac34b";
+        let pc = "0f0e0d0c-1111-2222-3333-444455556666";
+        let (base, server) = server(vec![
+            ("GET /v1/friend-computers ", format!(r#"[{{"id":"{pc}","name":"Den PC","platform":"windows","owner":"{id}","owner_handle":"sam"}}]"#)),
+            ("POST /v1/requests ", format!(r#"{{"id":"{id}","state":"pending","expires_in":300,"permissions":["view","audio"]}}"#)),
+            (&*Box::leak(format!("GET /v1/requests/{id} ").into_boxed_str()), r#"{"state":"approved","approved":"[\"view\"]"}"#.into()),
+            (&*Box::leak(format!("POST /v1/requests/{id}/claim ").into_boxed_str()), r#"{"grant":"g.r.a","expires_at":1,"host":{"pc":"pc-1","relay":"https://relay.example.com","fingerprint":"aa"}}"#.into()),
+            ("POST /v1/devices/relay ", r#"{"server":"turn:turn.example.com:3478","username":"u","credential":"c"}"#.into()),
+            (&*Box::leak(format!("POST /v1/requests/{id}/claim ").into_boxed_str()), r#"{"grant":"g.r.a","expires_at":1,"host":{"pc":"pc-1","relay":"http://evil.example.com","fingerprint":"aa"}}"#.into()),
+        ]);
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let api = api_for(base);
+            let list = api.friend_computers().await.unwrap();
+            assert_eq!((list[0].name.as_str(), list[0].owner_handle.as_str()), ("Den PC", "sam"));
+            let (request, state, expires_in, kept) = api.request_access(pc, &guest_permissions([true, true, false, false, false])).await.unwrap();
+            assert_eq!((request.as_str(), state.as_str(), expires_in, kept.len()), (id, "pending", 300, 2));
+            let (state, approved) = api.request_state(&request).await.unwrap();
+            assert_eq!((state.as_str(), approved.unwrap()), ("approved", vec!["view".to_string()]));
+            let grant = api.claim(&request, &list[0], vec!["view".into()]).await.unwrap();
+            assert_eq!((grant.pc.as_str(), grant.relay.as_str(), grant.grant.as_str()), ("pc-1", "https://relay.example.com", "g.r.a"));
+            assert!(grant.allows("view") && !grant.allows("audio"));
+            // A relay that is not https never becomes a grant.
+            assert!(api.claim(&request, &list[0], vec![]).await.is_err());
+            // Ids and permissions are checked before anything is sent.
+            assert!(api.request_access("../x", &["view".into()]).await.is_err());
+            assert!(api.request_access(pc, &[]).await.is_err());
+            assert!(api.request_access(pc, &["root".into()]).await.is_err());
+            assert!(api.request_state("a/b").await.is_err());
+            assert!(api.claim("a/b", &list[0], vec![]).await.is_err());
+        });
+        server.join().unwrap();
+    }
+    #[test]
+    fn odd_rows_in_a_friend_computer_list_are_left_out_and_the_rest_shown() {
+        let pc = "0f0e0d0c-1111-2222-3333-444455556666";
+        let good = "0f0e0d0c-1111-2222-3333-444455556667";
+        let (base, server) = server(vec![("GET /v1/friend-computers ", format!(r#"[{{"id":"{pc}","name":"x","platform":"windows","owner":"o","owner_handle":"a/b"}},{{"id":"{good}","name":"y","platform":"linux","owner":"o","owner_handle":"bob"}}]"#))]);
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let list = api_for(base).friend_computers().await.unwrap();
+            assert_eq!(list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec![good]);
+        });
+        server.join().unwrap();
+    }
+    #[test]
+    fn your_own_name_is_shown_with_an_at_sign() {
+        assert_eq!(you_are("river"), "You are @river");
     }
     fn server(replies: Vec<(&'static str, String)>) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
@@ -1239,5 +2834,61 @@ mod tests {
             assert!(error.1.contains("could not save"));
         });
         server.join().unwrap();
+    }
+}
+
+#[cfg(feature = "ui-review")]
+fn review_textures(ctx: &eframe::egui::Context) -> previews::Cache<eframe::egui::TextureHandle> {
+    use eframe::egui::{Color32, ColorImage, TextureOptions};
+    let mut cache = previews::Cache::default();
+    if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("preview")) {
+        // Flat blocks standing in for a desktop, so edges and rounding are easy to judge.
+        let (w, h) = (320usize, 180usize);
+        let mut pixels = vec![Color32::from_rgb(30, 70, 110); w * h];
+        for (x0, y0, x1, y1, color) in [(0, 152, 320, 180, Color32::from_rgb(20, 24, 30)), (24, 20, 190, 120, Color32::from_rgb(235, 238, 244)), (120, 56, 296, 140, Color32::from_rgb(60, 66, 80))] {
+            for y in y0..y1 { for x in x0..x1 { pixels[y * w + x] = color; } }
+        }
+        let image = ColorImage { size: [w, h], source_size: eframe::egui::vec2(w as f32, h as f32), pixels };
+        let ids: &[&str] = if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("long")) {
+            &["00000000-0000-4000-8000-000000000011", "00000000-0000-4000-8000-000000000013", "00000000-0000-4000-8000-000000000015", "00000000-0000-4000-8000-000000000016"]
+        } else {
+            &["00000000-0000-4000-8000-000000000010", "00000000-0000-4000-8000-000000000011"]
+        };
+        for id in ids {
+            cache.insert(id, ctx.load_texture(format!("preview {id}"), image.clone(), TextureOptions::LINEAR));
+        }
+    }
+    cache
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    use crate::design::{ACCENT, MUTED, OK, WARN};
+    #[test]
+    fn status_text_and_colour() {
+        assert_eq!(computer_status(true, Presence::Online), ("Online", OK));
+        assert_eq!(computer_status(true, Presence::Offline), ("Offline", MUTED));
+        assert_eq!(computer_status(true, Presence::Streaming), ("Streaming", ACCENT));
+        assert_eq!(computer_status(true, Presence::Locked), ("Locked", WARN));
+        assert_eq!(computer_status(false, Presence::Online), ("Host update required", WARN));
+    }
+    fn computer(id: &str) -> OwnedComputer {
+        OwnedComputer { id: id.into(), name: id.into(), platform: "linux".into(), certificate_fp: None, linked: 1, online: 1, viewers: vec![] }
+    }
+    #[test]
+    fn this_computer_is_never_a_connect_target() {
+        let all = vec![computer("a"), computer("b"), computer("c")];
+        let ids = |local| remote_computers(&all, local).iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(Some("b")), ["a", "c"]);
+        assert_eq!(ids(None), ["a", "b", "c"]);
+        assert_eq!(ids(Some("elsewhere")), ["a", "b", "c"]);
+        assert!(remote_computers(&all[1..2], Some("b")).is_empty());
+        assert!(remote_computers(&[], Some("b")).is_empty());
+    }
+    #[test]
+    fn strings() {
+        assert_eq!(pairing_with("Office"), "Pairing with Office…");
+        assert_eq!(NO_COMPUTERS, "No computers yet");
     }
 }

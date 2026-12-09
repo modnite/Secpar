@@ -11,9 +11,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material3.Icon
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.drawscope.withTransform
@@ -38,6 +35,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -83,11 +81,20 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val haptics = rememberHaptics()
     val agent by session.conn.state.collectAsState()
-    com.pcremote.modes.ClipboardSync(session, agent)
-    val toolbar = remember { ToolbarState().apply { pcName = session.pc.name; connecting = session.pc.name; coachShown = true } }
+    com.pcremote.guest.GuestSessionEffects(session, onBack)
+    var shareClipboard by remember { mutableStateOf(settings.shareClipboard) }
+    com.pcremote.modes.ClipboardSync(session, agent, shareClipboard)
+    val toolbar = remember {
+        ToolbarState().apply {
+            pcName = session.pc.name; connecting = session.pc.name
+            sizeW = settings.resolution.first; sizeH = settings.resolution.second
+            this.shareClipboard = settings.shareClipboard; audioOn = settings.playHostAudio
+        }
+    }
 
     Immersive()
     KeepScreenOn()
+    com.pcremote.modes.LowLatencyWifi()
     BackHandler(onBack = onBack)
 
     var surface by remember { mutableStateOf<SurfaceHolder?>(null) }
@@ -97,11 +104,32 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
 
     // one socket per stream.start: STUN runs on it before asking, so its candidates go in the request
     val nextSock = remember { java.util.concurrent.atomic.AtomicReference<com.pcremote.remote.PeerSocket?>() }
+    // A host that moves to another screen with a new stream (Linux) says goodbye on the old one first:
+    // that goodbye, and any from a stream already replaced, must not leave the computer.
+    val moving = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    // Set once the controller exists: its own pipelines report when full colour is too slow.
+    val dropFullColour = remember { java.util.concurrent.atomic.AtomicReference<(() -> Boolean)?>() }
     val controller = remember(attempt) {
         StreamController(scope, session::send, session.conn.incoming, { ready, failed ->
             val sock = nextSock.getAndSet(null) ?: com.pcremote.remote.PeerSocket()
-            PrsPipeline(ready, session.conn.connectedHost ?: session.pc.allHosts.first(), sock, surface!!.surface, session.pc.relay,
-                { m -> session.send(m) }, failed, onEnded = { scope.launch { onBack() } }).also { pipe = it }
+            lateinit var created: PrsPipeline
+            created = PrsPipeline(ready, session.conn.connectedHost ?: session.pc.allHosts.first(), sock, surface!!.surface, session.pc.relay,
+                // The host ends a stream when its control connection drops (a relay or Wi-Fi blip):
+                // the goodbye often arrives before this phone notices the drop. Ask for the stream
+                // again rather than leaving the computer; the control connection reconnects by
+                // itself, and a computer that is really gone shows the failure with Retry and Back.
+                { m -> session.send(m) }, failed, onEnded = { if (pipe === created && !moving.get()) scope.launch { attempt++ } },
+                appVsyncOffsetNs = (ctx as? Activity)?.window?.decorView?.display?.appVsyncOffsetNanos ?: 0L,
+                onFullColourTooSlow = { scope.launch {
+                    if (dropFullColour.get()?.invoke() == true) android.widget.Toast.makeText(ctx,
+                        "Full colour is off for this stream: this device can't show it at full speed at this size.", android.widget.Toast.LENGTH_LONG).show()
+                } },
+                guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
+                pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true)
+            created.setMuted(toolbar.muted)
+            pipe = created
+            moving.set(false)
+            created
         }, CodecPicker.supported(), prepare = {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 val s = com.pcremote.remote.PeerSocket(com.pcremote.remote.PeerSocket.CLOUDFLARE_STUN)
@@ -110,17 +138,34 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             }
         })
     }
+    dropFullColour.set(controller::dropFullColour)
     val ui by controller.ui.collectAsState()
 
     // start once the agent is online and the surface exists; stop when either goes away
     val ready = agent is AgentState.Online && surface != null
     DisposableEffect(controller, ready) {
-        if (ready) controller.start(request(ctx).copy(display = savedDisplay(ctx, pcId)))
+        if (ready) {
+            val base = request(ctx, settings).copy(display = savedDisplay(ctx, pcId))
+            // a friend hears the computer only when the grant has audio
+            val friendNoAudio = com.pcremote.guest.GuestSessions.isGuest(pcId) && !com.pcremote.guest.GuestSessions.allows(pcId, "audio")
+            controller.start(if (friendNoAudio) base.copy(audio = false) else base)
+        }
         onDispose { controller.stop(); pipe = null; nextSock.getAndSet(null)?.close() }
     }
     val zoom = remember { ZoomPan() }
+    // a picked size is pending until the host answers with a new stream.ready; older hosts never do
+    val resize = remember { ResizeWait() }
+    var resizeTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(resizeTick) {
+        while (true) {
+            val next = resize.nextChangeMs(System.currentTimeMillis())
+            toolbar.resizeNotice = resize.showNotice(System.currentTimeMillis())
+            delay(next ?: break)
+        }
+    }
     LaunchedEffect(session) {
         session.conn.incoming.collect { m ->
+            if (m is Msg.StreamReady) { resize.answered(); toolbar.resizeNotice = false }
             if (m is Msg.StreamCand) pipe?.addCandidate(m.c)
             if (m is Msg.StreamDisplays) {
                 if (m.current != toolbar.display) zoom.reset()
@@ -138,18 +183,19 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     val streaming = ui as? StreamUi.Streaming
     toolbar.connected = streaming != null
     toolbar.connecting = if (streaming == null && ui is StreamUi.Connecting) session.pc.name else null
-    toolbar.offerLowerQuality = false
     toolbar.link = if (stats.lossPct > 5f || stats.rttMs > 80) LinkState.POOR else LinkState.GOOD
     val route by remember(pipe) { pipe?.route ?: MutableStateFlow("Connecting") }.collectAsState()
     toolbar.perfText = streaming?.let {
-        stringResource(R.string.pcr_s2_perf, it.codec.uppercase(), it.w, it.h, stats.fps, stats.kbps / 1000f,
-            stats.rttMs / 2 + stats.decodeMs, stats.rttMs, stats.lossPct) // network one-way + decode/render
-    }?.let { "$route · $it" }.orEmpty()
+        val (decoded, drawn) = pipe?.frameRates() ?: (-1f to -1f)
+        stripText(StripStats(it.w, it.h, it.fps, route, stats.rttMs, stats.kbps, stats.fps, pipe?.decoderName.orEmpty(),
+            decoded, drawn, pipe?.fullColour == true))
+    }.orEmpty()
 
     // latest controller: a retry builds a new one, and handlers created earlier must reach it
     val currentController by rememberUpdatedState(controller)
     val send: (Msg) -> Unit = { currentController.sendInput(it) }
     val desktop = remember { DesktopInput(send) }
+    com.pcremote.modes.PhysicalPadsEffect(send, session.conn.incoming, (agent as? AgentState.Online)?.caps?.contains("pad") == true, keepOnDispose = true)
     val activity = ctx as? com.pcremote.MainActivity
     val inPip = activity?.pipVisible == true
     DisposableEffect(activity, streaming?.w, streaming?.h) {
@@ -178,14 +224,28 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
         if (streaming != null) {
             activity?.desktopInput = desktop
             activity?.desktopCapture = capture
+            activity?.captureMetaKey(true)
             capture.setRequested(true)
         }
         onDispose {
             capture.setRequested(false)
+            if (streaming != null) activity?.captureMetaKey(false)
             if (activity?.desktopInput === desktop) { activity.desktopInput = null; activity.desktopCapture = null }
         }
     }
+    // dock keyboard chords: kept here, never forwarded to the PC (the PC's held Ctrl and Alt are released first)
+    DisposableEffect(activity) {
+        activity?.streamChords = { chord ->
+            desktop.release()
+            when (chord) {
+                StreamChord.DISCONNECT -> onBack()
+                StreamChord.TOGGLE_BUTTON -> toolbar.buttonHidden = !toolbar.buttonHidden
+            }
+        }
+        onDispose { activity?.streamChords = null }
+    }
     val trackpad = remember { TrackpadModel(settings.pointerSpeed, settings.naturalScroll) }
+    val pointer = remember(pipe) { LocalPointer() }
     val direct = remember { DirectTouchModel(settings.naturalScroll) }
     toolbar.mouseCaptured = captured
     toolbar.canCaptureMouse = false
@@ -197,12 +257,24 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             override fun pictureInPicture() { activity?.enterStreamPip() }
             override fun keyboard() { toolbar.keyboardOpen = !toolbar.keyboardOpen }
             override fun setTrackpad(on: Boolean) { toolbar.trackpad = on }
-            override fun lowerQuality() {}
             override fun disconnect() = onBack()
             override fun keys(events: List<KeyEvt>) = events.forEach { send(it.toMsg()) }
-            override fun coachDone() = markCoachSeen(ctx)
+            override fun setShareClipboard(on: Boolean) { shareClipboard = on; settings.shareClipboard = on }
+            override fun audioDetails() = pipe?.audioDetails().orEmpty()
+            override fun copyText(text: String) {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Audio details", text))
+            }
+            override fun reopenAudio() { pipe?.reopenAudio() }
+            override fun setMuted(on: Boolean) { pipe?.setMuted(on) }
             override fun selectDisplay(id: String) {
-                currentController.selectDisplay(id); saveDisplay(ctx, pcId, id); zoom.reset()
+                // The old stream says goodbye at once; Windows keeps its stream, so the guard lapses by itself.
+                moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
+                currentController.selectDisplay(id); if (!com.pcremote.guest.GuestSessions.isGuest(pcId)) saveDisplay(ctx, pcId, id); zoom.reset()
+            }
+            override fun selectSize(w: Int, h: Int) {
+                settings.resolution = w to h
+                currentController.selectSize(w, h); resize.asked(System.currentTimeMillis()); resizeTick++
             }
         }
     }
@@ -248,12 +320,19 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             val cur by remember(pipe) { pipe?.cursor ?: MutableStateFlow(Cursor(0, 0, false)) }.collectAsState()
             val shape = cursorShape
             val sx = pic.w.toFloat() / streaming.w; val sy = pic.h.toFloat() / streaming.h
+            // trackpad moves draw the pointer here at once; the PC's report takes over once the finger rests
+            val latest by rememberUpdatedState(cur)
+            LaunchedEffect(cur) { pointer.host(cur, android.os.SystemClock.uptimeMillis()) }
+            val local = pointer.shown
+            LaunchedEffect(local) { if (local != null) { delay(LocalPointer.SETTLE_MS + 50); pointer.host(latest, android.os.SystemClock.uptimeMillis()) } }
+            val at = local ?: cur
             // zoomed trackpad: the view follows the pointer
-            LaunchedEffect(cur, toolbar.trackpad) {
-                if (toolbar.trackpad && zoom.isZoomed && cur.visible)
-                    zoom.follow(pic.left + cur.x * sx, pic.top + cur.y * sy, minOf(box.width, box.height) * 0.12f)
+            LaunchedEffect(at, toolbar.trackpad) {
+                if (toolbar.trackpad && zoom.isZoomed && at.visible)
+                    zoom.follow(pic.left + at.x * sx, pic.top + at.y * sy, minOf(box.width, box.height) * 0.12f)
             }
             Canvas(Modifier.fillMaxSize()) {
+                val cur = at
                 if (!cur.visible || hardwarePointerInView) return@Canvas
                 withTransform({ translate(zoom.tx, zoom.ty); scale(zoom.scale, zoom.scale, Offset.Zero) }) {
                 if (shape != null) {
@@ -325,7 +404,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                                         }
                                         ch.pressed && ch.positionChanged() -> {
                                             if ((p - ch.previousPosition).getDistance() > 2f) hold?.cancel()
-                                            emit(if (toolbar.trackpad) trackpad.move(id, p.x, p.y, t) else direct.move(fx, fy, p.x, p.y, p.y - ch.previousPosition.y))
+                                            emit(if (toolbar.trackpad) pointer.map(trackpad.move(id, p.x, p.y, t), streaming.w, streaming.h, android.os.SystemClock.uptimeMillis()) else direct.move(fx, fy, p.x, p.y, p.y - ch.previousPosition.y))
                                         }
                                         !ch.pressed && ch.previousPressed -> { hold?.cancel(); emit(if (toolbar.trackpad) trackpad.up(id, t) else direct.up(t)) }
                                     }
@@ -344,7 +423,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
         val canUnlock = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("unlock") == true
         androidx.compose.animation.AnimatedVisibility(!inPip && locked && canUnlock && streaming != null, Modifier.align(Alignment.BottomCenter).padding(bottom = 28.dp)) {
             com.pcremote.ui.components.PrimaryButton(androidx.compose.ui.res.stringResource(R.string.pcr_unlock_fp), unlock,
-                icon = Icons.Rounded.Fingerprint)
+                icon = R.drawable.lucide_fingerprint)
         }
         if (!inPip && zoom.isZoomed) ZoomChip(zoom.scale, Modifier.align(Alignment.TopCenter).padding(top = 12.dp), zoom::reset)
         if (!inPip && toolbar.keyboardOpen && streaming != null) {
@@ -358,8 +437,9 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     }
 }
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun Failure(f: StreamUi.Failed, retry: () -> Unit, back: () -> Unit) {
+internal fun Failure(f: StreamUi.Failed, retry: () -> Unit, back: () -> Unit) {
     val c = LocalMidnight.current
     val msg = when (f.code) {
         "no_encoder" -> R.string.pcr_s2_err_no_encoder
@@ -369,14 +449,19 @@ private fun Failure(f: StreamUi.Failed, retry: () -> Unit, back: () -> Unit) {
         "no_decoder" -> R.string.pcr_s2_err_no_decoder
         else -> R.string.pcr_s2_err_timeout
     }
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val title = stringResource(R.string.pcr_s2_err_title)
+    val text = stringResource(msg)
     Box(Modifier.fillMaxSize().background(c.bg.copy(alpha = 0.96f)), contentAlignment = Alignment.Center) {
-        Column(Modifier.widthIn(max = 420.dp).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(stringResource(R.string.pcr_s2_err_title), color = c.text, style = MaterialTheme.typography.titleLarge)
+        Column(Modifier.widthIn(max = 420.dp).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(title, color = c.text, style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(8.dp))
-            Text(stringResource(msg), color = c.textDim, style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.height(20.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                GhostButton(stringResource(R.string.pcr_s2_back), onClick = back)
+            Text(text, color = c.textDim, style = MaterialTheme.typography.bodyMedium, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            Spacer(Modifier.height(16.dp))
+            androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                GhostButton(stringResource(R.string.pcr_copy_error), onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString("$title: $text (${f.code})")) }, compact = true)
+                GhostButton(stringResource(R.string.pcr_s2_back), onClick = back, compact = true)
                 PrimaryButton(stringResource(R.string.pcr_s2_retry), onClick = retry)
             }
         }
@@ -393,26 +478,15 @@ private fun fit(box: IntSize, w: Int, h: Int): Pic? {
 }
 
 /**
- * Auto quality: the phone's own landscape resolution and refresh rate, up to 50 Mbps (the host adapts
- * bitrate to the network and fits the PC's aspect inside). A chosen preset caps all three.
+ * The stream request, straight from Settings: the saved Resolution (default 1280 x 720; 0 x 0 is the
+ * host's own size), Frame rate (default 60) and Bitrate limit (default 30 Mbps). The menu shows the
+ * same size. Mobile data keeps its silent cap.
  */
-private fun request(ctx: Context): StreamRequest {
-    val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager
-    val size = android.graphics.Point()
-    @Suppress("DEPRECATION")
-    wm.defaultDisplay.getRealSize(size)
-    val w = maxOf(size.x, size.y); val h = minOf(size.x, size.y)
-    @Suppress("DEPRECATION")
-    val hz = (ctx.getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager).defaultDisplay.refreshRate
-    if (!com.pcremote.quality.QualityPrefs.isAuto(ctx)) {
-        val p = com.pcremote.quality.QualityPrefs.current(ctx)
-        return StreamRequest(p.width, p.height, p.fps, p.bitrateKbps)
-    }
-    // On mobile data, cap the stream: it keeps a relayed 4G path inside its capacity and the data
-    // plan sane (8 Mbps is about 3.6 GB an hour). Wi-Fi gets up to 50 Mbps; the host adapts below that.
+private fun request(ctx: Context, settings: SettingsModel): StreamRequest {
+    val (rw, rh) = settings.resolution
     val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
     val cellular = cm?.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) == true
-    return StreamRequest(w, h, hz.toInt().coerceIn(30, if (cellular) 60 else 120), if (cellular) 8_000 else 50_000)
+    return StreamRequest(rw, rh, settings.frameRate, SettingsModel.requestKbps(settings.bitrateMbps, cellular), settings.playHostAudio, fullColour = settings.fullColour)
 }
 
 @Composable
@@ -420,6 +494,7 @@ private fun Immersive() {
     val activity = LocalContext.current as? Activity ?: return
     DisposableEffect(activity) {
         val prev = activity.requestedOrientation
+        (activity as? com.pcremote.MainActivity)?.setStreamWindowActive(true)
         activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         val ctl = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
         ctl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -427,6 +502,7 @@ private fun Immersive() {
         onDispose {
             ctl.show(WindowInsetsCompat.Type.systemBars())
             activity.requestedOrientation = prev
+            (activity as? com.pcremote.MainActivity)?.setStreamWindowActive(false)
         }
     }
 }
@@ -435,13 +511,13 @@ private fun Immersive() {
 private fun ZoomChip(scale: Float, modifier: Modifier, reset: () -> Unit) {
     val c = LocalMidnight.current
     Row(
-        modifier.clip(MidnightShapes.pill).background(c.surface.copy(alpha = 0.86f)).clickable(onClick = reset)
+        modifier.clip(MidnightShapes.control).background(c.surface.copy(alpha = 0.86f)).clickable(onClick = reset)
             .padding(start = 14.dp, end = 10.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text("%.1f×".format(scale), color = c.text, style = MaterialTheme.typography.labelLarge)
         Spacer(Modifier.width(6.dp))
-        Icon(Icons.Rounded.Close, stringResource(R.string.pcr_zoom_reset), tint = c.textDim, modifier = Modifier.size(16.dp))
+        Icon(painterResource(R.drawable.lucide_x), stringResource(R.string.pcr_zoom_reset), tint = c.textDim, modifier = Modifier.size(16.dp))
     }
 }
 
@@ -451,5 +527,3 @@ private fun savedDisplay(ctx: Context, pcId: String) =
 private fun saveDisplay(ctx: Context, pcId: String, id: String) =
     ctx.getSharedPreferences("pcr_stream2", Context.MODE_PRIVATE).edit().putString("display_$pcId", id).apply()
 
-private fun coachSeen(ctx: Context) = ctx.getSharedPreferences("pcr_stream2", Context.MODE_PRIVATE).getBoolean("coach", false)
-private fun markCoachSeen(ctx: Context) = ctx.getSharedPreferences("pcr_stream2", Context.MODE_PRIVATE).edit().putBoolean("coach", true).apply()

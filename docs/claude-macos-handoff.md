@@ -61,3 +61,9 @@ Kept out on purpose so the Host UI cannot work before capture does.
 ## Next
 
 Run the Mac workflow, fix compile errors, then manually test: permission prompts, an Android/desktop client viewing the Mac, keyboard and pointer input, audio, three simultaneous clients. Then wire the desktop app (items above) and test account linking on a real Mac.
+
+## Updated to main (2026-12-08)
+
+- Branch `claude/macos-host-update` merges current `main` (4.2.0-r62) into this work. Two fields main added since are filled in `media.rs`: `FrameHeader.refresh` (false; VideoToolbox makes key frames) and `StreamReady.chroma` (none; plain 4:2:0). The macOS crate's 17 tests pass on Windows again.
+- `.github/workflows/macos.yml` builds, tests and packages the desktop app natively on both `macos-15` (Apple Silicon) and `macos-15-intel` (Intel), on pull requests and on demand. It uploads `Secpar-Desktop-development-macOS-arm64` and `-x64`. The app needs macOS 13 or later.
+- To try hosting on a Mac, start the app with `SECPAR_MACOS_HOST=1`, for example `SECPAR_MACOS_HOST=1 open Secpar.app`. Hosting stays off without it.

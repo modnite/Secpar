@@ -20,8 +20,8 @@ jobs:
     env:
       CARGO_TARGET_DIR: /tmp/secpar-target
       MACOSX_DEPLOYMENT_TARGET: '13.0'
-      # Development artifact only; desktop/package.py cannot derive a tag from build.rs on this branch.
-      SECPAR_RELEASE_TAG: v3.9.0-secpar-desktop-dev.1
+      # Development artifact only; package.py accepts vX.Y.Z or a -secpar-desktop-dev.N tag.
+      SECPAR_RELEASE_TAG: v4.2.0-secpar-desktop-dev.${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,6 +34,13 @@ jobs:
           echo "Using $newest"
           sudo xcode-select -s "$newest"
           xcrun --show-sdk-version
+      - name: Configure loopback addresses for multi-route tests
+        run: |
+          # These fixtures use distinct addresses on one port. macOS requires
+          # explicit aliases; Windows/Linux already route the loopback subnet.
+          for suffix in 2 3 4 5; do
+            sudo ifconfig lo0 inet "127.0.0.$suffix" netmask 255.255.255.255 alias
+          done
       - name: Test and package Apple Silicon desktop client
         run: |
           for manifest in crates/secpar-stream/Cargo.toml crates/secpar-network/Cargo.toml crates/secpar-client/Cargo.toml crates/secpar-host-macos/Cargo.toml desktop/Cargo.toml; do

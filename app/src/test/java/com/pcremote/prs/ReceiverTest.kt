@@ -14,9 +14,9 @@ import java.nio.ByteBuffer
 import kotlin.random.Random
 
 /** Host-side packetizer for tests (mirrors host `frame::packetize`). */
-fun packetize(frameId: Int, keyframe: Boolean, body: ByteArray, p: Int = 15, captureUs: Long = 0): List<Pair<Header, ByteArray>> {
+fun packetize(frameId: Int, keyframe: Boolean, body: ByteArray, p: Int = 15, captureUs: Long = 0, refresh: Boolean = false): List<Pair<Header, ByteArray>> {
     val payload = ByteBuffer.allocate(16 + body.size).putInt(body.size).putLong(captureUs)
-        .put(if (keyframe) 1 else 0).put(1).putShort(0).put(body).array()
+        .put(((if (keyframe) 1 else 0) or (if (refresh) 2 else 0)).toByte()).put(1).putShort(0).put(body).array()
     val k = maxOf(1, (payload.size + Prs.SHARD - 1) / Prs.SHARD)
     val blocks = Prs.layout(k, p)
     val n = blocks.sumOf { it.first + it.second }
@@ -34,30 +34,78 @@ fun packetize(frameId: Int, keyframe: Boolean, body: ByteArray, p: Int = 15, cap
 class FrameAssemblerTest {
     private val frames = ArrayList<Frame>()
     private var idrs = 0
-    private val a = FrameAssembler({ frames += it }, { idrs++ })
+    private val nacks = ArrayList<Pair<Int, List<Int>>>()
+    private val a = FrameAssembler({ frames += it }, { idrs++ }, { id, frags -> nacks += id to frags.toList() })
 
     @Test fun dropsIncompleteFrameAndRequestsIdrOnce() {
         val f1 = packetize(1, true, ByteArray(5000) { it.toByte() }) // k=5, m=1
         f1.drop(2).forEach { (h, d) -> a.onShard(h, d, 0) } // two missing, one parity: not recoverable
-        a.tick(40_000); assertEquals(0, idrs)
-        a.tick(60_000); assertEquals(1, idrs); assertEquals(1, a.dropped)
-        a.tick(200_000); assertEquals("one IDR per 250 ms", 1, idrs)
+        a.tick(100_000); assertEquals("still inside the repair window", 0, idrs)
+        assertEquals("the missing shards were asked for", listOf(0, 1), nacks.first().second)
+        a.tick(141_000); assertEquals(1, idrs); assertEquals(1, a.dropped)
+        a.tick(300_000); assertEquals("one IDR per 250 ms", 1, idrs)
         // a P-frame after the loss would smear: held back
-        packetize(2, false, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 210_000) }
+        packetize(2, false, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 310_000) }
         assertTrue(frames.isEmpty())
-        a.tick(320_000); assertEquals("asks again while still waiting", 2, idrs)
-        packetize(3, true, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 330_000) }
+        a.tick(400_000); assertEquals("asks again while still waiting", 2, idrs)
+        packetize(3, true, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 410_000) }
         assertEquals(listOf(3), frames.map { it.id })
-        a.tick(700_000); assertEquals(2, idrs)
+        a.tick(800_000); assertEquals(2, idrs)
         // late shards of old frames are ignored
-        f1.take(2).forEach { (h, d) -> a.onShard(h, d, 710_000) }
+        f1.take(2).forEach { (h, d) -> a.onShard(h, d, 810_000) }
         assertEquals(1, frames.size)
     }
 
-    @Test fun laterFrameOvertakesIncompleteOne() {
+    @Test fun aFrameThatNeverArrivedHoldsBackLaterOnesUntilAKeyframe() {
+        fun whole(id: Int, key: Boolean, at: Long) = packetize(id, key, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, at) }
+        whole(1, true, 0)
+        // Frame 2 sends nothing; frame 3 waits for it a moment, then is held back.
+        whole(3, false, 1_000)
+        assertEquals("frame 3 waits for frame 2", listOf(1), frames.map { it.id })
+        a.tick(35_000)
+        assertEquals("frame 3 would decode into smears", listOf(1), frames.map { it.id })
+        assertEquals(1, idrs); assertEquals(1, a.dropped)
+        whole(4, true, 40_000)
+        assertEquals(listOf(1, 4), frames.map { it.id })
+        // A late frame that does arrive within the wait is handed out in order.
+        whole(6, false, 50_000)
+        whole(5, false, 60_000)
+        assertEquals(listOf(1, 4, 5, 6), frames.map { it.id })
+    }
+
+    @Test fun aGraduallyRefreshingStreamKeepsFlowingThroughLoss() {
+        fun whole(id: Int, key: Boolean, at: Long) = packetize(id, key, ByteArray(100), refresh = true).forEach { (h, d) -> a.onShard(h, d, at) }
+        whole(1, true, 0)
+        // Frame 2 never arrives: frame 3 waits the usual moment, then decodes without a keyframe.
+        whole(3, false, 1_000)
+        a.tick(35_000)
+        assertEquals(listOf(1, 3), frames.map { it.id })
+        // Frame 4 loses its packets for good: frame 5 follows once the repair window passes.
+        packetize(4, false, ByteArray(5000), refresh = true).take(1).forEach { (h, d) -> a.onShard(h, d, 40_000) }
+        whole(5, false, 41_000)
+        a.tick(400_000)
+        assertEquals(listOf(1, 3, 5), frames.map { it.id })
+        // Each loss asks the host for a refresh sweep (here counted with key frame requests).
+        assertEquals(2, idrs); assertEquals(2, a.dropped)
+    }
+
+    @Test fun laterFrameWaitsForResentShards() {
+        packetize(1, true, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 0) }
+        val f2 = packetize(2, false, ByteArray(3000))
+        f2.take(1).forEach { (h, d) -> a.onShard(h, d, 1000) }
+        packetize(3, false, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 5000) }
+        assertEquals("frame 3 waits behind frame 2", listOf(1), frames.map { it.id })
+        assertEquals(2, nacks.single().first)
+        f2.drop(1).forEach { (h, d) -> a.onShard(h, d, 30_000) }
+        assertEquals(listOf(1, 2, 3), frames.map { it.id })
+        assertEquals(0, a.dropped); assertEquals(0, idrs)
+    }
+
+    @Test fun laterFrameOvertakesWhenRepairFails() {
         packetize(1, true, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 0) }
         packetize(2, false, ByteArray(3000)).take(1).forEach { (h, d) -> a.onShard(h, d, 1000) }
         packetize(3, false, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 2000) }
+        a.tick(200_000)
         assertEquals(listOf(1), frames.map { it.id })
         assertEquals(1, a.dropped); assertEquals(1, idrs)
     }
@@ -92,7 +140,8 @@ class FrameAssemblerTest {
 
 class ReceiverTest {
     private class FakeTransport : Transport {
-        val sent = ArrayList<ByteArray>()
+        // The receiver's thread adds while the test reads.
+        val sent: MutableList<ByteArray> = java.util.Collections.synchronizedList(ArrayList())
         override fun send(b: ByteArray) { sent += b }
         override fun receive(buf: ByteArray, timeoutMs: Int) = -1
         override fun close() {}
@@ -109,7 +158,42 @@ class ReceiverTest {
         val pkt = host.seal(Crypt.HOST_TO_PHONE, h.copy(seq = seq), plain)
         r.onPacket(pkt, pkt.size, now)
     }
-    private fun sentOf(typ: Int) = t.sent.mapNotNull { host.open(Crypt.PHONE_TO_HOST, it) }.filter { it.first.typ == typ }
+    private fun sentOf(typ: Int) = synchronized(t.sent) { t.sent.toList() }.mapNotNull { host.open(Crypt.PHONE_TO_HOST, it) }.filter { it.first.typ == typ }
+
+    private class PathTransport : Transport {
+        val sent = ArrayList<ByteArray>()
+        val other = ArrayList<ByteArray>()
+        var confirms = 0
+        var switches = 0
+        override fun send(b: ByteArray) { sent += b }
+        override fun receive(buf: ByteArray, timeoutMs: Int) = -1
+        override fun close() {}
+        override fun confirm() { confirms++ }
+        override fun otherPathReady() = true
+        override fun sendOther(b: ByteArray) { other += b }
+        override fun switchPath() { switches++ }
+    }
+
+    @Test fun aQuickerOtherPathTakesOverAndItsRepliesNeverMoveTheStream() {
+        val pt = PathTransport()
+        val rx = Receiver(pt, Crypt(key, 99), object : ReceiverListener { override fun onFrame(f: Frame) {} }, clock = { 0 })
+        rx.pathTest = true
+        var seq = 0
+        fun reply(flags: Int, echo: Long, now: Long) {
+            val pkt = host.seal(Crypt.HOST_TO_PHONE, Header(Prs.PROBE, flags = flags, seq = seq++), ByteBuffer.allocate(16).putLong(1).putLong(echo).array())
+            rx.onPacket(pkt, pkt.size, now)
+        }
+        var now = 1_000_000L
+        for (i in 0 until 6) {
+            reply(0, now - 90_000, now)               // current path: 90 ms
+            reply(Prs.PATH_TEST, now - 30_000, now)   // other path: 30 ms
+            rx.step(now)
+            now += 1_000_000
+        }
+        assertEquals("only normal replies confirm the peer", 6, pt.confirms)
+        assertTrue(pt.other.any { host.open(Crypt.PHONE_TO_HOST, it)?.first?.flags == Prs.PATH_TEST })
+        assertEquals(1, pt.switches)
+    }
 
     @Test fun punchingGapsBeforeVideoAreNotLoss() {
         r.step(0)
@@ -158,7 +242,7 @@ class ReceiverTest {
         // appear 205 ms late after a changed clock/path until reconnection.
         fromHost(Header(Prs.PROBE),ByteBuffer.allocate(16).putLong(59_800_000).putLong(11_000_000).array(),11_020_000)
         assertEquals(11_010_000L,r.audioCaptureToLocalUs(59_800_000))
-        assertTrue(!AudioPlayout.decide(r.audioCaptureToLocalUs(59_800_000),11_020_000,0,false).discard)
+        assertTrue(!AudioPlayout.decide(r.audioCaptureToLocalUs(59_800_000),11_020_000,0).discard)
         // Preserve the best recent sample instead of following every slow echo.
         fromHost(Header(Prs.PROBE),ByteBuffer.allocate(16).putLong(59_810_000).putLong(11_030_000).array(),11_080_000)
         assertEquals(11_010_000L,r.audioCaptureToLocalUs(59_800_000))
@@ -180,7 +264,7 @@ class ReceiverTest {
         }
         assertEquals("fast probing before video", 5, probesBetween(0, 1_000_000))
         packetize(1, true, ByteArray(10)).forEach { (h, d) -> fromHost(h, d, 1_000_000) }
-        // while video flows: keepalive once a second
+        // while video flows: keepalive every half second, which also refreshes the ping
         var now = 1_000_000L
         var probes = 0
         while (now < 4_000_000) {
@@ -188,7 +272,7 @@ class ReceiverTest {
             val before = sentOf(Prs.PROBE).size; r.step(now); probes += sentOf(Prs.PROBE).size - before
             now += 16_000
         }
-        assertTrue("keepalive only, got $probes", probes in 2..4)
+        assertTrue("keepalive only, got $probes", probes in 5..7)
         // video stops (phone switched networks): back to fast probing so the host learns the new address
         assertTrue(probesBetween(5_100_000, 6_100_000) >= 5)
     }
@@ -217,4 +301,16 @@ class ReceiverTest {
         assertEquals(1, r.stats.value.audioReordered)
     }
 
+}
+
+class QueueDelayTest {
+    @Test fun growingQueueShowsAndSteadyOffsetDoesNot() {
+        val q = QueueDelay()
+        // host clock 7 s ahead, 3 ms path, a frame every 16 ms
+        for (i in 0 until 60) q.add(7_000_000L + i * 16_000L, i * 16_000L + 3_000L)
+        assertEquals(0, q.takeMs())
+        for (i in 60 until 80) q.add(7_000_000L + i * 16_000L, i * 16_000L + 3_000L + (i - 59) * 2_000L)
+        assertTrue(q.takeMs() >= 15)
+        assertEquals("reset after each report", 0, q.takeMs())
+    }
 }

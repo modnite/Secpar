@@ -1,4 +1,4 @@
-//! Hardware video encoding on a Media Foundation async MFT (the GPU vendor's encoder), fed
+//! Hardware video encoding via Media Foundation, with opt-in direct NVENC, fed
 //! NV12 D3D11 textures: low-latency, CBR, no B-frames, keyframes only on request.
 
 use crate::prs::frame::Codec;
@@ -12,10 +12,123 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 
+mod nvenc;
+mod settings;
+pub use settings::{Settings,Choice,choices};
+#[cfg(feature="ffmpeg")]
+mod ffmpeg;
+
+enum Backend { #[cfg(not(feature="ffmpeg"))] MediaFoundation(MfEncoder), Nvenc(nvenc::Encoder), #[cfg(feature="ffmpeg")] Ffmpeg(ffmpeg::Encoder) }
+
+/// Hardware encoder selected by the saved host settings. FFmpeg builds exclude the legacy MFT path.
+pub struct Encoder { backend: Backend, codec: Codec, pub size: (u32, u32) }
+impl Encoder {
+    pub fn new(dev: &ID3D11Device, luid: i64, codec: Codec, size: (u32,u32), fps: u32, kbps: u32) -> windows::core::Result<Self> {
+        Self::selected(dev,luid,codec,size,fps,kbps,&Settings::default())
+    }
+    pub fn selected(dev:&ID3D11Device,luid:i64,codec:Codec,size:(u32,u32),fps:u32,kbps:u32,settings:&Settings)->windows::core::Result<Self> {
+        settings.validate().map_err(|message|windows::core::Error::new(windows::core::HRESULT(0x80070057u32 as i32),message))?;
+        let configured=if settings.backend=="auto" {
+            if cfg!(feature="ffmpeg") {settings::automatic(dev)} else {"media-foundation"}
+        } else {settings.backend.as_str()};
+        let choice=std::env::var("SECPAR_WINDOWS_ENCODER").unwrap_or_else(|_|configured.into());
+        let quality=settings.quality();
+        let backend=match choice.as_str() {
+            "nvenc"=>Backend::Nvenc(nvenc::Encoder::with_quality(dev,codec,size,fps,kbps,settings.nvenc_preset(),!settings.no_refresh)?),
+            #[cfg(not(feature="ffmpeg"))]
+            "media-foundation"=>Backend::MediaFoundation(MfEncoder::new(dev,luid,codec,size,fps,kbps)?),
+            #[cfg(feature="ffmpeg")]
+            "ffmpeg-nvenc"|"ffmpeg-amf"|"ffmpeg-qsv"=>Backend::Ffmpeg(ffmpeg::Encoder::new(dev,codec,size,fps,kbps,&choice[7..],quality,false)?),
+            _=>return Err(windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32),format!("Encoder '{choice}' is unavailable in this build or on this GPU"))),
+        };
+        let slow={#[cfg(feature="ffmpeg")] {matches!(&backend,Backend::Ffmpeg(e) if !e.fast())} #[cfg(not(feature="ffmpeg"))] {false}};
+        crate::log::line(&format!("stream: encoder {choice} {}x{} {codec:?}{}",size.0,size.1,if slow {" (no low-power mode on this GPU)"} else {""}));
+        if secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.encoder backend={choice} preset={}",settings.preset);}
+        Ok(Self{backend,codec,size})
+    }
+    /// Native NVENC waits for completion. FFmpeg copies to its own input on the same
+    /// immediate context, which orders the copy before the next converter draw.
+    pub fn retains_conversion_input(&self) -> bool {
+        #[cfg(not(feature = "ffmpeg"))]
+        { matches!(&self.backend, Backend::MediaFoundation(_)) }
+        #[cfg(feature = "ffmpeg")]
+        { false }
+    }
+    pub fn codec(&self)->Codec {self.codec}
+    /// Heals a client's loss without a key frame (a refresh sweep), when the encoder can.
+    pub fn recover(&mut self)->bool {
+        match &mut self.backend {
+            Backend::Nvenc(e)=>e.recover(),
+            #[allow(unreachable_patterns)] _=>false,
+        }
+    }
+    /// The encoder is refreshing gradually (lost frames heal without key frames).
+    pub fn refreshing(&self)->bool {
+        match &self.backend {
+            Backend::Nvenc(e)=>e.refreshing(),
+            #[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.refreshing(),
+            #[allow(unreachable_patterns)] _=>false,
+        }
+    }
+    /// The GPU encodes this in its fast fixed-function mode (false: Quick Sync without low power).
+    pub fn fast(&self)->bool {
+        #[cfg(feature="ffmpeg")]
+        if let Backend::Ffmpeg(e)=&self.backend {return e.fast()}
+        true
+    }
+    pub fn set_bitrate(&self,kbps:u32)->windows::core::Result<()> {match &self.backend {Backend::Nvenc(e)=>e.set_bitrate(kbps),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.set_bitrate(kbps)}}
+    pub fn bitrate(&self)->Option<u32> {match &self.backend {Backend::Nvenc(e)=>Some(e.bitrate()),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.bitrate(),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>Some(e.bitrate())}}
+    pub fn encode(&mut self,tex:&ID3D11Texture2D,capture_us:u64,force_idr:bool)->windows::core::Result<Vec<Encoded>> {
+        match &mut self.backend {Backend::Nvenc(e)=>e.encode(tex,capture_us,force_idr),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.encode(tex,capture_us,force_idr),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.encode(tex,capture_us,force_idr)}
+    }
+}
+
 pub struct Encoded {
     pub data: Vec<u8>,
     pub key: bool,
     pub capture_us: u64,
+    /// The encoder is refreshing the picture gradually (see [`recovery_point`]).
+    pub refresh: bool,
+}
+
+/// A recovery point SEI in this access unit: the encoder marks the start of each gradual refresh
+/// cycle with one. Hosts only tell clients to rely on gradual refresh once they see the marks, so
+/// an encoder that accepted the setting but ignores it never leaves a picture broken.
+pub fn recovery_point(codec: Codec, data: &[u8]) -> bool {
+    let starts: Vec<usize> = data.windows(3).enumerate().filter(|(_, w)| w == &[0, 0, 1]).map(|(i, _)| i + 3).collect();
+    for (n, &start) in starts.iter().enumerate() {
+        let end = starts.get(n + 1).map_or(data.len(), |&next| next - 3);
+        let Some(nal) = data.get(start..end) else { continue };
+        let payload = match codec {
+            Codec::H264 if nal.first().is_some_and(|b| b & 0x1f == 6) => &nal[1..],
+            Codec::Hevc if nal.first().is_some_and(|b| (b >> 1) & 0x3f == 39) && nal.len() > 2 => &nal[2..],
+            _ => continue,
+        };
+        let mut p = payload;
+        // SEI messages: type and size, each 255s then a last byte; recovery point is type 6.
+        loop {
+            let mut read = || -> Option<usize> {
+                let mut v = 0;
+                loop {
+                    let (&b, rest) = p.split_first()?;
+                    p = rest;
+                    v += b as usize;
+                    if b != 0xff {
+                        return Some(v);
+                    }
+                }
+            };
+            let (Some(kind), Some(size)) = (read(), read()) else { break };
+            if kind == 6 {
+                return true;
+            }
+            if size >= p.len() || p[size..].first() == Some(&0x80) {
+                break;
+            }
+            p = &p[size..];
+        }
+    }
+    false
 }
 
 pub fn codec_name(c: Codec) -> &'static str {
@@ -105,7 +218,7 @@ struct SendGen(IMFMediaEventGenerator);
 // SAFETY: MF event generators are free-threaded (GetEvent may be called from any thread).
 unsafe impl Send for SendGen {}
 
-pub struct Encoder {
+struct MfEncoder {
     mft: IMFTransform,
     api: ICodecAPI,
     _mgr: IMFDXGIDeviceManager,
@@ -122,13 +235,18 @@ pub struct Encoder {
     _mf: Mf,
 }
 
+/// Rate-control buffer in bits: one frame at the target rate (floor 20 kbit for tiny rates).
+fn vbv_bits(kbps: u32, fps: u32) -> u32 {
+    (kbps * 1000 / fps.max(1)).max(20_000)
+}
+
 fn set(api: &ICodecAPI, key: &GUID, v: VARIANT) -> windows::core::Result<()> {
     // SAFETY: valid GUID and VARIANT pointers for the call.
     unsafe { api.SetValue(key, &v) }
 }
 
-impl Encoder {
-    pub fn new(dev: &ID3D11Device, luid: i64, codec: Codec, (w, h): (u32, u32), fps: u32, kbps: u32) -> windows::core::Result<Encoder> {
+impl MfEncoder {
+    pub fn new(dev: &ID3D11Device, luid: i64, codec: Codec, (w, h): (u32, u32), fps: u32, kbps: u32) -> windows::core::Result<MfEncoder> {
         let mf = Mf::start()?;
         let mft = find(codec, luid).ok_or_else(|| windows::core::Error::from(MF_E_TOPO_CODEC_NOT_FOUND))?;
         // SAFETY: MF/COM calls on live objects; the device manager outlives the MFT's use of it.
@@ -146,6 +264,9 @@ impl Encoder {
             let api: ICodecAPI = mft.cast()?;
             let _ = set(&api, &CODECAPI_AVEncCommonRateControlMode, VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32));
             set(&api, &CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(kbps * 1000))?;
+            // VBV of about one frame of bits, so a busy frame can't burst past the link.
+            let _ = set(&api, &CODECAPI_AVEncCommonBufferSize, VARIANT::from(vbv_bits(kbps, fps)));
+            let _ = set(&api, &CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(0u32));
             let _ = set(&api, &CODECAPI_AVLowLatencyMode, VARIANT::from(true));
             let _ = set(&api, &CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32));
             // No periodic keyframes: the phone asks for one after a loss.
@@ -189,7 +310,7 @@ impl Encoder {
             });
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(Encoder {
+            Ok(MfEncoder {
                 mft,
                 api,
                 _mgr: mgr,
@@ -213,6 +334,7 @@ impl Encoder {
 
     /// Takes effect on the next frame, without restarting the encoder.
     pub fn set_bitrate(&self, kbps: u32) -> windows::core::Result<()> {
+        let _ = set(&self.api, &CODECAPI_AVEncCommonBufferSize, VARIANT::from(vbv_bits(kbps, self.fps)));
         set(&self.api, &CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(kbps * 1000))
     }
 
@@ -325,7 +447,7 @@ impl Encoder {
                     data.splice(0..0, h.iter().copied());
                 }
             }
-            Ok(Some(Encoded { data, key, capture_us }))
+            Ok(Some(Encoded { data, key, capture_us, refresh: false }))
         }
     }
 }
@@ -350,7 +472,7 @@ pub fn has_param_sets(codec: Codec, d: &[u8]) -> bool {
     codec == Codec::Av1 || d.windows(4).any(|w| w[..3] == [0, 0, 1] && want(w[3]))
 }
 
-impl Drop for Encoder {
+impl Drop for MfEncoder {
     fn drop(&mut self) {
         // SAFETY: shutting the MFT down ends its event queue, which ends the pump thread.
         unsafe {
@@ -401,8 +523,10 @@ mod tests {
 
     /// (device, luid, a converter + NV12 source) or None when this PC has no hardware encoder.
     fn rig(codec: Codec) -> Option<(ID3D11Device, i64, Convert, ID3D11Texture2D)> {
-        let (dev, ctx, _, luid) = capture::device("")?;
-        if !codecs_available(luid).contains(&codec) {
+        let device=capture::device("");
+        if std::env::var_os("SECPAR_WINDOWS_ENCODER").is_some() {assert!(device.is_some(),"explicit encoder test needs a real GPU device");}
+        let (dev, ctx, _, luid) = device?;
+        if !std::env::var("SECPAR_WINDOWS_ENCODER").is_ok_and(|s|s=="nvenc"||s.starts_with("ffmpeg-")) && !codecs_available(luid).contains(&codec) {
             eprintln!("no hardware {codec:?} encoder on this PC");
             return None;
         }
@@ -439,6 +563,20 @@ mod tests {
     }
 
     #[test]
+    fn selected_presets_produce_real_keyframes() {
+        let _com=crate::engine::Com::init();
+        let Some((dev,luid,mut conv,src))=rig(Codec::H264) else {return};
+        for preset in ["fast","balanced","quality"] {
+            let settings=Settings{backend:"auto".into(),preset:preset.into(),..Default::default()};
+            let mut enc=Encoder::selected(&dev,luid,Codec::H264,(1280,720),60,8000,&settings).unwrap();
+            let frames=enc.encode(&conv.convert(&src).unwrap(),123456,true).unwrap();
+            assert_eq!(frames.len(),1,"{preset} must not queue an extra frame");
+            assert!(frames[0].key && has_param_sets(Codec::H264,&frames[0].data));
+            assert_eq!(frames[0].capture_us,123456);
+        }
+    }
+
+    #[test]
     fn set_bitrate_applies_without_restart() {
         let _com = crate::engine::Com::init();
         let Some((dev, luid, mut conv, src)) = rig(Codec::H264) else { return };
@@ -450,5 +588,46 @@ mod tests {
         assert_eq!(enc.bitrate(), Some(3000));
         let after: usize = (0..5).map(|i| enc.encode(&conv.convert(&src).unwrap(), 10 + i, false).unwrap().len()).sum();
         assert!(after >= 4, "keeps encoding after the change");
+    }
+
+    /// The GPU's encoder refreshes gradually: after the first key frame no more come. With
+    /// SECPAR_REFRESH_DUMP set, the stream and a copy that starts 40 frames in without a key frame
+    /// are written there, to check with a decoder that the late start heals.
+    #[test]
+    fn the_encoder_refreshes_gradually_after_one_key_frame() {
+        let _com=crate::engine::Com::init();
+        let Some((dev,luid,mut conv,src))=rig(Codec::H264) else {return};
+        let settings=Settings{backend:"auto".into(),preset:"fast".into(),..Default::default()};
+        let mut enc=Encoder::selected(&dev,luid,Codec::H264,(1280,720),60,8000,&settings).unwrap();
+        let mut frames=Vec::new();
+        for i in 0..90u64 {
+            // A client that started decoding at frame 40 asks for a sweep, which heals its picture.
+            if i==41 {assert!(enc.recover());}
+            frames.extend(enc.encode(&conv.convert(&src).unwrap(),1000+i,i==0).unwrap());
+        }
+        assert!(frames[0].key);
+        assert!(frames[1..].iter().all(|f| !f.key),"no key frames after the first");
+        if let Ok(dir)=std::env::var("SECPAR_REFRESH_DUMP") {
+            let all:Vec<u8>=frames.iter().flat_map(|f| f.data.clone()).collect();
+            let head=&frames[0].data[..frames[0].data.windows(4).position(|w| w==[0,0,1,0x65]).unwrap()];
+            let late:Vec<u8>=head.iter().copied().chain(frames[40..].iter().flat_map(|f| f.data.clone())).collect();
+            std::fs::write(format!("{dir}/all.h264"),all).unwrap();
+            std::fs::write(format!("{dir}/late.h264"),late).unwrap();
+        }
+        assert!(frames.last().unwrap().refresh,"the stream says it refreshes gradually");
+        // Told not to (too slow with it on this GPU): an encoder that recovers with key frames.
+        let plain=Encoder::selected(&dev,luid,Codec::H264,(1280,720),60,8000,&Settings{no_refresh:true,..settings}).unwrap();
+        assert!(!plain.refreshing());
+    }
+
+    #[test]
+    fn recovery_point_marks_are_found_in_h264_and_hevc() {
+        // H.264: an SPS, then an SEI holding user data (5) and a recovery point (6).
+        let h264 = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x06, 5, 2, 9, 9, 6, 1, 0x84, 0x80, 0, 0, 1, 0x65, 0x88];
+        assert!(recovery_point(Codec::H264, &h264));
+        assert!(!recovery_point(Codec::H264, &[0, 0, 1, 0x06, 5, 1, 7, 0x80, 0, 0, 1, 0x41, 1]));
+        // HEVC: a prefix SEI (type 39) with a recovery point.
+        assert!(recovery_point(Codec::Hevc, &[0, 0, 1, 0x4e, 0x01, 6, 1, 0x84, 0x80, 0, 0, 1, 0x02, 1, 9]));
+        assert!(!recovery_point(Codec::Hevc, &[0, 0, 1, 0x02, 1, 6, 1, 0x84]));
     }
 }

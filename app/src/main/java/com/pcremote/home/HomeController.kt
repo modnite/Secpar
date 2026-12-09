@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -35,6 +36,8 @@ class HomeController(private val ctx: Context, private val scope: CoroutineScope
     val thumbs: StateFlow<Map<String, ImageBitmap>> = _thumbs
     private val conns = mutableMapOf<String, AgentConnection>()
     private val jobs = mutableListOf<Job>()
+    private var active = false
+    private var generation = 0L
 
     val cards: StateFlow<List<PcCardUi>> = combine(paired, live, streaming, locked) { agents, l, s, lk ->
         HomeModel.cards(agents, l, s, lk)
@@ -55,10 +58,14 @@ class HomeController(private val ctx: Context, private val scope: CoroutineScope
     }
 
     fun start() {
+        if (active) return
+        active = true
+        val epoch = ++generation
         lan.start()
         // Keystore decryption happens off the main thread
         scope.launch {
             val pcs = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { store.all() }
+            if (!active || generation != epoch) return@launch
             paired.value = pcs
             for (pc in pcs) if (pc.id !in conns) open(pc)
         }
@@ -72,6 +79,12 @@ class HomeController(private val ctx: Context, private val scope: CoroutineScope
                 live.value = live.value + (pc.id to st)
                 if (st is AgentState.Online && "thumb" in st.caps) c.send(Msg.ThumbSub(true))
                 if (st is AgentState.Online && "net" in st.caps) c.send(Msg.NetReq)
+                // Keep the computer's network addresses for Wake: pairing may have had none (older Linux hosts).
+                if (st is AgentState.Online && st.pc.macs.isNotEmpty()) launch(kotlinx.coroutines.Dispatchers.IO) {
+                    store.all().firstOrNull { it.id == pc.id }?.takeIf { it.macs.toSet() != st.pc.macs.toSet() }?.let {
+                        store.upsert(it.copy(macs = st.pc.macs)); refreshStore()
+                    }
+                }
             }
         }
         jobs += scope.launch {
@@ -102,6 +115,8 @@ class HomeController(private val ctx: Context, private val scope: CoroutineScope
     }
 
     fun stop() {
+        active = false
+        generation++
         lan.stop()
         jobs.forEach { it.cancel() }; jobs.clear()
         conns.values.forEach { it.close() }; conns.clear()
@@ -114,6 +129,28 @@ class HomeController(private val ctx: Context, private val scope: CoroutineScope
 
     fun rename(id: String, name: String) {
         store.all().firstOrNull { it.id == id }?.let { store.upsert(it.copy(name = name)); refreshStore() }
+    }
+
+    /**
+     * Sends a power action to the computer the account lists as [computerId], using this phone's
+     * credential for it. True when sent, false when the computer cannot take power actions, null when
+     * it does not answer.
+     */
+    suspend fun sendPower(computerId: String, m: Msg): Boolean? {
+        val pc = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { store.all() }
+            .firstOrNull { it.accountComputer == computerId } ?: return null
+        (conns[pc.id]?.state?.value as? AgentState.Online)?.let { st -> return "power" in st.caps && conns[pc.id]?.send(m) == true }
+        val c = AgentConnection.forPc(pc, scope)
+        try {
+            scope.launch { c.hello(pc.token, Build.MODEL) }
+            val st = kotlinx.coroutines.withTimeoutOrNull(15_000) {
+                c.state.first { it is AgentState.Online || it is AgentState.Failed }
+            } as? AgentState.Online ?: return null
+            if ("power" !in st.caps) return false
+            val sent = c.send(m)
+            kotlinx.coroutines.delay(1000) // let the frame leave before closing
+            return sent
+        } finally { c.close() }
     }
 
     /**

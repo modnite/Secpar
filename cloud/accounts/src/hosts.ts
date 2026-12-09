@@ -1,5 +1,6 @@
 import { importX509, exportJWK, calculateJwkThumbprint, jwtVerify, type JWTPayload } from "jose";
 import { ownerRoutes } from "./ownership";
+import { EFFECTIVE, flags, friendSettings, saveSettings } from "./settings";
 
 interface Environment { DB: D1Database; PUBLIC_ORIGIN: string; GRANT_PRIVATE_JWK: string }
 interface Owner { id: string }
@@ -8,6 +9,8 @@ interface Helpers {
   fail(status: number, code: string): never;
   hash(value: string): Promise<string>;
   limit(request: Request, env: unknown, operation: string, maximum: number): Promise<void>;
+  /** The owner's apps, and their friends', should look again. */
+  changed?(owner: string): void;
 }
 const now = () => Math.floor(Date.now()/1000);
 const q = (env: Environment, sql: string, ...args: (string|number)[]) => env.DB.prepare(sql).bind(...args);
@@ -29,25 +32,63 @@ export async function hostRoutes(request: Request, env: Environment, me: Owner|n
     if(!token) api.fail(401,"host_auth_required");
     const machine=await q(env,"SELECT k.computer,c.owner,k.certificate_fp,c.name,c.platform,k.credential_hash FROM host_keys k JOIN computers c ON c.id=k.computer WHERE k.credential_hash=?",await api.hash(token)).first<Machine>();
     if(!machine) api.fail(401,"host_credential_revoked");
+    if(method!=="GET"&&path!=="/v1/host/heartbeat") api.changed?.(machine.owner);
     const ownerResponse = await ownerRoutes(request, env, null, machine, api);
     if(ownerResponse) return ownerResponse;
     const {credential_hash: _credentialHash, ...publicMachine} = machine;
     if(path==="/v1/host/status" && method==="GET") return json(publicMachine);
     if(path==="/v1/host/heartbeat" && method==="POST") {
       await api.limit(request,env,"host_heartbeat",120);
-      await q(env,"UPDATE host_keys SET last_seen=? WHERE computer=?",now(),machine.computer).run();
-      return json({...publicMachine,sharing:false}); // Sharing is deliberately disabled until host enforcement exists.
+      // Old hosts send nothing, which means not sharing. A host sharing with friends says so
+      // every beat, so switching it off or going offline removes it from friends' lists.
+      let presence:Record<string,unknown>={};
+      if((request.headers.get("content-type")??"").includes("json")) {
+        try { presence=await request.json() as Record<string,unknown>; } catch { api.fail(400,"invalid_presence"); }
+      }
+      const sharing=presence.sharing===true;
+      let pc:string|null=null, relay:string|null=null;
+      // Who is connected, for the owner's Computers tab: up to eight short plain names.
+      const viewers=Array.isArray(presence.viewers)?presence.viewers.filter((v):v is string=>typeof v==="string"&&v.length>0&&v.length<=64&&!/[\u0000-\u001f]/.test(v)).slice(0,8):[];
+      if(sharing) {
+        if(typeof presence.pc!=="string"||!/^[a-f0-9-]{36}$/.test(presence.pc)) api.fail(400,"invalid_presence");
+        pc=presence.pc;
+        try {
+          const url=new URL(String(presence.relay));
+          if(url.protocol!=="https:"||url.username||url.password||url.search||url.hash||url.pathname!=="/") throw new Error("relay");
+          relay=url.origin;
+        } catch { api.fail(400,"invalid_presence"); }
+      }
+      // Only a beat that changes what others see tells their apps: coming online, sharing, who is on.
+      const before=await q(env,"SELECT last_seen,sharing,COALESCE(pc,'') AS pc,COALESCE(relay,'') AS relay,COALESCE(viewers,'[]') AS viewers FROM host_keys WHERE computer=?",machine.computer).first<{last_seen:number|null;sharing:number;pc:string;relay:string;viewers:string}>();
+      if(!before||(before.last_seen??0)<=now()-90||before.sharing!==(sharing?1:0)||before.pc!==(pc??"")||before.relay!==(relay??"")||before.viewers!==JSON.stringify(viewers)) api.changed?.(machine.owner);
+      await q(env,"UPDATE host_keys SET last_seen=?,sharing=?,pc=NULLIF(?,''),relay=NULLIF(?,''),viewers=? WHERE computer=?",now(),sharing?1:0,pc??"",relay??"",JSON.stringify(viewers),machine.computer).run();
+      // The owner's username, so the host can list the owner's own devices under it.
+      const owner=await q(env,"SELECT handle FROM accounts WHERE id=?",machine.owner).first<{handle:string|null}>();
+      return json({...publicMachine,sharing,owner_handle:owner?.handle??null});
     }
     if(path==="/v1/host/link" && method==="DELETE") {
       await unlink(env,machine.computer);
       return json({unlinked:true});
+    }
+    if(path==="/v1/host/friends" && method==="GET") {
+      await api.limit(request,env,"host_friends",120);
+      const rows=await q(env,"SELECT x.id,x.handle,COALESCE(s.input,'view') AS input,COALESCE(s.connect,'ask') AS connect,"+EFFECTIVE+" FROM friends f JOIN accounts x ON x.id=CASE WHEN f.a=? THEN f.b ELSE f.a END LEFT JOIN friend_settings s ON s.owner=? AND s.friend=x.id WHERE (f.a=? OR f.b=?) AND f.state='accepted' AND NOT EXISTS(SELECT 1 FROM blocks z WHERE (z.owner=? AND z.blocked=x.id) OR (z.owner=x.id AND z.blocked=?))",machine.owner,machine.owner,machine.owner,machine.owner,machine.owner,machine.owner).all();
+      return json(flags(rows.results));
+    }
+    const setting=path.match(/^\/v1\/host\/friends\/([A-Za-z0-9_-]{1,64})\/settings$/);
+    if(setting && method==="PUT") {
+      await api.limit(request,env,"host_friend_settings",120);
+      if(!await friends(env,machine.owner,setting[1])) api.fail(404,"account_unavailable");
+      if(!await saveSettings(env,machine.owner,setting[1],await api.body(request))) api.fail(400,"invalid_value");
+      return json(await friendSettings(env,machine.owner,setting[1]));
     }
     const lease=path.match(/^\/v1\/host\/requests\/([a-f0-9-]{36})$/);
     if(lease && method==="GET") {
       const row=await q(env,"SELECT id,guest,approved,state,expires FROM connection_requests WHERE id=? AND computer=?",lease[1],machine.computer).first<{id:string;guest:string;approved:string|null;state:string;expires:number}>();
       if(!row) api.fail(404,"request_not_found");
       const active=row.state==="claimed"&&row.expires>now()&&await friends(env,machine.owner,row.guest);
-      return json({...row,approved:row.approved?JSON.parse(row.approved):[],active});
+      const policy=await q(env,"SELECT COALESCE(input,'view') AS input,COALESCE(connect,'ask') AS connect FROM friend_settings WHERE owner=? AND friend=?",machine.owner,row.guest).first<{input:string;connect:string}>();
+      return json({...row,approved:row.approved?JSON.parse(row.approved):[],active,input:policy?.input??"view",connect:policy?.connect??"ask"});
     }
     return json({error:"host_scope_denied"},403);
   }
@@ -115,8 +156,9 @@ export async function hostRoutes(request: Request, env: Environment, me: Owner|n
     return json({unlinked:true});
   }
   if(path==="/v1/friend-computers"&&method==="GET") {
-    const rows=await q(env,"SELECT c.id,c.name,c.platform,c.owner FROM computers c JOIN host_keys k ON k.computer=c.id JOIN friends f ON (f.a=? AND f.b=c.owner) OR (f.b=? AND f.a=c.owner) WHERE f.state='accepted' AND k.sharing=1 AND k.last_seen>? AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.owner=? AND b.blocked=c.owner) OR (b.owner=c.owner AND b.blocked=?))",me.id,me.id,now()-90,me.id,me.id).all();
-    return json(rows.results);
+    const rows=await q(env,"SELECT c.id,c.name,c.platform,c.owner,o.handle AS owner_handle,COALESCE(s.connect,'ask') AS connect,"+EFFECTIVE+" FROM computers c JOIN accounts o ON o.id=c.owner JOIN host_keys k ON k.computer=c.id JOIN friends f ON (f.a=? AND f.b=c.owner) OR (f.b=? AND f.a=c.owner) LEFT JOIN friend_settings s ON s.owner=c.owner AND s.friend=? WHERE f.state='accepted' AND k.sharing=1 AND k.last_seen>? AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.owner=? AND b.blocked=c.owner) OR (b.owner=c.owner AND b.blocked=?))",me.id,me.id,me.id,now()-90,me.id,me.id).all();
+    // What the owner lets this account do there, so a client can say so before asking.
+    return json(flags(rows.results));
   }
   return null;
 }

@@ -33,7 +33,7 @@ The first frame from the client must be either `pair` or `hello`. Anything else 
 → {"t":"pair","otp":"<t from QR>","device":"Pixel 8","pin":"4821"}
 ← {"t":"paired","token":"<43 chars base64url, 256-bit>","pc":{...PcInfo}}
 ```
-- `pin`: optional and ignored (v1 used it to pair Moonlight with Sunshine).
+- `pin`: optional and ignored (v1 used it to pair the reference client with the reference host).
 - `paired` is sent once the device token is stored, followed by `remote` (docs/remote-protocol.md) when a rendezvous Worker is configured.
 - Errors: `bad_otp` (wrong or expired).
 - After `paired`, the session is authenticated, exactly as if `hello` had succeeded.
@@ -68,9 +68,13 @@ The host releases every key and button that is still held when a connection clos
 → {"t":"pad","id":0,"btn":4096,"lt":0,"rt":255,"lx":0,"ly":-32768,"rx":1200,"ry":0}
 ```
 - XInput state. `btn` is the XInput button mask; triggers are 0–255; sticks are int16.
-- The host creates a virtual Xbox 360 controller (ViGEm) per `id` (0–3) on the first `pad` message, and removes it 5 s after the connection closes.
+- The host creates a virtual Xbox 360 controller per `id` (0–3) on the first `pad` message, and removes it 5 s after the connection closes. A phone that reconnects within those 5 s replaces its old controllers at once. Windows uses VIIPER with the usbip-win2 driver. Linux uses `/dev/uinput` and offers `pad` only when it can write to it (`docs/linux.md`).
+- `pad` also arrives inside PRS `INPUT` events (`docs/stream-protocol.md`) and drives the same controllers.
+- Without a working controller driver the host answers `pad` with `error{code:"unsupported", of:"pad"}`.
 - `{"t":"pad.off","id":0}` removes it immediately.
+- `{"t":"pad.kind","kind":"ds4"}` sets what the connection's next controllers appear as: `x360`, `ds4` or `dualsense`. A host lists the kinds it can create besides Xbox 360 as capabilities `pad.ds4` and `pad.dualsense`; clients send `pad.kind` only for a listed kind. Controllers already plugged, including ones kept from an earlier connection, keep their kind. Windows hosts create all three; Linux hosts create the PlayStation kinds when they may use `/dev/uhid`. (`ns2pro` is still parsed but no host offers it.)
 - Host → client: `{"t":"rumble","id":0,"lo":0-255,"hi":0-255}`.
+- Which clients send `pad` from physical controllers, and what each host needs: `docs/gamepad.md`.
 
 ## Media (cap `media`)
 ```json
@@ -81,6 +85,7 @@ The host releases every key and button that is still held when a connection clos
 - `c` is one of `play_pause`, `next`, `prev`, `vol_up`, `vol_down`, `mute`, `vol_set` (with `"v":0-100`).
 - While subscribed, the host pushes `media` on every change, and once immediately.
 - `title`, `artist` and `app` may be empty strings.
+- Windows reads the current media session. Linux reads the MPRIS player that is playing (else the first with a track) and the default audio sink through `wpctl` or `pactl`. With no player, transport commands do nothing and `title`, `artist` and `app` are empty.
 
 ## Clipboard (cap `clip`)
 ```json
@@ -116,7 +121,20 @@ The host releases every key and button that is still held when a connection clos
 ← {"t":"file.offer","id","name":"Trip/a.jpg","size"} (one per file, at most 5000)
 ```
 - `path: ""` lists the user's folders and the drives. Hidden and system entries are left out; folders come first.
+- On Linux `path: ""` lists Home, the user's Desktop, Documents, Downloads, Pictures, Videos and Music folders, and `/`. Paths in `fs.list`, `fs.get` and `file.done` are native paths (`/home/ada/Downloads/Secpar/photo.jpg`). Dot-files are hidden in listings.
+- Both hosts refuse `file.begin`, `fs.list` and `fs.get` (`file.error` `denied`, or `error` `unsupported`) while file transfer is off in the host's settings.
 - Offers from `fs.get` use relative names like the uploads above.
+
+Hosts with `fsbatch` accept an optional integer `batch` on `fs.get` and echo it on every
+`file.offer` produced by that request, including asynchronously enumerated folder children.
+Older requests and unsolicited offers omit it. Desktop cancel-all increments its batch,
+rejects every later offer from earlier batches, rejects queued offers before cancelling the
+active file, and deletes its partial file. The host checks `file.cancel` cancellation before
+each outgoing chunk; its cancellation state belongs to that connection. Uploads are independent.
+Against hosts without `fsbatch`, after cancel-all the client rejects later offers and requires
+reconnecting before another download, because those hosts cannot distinguish old folder children
+from a new request. Optional fields preserve Android and older-client compatibility.
+
 
 **Binary chunk layout:** `[0x01][16-byte uuid][8-byte offset, big-endian][data ≤ 256 KiB]`.
 
@@ -140,6 +158,7 @@ The host releases every key and button that is still held when a connection clos
 → {"t":"thumb.sub","on":true}
 ```
 - While subscribed, the host sends a binary frame `[0x02][JPEG]` with the primary display scaled to 320 px wide, quality 60, every 5 s, plus one immediately.
+- A Linux host reuses the screen sharing permission saved by an earlier stream. With none saved, or while any stream runs, it sends no frame. It never asks for permission for a preview (`docs/linux.md`).
 
 ## Status and network (cap `net`)
 ```json
@@ -147,7 +166,7 @@ The host releases every key and button that is still held when a connection clos
 → {"t":"net"}
 ← {"t":"net","lan":["192.168.0.126"],"public":"203.0.113.7","anywhere":true,"upnp":true}
 ```
-- `status` is reserved (v1 pushed it while Sunshine streamed); v2 hosts don't send it.
+- `status` is reserved (v1 pushed it while the reference host streamed); v2 hosts don't send it.
 - `public` is null when unknown.
 
 ## Streaming (cap `stream`)
@@ -165,3 +184,4 @@ The host advertises mDNS `_pcremote._udp.local`, port 47999, with TXT `id=<PcInf
 {"t":"error","code":"<code>","msg":"<human readable>","of":"<request t, optional>"}
 ```
 Codes: `unauthorized`, `revoked`, `bad_otp`, `bad_request`, `unsupported`, `internal`.
+

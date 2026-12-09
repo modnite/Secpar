@@ -2,6 +2,15 @@ apply plugin: 'com.android.application'
 apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 apply plugin: 'org.jetbrains.kotlin.plugin.serialization'
 
+// Release signing comes from ~/.pcremote/keystore.properties (kept out of the repo).
+def releaseKeystoreProperties = new File(System.getProperty('user.home'), '.pcremote/keystore.properties')
+def releaseSigning = new Properties()
+if (releaseKeystoreProperties.isFile()) {
+    releaseKeystoreProperties.withInputStream { releaseSigning.load(it) }
+}
+def hasReleaseSigning = releaseSigning['storeFile'] && releaseSigning['keyAlias'] &&
+        releaseSigning.containsKey('storePassword') && releaseSigning.containsKey('keyPassword')
+
 android {
     compileSdk 37
 
@@ -14,8 +23,8 @@ android {
         minSdk 26
         targetSdk 36
 
-        versionName "3.8.0"
-        versionCode = 523
+        versionName "4.2.0-r61"
+        versionCode = 626
     }
 
     flavorDimensions.add("root")
@@ -46,17 +55,13 @@ android {
         lintConfig file('lint.xml')
     }
 
-    // Release signing comes from ~/.pcremote/keystore.properties (kept out of the repo).
-    def ksFile = new File(System.getProperty("user.home"), ".pcremote/keystore.properties")
     signingConfigs {
-        if (ksFile.exists()) {
+        if (hasReleaseSigning) {
             release {
-                def ks = new Properties()
-                ksFile.withInputStream { ks.load(it) }
-                storeFile new File(ks['storeFile'])
-                storePassword ks['storePassword']
-                keyAlias ks['keyAlias']
-                keyPassword ks['keyPassword']
+                storeFile new File(releaseSigning['storeFile'])
+                storePassword releaseSigning['storePassword']
+                keyAlias releaseSigning['keyAlias']
+                keyPassword releaseSigning['keyPassword']
             }
         }
     }
@@ -71,22 +76,55 @@ android {
             resValue "string", "app_label", "Secpar"
             resValue "string", "app_label_root", "Secpar"
 
+            // Phones are 64-bit ARM. Other ABIs only add native-library weight; debug
+            // builds keep every ABI so the x86-64 emulator still works.
+            ndk { abiFilters += ['arm64-v8a', 'armeabi-v7a'] }
             minifyEnabled true
             shrinkResources true
-            signingConfig ksFile.exists() ? signingConfigs.release : signingConfigs.debug
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    // AAudio output for stream audio (app/src/main/cpp).
+    ndkVersion "28.2.13676358"
+    externalNativeBuild {
+        cmake {
+            path "src/main/cpp/CMakeLists.txt"
+            version "3.22.1"
         }
     }
 
     packaging {
         resources {
             excludes += '/META-INF/*.md'
+            // BouncyCastle's post-quantum test vectors; the stream's certificate
+            // code never uses them.
+            excludes += 'org/bouncycastle/pqc/**'
         }
+        // Native libraries are stored compressed, which halves the download.
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+}
+
+if (!hasReleaseSigning) {
+    def requireReleaseSigning = tasks.register('requireReleaseSigning') {
+        doLast {
+            throw new GradleException('Android release signing requires storeFile, storePassword, keyAlias and keyPassword in ~/.pcremote/keystore.properties.')
+        }
+    }
+    androidComponents.onVariants(androidComponents.selector().withBuildType('release')) { variant ->
+        variant.lifecycleTasks.registerPreBuild(requireReleaseSigning)
     }
 }
 
 dependencies {
     implementation 'com.squareup.okhttp3:okhttp:5.5.0'
+
 
     implementation platform('androidx.compose:compose-bom:2025.10.00')
     implementation 'androidx.compose.material3:material3'
@@ -97,14 +135,8 @@ dependencies {
     debugImplementation 'androidx.compose.ui:ui-tooling'
     implementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0'
     implementation 'androidx.navigation:navigation-compose:2.9.5'
-    // Bundled on-device camera detector plus a ZXing fallback; no model download required.
-    implementation 'com.google.zxing:core:3.5.3'
-    implementation 'com.google.mlkit:barcode-scanning:17.3.0'
     androidTestImplementation 'androidx.test:runner:1.6.2'
     androidTestImplementation 'androidx.test.ext:junit:1.2.1'
-    implementation 'androidx.camera:camera-camera2:1.4.2'
-    implementation 'androidx.camera:camera-lifecycle:1.4.2'
-    implementation 'androidx.camera:camera-view:1.4.2'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.bouncycastle:bcpkix-jdk18on:1.85' // test certificates only
     testImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2'

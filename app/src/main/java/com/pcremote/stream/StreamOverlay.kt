@@ -1,37 +1,63 @@
 package com.pcremote.stream
 
 import androidx.compose.animation.*
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.KeyboardTab
-import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pcremote.R
+import com.pcremote.stream2.RESIZE_UNSUPPORTED
+import com.pcremote.stream2.STREAM_SIZES
+import com.pcremote.stream2.sizeLabel
 import com.pcremote.ui.components.GhostButton
 import com.pcremote.ui.components.PrimaryButton
 import com.pcremote.ui.components.StatusDot
 import com.pcremote.ui.theme.LocalMidnight
+import com.pcremote.ui.theme.MenuColors
+import com.pcremote.ui.theme.MenuTokens
+import kotlinx.coroutines.delay
 import com.pcremote.ui.theme.MidnightShapes
 import com.pcremote.ui.theme.rememberHaptics
 
@@ -54,198 +80,182 @@ private fun glass() = LocalMidnight.current.surface.copy(alpha = 0.86f)
 @Composable
 internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, onLocalUi: (Boolean) -> Unit = {}) {
     var panel by remember { mutableStateOf(false) }
+    BackHandler(enabled = panel) { panel = false }
     DisposableEffect(panel, state.keyboardOpen) {
         onLocalUi(panel || state.keyboardOpen)
         onDispose { }
     }
-    Box(Modifier.fillMaxSize()) {
+    BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
         AnimatedVisibility(state.connecting != null, enter = fadeIn(), exit = fadeOut()) {
             Connecting(state.pcName, state.connecting.orEmpty(), a::disconnect)
         }
-        if (!state.connected) return@Box
-        StatsPill(state, Modifier.align(Alignment.TopStart).padding(12.dp))
-        if (state.offerLowerQuality) LowerQualityChip(a, Modifier.align(Alignment.TopCenter).padding(top = 12.dp))
+        if (!state.connected) return@BoxWithConstraints
+        LaunchedEffect(state.buttonHidden) { if (state.buttonHidden) panel = false }
+        // With a TV remote or keyboard the floating button holds focus whenever the menu is closed:
+        // the arrows go to the computer then (a remote's arrows count as a controller's D-pad), so
+        // focus could never reach it, and select opens the menu from anywhere in the stream.
+        val button = remember { FocusRequester() }
+        val keys = LocalInputModeManager.current.inputMode == InputMode.Keyboard
+        LaunchedEffect(panel, keys, state.buttonHidden) {
+            if (keys && !panel && !state.buttonHidden) { withFrameNanos { }; runCatching { button.requestFocus() } }
+        }
+        if (!state.buttonHidden) Box(Modifier.align(Alignment.TopStart).zIndex(2f).padding(MenuTokens.BUTTON_MARGIN.dp).size(MenuTokens.BUTTON.dp)
+            .focusRequester(button)
+            .clip(RoundedCornerShape(MenuTokens.BUTTON_RADIUS.dp)).background(MenuColors.buttonFill)
+            .semantics { contentDescription = "Stream menu" }
+            .clickable(remember { MutableInteractionSource() }, null) { panel = !panel }, contentAlignment = Alignment.Center) {
+            Image(painterResource(R.drawable.secpar_mark), null, Modifier.size(MenuTokens.LOGO.dp))
+        }
+        val strip = state.showPerf || state.resizeNotice
+        if (strip) StatsStrip(StreamMenuModel.stripText(state.resizeNotice, RESIZE_UNSUPPORTED, state.perfText),
+            if (state.buttonHidden) 12.dp else 60.dp, Modifier.align(Alignment.TopStart))
         AnimatedVisibility(state.keyboardOpen, Modifier.align(Alignment.TopCenter).padding(top = 56.dp),
             enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut()) {
             KeyboardBar(state, a)
         }
-        EdgeHandle(Modifier.align(Alignment.CenterEnd)) { panel = true }
         // Scrim + side panel
         AnimatedVisibility(panel, enter = fadeIn(), exit = fadeOut()) {
-            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f))
-                .clickable(remember { MutableInteractionSource() }, null) { panel = false })
+            Box(Modifier.fillMaxSize().background(Color.Transparent)
+                .pointerInput(Unit) { detectTapGestures { panel = false } })
         }
-        AnimatedVisibility(panel, Modifier.align(Alignment.CenterEnd),
-            enter = slideInHorizontally { it } + fadeIn(), exit = slideOutHorizontally { it } + fadeOut()) {
-            EdgePanel(state, a) { panel = false }
+        val wide = maxWidth >= 320.dp
+        val top = if (wide) StreamMenuModel.panelTop(strip).dp else 64.dp
+        AnimatedVisibility(panel, Modifier.align(Alignment.TopStart).padding(start = if (wide) MenuTokens.PANEL_X.dp else 12.dp, top = top, end = 12.dp, bottom = 12.dp),
+            enter = fadeIn(), exit = fadeOut()) {
+            EdgePanel(state, a, Modifier.heightIn(max = (maxHeight - top - 12.dp).coerceAtLeast(120.dp))) { panel = false }
         }
 
     }
 }
 
 @Composable
-private fun StatsPill(state: ToolbarState, modifier: Modifier) {
-    val c = LocalMidnight.current
-    val (col, label) = when (state.link) {
-        LinkState.GOOD -> c.ok to R.string.pcr_link_good
-        LinkState.POOR -> c.warn to R.string.pcr_link_poor
-        LinkState.RECONNECTING -> c.bad to R.string.pcr_link_reconnecting
-    }
-    Column(modifier) {
-        Row(
-            Modifier.clip(MidnightShapes.pill).background(glass()).clickable { state.showPerf = !state.showPerf }
-                .padding(start = 4.dp, end = 12.dp, top = 2.dp, bottom = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            StatusDot(col, live = state.link == LinkState.GOOD, size = 7.dp)
-            Text(stringResource(label), color = c.text, style = MaterialTheme.typography.labelMedium)
-        }
-        AnimatedVisibility(state.showPerf && state.perfText.isNotEmpty()) {
-            Text(state.perfText, color = c.text, fontSize = 11.sp, lineHeight = 14.sp,
-                modifier = Modifier.padding(top = 6.dp).clip(MidnightShapes.control).background(glass()).padding(10.dp))
-        }
+private fun StatsStrip(text: String, start: androidx.compose.ui.unit.Dp, modifier: Modifier) {
+    Box(modifier.fillMaxWidth().height(MenuTokens.STRIP_HEIGHT.dp).background(MenuColors.stripFill).padding(horizontal = start),
+        contentAlignment = Alignment.Center) {
+        Text(text, color = MenuColors.text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
     }
 }
 
 @Composable
-private fun LowerQualityChip(a: ToolbarActions, modifier: Modifier) {
-    val c = LocalMidnight.current
-    Row(
-        modifier.clip(MidnightShapes.pill).background(glass()).border(1.dp, c.warn.copy(alpha = 0.6f), MidnightShapes.pill)
-            .clickable(onClick = a::lowerQuality).padding(horizontal = 14.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(Icons.Rounded.NetworkCheck, null, tint = c.warn, modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(8.dp))
-        Text(stringResource(R.string.pcr_tb_lower_quality), color = c.text, style = MaterialTheme.typography.labelLarge)
-    }
-}
-
-/** A slim handle on the right edge: tap it or swipe left from it to open the panel. */
-@Composable
-private fun EdgeHandle(modifier: Modifier, open: () -> Unit) {
-    val c = LocalMidnight.current
-    val haptics = rememberHaptics()
-    Box(
-        modifier.width(28.dp).height(120.dp)
-            .pointerInput(Unit) { detectHorizontalDragGestures { _, drag -> if (drag < -12f) { haptics.tick(); open() } } }
-            .clickable(remember { MutableInteractionSource() }, null) { haptics.tick(); open() },
-        contentAlignment = Alignment.CenterEnd,
-    ) {
-        Box(Modifier.padding(end = 6.dp).width(5.dp).height(56.dp).clip(MidnightShapes.pill).background(c.text.copy(alpha = 0.45f)))
-    }
+internal fun MenuDivider() {
+    Box(Modifier.fillMaxWidth().padding(vertical = MenuTokens.DIVIDER_GAP.dp).height(1.dp).background(MenuColors.divider))
 }
 
 @Composable
-private fun EdgePanel(state: ToolbarState, a: ToolbarActions, close: () -> Unit) {
-    val c = LocalMidnight.current
-    Column(
-        Modifier.fillMaxHeight().width(320.dp).clip(MidnightShapes.card).background(c.surface.copy(alpha = 0.94f))
-            .border(1.dp, c.border, MidnightShapes.card).verticalScroll(rememberScrollState()).padding(20.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.pcr_controls), color = c.text, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-            Tile(Icons.Rounded.Close, null, compact = true, onClick = close)
-        }
-        Spacer(Modifier.height(16.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Tile(Icons.Rounded.Keyboard, R.string.pcr_tb_keyboard, active = state.keyboardOpen, modifier = Modifier.weight(1f)) {
-                a.keyboard(); close()
-            }
-            Tile(if (state.trackpad) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
-                if (state.trackpad) R.string.pcr_trackpad else R.string.pcr_direct_touch, modifier = Modifier.weight(1f)) {
-                state.trackpad = !state.trackpad; a.setTrackpad(state.trackpad)
-            }
-            Tile(Icons.Rounded.Speed, R.string.pcr_tb_stats, active = state.showPerf, modifier = Modifier.weight(1f)) {
-                state.showPerf = !state.showPerf
-            }
-        }
-        Spacer(Modifier.height(10.dp))
-        if (state.canCaptureMouse) Tile(Icons.Rounded.Mouse, R.string.secpar_capture_mouse, wide = true,
-            active = state.mouseCaptured, modifier = Modifier.fillMaxWidth()) {
-            close(); a.captureMouse()
-        }
-        if (state.canPip) {
-            Spacer(Modifier.height(8.dp))
-            Tile(Icons.Rounded.PictureInPictureAlt, R.string.secpar_pip, wide = true,
-                modifier = Modifier.fillMaxWidth()) { close(); a.pictureInPicture() }
-        }
-        if (state.displays.size > 1) {
-            Section(R.string.pcr_tb_displays)
-            state.displays.forEach { d ->
-                Tile(Icons.Rounded.Monitor, null, text = d.name, wide = true, active = d.id == state.display,
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
-                    if (d.id != state.display) { state.display = d.id; a.selectDisplay(d.id) }
-                    close()
+private fun EdgePanel(state: ToolbarState, a: ToolbarActions, modifier: Modifier, close: () -> Unit) {
+    var page by remember { mutableStateOf(MenuPage.MAIN) }
+    var audioDetails by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    // With a remote or keyboard, focus starts on the page's first row, so the D-pad moves through it.
+    val first = remember(page) { FirstRow(FocusRequester()) }
+    val keys = LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    LaunchedEffect(page, keys) { if (keys) { withFrameNanos { }; runCatching { first.requester.requestFocus() } } }
+    if (page == MenuPage.STATS) LaunchedEffect(Unit) {
+        while (true) { audioDetails = a.audioDetails(); delay(1000) }
+    }
+    CompositionLocalProvider(LocalFirstRow provides first) {
+    Column(modifier.widthIn(max = MenuTokens.PANEL_WIDTH.dp).fillMaxWidth()
+        .clip(RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
+        .background(MenuColors.fill)
+        .verticalScroll(rememberScrollState()).padding(MenuTokens.PANEL_PADDING.dp)) {
+        if (page == MenuPage.MAIN) {
+            for (row in StreamMenuModel.mainRows(state.canPip, state.displays.size, state.audioOn)) when (row) {
+                MenuRow.MUTE -> StreamMenuRow(R.drawable.lucide_volume_x, row.label, checked = state.muted) {
+                    state.muted = !state.muted; a.setMuted(state.muted)
+                }
+                MenuRow.KEYBOARD -> StreamMenuRow(R.drawable.lucide_keyboard, row.label, checked = state.keyboardOpen) { a.keyboard(); close() }
+                MenuRow.TRACKPAD -> StreamMenuRow(R.drawable.lucide_mouse, row.label, checked = state.trackpad) {
+                    state.trackpad = !state.trackpad; a.setTrackpad(state.trackpad); close()
+                }
+                MenuRow.PICTURE_IN_PICTURE -> StreamMenuRow(R.drawable.lucide_picture_in_picture_2, row.label) { close(); a.pictureInPicture() }
+                MenuRow.RESOLUTION -> StreamMenuRow(R.drawable.lucide_monitor, row.label, value = sizeLabel(state.sizeW, state.sizeH), arrow = true) { page = MenuPage.RESOLUTION }
+                MenuRow.SWITCH_DISPLAY -> StreamMenuRow(R.drawable.lucide_monitor, row.label, arrow = true) { page = MenuPage.DISPLAYS }
+                MenuRow.STREAM_STATS -> StreamMenuRow(R.drawable.lucide_chart_no_axes_column_increasing, row.label, arrow = true) { page = MenuPage.STATS }
+                MenuRow.DISCONNECT -> {
+                    MenuDivider()
+                    StreamMenuRow(R.drawable.lucide_log_out, row.label, value = StreamMenuModel.DISCONNECT_HINT, destructive = true) { a.disconnect() }
                 }
             }
-        }
-        Section(R.string.pcr_tb_media_keys)
-        Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-            Tile(Icons.Rounded.SkipPrevious, null, compact = true) { a.shortcut(Shortcut.PREV) }
-            Tile(Icons.Rounded.PlayArrow, null, compact = true) { a.shortcut(Shortcut.PLAY_PAUSE) }
-            Tile(Icons.Rounded.SkipNext, null, compact = true) { a.shortcut(Shortcut.NEXT) }
-            Tile(Icons.Rounded.VolumeDown, null, compact = true) { a.shortcut(Shortcut.VOL_DOWN) }
-            Tile(Icons.Rounded.VolumeUp, null, compact = true) { a.shortcut(Shortcut.VOL_UP) }
-            Tile(Icons.Rounded.VolumeOff, null, compact = true) { a.shortcut(Shortcut.MUTE) }
-        }
-        Section(R.string.pcr_shortcuts)
-        val shortcuts: List<Triple<ImageVector, Int, () -> Unit>> = listOf(
-            Triple(Icons.Rounded.Window, R.string.pcr_tb_windows_key) { a.shortcut(Shortcut.WIN) },
-            Triple(Icons.Rounded.SwapHoriz, R.string.pcr_tb_alt_tab) { a.shortcut(Shortcut.ALT_TAB) },
-            Triple(Icons.Rounded.ContentCopy, R.string.pcr_tb_copy) { a.shortcut(Shortcut.COPY) },
-            Triple(Icons.Rounded.ContentPaste, R.string.pcr_tb_paste) { a.shortcut(Shortcut.PASTE) },
-            Triple(Icons.Rounded.SpaceDashboard, R.string.pcr_sc_desktop) { a.keys(chord(listOf(0x5B, 0x44))) },
-            Triple(Icons.Rounded.Screenshot, R.string.pcr_sc_snip) { a.keys(chord(listOf(0x5B, 0x10, 0x53))) },
-            Triple(Icons.Rounded.Monitor, R.string.pcr_sc_taskmgr) { a.keys(chord(listOf(0x11, 0x10, VK_ESC))) },
-            Triple(Icons.Rounded.Close, R.string.pcr_sc_close_window) { a.keys(chord(listOf(0x12, 0x73))) },
-        )
-        shortcuts.chunked(2).forEach { row ->
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(bottom = 10.dp)) {
-                row.forEach { (icon, label, action) -> Tile(icon, label, wide = true, modifier = Modifier.weight(1f), onClick = action) }
-            }
-        }
-        Spacer(Modifier.height(12.dp))
-        GhostButton(stringResource(R.string.pcr_tb_disconnect), a::disconnect, Modifier.fillMaxWidth(), Icons.Rounded.PowerSettingsNew)
-    }
-}
-
-@Composable
-private fun Section(title: Int) {
-    Spacer(Modifier.height(22.dp))
-    Text(stringResource(title).uppercase(), color = LocalMidnight.current.textDim, style = MaterialTheme.typography.labelSmall,
-        letterSpacing = 1.2.sp, modifier = Modifier.padding(bottom = 10.dp))
-}
-
-@Composable
-private fun Tile(icon: ImageVector, label: Int?, modifier: Modifier = Modifier, active: Boolean = false, compact: Boolean = false,
-                 wide: Boolean = false, text: String? = null, onClick: () -> Unit) {
-    val c = LocalMidnight.current
-    val haptics = rememberHaptics()
-    val bg = if (active) c.accent.copy(alpha = 0.22f) else c.surfaceHigh
-    if (wide) {
-        Row(modifier.clip(MidnightShapes.control).background(bg).clickable { haptics.tick(); onClick() }.padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Icon(icon, null, tint = c.accent, modifier = Modifier.size(20.dp))
-            Spacer(Modifier.width(10.dp))
-            (text ?: label?.let { stringResource(it) })?.let { Text(it, color = c.text, style = MaterialTheme.typography.labelMedium, maxLines = 1, modifier = Modifier.weight(1f)) }
-        }
-    } else {
-        Column(
-            modifier.clip(MidnightShapes.control).background(bg).clickable { haptics.tick(); onClick() }
-                .padding(if (compact) 10.dp else 14.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Icon(icon, label?.let { stringResource(it) }, tint = if (active) c.accent else c.text, modifier = Modifier.size(22.dp))
-            if (label != null && !compact) {
-                Spacer(Modifier.height(6.dp))
-                Text(stringResource(label), color = c.textDim, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            Text("Secpar " + com.pcremote.BuildConfig.VERSION_NAME,
+                color = MenuColors.muted,
+                style = androidx.compose.ui.text.TextStyle(
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.SansSerif,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = MenuTokens.FOOTER_SIZE.sp,
+                    lineHeight = 12.sp,
+                    letterSpacing = 0.sp,
+                    platformStyle = androidx.compose.ui.text.PlatformTextStyle(includeFontPadding = false),
+                ),
+                maxLines = 1,
+                modifier = Modifier.padding(start = (MenuTokens.FOOTER_X - MenuTokens.PANEL_PADDING).dp, top = MenuTokens.FOOTER_TOP.dp))
+        } else {
+            StreamMenuRow(R.drawable.lucide_arrow_left, StreamMenuModel.backTitle(page)) { page = StreamMenuModel.backTarget(page) }
+            MenuDivider()
+            when (page) {
+                MenuPage.RESOLUTION -> STREAM_SIZES.forEach { (w, h) -> StreamMenuRow(R.drawable.lucide_monitor, sizeLabel(w, h), checked = w == state.sizeW && h == state.sizeH) {
+                    if (w != state.sizeW || h != state.sizeH) { state.sizeW = w; state.sizeH = h; a.selectSize(w, h) }
+                    page = StreamMenuModel.pageAfterPick()
+                } }
+                MenuPage.DISPLAYS -> state.displays.forEach { display -> StreamMenuRow(R.drawable.lucide_monitor, display.name, checked = display.id == state.display) {
+                    state.display = display.id; a.selectDisplay(display.id); page = StreamMenuModel.pageAfterPick()
+                } }
+                MenuPage.STATS -> {
+                    StreamMenuRow(R.drawable.lucide_chart_no_axes_column_increasing, StreamMenuModel.SHOW_STATS_BAR, checked = state.showPerf) { state.showPerf = !state.showPerf }
+                    Text(StreamMenuModel.AUDIO_HEADING, color = MenuColors.muted, fontSize = 12.sp,
+                        modifier = Modifier.fillMaxWidth().padding(start = MenuTokens.ICON_X.dp, end = MenuTokens.ICON_X.dp, top = 6.dp))
+                    val body = StreamMenuModel.audioBody(state.audioOn, audioDetails)
+                    if (body.isNotEmpty()) Text(body, color = if (state.audioOn) MenuColors.text else MenuColors.muted, fontSize = 12.sp,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = MenuTokens.ICON_X.dp, vertical = 8.dp))
+                    if (state.audioOn) {
+                        StreamMenuRow(R.drawable.lucide_clipboard, StreamMenuModel.AUDIO_COPY_DETAILS) { a.copyText(audioDetails) }
+                        StreamMenuRow(R.drawable.lucide_volume_2, StreamMenuModel.AUDIO_REOPEN) { a.reopenAudio() }
+                    }
+                }
+                MenuPage.MAIN -> Unit
             }
         }
     }
+    }
 }
 
-/** Key row with sticky modifiers (tap = once, double-tap = lock) plus navigation and F-keys. */
+/** The first row composed on a menu page takes this page's requester. */
+private class FirstRow(val requester: FocusRequester) { var claimed = false }
+private val LocalFirstRow = compositionLocalOf<FirstRow?> { null }
+
+@Composable
+internal fun StreamMenuRow(icon: Int, label: String, value: String? = null, arrow: Boolean = false,
+    checked: Boolean = false, destructive: Boolean = false, onClick: () -> Unit) {
+    val color = if (destructive) MenuColors.danger else MenuColors.text
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val hovered by source.collectIsHoveredAsState()
+    val focused by source.collectIsFocusedAsState()
+    val first = LocalFirstRow.current
+    val claim = remember(first) { first != null && !first.claimed.also { first.claimed = true } }
+    val trailing = checked || arrow
+    val shape = RoundedCornerShape(MenuTokens.ROW_RADIUS.dp)
+    Row(Modifier.fillMaxWidth().height(MenuTokens.ROW_HEIGHT.dp).semantics { contentDescription = label }
+        .then(if (claim) Modifier.focusRequester(first!!.requester) else Modifier)
+        .clip(shape).background(if (pressed || hovered || focused) MenuColors.rowPressed else Color.Transparent)
+        .then(if (focused) Modifier.border(2.dp, LocalMidnight.current.accent, shape) else Modifier)
+        .hoverable(source).clickable(source, null, onClick = onClick).padding(start = MenuTokens.ICON_X.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Icon(painterResource(icon), null, tint = color, modifier = Modifier.size(MenuTokens.ICON.dp))
+        Spacer(Modifier.width((MenuTokens.LABEL_X - MenuTokens.ICON_X - MenuTokens.ICON).dp))
+        Text(label, color = color, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        if (value != null) Text(value, color = MenuColors.muted, fontSize = 12.sp, maxLines = 1)
+        if (trailing) {
+            // the value ends 30 from the row edge; the 18 icon is centred 15 from it
+            val end = (MenuTokens.TRAILING_CENTRE - MenuTokens.TRAILING_ICON / 2).dp
+            val gap = (MenuTokens.VALUE_END_WITH_TRAILING - MenuTokens.TRAILING_ICON - MenuTokens.TRAILING_CENTRE + MenuTokens.TRAILING_ICON / 2).dp
+            Spacer(Modifier.width(gap))
+            Icon(painterResource(if (checked) R.drawable.lucide_check else R.drawable.lucide_chevron_right), null,
+                tint = if (checked) MenuColors.check else MenuColors.muted, modifier = Modifier.size(MenuTokens.TRAILING_ICON.dp))
+            Spacer(Modifier.width(end))
+        } else if (value != null) Spacer(Modifier.width(MenuTokens.VALUE_END.dp))
+    }
+}
+
 @Composable
 private fun KeyboardBar(state: ToolbarState, a: ToolbarActions) {
     val c = LocalMidnight.current
@@ -254,7 +264,7 @@ private fun KeyboardBar(state: ToolbarState, a: ToolbarActions) {
     @Suppress("UNUSED_EXPRESSION") state.barTick // recompose when modifiers change
 
     @Composable
-    fun Cap(text: String? = null, icon: ImageVector? = null, mod: Mod? = null, onClick: () -> Unit) {
+    fun Cap(text: String? = null, @androidx.annotation.DrawableRes icon: Int? = null, mod: Mod? = null, onClick: () -> Unit) {
         val st = mod?.let { state.bar.state(it) } ?: ModState.OFF
         val bg = when (st) { ModState.LOCKED -> c.accent; ModState.ONE_SHOT -> c.accent.copy(alpha = 0.3f); else -> c.surfaceHigh }
         val fg = if (st == ModState.LOCKED) c.onAccent else c.text
@@ -263,7 +273,7 @@ private fun KeyboardBar(state: ToolbarState, a: ToolbarActions) {
                 .clickable { haptics.tick(); onClick() }.padding(horizontal = 12.dp),
             contentAlignment = Alignment.Center,
         ) {
-            if (icon != null) Icon(icon, text, tint = fg, modifier = Modifier.size(20.dp))
+            if (icon != null) Icon(painterResource(icon), text, tint = fg, modifier = Modifier.size(20.dp))
             else Text(text ?: "", color = fg, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
         }
     }
@@ -278,18 +288,18 @@ private fun KeyboardBar(state: ToolbarState, a: ToolbarActions) {
     ) {
         if (fn) {
             for (i in 0 until 12) Cap("F${i + 1}") { press(VK_F1 + i) }
-            Cap(icon = Icons.Rounded.KeyboardReturn) { fn = false }
+            Cap(icon = R.drawable.lucide_corner_down_left) { fn = false }
         } else {
             Cap("Esc") { press(VK_ESC) }
-            Cap(icon = Icons.AutoMirrored.Rounded.KeyboardTab) { press(VK_TAB) }
+            Cap(icon = R.drawable.lucide_arrow_right_to_line) { press(VK_TAB) }
             Cap("Ctrl", mod = Mod.CTRL) { tapMod(Mod.CTRL) }
             Cap("Alt", mod = Mod.ALT) { tapMod(Mod.ALT) }
             Cap("Shift", mod = Mod.SHIFT) { tapMod(Mod.SHIFT) }
-            Cap(icon = Icons.Rounded.Window, mod = Mod.WIN) { tapMod(Mod.WIN) }
-            Cap(icon = Icons.Rounded.KeyboardArrowLeft) { press(VK_LEFT) }
-            Cap(icon = Icons.Rounded.KeyboardArrowUp) { press(VK_UP) }
-            Cap(icon = Icons.Rounded.KeyboardArrowDown) { press(VK_DOWN) }
-            Cap(icon = Icons.Rounded.KeyboardArrowRight) { press(VK_RIGHT) }
+            Cap(icon = R.drawable.lucide_app_window, mod = Mod.WIN) { tapMod(Mod.WIN) }
+            Cap(icon = R.drawable.lucide_chevron_left) { press(VK_LEFT) }
+            Cap(icon = R.drawable.lucide_chevron_up) { press(VK_UP) }
+            Cap(icon = R.drawable.lucide_chevron_down) { press(VK_DOWN) }
+            Cap(icon = R.drawable.lucide_chevron_right) { press(VK_RIGHT) }
             Cap("Fn") { fn = true }
             Cap("Del") { press(VK_DELETE) }
             Cap("Home") { press(VK_HOME) }
@@ -302,7 +312,7 @@ private fun KeyboardBar(state: ToolbarState, a: ToolbarActions) {
 
 
 
-/** Midnight connecting screen (replaces Moonlight's spinner dialog). */
+/** Midnight connecting screen. */
 @Composable
 private fun Connecting(pcName: String?, stage: String, cancel: () -> Unit) {
     val c = LocalMidnight.current
@@ -312,7 +322,7 @@ private fun Connecting(pcName: String?, stage: String, cancel: () -> Unit) {
             androidx.compose.material3.CircularProgressIndicator(color = c.accent, trackColor = c.surfaceHigh, strokeWidth = 3.dp,
                 modifier = Modifier.size(48.dp))
             Spacer(Modifier.height(28.dp))
-            Text(stringResource(R.string.pcr_connecting_to, pcName ?: "PC"), color = c.text, style = MaterialTheme.typography.headlineSmall)
+            Text(stringResource(R.string.pcr_connecting_to, pcName ?: "computer"), color = c.text, style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(8.dp))
             AnimatedContent(stage, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "stage") {
                 Text(it, color = c.textDim, style = MaterialTheme.typography.bodyMedium)

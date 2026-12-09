@@ -212,6 +212,8 @@ impl MediaStream {
                     len: frame.data.len() as u32,
                     capture_us: frame.capture_us,
                     keyframe: frame.key,
+                    // VideoToolbox here makes key frames, not a gradual refresh.
+                    refresh: false,
                     codec,
                 };
                 let packets = packetize(id, &fh, &frame.data, 15);
@@ -241,6 +243,8 @@ impl MediaStream {
         }
         out.send(ServerMsg::StreamDisplays { current: display.id.clone(), list: vec![display] });
         let ready = ServerMsg::StreamReady {
+            // Plain 4:2:0 frames.
+            chroma: None,
             codec: codec_name,
             w: width,
             h: height,

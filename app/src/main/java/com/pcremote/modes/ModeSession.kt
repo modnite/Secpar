@@ -6,11 +6,9 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -24,8 +22,6 @@ import com.pcremote.agent.FailReason
 import com.pcremote.agent.Msg
 import com.pcremote.agent.PairedPc
 import com.pcremote.agent.PcStore
-import androidx.compose.material.icons.rounded.Fingerprint
-import androidx.compose.material.icons.rounded.Lock
 import com.pcremote.ui.components.Aurora
 import com.pcremote.ui.components.GhostButton
 import com.pcremote.ui.components.GlassIconButton
@@ -44,15 +40,29 @@ class AgentSession(val pc: PairedPc, val conn: AgentConnection) {
 /** Opens an agent connection for [pcId] while the calling screen is on screen. */
 @Composable
 fun rememberAgentSession(pcId: String): AgentSession? {
+    if (com.pcremote.guest.GuestSessions.isGuest(pcId)) return rememberGuestSession(pcId)
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val pc = remember(pcId) { PcStore.get(ctx).all().firstOrNull { it.id == pcId } } ?: return null
-    val session = remember(pcId) { AgentSession(pc, AgentConnection.forPc(pc, scope)) }
+    val accountRevision by com.pcremote.account.AccountRuntime.get(ctx).controller.revision.collectAsState()
+    val pc = remember(pcId, accountRevision) { PcStore.get(ctx).find(pcId) } ?: return null
+    // Ordinary account refreshes must not restart an existing manual stream.
+    val session = remember(pcId, pc.accountOwner, pc.token, pc.fingerprint) { AgentSession(pc, AgentConnection.forPc(pc, scope)) }
     DisposableEffect(session) {
-        scope.launch { session.conn.hello(pc.token, Build.MODEL) }
+        val hello = scope.launch { session.conn.hello(pc.token, Build.MODEL) }
         // PC → phone files are received in the background, whichever screen is open
-        scope.launch { session.conn.incoming.collect { if (it is Msg.FileOffer) com.pcremote.modes.TransferHub.get(ctx, pcId).offer(it) } }
-        onDispose { session.conn.close() }
+        val incoming = scope.launch { session.conn.incoming.collect { if (it is Msg.FileOffer) com.pcremote.modes.TransferHub.get(ctx, pcId).offer(it) } }
+        onDispose { hello.cancel(); incoming.cancel(); session.conn.close() }
+    }
+    return session
+}
+
+/** A friend's computer: the socket is already joined, and it is closed when the screen goes away. */
+@Composable
+private fun rememberGuestSession(route: String): AgentSession? {
+    val link = remember(route) { com.pcremote.guest.GuestSessions.find(route) } ?: return null
+    val session = remember(link) { AgentSession(link.pc, link.conn) }
+    DisposableEffect(session) {
+        onDispose { link.conn.close(); com.pcremote.guest.GuestSessions.remove(route) }
     }
     return session
 }
@@ -64,6 +74,21 @@ fun KeepScreenOn() {
     DisposableEffect(window) {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+}
+
+/** Keeps Wi-Fi in its low-latency mode while a stream is on screen: without it the phone's Wi-Fi
+ *  dozes and scans between packets, and the stream loses bursts of them. */
+@Composable
+fun LowLatencyWifi() {
+    val context = LocalContext.current.applicationContext
+    DisposableEffect(context) {
+        val wifi = context.getSystemService(android.content.Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+        @Suppress("DEPRECATION")
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            else android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        val lock = runCatching { wifi?.createWifiLock(mode, "secpar:stream")?.apply { setReferenceCounted(false); acquire() } }.getOrNull()
+        onDispose { runCatching { if (lock?.isHeld == true) lock.release() } }
     }
 }
 
@@ -87,13 +112,14 @@ fun ModeScaffold(
         Aurora(intensity = 0.45f)
         Column(Modifier.fillMaxSize().safeDrawingPadding()) {
             Row(Modifier.fillMaxWidth().padding(16.dp, 10.dp, 16.dp, 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                GlassIconButton(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.pcr_back), onBack)
+                GlassIconButton(R.drawable.lucide_arrow_left, stringResource(R.string.pcr_back), onBack)
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(stringResource(title), color = c.text, style = MaterialTheme.typography.titleLarge)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val online = state is AgentState.Online
-                        StatusDot(if (locked && online) c.warn else if (online) c.ok else if (state is AgentState.Failed) c.bad else c.warn, live = online, size = 6.dp)
+                        StatusDot(if (locked && online) c.warn else if (online) c.ok else if (state is AgentState.Failed) c.bad else c.warn)
+                        Spacer(Modifier.width(8.dp))
                         Text(session?.pc?.name ?: "", color = c.textDim, style = MaterialTheme.typography.bodySmall,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -101,17 +127,17 @@ fun ModeScaffold(
                 var power by remember { mutableStateOf(false) }
                 if (power && session != null) PowerSheet(session.pc.name, { session.send(it) }) { power = false }
                 if (showPower && state is AgentState.Online && "power" in (state as AgentState.Online).caps) {
-                    GlassIconButton(Icons.Rounded.PowerSettingsNew, stringResource(R.string.pcr_power), { power = true })
+                    GlassIconButton(R.drawable.lucide_power, stringResource(R.string.pcr_power), { power = true })
                 }
             }
             val online = state as? AgentState.Online
             AnimatedVisibility(online != null && locked && "unlock" in online.caps) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).glass(MidnightShapes.control).padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Lock, null, tint = c.warn, modifier = Modifier.size(18.dp))
+                    Icon(painterResource(R.drawable.lucide_lock), null, tint = c.warn, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(10.dp))
                     Text(stringResource(R.string.pcr_status_locked), color = c.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                    GhostButton(stringResource(R.string.pcr_unlock), unlock, icon = Icons.Rounded.Fingerprint)
+                    GhostButton(stringResource(R.string.pcr_unlock), unlock, icon = R.drawable.lucide_fingerprint)
                 }
             }
             AnimatedVisibility(state !is AgentState.Online) {

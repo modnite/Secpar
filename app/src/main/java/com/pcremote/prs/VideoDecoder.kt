@@ -15,18 +15,26 @@ import java.util.ArrayDeque
  * Hardware MediaCodec with bounded input and display-paced output. Configures itself on the first
  * keyframe (parameter sets become csd buffers). Obsolete decoded frames never queue on the surface.
  * [onError] fires once if the decoder can't handle the stream (caller falls back to another codec).
+ * With [images] set (full colour), frames are not rendered to [surface]: each is handed over from the
+ * decoder's own buffers at its display time and the buffer is released afterwards.
  */
 class VideoDecoder(
-    private val surface: Surface,
+    private val surface: Surface?,
     private val codec: String,
     private val width: Int,
     private val height: Int,
     private val fps: Int,
     private val onError: (String) -> Unit,
     private val onNeedKeyframe: () -> Unit,
+    private val appVsyncOffsetNs: Long = 0,
+    private val images: ((android.media.Image) -> Unit)? = null,
 ) {
     private val thread = HandlerThread("pcr-video", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
+    // A balanced renderer keeps vsync off the decoder thread.
+    // MediaCodecDecoderRenderer.java: doFrame()/startChoreographerThread().
+    private val displayThread = HandlerThread("secpar-display", android.os.Process.THREAD_PRIORITY_DEFAULT + android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE).apply { start() }
+    private val displayHandler = Handler(displayThread.looper)
     private val lock = Any()
     private val frames = VideoInputQueue(fps)
     private val pictures = VideoOutputQueue(fps)
@@ -34,16 +42,30 @@ class VideoDecoder(
     @Volatile private var mc: MediaCodec? = null
     private var configureScheduled = false
     private var choreographer: Choreographer? = null
-    private var renderPosted = false
     private val feedPosted = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var dead = false
 
     /** Average time from frame arrival to render, ms (for REPORT and stats). */
     @Volatile var decodeMs = 0; private set
     private var decodeAvgUs = 0.0
-    private var outputDrops = 0
+    private val outputDrops = java.util.concurrent.atomic.AtomicInteger()
     private var presented = 0
+    /** Frames that arrived since the last stats line: the host only sends one when the screen changes. */
+    private val arrived = java.util.concurrent.atomic.AtomicInteger()
     private var statsAtNs = System.nanoTime()
+
+    private val decodedTotal = java.util.concurrent.atomic.AtomicInteger()
+    private val renderedTotal = java.util.concurrent.atomic.AtomicInteger()
+    /** Pictures the decoder has finished since it started, shown or not. */
+    val decoded get() = decodedTotal.get()
+    /** Pictures the system says reached the screen (normal colour; full colour counts its own). */
+    val rendered get() = renderedTotal.get()
+
+    /** The MediaCodec component in use, empty until the first keyframe configures it. */
+    @Volatile var name = ""; private set
+
+    /** Called every 5 seconds with the frames shown and the frames that arrived, per second. */
+    @Volatile var onPace: ((shown: Int, arrived: Int) -> Unit)? = null
 
     /** Called on each rendered frame with the frame's arrival time (our clock, µs). */
     @Volatile var onRendered: ((receivedUs: Long) -> Unit)? = null
@@ -51,6 +73,7 @@ class VideoDecoder(
     fun submit(f: Frame) {
         if (dead) return
         synchronized(lock) {
+            arrived.incrementAndGet()
             val admission = frames.offer(f, System.nanoTime() / 1000)
             if (admission.requestKey) onNeedKeyframe()
             if (!admission.accepted) return
@@ -64,12 +87,17 @@ class VideoDecoder(
 
     fun release() {
         dead = true
-        handler.post {
+        onPace = null
+        onRendered = null
+        displayHandler.post {
             choreographer?.removeFrameCallback(renderFrame)
             pictures.clear().forEach { picture -> runCatching { mc?.releaseOutputBuffer(picture.index, false) } }
-            synchronized(lock) { frames.clear(); inputs.clear() }
-            runCatching { mc?.stop() }; runCatching { mc?.release() }; mc = null
-            thread.quitSafely()
+            handler.post {
+                synchronized(lock) { frames.clear(); inputs.clear() }
+                runCatching { mc?.stop() }; runCatching { mc?.release() }; mc = null
+                thread.quitSafely()
+            }
+            displayThread.quitSafely()
         }
     }
 
@@ -77,35 +105,48 @@ class VideoDecoder(
         if (mc != null || dead) return
         val mime = CodecPicker.MIME[codec] ?: return fail("unknown codec $codec")
         val info = CodecPicker.decoderFor(codec) ?: return fail("no decoder for $codec")
-        val fmt = MediaFormat.createVideoFormat(mime, width, height).apply {
-            if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
+        fun format(options: Map<String, Int>) = MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_ALLOW_FRAME_DROP, 1)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 1 shl 20))
-            if (Build.VERSION.SDK_INT >= 30) setFloat(MediaFormat.KEY_OPERATING_RATE, fps.toFloat())
-            CodecPicker.vendorLowLatencyKeys(info.name).forEach { (k, v) -> setInteger(k, v) }
+            options.forEach { (k, v) -> setInteger(k, v) }
+            if (images != null) setInteger(MediaFormat.KEY_COLOR_FORMAT, android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             csd(first.data, codec).forEachIndexed { i, b -> setByteBuffer("csd-$i", ByteBuffer.wrap(b)) }
         }
+        var configuring: MediaCodec? = null
         try {
             val c = MediaCodec.createByCodecName(info.name)
+            configuring = c
             c.setCallback(callback, handler)
-            try { c.configure(fmt, surface, null, 0) } catch (e: Exception) {
-                // some decoders reject the vendor keys; retry plain before giving up
-                Log.w(TAG, "configure with low-latency keys failed, retrying plain", e)
-                c.reset(); c.setCallback(callback, handler)
-                CodecPicker.vendorLowLatencyKeys(info.name).keys.forEach { fmt.removeKey(it) }
-                if (Build.VERSION.SDK_INT >= 30) { fmt.removeKey(MediaFormat.KEY_LOW_LATENCY); fmt.removeKey(MediaFormat.KEY_OPERATING_RATE) }
-                c.configure(fmt, surface, null, 0)
+            if (images == null) c.setOnFrameRenderedListener({ _, _, _ -> renderedTotal.incrementAndGet() }, handler)
+            val attempts = CodecPicker.lowLatencyConfigurations(info.name, info.lowLatency)
+            for ((attempt, options) in attempts.withIndex()) {
+                try {
+                    c.configure(format(options), if (images != null) null else surface, null, 0)
+                    Log.i(TAG, "configured ${info.name} latencyAttempt=$attempt options=$options")
+                    break
+                } catch (error: Exception) {
+                    if (attempt == attempts.lastIndex) throw error
+                    Log.w(TAG, "decoder latency attempt $attempt rejected; trying next configuration", error)
+                    c.reset(); c.setCallback(callback, handler)
+                }
             }
             c.start()
             mc = c
-            choreographer = Choreographer.getInstance()
+            configuring = null
+            name = info.name
+            displayHandler.post {
+                if (!dead) {
+                    choreographer = Choreographer.getInstance()
+                    choreographer?.postFrameCallback(renderFrame)
+                }
+            }
             if (Build.VERSION.SDK_INT >= 30) runCatching {
-                surface.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+                surface?.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             }
             Log.i(TAG, "decoder ${info.name} $codec ${width}x$height@$fps lowLatency=${info.lowLatency}")
         } catch (e: Exception) {
+            runCatching { configuring?.release() }
             fail("decoder ${info.name}: ${e.message}")
         }
     }
@@ -144,13 +185,10 @@ class VideoDecoder(
 
         override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
             if (dead) { runCatching { codec.releaseOutputBuffer(index, false) }; return }
+            decodedTotal.incrementAndGet()
             pictures.offer(VideoOutputQueue.Picture(index, info.presentationTimeUs))?.let {
-                outputDrops++
+                outputDrops.incrementAndGet()
                 runCatching { codec.releaseOutputBuffer(it.index, false) }
-            }
-            if (!renderPosted) {
-                renderPosted = true
-                choreographer?.postFrameCallback(renderFrame)
             }
         }
 
@@ -164,11 +202,14 @@ class VideoDecoder(
 
     private val renderFrame = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            renderPosted = false
             if (dead) return
-            pictures.poll(frameTimeNanos)?.let { picture ->
+            val presentTimeNs = frameTimeNanos - appVsyncOffsetNs
+            pictures.poll(presentTimeNs)?.let { picture ->
                 try {
-                    mc?.releaseOutputBuffer(picture.index, frameTimeNanos)
+                    val sink = images
+                    if (sink != null) {
+                        mc?.let { c -> c.getOutputImage(picture.index)?.let(sink); c.releaseOutputBuffer(picture.index, false) }
+                    } else mc?.releaseOutputBuffer(picture.index, presentTimeNs)
                     presented++
                     if (picture.receivedUs > 0) {
                         val took = (System.nanoTime() / 1000 - picture.receivedUs).coerceIn(0, 1_000_000)
@@ -180,17 +221,17 @@ class VideoDecoder(
                     if (now - statsAtNs >= 5_000_000_000L) {
                         val shownFps = presented * 1_000_000_000.0 / (now - statsAtNs)
                         val resyncs = synchronized(lock) { frames.resyncs }
-                        Log.i(TAG, "pacing shownFps=${shownFps.toInt()} queueDrops=$outputDrops inputResyncs=$resyncs decodeMs=$decodeMs")
+                        Log.i(TAG, "pacing shownFps=${shownFps.toInt()} queueDrops=${outputDrops.getAndSet(0)} inputResyncs=$resyncs decodeMs=$decodeMs")
+                        val arrivedFps = arrived.getAndSet(0) * 1_000_000_000.0 / (now - statsAtNs)
+                        onPace?.invoke(shownFps.toInt(), arrivedFps.toInt())
                         statsAtNs = now
                         presented = 0
-                        outputDrops = 0
                     }
                 } catch (error: IllegalStateException) { fail("decoder render: ${error.message}") }
             }
-            if (!dead && !pictures.isEmpty()) {
-                renderPosted = true
-                choreographer?.postFrameCallback(this)
-            }
+            // Stay subscribed during empty slots. A frame arriving
+            // just after a callback must not have to restart vsync registration.
+            if (!dead) choreographer?.postFrameCallback(this)
         }
     }
 

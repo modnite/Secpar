@@ -1,6 +1,6 @@
 [package]
 name = "secpar-desktop"
-version = "3.8.0"
+version = "4.2.0-r62"
 edition = "2021"
 license = "GPL-3.0"
 publish = false
@@ -8,8 +8,11 @@ publish = false
 [dependencies]
 sha2 = "0.10.9"
 secpar-client = { path = "../crates/secpar-client" }
+secpar-stream = { path = "../crates/secpar-stream" }
+secpar-clipboard = { path = "../crates/secpar-clipboard" }
+base64 = "0.23.1"
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 openh264 = "0.9.8"
 cpal = "0.17"
 opus = "0.4.0"
@@ -18,9 +21,11 @@ qrcode = { version = "0.14.1", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json"] }
 open = "5"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3.34", features = ["sink"] }
 
 [profile.dev]
 debug = 0
@@ -30,8 +35,21 @@ incremental = false
 opt-level = 3
 
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
 strip = true
+
+# Decoding and erasure coding are the hot loops, so they stay fully optimized.
+[profile.release.package.openh264-sys2]
+opt-level = 3
+
+[profile.release.package.openh264]
+opt-level = 3
+
+[profile.release.package.reed-solomon-erasure]
+opt-level = 3
 
 [profile.dev.package.openh264-sys2]
 opt-level = 3
@@ -42,14 +60,37 @@ opt-level = 3
 [build-dependencies]
 tauri-winres = "0.3.6"
 
+# Linux keeps its secrets in a file (vault.rs), never KWallet or GNOME Keyring.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native", "windows-native"] }
+
 [target.'cfg(windows)'.dependencies]
+# The hosting service and server run from this same executable (--service, --server).
+secpar-host = { path = "../host/src-tauri", default-features = false }
 raw-window-handle = "0.6.2"
+sdl3-sys = { version = "=0.7.3", default-features = false, features = ["build-from-source-static", "no-sdl-libc", "no-sdl-audio", "no-sdl-video", "no-sdl-gpu", "no-sdl-render", "no-sdl-camera", "no-sdl-haptic", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
+# Windows draws with Direct3D 12 through wgpu; Linux keeps OpenGL.
+eframe = { version = "0.33.3", default-features = false, features = ["wgpu"] }
+wgpu = { version = "27", default-features = false, features = ["dx12"] }
+egui-winit = { version = "0.33.3", default-features = false, features = ["clipboard", "links"], optional = true }
+egui_software_backend = { version = "=0.0.2", default-features = false, features = ["std"], optional = true }
+softbuffer = { version = "0.4.8", default-features = false, optional = true }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"], optional = true }
+bytemuck = { version = "1", optional = true }
+# The Direct3D 12 types wgpu-hal is built on, to open the decoder's shared textures.
+windows-d3d12 = { package = "windows", version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_OpenGL", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_System_Com", "Win32_System_Variant"] }
 tray-icon = { version = "0.25.1", default-features = false }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Security"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_Power", "Win32_System_Com", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_LibraryLoader", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse","Win32_Media"] }
 
 [features]
+gpu-isolation = ["secpar-host/gpu-isolation"]
+ffmpeg = ["secpar-host/ffmpeg"]
 tray-review = []
+windows-helpers = []
 ui-review = ["eframe/__screenshot"]
+windows-software-ui = ["dep:egui-winit", "dep:egui_software_backend", "dep:softbuffer", "dep:winit", "dep:bytemuck"]
+windows-software-review = ["ui-review", "windows-software-ui"]
 
 [[bin]]
 name = "secpar-desktop-review"
@@ -57,7 +98,14 @@ path = "src/review.rs"
 required-features = ["ui-review"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = "0.6.2"
+# The tray icon, as a StatusNotifierItem over D-Bus: KDE shows it natively, with no GTK.
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+wayland-client = { version = "=0.31.15", features = ["system", "dlopen"] }
+wayland-protocols = { version = "=0.32.13", features = ["client", "unstable"] }
 secpar-host-linux = { path = "../crates/secpar-host-linux" }
+dbus = "0.9"
+libc = "0.2"
 gstreamer = "0.24.5"
 gstreamer-app = "0.24.5"
 gstreamer-video = "0.24.5"
@@ -71,4 +119,21 @@ path = "src/tray_review_main.rs"
 required-features = ["tray-review"]
 
 [dev-dependencies]
+tokio = { version = "1.53.3", features = ["test-util"] }
 secpar-stream = { path = "../crates/secpar-stream" }
+base64 = "0.23.1"
+futures-util = { version = "0.3.34", features = ["sink"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+ring = "0.17.14"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake"] }
+
+[[bin]]
+name = "secpar-host-service"
+path = "src/host_service_main.rs"
+required-features = ["windows-helpers"]
+
+[[bin]]
+name = "secpar-host-worker"
+path = "src/host_worker_main.rs"
+required-features = ["windows-helpers"]

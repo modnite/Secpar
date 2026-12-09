@@ -5,6 +5,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -22,7 +23,11 @@ sealed interface Msg {
     @Serializable @SerialName("ping") data object Ping : Msg
     @Serializable @SerialName("pong") data object Pong : Msg
     @Serializable @SerialName("paired") data class Paired(val token: String, val pc: PcInfo) : Msg
-    @Serializable @SerialName("welcome") data class Welcome(val v: Int, val pc: PcInfo, val caps: List<String>, val locked: Boolean = false) : Msg
+    /** First frame of a friend's socket: the one-time grant from the account service. */
+    @Serializable @SerialName("guest") data class Guest(val grant: String) : Msg {
+        override fun toString() = "Guest(redacted)"
+    }
+    @Serializable @SerialName("welcome") data class Welcome(val v: Int = 1, val pc: PcInfo, val caps: List<String>, val locked: Boolean = false) : Msg
     @Serializable @SerialName("error") data class Error(val code: String, val msg: String = "", val of: String? = null) : Msg
     @Serializable @SerialName("ok") data class Ok(val of: String? = null) : Msg
 
@@ -36,6 +41,8 @@ sealed interface Msg {
         val id: Int, val btn: Int, val lt: Int, val rt: Int, val lx: Int, val ly: Int, val rx: Int, val ry: Int,
     ) : Msg
     @Serializable @SerialName("pad.off") data class PadOff(val id: Int) : Msg
+    /** What this connection's controllers appear as; sent only to hosts offering `pad.<kind>`. */
+    @Serializable @SerialName("pad.kind") data class PadKind(val kind: String) : Msg
     @Serializable @SerialName("rumble") data class Rumble(val id: Int, val lo: Int, val hi: Int) : Msg
 
     @Serializable @SerialName("media.sub") data class MediaSub(val on: Boolean) : Msg
@@ -75,13 +82,19 @@ sealed interface Msg {
         val cands: List<String> = emptyList(),
         /** A display id from [StreamDisplays]; empty = the one set on the PC. */
         val display: String = "",
+        /** "444": this device can show full colour packed into a double-height frame. */
+        val chroma: String = "",
     ) : Msg
     /** Switch the running stream to another display. */
     @Serializable @SerialName("stream.display") data class StreamDisplay(val id: String) : Msg
+    /** Resize the running stream; 0 x 0 is the display's own size. Older hosts ignore it. */
+    @Serializable @SerialName("stream.size") data class StreamSize(val w: Int, val h: Int) : Msg
     @Serializable @SerialName("stream.displays") data class StreamDisplays(val list: List<DisplayInfo>, val current: String) : Msg
     @Serializable @SerialName("stream.ready") data class StreamReady(
         val codec: String, val w: Int, val h: Int, val fps: Int, val port: Int, val session: Long, val key: String,
         val cands: List<String> = emptyList(),
+        /** "444" when frames carry full colour packed into twice [h]; null for normal colour. */
+        val chroma: String? = null,
     ) : Msg
     @Serializable @SerialName("stream.cand") data class StreamCand(val c: String) : Msg
     @Serializable @SerialName("remote") data class Remote(val url: String, val dev: String, val ticket: String) : Msg
@@ -109,8 +122,10 @@ object Wire {
         explicitNulls = false
     }
 
-    fun encode(m: Msg): String =
-        if (m is Msg.NetReq) """{"t":"net"}""" else json.encodeToString(Msg.serializer(), m)
+    fun encode(m: Msg): String = when (m) {
+        is Msg.NetReq -> """{"t":"net"}"""
+        else -> json.encodeToString(Msg.serializer(), m)
+    }
 
     fun decode(s: String): Msg? = try {
         val obj: JsonObject = json.parseToJsonElement(s).jsonObject

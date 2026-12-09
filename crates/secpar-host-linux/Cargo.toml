@@ -8,7 +8,8 @@ publish = false
 [dependencies]
 secpar-host-core = { path = "../secpar-host-core" }
 secpar-stream = { path = "../secpar-stream" }
-secpar-network = { path = "../secpar-network" }
+secpar-network = { path = "../secpar-network", features = ["tls"] }
+secpar-clipboard = { path = "../secpar-clipboard" }
 base64 = "0.23.1"
 ring = "0.17.14"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
@@ -25,9 +26,14 @@ gstreamer-app = "0.24.5"
 gstreamer-video = "0.24.5"
 opus = "0.4.0"
 get_if_addrs = "0.5.3"
+# Already in the build through ashpd, with the same features; used directly for MPRIS.
+zbus = { version = "5.13", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 tempfile = "3"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+secpar-network = { path = "../secpar-network", features = ["testing"] }
 
 [profile.dev.package.secpar-stream]
 opt-level = 3

@@ -4,7 +4,7 @@ The desktop application hosts and connects through one interface on Windows. Hos
 
 Implemented: pairing links for pinned direct TLS and signed relay bootstrap, OS credential-store persistence for the last paired computer, encrypted UDP video, bounded frame assembly/FEC, duplicate rejection, direct candidate probing, STUN discovery, TURN allocation/channel/permission refresh, Opus audio playback, bounded worker decoding with verified Linux VA-API and OpenH264 fallback to a GPU-rendered window, host-native/720p/1080p/1440p/4K resolution choice, native cursor images, display switching, fullscreen, relative mouse/keyboard, configurable Ctrl+Alt+G cursor capture/release and held-input cleanup on focus loss/disconnect.
 
-The compact window uses the accepted Secpar triangle and wordmark. Computers and Friends are separate tabs. Friends supports browser-based Secpar sign-in, copy/paste friend codes, incoming acceptance, cancellation/removal, blocking and unblocking. Friendship itself grants no PC access; host admission and sharing are still unfinished.
+The compact window uses the accepted Secpar triangle and wordmark. Computers and Friends are separate tabs. Friends supports browser-based Secpar sign-in, adding a friend by username (not case sensitive), your own username shown as "You are @name", incoming acceptance, cancellation/removal, blocking and unblocking. Friendship itself grants no PC access; host admission and sharing are still unfinished.
 
 ## Run
 
@@ -40,6 +40,29 @@ The native worker pins its account origin, permits HTTPS only, refuses redirects
 
 Build the separate `secpar-desktop-review` binary with `--features ui-review`. Set `EFRAME_SCREENSHOT_TO` to an absolute PNG path and `SECPAR_REVIEW_SIZE` to `640x400` or `800x600`. Set `SECPAR_REVIEW_PAGE` to `computers`, `friends` or `friends-sample`. The sample page uses fictional names and says Layout sample. Screenshot mode disables account networking and credential-store access and exits after the native renderer exports the frame. Review code is excluded from ordinary builds.
 
+
+## Files
+
+The Files page browses another computer and moves files both ways. Pick a computer, press Open,
+click folders or the path above the list, and press Download on a file or folder. Upload files
+with the button or by dropping files or folders on the window. Downloads go to the Save to
+folder (default Downloads/Secpar, Change picks another). Uploads land in the computer's
+received-files folder and the row says where. Each file is checked with SHA-256 and only gets its
+final name when it matches. Cancel downloads stops every active or waiting download, including
+folder contents that arrive later. Uploads continue. Older hosts require reconnecting before a
+new download after cancellation; update the host to continue without reconnecting. A computer with file transfer turned off shows that in plain words.
+Your own computer is not listed anywhere you can connect, because you cannot connect to yourself.
+
+Files the other computer offers (Send to Secpar) are saved in the same folder. While you stream to
+a computer, a quiet second connection to it receives them.
+
+Layout pages for the screenshot review: `files-sample`, `files-empty`, `files-off`, `files-closed`,
+`files-downloads` (an active folder download and queued children), `owned-sample` (other computers only), `owned-only-sample` (no other computers).
+To review the real page against a real host build with `--features ui-review`, set
+`SECPAR_REVIEW_PAGE=files-live`, `SECPAR_REVIEW_FILES_LINK` (a file holding a one-time pairing link),
+`SECPAR_REVIEW_FILES_SAVE` (a download folder) and `SECPAR_REVIEW_FILES_SCRIPT`, for example
+`cd:/home/me;get:notes.txt;put:/tmp/a.bin;wait:1500;idle`. The screenshot is taken when the
+script ends. `crates/secpar-client/examples/files_probe.rs` does the same transfers without a window.
 
 ## Linking the local Windows host
 
@@ -78,3 +101,24 @@ Hosting settings currently expose display/quality, autostart, clipboard/files an
 UPnP; native file/folder picker controls and network diagnostics still need migration
 from the legacy frontend. The legacy frontend remains a fallback if the desktop
 binary is absent. It is not a separate host for Android.
+
+
+## Lucide menu icon license
+
+Menu artwork: Lucide0.468.0 (original SVGs in assets/icons/lucide).
+
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.

@@ -28,11 +28,10 @@ import com.pcremote.home.HomeScreen
 import com.pcremote.home.PrimaryAction
 import com.pcremote.nav.Mode
 import com.pcremote.nav.Routes
-import com.pcremote.onboarding.OnboardingScreen
+import com.pcremote.nav.exitScreen
 import com.pcremote.onboarding.PairingDeps
 import com.pcremote.onboarding.PairingModel
 import com.pcremote.onboarding.PairingOverlay
-import com.pcremote.onboarding.scanQr
 import com.pcremote.ui.theme.MidnightTheme
 import kotlinx.coroutines.launch
 import kotlin.concurrent.thread
@@ -48,8 +47,42 @@ class MainActivity : ComponentActivity() {
         private set
     var onStreamHidden: (() -> Unit)? = null
     private var pipActive = false
+    private var streamWindowActive = false
     private var pipAspect = android.util.Rational(16, 9)
     val supportsPip get() = packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+    /** Keep non-stream screens out of the previous landscape/immersive window state. */
+    fun setStreamWindowActive(active: Boolean) {
+        streamWindowActive = active
+        refreshWindowInsets()
+    }
+
+    private fun refreshWindowInsets() {
+        val decor = window.decorView
+        decor.postOnAnimation {
+            if (isDestroyed) return@postOnAnimation
+            if (!streamWindowActive && !isInPictureInPictureMode) {
+                androidx.core.view.WindowCompat.getInsetsController(window, decor).apply {
+                    systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+                    show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                }
+            }
+            // A handled configuration change retains the Compose view. Ask the
+            // current window for fresh insets after its resize, rather than keeping
+            // a previous landscape cutout/status-bar snapshot after background/PiP.
+            androidx.core.view.ViewCompat.requestApplyInsets(decor)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshWindowInsets()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        refreshWindowInsets()
+    }
 
     fun configureStreamPip(active: Boolean, width: Int = 16, height: Int = 9) {
         pipActive = active && supportsPip
@@ -100,12 +133,33 @@ class MainActivity : ComponentActivity() {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         pipVisible = isInPictureInPictureMode
         if (isInPictureInPictureMode) desktopCapture?.setRequested(false)
+        else refreshWindowInsets()
     }
 
     var desktopCapture: com.pcremote.stream2.DesktopCapture? = null
+
+    /**
+     * Samsung's system keeps the Windows (Meta) key for itself (it opens the app drawer) unless the
+     * focused app asks for it. Moonlight does the same through SemWindowManager.requestMetaKeyEvent;
+     * other phones deliver the key to the app as it is.
+     */
+    fun captureMetaKey(on: Boolean) {
+        runCatching {
+            val cls = Class.forName("com.samsung.android.view.SemWindowManager")
+            val manager = cls.getMethod("getInstance").invoke(null) ?: return
+            cls.getDeclaredMethod("requestMetaKeyEvent", android.content.ComponentName::class.java, Boolean::class.javaPrimitiveType)
+                .invoke(manager, componentName, on)
+        }
+    }
     private var captureShortcutKey: Int? = null
+    /** Set by the stream screen: Ctrl+Alt+Q / Ctrl+Alt+S from a hardware keyboard. */
+    var streamChords: ((com.pcremote.stream2.StreamChord) -> Unit)? = null
+    private var chordKey: Int? = null
     var desktopMotion: ((android.view.MotionEvent) -> Boolean)? = null
+    /** Set by screens that can forward physical controllers (stream, Remote, Gamepad). */
+    var physicalPads: com.pcremote.modes.PhysicalPads? = null
     override fun dispatchGenericMotionEvent(event: android.view.MotionEvent): Boolean =
+        (physicalPads?.let { com.pcremote.modes.PadInput.motion(it, event) } == true) ||
         (desktopCapture?.let { it.forwarding && !it.freePointer } == true && desktopMotion?.invoke(event) == true) || super.dispatchGenericMotionEvent(event)
 
     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
@@ -117,7 +171,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) desktopCapture?.lostFocus() else desktopCapture?.gainedFocus()
+        if (!hasFocus) { desktopCapture?.lostFocus(); physicalPads?.neutralize() } else desktopCapture?.gainedFocus()
+        if (hasFocus) refreshWindowInsets()
     }
 
     private lateinit var home: HomeController
@@ -146,6 +201,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val settings = com.pcremote.settings.SettingsModel.get(this)
+        com.pcremote.settings.PadKinds.current = settings.padKind
         val darkBars = settings.theme != com.pcremote.settings.ThemeChoice.LIGHT
         enableEdgeToEdge(
             statusBarStyle = if (darkBars) androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -166,7 +222,8 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
         }
-        val start = Routes.start(if (home.store.all().isNotEmpty()) 1 else 0, prefs.getBoolean(PREF_ONBOARDED, false))
+        // No first-run pairing screen: computers come from the account, signed in on the Computers page.
+        val start = Routes.HOME
 
         setContent {
             var themeTick by remember { mutableIntStateOf(0) }
@@ -176,12 +233,13 @@ class MainActivity : ComponentActivity() {
                 com.pcremote.settings.ThemeChoice.SYSTEM -> isSystemInDarkTheme()
                 else -> true
             }
-            MidnightTheme(dark = dark, dynamic = remember(themeTick) { settings.dynamicColor }) {
+            MidnightTheme(dark = dark) {
                 val nav = rememberNavController()
                 val scope = rememberCoroutineScope()
-                fun finishOnboarding() {
-                    prefs.edit().putBoolean(PREF_ONBOARDED, true).apply()
-                    nav.navigate(Routes.HOME) { popUpTo(Routes.ONBOARDING) { inclusive = true } }
+                // Coming back from the managed engine's stream screen: the stream is over,
+                // so its tunnel and loopback ports go with it.
+                LifecycleResumeEffect(Unit) {
+                    onPauseOrDispose {}
                 }
                 if (manualOpen) com.pcremote.onboarding.ManualPairDialog(
                     onPair = { link -> manualOpen = false; scope.launch { pairing.onScanned(link) } },
@@ -192,14 +250,8 @@ class MainActivity : ComponentActivity() {
                     popEnterTransition = { fadeIn() },
                     popExitTransition = { slideOutHorizontally { it / 6 } + fadeOut() },
                 ) {
-                    composable(Routes.ONBOARDING) {
-                        OnboardingScreen(pairing,
-                            onDone = { pairing.reset(); finishOnboarding() },
-                            onManual = ::manualPairing,
-                            onSkip = ::finishOnboarding)
-                    }
                     composable(Routes.modePattern(Mode.SCREEN)) { e ->
-                        com.pcremote.stream2.StreamScreen(modeId(e), onBack = { nav.popBackStack() })
+                        com.pcremote.stream2.StreamScreen(modeId(e), onBack = { nav.exitScreen(e) })
                     }
                     composable(Routes.modePattern(Mode.REMOTE)) { e ->
                         com.pcremote.modes.RemoteScreen(modeId(e), onBack = { nav.popBackStack() })
@@ -216,19 +268,68 @@ class MainActivity : ComponentActivity() {
                     composable(Routes.modePattern(Mode.FILES)) { e ->
                         com.pcremote.modes.FilesScreen(modeId(e), onBack = { nav.popBackStack() })
                     }
-                    composable(Routes.SETTINGS) {
-                        com.pcremote.settings.SettingsScreen(settings, onBack = { nav.popBackStack() },
-                            onThemeChanged = { themeTick++; if (settings.theme == com.pcremote.settings.ThemeChoice.LIGHT) recreate() })
-                    }
                     composable(Routes.HOME) {
-                        LifecycleResumeEffect(Unit) { home.start(); onPauseOrDispose { home.stop() } }
+                        val account = com.pcremote.account.AccountRuntime.get(this@MainActivity).controller
+                        // Changes arrive on the live channel; polling every 15 seconds is the fallback.
+                        LifecycleResumeEffect(account) {
+                            val poll = lifecycleScope.launch { while (true) { account.refresh(); kotlinx.coroutines.delay(15_000) } }
+                            onPauseOrDispose { poll.cancel(); account.cancelConnection() }
+                        }
+                        val liveUser = account.state.collectAsState().value.user?.id
+                        LifecycleResumeEffect(account, liveUser) {
+                            val token = account.liveToken()
+                            val live = token?.let { com.pcremote.account.AccountEvents.start(lifecycleScope, it) {
+                                lifecycleScope.launch { account.refresh() } } }
+                            onPauseOrDispose { live?.cancel() }
+                        }
+                        val accountRevision by account.revision.collectAsState()
+                        LifecycleResumeEffect(accountRevision) { home.start(); onPauseOrDispose { home.stop() } }
                         val cards by home.cards.collectAsState()
                         val thumbs by home.thumbs.collectAsState()
                         val pairState by pairing.state.collectAsState()
+                        val accountState by account.state.collectAsState()
+                        val friendThumbs by account.friendThumbs.collectAsState()
+                        val update by com.pcremote.update.Updater.state.collectAsState()
+                        val accountActions = remember(account) {
+                            com.pcremote.account.AccountActions(
+                                signIn = account::signIn, cancelSignIn = account::cancelSignIn, signOut = account::signOut,
+                                refresh = account::refresh, auth = account::auth,
+                                connect = { computer ->
+                                    account.connect(computer) { id ->
+                                        prefs.edit().putBoolean(PREF_ONBOARDED, true).apply()
+                                        nav.navigate(Routes.mode(id, Mode.SCREEN))
+                                    }
+                                },
+                                power = { computer, m ->
+                                    account.connect(computer) { _ ->
+                                        lifecycleScope.launch {
+                                            when (home.sendPower(computer.id, m)) {
+                                                true -> android.widget.Toast.makeText(this@MainActivity, getString(R.string.pcr_pw_sent, computer.name), android.widget.Toast.LENGTH_SHORT).show()
+                                                false -> account.showError(getString(R.string.pcr_pw_unsupported, computer.name))
+                                                null -> account.showError(getString(R.string.pcr_pw_no_answer, computer.name))
+                                            }
+                                        }
+                                    }
+                                },
+                                cancelConnect = account::cancelConnection,
+                                dismissError = { account.dismissError() },
+                                friend = account::friendAction, note = account::showNote,
+                                search = account::search, setVisible = account::setVisible,
+                                friendSetting = account::friendSetting, friendInput = account::friendInput, friendBrowse = account::friendBrowse, answer = account::answerRequest,
+                                connectFriend = { computer, permissions, mode ->
+                                    account.connectFriend(computer, permissions) { route -> nav.navigate(Routes.mode(route, mode)) }
+                                },
+                                cancelFriendConnect = account::cancelFriendConnection,
+                                setAlerts = com.pcremote.account.AccountRuntime.get(this@MainActivity)::setAlerts)
+                        }
+                        val alertsOn by com.pcremote.account.AccountRuntime.get(this@MainActivity).alerts.collectAsState()
+                        val signedIn = accountState.user != null
+                        LaunchedEffect(alertsOn, signedIn) { com.pcremote.account.AlertService.sync(this@MainActivity, alertsOn && signedIn) }
                         LaunchedEffect(pairState) {
                             if (pairState is com.pcremote.onboarding.PairingState.Done) { pairing.reset(); home.stop(); home.start() }
                         }
-                        HomeScreen(cards, thumbs, IMPLEMENTED_MODES, HomeActions(
+                        val shown = accountState
+                        HomeScreen(cards, thumbs + friendThumbs, IMPLEMENTED_MODES, HomeActions(
                             open = { card, mode -> nav.navigate(Routes.mode(card.id, mode)) },
                             primary = { card ->
                                 when (card.primary) {
@@ -240,16 +341,22 @@ class MainActivity : ComponentActivity() {
                                     PrimaryAction.CHECKING -> Unit
                                 }
                             },
-                            addPc = { scanQr(this@MainActivity, onUnavailable = ::manualPairing) { raw -> scope.launch { pairing.onScanned(raw) } } },
-                            settings = { nav.navigate(Routes.SETTINGS) },
+                            addPc = {},
                             refresh = { home.stop(); home.start() },
                             rename = { card, name -> home.rename(card.id, name) },
                             remove = { card -> home.remove(card) },
                             send = { card, m -> home.connection(card.id)?.send(m) },
                             connection = { card -> home.connection(card.id) },
-                        ))
+                            updates = { startActivity(Intent(this@MainActivity, com.pcremote.update.UpdatesActivity::class.java)) },
+                        ), shown, accountActions, updateAvailable = update.release != null,
+                            friends = { com.pcremote.account.FriendsPage(shown, accountActions, alertsOn = alertsOn) },
+                            settings = { com.pcremote.settings.SettingsPage(settings,
+                                onThemeChanged = { themeTick++; if (settings.theme == com.pcremote.settings.ThemeChoice.LIGHT) recreate() },
+                                computers = cards.map { it.id to it.name },
+                                forget = { id -> cards.firstOrNull { it.id == id }?.let { home.remove(it) } },
+                                updates = { startActivity(Intent(this@MainActivity, com.pcremote.update.UpdatesActivity::class.java)) }) })
                         PairingOverlay(pairState,
-                            onRetry = { pairing.reset(); scanQr(this@MainActivity, onUnavailable = ::manualPairing) { raw -> scope.launch { pairing.onScanned(raw) } } },
+                            onRetry = pairing::reset,
                             onDismiss = pairing::reset)
                     }
                 }
@@ -275,6 +382,21 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        // A TV remote reports itself as a controller too: while the stream menu is open its arrows move
+        // through the menu instead of reaching the computer as a controller's D-pad.
+        if (desktopCapture?.uiOpen != true && physicalPads?.let { com.pcremote.modes.PadInput.key(it, event) } == true) return true
+        val chords = streamChords
+        if (event.keyCode == chordKey) {
+            if (event.action == android.view.KeyEvent.ACTION_UP) chordKey = null
+            return true
+        }
+        if (chords != null && event.isFromSource(android.view.InputDevice.SOURCE_KEYBOARD) && event.device?.isVirtual == false) {
+            val chord = com.pcremote.stream2.StreamChords.match(event.keyCode, event.isCtrlPressed, event.isAltPressed)
+            if (chord != null) {
+                if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) { chordKey = event.keyCode; chords(chord) }
+                return true
+            }
+        }
         if (event.keyCode == captureShortcutKey) {
             if (event.action == android.view.KeyEvent.ACTION_UP) captureShortcutKey = null
             return true
@@ -282,7 +404,7 @@ class MainActivity : ComponentActivity() {
         val capture = desktopCapture
         val chosen = com.pcremote.settings.SettingsModel.get(this).captureShortcut
         val isToggle = chosen.matches(event.keyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed, event.isMetaPressed) ||
-            com.pcremote.stream2.CaptureShortcut.MOONLIGHT.matches(event.keyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed, event.isMetaPressed)
+            com.pcremote.stream2.CaptureShortcut.CTRL_ALT_SHIFT_Z.matches(event.keyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed, event.isMetaPressed)
         if (capture != null && !capture.freePointer && isToggle) {
             if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 captureShortcutKey = event.keyCode

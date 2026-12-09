@@ -2,7 +2,10 @@ package com.pcremote.agent
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -10,6 +13,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -19,6 +23,7 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class FailReason { UNREACHABLE, UNAUTHORIZED, REVOKED, BAD_OTP, PIN_TIMEOUT, CERT_MISMATCH }
 
@@ -104,12 +109,17 @@ object OkHttpWs : WsFactory {
  * One logical connection to a PC Remote Host. Tries [hosts] in order, authenticates with
  * `hello` or `pair`, pings while online, and reconnects with backoff after a drop until [close].
  */
+/** The `pad.kind` message for the chosen controller kind, when the host can create it. */
+internal fun padKindFor(kind: String, caps: Set<String>): Msg.PadKind? =
+    if (kind != "x360" && "pad.$kind" in caps) Msg.PadKind(kind) else null
+
 class AgentConnection(
     private val hosts: List<String>,
     private val port: Int,
     private val fingerprint: String,
     private val scope: CoroutineScope,
     private val factory: WsFactory = OkHttpWs,
+    private val continueAfterPinMismatch: Boolean = false,
 ) {
     private val _state = MutableStateFlow<AgentState>(AgentState.Closed)
     val state: StateFlow<AgentState> = _state
@@ -133,10 +143,20 @@ class AgentConnection(
     /** The host from [hosts] that the current connection reached. */
     @Volatile var connectedHost: String? = null
         private set
+    /** Ids of connection attempts and of the live session; one counter so none is ever reused. */
+    private val ids = AtomicInteger()
     @Volatile private var session = 0
+    private fun nextSession() { session = ids.incrementAndGet() }
     @Volatile private var closed = false
     @Volatile private var handshake: CompletableDeferred<Msg>? = null
     @Volatile private var rxSincePing = true
+    /** A friend's connection: the grant works once, so a dropped socket ends it instead of reconnecting. */
+    @Volatile private var guestMode = false
+    /** The code of the last `error` frame that refused a handshake. */
+    @Volatile var lastError: String? = null
+        private set
+    @Volatile var lastErrorMsg: String = ""
+        private set
     private var token: String? = null
     private var device = ""
     private var pingJob: Job? = null
@@ -144,26 +164,71 @@ class AgentConnection(
 
     private enum class Open { OK, REFUSED, MISMATCH }
 
-    private suspend fun connectAny(): Ws? {
-        for (h in hosts) {
-            if (closed) return null
-            val id = ++session
-            val opened = CompletableDeferred<Open>()
-            val s = factory.open(h, port, fingerprint, listenerFor(id, opened))
-            val result = withTimeoutOrNull(if (h == RELAY_HOST) 8_000 else 2_000) { opened.await() } ?: run {
-                opened.complete(Open.REFUSED) // a late onOpen for this attempt is ignored
-                Open.REFUSED
+    private class Try(val id: Int, val host: String, val ws: Ws, val result: Deferred<Open>)
+
+    /**
+     * Tries [hosts] in order, but never waits more than [STAGGER_MS] on a silent one before starting
+     * the next, so a dead address costs a fraction of a second instead of its whole timeout. The
+     * first to open wins. The relay only starts once every direct address has answered.
+     */
+    private suspend fun connectAny(): Ws? = coroutineScope {
+        val tries = ArrayList<Try>()
+        val waiting = ArrayList<Try>()
+        fun abandon(except: Try?) = tries.forEach { if (it !== except) { it.result.cancel(); it.ws.close() } }
+        fun failed(reason: FailReason): Ws? { nextSession(); abandon(null); _state.value = AgentState.Failed(reason); return null }
+        fun win(t: Try): Ws { abandon(t); session = t.id; ws = t.ws; connectedHost = t.host; return t.ws }
+
+        /** Waits up to [limit] ms for a connection to open. Null: none did (all answered, or time ran out). */
+        suspend fun settle(limit: Long): Try? {
+            var won: Try? = null
+            var certMismatch = false
+            withTimeoutOrNull(limit) {
+                while (waiting.isNotEmpty()) {
+                    for (t in waiting.toList()) {
+                        if (!t.result.isCompleted) continue
+                        waiting.remove(t)
+                        when (t.result.await()) {
+                            Open.OK -> { won = t; return@withTimeoutOrNull }
+                            // No authentication is sent before pinned TLS opens. An overlapping LAN
+                            // address may belong to another machine; try the next pinned route safely.
+                            Open.MISMATCH -> { t.ws.close(); certMismatch = true; if (!continueAfterPinMismatch) return@withTimeoutOrNull }
+                            Open.REFUSED -> t.ws.close()
+                        }
+                    }
+                    if (won != null || (certMismatch && !continueAfterPinMismatch)) return@withTimeoutOrNull
+                    if (waiting.isEmpty()) return@withTimeoutOrNull
+                    select<Unit> { waiting.forEach { t -> t.result.onAwait { } } }
+                }
             }
-            when (result) {
-                Open.OK -> { ws = s; connectedHost = h; return s }
-                Open.MISMATCH -> { session++; _state.value = AgentState.Failed(FailReason.CERT_MISMATCH); return null }
-                Open.REFUSED -> s.close()
-            }
+            if (certMismatch && !continueAfterPinMismatch && won == null) mismatched = true
+            return won
         }
-        session++ // late callbacks from the abandoned attempts must not revive this connection
-        _state.value = AgentState.Failed(FailReason.UNREACHABLE)
-        return null
+
+        mismatched = false
+        for (h in hosts) {
+            if (closed) { abandon(null); return@coroutineScope null }
+            if (h == RELAY_HOST) settle(Long.MAX_VALUE)?.let { return@coroutineScope win(it) }
+            if (mismatched) return@coroutineScope failed(FailReason.CERT_MISMATCH)
+            val id = ids.incrementAndGet()
+            val opened = CompletableDeferred<Open>()
+            val socket = factory.open(h, port, fingerprint, listenerFor(id, opened))
+            val t = Try(id, h, socket, async {
+                withTimeoutOrNull(if (h == RELAY_HOST) 8_000 else 2_000) { opened.await() } ?: run {
+                    opened.complete(Open.REFUSED) // a late onOpen for this attempt is ignored
+                    Open.REFUSED
+                }
+            })
+            tries += t
+            waiting += t
+            settle(if (h == hosts.last()) Long.MAX_VALUE else STAGGER_MS)?.let { return@coroutineScope win(it) }
+            if (mismatched) return@coroutineScope failed(FailReason.CERT_MISMATCH)
+        }
+        // the relay is last, so settle() above already waited for the direct ones when it came up
+        settle(Long.MAX_VALUE)?.let { return@coroutineScope win(it) }
+        if (mismatched) return@coroutineScope failed(FailReason.CERT_MISMATCH)
+        failed(FailReason.UNREACHABLE) // late callbacks from the abandoned attempts must not revive this connection
     }
+    @Volatile private var mismatched = false
 
     private fun listenerFor(id: Int, opened: CompletableDeferred<Open>) = object : WsListener {
         override fun onOpen() { opened.complete(Open.OK) }
@@ -199,6 +264,7 @@ class AgentConnection(
         if (id != session || closed) return
         pingJob?.cancel()
         ws = null
+        if (guestMode) { _state.value = AgentState.Closed; return }
         val wasOnline = _state.value is AgentState.Online
         _state.value = AgentState.Connecting
         if (wasOnline && token != null) startReconnect()
@@ -233,8 +299,9 @@ class AgentConnection(
         return withTimeoutOrNull(HANDSHAKE_TIMEOUT_MS) { hs.await() }.also { handshake = null }
     }
 
-    private fun fail(code: String?, s: Ws) {
-        session++ // the close echo from this socket arrives later and must be ignored
+    private fun fail(code: String?, s: Ws, msg: String = "") {
+        lastError = code; lastErrorMsg = msg
+        nextSession() // the close echo from this socket arrives later and must be ignored
         s.close()
         ws = null
         _state.value = AgentState.Failed(
@@ -261,6 +328,7 @@ class AgentConnection(
     @Synchronized
     private fun online(pc: PcInfo, caps: Set<String>) {
         _state.value = AgentState.Online(pc, caps)
+        padKindFor(com.pcremote.settings.PadKinds.current, caps)?.let { ws?.send(Wire.encode(it)) }
         pingJob?.cancel()
         val id = session
         pingJob = scope.launch {
@@ -281,6 +349,23 @@ class AgentConnection(
         this.token = token
         this.device = device
         doHello()
+    }
+
+    /**
+     * Joins a friend's computer with a one-time [grant]: the first frame is `guest`, the host answers
+     * `welcome` or `error`. Watch [state] for the result and read [lastError] when it fails.
+     */
+    suspend fun guest(grant: String) {
+        closed = false
+        guestMode = true
+        lastError = null
+        _state.value = AgentState.Connecting
+        val s = connectAny() ?: return
+        when (val r = exchange(s, Msg.Guest(grant))) {
+            is Msg.Welcome -> { _locked.value = r.locked; online(r.pc, r.caps.toSet()) }
+            is Msg.Error -> fail(r.code, s, r.msg)
+            else -> fail(null, s)
+        }
     }
 
     /** First-time pairing with the QR one-time token; returns the long-lived device token. */
@@ -311,17 +396,18 @@ class AgentConnection(
         pingJob?.cancel()
         val s = ws
         ws = null
-        session++
+        nextSession()
         _state.value = AgentState.Closed
         s?.close()
     }
 
     companion object {
         /** A connection to a paired PC: its LAN/public hosts, then the rendezvous relay. */
-        fun forPc(pc: PairedPc, scope: CoroutineScope) = AgentConnection(pc.allHosts, pc.port, pc.fingerprint, scope, RoutingWs(pc.relay))
+        fun forPc(pc: PairedPc, scope: CoroutineScope) = AgentConnection(pc.allHosts, pc.port, pc.fingerprint, scope, RoutingWs(pc.relay), continueAfterPinMismatch = pc.accountOwner != null)
 
         private val BACKOFF_MS = longArrayOf(1_000, 2_000, 5_000, 10_000)
         private const val PING_MS = 10_000L
+        private const val STAGGER_MS = 200L
         private const val HANDSHAKE_TIMEOUT_MS = 8_000L
     }
 }

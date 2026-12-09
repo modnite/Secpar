@@ -41,6 +41,17 @@ class Database {
     );
     this.db.exec(readFileSync(new URL("../migrations/0003_hosts.sql", import.meta.url), "utf8"));
     this.db.exec(readFileSync(new URL("../migrations/0004_owner_pairings.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0005_usernames.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0006_directory_and_friend_settings.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0007_host_presence.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0008_keyboard_and_mouse.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0009_devices.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0010_device_reach.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0011_knocks.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0012_friend_browse.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0013_host_viewers.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0014_preview_requests.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0015_diagnostics.sql", import.meta.url), "utf8"));
   }
   prepare(sql: string) {
     return new Statement(this.db, sql);
@@ -96,7 +107,12 @@ async function computer() {
     platform: "windows",
   });
   expect(r.status).toBe(201);
-  return (await r.json()).id as string;
+  const id = (await r.json()).id as string;
+  // A host that is online and sharing, so claims in these tests have somewhere to point.
+  db.db
+    .prepare("INSERT INTO host_keys(computer,thumbprint,certificate_fp,credential_hash,last_seen,sharing,pc,relay) VALUES(?,?,?,?,?,1,?,?)")
+    .run(id, `thumb-${id}`, "ab".repeat(32), `cred-${id}`, Math.floor(Date.now() / 1000), "00000000-0000-4000-8000-0000000000c1", "https://relay.example");
+  return id;
 }
 async function invitation(host: string) {
   const r = await call("/v1/requests", "bob", "POST", {
@@ -118,8 +134,8 @@ beforeEach(async () => {
   };
   for (const [id, token] of Object.entries(tokens)) {
     await db
-      .prepare("INSERT INTO accounts(id,github_id,handle,name) VALUES(?,?,?,?)")
-      .bind(id, id, id, id)
+      .prepare("INSERT INTO accounts(id,github_id,handle,handle_lower,name) VALUES(?,?,?,?,?)")
+      .bind(id, id, id, id, id)
       .run();
     await db
       .prepare("INSERT INTO sessions(hash,user_id,expires) VALUES(?,?,?)")
@@ -128,82 +144,19 @@ beforeEach(async () => {
   }
 });
 describe("authentication", () => {
-  it("requires authentication and origin protection for browser mutations", async () => {
+  it("needs a bearer session, ignores cookies and ends it on sign out", async () => {
     expect((await call("/v1/friends", null)).status).toBe(401);
-    const request = new Request(base + "/v1/friends/bob", {
-      method: "PUT",
-      headers: {
-        cookie: `__Host-secpar-session=${tokens.alice}`,
-        origin: "https://evil.example",
-      },
-    });
-    expect((await handle(request, env)).status).toBe(403);
+    const cookie = new Request(base + "/v1/friends", { headers: { cookie: `__Host-secpar-session=${tokens.alice}` } });
+    expect((await handle(cookie, env)).status).toBe(401);
     expect((await call("/auth/logout", "alice", "POST")).status).toBe(204);
     expect((await call("/v1/me")).status).toBe(401);
   });
-  it("uses browser-bound one-use OAuth state and PKCE and stores only session hashes", async () => {
-    const begin = await handle(new Request(base + "/auth/github"), env);
-    const location = new URL(begin.headers.get("location")!);
-    const state = location.searchParams.get("state")!;
-    expect(location.searchParams.get("code_challenge_method")).toBe("S256");
-    expect(location.searchParams.get("code_challenge")).toHaveLength(43);
-    let verified = false;
-    const provider: typeof fetch = async (input, init) => {
-      if (String(input).includes("access_token")) {
-        const body = JSON.parse(String(init?.body));
-        expect(body.code_verifier).toHaveLength(64);
-        expect(body.redirect_uri).toBe(base + "/auth/callback");
-        verified = true;
-        return Response.json({ access_token: "provider-only-secret" });
-      }
-      return Response.json({
-        id: 12345,
-        login: "newfriend",
-        name: "New Friend",
-      });
-    };
-    const callback = new Request(
-      base + `/auth/callback?code=provider-code&state=${state}`,
-      { headers: { cookie: `__Host-secpar-oauth=${state}` } },
-    );
-    expect(
-      (await handle(new Request(callback.url), env, provider)).status,
-    ).toBe(400);
-    const result = await handle(callback, env, provider);
-    expect(result.status).toBe(302);
-    expect(verified).toBe(true);
-    const cookie = result.headers
-      .getSetCookie()
-      .find((s) => s.startsWith("__Host-secpar-session="))!;
-    expect(cookie).toContain("HttpOnly");
-    expect(cookie).toContain("Secure");
-    const token = cookie.split(";")[0].split("=")[1];
-    expect(
-      await db
-        .prepare("SELECT 1 FROM sessions WHERE hash=?")
-        .bind(token)
-        .first(),
-    ).toBeNull();
-    const me = await handle(
-      new Request(base + "/v1/me", {
-        headers: { cookie: cookie.split(";")[0] },
-      }),
-      env,
-    );
-    expect((await me.json()).handle).toBe("newfriend");
-    expect(
-      (
-        await handle(
-          new Request(callback.url, {
-            headers: { cookie: `__Host-secpar-oauth=${state}` },
-          }),
-          env,
-          provider,
-        )
-      ).status,
-    ).toBe(400);
+  it("has no browser sign-in, GitHub or device flow any more", async () => {
+    for (const path of ["/auth/sign-in", "/auth/register", "/auth/forgot", "/auth/verify", "/auth/github", "/auth/callback", "/auth/device", "/auth/device/token", "/auth/start", "/activate", "/account"])
+      expect([401, 404], path).toContain((await handle(new Request(base + path), env)).status);
   });
 });
+
 describe("friend and guest boundaries", () => {
   it("a friend request grants no access and cannot be self-accepted", async () => {
     const host = await computer();
@@ -300,6 +253,28 @@ describe("friend and guest boundaries", () => {
       ).status,
     ).toBe(403);
   });
+  it("keeps logs a signed-in app sends, unread, and refuses junk", async () => {
+    const log = "1795951000 stream: per second 60 captured\n".repeat(5000);
+    const sent = await call("/v1/diagnostics", "alice", "POST", { device: "NIGG10", platform: "windows", version: "4.2.0-r37", files: { "host.log": log, "connect.log": "x" } });
+    expect(sent.status).toBe(201);
+    const row = db.db.prepare("SELECT account,device,read,files FROM diagnostics").get() as { account: string; device: string; read: number; files: string };
+    expect([row.account, row.device, row.read]).toEqual(["alice", "NIGG10", 0]);
+    expect(JSON.parse(row.files)["host.log"]).toBe(log);
+    expect((await call("/v1/diagnostics", "alice", "POST", { device: "x", platform: "windows", version: "1", files: { "../evil": "x" } })).status).toBe(400);
+    expect((await call("/v1/diagnostics", "alice", "POST", { device: "x", platform: "windows", version: "1", files: { "a.log": "x".repeat(2_100_000) } })).status).toBe(413);
+  });
+  it("marks view-only thumbnail requests so owners can tell them apart", async () => {
+    await friendship();
+    const host = await computer();
+    const ask = async (permissions: string[], preview?: boolean) =>
+      (await (await call("/v1/requests", "bob", "POST", { computer: host, permissions, preview })).json()).id as string;
+    const thumb = await ask(["view"], true);
+    const using = await ask(["view", "audio"], true);
+    const plain = await ask(["view"]);
+    const rows = (await (await call("/v1/requests", "alice")).json()) as { id: string; preview: number }[];
+    const flag = (id: string) => rows.find((r) => r.id === id)?.preview;
+    expect([flag(thumb), flag(using), flag(plain)]).toEqual([1, 0, 0]);
+  });
   it("does not issue admin permissions or expired grants", async () => {
     await friendship();
     const host = await computer();
@@ -329,60 +304,6 @@ describe("friend and guest boundaries", () => {
   });
 });
 
-describe("native device sign-in", () => {
-  it("keeps polling credentials off the browser and exchanges an approved code once", async () => {
-    const start = await call("/auth/device", null, "POST", {
-      name: "Windows desktop",
-    });
-    expect(start.status).toBe(201);
-    const device = await start.json();
-    expect(device.verification_uri_complete).not.toContain(device.device_code);
-    const login = await handle(
-      new Request(device.verification_uri_complete),
-      env,
-    );
-    expect(login.status).toBe(302);
-    expect(login.headers.get("location")).toContain(
-      "/auth/start?activate_code=",
-    );
-    expect(
-      (
-        await call("/auth/device/token", null, "POST", {
-          device_code: device.device_code,
-        })
-      ).status,
-    ).toBe(400);
-    expect(
-      (await call("/activate", "alice", "POST", { code: device.user_code }))
-        .status,
-    ).toBe(200);
-    expect(
-      (await call("/activate", "bob", "POST", { code: device.user_code }))
-        .status,
-    ).toBe(409);
-    await db.prepare("UPDATE device_auth SET poll_after=0").run();
-    const tokenResult = await call("/auth/device/token", null, "POST", {
-      device_code: device.device_code,
-    });
-    expect(tokenResult.status).toBe(200);
-    const token = (await tokenResult.json()).access_token;
-    const me = await handle(
-      new Request(base + "/v1/me", {
-        headers: { authorization: `Bearer ${token}` },
-      }),
-      env,
-    );
-    expect((await me.json()).id).toBe("alice");
-    expect(
-      (
-        await call("/auth/device/token", null, "POST", {
-          device_code: device.device_code,
-        })
-      ).status,
-    ).toBe(400);
-  });
-});
-
 describe("configuration and resource limits", () => {
   it("does not consume an approved claim while signing is unconfigured", async () => {
     await friendship();
@@ -400,270 +321,6 @@ describe("configuration and resource limits", () => {
     expect((await call(`/v1/requests/${id}/claim`, "bob", "POST")).status).toBe(
       200,
     );
-  });
-  it("limits unauthenticated login creation and bounds streamed request bodies", async () => {
-    for (let n = 0; n < 10; n++)
-      expect(
-        (await handle(new Request(base + "/auth/github"), env)).status,
-      ).toBe(302);
-    expect((await handle(new Request(base + "/auth/github"), env)).status).toBe(
-      429,
-    );
-    const request = new Request(base + "/v1/computers", {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${tokens.alice}`,
-        "content-type": "application/json",
-        "content-length": "1",
-      },
-      body: JSON.stringify({ name: "x".repeat(9000), platform: "windows" }),
-    });
-    expect((await handle(request, env)).status).toBe(413);
-  });
-});
-
-describe("email and password accounts", () => {
-  const pass = "correct horse battery staple";
-  const nextPass = "a different long password phrase";
-  async function form(
-    path: string,
-    fields: Record<string, string>,
-    send?: typeof fetch,
-    requestOrigin = base,
-  ) {
-    return handle(
-      new Request(base + path, {
-        method: "POST",
-        headers: {
-          origin: requestOrigin,
-          "content-type": "application/x-www-form-urlencoded",
-        },
-        body: new URLSearchParams(fields),
-      }),
-      env,
-      send,
-    );
-  }
-  function mailCapture(messages: { to: string; text: string }[]): typeof fetch {
-    return async (_input, init) => {
-      const message = JSON.parse(String(init?.body));
-      expect(message.text).not.toContain(pass);
-      messages.push({ to: message.to[0], text: message.text });
-      return Response.json({ id: "email-id" });
-    };
-  }
-  function link(message: { text: string }) {
-    return new URL(message.text.split("\n")[1]);
-  }
-  it("keeps registration and reset closed without configured email delivery", async () => {
-    expect((await call("/auth/register", null)).status).toBe(503);
-    expect(
-      (
-        await form("/auth/register", {
-          email: "friend@example.com",
-          handle: "friend",
-          password: pass,
-        })
-      ).status,
-    ).toBe(503);
-    expect(
-      (await form("/auth/forgot", { email: "friend@example.com" })).status,
-    ).toBe(503);
-    expect(
-      db.db.prepare("SELECT count(*) AS n FROM password_accounts").get()?.n,
-    ).toBe(0);
-  });
-  it("verifies email, signs in, resets once and revokes old sessions", async () => {
-    env.RESEND_API_KEY = "test-mail-key";
-    env.EMAIL_FROM = "Secpar <accounts@secpar.win>";
-    const messages: { to: string; text: string }[] = [];
-    const send = mailCapture(messages);
-    const fields = {
-      email: "Friend@Example.com",
-      handle: "friend",
-      password: pass,
-    };
-    expect((await form("/auth/register", fields, send)).status).toBe(200);
-    expect(messages).toHaveLength(1);
-    expect(messages[0].to).toBe("friend@example.com");
-    const stored = db.db.prepare("SELECT * FROM password_accounts").get()!;
-    expect(stored.password_hash).not.toContain(pass);
-    expect(stored.password_hash).toMatch(/^scrypt-16384-8-5/);
-    expect((await form("/auth/sign-in", fields)).status).toBe(401);
-    const verify = link(messages[0]);
-    const token = verify.searchParams.get("token")!;
-    expect(db.db.prepare("SELECT hash FROM email_tokens").get()?.hash).not.toBe(
-      token,
-    );
-    // Mail scanners cannot consume the link with GET.
-    expect((await handle(new Request(verify), env)).status).toBe(200);
-    expect(
-      (await form("/auth/verify", { token }, send, "https://evil.test")).status,
-    ).toBe(403);
-    expect((await form("/auth/verify", { token })).status).toBe(200);
-    expect((await form("/auth/verify", { token })).status).toBe(400);
-    const login = await form("/auth/sign-in", {
-      ...fields,
-      activate_code: "ABCDEFGH",
-    });
-    expect(login.status).toBe(303);
-    expect(login.headers.get("location")).toBe("/activate?code=ABCDEFGH");
-    const cookie = login.headers.get("set-cookie")!.split(";")[0];
-    expect(login.headers.get("set-cookie")).toContain(
-      "Secure; HttpOnly; SameSite=Lax",
-    );
-    expect(
-      (await call("/v1/me", null, "GET", undefined, { cookie })).status,
-    ).toBe(200);
-    // Existing signup cannot overwrite an account's credentials.
-    expect(
-      (await form("/auth/register", { ...fields, password: nextPass }, send))
-        .status,
-    ).toBe(200);
-    expect(messages).toHaveLength(1);
-    expect(
-      (await form("/auth/forgot", { email: fields.email }, send)).status,
-    ).toBe(200);
-    const resetToken = link(messages[1]).searchParams.get("token")!;
-    const results = await Promise.all([
-      form("/auth/reset", { token: resetToken, password: nextPass }),
-      form("/auth/reset", { token: resetToken, password: nextPass }),
-    ]);
-    expect(results.map((r) => r.status).sort()).toEqual([200, 400]);
-    expect(
-      (await call("/v1/me", null, "GET", undefined, { cookie })).status,
-    ).toBe(401);
-    expect((await form("/auth/sign-in", fields)).status).toBe(401);
-    // Use another IP to avoid the intended 5-attempt account bucket in this test.
-    db.db.exec("DELETE FROM rate_limits");
-    expect(
-      (await form("/auth/sign-in", { ...fields, password: nextPass })).status,
-    ).toBe(303);
-  });
-  it("bounds input, requires origin, rejects weak passwords and limits login attempts", async () => {
-    expect(
-      (
-        await form(
-          "/auth/sign-in",
-          { email: "x@example.com", password: pass },
-          undefined,
-          "https://evil.test",
-        )
-      ).status,
-    ).toBe(403);
-    expect(
-      (
-        await form("/auth/sign-in", {
-          email: "x@example.com",
-          password: "short",
-        })
-      ).status,
-    ).toBe(400);
-    for (let i = 0; i < 5; i++)
-      expect(
-        (
-          await form("/auth/sign-in", {
-            email: "missing@example.com",
-            password: pass,
-          })
-        ).status,
-      ).toBe(401);
-    expect(
-      (
-        await form("/auth/sign-in", {
-          email: "missing@example.com",
-          password: pass,
-        })
-      ).status,
-    ).toBe(429);
-    const huge = new Request(base + "/auth/sign-in", {
-      method: "POST",
-      headers: { origin: base, "content-type": "application/json" },
-      body: JSON.stringify({ password: "x".repeat(9000) }),
-    });
-    expect((await handle(huge, env)).status).toBe(413);
-  });
-  it("does not log in after expiry and does not change credentials with expired reset tokens", async () => {
-    env.RESEND_API_KEY = "key";
-    env.EMAIL_FROM = "accounts@secpar.win";
-    const messages: { to: string; text: string }[] = [];
-    await form(
-      "/auth/register",
-      { email: "new@example.com", handle: "friend", password: pass },
-      mailCapture(messages),
-    );
-    const token = link(messages[0]).searchParams.get("token")!;
-    db.db.exec("UPDATE email_tokens SET expires=0");
-    expect((await form("/auth/verify", { token })).status).toBe(400);
-    expect(
-      (
-        await form("/auth/sign-in", {
-          email: "new@example.com",
-          password: pass,
-        })
-      ).status,
-    ).toBe(401);
-  });
-});
-
-describe("browser form regression", () => {
-  it("keeps the origin on form submissions and hides recovery URLs from other sites", async () => {
-    env.RESEND_API_KEY = "test-key";
-    env.EMAIL_FROM = "accounts@mail.secpar.win";
-    for (const path of [
-      "/auth/sign-in",
-      "/auth/register",
-      "/auth/forgot",
-      "/auth/verify?token=" + "a".repeat(64),
-      "/auth/reset?token=" + "b".repeat(64),
-    ]) {
-      const page = await handle(new Request(base + path), env);
-      expect(page.status).toBe(200);
-      // The browser sets Origin:null for form POSTs under no-referrer. Keep the
-      // origin check; fix the policy that made legitimate forms fail it.
-      expect(page.headers.get("referrer-policy")).toBe("same-origin");
-      const markup = await page.text();
-      if (
-        path.includes("sign-in") ||
-        path.includes("register") ||
-        path.includes("reset")
-      )
-        expect(markup).toContain('minlength="8"');
-    }
-  });
-  it("accepts an eight-character signup password and still rejects foreign origins", async () => {
-    env.RESEND_API_KEY = "test-key";
-    env.EMAIL_FROM = "accounts@mail.secpar.win";
-    const form = {
-      email: "eight@example.com",
-      handle: "eight",
-      password: "8char-ok",
-    };
-    const sent: string[] = [];
-    const send: typeof fetch = async (_url, init) => {
-      sent.push(String(init?.body));
-      return Response.json({ id: "test" });
-    };
-    const submit = (origin: string) =>
-      handle(
-        new Request(base + "/auth/register", {
-          method: "POST",
-          headers: {
-            origin,
-            "content-type": "application/x-www-form-urlencoded",
-          },
-          body: new URLSearchParams(form),
-        }),
-        env,
-        send,
-      );
-    expect((await submit("null")).status).toBe(403);
-    expect((await submit("https://foreign.example")).status).toBe(403);
-    expect((await submit(base)).status).toBe(200);
-    expect(sent).toHaveLength(1);
-    expect(
-      db.db.prepare("SELECT count(*) AS n FROM password_accounts").get()?.n,
-    ).toBe(1);
   });
 });
 
@@ -741,6 +398,20 @@ describe("host enrollment and machine scope",()=>{
     const second=await startHost();db.db.exec("UPDATE host_challenges SET expires=0");
     expect((await finishHost(second.challenge)).status).toBe(409);
   });
+  it("shows the owner who is using a computer, as its host reported",async()=>{
+    const host=await enrolledHost();
+    const names=["Galaxy S23","@bob","x".repeat(65),"badname",7,"a","b","c","d","e","f","g"];
+    const beat=await machine("/v1/host/heartbeat",host.credential,"POST",{sharing:true,pc:"00000000-0000-4000-8000-0000000000c1",relay:"https://relay.example",viewers:names});
+    expect(beat.status).toBe(200);
+    // The host learns its owner's username, to list the owner's own devices under it.
+    expect((await beat.json() as {owner_handle:string}).owner_handle).toBe("alice");
+    const list=await (await call("/v1/computers","alice")).json();
+    const mine=list.find((c:{id:string})=>c.id===host.computer);
+    expect(mine.viewers).toEqual(["Galaxy S23","@bob","a","b","c","d","e","f"]);
+    await machine("/v1/host/heartbeat",host.credential,"POST",{sharing:true,pc:"00000000-0000-4000-8000-0000000000c1",relay:"https://relay.example"});
+    const after=(await (await call("/v1/computers","alice")).json()).find((c:{id:string})=>c.id===host.computer);
+    expect(after.viewers).toEqual([]);
+  });
   it("scopes machine credentials away from account, friendship and other hosts",async()=>{
     const host=await enrolledHost();
     expect((await machine("/v1/host/status",host.credential)).status).toBe(200);
@@ -761,6 +432,7 @@ describe("host enrollment and machine scope",()=>{
   });
   it("rotates only machine credentials and revokes existing guest leases on relinking",async()=>{
     await friendship();const host=await enrolledHost();
+    await machine("/v1/host/heartbeat",host.credential,"POST",{sharing:true,pc:"00000000-0000-4000-8000-0000000000c1",relay:"https://relay.example"});
     const request=await invitation(host.computer);
     await call(`/v1/requests/${request}/approve`,"alice","POST",{permissions:["view"]});
     await call(`/v1/requests/${request}/claim`,"bob","POST");
@@ -803,6 +475,18 @@ describe("same-account owner pairing", () => {
     expect(await (await call("/v1/computers", "bob")).json()).toEqual([]);
     expect((await call("/v1/computers", null)).status).toBe(401);
   });
+  it("holds a waiting host until a device asks to pair", async () => {
+    const host = await enrolledHost();
+    let started = Date.now();
+    expect(await (await machine("/v1/host/owner-pairings?wait=2", host.credential)).json()).toEqual([]);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1900);
+    started = Date.now();
+    const held = machine("/v1/host/owner-pairings?wait=25", host.credential);
+    await new Promise((r) => setTimeout(r, 300));
+    const pair = await request(host);
+    expect((await (await held).json()).map((j: { id: string }) => j.id)).toEqual([pair.id]);
+    expect(Date.now() - started).toBeLessThan(5000);
+  }, 15000);
   it("round-trips an encrypted one-use result only to the requesting device session", async () => {
     const host = await enrolledHost(), pair = await request(host);
     expect((await call(`/v1/owner-pairings/${pair.id}`)).status).toBe(202);
@@ -876,5 +560,677 @@ describe("same-account owner pairing", () => {
     expect((await call("/auth/logout", "alice", "POST")).status).toBe(204);
     expect(await (await machine("/v1/host/owner-pairings", host.credential)).json()).toEqual([]);
     expect((await machine(`/v1/host/owner-pairings/${pair.id}`, host.credential, "POST", { link: link(host) })).status).toBe(404);
+  });
+});
+
+describe("usernames", () => {
+  const add = (name: string, actor: keyof typeof tokens = "alice", method = "PUT") =>
+    call("/v1/friends/by-username/" + name, actor, method);
+  const pending = (id: string) =>
+    db.db.prepare("SELECT requester,state FROM friends WHERE a=? OR b=?").all(id, id);
+  it("adds a friend by username without regard to case, a leading @ or spaces", async () => {
+    for (const name of ["bob", "BOB", "BoB", "%40bob", "%40Bob", "%20bob%20"]) {
+      db.db.exec("DELETE FROM friends");
+      const r = await add(name);
+      expect(r.status, name).toBe(202);
+      expect(await r.json()).toEqual({ state: "pending" });
+      expect(pending("bob")).toEqual([{ requester: "alice", state: "pending" }]);
+    }
+    expect((await call("/v1/friends/alice/accept", "bob", "POST")).status).toBe(200);
+    const list = await (await call("/v1/friends", "bob")).json();
+    expect(list).toEqual([
+      expect.objectContaining({ id: "alice", handle: "alice", state: "accepted" }),
+    ]);
+  });
+  it("answers unknown, blocked, self and malformed names the same way", async () => {
+    expect((await call("/v1/blocks/mallory", "alice", "PUT")).status).toBe(200);
+    const answers = [];
+    for (const name of ["nobody", "alice", "ALICE", "mallory", "a", "x".repeat(31), "a-b", "%ZZ", "%00"]) {
+      const r = await add(name);
+      answers.push([r.status, await r.json()]);
+    }
+    expect((await call("/v1/blocks/alice", "bob", "PUT")).status).toBe(200);
+    const blockedByTarget = await add("bob");
+    answers.push([blockedByTarget.status, await blockedByTarget.json()]);
+    for (const a of answers) expect(a).toEqual([404, { error: "account_unavailable" }]);
+    expect(db.db.prepare("SELECT count(*) AS n FROM friends").get()?.n).toBe(0);
+  });
+  it("needs a session, only accepts PUT and is rate limited", async () => {
+    expect((await call("/v1/friends/by-username/bob", null, "PUT")).status).toBe(401);
+    expect((await add("bob", "alice", "GET")).status).toBe(404);
+    let last = 0;
+    for (let i = 0; i < 21; i++) last = (await add("nobody")).status;
+    expect(last).toBe(429);
+  });
+  it("offers no unauthenticated way to list or search usernames", async () => {
+    expect((await call("/v1/friends/by-username/", "alice", "GET")).status).toBe(404);
+    expect((await call("/v1/users?q=b", "alice")).status).toBe(404);
+    expect((await call("/v1/friends/by-username", "alice", "PUT")).status).toBe(404);
+  });
+  it("keeps the account id route working for older apps", async () => {
+    expect((await call("/v1/friends/bob", "alice", "PUT")).status).toBe(202);
+    expect((await call("/v1/friends/alice", "alice", "PUT")).status).toBe(400);
+    expect((await call("/v1/friends/nobody", "alice", "PUT")).status).toBe(404);
+    expect((await call("/v1/friends/alice/accept", "bob", "POST")).status).toBe(200);
+    expect((await call("/v1/friends/alice", "bob", "DELETE")).status).toBe(200);
+  });
+
+  describe("migration 0005", () => {
+    it("lowercases, fixes the charset and renames later duplicates", () => {
+      const old = new DatabaseSync(":memory:");
+      for (const f of ["0001_accounts", "0002_passwords", "0003_hosts", "0004_owner_pairings"])
+        old.exec(readFileSync(new URL(`../migrations/${f}.sql`, import.meta.url), "utf8"));
+      const long = "a".repeat(30);
+      const seed = [
+        ["id-1", "Alice"],
+        ["id-2", "alice"],
+        ["id-3", "ALICE"],
+        ["id-4", "alice_2"],
+        ["id-5", "octo-cat"],
+        ["id-6", "Octo_Cat"],
+        ["id-7", "x"],
+        ["id-8", long],
+        ["id-9", long.toUpperCase()],
+        ["id-10", "z".repeat(80)],
+        ["id-11", "unique-Name"],
+      ];
+      for (const [id, h] of seed)
+        old.prepare("INSERT INTO accounts(id,github_id,handle,name) VALUES(?,?,?,?)").run(id, id, h, h);
+      old.exec("INSERT INTO friends(a,b,requester,state) VALUES('id-1','id-5','id-1','pending')");
+      old.exec(readFileSync(new URL("../migrations/0005_usernames.sql", import.meta.url), "utf8"));
+      const rows = old.prepare("SELECT id,handle,handle_lower FROM accounts ORDER BY rowid").all() as {
+        id: string; handle: string; handle_lower: string;
+      }[];
+      const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
+      expect(byId["id-1"]).toMatchObject({ handle: "Alice", handle_lower: "alice" });
+      expect(byId["id-3"]).toMatchObject({ handle: "alice_3", handle_lower: "alice_3" });
+      // alice_2 already exists, so the second Alice gets an id based name.
+      expect(byId["id-2"].handle_lower).toBe("alice_id2");
+      expect(byId["id-4"]).toMatchObject({ handle: "alice_2", handle_lower: "alice_2" });
+      expect(byId["id-5"]).toMatchObject({ handle: "octo_cat", handle_lower: "octo_cat" });
+      expect(byId["id-6"]).toMatchObject({ handle_lower: "octo_cat_2" });
+      expect(byId["id-7"]).toMatchObject({ handle: "x__", handle_lower: "x__" });
+      expect(byId["id-8"].handle_lower).toBe(long);
+      expect(byId["id-9"].handle_lower).toBe("a".repeat(28) + "_2");
+      expect(byId["id-10"].handle).toBe("z".repeat(30));
+      expect(byId["id-11"]).toMatchObject({ handle: "unique_Name", handle_lower: "unique_name" });
+      const lowers = rows.map((r) => r.handle_lower);
+      expect(new Set(lowers).size).toBe(rows.length);
+      for (const r of rows) expect(r.handle_lower).toMatch(/^[a-z0-9_]{3,30}$/);
+      // Friendships stay and the scratch table is gone.
+      expect(old.prepare("SELECT count(*) AS n FROM friends").get()?.n).toBe(1);
+      expect(old.prepare("SELECT name FROM sqlite_master WHERE name='handle_fix'").get()).toBeUndefined();
+      expect(() =>
+        old.prepare("INSERT INTO accounts(id,github_id,handle,handle_lower,name) VALUES('n','n','ALICE','alice','n')").run(),
+      ).toThrow();
+      // A row from an older Worker without handle_lower is still accepted.
+      old.prepare("INSERT INTO accounts(id,github_id,handle,name) VALUES('late','late','Late','Late')").run();
+    });
+  });
+});
+
+describe("user directory", () => {
+  const list = async (query: string, actor: keyof typeof tokens = "alice") => {
+    const r = await call("/v1/directory" + query, actor);
+    expect(r.status).toBe(200);
+    return (await r.json()) as { handle: string; relation: string; cursor: string }[];
+  };
+  const show = (actor: keyof typeof tokens) =>
+    call("/v1/me/visibility", actor, "PUT", { visible: true });
+  it("hides every account until its owner opts in", async () => {
+    expect(await list("")).toEqual([]);
+    expect(await list("?q=bob")).toEqual([]);
+    expect((await show("bob")).status).toBe(200);
+    expect((await list("?q=bo")).map((r) => r.handle)).toEqual(["bob"]);
+    expect(((await (await call("/v1/me", "bob")).json()) as { visible: boolean }).visible).toBe(true);
+    expect((await call("/v1/me/visibility", "bob", "PUT", { visible: false })).status).toBe(200);
+    expect(await list("?q=bob")).toEqual([]);
+  });
+  it("validates the visibility value and needs a session", async () => {
+    expect((await call("/v1/me/visibility", "bob", "PUT", { visible: "yes" })).status).toBe(400);
+    expect((await call("/v1/me/visibility", null, "PUT", { visible: true })).status).toBe(401);
+    expect((await call("/v1/directory", null)).status).toBe(401);
+  });
+  it("searches by prefix without regard to case and treats wildcards as plain text", async () => {
+    await show("bob");
+    await show("mallory");
+    expect((await list("?q=B")).map((r) => r.handle)).toEqual(["bob"]);
+    expect((await list("?q=%40MAL")).map((r) => r.handle)).toEqual(["mallory"]);
+    expect((await list("")).map((r) => r.handle)).toEqual(["bob", "mallory"]);
+    for (const bad of ["%25", "_", "b_b", "b%25", "a-b", "x".repeat(31)]) {
+      expect(await list("?q=" + bad), bad).toEqual([]);
+    }
+  });
+  it("leaves out the caller and anyone blocked in either direction", async () => {
+    await show("alice");
+    await show("bob");
+    await show("mallory");
+    expect((await list("")).map((r) => r.handle)).toEqual(["bob", "mallory"]);
+    await call("/v1/blocks/bob", "alice", "PUT");
+    expect((await list("")).map((r) => r.handle)).toEqual(["mallory"]);
+    await call("/v1/blocks/alice", "mallory", "PUT");
+    expect(await list("")).toEqual([]);
+  });
+  it("shows the relation and pages by cursor", async () => {
+    await show("bob");
+    await show("mallory");
+    expect((await list("")).map((r) => r.relation)).toEqual(["none", "none"]);
+    await call("/v1/friends/by-username/bob", "alice", "PUT");
+    expect((await list("")).map((r) => r.relation)).toEqual(["requested", "none"]);
+    expect((await list("", "bob")).map((r) => r.relation)).toEqual(["none"]);
+    await show("alice");
+    expect((await list("", "bob")).map((r) => r.relation)).toEqual(["incoming", "none"]);
+    await call("/v1/friends/alice/accept", "bob", "POST");
+    expect((await list("")).map((r) => r.relation)).toEqual(["friend", "none"]);
+    const first = await list("");
+    expect((await list("?after=" + first[0].cursor)).map((r) => r.handle)).toEqual(["mallory"]);
+  });
+  it("returns at most 20 names and is rate limited", async () => {
+    for (let i = 0; i < 25; i++) {
+      const name = "user_" + String(i).padStart(2, "0");
+      await db
+        .prepare("INSERT INTO accounts(id,github_id,handle,handle_lower,name,visible) VALUES(?,?,?,?,?,1)")
+        .bind("u" + i, "u" + i, name, name, "u")
+        .run();
+    }
+    expect(await list("?q=user_")).toHaveLength(20);
+    expect(await list("?q=userx")).toEqual([]);
+    let last = 0;
+    for (let i = 0; i < 60; i++) last = (await call("/v1/directory?q=a")).status;
+    expect(last).toBe(429);
+  });
+  it("never lists invisible accounts and leaks no ids or emails", async () => {
+    await show("bob");
+    const rows = await list("");
+    expect(JSON.stringify(rows)).not.toContain("mallory");
+    expect(Object.keys(rows[0]).sort()).toEqual(["cursor", "handle", "name", "relation"]);
+  });
+});
+
+describe("per-friend host settings", () => {
+  const settings = (actor: keyof typeof tokens, friend: string, data?: unknown) =>
+    call(`/v1/friends/${friend}/settings`, actor, data ? "PUT" : "GET", data);
+  const ask = (host: string, permissions: string[], actor: keyof typeof tokens = "bob") =>
+    call("/v1/requests", actor, "POST", { computer: host, permissions });
+  it("defaults to view only and ask each time", async () => {
+    await friendship();
+    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "view", connect: "ask", keyboard: false, mouse: false, browse: false });
+    const list = await (await call("/v1/friends", "alice")).json();
+    expect(list[0]).toMatchObject({ input: "view", connect: "ask" });
+  });
+  it("is only for the owner and only for accepted friends", async () => {
+    expect((await settings("alice", "bob", { input: "full" })).status).toBe(404);
+    await friendship();
+    expect((await settings("alice", "mallory", { input: "full" })).status).toBe(404);
+    expect((await settings("alice", "bob", { input: "full" })).status).toBe(200);
+    expect(await (await settings("bob", "alice")).json()).toEqual({ input: "view", connect: "ask", keyboard: false, mouse: false, browse: false });
+    expect((await settings("alice", "bob", {})).status).toBe(400);
+    expect((await settings("alice", "bob", { input: "admin" })).status).toBe(400);
+    expect((await settings("alice", "bob", { connect: "never" })).status).toBe(400);
+    expect((await settings("alice", "bob", { connect: "always" })).status).toBe(200);
+    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "full", connect: "always", keyboard: true, mouse: true, browse: false });
+  });
+  it("strips keyboard and mouse for a view only friend and refuses input only requests", async () => {
+    await friendship();
+    const host = await computer();
+    const r = await ask(host, ["view", "keyboard", "mouse"]);
+    expect(r.status).toBe(201);
+    const made = await r.json();
+    expect(made).toMatchObject({ state: "pending", permissions: ["view"] });
+    expect((await ask(host, ["keyboard"])).status).toBe(403);
+    expect(
+      (await call(`/v1/requests/${made.id}/approve`, "alice", "POST", { permissions: ["view", "mouse"] })).status,
+    ).toBe(400);
+    expect(
+      (await call(`/v1/requests/${made.id}/approve`, "alice", "POST", { permissions: ["view"] })).status,
+    ).toBe(200);
+  });
+  it("lets keyboard and mouse be allowed apart and tells the host", async () => {
+    await friendship();
+    const host = await computer();
+    expect((await settings("alice", "bob", { keyboard: true })).status).toBe(200);
+    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "view", connect: "ask", keyboard: true, mouse: false, browse: false });
+    const made = await (await ask(host, ["view", "keyboard", "mouse"])).json();
+    expect(made.permissions).toEqual(["keyboard", "view"]);
+    expect((await call(`/v1/requests/${made.id}/approve`, "alice", "POST", { permissions: ["view", "mouse"] })).status).toBe(400);
+    expect((await settings("alice", "bob", { mouse: true })).status).toBe(200);
+    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "full", connect: "ask", keyboard: true, mouse: true, browse: false });
+    expect((await settings("alice", "bob", { keyboard: "yes" })).status).toBe(400);
+    // Choosing the single setting again decides both.
+    await settings("alice", "bob", { input: "view" });
+    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "view", connect: "ask", keyboard: false, mouse: false, browse: false });
+    const list = await (await call("/v1/friends", "alice")).json();
+    expect(list[0]).toMatchObject({ keyboard: false, mouse: false });
+  });
+  it("keeps input in the grant only for a friend with full access, and lowering it leaves the session to the host", async () => {
+    await friendship();
+    const host = await computer();
+    await settings("alice", "bob", { input: "full" });
+    const made = await (await ask(host, ["view", "keyboard", "mouse"])).json();
+    expect(made.permissions).toEqual(["keyboard", "mouse", "view"]);
+    expect(
+      (await call(`/v1/requests/${made.id}/approve`, "alice", "POST", { permissions: ["view", "keyboard"] })).status,
+    ).toBe(200);
+    await settings("alice", "bob", { input: "view" });
+    // The host reads the lowered settings and stops input; the friend keeps watching.
+    const row = await (await call(`/v1/requests/${made.id}`, "alice")).json();
+    expect(row.state).toBe("approved");
+    expect(await (await settings("alice", "bob")).json()).toMatchObject({ keyboard: false, mouse: false });
+  });
+  it("drops from an approval what the owner no longer allows instead of failing", async () => {
+    await friendship();
+    const host = await computer();
+    await settings("alice", "bob", { input: "full" });
+    const made = await (await ask(host, ["view", "keyboard", "mouse"])).json();
+    await settings("alice", "bob", { input: "view" });
+    const approve = await call(`/v1/requests/${made.id}/approve`, "alice", "POST", { permissions: ["view", "keyboard", "mouse"] });
+    expect(approve.status).toBe(200);
+    const row = await (await call(`/v1/requests/${made.id}`, "alice")).json();
+    expect(JSON.parse(row.approved)).toEqual(["view"]);
+  });
+  it("approves at once when the friend may connect at any time", async () => {
+    await friendship();
+    const host = await computer();
+    await settings("alice", "bob", { connect: "always" });
+    const made = await (await ask(host, ["view", "audio"])).json();
+    expect(made).toMatchObject({ state: "approved", permissions: ["audio", "view"] });
+    expect((await call(`/v1/requests/${made.id}/claim`, "bob", "POST")).status).toBe(200);
+  });
+  it("refuses a blocked friend even with connect at any time", async () => {
+    await friendship();
+    const host = await computer();
+    await settings("alice", "bob", { connect: "always" });
+    await call("/v1/blocks/bob", "alice", "PUT");
+    expect((await ask(host, ["view"])).status).toBe(403);
+  });
+  it("names the guest and the computer on connection requests", async () => {
+    await friendship();
+    const host = await computer();
+    await ask(host, ["view"]);
+    const rows = await (await call("/v1/requests", "alice")).json();
+    expect(rows[0]).toMatchObject({ guest_handle: "bob", computer_name: "Desktop", state: "pending" });
+  });
+  it("gives a host its friends only with the machine credential", async () => {
+    expect((await call("/v1/host/friends", "alice")).status).toBe(401);
+  });
+  it("lets the host change what a friend may do and sees it at once", async () => {
+    await friendship();
+    const host = await enrolledHost();
+    const bob = (await (await machine("/v1/host/friends", host.credential)).json()).find((f: { handle: string }) => f.handle === "bob");
+    expect(bob).toMatchObject({ input: "view", connect: "ask", keyboard: false, mouse: false });
+    expect((await machine(`/v1/host/friends/${bob.id}/settings`, host.credential, "PUT", { keyboard: true, connect: "always" })).status).toBe(200);
+    const after = (await (await machine("/v1/host/friends", host.credential)).json()).find((f: { handle: string }) => f.handle === "bob");
+    expect(after).toMatchObject({ connect: "always", keyboard: true, mouse: false });
+    expect((await machine(`/v1/host/friends/${bob.id}/settings`, host.credential, "PUT", { connect: "never" })).status).toBe(400);
+    expect((await machine(`/v1/host/friends/${"0".repeat(8)}-0000-4000-8000-000000000000/settings`, host.credential, "PUT", { mouse: true })).status).toBe(404);
+    // The signed-in owner sees the same row.
+    expect(await (await call(`/v1/friends/${bob.id}/settings`, "alice")).json()).toMatchObject({ connect: "always", keyboard: true });
+  });
+});
+
+describe("host presence for friends", () => {
+  const PC = "00000000-0000-4000-8000-0000000000c1";
+  it("lists a host only while it says it is sharing and tells the claiming friend where it is", async () => {
+    await friendship();
+    const host = await enrolledHost();
+    const beat = (data?: unknown) => machine("/v1/host/heartbeat", host.credential, "POST", data);
+    expect(await (await beat()).json()).toMatchObject({ sharing: false });
+    expect(await (await call("/v1/friend-computers", "bob")).json()).toEqual([]);
+    expect((await (await beat({ sharing: true, pc: PC, relay: "https://relay.example" })).json()).sharing).toBe(true);
+    expect((await (await call("/v1/friend-computers", "bob")).json()).map((c: { id: string }) => c.id)).toEqual([host.computer]);
+    // The friend also learns what the owner lets them do there.
+    expect((await (await call("/v1/friend-computers", "bob")).json())[0]).toMatchObject({ connect: "ask", keyboard: false, mouse: false });
+    await call("/v1/friends/bob/settings", "alice", "PUT", { connect: "always", mouse: true });
+    expect((await (await call("/v1/friend-computers", "bob")).json())[0]).toMatchObject({ connect: "always", keyboard: false, mouse: true });
+    await call("/v1/friends/bob/settings", "alice", "PUT", { connect: "ask", mouse: false });
+    const made = await (await call("/v1/requests", "bob", "POST", { computer: host.computer, permissions: ["view"] })).json();
+    expect((await call(`/v1/requests/${made.id}/approve`, "alice", "POST", { permissions: ["view"] })).status).toBe(200);
+    const claimed = await (await call(`/v1/requests/${made.id}/claim`, "bob", "POST")).json();
+    expect(claimed.host).toEqual({ pc: PC, relay: "https://relay.example", fingerprint: host.certificate_fp });
+  });
+  it("refuses a claim when the host stopped sharing and keeps the grant for later", async () => {
+    await friendship();
+    const host = await enrolledHost();
+    const beat = (data?: unknown) => machine("/v1/host/heartbeat", host.credential, "POST", data);
+    await beat({ sharing: true, pc: PC, relay: "https://relay.example" });
+    const made = await (await call("/v1/requests", "bob", "POST", { computer: host.computer, permissions: ["view"] })).json();
+    await call(`/v1/requests/${made.id}/approve`, "alice", "POST", { permissions: ["view"] });
+    await beat({ sharing: false });
+    expect(await (await call("/v1/friend-computers", "bob")).json()).toEqual([]);
+    const refused = await call(`/v1/requests/${made.id}/claim`, "bob", "POST");
+    expect([refused.status, (await refused.json()).error]).toEqual([409, "host_not_sharing"]);
+    await beat({ sharing: true, pc: PC, relay: "https://relay.example" });
+    expect((await call(`/v1/requests/${made.id}/claim`, "bob", "POST")).status).toBe(200);
+  });
+  it("rejects presence that is not a plain https origin or a lowercase id", async () => {
+    const host = await enrolledHost();
+    const beat = (data: unknown) => machine("/v1/host/heartbeat", host.credential, "POST", data);
+    for (const bad of [
+      { sharing: true, pc: PC, relay: "http://relay.example" },
+      { sharing: true, pc: PC, relay: "https://relay.example/path" },
+      { sharing: true, pc: PC, relay: "https://user:pass@relay.example" },
+      { sharing: true, pc: PC, relay: "https://relay.example/?x=1" },
+      { sharing: true, pc: "not-an-id", relay: "https://relay.example" },
+      { sharing: true, relay: "https://relay.example" },
+    ]) {
+      expect((await beat(bad)).status).toBe(400);
+    }
+    expect(db.db.prepare("SELECT sharing FROM host_keys").get()!.sharing).toBe(0);
+  });
+});
+
+// In-app sign up, sign in and recovery.
+describe("in-app accounts", () => {
+  const mail: string[] = [];
+  const send = (async (_url: unknown, init: { body: string }) => {
+    mail.push(JSON.parse(init.body).text as string);
+    return new Response("{}");
+  }) as unknown as typeof fetch;
+  let mailEnv: Env;
+  beforeEach(() => {
+    mail.length = 0;
+    mailEnv = { ...env, RESEND_API_KEY: "key", EMAIL_FROM: "Secpar <a@example.test>" };
+  });
+  const app = (route: string, body: unknown, ip = "1.1.1.1") =>
+    handle(new Request(`${base}/v1/app/${route}`, { method: "POST", headers: { "content-type": "application/json", "cf-connecting-ip": ip }, body: JSON.stringify(body) }), mailEnv, send);
+  const lastCode = () => /\b(\d{6})\b/.exec(mail.at(-1) ?? "")![1];
+  const user = { email: "Friend@Example.com", password: "correct horse battery", handle: "Friend_One" };
+  const me = (token: string) => handle(new Request(base + "/v1/me", { headers: { authorization: `Bearer ${token}` } }), env);
+  async function signUp(ip = "1.1.1.1") {
+    expect((await app("register", user, ip)).status).toBe(202);
+    expect((await app("verify", { email: user.email, code: lastCode() }, ip)).status).toBe(200);
+  }
+
+  it("signs up with an emailed code, signs in and uses the session", async () => {
+    await signUp();
+    expect(mail).toHaveLength(1);
+    expect(mail[0]).toContain("10 minutes");
+    expect(mail[0]).not.toContain("http");
+    const signIn = await app("sign-in", { email: "friend@example.com", password: user.password });
+    expect(signIn.status).toBe(200);
+    const body = await signIn.json();
+    expect(body.token).toMatch(/^[a-f0-9]{64}$/);
+    expect(body.user.handle).toBe("Friend_One");
+    expect((await (await me(body.token)).json()).handle).toBe("Friend_One");
+    expect((await handle(new Request(base + "/auth/logout", { method: "POST", headers: { authorization: `Bearer ${body.token}` } }), env)).status).toBe(204);
+    expect((await me(body.token)).status).toBe(401);
+  });
+  it("signs in with the username instead of the email, in any letter case", async () => {
+    await signUp();
+    const byName = await app("sign-in", { email: "friend_one", password: user.password });
+    expect(byName.status).toBe(200);
+    expect((await byName.json()).user.handle).toBe("Friend_One");
+    expect((await app("sign-in", { email: " Friend_One ", password: user.password }, "3.3.3.3")).status).toBe(200);
+    expect((await app("sign-in", { email: "friend_one", password: "wrong password here" }, "4.4.4.4")).status).toBe(401);
+    expect((await app("sign-in", { email: "nobody_here", password: user.password }, "4.4.4.5")).status).toBe(401);
+    const bad = await app("sign-in", { email: "no spaces", password: user.password }, "4.4.4.6");
+    expect([bad.status, (await bad.json()).error]).toEqual([400, "invalid_email"]);
+  });
+  it("does not sign in before the email is confirmed, or with a wrong password", async () => {
+    await app("register", user);
+    expect((await app("sign-in", { email: user.email, password: user.password })).status).toBe(401);
+    expect((await app("verify", { email: user.email, code: lastCode() }, "2.2.2.2")).status).toBe(200);
+    expect((await app("sign-in", { email: user.email, password: "wrong password here" })).status).toBe(401);
+    expect((await app("sign-in", { email: "nobody@example.com", password: user.password })).status).toBe(401);
+  });
+  it("states the password and username rules in plain words", async () => {
+    const short = await app("register", { ...user, password: "short" });
+    expect([short.status, (await short.json()).error]).toEqual([400, "invalid_password"]);
+    const name = await app("register", { ...user, handle: "no spaces" });
+    expect([name.status, (await name.json()).error]).toEqual([400, "invalid_username"]);
+    expect((await app("register", { ...user, email: "nope" })).status).toBe(400);
+    expect(mail).toHaveLength(0);
+  });
+  it("refuses a taken username in any case and says nothing about emails", async () => {
+    await signUp();
+    const taken = await app("register", { email: "other@example.com", password: user.password, handle: "friend_one" });
+    expect([taken.status, (await taken.json()).error]).toEqual([409, "username_taken"]);
+    const again = await app("register", { ...user, handle: "Someone_Else" });
+    expect(again.status).toBe(202);
+    expect(mail).toHaveLength(1);
+  });
+  it("takes a wrong code five times and then stops", async () => {
+    await app("register", user);
+    const real = lastCode();
+    const wrong = real === "000000" ? "111111" : "000000";
+    for (let i = 0; i < 5; i++) expect((await app("verify", { email: user.email, code: wrong })).status).toBe(400);
+    expect((await app("verify", { email: user.email, code: real })).status).toBe(429);
+  });
+  it("lets a code work once, replaces it when a new one is asked for, and expires it", async () => {
+    await app("register", user);
+    const first = lastCode();
+    expect((await app("resend", { email: user.email })).status).toBe(202);
+    const second = lastCode();
+    if (first !== second) expect((await app("verify", { email: user.email, code: first })).status).toBe(400);
+    expect((await app("verify", { email: user.email, code: second })).status).toBe(200);
+    expect((await app("verify", { email: user.email, code: second })).status).toBe(400);
+    db.db.exec("DELETE FROM email_tokens");
+    await app("forgot", { email: user.email }, "4.4.4.4");
+    db.db.exec("UPDATE email_tokens SET expires=1");
+    expect((await app("reset", { email: user.email, code: lastCode(), password: "another long password" }, "4.4.4.5")).status).toBe(400);
+  });
+  it("resets a password with a code, signs every session out and keeps the code single use", async () => {
+    await signUp();
+    const old = (await (await app("sign-in", { email: user.email, password: user.password })).json()).token;
+    expect((await app("forgot", { email: user.email })).status).toBe(202);
+    const code = lastCode();
+    expect((await app("reset", { email: user.email, code, password: "short" })).status).toBe(400);
+    expect((await app("reset", { email: user.email, code, password: "a brand new password" })).status).toBe(200);
+    expect((await app("reset", { email: user.email, code, password: "a brand new password" }, "5.5.5.5")).status).toBe(400);
+    expect((await me(old)).status).toBe(401);
+    expect((await app("sign-in", { email: user.email, password: user.password }, "5.5.5.6")).status).toBe(401);
+    expect((await app("sign-in", { email: user.email, password: "a brand new password" }, "5.5.5.7")).status).toBe(200);
+  });
+  it("answers a forgot request for an unknown email like any other and sends nothing", async () => {
+    const r = await app("forgot", { email: "ghost@example.com" });
+    expect([r.status, await r.json()]).toEqual([202, { sent: true }]);
+    expect(mail).toHaveLength(0);
+  });
+  it("sends at most three emails an hour to one address", async () => {
+    await app("register", user, "3.3.3.1");
+    expect((await app("resend", { email: user.email }, "3.3.3.2")).status).toBe(202);
+    expect((await app("resend", { email: user.email }, "3.3.3.3")).status).toBe(202);
+    expect(mail).toHaveLength(3);
+    expect((await app("resend", { email: user.email }, "3.3.3.4")).status).toBe(429);
+  });
+  it("is closed while email is not set up, and accepts only POST with JSON", async () => {
+    mailEnv = { ...env };
+    expect((await app("register", user)).status).toBe(503);
+    expect((await handle(new Request(`${base}/v1/app/sign-in`), mailEnv, send)).status).toBe(405);
+    const text = await handle(new Request(`${base}/v1/app/sign-in`, { method: "POST", body: "email=a" }), mailEnv, send);
+    expect(text.status).toBe(400);
+  });
+});
+
+// Secpar 4 devices. Disposable, publicly committed certificates and keys.
+const deviceFiles = (n: string) => ({
+  certificate: readFileSync(new URL(`./fixtures/device-${n}-cert.pem`, import.meta.url), "utf8"),
+  key: readFileSync(new URL(`./fixtures/device-${n}-key.pem`, import.meta.url), "utf8"),
+});
+async function deviceFingerprint(certificate: string) {
+  const encoded = certificate.replace(/-----[^-]+-----/g, "").replace(/\s/g, "");
+  return Buffer.from(await crypto.subtle.digest("SHA-256", Buffer.from(encoded, "base64"))).toString("hex");
+}
+async function deviceProof(n: string, challenge: string, actor: string, changes: Record<string, unknown> = {}, signer = n) {
+  const { certificate } = deviceFiles(n);
+  return new SignJWT({ purpose: "secpar-device", challenge, fingerprint: await deviceFingerprint(certificate), name: `Device ${n}`, platform: "windows", hosts: false, ...changes })
+    .setProtectedHeader({ alg: "ES256", typ: "secpar-device+jwt" })
+    .setIssuer("secpar-device").setSubject(actor).setAudience(base).setIssuedAt().setExpirationTime("60s")
+    .sign(await importPKCS8(deviceFiles(signer).key, "ES256"));
+}
+async function enrol(n: string, actor: keyof typeof tokens = "alice", changes: Record<string, unknown> = {}) {
+  const started = await call("/v1/devices/challenge", actor, "POST");
+  expect(started.status).toBe(201);
+  const { challenge } = (await started.json()) as { challenge: string };
+  return call("/v1/devices", actor, "POST", { certificate: deviceFiles(n).certificate, proof: await deviceProof(n, challenge, actor, changes) });
+}
+async function devices(actor: keyof typeof tokens = "alice") {
+  return ((await (await call("/v1/devices", actor)).json()) as { devices: { id: string; fingerprint: string; name: string; hosts: boolean }[] }).devices;
+}
+async function accessList(id: string, actor: keyof typeof tokens = "alice") {
+  const response = await call(`/v1/devices/${id}/access`, actor);
+  expect(response.status).toBe(200);
+  const { access } = (await response.json()) as { access: string };
+  const jwks = (await (await call("/.well-known/jwks.json", null)).json()) as { keys: Record<string, unknown>[] };
+  const { payload, protectedHeader } = await jwtVerify(access, await importJWK(jwks.keys[0], "ES256"), { issuer: base, audience: "secpar-host" });
+  expect(protectedHeader.typ).toBe("secpar-access+jwt");
+  return payload as { sub: string; exp: number; iat: number; owner: string; devices: { fingerprint: string }[]; guests: { fingerprint: string; handle: string; trusted: boolean; keyboard: boolean; mouse: boolean }[] };
+}
+
+describe("Secpar 4 devices", () => {
+  it("enrols a device with proof of its key, and the same device again stays one device", async () => {
+    const first = await enrol("a");
+    expect(first.status).toBe(201);
+    const again = await enrol("a", "alice", { name: "Renamed" });
+    expect(again.status).toBe(200);
+    const list = await devices();
+    expect(list).toHaveLength(1);
+    expect(list[0].name).toBe("Renamed");
+    expect(list[0].fingerprint).toBe(await deviceFingerprint(deviceFiles("a").certificate));
+  });
+
+  it("needs a session, the certificate's own key and a fresh challenge from the same account", async () => {
+    expect((await call("/v1/devices", null)).status).toBe(401);
+    const { challenge } = (await (await call("/v1/devices/challenge", "alice", "POST")).json()) as { challenge: string };
+    const certificate = deviceFiles("a").certificate;
+    // Signed by another device's key.
+    expect((await call("/v1/devices", "alice", "POST", { certificate, proof: await deviceProof("a", challenge, "alice", {}, "b") })).status).toBe(403);
+    // Bob cannot use Alice's challenge.
+    expect((await call("/v1/devices", "bob", "POST", { certificate, proof: await deviceProof("a", challenge, "bob") })).status).toBe(409);
+    // The real proof works once, and a replay does nothing.
+    const proof = await deviceProof("a", challenge, "alice");
+    expect((await call("/v1/devices", "alice", "POST", { certificate, proof })).status).toBe(201);
+    expect((await call("/v1/devices", "alice", "POST", { certificate, proof })).status).toBe(409);
+    expect(await devices()).toHaveLength(1);
+  });
+
+  it("does not let another account take over a device, and rejects details it cannot use", async () => {
+    expect((await enrol("a")).status).toBe(201);
+    expect((await enrol("a", "bob")).status).toBe(409);
+    expect(await devices("bob")).toHaveLength(0);
+    expect((await enrol("b", "alice", { platform: "macos" })).status).toBe(400);
+    expect((await enrol("b", "alice", { platform: "android", hosts: true })).status).toBe(400);
+    expect((await enrol("b", "alice", { name: "" })).status).toBe(400);
+  });
+
+  it("lists and removes only the caller's devices", async () => {
+    await enrol("a");
+    await enrol("b", "bob");
+    const [mine] = await devices();
+    expect((await call(`/v1/devices/${mine.id}`, "bob", "DELETE")).status).toBe(404);
+    expect((await call(`/v1/devices/${mine.id}`, "alice", "DELETE")).status).toBe(204);
+    expect(await devices()).toHaveLength(0);
+    expect(await devices("bob")).toHaveLength(1);
+  });
+
+  it("signs an access list for a hosting device with the owner's other devices and friends' devices", async () => {
+    await enrol("a", "alice", { hosts: true });
+    await enrol("b", "alice", { name: "Phone", platform: "android" });
+    await enrol("c", "bob");
+    const host = (await devices()).find((d) => d.hosts)!;
+    let list = await accessList(host.id);
+    expect(list.sub).toBe(host.fingerprint);
+    expect(list.owner).toBe("alice");
+    expect(list.exp - list.iat).toBe(7 * 24 * 3600);
+    expect(list.devices.map((d) => d.fingerprint)).toEqual([await deviceFingerprint(deviceFiles("b").certificate)]);
+    // Bob is not a friend yet.
+    expect(list.guests).toEqual([]);
+    await friendship();
+    list = await accessList(host.id);
+    expect(list.guests).toHaveLength(1);
+    expect(list.guests[0]).toMatchObject({ handle: "bob", trusted: false, keyboard: false, mouse: false });
+    // Alice trusts Bob and allows the keyboard.
+    expect((await call("/v1/friends/bob/settings", "alice", "PUT", { connect: "always", keyboard: true })).status).toBeLessThan(300);
+    list = await accessList(host.id);
+    expect(list.guests[0]).toMatchObject({ trusted: true, keyboard: true, mouse: false });
+  });
+
+  it("gives no access list to a device that does not host, to another account, or for a blocked friend", async () => {
+    await enrol("a", "alice", { hosts: true });
+    await enrol("b", "alice");
+    await enrol("c", "bob");
+    const all = await devices();
+    const host = all.find((d) => d.hosts)!, other = all.find((d) => !d.hosts)!;
+    expect((await call(`/v1/devices/${other.id}/access`, "alice")).status).toBe(404);
+    expect((await call(`/v1/devices/${host.id}/access`, "bob")).status).toBe(404);
+    await friendship();
+    expect((await accessList(host.id)).guests).toHaveLength(1);
+    expect((await call("/v1/blocks/bob", "alice", "PUT")).status).toBeLessThan(300);
+    expect((await accessList(host.id)).guests).toEqual([]);
+  });
+
+  it("drops a removed device from the next access list", async () => {
+    await enrol("a", "alice", { hosts: true });
+    await enrol("b", "alice");
+    const all = await devices();
+    const host = all.find((d) => d.hosts)!, other = all.find((d) => !d.hosts)!;
+    expect((await accessList(host.id)).devices).toHaveLength(1);
+    expect((await call(`/v1/devices/${other.id}`, "alice", "DELETE")).status).toBe(204);
+    expect((await accessList(host.id)).devices).toEqual([]);
+  });
+});
+
+describe("Secpar 4 access list with the device's own key", () => {
+  async function request(n: string, changes: Record<string, unknown> = {}, signer = n, typ = "secpar-device-request+jwt") {
+    const { certificate } = deviceFiles(n);
+    const fingerprint = await deviceFingerprint(certificate);
+    const proof = await new SignJWT({ purpose: "secpar-access", ...changes })
+      .setProtectedHeader({ alg: "ES256", typ })
+      .setIssuer("secpar-device").setSubject(fingerprint).setAudience(base).setIssuedAt().setExpirationTime("60s")
+      .sign(await importPKCS8(deviceFiles(signer).key, "ES256"));
+    return call("/v1/device/access", null, "POST", { certificate, proof });
+  }
+
+  it("gives a hosting device its list without a session, and the same list the owner sees", async () => {
+    await enrol("a", "alice", { hosts: true });
+    await enrol("b", "alice");
+    const time = await call("/v1/device/time", null);
+    expect(Math.abs(((await time.json()) as { now: number }).now - Date.now() / 1000)).toBeLessThan(5);
+    const response = await request("a");
+    expect(response.status).toBe(200);
+    const { access } = (await response.json()) as { access: string };
+    const jwks = (await (await call("/.well-known/jwks.json", null)).json()) as { keys: Record<string, unknown>[] };
+    const { payload } = await jwtVerify(access, await importJWK(jwks.keys[0], "ES256"), { issuer: base, audience: "secpar-host" });
+    expect(payload.sub).toBe(await deviceFingerprint(deviceFiles("a").certificate));
+    expect((payload.devices as { fingerprint: string }[]).map((d) => d.fingerprint)).toEqual([await deviceFingerprint(deviceFiles("b").certificate)]);
+  });
+
+  it("records where a hosting device says it can be reached, for the owner only", async () => {
+    await enrol("a", "alice", { hosts: true });
+    type Listed = { online: boolean; reach: { port: number; addresses: string[] } | null };
+    const listed = async () => ((await (await call("/v1/devices", "alice")).json()) as { devices: Listed[] }).devices[0];
+    expect(await listed()).toMatchObject({ online: false, reach: null });
+    const reach = { port: 47400, addresses: ["192.168.1.20", "fd00::20"] };
+    expect((await request("a", { reach })).status).toBe(200);
+    expect(await listed()).toMatchObject({ online: true, reach });
+    // The signed list for hosts says nothing about addresses.
+    const { access } = (await (await request("a", { reach })).json()) as { access: string };
+    expect(Buffer.from(access.split(".")[1], "base64url").toString()).not.toContain("192.168.1.20");
+    // A report that is not a port and literal addresses is not kept, and the device shows as offline.
+    for (const bad of [{ port: 0, addresses: ["192.168.1.20"] }, { port: 47400, addresses: ["example.com"] }, { port: 47400, addresses: [] }, { port: 47400, addresses: Array(9).fill("10.0.0.1") }]) {
+      expect((await request("a", { reach: bad })).status).toBe(200);
+      expect(await listed()).toMatchObject({ online: false, reach: null });
+    }
+    // A report that is too old no longer counts.
+    expect((await request("a", { reach })).status).toBe(200);
+    db.db.prepare("UPDATE devices SET reach_seen=reach_seen-1201").run();
+    expect(await listed()).toMatchObject({ online: false, reach: null });
+  });
+
+  it("refuses another key, another purpose, an enrolment token, and devices that do not host or are gone", async () => {
+    await enrol("a", "alice", { hosts: true });
+    await enrol("b", "alice");
+    // Device b's key cannot ask for device a's list.
+    expect((await request("a", {}, "b")).status).toBe(403);
+    expect((await request("a", { purpose: "secpar-device" })).status).toBe(403);
+    expect((await request("a", {}, "a", "secpar-device+jwt")).status).toBe(403);
+    // Not hosting, and never enrolled.
+    expect((await request("b")).status).toBe(404);
+    expect((await request("c")).status).toBe(404);
+    // Removed from the account.
+    const host = (await devices()).find((d) => d.hosts)!;
+    expect((await request("a")).status).toBe(200);
+    expect((await call(`/v1/devices/${host.id}`, "alice", "DELETE")).status).toBe(204);
+    expect((await request("a")).status).toBe(404);
   });
 });

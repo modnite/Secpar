@@ -35,11 +35,21 @@ class PrsPipeline(
     sendAgent: (Msg) -> Unit,
     private val onDecoderFailed: () -> Unit,
     private val onEnded: () -> Unit,
+    private val appVsyncOffsetNs: Long = 0,
+    /** Full colour is too much for this device: of 30 or more frames a second, under 80% shown, for 10 seconds. */
+    private val onFullColourTooSlow: () -> Unit = {},
+    /** A friend's computer has no relay key: the account's TURN credentials instead. */
+    guestTurn: com.pcremote.remote.TurnServer? = null,
+    /** The host answers path-test probes: a direct stream also opens the relay, unannounced, to time it. */
+    pathProbe: Boolean = false,
 ) : Pipeline {
     private val audio: AudioPlayer
     @Volatile private lateinit var decoder: VideoDecoder
+    /** Unpacks full-colour frames onto the view; null for normal colour. */
+    @Volatile private var packed: com.pcremote.prs.PackedRenderer? = null
     private val receiver: Receiver
     @Volatile private var closed = false
+    private var relayWorker: Thread? = null
 
     init {
         val direct = agentHost.takeIf { it != RELAY_HOST }?.let { StunMsg.parseHostPort("$it:${ready.port}") }
@@ -51,28 +61,70 @@ class PrsPipeline(
             override fun onAudio(a: AudioPacket) = audio.play(a)
             override fun onBye() = onEnded()
             override fun onStats(stats: Stats) {
-                if (++reports % 5 == 0) Log.i("PcrReceive", "fps=${stats.fps} kbps=${stats.kbps} loss=${stats.lossPct} rttMs=${stats.rttMs} assemblyDrops=${stats.dropped} invalid=${stats.invalidPackets} processPeakMs=${stats.processPeakMs} backlog=${stats.packetBacklog} socketDrops=${stats.socketDrops} audioMissing=${stats.audioMissing} audioReordered=${stats.audioReordered}")
+                if (++reports % 10 == 0) Log.i("PcrReceive", "fps=${stats.fps} kbps=${stats.kbps} loss=${stats.lossPct} rttMs=${stats.rttMs} assemblyDrops=${stats.dropped} invalid=${stats.invalidPackets} processPeakMs=${stats.processPeakMs} backlog=${stats.packetBacklog} socketDrops=${stats.socketDrops} audioMissing=${stats.audioMissing} audioReordered=${stats.audioReordered}")
             }
         }
         receiver = Receiver(sock, Crypt(Base64.decode(ready.key, Base64.DEFAULT), ready.session.toInt()), listener)
+        receiver.pathTest = pathProbe
         audio = AudioPlayer(receiver::audioCaptureToLocalUs)
         decoder = newDecoder(ready)
         thread(name = "pcr-rx", priority = Thread.MAX_PRIORITY) {
             runCatching { audio.prepare() }.onFailure { Log.w(TAG, "Audio preparation failed", it) }
             if (!closed) receiver.run()
         }
-        if (relay != null) thread(name = "pcr-turn-start") {
-            Thread.sleep(2_500)
-            if (closed || sock.confirmed()) return@thread
-            val t = TurnCreds.fetch(relay) ?: run { Log.i(TAG, "no direct path and no TURN relay configured"); return@thread }
-            val server = runCatching { InetSocketAddress(t.host, t.port) }.getOrNull() ?: return@thread
-            val relayed = sock.useTurn(server, t.user, t.pass) ?: run { Log.w(TAG, "TURN allocation failed"); return@thread }
+        if (relay != null || guestTurn != null) relayWorker = thread(name = "pcr-turn-start") {
+            val forTest: Boolean
+            try {
+                Thread.sleep(2_500)
+                // A host that answers path-test probes can time both paths while streaming direct.
+                forTest = sock.confirmed()
+                if (forTest) {
+                    if (!pathProbe) return@thread
+                    Thread.sleep(5_500)
+                    if (closed || sock.viaRelay) return@thread
+                }
+            } catch (_: InterruptedException) {
+                return@thread
+            }
+            if (closed) return@thread
+            val t = guestTurn ?: relay?.let { TurnCreds.fetch(it) } ?: run { Log.i(TAG, "no direct path and no TURN relay configured"); return@thread }
+            if (closed) return@thread
+            val server = runCatching { InetSocketAddress(t.host, t.port) }.getOrNull()
+            // UDP first; networks that block it (many offices) still allow TLS on 443.
+            val relayed = server?.let { sock.useTurn(it, t.user, t.pass) }
+                ?: t.tlsHost?.takeIf { !closed }?.let { host -> sock.openTls(host, t.tlsPort)?.let { sock.useTurn(it, t.user, t.pass) } }
+                ?: run { Log.w(TAG, "TURN allocation failed"); return@thread }
+            if (forTest) { Log.i(TAG, "relay open for path timing"); return@thread }
             StunMsg.hostPort(relayed)?.let { if (!closed) { Log.i(TAG, "relaying via TURN at $it"); sendAgent(Msg.StreamCand(it)) } }
         }
     }
 
-    private fun newDecoder(r: Msg.StreamReady) = VideoDecoder(surface, r.codec, r.w, r.h, r.fps, { onDecoderFailed() }, receiver::requestIdr)
-        .also { d -> d.onRendered = { receiver.decodeMs = d.decodeMs } }
+    private fun newDecoder(r: Msg.StreamReady): VideoDecoder {
+        packed?.release()
+        // Full colour: the frames are twice the picture's height, decoded into the renderer.
+        val renderer = if (r.chroma == "444") com.pcremote.prs.PackedRenderer(surface, r.w, r.h) { onDecoderFailed() } else null
+        packed = renderer
+        // A renderer with its own input takes the decoder's output directly; otherwise frame by frame.
+        val direct = renderer?.input
+        return VideoDecoder(direct ?: surface, r.codec, r.w, if (renderer != null) r.h * 2 else r.h, r.fps, { onDecoderFailed() }, receiver::requestIdr, appVsyncOffsetNs,
+            if (renderer != null && direct == null) renderer::frame else null)
+            .also { d ->
+                d.onRendered = { receiver.decodeMs = d.decodeMs }
+                if (renderer != null) {
+                    var slow = 0
+                    var drawnAt = renderer.drawn
+                    // A still screen sends few frames: only frames that arrived and were not drawn count. The
+                    // decoder can keep up while the GPU merges frames, so the renderer's own count decides.
+                    d.onPace = { _, arrived ->
+                        val drawn = (renderer.drawn - drawnAt) / 5
+                        drawnAt = renderer.drawn
+                        Log.i(TAG, "full colour drawnFps=$drawn arrivedFps=$arrived drawMs=${"%.1f".format(renderer.drawMs)}")
+                        slow = if (arrived >= 30 && drawn < arrived * 0.8) slow + 1 else 0
+                        if (slow == 2) onFullColourTooSlow()
+                    }
+                }
+            }
+    }
 
     /** The host's relayed address (`stream.cand` from the host): talk relay-to-relay. */
     fun addCandidate(c: String) {
@@ -84,6 +136,31 @@ class PrsPipeline(
 
     override val stats: StateFlow<Stats> get() = receiver.stats
     val route get() = sock.route
+    val decoderName get() = decoder.name
+    val fullColour get() = packed != null
+
+    private var rateDecoder: VideoDecoder? = null
+    private var rateAtNs = 0L
+    private var decodedAt = 0
+    private var drawnAt = 0
+    private var rates = -1f to -1f
+
+    /** Decoded and drawn frames per second over the last half second or more, as the desktop strip shows. */
+    fun frameRates(): Pair<Float, Float> {
+        val d = decoder
+        val drawn = packed?.drawn ?: d.rendered
+        val now = System.nanoTime()
+        if (d !== rateDecoder) { rateDecoder = d; rateAtNs = now; decodedAt = d.decoded; drawnAt = drawn; return rates }
+        val span = (now - rateAtNs) / 1e9f
+        if (span >= 0.5f) {
+            rates = (d.decoded - decodedAt).coerceAtLeast(0) / span to (drawn - drawnAt).coerceAtLeast(0) / span
+            rateAtNs = now; decodedAt = d.decoded; drawnAt = drawn
+        }
+        return rates
+    }
+    fun audioDetails() = audio.details()
+    fun reopenAudio() = audio.reopen()
+    fun setMuted(on: Boolean) = audio.setMuted(on)
     val cursor: StateFlow<Cursor> get() = receiver.cursor
 
     override fun sendInput(m: Msg) = receiver.sendInput(m)
@@ -96,7 +173,13 @@ class PrsPipeline(
 
     override fun close() {
         closed = true
+        relayWorker?.interrupt()
+        relayWorker = null
         decoder.release()
+        rateDecoder = null
+        val renderer = packed
+        packed = null
+        renderer?.release()
         audio.release()
         thread(name = "pcr-rx-stop") { receiver.stop() }
     }

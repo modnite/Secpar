@@ -1,17 +1,23 @@
 import { hostRoutes } from "./hosts";
-import { passwordRoutes, accountPage } from "./passwords";
+import { deviceKeyRoutes, deviceRoutes } from "./devices";
+import { EFFECTIVE, flags, friendSettings, saveSettings } from "./settings";
+import { passwordRoutes } from "./passwords";
+import { Events, connect, poke, related } from "./events";
+export { Events };
 import { SignJWT, importJWK, calculateJwkThumbprint, type JWK } from "jose";
 
 export interface Env {
   DB: D1Database;
   PUBLIC_ORIGIN: string;
-  GITHUB_CLIENT_ID: string;
-  GITHUB_CLIENT_SECRET: string;
   GRANT_PRIVATE_JWK: string;
   RESEND_API_KEY?: string;
   EMAIL_FROM?: string;
+  RELAY?: { credentials(): Promise<string> };
+  EVENTS?: DurableObjectNamespace;
 }
-type Account = { id: string; handle: string; name: string };
+/** Accounts whose apps should look again after this request: `spread` also tells their friends. */
+export type Touched = { direct: Set<string>; spread: Set<string> };
+type Account = { id: string; handle: string; name: string; visible: number };
 type Grant = {
   id: string;
   computer: string;
@@ -30,8 +36,8 @@ const permissions = new Set([
   "mouse",
   "clipboard",
   "files",
+  "browse",
 ]);
-const SESSION = "__Host-secpar-session";
 const STATE = "__Host-secpar-oauth";
 const seconds = () => Math.floor(Date.now() / 1000);
 const random = () =>
@@ -61,14 +67,6 @@ class ApiError extends Error {
 const q = (env: Env, sql: string, ...values: (string | number | null)[]) =>
   env.DB.prepare(sql).bind(...values);
 const pair = (a: string, b: string) => (a < b ? [a, b] : [b, a]);
-function cookie(request: Request, name: string): string | undefined {
-  return request.headers
-    .get("cookie")
-    ?.split(";")
-    .map((s) => s.trim())
-    .find((s) => s.startsWith(name + "="))
-    ?.slice(name.length + 1);
-}
 function origin(env: Env): string {
   const url = new URL(env.PUBLIC_ORIGIN);
   if (
@@ -92,29 +90,8 @@ export async function hash(value: string): Promise<string> {
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
 }
-function html(text: string, status = 200): Response {
-  return new Response(text, {
-    status,
-    headers: {
-      "content-type": "text/html; charset=utf-8",
-      "cache-control": "no-store",
-      "content-security-policy":
-        "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-      "x-content-type-options": "nosniff",
-    },
-  });
-}
-const escapeHtml = (s: string) =>
-  s
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-function setCookie(name: string, value: string, age: number): string {
-  return `${name}=${value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${age}`;
-}
-async function body(request: Request): Promise<Record<string, unknown>> {
-  if (Number(request.headers.get("content-length") ?? 0) > 8192)
+async function body(request: Request, max = 8192): Promise<Record<string, unknown>> {
+  if (Number(request.headers.get("content-length") ?? 0) > max)
     deny(413, "request_too_large");
   // Bound streaming bodies too: Content-Length is not trusted.
   const reader = request.body?.getReader();
@@ -125,7 +102,7 @@ async function body(request: Request): Promise<Record<string, unknown>> {
     const next = await reader.read();
     if (next.done) break;
     total += next.value.length;
-    if (total > 8192) {
+    if (total > max) {
       await reader.cancel();
       deny(413, "request_too_large");
     }
@@ -138,19 +115,6 @@ async function body(request: Request): Promise<Record<string, unknown>> {
     at += c.length;
   }
   const decoded = new TextDecoder().decode(data);
-  if (
-    new URL(request.url).pathname === "/activate" &&
-    request.headers
-      .get("content-type")
-      ?.startsWith("application/x-www-form-urlencoded")
-  ) {
-    const out: Record<string, string> = Object.create(null);
-    new URLSearchParams(decoded).forEach((v, k) => {
-      if (Object.hasOwn(out, k)) deny(400, "duplicate_form_field");
-      out[k] = v;
-    });
-    return out;
-  }
   try {
     const v: unknown = JSON.parse(decoded);
     if (!v || typeof v !== "object" || Array.isArray(v))
@@ -176,20 +140,13 @@ function perms(value: unknown): string[] {
   return [...new Set(value as string[])].sort();
 }
 async function user(request: Request, env: Env): Promise<Account> {
-  const bearer = request.headers
+  const token = request.headers
     .get("authorization")
     ?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
-  const token = bearer ?? cookie(request, SESSION);
-  if (!token || !/^[a-f0-9]{64}$/.test(token)) deny(401, "sign_in_required");
-  if (
-    !bearer &&
-    !["GET", "HEAD"].includes(request.method) &&
-    request.headers.get("origin") !== origin(env)
-  )
-    deny(403, "invalid_origin");
+  if (!token) deny(401, "sign_in_required");
   const row = await q(
     env,
-    "SELECT a.id,a.handle,a.name FROM sessions s JOIN accounts a ON a.id=s.user_id WHERE s.hash=? AND s.expires>?",
+    "SELECT a.id,a.handle,a.name,a.visible FROM sessions s JOIN accounts a ON a.id=s.user_id WHERE s.hash=? AND s.expires>?",
     await hash(token),
     seconds(),
   ).first<Account>();
@@ -241,6 +198,8 @@ async function signing(env: Env) {
     kid,
   };
 }
+// Usernames are 3 to 30 letters, digits or underscores and are unique without regard to case.
+const USERNAME = /^[a-z0-9_]{3,30}$/;
 async function limit(
   request: Request,
   env: Env,
@@ -261,6 +220,7 @@ export async function handle(
   request: Request,
   env: Env,
   providerFetch: typeof fetch = fetch,
+  touched?: Touched,
 ): Promise<Response> {
   try {
     const url = new URL(request.url);
@@ -276,327 +236,118 @@ export async function handle(
     }
     const passwordResponse = await passwordRoutes(request, env, providerFetch);
     if (passwordResponse) return passwordResponse;
-    if (path === "/auth/start" && method === "GET")
-      return new Response(null, {
-        status: 302,
-        headers: {
-          location:
-            base +
-            "/auth/sign-in" +
-            (url.searchParams.has("activate_code")
-              ? "?activate_code=" +
-                encodeURIComponent(url.searchParams.get("activate_code")!)
-              : ""),
-          "cache-control": "no-store",
-        },
-      });
-    if (path === "/auth/github" && method === "GET") {
-      await limit(request, env, "login", 10);
-      if (
-        !env.GITHUB_CLIENT_ID ||
-        !env.GITHUB_CLIENT_SECRET ||
-        env.GITHUB_CLIENT_ID.startsWith("CONFIGURE")
-      )
-        deny(503, "oauth_not_configured");
-      const state = random(),
-        verifier = random();
-      const returnCode = url.searchParams.get("activate_code");
-      await q(
-        env,
-        "INSERT INTO oauth_states(hash,verifier,return_code,expires) VALUES(?,?,?,?)",
-        await hash(state),
-        verifier,
-        returnCode && /^[A-Z2-9]{8}$/.test(returnCode) ? returnCode : null,
-        seconds() + 600,
-      ).run();
-      const challenge = btoa(
-        String.fromCharCode(
-          ...new Uint8Array(
-            await crypto.subtle.digest(
-              "SHA-256",
-              new TextEncoder().encode(verifier),
-            ),
-          ),
-        ),
-      )
-        .replaceAll("+", "-")
-        .replaceAll("/", "_")
-        .replaceAll("=", "");
-      const github = new URL("https://github.com/login/oauth/authorize");
-      for (const [k, v] of Object.entries({
-        client_id: env.GITHUB_CLIENT_ID,
-        redirect_uri: base + "/auth/callback",
-        state,
-        scope: "read:user",
-        code_challenge: challenge,
-        code_challenge_method: "S256",
-      }))
-        github.searchParams.set(k, v);
-      return new Response(null, {
-        status: 302,
-        headers: {
-          location: github.toString(),
-          "set-cookie": setCookie(STATE, state, 600),
-          "cache-control": "no-store",
-        },
-      });
-    }
-    if (path === "/auth/callback" && method === "GET") {
-      await limit(request, env, "callback", 20);
-      const state = url.searchParams.get("state"),
-        code = url.searchParams.get("code");
-      if (
-        !state ||
-        !code ||
-        state.length !== 64 ||
-        state !== cookie(request, STATE) ||
-        code.length > 256
-      )
-        deny(400, "invalid_oauth_state");
-      const row = await q(
-        env,
-        "DELETE FROM oauth_states WHERE hash=? AND expires>? RETURNING verifier,return_code",
-        await hash(state),
-        seconds(),
-      ).first<{ verifier: string; return_code: string | null }>();
-      if (!row) deny(400, "oauth_state_expired_or_used");
-      const tokenResponse = await providerFetch(
-        "https://github.com/login/oauth/access_token",
-        {
-          method: "POST",
-          signal: AbortSignal.timeout(10000),
-          headers: {
-            accept: "application/json",
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            client_id: env.GITHUB_CLIENT_ID,
-            client_secret: env.GITHUB_CLIENT_SECRET,
-            code,
-            redirect_uri: base + "/auth/callback",
-            code_verifier: row.verifier,
-          }),
-        },
-      );
-      if (!tokenResponse.ok) deny(502, "oauth_exchange_failed");
-      const tokenData = (await tokenResponse.json()) as {
-        access_token?: string;
-      };
-      if (!tokenData.access_token) deny(401, "oauth_refused");
-      const profileResponse = await providerFetch(
-        "https://api.github.com/user",
-        {
-          signal: AbortSignal.timeout(10000),
-          headers: {
-            authorization: `Bearer ${tokenData.access_token}`,
-            accept: "application/vnd.github+json",
-            "user-agent": "Secpar",
-          },
-        },
-      );
-      if (!profileResponse.ok) deny(502, "profile_lookup_failed");
-      const profile = (await profileResponse.json()) as {
-        id?: number;
-        login?: string;
-        name?: string;
-      };
-      if (!Number.isSafeInteger(profile.id) || !profile.login)
-        deny(502, "invalid_profile");
-      await q(
-        env,
-        "INSERT INTO accounts(id,github_id,handle,name) VALUES(?,?,?,?) ON CONFLICT(github_id) DO UPDATE SET handle=excluded.handle,name=excluded.name",
-        crypto.randomUUID(),
-        String(profile.id),
-        profile.login.slice(0, 80),
-        (profile.name || profile.login).slice(0, 80),
-      ).run();
-      const account = await q(
-        env,
-        "SELECT id FROM accounts WHERE github_id=?",
-        String(profile.id),
-      ).first<{ id: string }>();
-      if (!account) deny(500, "account_creation_failed");
-      const session = random();
-      await q(
-        env,
-        "INSERT INTO sessions(hash,user_id,expires) VALUES(?,?,?)",
-        await hash(session),
-        account.id,
-        seconds() + 30 * 86400,
-      ).run();
-      const headers = new Headers({
-        location:
-          base +
-          (row.return_code ? "/activate?code=" + row.return_code : "/v1/me"),
-        "cache-control": "no-store",
-      });
-      headers.append("set-cookie", setCookie(STATE, "", 0));
-      headers.append("set-cookie", setCookie(SESSION, session, 30 * 86400));
-      return new Response(null, { status: 302, headers });
-    }
-    if (path === "/auth/device" && method === "POST") {
-      await limit(request, env, "device", 10);
-      const b = await body(request);
-      const name = text(b.name, 60);
-      const secret = random();
-      const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-      const bytes = crypto.getRandomValues(new Uint8Array(8));
-      const code = Array.from(bytes, (b) => alphabet[b % 32]).join("");
-      await q(
-        env,
-        "INSERT INTO device_auth(hash,code,name,expires) VALUES(?,?,?,?)",
-        await hash(secret),
-        code,
-        name,
-        seconds() + 600,
-      ).run();
-      return response(
-        {
-          device_code: secret,
-          user_code: code,
-          verification_uri: base + "/activate",
-          verification_uri_complete: base + "/activate?code=" + code,
-          expires_in: 600,
-          interval: 5,
-        },
-        201,
-      );
-    }
-    if (path === "/auth/device/token" && method === "POST") {
-      await limit(request, env, "device_poll", 120);
-      const b = await body(request),
-        secret = text(b.device_code, 64);
-      if (!/^[a-f0-9]{64}$/.test(secret)) deny(400, "invalid_device_code");
-      const digest = await hash(secret);
-      const row = await q(
-        env,
-        "SELECT * FROM device_auth WHERE hash=?",
-        digest,
-      ).first<{
-        account: string | null;
-        expires: number;
-        poll_after: number;
-        used: number;
-      }>();
-      if (!row || row.used || row.expires <= seconds())
-        deny(400, "device_code_expired_or_used");
-      if (row.poll_after > seconds()) deny(429, "slow_down");
-      await q(
-        env,
-        "UPDATE device_auth SET poll_after=? WHERE hash=?",
-        seconds() + 5,
-        digest,
-      ).run();
-      if (!row.account) deny(400, "authorization_pending");
-      const consumed = await q(
-        env,
-        "UPDATE device_auth SET used=1 WHERE hash=? AND used=0 AND expires>? RETURNING account",
-        digest,
-        seconds(),
-      ).first<{ account: string }>();
-      if (!consumed) deny(400, "device_code_expired_or_used");
-      const token = random();
-      await q(
-        env,
-        "INSERT INTO sessions(hash,user_id,expires) VALUES(?,?,?)",
-        await hash(token),
-        consumed.account,
-        seconds() + 30 * 86400,
-      ).run();
-      return response({
-        access_token: token,
-        token_type: "Bearer",
-        expires_in: 30 * 86400,
-      });
-    }
-    if (path === "/activate" && method === "GET") {
-      const code = url.searchParams.get("code") ?? "";
-      if (!/^[A-Z2-9]{8}$/.test(code)) deny(400, "invalid_user_code");
-      let signed: Account;
-      try {
-        signed = await user(request, env);
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 401)
-          return new Response(null, {
-            status: 302,
-            headers: {
-              location: base + "/auth/start?activate_code=" + code,
-              "cache-control": "no-store",
-            },
-          });
-        throw error;
-      }
-      const row = await q(
-        env,
-        "SELECT name FROM device_auth WHERE code=? AND expires>? AND account IS NULL AND used=0",
-        code,
-        seconds(),
-      ).first<{ name: string }>();
-      if (!row) deny(400, "device_code_expired_or_used");
-      return html(
-        `<!doctype html><html lang="en"><meta charset="utf-8"><title>Secpar device approval</title><h1>Authorize ${escapeHtml(row.name)}</h1><p>Signed in as ${escapeHtml(signed.handle)}.</p><p>Approve only if this code matches the one in your Secpar app: <strong>${code}</strong></p><form method="post" action="/activate"><input type="hidden" name="code" value="${code}"><button type="submit">Approve device</button></form></html>`,
-      );
-    }
-    const hostApi = {body,fail:deny,hash,limit:(r:Request,_env:unknown,operation:string,maximum:number)=>limit(r,env,operation,maximum)};
+    const hostApi = {body,fail:deny,hash,limit:(r:Request,_env:unknown,operation:string,maximum:number)=>limit(r,env,operation,maximum),changed:(owner:string)=>{touched?.spread.add(owner);}};
     const machineResponse=await hostRoutes(request,env,null,hostApi);
     if(machineResponse)return machineResponse;
+    const deviceKeyResponse = await deviceKeyRoutes(request, env, { ...hostApi, signing: () => signing(env) });
+    if (deviceKeyResponse) return deviceKeyResponse;
     const me = await user(request, env);
+    if (path === "/v1/events" && method === "GET") {
+      if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") deny(426, "websocket_required");
+      return connect(env, me.id, request);
+    }
+    if (method !== "GET" && touched) {
+      // A change by this account: its own apps and everyone it is friends with look again.
+      // Taken before the change too, so someone just removed still hears about it.
+      touched.spread.add(me.id);
+      for (const other of await related(env, me.id)) touched.direct.add(other);
+    }
     const ownerHostResponse=await hostRoutes(request,env,me,hostApi);
     if(ownerHostResponse)return ownerHostResponse;
-    if (path === "/activate" && method === "POST") {
-      const code = text((await body(request)).code, 8);
-      if (!/^[A-Z2-9]{8}$/.test(code)) deny(400, "invalid_user_code");
-      const changed = await q(
+    const deviceResponse = await deviceRoutes(request, env, me, { ...hostApi, signing: () => signing(env) });
+    if (deviceResponse) return deviceResponse;
+    if (path === "/v1/me" && method === "GET")
+      return response({ ...me, visible: !!me.visible });
+    if (path === "/v1/me/visibility" && method === "PUT") {
+      const visible = (await body(request)).visible;
+      if (typeof visible !== "boolean") deny(400, "invalid_value");
+      await q(env, "UPDATE accounts SET visible=? WHERE id=?", visible ? 1 : 0, me.id).run();
+      return response({ visible });
+    }
+    if (path === "/v1/directory" && method === "GET") {
+      await limit(request, env, "directory", 60);
+      const search = (url.searchParams.get("q") ?? "").trim().replace(/^@/, "").toLowerCase();
+      const after = (url.searchParams.get("after") ?? "").toLowerCase();
+      if (
+        (search && !/^[a-z0-9_]{1,30}$/.test(search)) ||
+        (after && !/^[a-z0-9_]{1,30}$/.test(after))
+      )
+        return response([]);
+      const rows = await q(
         env,
-        "UPDATE device_auth SET account=? WHERE code=? AND account IS NULL AND used=0 AND expires>?",
+        "SELECT x.id,x.handle,x.name,x.handle_lower AS lower,f.state,f.requester FROM accounts x LEFT JOIN friends f ON f.a=MIN(x.id,?) AND f.b=MAX(x.id,?) WHERE x.visible=1 AND x.id<>? AND x.handle_lower LIKE ? ESCAPE '!' AND x.handle_lower>? AND NOT EXISTS(SELECT 1 FROM blocks z WHERE (z.owner=? AND z.blocked=x.id) OR (z.owner=x.id AND z.blocked=?)) ORDER BY x.handle_lower LIMIT 20",
         me.id,
-        code,
-        seconds(),
-      ).run();
-      if (!changed.meta.changes) deny(409, "device_code_expired_or_used");
-      return html(
-        '<!doctype html><html lang="en"><meta charset="utf-8"><title>Secpar</title><h1>Device approved</h1><p>Return to Secpar.</p></html>',
+        me.id,
+        me.id,
+        search.replaceAll("_", "!_") + "%",
+        after,
+        me.id,
+        me.id,
+      ).all<{ id: string; handle: string; name: string; lower: string; state: string | null; requester: string | null }>();
+      return response(
+        rows.results.map((r) => ({
+          handle: r.handle,
+          name: r.name,
+          cursor: r.lower,
+          relation: !r.state ? "none" : r.state === "accepted" ? "friend" : r.requester === me.id ? "requested" : "incoming",
+        })),
       );
     }
-
-    if (path === "/account" && method === "GET") return accountPage(me.handle);
-    if (path === "/v1/me" && method === "GET") return response(me);
     if (path === "/auth/logout" && method === "POST") {
-      const token =
-        request.headers
-          .get("authorization")
-          ?.match(/^Bearer ([a-f0-9]{64})$/)?.[1] ??
-        cookie(request, SESSION) ??
-        "";
-      await q(
-        env,
-        "DELETE FROM sessions WHERE hash=?",
-        await hash(token),
-      ).run();
-      return new Response(null, {
-        status: request.headers.get("accept")?.includes("text/html")
-          ? 303
-          : 204,
-        headers: {
-          ...(request.headers.get("accept")?.includes("text/html")
-            ? { location: "/auth/sign-in" }
-            : {}),
-          "set-cookie": setCookie(SESSION, "", 0),
-          "cache-control": "no-store",
-        },
-      });
+      const token = request.headers.get("authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1] ?? "";
+      await q(env, "DELETE FROM sessions WHERE hash=?", await hash(token)).run();
+      return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
     }
     if (path === "/v1/friends" && method === "GET") {
       const rows = await q(
         env,
-        "SELECT x.id,x.handle,x.name,f.state,f.requester FROM friends f JOIN accounts x ON x.id=CASE WHEN f.a=? THEN f.b ELSE f.a END WHERE (f.a=? OR f.b=?) AND NOT EXISTS(SELECT 1 FROM blocks z WHERE (z.owner=? AND z.blocked=x.id) OR (z.owner=x.id AND z.blocked=?))",
+        "SELECT x.id,x.handle,x.name,f.state,f.requester,COALESCE(s.input,'view') AS input,COALESCE(s.connect,'ask') AS connect,"+EFFECTIVE+" FROM friends f JOIN accounts x ON x.id=CASE WHEN f.a=? THEN f.b ELSE f.a END LEFT JOIN friend_settings s ON s.owner=? AND s.friend=x.id WHERE (f.a=? OR f.b=?) AND NOT EXISTS(SELECT 1 FROM blocks z WHERE (z.owner=? AND z.blocked=x.id) OR (z.owner=x.id AND z.blocked=?))",
+        me.id,
         me.id,
         me.id,
         me.id,
         me.id,
         me.id,
       ).all();
-      return response(rows.results);
+      return response(flags(rows.results));
+    }
+    const settings = path.match(/^\/v1\/friends\/([^/]+)\/settings$/);
+    if (settings && ["GET", "PUT"].includes(method)) {
+      const other = settings[1];
+      if (!(await friends(env, me.id, other))) deny(404, "account_unavailable");
+      if (method === "PUT") {
+        if (!(await saveSettings(env, me.id, other, await body(request)))) deny(400, "invalid_value");
+      }
+      return response(await friendSettings(env, me.id, other));
+    }
+    const byName = path.match(/^\/v1\/friends\/by-username\/([^/]+)$/);
+    if (byName && method === "PUT") {
+      await limit(request, env, "friend", 20);
+      let name = "";
+      try {
+        name = decodeURIComponent(byName[1]).trim().replace(/^@/, "").toLowerCase();
+      } catch {
+        // An undecodable name matches nobody.
+      }
+      // Unknown, blocked, self and malformed names all answer the same way.
+      const other = USERNAME.test(name)
+        ? await q(
+            env,
+            "SELECT id FROM accounts WHERE handle_lower=?",
+            name,
+          ).first<{ id: string }>()
+        : null;
+      if (!other || other.id === me.id || (await blocked(env, me.id, other.id)))
+        deny(404, "account_unavailable");
+      const [a, b] = pair(me.id, other.id);
+      await q(
+        env,
+        "INSERT INTO friends(a,b,requester,state) VALUES(?,?,?,'pending') ON CONFLICT(a,b) DO NOTHING",
+        a,
+        b,
+        me.id,
+      ).run();
+      return response({ state: "pending" }, 202);
     }
     const friend = path.match(/^\/v1\/friends\/([^/]+)(?:\/(accept))?$/);
     if (friend) {
@@ -721,6 +472,32 @@ export async function handle(
         return response({ id, name, platform }, 201);
       }
     }
+    // "Send logs" in the apps: one device's connection and hosting logs, kept for diagnosis.
+    if (path === "/v1/diagnostics" && method === "POST") {
+      await limit(request, env, "diagnostics", 6);
+      const b = await body(request, 2_000_000);
+      const device = text(b.device),
+        platform = text(b.platform, 20),
+        version = text(b.version, 40);
+      const files = b.files;
+      if (!files || typeof files !== "object" || Array.isArray(files)) deny(400, "invalid_value");
+      const entries = Object.entries(files as Record<string, unknown>);
+      if (!entries.length || entries.length > 8 || entries.some(([k, v]) => !/^[A-Za-z0-9._-]{1,40}$/.test(k) || typeof v !== "string"))
+        deny(400, "invalid_value");
+      const id = crypto.randomUUID();
+      await q(
+        env,
+        "INSERT INTO diagnostics(id,account,device,platform,version,created,files) VALUES(?,?,?,?,?,?,?)",
+        id,
+        me.id,
+        device,
+        platform,
+        version,
+        seconds(),
+        JSON.stringify(Object.fromEntries(entries)),
+      ).run();
+      return response({ id }, 201);
+    }
     if (path === "/v1/requests" && method === "POST") {
       await limit(request, env, "connection", 20);
       const b = await body(request);
@@ -733,25 +510,39 @@ export async function handle(
       ).first<{ owner: string }>();
       if (!host || !(await friends(env, host.owner, me.id)))
         deny(403, "friend_access_required");
+      const policy = await friendSettings(env, host.owner, me.id);
+      // A view only friend never gets keyboard or mouse, whatever the app asks for.
+      const allowed = requested.filter((p) => (p !== "keyboard" || policy.keyboard) && (p !== "mouse" || policy.mouse) && (p !== "browse" || policy.browse));
+      if (!allowed.length) deny(403, "input_not_allowed");
       const id = crypto.randomUUID();
+      const auto = policy.connect === "always";
+      // A card thumbnail: owners' apps don't announce it as someone using the computer. Only a
+      // view-only request can be one.
+      const preview = b.preview === true && allowed.every((p) => p === "view") ? 1 : 0;
       await q(
         env,
-        "INSERT INTO connection_requests(id,computer,owner,guest,requested,state,expires) VALUES(?,?,?,?,?,'pending',?)",
+        "INSERT INTO connection_requests(id,computer,owner,guest,requested,approved,state,expires,preview) VALUES(?,?,?,?,?,?,?,?,?)",
         id,
         computer,
         host.owner,
         me.id,
-        JSON.stringify(requested),
+        JSON.stringify(allowed),
+        auto ? JSON.stringify(allowed) : null,
+        auto ? "approved" : "pending",
         seconds() + 300,
+        preview,
       ).run();
-      return response({ id, state: "pending", expires_in: 300 }, 201);
+      return response(
+        { id, state: auto ? "approved" : "pending", expires_in: 300, permissions: allowed },
+        201,
+      );
     }
     if (path === "/v1/requests" && method === "GET")
       return response(
         (
           await q(
             env,
-            "SELECT * FROM connection_requests WHERE (owner=? OR guest=?) AND expires>? ORDER BY expires",
+            "SELECT r.*,g.handle AS guest_handle,c.name AS computer_name FROM connection_requests r JOIN accounts g ON g.id=r.guest LEFT JOIN computers c ON c.id=r.computer WHERE (r.owner=? OR r.guest=?) AND r.expires>? ORDER BY r.expires",
             me.id,
             me.id,
             seconds(),
@@ -778,10 +569,15 @@ export async function handle(
         if (row.owner !== me.id) deny(403, "host_owner_required");
         if (!active || row.state !== "pending")
           deny(409, "request_not_pending");
-        const approved = perms((await body(request)).permissions),
+        const asked = perms((await body(request)).permissions),
           requested = new Set(JSON.parse(row.requested) as string[]);
-        if (!approved.every((p) => requested.has(p)))
+        if (!asked.every((p) => requested.has(p)))
           deny(400, "cannot_expand_requested_permissions");
+        const may = await friendSettings(env, row.owner, row.guest);
+        // Settings changed since the request leave out what is no longer allowed, rather than
+        // making the owner's approval fail.
+        const approved = asked.filter((p) => (p !== "keyboard" || may.keyboard) && (p !== "mouse" || may.mouse) && (p !== "browse" || may.browse));
+        if (!approved.length) deny(400, "input_not_allowed");
         const changed = await q(
           env,
           "UPDATE connection_requests SET state='approved',approved=? WHERE id=? AND state='pending' AND expires>?",
@@ -795,6 +591,14 @@ export async function handle(
       if (method === "POST" && grant[2] === "claim") {
         if (row.guest !== me.id) deny(403, "intended_guest_required");
         if (!active) deny(403, "access_expired_or_revoked");
+        // The host must be online, switched on for friends, and have said where to reach it.
+        const host = await q(
+          env,
+          "SELECT pc,relay,certificate_fp FROM host_keys WHERE computer=? AND sharing=1 AND last_seen>? AND pc IS NOT NULL AND relay IS NOT NULL",
+          row.computer,
+          seconds() - 90,
+        ).first<{ pc: string; relay: string; certificate_fp: string }>();
+        if (!host) deny(409, "host_not_sharing");
         const key = await signing(env);
         const claimed = await q(
           env,
@@ -816,7 +620,11 @@ export async function handle(
           .setIssuedAt()
           .setExpirationTime(expires)
           .sign(key.privateKey);
-        return response({ grant: token, expires_at: expires });
+        return response({
+          grant: token,
+          expires_at: expires,
+          host: { pc: host.pc, relay: host.relay, fingerprint: host.certificate_fp },
+        });
       }
       if (method === "POST" && grant[2] === "revoke") {
         await q(
@@ -838,16 +646,28 @@ export async function cleanup(env: Env) {
   const now = seconds();
   await env.DB.batch([
     q(env, "DELETE FROM host_challenges WHERE expires<=?", now),
+    q(env, "DELETE FROM device_challenges WHERE expires<=?", now),
     q(env, "DELETE FROM email_tokens WHERE expires<=?", now),
     q(env, "DELETE FROM oauth_states WHERE expires<=?", now),
     q(env, "DELETE FROM sessions WHERE expires<=?", now),
     q(env, "DELETE FROM device_auth WHERE expires<=?", now),
     q(env, "DELETE FROM rate_limits WHERE expires<=?", now),
     q(env, "DELETE FROM connection_requests WHERE expires<?", now - 86400),
+    q(env, "DELETE FROM diagnostics WHERE created<?", now - 30 * 86400),
   ]);
 }
+async function notify(env: Env, touched: Touched) {
+  const accounts = new Set([...touched.direct, ...touched.spread]);
+  for (const id of touched.spread) for (const other of await related(env, id)) accounts.add(other);
+  await poke(env, accounts);
+}
 export default {
-  fetch: (request: Request, env: Env) => handle(request, env),
+  fetch: async (request: Request, env: Env, ctx: ExecutionContext) => {
+    const touched: Touched = { direct: new Set(), spread: new Set() };
+    const reply = await handle(request, env, fetch, touched);
+    if (reply.status < 400 && (touched.direct.size || touched.spread.size)) ctx.waitUntil(notify(env, touched).catch(() => {}));
+    return reply;
+  },
   scheduled: (_event: ScheduledController, env: Env, ctx: ExecutionContext) =>
     ctx.waitUntil(cleanup(env)),
 };

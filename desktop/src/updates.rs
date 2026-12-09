@@ -1,13 +1,17 @@
 //! Product-specific update discovery and user-approved installation.
 use eframe::egui;
 use serde_json::Value;
+#[cfg(windows)]
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     io::Write,
     path::PathBuf,
-    time::{Duration, Instant},
+    time::Duration,
+    sync::{Arc,Mutex,Condvar},
 };
 use tokio::sync::mpsc;
+pub(crate) const INSTALL_WARNING: &str = "Installing restarts Secpar and ends any active stream.";
 const FEED: &str = "https://api.github.com/repos/modnite/Secpar/releases?per_page=100";
 pub const CURRENT: &str = env!("SECPAR_RELEASE_TAG");
 #[derive(Clone, Debug)]
@@ -18,9 +22,14 @@ struct Release {
     size: u64,
 }
 #[derive(Eq, PartialEq, Ord, PartialOrd, Debug)]
-struct Version([u32; 3], bool, u32);
+struct Version([u32; 3], bool, u32, u32);
 fn version(tag: &str) -> Option<Version> {
     let text = tag.strip_prefix('v')?;
+    // A revision of a release: v4.2.0-r1 follows v4.2.0 and comes before v4.2.1.
+    let (text, revision) = match text.split_once("-r") {
+        Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (base, n.parse::<u32>().ok()?),
+        _ => (text, 0),
+    };
     let (base, preview) = if let Some((base, n)) = text.split_once("-secpar-desktop-dev.") {
         (base, Some(n.parse::<u32>().ok()?))
     } else {
@@ -35,11 +44,18 @@ fn version(tag: &str) -> Option<Version> {
         base.try_into().ok()?,
         preview.is_none(),
         preview.unwrap_or(0),
+        revision,
     ))
+}
+/// Installed from the Arch package (under /usr, not an AppImage): updates come as that package and
+/// pacman installs them.
+fn packaged() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none() && std::env::current_exe().is_ok_and(|p| p.starts_with("/usr/"))
 }
 fn asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Some("Secpar-Windows-x64-setup.exe"),
+        ("linux", "x86_64") if packaged() => Some("Secpar-Linux-x64.pkg.tar.zst"),
         // Reserved for unified packages, never select the old client-only archives.
         ("linux", "x86_64") => Some("Secpar-Linux-x64.AppImage"),
         ("macos", "x86_64") => Some("Secpar-macOS-x64.pkg"),
@@ -96,16 +112,34 @@ fn client() -> Result<reqwest::Client, String> {
         .build()
         .map_err(|_| "Could not start updater".into())
 }
+/// GitHub answers a share of anonymous requests with 429 or 5xx during bad spells. Retrying
+/// a few times with a growing pause rides those out instead of failing the whole check.
+async fn get(url: &str, timeout: Option<Duration>, pause: Duration) -> Result<reqwest::Response, String> {
+    let client = client()?;
+    let mut attempt = 0u32;
+    loop {
+        let mut request = client.get(url);
+        if let Some(t) = timeout {
+            request = request.timeout(t);
+        }
+        let outcome = request.send().await;
+        let retry = match &outcome {
+            Ok(r) => r.status().is_server_error() || r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS,
+            Err(_) => true,
+        };
+        attempt += 1;
+        if !retry || attempt >= 4 {
+            return outcome.and_then(|r| r.error_for_status()).map_err(|e| e.to_string());
+        }
+        tokio::time::sleep(pause * attempt).await;
+    }
+}
 async fn check() -> Result<Option<Release>, String> {
     let Some(name) = asset_name() else {
         return Ok(None);
     };
-    let mut response = client()?
-        .get(FEED)
-        .timeout(Duration::from_secs(20))
-        .send()
+    let mut response = get(FEED, Some(Duration::from_secs(20)), Duration::from_secs(2))
         .await
-        .and_then(|r| r.error_for_status())
         .map_err(|_| "Could not check for updates. Try again.")?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response
@@ -148,6 +182,8 @@ async fn download(r: Release) -> Result<PathBuf, String> {
         "exe"
     } else if cfg!(target_os = "macos") {
         "pkg"
+    } else if packaged() {
+        "pkg.tar.zst"
     } else {
         "AppImage"
     };
@@ -158,11 +194,8 @@ async fn download(r: Release) -> Result<PathBuf, String> {
             .create_new(true)
             .open(&path)
             .map_err(|_| "Could not save update")?;
-        let mut response = client()?
-            .get(&r.url)
-            .send()
+        let mut response = get(&r.url, None, Duration::from_secs(2))
             .await
-            .and_then(|r| r.error_for_status())
             .map_err(|_| "Download failed")?;
         let mut hash = Sha256::new();
         let mut count = 0u64;
@@ -192,6 +225,19 @@ fn launch_installer(path: &std::path::Path) -> Result<(), String> {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|_| "Could not prepare the update")?;
+        if packaged() {
+            // Once this process has ended: pacman installs the package after the system password
+            // prompt, and Secpar opens again, the old version if the prompt was cancelled.
+            const SCRIPT: &str = "n=0; while kill -0 \"$1\" 2>/dev/null; do n=$((n+1)); [ \"$n\" -lt 200 ] || exit 1; sleep 0.1; done
+pkexec /usr/bin/pacman -U --noconfirm \"$2\"
+exec /usr/bin/secpar-desktop --restarted";
+            std::process::Command::new("/bin/sh")
+                .args(["-c", SCRIPT, "secpar-update", &std::process::id().to_string()])
+                .arg(path)
+                .spawn()
+                .map_err(|_| "Could not start the update")?;
+            return Ok(());
+        }
         std::process::Command::new(path).args(["--install", "--replace", &std::process::id().to_string()])
             .spawn().map_err(|_| "Could not start the update")?;
         Ok(())
@@ -199,39 +245,79 @@ fn launch_installer(path: &std::path::Path) -> Result<(), String> {
     #[cfg(not(target_os = "linux"))]
     open::that(path).map_err(|_| "Could not start the installer".into())
 }
+/// Windows: after the silent installer replaces the files and starts the service, open the
+/// window again. It waits for the new version to show in the installed-programs list, so a failed
+/// install leaves nothing behind but a process that gives up after five minutes.
+#[cfg(windows)]
+fn reopen_after(tag: &str) -> Option<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const SCRIPT: &str = "$u='HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Secpar'; \
+        $end=(Get-Date).AddMinutes(5); \
+        do { Start-Sleep 1; $v=(Get-ItemProperty $u -ErrorAction SilentlyContinue).DisplayVersion } until ($v -eq $env:SECPAR_NEW -or (Get-Date) -gt $end); \
+        if ($v -ne $env:SECPAR_NEW) { exit }; \
+        for ($i=0; $i -lt 60; $i++) { if ((Get-Service Secpar -ErrorAction SilentlyContinue).Status -eq 'Running') { break }; Start-Sleep 1 }; \
+        Start-Sleep 2; Start-Process -FilePath $env:SECPAR_EXE";
+    let exe = std::env::current_exe().ok()?;
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SCRIPT])
+        .env("SECPAR_NEW", tag.trim_start_matches('v'))
+        .env("SECPAR_EXE", exe)
+        .creation_flags(0x0800_0000 | 0x0000_0200) // no window, own process group
+        .spawn()
+        .ok()
+}
 enum ResultEvent {
     Checked(Result<Option<Release>, String>),
+    BackgroundChecked(Result<Option<Release>,String>),
     Downloaded(Result<PathBuf, String>),
+    Installed(Result<String, String>),
 }
 pub struct Panel {
     tx: mpsc::UnboundedSender<ResultEvent>,
     rx: mpsc::UnboundedReceiver<ResultEvent>,
     release: Option<Release>,
+    notified: Arc<Mutex<Option<String>>>,
+    stop:Arc<(Mutex<bool>,Condvar)>,
     ready: Option<PathBuf>,
     busy: bool,
+    /// The silent install failed, so the downloaded installer is offered instead.
+    fallback: bool,
     message: String,
     pub open: bool,
-    last_check: Option<Instant>,
+}
+fn notify_once(notified:&Arc<Mutex<Option<String>>>,release:&Option<Release>) {
+    if let Some(release)=release {
+        let mut previous=notified.lock().unwrap();
+        if previous.as_deref()!=Some(release.tag.as_str()) {
+            *previous=Some(release.tag.clone());
+            crate::alerts::update_notice("Secpar update available",&format!("{} is ready. Open Secpar Updates to download it.",release.tag));
+        }
+    }
+}
+impl Drop for Panel {
+    fn drop(&mut self) {*self.stop.0.lock().unwrap()=true;self.stop.1.notify_all();}
 }
 impl Panel {
-    pub fn new() -> Self {
+    pub fn new(ctx:egui::Context) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut panel = Self {
             tx,
             rx,
             release: None,
+            notified: Arc::default(),
+            stop:Arc::default(),
             ready: None,
             busy: false,
-            message: "Automatic checks every six hours.".into(),
+            fallback: false,
+            message: "Checks every hour.".into(),
             open: false,
-            last_check: None,
         };
         if cfg!(feature = "ui-review")
             && std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.starts_with("updates-"))
         {
             panel.open = true;
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p == "updates-none-sample") {
-                panel.message = "You're up to date.".into();
+                panel.message = "You’re up to date.".into();
             } else {
                 panel.message = "Development 8 is available.".into();
                 panel.release = Some(Release {
@@ -242,6 +328,22 @@ impl Panel {
                 });
             }
         }
+        if !cfg!(feature="ui-review") {
+            let tx=panel.tx.clone();let stop=panel.stop.clone();let notified=panel.notified.clone();
+            std::thread::spawn(move|| {
+                let Ok(runtime)=tokio::runtime::Builder::new_current_thread().enable_all().build() else {return};
+                loop {
+                    if *stop.0.lock().unwrap(){break;}
+                    let result=runtime.block_on(check());
+                    if *stop.0.lock().unwrap(){break;}
+                    if let Ok(release)=&result {notify_once(&notified,release);}
+                    if tx.send(ResultEvent::BackgroundChecked(result)).is_err(){break;}
+                    ctx.request_repaint();
+                    let (stopped,_)=stop.1.wait_timeout_while(stop.0.lock().unwrap(),Duration::from_secs(3600),|stopped|!*stopped).unwrap();
+                    if *stopped {break;}
+                }
+            });
+        }
         panel
     }
     fn start_check(&mut self, ctx: &egui::Context) {
@@ -250,24 +352,51 @@ impl Panel {
         }
         self.busy = true;
         self.message = "Checking for updates…".into();
-        self.last_check = Some(Instant::now());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        let notified=self.notified.clone();let stop=self.stop.clone();
         std::thread::spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|_| "Could not start updater".into())
                 .and_then(|rt| rt.block_on(check()));
+            if !*stop.0.lock().unwrap() {if let Ok(release)=&result {notify_once(&notified,release);}}
             let _ = tx.send(ResultEvent::Checked(result));
+            ctx.request_repaint();
+        });
+    }
+    /// Windows: the hosting service runs as SYSTEM, so it downloads, checks and installs the
+    /// release itself without a prompt, and a helper opens this window again afterwards.
+    #[cfg(windows)]
+    fn start_silent_install(&mut self, ctx: &egui::Context) {
+        let Some(release) = self.release.clone() else { return };
+        self.busy = true;
+        self.message = "Installing update…".into();
+        let helper = reopen_after(&release.tag);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                .map_err(|_| "Could not start updater".to_string())
+                .and_then(|rt| rt.block_on(crate::local_host::call_for("install_update", json!({"tag": release.tag}), 240)))
+                .map(|v| v.as_str().unwrap_or_default().to_string());
+            if result.is_err() {
+                if let Some(mut helper) = helper {
+                    let _ = helper.kill();
+                }
+            }
+            let _ = tx.send(ResultEvent::Installed(result));
             ctx.request_repaint();
         });
     }
     pub fn tick(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
-            self.busy = false;
+            let background=matches!(&event,ResultEvent::BackgroundChecked(_));
+            if background && self.busy {continue;}
+            if !background {self.busy=false;}
             match event {
-                ResultEvent::Checked(Ok(release)) => {
+                ResultEvent::Checked(Ok(release)) | ResultEvent::BackgroundChecked(Ok(release)) => {
                     self.message = release
                         .as_ref()
                         .map(|r| format!("{} is available.", r.tag))
@@ -281,29 +410,38 @@ impl Panel {
                     self.ready = Some(path);
                     self.message = "Download verified. Ready to install.".into();
                 }
-                ResultEvent::Checked(Err(e)) | ResultEvent::Downloaded(Err(e)) => self.message = e,
+                ResultEvent::Installed(Ok(version)) => {
+                    // The installer closes this window. Stay busy until it does.
+                    self.busy = true;
+                    self.message = format!("Installing {version}. Secpar will reopen.");
+                }
+                ResultEvent::Installed(Err(e)) => {
+                    // The full installer asks for approval on a screen a stream cannot show, and
+                    // removes the old version first: only offer it to someone at this PC.
+                    self.fallback = true;
+                    self.message = format!("{e}. The full installer below needs someone at this PC to approve it.");
+                }
+                ResultEvent::Checked(Err(e)) | ResultEvent::BackgroundChecked(Err(e)) | ResultEvent::Downloaded(Err(e)) => self.message = e,
             }
         }
         ctx.request_repaint_after(Duration::from_secs(60));
-        if !cfg!(feature = "ui-review")
-            && self
-                .last_check
-                .is_none_or(|t| t.elapsed() > Duration::from_secs(6 * 3600))
-        {
-            self.start_check(ctx);
-        }
+    }
+    /// Settings, About: the version and the update check.
+    pub fn about_ui(&mut self, ui: &mut egui::Ui) {
+        crate::design::group(ui, "About", |ui| {
+            crate::design::row(ui, "Version", |ui| { ui.label(egui::RichText::new(env!("CARGO_PKG_VERSION")).color(crate::design::MUTED)); });
+            let label = if self.release.is_some() { "Update available" } else { "Check for updates" };
+            crate::design::row(ui, "Updates", |ui| {
+                if ui.add(egui::Button::new(label).min_size(egui::vec2(140., crate::design::CONTROL))).clicked() { self.open = true; self.start_check(ui.ctx()); }
+            });
+            crate::design::row(ui, "Help", |ui| {
+                if ui.add(egui::Button::new("Open help").min_size(egui::vec2(140., crate::design::CONTROL))).clicked() { let _ = open::that("https://secpar.win/help/"); }
+            });
+        });
     }
     pub fn button(&mut self, ui: &mut egui::Ui) {
-        if ui
-            .button(if self.release.is_some() {
-                "Update available"
-            } else {
-                "Updates"
-            })
-            .clicked()
-        {
-            self.open = true;
-        }
+        // Opening the window checks again, so it never shows a result from before a release.
+        if crate::icons::button(ui,crate::icons::Icon::Download,if self.release.is_some(){"Update available"}else{"Check for updates"},true) {self.open=true;self.start_check(ui.ctx());}
     }
     pub fn window(&mut self, ctx: &egui::Context, streaming: bool) {
         if !self.open {
@@ -320,18 +458,46 @@ impl Panel {
                 if self.busy { ui.spinner(); }
                 if self.release.is_some() {
                     ui.add_space(8.);
-                    ui.label("Installing restarts Secpar and its hosting service. Any connected devices will disconnect. Make sure you have another way back to this PC.");
+                    ui.label(INSTALL_WARNING);
                     if streaming { ui.label("Disconnect your current stream before installing."); }
                 }
                 ui.add_space(8.);
+                // Two buttons of the same width: Check, and the next step for an update in the same
+                // place (download, then install).
+                let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.).max(120.);
+                let size = egui::vec2(width, crate::design::CONTROL);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!self.busy, egui::Button::new("Check for updates")).clicked() {
+                    if ui.add_enabled(!self.busy, egui::Button::new("Check for updates").min_size(size)).clicked() {
                         self.start_check(ctx);
                     }
-                    let can_download = !self.busy && self.release.is_some() && self.ready.is_none();
-                    if ui.add_enabled(can_download, egui::Button::new("Download update")).clicked() {
+                    if let Some(path) = self.ready.clone() {
+                        if ui.add_enabled(!self.busy && !streaming, egui::Button::new("Install update").min_size(size)).clicked() {
+                            self.message = match launch_installer(&path) {
+                                Ok(()) => {
+                                    // The new copy installs once this one has ended. Closing the window
+                                    // would only hide it in the tray, so end the process.
+                                    #[cfg(target_os = "linux")]
+                                    crate::tray::quit(ctx);
+                                    if packaged() { "Installing update. Enter your password when asked; Secpar will reopen.".into() }
+                                    else if cfg!(target_os = "linux") { "Installing update. Secpar will reopen.".into() }
+                                    else { "Installer opened. Approve its system prompt to continue.".into() }
+                                },
+                                Err(_) => "Could not open installer. Try again.".into(),
+                            };
+                        }
+                        return;
+                    }
+                    #[cfg(windows)]
+                    if !self.fallback {
+                        if ui.add_enabled(!self.busy && !streaming && self.release.is_some(), egui::Button::new("Install update").min_size(size)).clicked() {
+                            self.start_silent_install(ctx);
+                        }
+                        return;
+                    }
+                    let can_download = !self.busy && self.release.is_some();
+                    if ui.add_enabled(can_download, egui::Button::new("Download update").min_size(size)).clicked() {
                         self.busy = true;
-                        self.message = "Downloading update...".into();
+                        self.message = "Downloading update…".into();
                         let r = self.release.clone().unwrap();
                         let tx = self.tx.clone();
                         let ctx = ctx.clone();
@@ -343,20 +509,6 @@ impl Panel {
                         });
                     }
                 });
-                if let Some(path) = self.ready.clone() {
-                    ui.add_space(8.);
-                    if ui.add_enabled(!self.busy && !streaming, egui::Button::new("Install update...")).clicked() {
-                        self.message = match launch_installer(&path) {
-                            Ok(()) => {
-                                #[cfg(target_os = "linux")]
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                if cfg!(target_os = "linux") { "Installing update. Secpar will reopen.".into() }
-                                else { "Installer opened. Approve its system prompt to continue.".into() }
-                            },
-                            Err(_) => "Could not open installer. Try again.".into(),
-                        };
-                    }
-                }
             });
         self.open = open;
     }
@@ -365,6 +517,11 @@ impl Panel {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn messages_use_one_ellipsis_character() {
+        assert_eq!(INSTALL_WARNING, "Installing restarts Secpar and ends any active stream.");
+        assert!(!include_str!("updates.rs").contains(concat!("update", "...")));
+    }
     fn release(tag: &str, name: &str) -> Value {
         json!({"tag_name":tag,"assets":[{"name":name,"browser_download_url":format!("https://github.com/modnite/Secpar/releases/download/{tag}/{name}"),"digest":format!("sha256:{}","a".repeat(64)),"size":100}]})
     }
@@ -401,6 +558,10 @@ mod tests {
         assert!(version("v3.1.1") > version("v3.1.0"));
         assert!(version("v3.2.0") > version("v3.1.99"));
         assert!(version("v4.0.0") > version("v3.99.99"));
+        assert!(version("v4.2.0-r1") > version("v4.2.0"));
+        assert!(version("v4.2.0-r2") > version("v4.2.0-r1"));
+        assert!(version("v4.2.1") > version("v4.2.0-r9"));
+        assert!(version("v4.2.0-rx").is_none());
     }
     #[test]
     fn stable_beats_same_version_preview() {
@@ -443,6 +604,41 @@ mod tests {
             } else {
                 assert!(result.is_err());
             }
+        }
+    }
+    #[tokio::test]
+    async fn rides_out_server_errors_then_gives_up() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        for (failures, ok) in [(2usize, true), (9, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/feed", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut served = 0usize;
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut request = [0u8; 4096];
+                    let _ = socket.read(&mut request).await;
+                    let reply: &[u8] = if served < failures {
+                        b"HTTP/1.1 503 Service Unavailable
+Content-Length: 0
+Connection: close
+
+"
+                    } else {
+                        b"HTTP/1.1 200 OK
+Content-Length: 2
+Connection: close
+
+[]"
+                    };
+                    served += 1;
+                    let _ = socket.write_all(reply).await;
+                }
+                served
+            });
+            let result = get(&url, None, Duration::ZERO).await;
+            assert_eq!(result.is_ok(), ok);
+            server.abort();
         }
     }
 }

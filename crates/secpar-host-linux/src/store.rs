@@ -5,8 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     io,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Instant,
 };
+
+#[cfg(test)]
+use std::time::Duration;
 
 pub fn random<const N: usize>() -> [u8; N] {
     let mut b = [0; N];
@@ -18,6 +21,15 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 fn hash(token: &str) -> String {
     hex(ring::digest::digest(&ring::digest::SHA256, token.as_bytes()).as_ref())
+}
+
+/// A new PC id, in the form the Windows host uses. Existing stores keep the id they have.
+fn uuid4() -> String {
+    let mut b = random::<16>();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = hex(&b);
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
 pub fn private_directory(dir: &Path) -> io::Result<()> {
@@ -91,27 +103,52 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+/// The engine's encoder and how it trades speed for quality.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EncoderChoice {
+    pub backend: String,
+    pub preset: String,
+}
+impl Default for EncoderChoice {
+    fn default() -> Self {
+        Self { backend: "auto".into(), preset: "fast".into() }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub autostart: bool,
+    pub encoder: EncoderChoice,
     pub display: String,
     pub max_quality: String,
     pub allow_files: bool,
     pub allow_clip: bool,
+    /// Friends may connect (they still need approval unless set to connect at any time).
+    pub friends: bool,
     pub anywhere: bool,
     pub files_dir: String,
+    /// Other devices and friends see a still of this screen. Off keeps the screen private.
+    pub previews: bool,
+    /// The desktop paints its pointer into the picture. Off leaves it out and the connecting
+    /// device draws the pointer itself, which follows the mouse without the desktop's delay.
+    pub pointer_in_picture: bool,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
             autostart: false,
+            encoder: EncoderChoice::default(),
             display: String::new(),
             max_quality: "auto".into(),
-            allow_files: false,
-            allow_clip: false,
+            allow_files: true,
+            allow_clip: true,
+            friends: true,
             anywhere: false,
             files_dir: String::new(),
+            previews: true,
+            pointer_in_picture: true,
         }
     }
 }
@@ -132,7 +169,22 @@ struct Data {
     config: Config,
     master: String,
     #[serde(default)]
+    clipboard_ready: bool,
+    #[serde(default)]
     portal_restore: Option<String>,
+    /// Further screens picked in the sharing dialog, each with its own restore token.
+    #[serde(default)]
+    portal_screens: Vec<SavedScreen>,
+    /// The rendezvous Worker accepted `master` as this PC's relay key (trust on first use);
+    /// later connections leave out `register`.
+    #[serde(default)]
+    relay_registered: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedScreen {
+    id: String,
+    name: String,
+    token: Option<String>,
 }
 pub struct Store {
     path: PathBuf,
@@ -144,22 +196,30 @@ impl Store {
     pub fn open(dir: &Path) -> io::Result<Self> {
         private_directory(dir)?;
         let path = dir.join("owner-devices.json");
-        let data = match read_private(&path) {
+        let mut data: Data = match read_private(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Data {
-                id: hex(&random::<16>()),
+                id: uuid4(),
                 devices: vec![],
                 config: Config::default(),
                 master: URL_SAFE_NO_PAD.encode(random::<32>()),
+                clipboard_ready: true,
                 portal_restore: None,
+                portal_screens: Vec::new(),
+                relay_registered: false,
             },
             Err(e) => return Err(e),
         };
-        let s = Self {
+        // Older Linux builds rejected clipboard sharing altogether. Enable the
+        // newly supported feature once; subsequent explicit choices persist.
+        if !data.clipboard_ready { data.config.allow_clip=true;data.clipboard_ready=true; }
+        let mut s = Self {
             path,
             data,
             codes: Default::default(), account_owner: None,
         };
+        // Repeated pairings from before this version fold into one record.
+        s.fold_duplicates();
         s.save()?;
         Ok(s)
     }
@@ -181,9 +241,9 @@ impl Store {
         self.data.config.clone()
     }
     pub fn set_config(&mut self, config: Config) -> io::Result<()> {
-        if config.anywhere || config.allow_clip || config.allow_files {
+        if config.anywhere {
             return Err(io::Error::other(
-                "This Linux preview supports local owner streaming only",
+                "This Linux host does not open router ports yet",
             ));
         }
         let old = self.data.config.clone();
@@ -201,6 +261,30 @@ impl Store {
         self.data.portal_restore = token;
         self.save()
     }
+    /// The extra screens: (id, name).
+    pub fn screens(&self) -> Vec<(String, String)> {
+        self.data.portal_screens.iter().map(|s| (s.id.clone(), s.name.clone())).collect()
+    }
+    pub fn screen_token(&self, id: &str) -> Option<String> {
+        self.data.portal_screens.iter().find(|s| s.id == id).and_then(|s| s.token.clone())
+    }
+    /// Keeps the dialog's answer for screen `id`, or as a new screen when `id` is None. Returns its id.
+    pub fn save_screen(&mut self, id: Option<&str>, token: Option<String>, (w, h): (u32, u32)) -> io::Result<String> {
+        let id = match id.and_then(|id| self.data.portal_screens.iter_mut().find(|s| s.id == id)) {
+            Some(screen) => {
+                screen.token = token;
+                screen.id.clone()
+            }
+            None => {
+                let n = (2..).find(|n| !self.data.portal_screens.iter().any(|s| s.id == format!("screen-{n}"))).unwrap_or(2);
+                let screen = SavedScreen { id: format!("screen-{n}"), name: format!("Screen {n} ({w}×{h})"), token };
+                self.data.portal_screens.push(screen);
+                format!("screen-{n}")
+            }
+        };
+        self.save()?;
+        Ok(id)
+    }
     pub fn new_otp(&mut self) -> String {
         self.new_otp_at(Instant::now())
     }
@@ -215,11 +299,26 @@ impl Store {
         self.account_owner = owner;
         self.data.devices.iter().filter(|d| !d.revoked && d.account_owner.is_some() && d.account_owner != self.account_owner).map(|d| d.id.clone()).collect()
     }
+    /// One record per device: a device that pairs again under the same name
+    /// and owner replaces its older records, as on the Windows host.
+    fn fold_duplicates(&mut self) {
+        let devices = &mut self.data.devices;
+        for newest in (0..devices.len()).rev() {
+            if devices[newest].revoked { continue; }
+            let (name, owner) = (devices[newest].name.to_lowercase(), devices[newest].account_owner.clone());
+            for older in 0..newest {
+                if !devices[older].revoked && devices[older].account_owner == owner && devices[older].name.to_lowercase() == name {
+                    devices[older].revoked = true;
+                }
+            }
+        }
+    }
     fn add_device_owned(&mut self, name: &str, owner: Option<String>) -> io::Result<(String,String)> {
         if self.data.devices.len() >= 128 { return Err(io::Error::other("Device limit reached")); }
         let id = hex(&random::<8>());
         let token = URL_SAFE_NO_PAD.encode(random::<32>());
         self.data.devices.push(Device { id:id.clone(), name:name.chars().take(40).collect(), token_sha256:hash(&token), revoked:false, account_owner:owner });
+        self.fold_duplicates();
         if let Err(e) = self.save() { self.data.devices.pop(); return Err(e); }
         Ok((id,token))
     }
@@ -264,18 +363,84 @@ impl PairingStore for Store {
         let key = URL_SAFE_NO_PAD
             .decode(&self.data.master)
             .expect("valid master key");
-        ring::hmac::sign(
-            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key),
-            id.as_bytes(),
-        )
-        .as_ref()
-        .try_into()
-        .unwrap()
+        // `master` is the docs/remote-protocol.md relayKey.
+        secpar_network::relay_auth::device_ticket(&key, self.id(), id)
+    }
+}
+impl secpar_host_core::rendezvous::RelaySource for Store {
+    fn pc_id(&self) -> String {
+        self.data.id.clone()
+    }
+    fn relay_key(&self) -> Vec<u8> {
+        URL_SAFE_NO_PAD.decode(&self.data.master).expect("valid master key")
+    }
+    fn relay_registered(&self) -> bool {
+        self.data.relay_registered
+    }
+    fn set_relay_registered(&mut self) -> io::Result<()> {
+        if self.data.relay_registered {
+            return Ok(());
+        }
+        self.data.relay_registered = true;
+        if let Err(e) = self.save() {
+            self.data.relay_registered = false;
+            return Err(e);
+        }
+        Ok(())
+    }
+    fn revoked(&self) -> Vec<String> {
+        self.data.devices.iter().filter(|d| d.revoked).map(|d| d.id.clone()).collect()
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use secpar_host_core::rendezvous::RelaySource;
+    #[test]
+    fn relay_key_is_the_private_master_key_and_registration_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        let (pc, key) = (RelaySource::pc_id(&s), s.relay_key());
+        assert_eq!((pc.len(), pc.matches('-').count(), key.len()), (36, 4, 32));
+        assert!(!RelaySource::relay_registered(&s));
+        let (id, _) = s.add_device("Phone").unwrap();
+        assert!(RelaySource::revoked(&s).is_empty());
+        s.revoke(&id).unwrap();
+        s.set_relay_registered().unwrap();
+        drop(s);
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!((RelaySource::pc_id(&s), s.relay_key()), (pc, key), "created once");
+        assert!(RelaySource::relay_registered(&s));
+        assert_eq!(RelaySource::revoked(&s), vec![id]);
+    }
+    #[test]
+    fn clipboard_support_migration_runs_once_and_preserves_later_opt_out() {
+        let directory=tempfile::tempdir().unwrap();
+        let mut store=Store::open(directory.path()).unwrap();
+        let (id,token)=store.add_device("Existing device").unwrap();
+        store.data.clipboard_ready=false;store.data.config.allow_clip=false;store.save().unwrap();drop(store);
+        let mut store=Store::open(directory.path()).unwrap();
+        assert!(store.config().allow_clip);assert_eq!(store.auth(&token),Ok(id.clone()));
+        let mut config=store.config();config.allow_clip=false;store.set_config(config).unwrap();drop(store);
+        let store=Store::open(directory.path()).unwrap();assert!(!store.config().allow_clip);assert_eq!(store.auth(&token),Ok(id));
+    }
+    #[test]
+    fn worker_ticket_upgrade_preserves_existing_device_authentication() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let (id, token) = store.add_device("Existing device").unwrap();
+        // Existing schema has no migration/version field. Reopen its unchanged
+        // private state using a deterministic key/PC so the Worker vector applies.
+        store.data.id = "pc1".into();
+        store.data.master = URL_SAFE_NO_PAD.encode([7; 32]);
+        store.save().unwrap();
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.auth(&token), Ok(id.clone()));
+        assert_eq!(URL_SAFE_NO_PAD.encode(store.ticket("dev1")),
+            "Apu-dBssItiqztSY2R7lwB90YggnWttqG85Fei6VQzs");
+        assert_eq!(store.ticket(&id), secpar_network::relay_auth::device_ticket(&[7; 32], "pc1", &id));
+    }
     #[test]
     fn account_pairing_is_private_per_device_and_revoked_when_unlinked() {
         let dir=tempfile::tempdir().unwrap(); let mut store=Store::open(dir.path()).unwrap();

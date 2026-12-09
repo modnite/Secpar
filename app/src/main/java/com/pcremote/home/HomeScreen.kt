@@ -1,51 +1,63 @@
 package com.pcremote.home
 
-import androidx.compose.animation.*
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.rememberScrollState
+import android.content.res.Configuration
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.HelpOutline
-import androidx.compose.material.icons.rounded.*
-import androidx.compose.material3.*
+import androidx.compose.material3.PlainTooltip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.pcremote.BuildConfig
 import com.pcremote.R
+import com.pcremote.account.AccountActions
+import com.pcremote.account.AccountUi
+import com.pcremote.account.FriendComputer
+import com.pcremote.account.FriendsConnect
+import com.pcremote.account.GuestChoices
+import com.pcremote.account.OwnedComputer
 import com.pcremote.agent.AgentConnection
 import com.pcremote.modes.rememberUnlocker
 import com.pcremote.nav.Mode
 import com.pcremote.ui.components.*
 import com.pcremote.ui.theme.LocalMidnight
 import com.pcremote.ui.theme.MidnightShapes
-import com.pcremote.ui.theme.rememberHaptics
 
-fun Mode.icon(): ImageVector = when (this) {
-    Mode.SCREEN -> Icons.Rounded.Monitor
-    Mode.REMOTE -> Icons.Rounded.TouchApp
-    Mode.MEDIA -> Icons.Rounded.MusicNote
-    Mode.SLIDES -> Icons.Rounded.Slideshow
-    Mode.PAD -> Icons.Rounded.SportsEsports
-    Mode.FILES -> Icons.Rounded.Folder
+@androidx.annotation.DrawableRes
+fun Mode.iconRes(): Int = when (this) {
+    Mode.SCREEN -> R.drawable.lucide_monitor
+    Mode.REMOTE -> R.drawable.lucide_touchpad
+    Mode.MEDIA -> R.drawable.lucide_music
+    Mode.SLIDES -> R.drawable.lucide_presentation
+    Mode.PAD -> R.drawable.lucide_gamepad_2
+    Mode.FILES -> R.drawable.lucide_folder
 }
 
 fun Mode.label(): Int = when (this) {
@@ -57,245 +69,341 @@ fun Mode.label(): Int = when (this) {
     Mode.FILES -> R.string.pcr_mode_files
 }
 
-/** One line under each mode: what you do with it. */
-fun Mode.hint(): Int = when (this) {
-    Mode.SCREEN -> R.string.pcr_hint_screen
-    Mode.REMOTE -> R.string.pcr_hint_remote
-    Mode.MEDIA -> R.string.pcr_hint_media
-    Mode.SLIDES -> R.string.pcr_hint_slides
-    Mode.PAD -> R.string.pcr_hint_pad
-    Mode.FILES -> R.string.pcr_hint_files
+enum class HomeTab(val label: Int) {
+    COMPUTERS(R.string.pcr_tab_computers), FRIENDS(R.string.pcr_tab_friends), SETTINGS(R.string.pcr_tab_settings)
 }
 
 class HomeActions(
     val open: (PcCardUi, Mode) -> Unit,
     val primary: (PcCardUi) -> Unit,
     val addPc: () -> Unit,
-    val settings: () -> Unit,
     val refresh: () -> Unit,
     val rename: (PcCardUi, String) -> Unit,
     val remove: (PcCardUi) -> Unit,
     val send: (PcCardUi, com.pcremote.agent.Msg) -> Unit = { _, _ -> },
     val connection: (PcCardUi) -> AgentConnection? = { null },
+    val updates: () -> Unit = {},
 )
 
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-fun HomeScreen(cards: List<PcCardUi>, thumbs: Map<String, ImageBitmap>, implemented: Set<Mode>, a: HomeActions) {
-    val c = LocalMidnight.current
-    var sheetFor by remember { mutableStateOf<PcCardUi?>(null) }
-    val pager = rememberPagerState { cards.size }
-    val shown = cards.getOrNull(pager.currentPage)
+private val PageMargin = 20.dp
 
-    Box(Modifier.fillMaxSize().background(c.bg)) {
-        Aurora(screen = shown?.let { thumbs[it.id] }?.takeIf { shown.online })
-        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-            Row(Modifier.fillMaxWidth().padding(20.dp, 12.dp, 16.dp, 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                SecparWordmark(Modifier.width(142.dp).height(34.dp))
-                Spacer(Modifier.weight(1f))
-                GlassIconButton(Icons.Rounded.Add, stringResource(R.string.pcr_add_pc), a.addPc)
-                Spacer(Modifier.width(10.dp))
-                GlassIconButton(Icons.Rounded.Settings, stringResource(R.string.pcr_settings), a.settings)
-            }
-            if (cards.isEmpty()) {
-                EmptyState(a.addPc)
-            } else {
-                if (cards.size > 1) Box(Modifier.fillMaxWidth().padding(top = 4.dp), contentAlignment = Alignment.Center) { PagerDots(cards.size, pager.currentPage) }
-                HorizontalPager(pager, Modifier.fillMaxSize(), key = { cards[it].id }, pageSpacing = 16.dp) { i ->
-                    val card = cards[i]
-                    PcPage(card, thumbs[card.id], implemented, a, onMore = { sheetFor = card })
+/**
+ * Home: logo bar, tab strip, and the page of the selected tab. The Friends and Settings pages come
+ * in as slots so this file only knows about computers.
+ */
+@Composable
+fun HomeScreen(
+    cards: List<PcCardUi>, thumbs: Map<String, ImageBitmap>, implemented: Set<Mode>, a: HomeActions,
+    account: AccountUi = AccountUi(), acts: AccountActions = AccountActions(),
+    updateAvailable: Boolean = false, initialTab: HomeTab = HomeTab.COMPUTERS,
+    friends: @Composable () -> Unit = {}, settings: @Composable () -> Unit = {},
+) {
+    val c = LocalMidnight.current
+    var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
+    Column(Modifier.fillMaxSize().background(c.bg).safeDrawingPadding()) {
+        Header(updateAvailable, a.updates, account, acts) { tab = HomeTab.COMPUTERS }
+        TabStrip(tab) { tab = it }
+        if (tab != HomeTab.SETTINGS) account.error?.let { ErrorBar(it, acts.dismissError) }
+        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter) {
+            Box(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
+                when (tab) {
+                    HomeTab.COMPUTERS -> ComputersPage(cards, thumbs, implemented, a, account, acts)
+                    HomeTab.FRIENDS -> friends()
+                    HomeTab.SETTINGS -> settings()
                 }
             }
         }
     }
-    sheetFor?.let { card -> PcSheet(card, a, onDismiss = { sheetFor = null }) }
 }
 
 @Composable
-private fun EmptyState(addPc: () -> Unit) {
+private fun Header(updateAvailable: Boolean, onUpdates: () -> Unit, account: AccountUi, acts: AccountActions, signIn: () -> Unit) {
     val c = LocalMidnight.current
-    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Column(Modifier.widthIn(max = 480.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Icon(Icons.Rounded.DesktopWindows, null, tint = c.accent, modifier = Modifier.size(36.dp))
-            Text(stringResource(R.string.pcr_no_pcs_title), color = c.text, style = MaterialTheme.typography.headlineSmall)
-            Text(stringResource(R.string.pcr_no_pcs_body), color = c.textDim, style = MaterialTheme.typography.bodyMedium)
-            PrimaryButton(stringResource(R.string.pcr_ob_scan), addPc, icon = Icons.Rounded.QrCodeScanner, modifier = Modifier.fillMaxWidth())
-        }
+    Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        SecparWordmark(Modifier.width(112.dp).height(27.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(BuildConfig.VERSION_NAME, color = c.textDim, fontSize = 11.sp, maxLines = 1)
+        Spacer(Modifier.weight(1f))
+        HeaderAction(R.drawable.lucide_refresh_cw, "Refresh", acts.refresh, account.user != null && !account.busy)
+        HeaderAction(if (account.user == null) R.drawable.lucide_circle_user else R.drawable.lucide_log_out,
+            if (account.user == null) "Sign in" else "Sign out", if (account.user == null) signIn else acts.signOut, !account.busy)
+        HeaderAction(R.drawable.lucide_download, if (updateAvailable) "Update available" else "Check for updates", onUpdates, accent = updateAvailable)
     }
 }
 
-/** The PC's screen in a glass bezel: the live thumbnail, or a dark panel while it's away. */
+/** Three text tabs, 100 x 36, the selected one white with a 2dp accent underline. 48dp high to touch. */
 @Composable
-private fun Monitor(thumb: ImageBitmap?, online: Boolean, modifier: Modifier, ratio: Float = 16f / 9f, badge: @Composable BoxScope.() -> Unit = {}) {
+private fun TabStrip(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
     val c = LocalMidnight.current
-    val shape = RoundedCornerShape(16.dp)
-    Box(
-        modifier.aspectRatio(ratio).clip(shape).background(Color.Black)
-            .border(1.dp, c.border, shape),
-    ) {
-        AnimatedContent(thumb, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "thumb") { t ->
-            if (t != null) Image(t, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            else Box(Modifier.fillMaxSize().background(c.surfaceHigh), contentAlignment = Alignment.Center) {
-                Icon(Icons.Rounded.DesktopWindows, null, tint = c.textDim.copy(alpha = 0.5f), modifier = Modifier.size(52.dp))
+    Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin - 8.dp)) {
+        HomeTab.entries.forEach { t ->
+            val on = t == selected
+            Box(Modifier.height(48.dp).clickable(role = androidx.compose.ui.semantics.Role.Tab) { onSelect(t) }.padding(horizontal = 8.dp),
+                contentAlignment = Alignment.Center) {
+                Box(Modifier.width(84.dp).height(36.dp)) {
+                    Text(stringResource(t.label), color = if (on) c.text else c.textDim, style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.align(Alignment.Center))
+                    if (on) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(2.dp).background(c.accent))
+                }
             }
         }
-        val dim by animateFloatAsState(if (online) 0f else 0.6f, label = "dim")
-        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = dim)))
-        badge()
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+/** The error text, Copy error and Dismiss. */
 @Composable
-private fun PcPage(card: PcCardUi, thumb: ImageBitmap?, implemented: Set<Mode>, a: HomeActions, onMore: () -> Unit) {
+private fun ErrorBar(message: String, dismiss: () -> Unit) {
     val c = LocalMidnight.current
-    val haptics = rememberHaptics()
+    val clipboard = LocalClipboardManager.current
+    Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(message, color = c.bad, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f).padding(vertical = 8.dp))
+        GhostButton(stringResource(R.string.pcr_copy_error), { clipboard.setText(AnnotatedString(message)) }, compact = true)
+        GhostButton(stringResource(R.string.pcr_dismiss), dismiss, compact = true)
+    }
+}
+
+@Composable
+private fun ComputersPage(
+    cards: List<PcCardUi>, thumbs: Map<String, ImageBitmap>, implemented: Set<Mode>, a: HomeActions,
+    account: AccountUi, acts: AccountActions,
+) {
+    val c = LocalMidnight.current
+    val rows = remember(cards, account.computers, account.friendComputers) { ComputerList.rows(cards, account.computers, account.friendComputers) }
+    val landscape=LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    LazyVerticalGrid(columns = GridCells.Fixed(if (landscape) 2 else 1), modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageMargin, end = PageMargin, top = 8.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (account.user == null) item("sign-in", span = { GridItemSpan(maxLineSpan) }) { com.pcremote.account.SignInForm(acts, account.busy) }
+        // Computers come from the account: signed out, the sign-in form is the whole page.
+        if (rows.isEmpty() && account.user != null) item("empty", span = { GridItemSpan(maxLineSpan) }) { EmptyState() }
+        items(rows, key = { it.key }) { row ->
+            when (row) {
+                is ComputerRow.Saved -> SavedCard(row.card, thumbs[row.card.id], implemented, a, ComputerList.viewers(row.card, account.computers))
+                // The account may still call a computer online for 90 s after it went to sleep; Wake
+                // comes from this phone's own pairing of it.
+                is ComputerRow.FromAccount -> AccountCard(row.computer, thumbs[row.computer.id], account.connecting, acts,
+                    cards.firstOrNull { (it.fingerprint.isNotEmpty() && it.fingerprint == row.computer.certificateFp) || it.name.equals(row.computer.name, ignoreCase = true) }
+                        ?.takeIf { it.primary == PrimaryAction.WAKE }?.let { card -> { a.primary(card) } })
+                is ComputerRow.Friends -> FriendCard(row.computer, thumbs[row.computer.id], account, acts)
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyState() {
+    val c = LocalMidnight.current
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(R.string.pcr_no_pcs_title), color = c.textDim, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun statusColor(s: ComputerStatus): Color {
+    val c = LocalMidnight.current
+    return when (s) {
+        ComputerStatus.ONLINE -> c.ok
+        ComputerStatus.STREAMING -> c.accent
+        ComputerStatus.LOCKED, ComputerStatus.CHECKING, ComputerStatus.HOST_UPDATE_REQUIRED -> c.warn
+        ComputerStatus.OFFLINE -> c.textDim
+    }
+}
+
+@Composable
+private fun statusText(s: ComputerStatus) = stringResource(when (s) {
+    ComputerStatus.ONLINE -> R.string.pcr_status_online
+    ComputerStatus.OFFLINE -> R.string.pcr_status_offline
+    ComputerStatus.STREAMING -> R.string.pcr_status_streaming
+    ComputerStatus.LOCKED -> R.string.pcr_status_locked
+    ComputerStatus.CHECKING -> R.string.pcr_checking
+    ComputerStatus.HOST_UPDATE_REQUIRED -> R.string.pcr_host_update_required
+})
+
+/** Dot, name 14 bold, status 12 muted, platform at the right, then the card's "…" menu on the name line. */
+@Composable
+private fun CardTitle(name: String, platform: String, status: ComputerStatus, menu: (@Composable (Modifier) -> Unit)? = null) {
+    val c = LocalMidnight.current
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+        Box(Modifier.padding(top = 6.dp)) { StatusDot(statusColor(status)) }
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Text(name, color = c.text, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(statusText(status), color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+        }
+        if (platform.isNotEmpty()) Text(platform, color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1,
+            modifier = Modifier.padding(start = 8.dp, top = 2.dp))
+        // The 48dp touch target overhangs a 36dp slot centred on the name line, so the row keeps its height.
+        if (menu != null) Box(Modifier.width(36.dp).height(20.dp), contentAlignment = Alignment.Center) { menu(Modifier.requiredSize(48.dp)) }
+    }
+}
+
+@Composable
+private fun CardFrame(content: @Composable ColumnScope.() -> Unit) {
+    val c = LocalMidnight.current
+    var selected by remember { mutableStateOf(false) }
+    // A TV remote or keyboard on anything in the card: the whole card gets the accent border.
+    Column(Modifier.fillMaxWidth().onFocusChanged { selected = it.hasFocus }.clip(MidnightShapes.card).background(c.surface)
+        .border(if (selected) 2.dp else 1.dp, if (selected) c.accent else c.border, MidnightShapes.card).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+}
+
+@Composable
+private fun AccountCard(computer: OwnedComputer, thumb: ImageBitmap?, connecting: String?, acts: AccountActions, wake: (() -> Unit)? = null) {
+    val status = ComputerList.status(computer)
+    val ready = computer.linked && connecting == null
+    val wakeLabel = stringResource(R.string.pcr_wake)
+    val powerLabel = stringResource(R.string.pcr_power)
+    var power by remember { mutableStateOf(false) }
+    if (power) com.pcremote.modes.PowerSheet(computer.name, { acts.power(computer, it) }) { power = false }
+    // Power for your own Windows and Linux computers; the host still checks it is you.
+    val canPower = computer.online && computer.linked && connecting == null &&
+        computer.platform.lowercase().let { it.startsWith("windows") || it.startsWith("linux") }
+    val items = buildList {
+        if (canPower) add(MenuItem(R.drawable.lucide_power, powerLabel) { power = true })
+        wake?.let { add(MenuItem(R.drawable.lucide_zap, wakeLabel, onClick = it)) }
+    }
+    CardFrame {
+        Screen(thumb, ready, stringResource(R.string.pcr_connect) + " " + computer.name) { acts.connect(computer) }
+        CardTitle(computer.name, ComputerList.platform(computer.platform), status, menu = items.takeIf { it.isNotEmpty() }?.let { list -> { m: Modifier ->
+            AnchoredMenu(stringResource(R.string.pcr_more), list, m)
+        } })
+        // Who is on it now.
+        if (computer.online && computer.viewers.isNotEmpty()) Text(computer.viewers.joinToString(", "), color = LocalMidnight.current.textDim,
+            style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (connecting == computer.id) GhostButton(stringResource(R.string.pcr_cancel), acts.cancelConnect)
+    }
+}
+
+/** A computer a friend shares. Connect asks with the usual choices. The owner's settings trim what they allow. */
+@Composable
+private fun FriendCard(computer: FriendComputer, thumb: ImageBitmap?, account: AccountUi, acts: AccountActions) {
+    val c = LocalMidnight.current
+    val progress = account.guest?.takeIf { it.computerId == computer.id }
+    val ready = account.guest == null
+    CardFrame {
+        Screen(thumb, ready && progress == null, stringResource(R.string.pcr_connect) + " " + computer.name) {
+            // Everything the owner allows; permissions are chosen in the Friends tab only.
+            acts.connectFriend(computer, ComputerList.connectPermissions(computer), Mode.SCREEN)
+        }
+        CardTitle(computer.name, ComputerList.platform(computer.platform), ComputerStatus.ONLINE)
+        Text(FriendsConnect.owner(computer.ownerHandle) + " · " + ComputerList.access(computer), color = c.textDim,
+            style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (progress != null) {
+            Text(FriendsConnect.phaseText(progress), color = c.textDim, style = MaterialTheme.typography.bodyMedium)
+            GhostButton(FriendsConnect.CANCEL, acts.cancelFriendConnect)
+        } else if (ComputerList.friendTiles(computer).isNotEmpty()) {
+            // What else the owner's settings allow, each a glyph.
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ComputerList.friendTiles(computer).forEach { tile ->
+                    GlyphTile(tile.mode.iconRes(), stringResource(tile.mode.label()), Modifier.weight(1f)) {
+                        if (ready) acts.connectFriend(computer, tile.permissions, tile.mode)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SavedCard(card: PcCardUi, thumb: ImageBitmap?, implemented: Set<Mode>, a: HomeActions, viewers: List<String> = emptyList()) {
     val conn = a.connection(card)
     val unlock = rememberUnlocker(card.id, { m -> conn?.sendIfOnline(m) == true }, conn?.incoming)
-    val modes = card.modes.filter { it in implemented }
-    @Composable fun preview(modifier: Modifier) {
-        Monitor(thumb, card.online && !card.locked,
-            modifier.combinedClickable(onClick = { a.primary(card) }, onLongClick = { haptics.heavy(); onMore() })) {
-            StatusChip(card, Modifier.align(Alignment.TopStart).padding(8.dp))
-            if (card.locked) Icon(Icons.Rounded.Lock, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.align(Alignment.Center).size(32.dp))
-        }
-    }
-    @Composable fun identity(modifier: Modifier) {
-        Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(card.name, color = c.text, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (card.os.isNotEmpty()) Text(card.os, color = c.textDim, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                GlassIconButton(Icons.Rounded.MoreHoriz, stringResource(R.string.pcr_more), onMore)
-            }
-            Box(Modifier.widthIn(max = 320.dp).fillMaxWidth()) { PrimaryRow(card, a, unlock) }
-        }
-    }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        // DeX windows can be wide but shorter than a phone. Keep the preview and identity in
-        // the same bounded row for every connection state, without sizing either to window height.
-        val wide = maxWidth >= 560.dp
-        val previewWidth = (maxWidth * 0.34f).coerceIn(180.dp, 240.dp)
-        Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Column(Modifier.widthIn(max = 760.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                if (wide) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
-                        preview(Modifier.width(previewWidth))
-                        identity(Modifier.weight(1f))
-                    }
-                } else {
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            preview(Modifier.widthIn(max = 360.dp).fillMaxWidth())
-                        }
-                        identity(Modifier.fillMaxWidth())
-                    }
-                }
-                if (card.online && modes.isNotEmpty()) {
-                    HorizontalDivider(color = c.border)
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        modes.chunked(if (wide) 3 else 2).forEach { row ->
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                row.forEach { m -> ModeTile(m, Modifier.weight(1f)) { a.open(card, m) } }
-                                repeat((if (wide) 3 else 2) - row.size) { Spacer(Modifier.weight(1f)) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatusChip(card: PcCardUi, modifier: Modifier) {
-    val c = LocalMidnight.current
-    val (col, label) = when {
-        card.locked -> c.warn to R.string.pcr_status_locked
-        card.streaming -> c.accent to R.string.pcr_status_streaming
-        card.online -> c.ok to R.string.pcr_status_online
-        card.primary == PrimaryAction.CHECKING -> c.warn to R.string.pcr_checking
-        else -> c.textDim to R.string.pcr_status_offline
-    }
-    Row(modifier.clip(MidnightShapes.pill).background(Color.Black.copy(alpha = 0.55f)).padding(start = 4.dp, end = 12.dp, top = 2.dp, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        StatusDot(col, live = card.online, size = 7.dp)
-        Text(stringResource(label), color = Color.White, style = MaterialTheme.typography.labelMedium)
-    }
-}
-
-/** The one thing to do next, chosen from the PC's state. */
-@Composable
-private fun PrimaryRow(card: PcCardUi, a: HomeActions, unlock: () -> Unit) {
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        when {
-            card.locked && card.canUnlock -> {
-                PrimaryButton(stringResource(R.string.pcr_unlock_fp), unlock, Modifier.weight(1f), icon = Icons.Rounded.Fingerprint)
-                if (Mode.SCREEN in card.modes) GhostButton(stringResource(R.string.pcr_mode_screen), { a.open(card, Mode.SCREEN) }, icon = Icons.Rounded.Monitor)
-            }
-            card.primary == PrimaryAction.OPEN -> PrimaryButton(stringResource(R.string.pcr_open_screen), { a.primary(card) }, Modifier.weight(1f), icon = Icons.Rounded.PlayArrow)
-            card.primary == PrimaryAction.WAKE -> PrimaryButton(stringResource(R.string.pcr_wake), { a.primary(card) }, Modifier.weight(1f), icon = Icons.Rounded.PowerSettingsNew)
-            card.primary == PrimaryAction.OFFLINE_HELP -> GhostButton(stringResource(R.string.pcr_help), { a.primary(card) }, Modifier.weight(1f), icon = Icons.AutoMirrored.Rounded.HelpOutline)
-            else -> PrimaryButton(stringResource(R.string.pcr_checking), {}, Modifier.weight(1f), enabled = false)
-        }
-    }
-}
-
-@Composable
-private fun ModeTile(m: Mode, modifier: Modifier, onClick: () -> Unit) {
-    val c = LocalMidnight.current
-    val haptics = rememberHaptics()
-    Row(modifier.heightIn(min = 52.dp).glass(MidnightShapes.control)
-        .border(1.dp, c.border, MidnightShapes.control)
-        .clickable { haptics.tick(); onClick() }.padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Icon(m.icon(), null, tint = c.accent, modifier = Modifier.size(24.dp))
-        Text(stringResource(m.label()), color = c.text, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun PcSheet(card: PcCardUi, a: HomeActions, onDismiss: () -> Unit) {
-    val c = LocalMidnight.current
+    val modes = card.modes.filter { it in implemented && it != Mode.SCREEN }
     var renaming by remember { mutableStateOf(false) }
-    var name by remember { mutableStateOf(card.name) }
-    var confirmRemove by remember { mutableStateOf(false) }
+    var confirmForget by remember { mutableStateOf(false) }
     var power by remember { mutableStateOf(false) }
-    if (power) { com.pcremote.modes.PowerSheet(card.name, { a.send(card, it) }) { power = false; onDismiss() }; return }
-    ModalBottomSheet(onDismiss, containerColor = c.surface) {
-        Column(Modifier.padding(24.dp, 0.dp, 24.dp, 32.dp)) {
-            Text(card.name, color = c.text, style = MaterialTheme.typography.titleLarge)
-            Spacer(Modifier.height(16.dp))
-            if (renaming) {
-                OutlinedTextField(name, { name = it }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(12.dp))
-                PrimaryButton(stringResource(R.string.pcr_save), { a.rename(card, name.trim().ifEmpty { card.name }); onDismiss() })
-            } else {
-                if (card.canPower) SheetRow(Icons.Rounded.PowerSettingsNew, R.string.pcr_power) { power = true }
-                if (card.primary != PrimaryAction.OPEN) SheetRow(Icons.Rounded.Bolt, R.string.pcr_wake) { a.primary(card.copy(primary = PrimaryAction.WAKE)); onDismiss() }
-                SheetRow(Icons.Rounded.Edit, R.string.pcr_rename) { renaming = true }
-                SheetRow(Icons.Rounded.DeleteOutline, if (confirmRemove) R.string.pcr_remove_confirm else R.string.pcr_remove, danger = true) {
-                    if (confirmRemove) { a.remove(card); onDismiss() } else confirmRemove = true
-                }
-            }
+    if (power) com.pcremote.modes.PowerSheet(card.name, { a.send(card, it) }) { power = false }
+    if (renaming) RenameDialog(card.name, { renaming = false }) { a.rename(card, it) }
+    val items = buildList {
+        if (card.canPower) add(MenuItem(R.drawable.lucide_power, stringResource(R.string.pcr_power)) { power = true })
+        if (card.primary != PrimaryAction.OPEN) add(MenuItem(R.drawable.lucide_zap, stringResource(R.string.pcr_wake)) { a.primary(card.copy(primary = PrimaryAction.WAKE)) })
+        add(MenuItem(R.drawable.lucide_pencil, stringResource(R.string.pcr_rename)) { renaming = true })
+        add(MenuItem(R.drawable.lucide_trash_2, stringResource(if (confirmForget) R.string.pcr_pw_tap_again else R.string.pcr_forget_device),
+            destructive = true, keepOpen = !confirmForget) {
+            if (confirmForget) a.remove(card) else confirmForget = true
+        })
+    }
+    CardFrame {
+        // The screen is the Connect button; an offline computer that can be woken wakes instead.
+        val tapToWake = !card.online && card.primary == PrimaryAction.WAKE
+        Screen(thumb.takeIf { card.online }, card.online || tapToWake,
+            stringResource(if (tapToWake) R.string.pcr_wake else R.string.pcr_connect) + " " + card.name) { a.primary(card) }
+        CardTitle(card.name, ComputerList.platform(card.os.substringBefore(' ')), ComputerList.status(card)) { m ->
+            AnchoredMenu(stringResource(R.string.pcr_more), items, m)
+        }
+        // Who is on it now, as the account last heard from the computer.
+        if (viewers.isNotEmpty()) Text(viewers.joinToString(", "), color = LocalMidnight.current.textDim,
+            style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (card.online && (modes.isNotEmpty() || (card.locked && card.canUnlock))) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            modes.forEach { m -> GlyphTile(m.iconRes(), stringResource(m.label()), Modifier.weight(1f)) { a.open(card, m) } }
+            if (card.locked && card.canUnlock) GlyphTile(R.drawable.lucide_fingerprint, stringResource(R.string.pcr_unlock), Modifier.weight(1f), onClick = unlock)
         }
     }
 }
 
+/**
+ * The computer's screen, 16:9, as on the desktop tiles: its latest picture, or the monitor glyph until
+ * one arrives. Tapping it connects.
+ */
 @Composable
-private fun SheetRow(icon: ImageVector, label: Int, danger: Boolean = false, onClick: () -> Unit) {
+private fun Screen(thumb: ImageBitmap?, enabled: Boolean, label: String, onClick: () -> Unit) {
     val c = LocalMidnight.current
-    Row(
-        Modifier.fillMaxWidth().clip(MidnightShapes.control).clickable(onClick = onClick).padding(vertical = 14.dp, horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(icon, null, tint = if (danger) c.bad else c.text)
-        Spacer(Modifier.width(16.dp))
-        Text(stringResource(label), color = if (danger) c.bad else c.text, style = MaterialTheme.typography.bodyLarge)
+    val haptics = com.pcremote.ui.theme.rememberHaptics()
+    Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(MidnightShapes.control).background(c.bg)
+        .border(1.dp, c.border, MidnightShapes.control)
+        .then(if (enabled) Modifier.clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+            androidx.compose.material3.ripple(), role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label) { haptics.tick(); onClick() } else Modifier)
+        .semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
+        if (thumb != null) Image(thumb, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else Icon(painterResource(R.drawable.lucide_monitor), null, tint = if (enabled) c.textDim else c.border, modifier = Modifier.size(32.dp))
+    }
+}
+
+/** The computer's screen as a 16:9 preview. Shown only while a thumbnail exists. */
+@Composable
+private fun Preview(thumb: ImageBitmap, modifier: Modifier) {
+    val c = LocalMidnight.current
+    Image(thumb, null, modifier.aspectRatio(16f / 9f).clip(MidnightShapes.control)
+        .border(1.dp, c.border, MidnightShapes.control), contentScale = ContentScale.Crop)
+}
+
+/** A 44dp tall button holding one glyph. The label is only for screen readers. */
+@Composable
+private fun GlyphTile(@androidx.annotation.DrawableRes icon: Int, label: String, modifier: Modifier, primary: Boolean = false, onClick: () -> Unit) {
+    val c = LocalMidnight.current
+    val haptics = com.pcremote.ui.theme.rememberHaptics()
+    Box(modifier.height(44.dp).clip(MidnightShapes.control).background(if (primary) c.accent else c.surfaceHigh)
+        .then(if (primary) Modifier else Modifier.border(1.dp, c.controlBorder, MidnightShapes.control))
+        .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label) { haptics.tick(); onClick() }
+        .semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
+        Icon(painterResource(icon), null, tint = if (primary) c.onAccent else c.text, modifier = Modifier.size(22.dp))
+    }
+}
+
+@Composable
+private fun RenameDialog(current: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    var name by remember { mutableStateOf(current) }
+    FlatDialog(stringResource(R.string.pcr_rename), onDismiss, actions = {
+        GhostButton(stringResource(R.string.pcr_cancel), onDismiss, compact = true)
+        PrimaryButton(stringResource(R.string.pcr_save), { onSave(name.trim().ifEmpty { current }); onDismiss() }, compact = true)
+    }) {
+        FlatField(name, { name = it }, current, Modifier.fillMaxWidth())
+    }
+}
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun HeaderAction(@androidx.annotation.DrawableRes icon: Int, label: String, action: () -> Unit,
+    enabled: Boolean = true, accent: Boolean = false) {
+    val c = LocalMidnight.current
+    androidx.compose.material3.TooltipBox(
+        positionProvider = androidx.compose.material3.TooltipDefaults.rememberPlainTooltipPositionProvider(),
+        tooltip = { PlainTooltip { Text(label) } },
+        state = androidx.compose.material3.rememberTooltipState()) {
+        androidx.compose.material3.IconButton(onClick = action, enabled = enabled, modifier = Modifier.size(44.dp)
+            .focusRing(androidx.compose.foundation.shape.CircleShape)) {
+            Icon(painterResource(icon), label, modifier = Modifier.size(20.dp),
+                tint = if (!enabled) c.textDim else if (accent) c.accent else c.text)
+        }
     }
 }

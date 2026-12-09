@@ -1,17 +1,20 @@
 //! Owner-authenticated PRS media transport; one Linux stream at a time.
 use crate::{
     capture::{Capture, VideoOptions},
-    input::Input,
+    input::{pack_size, Input},
     now_us,
+    pointer::CursorMode,
     portal::Portal,
     store::random,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use secpar_host_core::{
     agent::Outbox,
+    bitrate::Bitrate,
     proto::{ClientMsg, ServerMsg},
     Display,
 };
+use secpar_network::{link::Link, reach};
 use secpar_stream::{
     frame::{packetize, Codec, FrameHeader},
     Crypt, Dir, Header, Type,
@@ -20,13 +23,20 @@ use std::{
     collections::HashSet,
     net::{SocketAddr, UdpSocket},
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
+mod group;
+
+/// REPORT plaintext: (lossPermille, rttMs), as the Windows host reads it.
+/// (loss ‰, RTT ms, frame queueing delay ms: bytes 12-13, zero from clients before 4.2.0-r22).
+fn parse_report(p: &[u8]) -> Option<(u16, u16, u16)> {
+    (p.len() >= 16).then(|| (u16::from_be_bytes([p[4], p[5]]), u16::from_be_bytes([p[10], p[11]]), u16::from_be_bytes([p[12], p[13]])))
+}
 fn header(typ: Type, frame_id: u32) -> Header {
     Header {
         typ,
@@ -45,30 +55,71 @@ struct Shared {
     seq: AtomicU32,
     stop: AtomicBool,
     idr: AtomicBool,
+    /// Bitrate the client's reports allow, kbps; the video thread applies it to the encoder.
+    kbps: AtomicU32,
+    /// Phone candidates, punching window and our TURN allocation (shared with every host).
+    link: Arc<Link>,
+    /// Sealed video packets of the last frames, sent again when the client asks (`Type::Nack`).
+    history: Mutex<secpar_stream::nack::History>,
+    /// This host's own encode-and-send delay, taken off the client's queueing reports.
+    host_delay: Mutex<secpar_host_core::bitrate::HostDelay>,
 }
+/// How long a new candidate keeps the punching going (docs/remote-protocol.md).
+const PUNCH_FOR: Duration = Duration::from_secs(10);
+/// Credentials for a TURN relay of our own (`/v1/turn?role=host`); None when this host has no relay access.
+pub type RelayProvider = Arc<dyn Fn() -> Option<secpar_host_core::relay::TurnServer> + Send + Sync>;
 impl Shared {
     fn send(&self, mut h: Header, plain: &[u8]) {
-        if let Some(peer) = *self.peer.lock().unwrap() {
+        let peer = *self.peer.lock().unwrap();
+        if let Some(peer) = peer {
             h.seq = self.seq.fetch_add(1, Ordering::Relaxed);
-            let _ = self
-                .socket
-                .send_to(&self.crypt.seal(Dir::HostToPhone, &h, plain), peer);
+            let pkt = self.crypt.seal(Dir::HostToPhone, &h, plain);
+            if matches!(h.typ, Type::Video | Type::Fec) {
+                self.history.lock().unwrap().record(h.frame_id, h.frag, h.count, &pkt);
+            }
+            // through a relay at most RELAY_PPS packets a second, like every host
+            self.link.throttle(&peer);
+            self.link.transmit(&self.socket, peer, &pkt);
         }
+    }
+    /// Sends the packets a client lost again, as they were sealed the first time.
+    fn resend(&self, frame_id: u32, frags: &[u16]) {
+        let Some(peer) = *self.peer.lock().unwrap() else { return };
+        for pkt in self.history.lock().unwrap().take(frame_id, frags) {
+            self.link.throttle(&peer);
+            self.link.transmit(&self.socket, peer, &pkt);
+        }
+    }
+    /// A path-test PROBE's answer, to where it came from and marked the same way.
+    fn probe_reply_to(&self, to: SocketAddr, echo: &[u8]) {
+        let mut h = header(Type::Probe, 0);
+        h.flags = secpar_stream::header::PATH_TEST;
+        h.seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let mut reply = [0u8; 16];
+        reply[..8].copy_from_slice(&now_us().to_be_bytes());
+        reply[8..].copy_from_slice(echo);
+        let pkt = self.crypt.seal(Dir::HostToPhone, &h, &reply);
+        self.link.transmit(&self.socket, to, &pkt);
     }
     fn probe_to(&self, peer: SocketAddr) {
         let mut h = header(Type::Probe, 0);
         h.seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let mut p = [0; 16];
         p[..8].copy_from_slice(&now_us().to_be_bytes());
-        let _ = self
-            .socket
-            .send_to(&self.crypt.seal(Dir::HostToPhone, &h, &p), peer);
+        let pkt = self.crypt.seal(Dir::HostToPhone, &h, &p);
+        self.link.transmit(&self.socket, peer, &pkt);
+        self.link.transmit_punch_copy(&self.socket, peer, &pkt);
     }
 }
 pub struct Stream {
     shared: Arc<Shared>,
     input: mpsc::Sender<ClientMsg>,
     portal: Arc<Portal>,
+    out: Outbox,
+    relay: Option<RelayProvider>,
+    mapped: Option<secpar_network::reach::Mapped>,
+    /// A size the client asked for (`stream.size`), picked up by the video thread.
+    resize: Arc<Mutex<Option<(u32, u32)>>>,
 }
 pub struct Options {
     pub width: u32,
@@ -76,22 +127,127 @@ pub struct Options {
     pub fps: u32,
     pub kbps: u32,
     pub codecs: Vec<String>,
+    /// Settings › Picture: the encoder tried first and the software encoder's speed.
+    pub encoder: String,
+    pub preset: String,
     pub candidates: Vec<SocketAddr>,
     pub audio: bool,
+    /// Where to get TURN credentials for a relay of our own; None until this host has relay access.
+    pub relay: Option<RelayProvider>,
+    /// The session's virtual controllers: `pad` events that arrive over the media channel go here.
+    pub pads: SharedPads,
+    /// Set for a friend: frames and input stop when it closes, and input is filtered by it.
+    pub gate: Option<secpar_host_core::guest_policy::Gate>,
+    /// The client can show 4:4:4 packed into a double-height frame.
+    pub chroma444: bool,
+    /// The screen to share: "portal" (the first one picked), a saved `screen-N`, or "new".
+    pub display: String,
+    /// The screens to offer in `stream.displays`, and which one this is.
+    pub displays: Vec<Display>,
 }
+/// Shared between the control connection and the media channel (both carry `pad`).
+pub type SharedPads = Arc<Mutex<Option<secpar_host_core::pad::Pads>>>;
+/// The most addresses a pairing link carries. The client refuses a link with more.
+pub const MAX_ADDRESSES: usize = 16;
+
+/// This host's IPv4 addresses, best first, at most [`MAX_ADDRESSES`]. A client tries them side by
+/// side, but every dead one still costs a socket and, on a slow path, time.
 pub fn local_addresses() -> Vec<String> {
-    get_if_addrs::get_if_addrs()
+    let found = get_if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
+        .filter(|i| !is_down(&i.name))
         .filter_map(|i| match i.ip() {
-            std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
-                Some(ip.to_string())
-            }
+            std::net::IpAddr::V4(ip) => Some((i.name, ip)),
             _ => None,
         })
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect()
+        .collect();
+    rank_addresses(found, default_route_interface().as_deref())
+}
+
+/// The kernel reports the interface as down, or its cable is out. An address stays configured
+/// on such an interface, but nothing can reach it.
+fn is_down(name: &str) -> bool {
+    std::fs::read_to_string(format!("/sys/class/net/{name}/operstate"))
+        .is_ok_and(|state| matches!(state.trim(), "down" | "lowerlayerdown" | "notpresent"))
+}
+
+/// Interfaces a phone cannot be on: containers, VMs and their bridges.
+fn is_virtual(name: &str) -> bool {
+    ["docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "lxc", "lxd", "cni", "flannel", "podman", "incus"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// Loopback and link-local dropped. Real network first, private ranges before others, the default
+/// route's interface first of those. Container and VM bridges are left out, unless nothing else is
+/// left. Stable, so each address appears once, and cut to [`MAX_ADDRESSES`].
+pub fn rank_addresses(mut found: Vec<(String, std::net::Ipv4Addr)>, default: Option<&str>) -> Vec<String> {
+    found.retain(|(_, ip)| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local());
+    if found.iter().any(|(name, _)| !is_virtual(name)) {
+        found.retain(|(name, _)| !is_virtual(name));
+    }
+    found.sort_by_key(|(name, ip)| (is_virtual(name), !ip.is_private(), Some(name.as_str()) != default));
+    let mut seen = HashSet::new();
+    found.into_iter().filter(|(_, ip)| seen.insert(*ip)).map(|(_, ip)| ip.to_string()).take(MAX_ADDRESSES).collect()
+}
+
+/// The interface the IPv4 default route leaves through, from `/proc/net/route`.
+fn default_route_interface() -> Option<String> {
+    let table = std::fs::read_to_string("/proc/net/route").ok()?;
+    table.lines().skip(1).find_map(|line| {
+        let mut columns = line.split_whitespace();
+        let (name, destination) = (columns.next()?, columns.next()?);
+        (destination == "00000000").then(|| name.to_string())
+    })
+}
+
+#[cfg(test)]
+mod address_order_tests {
+    use super::*;
+
+    fn ip(s: &str) -> std::net::Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn real_network_comes_first_and_bridges_are_left_out() {
+        let found = vec![
+            ("docker0".into(), ip("172.17.0.1")),
+            ("lo".into(), ip("127.0.0.1")),
+            ("tailscale0".into(), ip("100.101.102.103")),
+            ("wlan0".into(), ip("192.168.1.20")),
+            ("enp0s25".into(), ip("10.0.0.5")),
+            ("wlan0".into(), ip("169.254.3.4")),
+            ("br-1a2b".into(), ip("172.18.0.1")),
+            ("virbr0".into(), ip("192.168.122.1")),
+        ];
+        assert_eq!(rank_addresses(found.clone(), Some("wlan0")), ["192.168.1.20", "10.0.0.5", "100.101.102.103"]);
+        assert_eq!(rank_addresses(found, None)[0], "192.168.1.20", "without a default route the order is stable");
+    }
+
+    #[test]
+    fn bridges_are_kept_when_they_are_all_there_is() {
+        let found = vec![("docker0".into(), ip("172.17.0.1")), ("lo".into(), ip("127.0.0.1")), ("br-1a2b".into(), ip("172.18.0.1"))];
+        assert_eq!(rank_addresses(found, None), ["172.17.0.1", "172.18.0.1"]);
+    }
+
+    #[test]
+    fn a_link_never_carries_more_than_the_client_accepts() {
+        let mut found: Vec<(String, std::net::Ipv4Addr)> = (1..=40).map(|n| (format!("eth{n}"), ip(&format!("10.1.{n}.1")))).collect();
+        found.extend((1..=30).map(|n| (format!("br-{n}"), ip(&format!("172.20.{n}.1")))));
+        let listed = rank_addresses(found, Some("eth7"));
+        assert_eq!(listed.len(), MAX_ADDRESSES);
+        assert_eq!(listed[0], "10.1.7.1", "the default route's address survives the cut as the first");
+        // Pairing::parse in the client refuses more than 16, so a longer list would make the whole link unusable.
+        assert!(listed.len() <= 16);
+    }
+
+    #[test]
+    fn the_same_address_is_listed_once() {
+        let found = vec![("wlan0".into(), ip("192.168.1.20")), ("wlan0:1".into(), ip("192.168.1.20"))];
+        assert_eq!(rank_addresses(found, None), ["192.168.1.20"]);
+    }
 }
 impl Stream {
     pub async fn start(
@@ -100,25 +256,48 @@ impl Stream {
         out: Outbox,
         guard: secpar_host_core::limits::StreamPermit,
     ) -> Result<(Self, ServerMsg), String> {
-        let p = portal.clone();
-        let video_options = VideoOptions {
-            width: options.width,
-            height: options.height,
-            fps: options.fps,
-            kbps: options.kbps,
-            codecs: options.codecs,
+        let (displays, current_display) = (options.displays.clone(), options.display.clone());
+        // Starts below the client's cap and follows its reports, like the Windows host: a fixed rate
+        // above the path's upload queues up in the router and the picture falls seconds behind.
+        let bitrate = Bitrate::new(options.kbps, 0);
+        // A screen already streaming to another viewer: join its capture and encoder.
+        // Full colour only when the client's bitrate can carry the taller frame (see full_colour_fits).
+        let full_colour = options.chroma444
+            && secpar_host_core::bitrate::full_colour_fits(options.kbps, if options.width == 0 || options.height == 0 { (1920, 1080) } else { (options.width, options.height) }, options.fps);
+        if options.chroma444 && !full_colour {
+            eprintln!("secpar: full colour needs more than {} kbps at this size; using 4:2:0", options.kbps);
+        }
+        let join = group::find(&options.display, &options.codecs, full_colour);
+        let (capture, info) = match &join {
+            Some((_, info)) => (None, info.clone()),
+            None => {
+                let p = portal.clone();
+                let video_options = VideoOptions {
+                    width: options.width,
+                    height: options.height,
+                    fps: options.fps,
+                    kbps: bitrate.target().kbps,
+                    codecs: options.codecs.clone(),
+                    encoder: options.encoder.clone(),
+                    preset: options.preset.clone(),
+                    chroma444: full_colour,
+                };
+                let capture = tokio::task::spawn_blocking(move || Capture::start(p, video_options))
+                    .await
+                    .map_err(|_| "Video initialization failed")??;
+                let codec_name = capture.codec().to_string();
+                let codec = match codec_name.as_str() {
+                    "h264" => Codec::H264,
+                    "hevc" => Codec::Hevc,
+                    _ => return Err("Unsupported negotiated codec".into()),
+                };
+                let info = group::Info { codec, codec_name, size: capture.size(), fps: capture.fps(), packed: capture.packed() };
+                (Some(capture), info)
+            }
         };
-        let mut capture = tokio::task::spawn_blocking(move || Capture::start(p, video_options))
-            .await
-            .map_err(|_| "Video initialization failed")??;
-        let (width, height) = capture.size();
-        let fps = capture.fps();
-        let codec_name = capture.codec().to_string();
-        let codec = match codec_name.as_str() {
-            "h264" => Codec::H264,
-            "hevc" => Codec::Hevc,
-            _ => return Err("Unsupported negotiated codec".into()),
-        };
+        let (width, height) = info.size;
+        let fps = info.fps;
+        let codec_name = info.codec_name.clone();
         let socket = UdpSocket::bind("0.0.0.0:0").map_err(|_| "Could not open streaming socket")?;
         socket
             .set_read_timeout(Some(Duration::from_millis(25)))
@@ -136,24 +315,63 @@ impl Stream {
             seq: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             idr: AtomicBool::new(true),
+            kbps: AtomicU32::new(bitrate.target().kbps),
+            link: Arc::new(Link::new()),
+            history: Mutex::default(),
+            host_delay: Mutex::default(),
         });
+        // Before the receive thread starts: STUN reads its answer from this socket. The router
+        // mapping and the reflexive address are found at once.
+        let gathered = {
+            let s = shared.clone();
+            tokio::task::spawn_blocking(move || reach::gather(&s.socket, port, true))
+                .await
+                .unwrap_or_default()
+        };
+        shared
+            .socket
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .map_err(|_| "Could not configure streaming socket")?;
+        shared.link.punch(options.candidates.iter().copied(), PUNCH_FOR);
         let (input, input_rx) = mpsc::channel::<ClientMsg>(128);
         let input_portal = portal.clone();
         let input_shared = shared.clone();
+        let picture = Arc::new(AtomicU64::new(pack_size(width, height)));
+        let input_picture = picture.clone();
+        let pads = options.pads.clone();
+        let input_gate = options.gate.clone();
         tokio::spawn(async move {
             let mut input_rx = input_rx;
-            let mut target = Input::new(input_portal);
+            // Only the owner's session may type into the lock screen; friends never get input there.
+            let mut target = Input::new(input_portal, input_picture, input_gate.is_none());
             loop {
                 if input_shared.stop.load(Ordering::Relaxed) {
                     break;
                 }
-                tokio::select! {msg=input_rx.recv()=>match msg {Some(msg)=>if target.apply(msg).await.is_err(){break},None=>break},_=tokio::time::sleep(Duration::from_millis(20))=>{}}
+                tokio::select! {msg=input_rx.recv()=>match msg {Some(msg)=>{
+                    // The UDP input path asks the same gate as the control connection.
+                    if let Some(g)=&input_gate {
+                        if !matches!(secpar_host_core::agent::guest::verdict(&msg,g),secpar_host_core::agent::guest::Verdict::Allow) {continue}
+                    }
+                    if let Some(pad) = pad_message(&msg) {
+                        pad.apply(&pads);
+                        continue;
+                    }
+                    if target.apply(msg).await.is_err(){break}
+                    if let Some((x,y))=target.take_pos() {
+                        let mut packet=[0u8;5];
+                        packet[..2].copy_from_slice(&(x.clamp(i16::MIN as i32,i16::MAX as i32) as i16).to_be_bytes());
+                        packet[2..4].copy_from_slice(&(y.clamp(i16::MIN as i32,i16::MAX as i32) as i16).to_be_bytes());
+                        packet[4]=1;
+                        input_shared.send(header(Type::Cursor,0),&packet);
+                    }
+                },None=>break},_=tokio::time::sleep(Duration::from_millis(20))=>{}}
             }
             let _ = target.release_all().await;
         });
         let rx_shared = shared.clone();
         let rx_input = input.clone();
-        let cands = options.candidates;
+        let mut bitrate = bitrate;
         std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
             let mut seen = None::<u64>;
@@ -161,31 +379,45 @@ impl Stream {
             let begun = Instant::now();
             let mut last_punch = Instant::now() - Duration::from_secs(1);
             while !rx_shared.stop.load(Ordering::Relaxed) {
-                if rx_shared.peer.lock().unwrap().is_none()
-                    && begun.elapsed() < Duration::from_secs(10)
-                    && last_punch.elapsed() > Duration::from_millis(100)
-                {
-                    for peer in cands.iter().take(16) {
-                        rx_shared.probe_to(*peer)
+                let known = rx_shared.peer.lock().unwrap().is_some();
+                let punching = rx_shared.link.punching(known);
+                if punching && last_punch.elapsed() > Duration::from_millis(100) {
+                    for peer in rx_shared.link.cands() {
+                        rx_shared.probe_to(peer)
                     }
                     last_punch = Instant::now();
                 }
                 if begun.elapsed() > Duration::from_secs(10)
                     && last_rx.elapsed() > Duration::from_secs(5)
+                    && !punching
+                    && !rx_shared.link.searching()
                 {
                     break;
                 }
                 let Ok((n, from)) = rx_shared.socket.recv_from(&mut buf) else {
                     continue;
                 };
-                let Some((h, p)) = rx_shared.crypt.open(Dir::PhoneToHost, &buf[..n]) else {
+                // Packets from our TURN server: answers go to the waiting request, relayed data
+                // carries the phone's own address.
+                let Some((from, relayed)) = rx_shared.link.unwrap(from, &buf[..n]) else {
                     continue;
                 };
+                let pkt = relayed.as_deref().unwrap_or(&buf[..n]);
+                let Some((h, p)) = rx_shared.crypt.open(Dir::PhoneToHost, pkt) else {
+                    continue;
+                };
+                if relayed.is_some() {
+                    rx_shared.link.mark_relayed(from);
+                }
                 if h.typ != Type::Probe && *rx_shared.peer.lock().unwrap() != Some(from) {
                     continue;
                 }
                 last_rx = Instant::now();
                 match h.typ {
+                    Type::Probe if p.len() >= 16 && h.flags & secpar_stream::header::PATH_TEST != 0 => {
+                        // A client timing another path: answer there, the stream stays put.
+                        rx_shared.probe_reply_to(from, &p[..8]);
+                    }
                     Type::Probe if p.len() >= 16 => {
                         *rx_shared.peer.lock().unwrap() = Some(from);
                         let mut reply = [0u8; 16];
@@ -204,53 +436,81 @@ impl Stream {
                     Type::Idr => {
                         rx_shared.idr.store(true, Ordering::Relaxed);
                     }
+                    Type::Report => {
+                        if let Some((loss, rtt, queue)) = parse_report(&p) {
+                            let host = rx_shared.host_delay.lock().unwrap().take_ms();
+                            if let Some(t) = bitrate.on_report_net(begun.elapsed(), loss, rtt, queue, host) {
+                                rx_shared.kbps.store(t.kbps, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Type::Nack => {
+                        if let Some((frame_id, frags)) = secpar_stream::nack::decode(&p) {
+                            rx_shared.resend(frame_id, &frags);
+                        }
+                    }
                     Type::Bye => break,
                     _ => {}
                 }
             }
             rx_shared.stop.store(true, Ordering::Relaxed);
         });
-        let video_shared = shared.clone();
+        // `stream.ready` as sent now and again whenever the size changes mid-stream
+        let ready_template = ServerMsg::StreamReady {
+            chroma: info.packed.then(|| "444".into()),
+            codec: codec_name.clone(),
+            w: width,
+            h: height,
+            fps,
+            port,
+            session,
+            key: STANDARD.encode(key),
+            // LAN, router-mapped public, STUN-reflexive: the same order as the Windows host
+            cands: secpar_network::link::host_cands(
+                &local_addresses(),
+                port,
+                gathered.mapped.as_ref().map_or(0, |m| m.port),
+                gathered.mapped.as_ref().and_then(|m| m.public),
+                gathered.reflexive,
+            ),
+        };
+        let resize = Arc::new(Mutex::new(None::<(u32, u32)>));
+        // Its own thread paces this viewer's packets out, so a slow one never holds up the others.
+        let (send, packets_rx) = std::sync::mpsc::sync_channel::<group::Packets>(3);
+        let sender_shared = shared.clone();
         std::thread::spawn(move || {
-            let _guard = guard;
-            let mut id = 0u32;
-            while !video_shared.stop.load(Ordering::Relaxed) {
-                if video_shared.peer.lock().unwrap().is_none() {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
+            while let Ok(packets) = packets_rx.recv() {
+                group::pace(&sender_shared, &packets);
+                if let Some(fh) = packets.first().filter(|(h, _)| h.typ == Type::Video && h.frag == 0).and_then(|(_, p)| FrameHeader::decode(p)) {
+                    sender_shared.host_delay.lock().unwrap().add(fh.capture_us, crate::now_us());
                 }
-                if video_shared.idr.swap(false, Ordering::Relaxed) {
-                    capture.request_keyframe();
-                }
-                let frame = match capture.next_frame(Duration::from_millis(100)) {
-                    Ok(Some(f)) => f,
-                    Ok(None) => continue,
-                    Err(_) => break,
-                };
-                let fh = FrameHeader {
-                    len: frame.data.len() as u32,
-                    capture_us: frame.capture_us,
-                    keyframe: frame.key,
-                    codec,
-                };
-                let packets = packetize(id, &fh, &frame.data, 15);
-                let count = packets.len().div_ceil(4).max(1);
-                let start = Instant::now();
-                for (index, chunk) in packets.chunks(count).enumerate() {
-                    if let Some(wait) = (start + Duration::from_millis(index as u64))
-                        .checked_duration_since(Instant::now())
-                    {
-                        std::thread::sleep(wait)
-                    }
-                    for (h, p) in chunk {
-                        video_shared.send(*h, p)
-                    }
-                }
-                id = id.wrapping_add(1);
             }
-            video_shared.stop.store(true, Ordering::Relaxed);
-            video_shared.send(header(Type::Bye, 0), &[]);
         });
+        let viewer = group::Viewer {
+            shared: shared.clone(),
+            out: out.clone(),
+            ready: ready_template.clone(),
+            gate: options.gate.clone(),
+            picture: picture.clone(),
+            resize: resize.clone(),
+            send,
+            announced: ((width, height), info.packed),
+            started: false,
+            key_asked: false,
+            _permit: guard,
+        };
+        match (join, capture) {
+            (Some((g, _)), _) => {
+                eprintln!("secpar: joining the {} stream already running (shared encoder)", options.display);
+                if let Err(v) = g.add(viewer) {
+                    // It closed in the meantime: this stream can't start without its own capture.
+                    v.shared.stop.store(true, Ordering::Relaxed);
+                    return Err("The screen's stream ended while joining; connect again".into());
+                }
+            }
+            (None, Some(capture)) => group::lead(capture, options.display.clone(), info, portal.clone(), viewer),
+            (None, None) => unreachable!("a capture opens when there is no pipeline to join"),
+        }
         if options.audio {
             let audio_shared = shared.clone();
             let audio_out = out.clone();
@@ -264,33 +524,22 @@ impl Stream {
                 }
             });
         }
-        out.send(ServerMsg::StreamDisplays {
-            list: vec![Display {
-                id: "portal".into(),
-                name: "Shared display".into(),
-                primary: true,
-                rect: [0, 0, width as i32, height as i32],
-            }],
-            current: "portal".into(),
-        });
-        let ready = ServerMsg::StreamReady {
-            codec: codec_name,
-            w: width,
-            h: height,
-            fps,
-            port,
-            session,
-            key: STANDARD.encode(key),
-            cands: local_addresses()
-                .into_iter()
-                .map(|ip| format!("{ip}:{port}"))
-                .collect(),
-        };
+        // When the frames carry no pointer, clients draw this one at the position we send. When they do,
+        // the video already shows the real pointer and a second one would be a fake.
+        if portal.cursor == CursorMode::Hidden {
+            out.send(ServerMsg::CursorShape { png: STANDARD.encode(include_bytes!("arrow.png")), hx: 1, hy: 1 });
+        }
+        out.send(ServerMsg::StreamDisplays { list: displays, current: current_display });
+        let ready = ready_template;
         Ok((
             Self {
                 shared,
                 input,
                 portal,
+                out,
+                relay: options.relay,
+                mapped: gathered.mapped,
+                resize,
             },
             ready,
         ))
@@ -300,21 +549,87 @@ impl Stream {
             self.shared.stop.store(true, Ordering::Relaxed);
         }
     }
+    /// `stream.size`: resize the running stream (0x0 = the display's own size).
+    pub fn resize(&self, w: u32, h: u32) {
+        *self.resize.lock().unwrap() = Some((w.min(7680), h.min(4320)));
+    }
     pub fn alive(&self) -> bool {
         !self.shared.stop.load(Ordering::Relaxed)
     }
+    /// A phone candidate from `stream.cand`: punch to it (restarting the window) and permit it on
+    /// our relay. When we have no relay yet, get one too so both ends talk relay-to-relay
+    /// (carrier NATs), and tell the phone our relayed address.
     pub fn add_candidate(&self, peer: SocketAddr) {
+        self.shared.link.punch([peer], PUNCH_FOR);
         self.shared.probe_to(peer);
+        self.shared.link.permit_in_background(&self.shared.socket, peer);
+        // Each relay step goes to the journal: a friend's network can stop it anywhere.
+        let Some(relay) = self.relay.clone() else { eprintln!("secpar: turn: no relay configured on this host"); return };
+        if self.shared.link.turn().is_some() {
+            return;
+        }
+        let (shared, out) = (self.shared.clone(), self.out.clone());
+        std::thread::spawn(move || {
+            let Some(server) = relay() else { eprintln!("secpar: turn: the relay gave no credentials"); return };
+            let weak = Arc::downgrade(&shared);
+            let stopped = move || weak.upgrade().is_none_or(|s| s.stop.load(Ordering::Relaxed));
+            let mut relayed = shared.link.start_turn(&shared.socket, stopped.clone(), server.addr, server.user.clone(), server.pass.clone(), None);
+            if relayed.is_none() {
+                // Offices often block UDP to the relay but leave TLS on 443 open.
+                eprintln!("secpar: turn: no allocation from {} over UDP; trying TLS", server.addr);
+                if let Some((host, port)) = server.tls.clone() {
+                    relayed = shared.link.start_turn_tls(&shared.socket, stopped, host, port, server.user, server.pass, None);
+                }
+            }
+            if let Some(relayed) = relayed {
+                eprintln!("secpar: turn: relayed at {relayed}, sent to the device");
+                shared.link.punch([], PUNCH_FOR);
+                out.send(ServerMsg::StreamCand { c: relayed.to_string() });
+            } else {
+                eprintln!("secpar: turn: no allocation over UDP or TLS");
+            }
+        });
     }
 }
 impl Drop for Stream {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.send(header(Type::Bye, 0), &[]);
+        if let Some(m) = self.mapped.take() {
+            std::thread::spawn(move || reach::release(&m));
+        }
+        // The screen-sharing session that feeds others' shared stream stays until that stream ends.
+        if group::keeps_portal(&self.portal) {
+            return;
+        }
         let p = self.portal.clone();
         tokio::spawn(async move {
             let _ = p.close().await;
         });
+    }
+}
+/// A gamepad message from the media channel, ready to apply to the session's controllers.
+pub enum PadMessage {
+    State(u8, secpar_host_core::pad::PadState),
+    Off(u8),
+}
+pub fn pad_message(msg: &ClientMsg) -> Option<PadMessage> {
+    match *msg {
+        ClientMsg::Pad { id, btn, lt, rt, lx, ly, rx, ry } => Some(PadMessage::State(id, secpar_host_core::pad::PadState { btn, lt, rt, lx, ly, rx, ry })),
+        ClientMsg::PadOff { id } => Some(PadMessage::Off(id)),
+        _ => None,
+    }
+}
+impl PadMessage {
+    pub fn apply(&self, pads: &SharedPads) {
+        if let Some(p) = pads.lock().unwrap().as_mut() {
+            match self {
+                PadMessage::State(id, state) => {
+                    let _ = p.pad(*id, state);
+                }
+                PadMessage::Off(id) => p.off(*id),
+            }
+        }
     }
 }
 fn dedup_inputs(bytes: &[u8], last: &mut Option<u64>) -> Vec<ClientMsg> {
@@ -335,6 +650,8 @@ fn dedup_inputs(bytes: &[u8], last: &mut Option<u64>) -> Vec<ClientMsg> {
                     | ClientMsg::MouseScroll { .. }
                     | ClientMsg::Key { .. }
                     | ClientMsg::Text { .. }
+                    | ClientMsg::Pad { .. }
+                    | ClientMsg::PadOff { .. }
             )
             .then_some((id, msg))
         })
@@ -351,26 +668,32 @@ fn dedup_inputs(bytes: &[u8], last: &mut Option<u64>) -> Vec<ClientMsg> {
 mod audio {
     use super::*;
     use gstreamer::{self as gst, prelude::*};
-    pub fn run(shared: Arc<Shared>) -> Result<(), String> {
-        // Never fall back to a default source: that can be the microphone.
-        let output = std::process::Command::new("pactl")
-            .arg("get-default-sink")
-            .output()
-            .map_err(|_| "Install pipewire-pulse/pactl for desktop audio")?;
-        if !output.status.success() {
-            return Err("No default system audio output is available".into());
-        }
-        let sink = String::from_utf8(output.stdout).map_err(|_| "Invalid audio output name")?;
-        let sink = sink.trim();
-        if sink.is_empty() {
-            return Err("No default system audio output is available".into());
-        }
+    pub(super) fn default_monitor() -> Result<String,String> {
         gst::init().map_err(|_| "Could not initialize desktop audio")?;
+        let provider=gst::DeviceProviderFactory::by_name("pulsedeviceprovider")
+            .ok_or("Desktop audio device discovery is unavailable")?;
+        provider.start().map_err(|_|"Could not connect to the desktop sound service")?;
+        let sink=provider.devices().into_iter().find(|device|
+            device.device_class().as_str()=="Audio/Sink" && device.properties()
+                .and_then(|p|p.get::<bool>("is-default").ok())==Some(true))
+            .and_then(|device|device.create_element(None).ok())
+            .and_then(|element|element.property::<Option<String>>("device"));
+        provider.stop();
+        // Select only the default speaker's monitor, never the default source
+        // (which can be a microphone). No external pactl executable is needed.
+        sink.filter(|s|!s.is_empty()).map(|s|format!("{s}.monitor"))
+            .ok_or_else(||"No default system audio output is available".into())
+    }
+    pub fn run(shared: Arc<Shared>) -> Result<(), String> {
+        let monitor=default_monitor()?;
         let source = gst::ElementFactory::make("pulsesrc")
-            .property("device", format!("{sink}.monitor"))
+            .property("device", monitor)
             .property("do-timestamp", true)
             .build()
             .map_err(|_| "Install GStreamer PulseAudio support")?;
+        run_source(shared,source)
+    }
+    pub(super) fn run_source(shared: Arc<Shared>,source: gst::Element) -> Result<(),String> {
         let convert = gst::ElementFactory::make("audioconvert")
             .build()
             .map_err(|_| "Missing audio converter")?;
@@ -400,9 +723,11 @@ mod audio {
             .map_err(|_| "Could not build audio pipeline")?;
         gst::Element::link_many([&source, &convert, &resample, &caps, appsink.upcast_ref()])
             .map_err(|_| "Could not link audio pipeline")?;
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|_| "Could not start system audio capture")?;
+        if pipeline.set_state(gst::State::Playing).is_err() {
+            let error=output_error(&pipeline).unwrap_or_else(||"Could not start system audio capture".into());
+            let _=pipeline.set_state(gst::State::Null);
+            return Err(error);
+        }
         let result = (|| {
             let mut encoder =
                 opus::Encoder::new(48000, opus::Channels::Stereo, opus::Application::LowDelay)
@@ -415,6 +740,7 @@ mod audio {
             while !shared.stop.load(Ordering::Relaxed) {
                 let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(100))
                 else {
+                    if let Some(error)=output_error(&pipeline) {return Err(error);}
                     continue;
                 };
                 let Some(buffer) = sample.buffer() else {
@@ -446,15 +772,177 @@ mod audio {
         let _ = pipeline.set_state(gst::State::Null);
         result
     }
+    fn output_error(pipeline:&gst::Pipeline)->Option<String> {
+        let message=pipeline.bus()?.pop_filtered(&[gst::MessageType::Error,gst::MessageType::Eos])?;
+        Some(match message.view() {
+            gst::MessageView::Error(error)=>format!("System audio capture stopped: {}",error.error()),
+            _=>"System audio capture ended".into(),
+        })
+    }
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "Requires isolated synthetic Pulse service and named output monitor"]
+    fn desktop_output_monitor_is_discovered_without_pactl() {
+        assert_eq!(std::env::var("SECPAR_AUDIO_REVIEW").as_deref(),Ok("1"));
+        assert_eq!(super::audio::default_monitor().unwrap(),"secpar_review.monitor");
+    }
     use super::*;
+    use gstreamer::{self as gst,prelude::*};
     #[test]
     fn udp_input_deduplicates_and_cannot_start_other_operations() {
         let mut last = None;
         let p=br#"[{"i":2,"t":"mouse.move","dx":5,"dy":0},{"i":1,"t":"mouse.move","dx":1,"dy":0},{"i":3,"t":"power","a":"shutdown"}]"#;
         assert_eq!(dedup_inputs(p, &mut last).len(), 2);
         assert!(dedup_inputs(p, &mut last).is_empty());
+    }
+    #[test]
+    fn udp_input_carries_gamepad_state_to_the_session_controllers() {
+        let mut last = None;
+        let p=br#"[{"i":1,"t":"pad","id":1,"btn":4096,"lt":0,"rt":255,"lx":0,"ly":0,"rx":0,"ry":0},{"i":2,"t":"pad.off","id":1},{"i":3,"t":"pad","id":9,"btn":0,"lt":0,"rt":0,"lx":0,"ly":0,"rx":0,"ry":0}]"#;
+        let msgs = dedup_inputs(p, &mut last);
+        assert_eq!(msgs.len(), 3);
+        let pads: SharedPads = Arc::new(Mutex::new(None));
+        for m in &msgs { pad_message(m).unwrap().apply(&pads); } // no controllers yet: ignored
+        assert!(pad_message(&ClientMsg::Ping).is_none());
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        struct Bus(Arc<Mutex<Vec<String>>>);
+        struct Target(u8, Arc<Mutex<Vec<String>>>);
+        impl secpar_host_core::pad::Bus for Bus {
+            fn plug(&self, id: u8, _: secpar_host_core::pad::Rumble) -> Option<Box<dyn secpar_host_core::pad::Target>> { self.0.lock().unwrap().push(format!("plug {id}")); Some(Box::new(Target(id, self.0.clone()))) }
+        }
+        impl secpar_host_core::pad::Target for Target {
+            fn update(&mut self, s: &secpar_host_core::pad::PadState) -> bool { self.1.lock().unwrap().push(format!("update {} {} {}", self.0, s.btn, s.rt)); true }
+        }
+        impl Drop for Target { fn drop(&mut self) { self.1.lock().unwrap().push(format!("unplug {}", self.0)); } }
+        *pads.lock().unwrap() = Some(secpar_host_core::pad::Pads::new(Arc::new(Bus(log.clone())), Box::new(|_, _, _| {})));
+        for m in &msgs { pad_message(m).unwrap().apply(&pads); }
+        assert_eq!(*log.lock().unwrap(), ["plug 1", "update 1 4096 255", "unplug 1"], "id 9 is out of range and ignored");
+    }
+    fn synthetic_shared()->Arc<Shared> {
+        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default()})
+    }
+    /// The receive loop's job for a relay: the TURN server's answers go to the link.
+    fn serve_relay_answers(shared: &Arc<Shared>) {
+        let (s, sock) = (shared.clone(), shared.socket.try_clone().unwrap());
+        sock.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !s.stop.load(Ordering::Relaxed) {
+                if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                    let _ = s.link.unwrap(from, &buf[..n]);
+                }
+            }
+        });
+    }
+    #[test]
+    fn media_goes_through_the_relay_when_the_phone_came_in_through_it() {
+        use secpar_network::testing::FakeServer;
+        let server = FakeServer::start();
+        let shared = synthetic_shared();
+        serve_relay_answers(&shared);
+        let phone: SocketAddr = "203.0.113.9:4000".parse().unwrap();
+        shared.link.punch([phone], PUNCH_FOR);
+        let stop = shared.clone();
+        let weak = Arc::downgrade(&shared);
+        let relayed = shared.link.start_turn(&shared.socket, move || weak.upgrade().is_none_or(|s| s.stop.load(Ordering::Relaxed)), server.addr, "u".into(), "p".into(), None);
+        assert!(relayed.is_some(), "the relay answered the allocation");
+        assert!(server.log().contains(&"permit 203.0.113.9:4000".to_string()), "the phone's candidate is permitted: {:?}", server.log());
+
+        // the phone's first PROBE arrived as relayed data: replies go back the same way
+        *shared.peer.lock().unwrap() = Some(phone);
+        assert!(shared.link.mark_relayed(phone));
+        shared.send(header(Type::Video, 1), b"video through the relay");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while server.relayed().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let got = server.relayed();
+        assert_eq!(got.len(), 1, "{:?}", server.log());
+        let (h, p) = shared.crypt.open(Dir::HostToPhone, &got[0]).expect("the relay carries the sealed packet unchanged");
+        assert_eq!((h.typ, p.as_slice()), (Type::Video, &b"video through the relay"[..]));
+
+        // the same pacing rule as the Windows host: at most RELAY_PPS packets a second
+        let t0 = Instant::now();
+        for i in 0..300 {
+            shared.send(header(Type::Video, i), &[0u8; 8]);
+        }
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_millis(80), "300 packets at 3000 pps take 100 ms, took {took:?}");
+        stop.stop.store(true, Ordering::Relaxed);
+    }
+    #[test]
+    fn direct_peers_are_not_paced_or_wrapped() {
+        let shared = synthetic_shared();
+        let phone = UdpSocket::bind("127.0.0.1:0").unwrap();
+        phone.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        *shared.peer.lock().unwrap() = Some(phone.local_addr().unwrap());
+        let t0 = Instant::now();
+        for i in 0..300 {
+            shared.send(header(Type::Video, i), &[1u8; 8]);
+        }
+        assert!(t0.elapsed() < Duration::from_millis(60));
+        let mut b = [0u8; 2048];
+        let n = phone.recv(&mut b).unwrap();
+        assert_eq!(shared.crypt.open(Dir::HostToPhone, &b[..n]).unwrap().0.typ, Type::Video, "plain sealed packet to the phone");
+    }
+    #[test]
+    fn stream_cand_punches_through_the_relay_and_restarts_the_window() {
+        use secpar_network::testing::FakeServer;
+        let server = FakeServer::start();
+        let shared = synthetic_shared();
+        serve_relay_answers(&shared);
+        let weak = Arc::downgrade(&shared);
+        shared.link.start_turn(&shared.socket, move || weak.upgrade().is_none_or(|s| s.stop.load(Ordering::Relaxed)), server.addr, "u".into(), "p".into(), None).unwrap();
+        let relayed_phone: SocketAddr = "198.51.100.5:6000".parse().unwrap();
+        shared.link.punch([relayed_phone], Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!shared.link.punching(false), "window over");
+        // what Stream::add_candidate does
+        shared.link.punch([relayed_phone], PUNCH_FOR);
+        shared.probe_to(relayed_phone);
+        shared.link.permit_in_background(&shared.socket, relayed_phone);
+        assert!(shared.link.punching(false));
+        std::thread::sleep(Duration::from_millis(400));
+        let log = server.log();
+        assert!(log.contains(&"permit 198.51.100.5:6000".to_string()), "{log:?}");
+        let n = server.relayed().len();
+        assert!(n >= 1, "the PROBE also went out through our relay: {log:?}");
+        let probe = server.relayed().into_iter().find_map(|d| shared.crypt.open(Dir::HostToPhone, &d)).expect("a sealed PROBE");
+        assert_eq!(probe.0.typ, Type::Probe);
+        shared.stop.store(true, Ordering::Relaxed);
+    }
+    #[test]
+    fn unavailable_audio_source_preserves_video_transport() {
+        gst::init().unwrap();
+        // Explicit nonexistent server: never connect to this machine's audio session.
+        let source=gst::ElementFactory::make("pulsesrc")
+            .property("server","unix:/tmp/secpar-no-audio-review-server")
+            .property("device","secpar_missing_monitor.monitor").build().unwrap();
+        let shared=synthetic_shared();
+        let error=audio::run_source(shared.clone(),source).expect_err("Missing virtual output must fail");
+        eprintln!("Synthetic host audio startup failure: {error}");
+        assert!(!shared.stop.load(Ordering::Relaxed),"Optional audio must not stop media");
+        let receiver=UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        *shared.peer.lock().unwrap()=Some(receiver.local_addr().unwrap());
+        shared.send(header(Type::Video,1),b"synthetic-video-after-audio-failure");
+        let mut packet=[0u8;2048];
+        let size=receiver.recv(&mut packet).unwrap();
+        let (h,p)=shared.crypt.open(Dir::HostToPhone,&packet[..size]).unwrap();
+        assert_eq!(h.typ,Type::Video);assert_eq!(p,b"synthetic-video-after-audio-failure");
+    }
+    #[test]
+    fn asynchronous_audio_pipeline_error_is_reported_instead_of_hanging() {
+        gst::init().unwrap();
+        let source=gst::parse::bin_from_description("audiotestsrc is-live=true ! identity error-after=2",true).unwrap();
+        let shared=synthetic_shared();
+        let started=Instant::now();
+        let error=audio::run_source(shared.clone(),source.upcast()).expect_err("Synthetic source must fail");
+        eprintln!("Synthetic asynchronous host audio failure: {error}");
+        assert!(started.elapsed()<Duration::from_secs(3),"Asynchronous failure must not loop forever");
+        assert!(error.contains("System audio capture stopped"),"{error}");
+        assert!(!shared.stop.load(Ordering::Relaxed));
     }
 }

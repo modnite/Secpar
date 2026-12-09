@@ -1,6 +1,9 @@
 //! TLS WebSocket agent on 48999 (docs/protocol.md).
 
 mod session;
+pub mod guest;
+pub mod relay;
+pub use guest::{GuestAdmission, Pass};
 pub use session::{Rx, Tx};
 
 use crate::proto::{ClientMsg, PcInfo, ServerMsg};
@@ -38,7 +41,13 @@ pub trait Session: Send {
 #[derive(Clone)]
 pub struct Outbox {
     ctl: mpsc::UnboundedSender<Out>,
-    bin: mpsc::Sender<Vec<u8>>,
+    bin: mpsc::Sender<Bin>,
+}
+
+/// What travels through the binary queue: frames, and messages that must not overtake them.
+pub(crate) enum Bin {
+    Frame(Vec<u8>),
+    Then(ServerMsg),
 }
 
 impl Outbox {
@@ -47,14 +56,67 @@ impl Outbox {
         self.ctl.send(Out::Msg(m)).is_ok()
     }
     pub async fn send_bin(&self, b: Vec<u8>) -> bool {
-        self.bin.send(b).await.is_ok()
+        self.bin.send(Bin::Frame(b)).await.is_ok()
     }
     /// For blocking threads (file upload).
     pub fn send_bin_blocking(&self, b: Vec<u8>) -> bool {
-        self.bin.blocking_send(b).is_ok()
+        self.bin.blocking_send(Bin::Frame(b)).is_ok()
+    }
+    /// Sends `m` after every binary frame queued so far (`file.end` after the last chunk).
+    pub fn send_after_bin_blocking(&self, m: ServerMsg) -> bool {
+        self.bin.blocking_send(Bin::Then(m)).is_ok()
     }
     pub fn is_closed(&self) -> bool {
         self.ctl.is_closed()
+    }
+
+    /// An outbox with no socket behind it, and the end that reads what a session sent. For tests
+    /// of `Session` implementations in other crates.
+    pub fn pair() -> (Outbox, OutboxRx) {
+        let (ctl, ctl_rx) = mpsc::unbounded_channel();
+        let (bin, bin_rx) = mpsc::channel(64);
+        (Outbox { ctl, bin }, OutboxRx { ctl: ctl_rx, bin: bin_rx, frames: Default::default(), msgs: Default::default() })
+    }
+}
+
+/// What a test `Outbox` received so far (see `Outbox::pair`).
+pub struct OutboxRx {
+    ctl: mpsc::UnboundedReceiver<Out>,
+    bin: mpsc::Receiver<Bin>,
+    frames: std::collections::VecDeque<Vec<u8>>,
+    msgs: std::collections::VecDeque<ServerMsg>,
+}
+
+impl OutboxRx {
+    /// The next control message, if one is waiting. Messages queued behind binary frames come
+    /// out here too; the frames they skipped stay available from `bin`.
+    pub fn msg(&mut self) -> Option<ServerMsg> {
+        loop {
+            if let Some(m) = self.msgs.pop_front() {
+                return Some(m);
+            }
+            match self.ctl.try_recv() {
+                Ok(Out::Msg(m)) => return Some(m),
+                Ok(Out::Close(_)) => continue,
+                Err(_) => {}
+            }
+            match self.bin.try_recv().ok()? {
+                Bin::Frame(f) => self.frames.push_back(f),
+                Bin::Then(m) => return Some(m),
+            }
+        }
+    }
+    /// The next binary frame, if one is waiting.
+    pub fn bin(&mut self) -> Option<Vec<u8>> {
+        loop {
+            if let Some(f) = self.frames.pop_front() {
+                return Some(f);
+            }
+            match self.bin.try_recv().ok()? {
+                Bin::Frame(f) => return Some(f),
+                Bin::Then(m) => self.msgs.push_back(m),
+            }
+        }
     }
 }
 
@@ -68,6 +130,24 @@ pub trait Handlers: Send + Sync + 'static {
     fn locked(&self) -> bool {
         false
     }
+    /// Whether a friend must be refused or stopped because the desktop is locked. Unlike
+    /// `locked`, a host that cannot tell should answer true.
+    fn guest_locked(&self) -> bool {
+        self.locked()
+    }
+    /// Friend sessions. None (the default) refuses every guest.
+    fn guests(&self) -> Option<Arc<GuestAdmission>> {
+        None
+    }
+    /// A local reason to refuse friends right now (sharing switched off), as a short message.
+    fn guest_refusal(&self) -> Option<&'static str> {
+        None
+    }
+    /// The platform session for a friend. The agent filters it by `gate`; the platform also
+    /// hands `gate` to its stream and UDP input paths.
+    fn guest_session(&self, _gate: &crate::guest_policy::Gate, _guest: &str, _out: Outbox) -> Option<Box<dyn Session>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +155,8 @@ pub enum Event {
     Paired { device: DeviceId },
     Connected { device: DeviceId },
     Disconnected { device: DeviceId },
+    GuestConnected { guest: String, handle: String },
+    GuestDisconnected { guest: String },
 }
 
 pub(crate) enum Out {
@@ -88,26 +170,60 @@ pub(crate) struct Ctx {
     pub handlers: Arc<dyn Handlers>,
     pub idle: Duration,
     pub sessions: Mutex<HashMap<u64, (DeviceId, mpsc::UnboundedSender<Out>)>>,
+    /// Sessions the device actually uses. Another computer of the owner keeps a session open
+    /// for card previews; that alone is not "connected".
+    pub(crate) in_use: Mutex<std::collections::HashSet<u64>>,
     pub events: broadcast::Sender<Event>,
     next_id: AtomicU64,
     /// The rendezvous socket's outbox while it's connected.
     relay: Mutex<Option<mpsc::Sender<tokio_tungstenite::tungstenite::Message>>>,
+    pub guest: guest::GuestState,
 }
 
 impl Ctx {
     pub fn register(&self, dev: &DeviceId, tx: mpsc::UnboundedSender<Out>) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.sessions.lock().unwrap().insert(id, (dev.clone(), tx));
-        let _ = self.events.send(Event::Connected {
-            device: dev.clone(),
-        });
         id
     }
 
+    /// The first message that is more than background upkeep makes the session count as connected.
+    /// Preview pictures, network checks, the controller type and the clipboard subscription come
+    /// from apps that only show this computer in their list (Android sends the controller type on
+    /// every connection), so they never make anyone "connected".
+    pub fn used(&self, id: u64, m: &ClientMsg) {
+        if is_background(m) || !self.in_use.lock().unwrap().insert(id) {
+            return;
+        }
+        if let Some((dev, _)) = self.sessions.lock().unwrap().get(&id) {
+            let _ = self.events.send(Event::Connected { device: dev.clone() });
+        }
+    }
+
     pub fn unregister(&self, id: u64) {
-        if let Some((dev, _)) = self.sessions.lock().unwrap().remove(&id) {
+        let was_used = self.in_use.lock().unwrap().remove(&id);
+        if let Some((dev, _)) = self.sessions.lock().unwrap().remove(&id).filter(|_| was_used) {
             let _ = self.events.send(Event::Disconnected { device: dev });
         }
+    }
+}
+
+/// Messages an app sends without anyone using this computer.
+fn is_background(m: &ClientMsg) -> bool {
+    matches!(m, ClientMsg::ThumbSub { .. } | ClientMsg::Net | ClientMsg::PadKind { .. } | ClientMsg::ClipSub { .. })
+}
+
+#[cfg(test)]
+mod connected_tests {
+    use super::*;
+
+    #[test]
+    fn previews_and_settings_never_count_as_connected() {
+        for m in [ClientMsg::ThumbSub { on: true }, ClientMsg::Net, ClientMsg::PadKind { kind: crate::pad::PadKind::Ds4 }, ClientMsg::ClipSub { on: true }] {
+            assert!(is_background(&m), "{m:?}");
+        }
+        assert!(!is_background(&ClientMsg::Key { vk: 0x41, down: true }));
+        assert!(!is_background(&ClientMsg::MediaSub { on: true }));
     }
 }
 
@@ -128,6 +244,25 @@ impl AgentHandle {
         for (dev, tx) in self.ctx.sessions.lock().unwrap().values() {
             if dev == device {
                 let _ = tx.send(Out::Close("revoked"));
+            }
+        }
+    }
+
+    /// Account ids of friends with a running session.
+    pub fn guests(&self) -> Vec<String> {
+        self.ctx.guest.ids()
+    }
+
+    /// Ends a friend's session now.
+    pub fn disconnect_guest(&self, guest: &str) {
+        self.ctx.guest.close_one(guest, "owner");
+    }
+
+    /// Ends the sessions of one of the owner's devices now. It stays paired.
+    pub fn disconnect(&self, device: &str) {
+        for (dev, tx) in self.ctx.sessions.lock().unwrap().values() {
+            if dev == device {
+                let _ = tx.send(Out::Close("disconnected"));
             }
         }
     }
@@ -162,13 +297,19 @@ impl AgentHandle {
     }
 
     /// Device ids with an open session (one entry per session).
+    /// Every open owner session, previews included.
+    pub fn registered(&self) -> Vec<DeviceId> {
+        self.ctx.sessions.lock().unwrap().values().map(|(d, _)| d.clone()).collect()
+    }
+
     pub fn connected(&self) -> Vec<DeviceId> {
         self.ctx
             .sessions
             .lock()
             .unwrap()
-            .values()
-            .map(|(d, _)| d.clone())
+            .iter()
+            .filter(|(id, _)| self.ctx.in_use.lock().unwrap().contains(id))
+            .map(|(_, (d, _))| d.clone())
             .collect()
     }
 }
@@ -204,9 +345,11 @@ impl Agent {
             handlers,
             idle,
             sessions: Mutex::default(),
+            in_use: Mutex::default(),
             events: broadcast::channel(32).0,
             next_id: AtomicU64::new(0),
             relay: Mutex::default(),
+            guest: Default::default(),
         });
         let c = ctx.clone();
         tokio::spawn(async move {
@@ -227,4 +370,25 @@ pub fn revoke_envelope(device: &str) -> tokio_tungstenite::tungstenite::Message 
     tokio_tungstenite::tungstenite::Message::text(
         serde_json::json!({"o":"revoke","dev":device}).to_string(),
     )
+}
+
+#[cfg(test)]
+mod outbox_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_outbox_delivers_messages_and_frames_in_order_and_reports_a_closed_peer() {
+        let (out, mut rx) = Outbox::pair();
+        assert!(rx.msg().is_none() && rx.bin().is_none());
+        assert!(out.send(ServerMsg::Pong));
+        assert!(out.send(ServerMsg::Ok { of: "x".into() }));
+        assert!(out.send_bin(vec![2, 1]).await);
+        assert_eq!(rx.msg(), Some(ServerMsg::Pong));
+        assert_eq!(rx.msg(), Some(ServerMsg::Ok { of: "x".into() }));
+        assert_eq!(rx.bin(), Some(vec![2, 1]));
+        assert!(!out.is_closed());
+        drop(rx);
+        assert!(out.is_closed());
+        assert!(!out.send(ServerMsg::Pong));
+    }
 }

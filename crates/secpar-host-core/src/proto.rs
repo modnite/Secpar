@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "t")]
 pub enum ClientMsg {
     #[serde(rename = "pair")]
-    /// `pin` was for v1 (Sunshine); still accepted, ignored.
+    /// `pin` was used by version 1 clients; still accepted, ignored.
     Pair {
         otp: String,
         device: String,
@@ -19,6 +19,9 @@ pub enum ClientMsg {
         token: String,
         device: String,
     },
+    /// A friend's first message: the signed grant from `POST /v1/requests/:id/claim`.
+    #[serde(rename = "guest")]
+    Guest { grant: String },
     #[serde(rename = "ping")]
     Ping,
     #[serde(rename = "mouse.move")]
@@ -49,6 +52,9 @@ pub enum ClientMsg {
     },
     #[serde(rename = "pad.off")]
     PadOff { id: u8 },
+    /// What this connection's controllers appear as; sent only to hosts offering `pad.<kind>`.
+    #[serde(rename = "pad.kind")]
+    PadKind { kind: crate::pad::PadKind },
     #[serde(rename = "media.sub")]
     MediaSub { on: bool },
     #[serde(rename = "media.cmd")]
@@ -96,10 +102,16 @@ pub enum ClientMsg {
         /// Windows device name of the display to stream; empty = the one set on the PC.
         #[serde(default, deserialize_with = "null_as_default")]
         display: String,
+        /// "444": the client can show 4:4:4 packed into a double-height 4:2:0 frame.
+        #[serde(default, deserialize_with = "null_as_default")]
+        chroma: String,
     },
     /// Switch the running stream to another display (an id from `stream.displays`).
     #[serde(rename = "stream.display")]
     StreamDisplay { id: String },
+    /// Resize the running stream (0×0 = the display's native size), without restarting it.
+    #[serde(rename = "stream.size")]
+    StreamSize { w: u32, h: u32 },
     #[serde(rename = "stream.stop")]
     StreamStop,
     #[serde(rename = "stream.cand")]
@@ -118,7 +130,7 @@ pub enum ClientMsg {
     },
     /// Download a file or folder from the PC: answered with `file.offer`s.
     #[serde(rename = "fs.get")]
-    FsGet { path: String },
+    FsGet { path: String, #[serde(default, skip_serializing_if = "Option::is_none")] batch: Option<u64> },
 }
 
 /// The phone may send `null` for optional fields; treat it like an absent field.
@@ -161,6 +173,7 @@ impl ClientMsg {
         match self {
             ClientMsg::Pair { .. } => "pair",
             ClientMsg::Hello { .. } => "hello",
+            ClientMsg::Guest { .. } => "guest",
             ClientMsg::Ping => "ping",
             ClientMsg::MouseMove { .. } => "mouse.move",
             ClientMsg::MouseButton { .. } => "mouse.button",
@@ -169,6 +182,7 @@ impl ClientMsg {
             ClientMsg::Text { .. } => "text",
             ClientMsg::Pad { .. } => "pad",
             ClientMsg::PadOff { .. } => "pad.off",
+            ClientMsg::PadKind { .. } => "pad.kind",
             ClientMsg::MediaSub { .. } => "media.sub",
             ClientMsg::MediaCmd { .. } => "media.cmd",
             ClientMsg::ClipSub { .. } => "clip.sub",
@@ -183,6 +197,7 @@ impl ClientMsg {
             ClientMsg::MousePos { .. } => "mouse.pos",
             ClientMsg::StreamStart { .. } => "stream.start",
             ClientMsg::StreamDisplay { .. } => "stream.display",
+            ClientMsg::StreamSize { .. } => "stream.size",
             ClientMsg::StreamStop => "stream.stop",
             ClientMsg::StreamCand { .. } => "stream.cand",
             ClientMsg::Unlock { .. } => "unlock",
@@ -243,7 +258,7 @@ pub enum ServerMsg {
     #[serde(rename = "file.error")]
     FileError { id: String, code: String },
     #[serde(rename = "file.offer")]
-    FileOffer { id: String, name: String, size: u64 },
+    FileOffer { id: String, name: String, size: u64, #[serde(default, skip_serializing_if = "Option::is_none")] batch: Option<u64> },
     #[serde(rename = "file.end")]
     FileEnd { id: String, sha256: String },
     #[serde(rename = "ok")]
@@ -252,6 +267,9 @@ pub enum ServerMsg {
     Status { streaming: bool, to: String },
     #[serde(rename = "stream.ready")]
     StreamReady {
+        /// "444" when frames carry 4:4:4 packed (twice `h` tall); absent for plain 4:2:0.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chroma: Option<String>,
         codec: String,
         w: u32,
         h: u32,
@@ -420,6 +438,7 @@ mod tests {
             }
         );
         assert_eq!(c(r#"{"t":"pad.off","id":0}"#), ClientMsg::PadOff { id: 0 });
+        assert_eq!(c(r#"{"t":"pad.kind","kind":"dualsense"}"#), ClientMsg::PadKind { kind: crate::pad::PadKind::DualSense });
         assert_eq!(
             c(r#"{"t":"media.sub","on":true}"#),
             ClientMsg::MediaSub { on: true }
@@ -489,6 +508,7 @@ mod tests {
     fn s(m: &ServerMsg) -> serde_json::Value {
         serde_json::to_value(m).unwrap()
     }
+
 
     #[test]
     fn server_examples_serialize() {
@@ -576,6 +596,7 @@ mod tests {
             s(&ServerMsg::FileOffer {
                 id: "u".into(),
                 name: "n".into(),
+                batch: None,
                 size: 1
             }),
             json!({"t":"file.offer","id":"u","name":"n","size":1})
@@ -656,7 +677,8 @@ mod tests {
                 max_kbps: 40000,
                 audio: true,
                 cands: vec![],
-                display: String::new()
+                display: String::new(),
+                chroma: String::new()
             }
         );
         assert_eq!(
@@ -671,7 +693,8 @@ mod tests {
                 max_kbps: 0,
                 audio: false,
                 cands: vec!["192.168.0.5:40000".into(), "198.51.100.2:6000".into()],
-                display: String::new()
+                display: String::new(),
+                chroma: String::new()
             }
         );
         assert_eq!(
@@ -689,6 +712,7 @@ mod tests {
             serde_json::json!({"t":"remote","url":"wss://w","dev":"d","ticket":"t"})
         );
         assert_eq!(c(r#"{"t":"stream.stop"}"#), ClientMsg::StreamStop);
+        assert_eq!(c(r#"{"t":"stream.size","w":1280,"h":720}"#), ClientMsg::StreamSize { w: 1280, h: 720 });
         assert_eq!(
             c(r#"{"t":"stream.display","id":"\\\\.\\DISPLAY2"}"#),
             ClientMsg::StreamDisplay {
@@ -717,6 +741,7 @@ mod tests {
         );
         assert_eq!(
             s(&ServerMsg::StreamReady {
+                chroma: None,
                 codec: "hevc".into(),
                 w: 1920,
                 h: 1080,

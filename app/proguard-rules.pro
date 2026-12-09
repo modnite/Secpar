@@ -10,3 +10,4 @@
 # Okio / OkHttp
 -dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
 -dontwarn okio.**
+-keepclasseswithmembernames class * { native <methods>; }

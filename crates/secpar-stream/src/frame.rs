@@ -15,6 +15,10 @@ pub struct FrameHeader {
     pub len: u32,
     pub capture_us: u64,
     pub keyframe: bool,
+    /// The encoder refreshes the picture gradually: a lost frame heals within half a second, so
+    /// the receiver keeps decoding instead of waiting for a key frame. Bit 1 of byte 12; older
+    /// receivers read only bit 0.
+    pub refresh: bool,
     pub codec: Codec,
 }
 
@@ -23,7 +27,7 @@ impl FrameHeader {
         let mut b = [0u8; 16];
         b[..4].copy_from_slice(&self.len.to_be_bytes());
         b[4..12].copy_from_slice(&self.capture_us.to_be_bytes());
-        b[12] = self.keyframe as u8;
+        b[12] = self.keyframe as u8 | (self.refresh as u8) << 1;
         b[13] = self.codec as u8;
         b
     }
@@ -36,6 +40,7 @@ impl FrameHeader {
             len: u32::from_be_bytes(b[..4].try_into().ok()?),
             capture_us: u64::from_be_bytes(b[4..12].try_into().ok()?),
             keyframe: b[12] & 1 == 1,
+            refresh: b[12] & 2 == 2,
             codec: match b[13] {
                 1 => Codec::H264,
                 2 => Codec::Hevc,

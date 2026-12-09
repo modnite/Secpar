@@ -18,6 +18,15 @@ pub struct App {
     pub account: Result<Arc<crate::host_account::Account>, String>,
     pub outgoing: files::Outgoing,
     pub net: Arc<Mutex<net::NetStatus>>,
+    /// Display names of friends with a running session, by account id.
+    pub friends: Arc<Mutex<std::collections::HashMap<String, String>>>,
+}
+
+impl App {
+    /// Removes a device: its control sessions end here.
+    pub fn revoke(&self, device: &str) {
+        self.agent.revoke(device);
+    }
 }
 
 pub fn run() {
@@ -33,7 +42,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&dir)?;
     let identity = tls::Identity::load_or_create(&dir)?;
     let store = Arc::new(Mutex::new(Store::open(&dir)?));
-    let host = Arc::new(crate::host::Host::new(store.clone()));
+    // Account-link failure must never interrupt existing owner connections.
+    let account = crate::host_account::open(&dir, &identity.fingerprint_hex);
+    let guests = account.as_ref().ok().map(|a| secpar_host_core::agent::GuestAdmission::new(a.clone()));
+    let net = Arc::new(Mutex::new(net::NetStatus::default()));
+    let host = Arc::new(crate::host::Host::new(store.clone(), guests, net.clone()));
     let (outgoing, net) = (host.outgoing.clone(), host.net.clone());
     if store.lock().unwrap().config().anywhere {
         let net = net.clone();
@@ -42,6 +55,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let agent = crate::agent::Agent::start(&identity, store.clone(), host, "0.0.0.0:48999".parse()?, Duration::from_secs(30)).await?;
     if let Some(url) = remote::url() {
         tokio::spawn(remote::rendezvous::run(agent.clone(), store.clone(), url.into()));
+        // Friends connect through Secpar's own relay.
+        if url != secpar_host_core::rendezvous::FRIENDS_URL {
+            tokio::spawn(remote::rendezvous::run(agent.clone(), store.clone(), secpar_host_core::rendezvous::FRIENDS_URL.into()));
+        }
     }
     let _mdns = mdns::Advert::start(store.lock().unwrap().pc_id(), &win::sys::pc_name());
     crate::log::line(&format!("server: up in session {}", win::session::current()));
@@ -51,20 +68,41 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     crate::notify::set_hook(Box::new(move |title, body| {
         let _ = tx.send(json!({"ev": "toast", "title": title, "body": body}));
     }));
-    let (mut events, tx) = (agent.events(), ui.clone());
+    let friends: Arc<Mutex<std::collections::HashMap<String, String>>> = Arc::default();
+    let (mut events, tx, names) = (agent.events(), ui.clone(), friends.clone());
     tokio::spawn(async move {
         while let Ok(e) = events.recv().await {
+            match &e {
+                Event::GuestConnected { guest, handle } => {
+                    let who = if handle.is_empty() { "A friend".to_string() } else { format!("@{handle}") };
+                    names.lock().unwrap().insert(guest.clone(), who.clone());
+                    crate::notify::show("Friend connected", &format!("{who} is using this PC. Open Secpar to disconnect them."));
+                }
+                Event::GuestDisconnected { guest } => {
+                    if let Some(who) = names.lock().unwrap().remove(guest) {
+                        crate::notify::show("Friend disconnected", &who);
+                    }
+                }
+                _ => {}
+            }
             let _ = tx.send(json!({"ev": if matches!(e, Event::Paired { .. }) { "paired" } else { "devices" }}));
         }
     });
     tokio::spawn(watch_lock(agent.clone(), ui.clone()));
     tokio::spawn(start_tray(store.clone()));
+    // The virtual display exists only while a device streams: remove one left behind.
+    tokio::task::spawn_blocking(crate::win::vdd::clear);
 
-    // Account-link failure must never interrupt existing owner connections.
-    let account = crate::host_account::open(&dir, &identity.fingerprint_hex);
     if let Ok(account) = &account { tokio::spawn(account.clone().run()); }
-    let app = Arc::new(App { store, agent, fp: identity.fingerprint_hex.clone(), identity, account, outgoing, net });
+    let app = Arc::new(App { store, agent, fp: identity.fingerprint_hex.clone(), identity, account, outgoing, net, friends });
     let weak = Arc::downgrade(&app);
+    if let Ok(account) = &app.account {
+        let weak = weak.clone();
+        tokio::spawn(account.clone().serve_pairings(move |owner, id| {
+            let app = weak.upgrade();
+            async move { match app { Some(app) => crate::commands::owner_pair_url(&app, &id, &owner), None => Err("Secpar is stopping".to_string()) } }
+        }));
+    }
     tokio::spawn(async move {
         let mut timer = tokio::time::interval(Duration::from_secs(3));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -72,15 +110,24 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             timer.tick().await;
             let Some(app) = weak.upgrade() else { break };
             let Ok(account) = &app.account else { continue };
-            let owner = account.state().await.owner;
+            let account_state = account.state().await;
+            let owner = account_state.owner;
+            let presence = {
+                let viewers = {
+                    let state = crate::commands::state(&app);
+                    let mine = account_state.owner_handle.clone();
+                    let mut names: Vec<String> = state.devices.into_iter().filter(|d| d.connected).map(|d| mine.clone().unwrap_or(d.name))
+                        .chain(state.friends.into_iter().map(|f| f.name)).collect();
+                    names.dedup();
+                    names
+                };
+                let store = app.store.lock().unwrap();
+                secpar_host_core::account::Presence::new(true, store.pc_id(), Some(secpar_host_core::rendezvous::FRIENDS_URL))
+                    .with_viewers(viewers)
+            };
+            account.set_presence(presence).await;
             let revoked = app.store.lock().unwrap().set_account_owner(owner.clone());
-            for device in revoked { app.agent.revoke(&device); }
-            if let Some(owner) = owner {
-                let _ = account.poll_pairings(|id| {
-                    let app = app.clone(); let owner = owner.clone();
-                    async move { crate::commands::owner_pair_url(&app,&id,&owner) }
-                }).await;
-            }
+            for device in revoked { app.revoke(&device); }
         }
     });
     let handler: ipc::Handler = Arc::new(move |cmd, args| Box::pin(crate::commands::dispatch(app.clone(), cmd, args)));
@@ -104,18 +151,36 @@ async fn watch_lock(agent: AgentHandle, ui: broadcast::Sender<Value>) {
     }
 }
 
-/// Starts the tray as the signed-in user once per sign-in (when "show in tray" is on).
+/// Keeps the tray running as the signed-in user while hosting runs and autostart is on. The tray
+/// holds `Local\SecparDesktop` while it runs (see desktop/src/instance.rs); when it is gone (closed by
+/// a crash, a killed process or an update) the tray starts again. Quitting from the tray stops the
+/// service too, so this never undoes a quit.
 async fn start_tray(store: Arc<Mutex<Store>>) {
-    let mut started = false;
+    let mut last_try: Option<std::time::Instant> = None;
     loop {
-        match win::session::user_token() {
-            None => started = false,
-            Some(t) if !started && store.lock().unwrap().config().autostart => {
-                started = win::session::spawn(*t, "--hidden", true).is_some();
+        if let Some(token) = win::session::user_token() {
+            let due = last_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+            if due && store.lock().unwrap().config().autostart && !tray_running() {
+                last_try = Some(std::time::Instant::now());
+                let _ = win::session::spawn(*token, "secpar-desktop.exe", "--hidden", true);
             }
-            Some(_) => {}
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+/// Whether the tray of the active session is running (its single-instance mutex exists).
+fn tray_running() -> bool {
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    // SAFETY: opens a named mutex by name only; the handle is closed at once.
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, windows::core::w!("Local\\SecparDesktop")) {
+            Ok(h) => {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 

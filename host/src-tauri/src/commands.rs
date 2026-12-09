@@ -19,15 +19,33 @@ pub fn qr_payload(name: &str, ips: &[String], port: u16, fp: &str, otp: &str) ->
     )
 }
 
+/// The most addresses a pairing link carries. The client refuses a link with more.
+pub const MAX_ADDRESSES: usize = 16;
+
 /// LAN IPv4s, best first: private ranges, then adapters with a gateway. Loopback and link-local dropped.
+/// At most [`MAX_ADDRESSES`], each once.
 pub fn rank_ips(mut ips: Vec<(Ipv4Addr, bool)>) -> Vec<String> {
     ips.retain(|(ip, _)| !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified());
     ips.sort_by_key(|(ip, gw)| (!ip.is_private(), !gw));
-    ips.into_iter().map(|(ip, _)| ip.to_string()).collect()
+    let mut seen = std::collections::HashSet::new();
+    ips.into_iter().filter(|(ip, _)| seen.insert(*ip)).map(|(ip, _)| ip.to_string()).take(MAX_ADDRESSES).collect()
 }
 
-fn version(v: &str) -> Option<Vec<u64>> {
-    v.trim_start_matches('v').split('.').map(|p| p.parse().ok()).collect()
+/// `4.2.0-r9` is revision 9 of 4.2.0: after 4.2.0 and every earlier revision, before 4.2.1. Read as
+/// plain dotted numbers it did not parse, so the service refused every revision as "not newer" and
+/// the app fell back to the interactive installer, which a remote user cannot get through.
+fn version(v: &str) -> Option<(Vec<u64>, u64)> {
+    let v = v.trim_start_matches('v');
+    let (base, revision) = match v.split_once("-r") {
+        Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (base, n.parse().ok()?),
+        _ => (v, 0),
+    };
+    let mut parts: Vec<u64> = base.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    // 2.0 and 2.0.0 are the same release.
+    while parts.len() < 3 {
+        parts.push(0);
+    }
+    Some((parts, revision))
 }
 
 pub fn is_newer(latest: &str, current: &str) -> bool {
@@ -35,20 +53,22 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 }
 
 #[derive(Serialize)]
-pub struct DeviceView {
-    id: String,
-    name: String,
-    connected: bool,
+pub(crate) struct DeviceView {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) connected: bool,
 }
 
 #[derive(Serialize)]
-pub struct StateView {
+pub(crate) struct StateView {
     name: String,
-    devices: Vec<DeviceView>,
+    pub(crate) devices: Vec<DeviceView>,
+    /// Friends with a running session. Never in `devices`: a friend is not a paired device.
+    pub(crate) friends: Vec<DeviceView>,
     locked: bool,
 }
 
-fn state(app: &App) -> StateView {
+pub(crate) fn state(app: &App) -> StateView {
     let connected = app.agent.connected();
     let devices = app
         .store
@@ -58,7 +78,14 @@ fn state(app: &App) -> StateView {
         .into_iter()
         .map(|d| DeviceView { connected: connected.contains(&d.id), id: d.id, name: d.name })
         .collect();
-    StateView { name: crate::win::sys::pc_name(), devices, locked: crate::win::desk::is_locked() }
+    let names = app.friends.lock().unwrap();
+    let friends = app
+        .agent
+        .guests()
+        .into_iter()
+        .map(|id| DeviceView { name: names.get(&id).cloned().unwrap_or_else(|| "A friend".into()), connected: true, id })
+        .collect();
+    StateView { name: crate::win::sys::pc_name(), devices, friends, locked: crate::win::desk::is_locked() }
 }
 
 /// A fresh pairing code: the QR (SVG) and the same one-time link as text, for "Copy pairing link".
@@ -118,17 +145,38 @@ fn pairing_relay_url(base: &str, pc: &str, dev: &str, ticket: &[u8], now: u64) -
 pub struct ConfigView {
     config: Config,
     displays: Vec<crate::engine::capture::Display>,
+    pad: PadView,
+    encoders: Vec<crate::engine::encode::Choice>,
+    /// This installation carries the virtual display driver.
+    vdd: bool,
+}
+
+#[derive(Serialize)]
+struct PadView {
+    ok: bool,
+    text: &'static str,
 }
 
 fn get_config(app: &App) -> ConfigView {
     let store = app.store.lock().unwrap();
     let mut config = store.config().clone();
     config.files_dir = store.files_dir().to_string_lossy().into_owned();
-    ConfigView { config, displays: crate::engine::capture::displays() }
+    let (ok, text) = crate::pad::status();
+    let encoders=crate::engine::encode::choices(&config.display);
+    ConfigView { config, encoders, displays: crate::engine::capture::displays(), pad: PadView { ok, text }, vdd: crate::win::vdd::available() }
 }
 
 async fn set_config(app: &App, config: Config) -> Result<(), String> {
+    config.encoder.validate()?;
     let old = app.store.lock().unwrap().config().clone();
+    let size = crate::win::vdd::parse_size(&config.virtual_size);
+    if old.virtual_display && !config.virtual_display {
+        // Off: gone now. On: added when the next stream starts.
+        tokio::task::spawn_blocking(|| crate::win::vdd::apply(false, (0, 0))).await.map_err(|e| e.to_string())??;
+    } else if config.virtual_display && old.virtual_size != config.virtual_size {
+        // A new size: a display in use now is set to it (the driver restarts with its new settings).
+        tokio::task::spawn_blocking(move || crate::win::vdd::resize_if_held(size)).await.map_err(|e| e.to_string())??;
+    }
     app.store.lock().unwrap().set_config(config.clone()).map_err(|e| e.to_string())?;
     if old.anywhere != config.anywhere {
         let st = crate::net::apply_now(config.anywhere).await;
@@ -198,18 +246,32 @@ pub async fn dispatch(app: Arc<App>, cmd: String, args: Value) -> Result<Value, 
         "host_account_install" => {
             let state = app.account.as_ref().map_err(Clone::clone)?.install(arg(&args, "registration")?).await?;
             let revoked = app.store.lock().unwrap().set_account_owner(state.owner.clone());
-            for device in revoked { app.agent.revoke(&device); }
+            for device in revoked { app.revoke(&device); }
             to_value(state)
         }
         "host_account_unlink" => {
             let state = app.account.as_ref().map_err(Clone::clone)?.unlink().await?;
             let revoked = app.store.lock().unwrap().set_account_owner(None);
-            for device in revoked { app.agent.revoke(&device); }
+            for device in revoked { app.revoke(&device); }
             to_value(state)
         }
         "new_qr" => to_value(new_qr(&app)),
         "revoke" => {
-            app.agent.revoke(&arg::<String>(&args, "id")?);
+            app.revoke(&arg::<String>(&args, "id")?);
+            Ok(Value::Null)
+        }
+        "host_friends" => to_value(app.account.as_ref().map_err(Clone::clone)?.friend_rows().await?),
+        "host_friend_set" => {
+            let id: String = arg(&args, "id")?;
+            let flag = |key: &str| args.get(key).and_then(Value::as_bool);
+            let connect = args.get("connect").and_then(Value::as_str).map(String::from);
+            to_value(app.account.as_ref().map_err(Clone::clone)?.set_friend(&id, flag("keyboard"), flag("mouse"), connect.as_deref()).await?)
+        }
+        "disconnect_friend" => {
+            // A friend's account id or one of the owner's devices.
+            let id = arg::<String>(&args, "id")?;
+            app.agent.disconnect_guest(&id);
+            app.agent.disconnect(&id);
             Ok(Value::Null)
         }
         "rename" => {
@@ -241,7 +303,32 @@ pub async fn dispatch(app: Arc<App>, cmd: String, args: Value) -> Result<Value, 
             to_value(offer_to(&app, device.as_deref(), std::path::Path::new(&path))?)
         }
         "get_net" => to_value(NetView { status: app.net.lock().unwrap().clone(), lan: rank_ips(crate::win::sys::adapters().0) }),
+        // The window's Quit and Restart: the service ends this server with it. Done by a helper that
+        // outlives it, a second later so this reply gets out first.
+        "service_stop" => {
+            crate::service::stop_later(false);
+            Ok(Value::Null)
+        }
+        "service_restart" => {
+            crate::service::stop_later(true);
+            Ok(Value::Null)
+        }
         "check_update" => to_value(check_update().await?),
+        // The window's silent update: this server runs as SYSTEM, so it installs without a prompt.
+        // Settings, General, Save logs: the window cannot read the service's folder itself.
+        "host_log" => {
+            let dir = crate::data_dir();
+            let read = |name: &str| std::fs::read(dir.join(name)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            let text = format!("{}{}", read("host.old.log"), read("host.log"));
+            // The newest part only: the window refuses replies over 512 KB, and escaping adds to it.
+            const KEEP: usize = 360 * 1024;
+            let mut start = text.len().saturating_sub(KEEP);
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            to_value(&text[start..])
+        }
+        "install_update" => to_value(crate::update::install_tag(&crate::data_dir(), &arg::<String>(&args, "tag")?).await?),
         _ => Err(format!("unknown command {cmd}")),
     }
 }
@@ -333,6 +420,17 @@ mod tests {
     }
 
     #[test]
+    fn a_link_never_carries_more_than_the_client_accepts() {
+        let mut ips: Vec<(Ipv4Addr, bool)> = (1..=30).map(|n| (Ipv4Addr::new(172, 20, n, 1), false)).collect();
+        ips.push((Ipv4Addr::new(192, 168, 0, 126), true));
+        ips.push((Ipv4Addr::new(192, 168, 0, 126), true));
+        let listed = rank_ips(ips);
+        assert_eq!(listed.len(), MAX_ADDRESSES);
+        assert_eq!(listed[0], "192.168.0.126");
+        assert_eq!(listed.iter().filter(|a| *a == "192.168.0.126").count(), 1);
+    }
+
+    #[test]
     fn newer_version_comparison() {
         assert!(is_newer("v1.0.1", "1.0.0"));
         assert!(is_newer("1.1.0", "1.0.9"));
@@ -340,5 +438,12 @@ mod tests {
         assert!(!is_newer("v1.0.0", "1.0.0"));
         assert!(!is_newer("0.9.0", "1.0.0"));
         assert!(!is_newer("garbage", "1.0.0"));
+        assert!(is_newer("v4.2.0-r9", "4.2.0-r8"));
+        assert!(is_newer("v4.2.0-r10", "4.2.0-r9"));
+        assert!(is_newer("v4.2.0-r1", "4.2.0"));
+        assert!(is_newer("v4.2.1", "4.2.0-r9"));
+        assert!(!is_newer("v4.2.0-r8", "4.2.0-r9"));
+        assert!(!is_newer("v4.2.0", "4.2.0-r1"));
+        assert!(!is_newer("v4.2.0-rc", "4.2.0"));
     }
 }
