@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix="secpar-package-") as temporary:
             "CFBundleExecutable": "SecparDesktop", "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": version, "CFBundleVersion": build_version,
             "CFBundleIconFile": icon_name, "NSHighResolutionCapable": True,
-            "LSMinimumSystemVersion": "13.0",
+            "LSMinimumSystemVersion": "10.15",
             "LSApplicationCategoryType": "public.app-category.productivity",
         }
         with (app / "Info.plist").open("wb") as file:

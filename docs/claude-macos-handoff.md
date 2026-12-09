@@ -67,3 +67,10 @@ Run the Mac workflow, fix compile errors, then manually test: permission prompts
 - Branch `claude/macos-host-update` merges current `main` (4.2.0-r62) into this work. Two fields main added since are filled in `media.rs`: `FrameHeader.refresh` (false; VideoToolbox makes key frames) and `StreamReady.chroma` (none; plain 4:2:0). The macOS crate's 17 tests pass on Windows again.
 - `.github/workflows/macos.yml` builds, tests and packages the desktop app natively on both `macos-15` (Apple Silicon) and `macos-15-intel` (Intel), on pull requests and on demand. It uploads `Secpar-Desktop-development-macOS-arm64` and `-x64`. The app needs macOS 13 or later.
 - To try hosting on a Mac, start the app with `SECPAR_MACOS_HOST=1`, for example `SECPAR_MACOS_HOST=1 open Secpar.app`. Hosting stays off without it.
+
+## macOS 10.15 floor (2026-12-09)
+
+che's test Mac is a 2012 Mac mini on Catalina, so the app now targets macOS 10.15.
+- The Swift `screencapturekit` crate is gone: it built a Swift bridge for macOS 12.3 that also pulled Swift concurrency, which 10.15 lacks. `native_media.rs` now drives ScreenCaptureKit through `objc2-screen-capture-kit`, and `desktop/build.rs` links ScreenCaptureKit weakly. `macos.yml` fails if the binary's minimum isn't 10.15 or if ScreenCaptureKit isn't a weak load.
+- On macOS 12.3 and newer, capture uses ScreenCaptureKit as before. From 10.15 to 12.2 it uses CGDisplayStream (IOSurface frames wrapped as pixel buffers for VideoToolbox). System sound needs macOS 13; below that the stream has no sound.
+- Not verified: none of this has run on a Mac. CI only proves it compiles and links.
