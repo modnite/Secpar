@@ -727,8 +727,9 @@ impl App {
                 } else {
                     Err("Pair a computer first".into())
                 };
+                let mut rx = rx;
                 let result = match connection {
-                    Ok(c) => session::run(c, options, rx, ev_tx.clone()).await,
+                    Ok(c) => stay_connected(c, options, &mut rx, ev_tx.clone()).await,
                     Err(e) => Err(e),
                 };
                 let _ = ev_tx
@@ -1905,5 +1906,48 @@ mod video_tests {
         for (expected, actual) in [40i16, 200, 20].into_iter().zip(decoded[..3].iter()) {
             assert!((expected - *actual as i16).abs() < 16);
         }
+    }
+}
+
+/// Runs a stream and, when the host goes away (restarted for an update, its network blinked),
+/// connects again by itself and carries on, so the viewer does not have to press Retry.
+/// Gives up after a minute without the host, or at once when the host refused or ended it.
+pub(crate) async fn stay_connected(
+    first: secpar_client::control::Connected,
+    options: session::Options,
+    commands: &mut tokio::sync::mpsc::Receiver<session::Command>,
+    events: tokio::sync::mpsc::Sender<Event>,
+) -> Result<(), String> {
+    let mut conn = first;
+    loop {
+        let computer = conn.computer.clone();
+        let started = std::time::Instant::now();
+        let ended = session::run_with(conn, options.clone(), commands, events.clone()).await;
+        let error = match ended {
+            Err(e) if session::host_went_away(&e) && started.elapsed() > std::time::Duration::from_secs(5) => e,
+            other => return other,
+        };
+        secpar_client::connlog::note("reconnect", "client", &format!("host went away: {error}"), 0);
+        let gave_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        // The same system banner as alerts and "Logs sent" (the owner's choice, 2026-12-10).
+        tokio::task::spawn_blocking(|| notice("Secpar", "The host restarted. Reconnecting…"));
+        conn = loop {
+            let _ = events.send(Event::Status("Host restarted. Reconnecting…".into())).await;
+            if commands.is_closed() { return Ok(()); }
+            match secpar_client::control::Connected::reconnect(computer.clone(), &device_name()).await {
+                Ok(c) => break c,
+                // A host that says this device is no longer paired has ended it on purpose.
+                Err(e) if std::time::Instant::now() >= gave_up || session::refused(&e) => return Err(e),
+                Err(_) => {
+                    // A Stop pressed while waiting ends it here.
+                    tokio::select! {
+                        c = commands.recv() => if matches!(c, None | Some(session::Command::Stop)) { return Ok(()); },
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    }
+                }
+            }
+        };
+        secpar_client::connlog::note("reconnect", "client", "back", 0);
+        tokio::task::spawn_blocking(|| notice("Secpar", "Reconnected. The stream is back."));
     }
 }

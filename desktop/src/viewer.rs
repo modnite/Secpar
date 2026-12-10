@@ -7,7 +7,7 @@ use crate::{gpu, input, picture, video};
 use eframe::egui::{self, Color32, TextureOptions};
 use secpar_client::{
     control::{Computer, Connected},
-    session::{self, Command, Event, Options},
+    session::{Command, Event, Options},
 };
 use std::io::{Read, Write};
 use tokio::sync::mpsc;
@@ -94,7 +94,7 @@ impl View {
             let Ok(runtime) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else { return };
             runtime.block_on(async move {
                 let result = match Connected::reconnect(computer, &crate::device_name()).await {
-                    Ok(c) => session::run(c, options, rx, ev_tx.clone()).await,
+                    Ok(c) => { let mut rx = rx; crate::stay_connected(c, options, &mut rx, ev_tx.clone()).await }
                     Err(e) => Err(e),
                 };
                 let _ = ev_tx.send(Event::Ended(result.err().unwrap_or_else(|| "Disconnected".into()))).await;

@@ -483,3 +483,7 @@ See delivery-status.md for the system GPU sample and installer checks.
   host's conversion stalled for up to 430 ms and the T480 saw resends jump to about 15%, which was
   most of the day's Wi-Fi hiccups. The host's packet sender and control thread (NACKs, reports,
   key requests) now get the video thread's MMCSS "Games" scheduling and the 1 ms timer.
+- 4.2.0-r68 (2026-12-10, Windows and Linux clients): when the host goes away mid-stream (restarted
+  for an update, its network blinked), the client connects again by itself for up to a minute and
+  carries on, with a system banner while it does and when it is back. A refusal (device removed)
+  ends it at once. Android already resumed by itself (its control connection reconnects with backoff).
