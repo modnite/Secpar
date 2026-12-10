@@ -2,7 +2,7 @@
 //! assets/icons/lucide. Rasterized from SVG; tinted after DPI-aware downsampling.
 use eframe::egui::{self,Color32,Rect,TextureHandle,TextureOptions};
 #[derive(Clone,Copy,Debug)]
-pub enum Icon {Window,Windowed,Decoder,Display,Clipboard,Stats,Audio,Mute,Help,Exit,Back,Check,Chevron,ChevronDown,Keyboard,Mouse,Refresh,SignIn,Download,Upload,Folder,File,Close}
+pub enum Icon {Window,Windowed,Decoder,Display,Clipboard,Stats,Audio,Mute,Help,Exit,Back,Check,Chevron,ChevronDown,Keyboard,Mouse,Refresh,SignIn,Download,Upload,Folder,File,Close,Users,Search,Gamepad,ChevronUp,Rename,Delete,NewFolder,Move,Send}
 impl Icon {
     fn png(self)->&'static [u8] {match self {
         Self::Window=>include_bytes!("../../assets/icons/lucide/png/maximize.png"),
@@ -28,6 +28,15 @@ impl Icon {
         Self::File=>include_bytes!("../../assets/icons/lucide/png/file.png"),
         Self::Close=>include_bytes!("../../assets/icons/lucide/png/x.png"),
         Self::Mouse=>include_bytes!("../../assets/icons/lucide/png/mouse.png"),
+        Self::ChevronUp=>include_bytes!("../../assets/icons/lucide/png/chevron-up.png"),
+        Self::Users=>include_bytes!("../../assets/icons/lucide/png/users.png"),
+        Self::Search=>include_bytes!("../../assets/icons/lucide/png/search.png"),
+        Self::Gamepad=>include_bytes!("../../assets/icons/lucide/png/gamepad-2.png"),
+        Self::Rename=>include_bytes!("../../assets/icons/lucide/png/pencil.png"),
+        Self::Delete=>include_bytes!("../../assets/icons/lucide/png/trash-2.png"),
+        Self::NewFolder=>include_bytes!("../../assets/icons/lucide/png/folder-plus.png"),
+        Self::Move=>include_bytes!("../../assets/icons/lucide/png/folder-input.png"),
+        Self::Send=>include_bytes!("../../assets/icons/lucide/png/send.png"),
     }}
 }
 pub fn paint(ui:&egui::Ui,kind:Icon,rect:Rect,tint:Color32) {

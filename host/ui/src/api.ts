@@ -23,7 +23,7 @@ export interface Device { id: string; name: string; connected: boolean }
 export interface State { name: string; devices: Device[]; friends: Device[]; locked: boolean }
 export interface Config {
   autostart: boolean; display: string; max_quality: string;
-  allow_files: boolean; allow_clip: boolean; friends: boolean; anywhere: boolean; files_dir: string;
+  allow_files: boolean; allow_file_edits?: boolean; allow_clip: boolean; friends: boolean; anywhere: boolean; files_dir: string;
 }
 export interface Display { id: string; name: string; primary: boolean }
 export interface Update { current: string; latest: string; newer: boolean; preview: boolean; url: string }

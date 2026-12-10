@@ -209,9 +209,34 @@ pub fn row(ui: &mut egui::Ui, name: &str, status: &str, colour: Color32, preview
     response
 }
 
+/// A person in a list: a round initial, the name and a line under it.
+pub fn person(ui: &mut egui::Ui, name: &str, sub: &str, sub_colour: Color32, selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.), egui::Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect(rect, 8, Color32::from_rgb(28, 35, 47), egui::Stroke::new(1_f32, Color32::from_rgb(55, 66, 82)), egui::StrokeKind::Inside);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 8, design::SURFACE);
+    }
+    let centre = egui::pos2(rect.left() + 25., rect.center().y);
+    painter.circle_filled(centre, 15., Color32::from_rgb(31, 39, 51));
+    let initial: String = name.trim_start_matches('@').chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    painter.text(centre, egui::Align2::CENTER_CENTER, initial, egui::FontId::proportional(13.), design::TEXT);
+    let text_x = rect.left() + 50.;
+    let text_w = rect.right() - 10. - text_x;
+    let name_g = one_line(ui, name, 13., design::TEXT, text_w);
+    let sub_g = one_line(ui, sub, 12., sub_colour, text_w);
+    let top = rect.center().y - (name_g.size().y + sub_g.size().y + 1.) / 2.;
+    ui.painter().galley(egui::pos2(text_x, top), name_g.clone(), design::TEXT);
+    ui.painter().galley(egui::pos2(text_x, top + name_g.size().y + 1.), sub_g, sub_colour);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name));
+    if response.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    response
+}
+
 /// The chosen computer at full size: its screen with the name on it, then the stream quality
 /// (drawn by the caller), Connect and the other actions.
-pub fn pane(ui: &mut egui::Ui, mut card: Card, quality: &mut dyn FnMut(&mut egui::Ui)) -> Action {
+pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, quality: &mut dyn FnMut(&mut egui::Ui)) -> Action {
     let mut clicked = Action::default();
     let can_connect = card.connect == Some(true);
     let width = ui.available_width();
@@ -226,6 +251,13 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, quality: &mut dyn FnMut(&mut egui
             egui::Image::new(texture).uv(uv).corner_radius(12).paint_at(ui, rect);
         }
         None => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(rect.center() - egui::vec2(0., 20.), egui::vec2(40., 40.)), if can_connect { design::MUTED } else { design::LINE }),
+    }
+    if last {
+        // The computer streamed last, as on the pitch: a small label in the corner of its screen.
+        let label = one_line(ui, "JUMP BACK IN", 11., design::ACCENT, 200.);
+        let chip = egui::Rect::from_min_size(rect.min + egui::vec2(10., 10.), label.size() + egui::vec2(14., 6.));
+        ui.painter().rect_filled(chip, 4, Color32::from_rgba_unmultiplied(5, 7, 10, 230));
+        ui.painter().galley(chip.min + egui::vec2(7., 3.), label, design::ACCENT);
     }
     // The name sits on the picture, on a dark band, so the screen stays the largest thing here.
     let band = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 54.), rect.max);

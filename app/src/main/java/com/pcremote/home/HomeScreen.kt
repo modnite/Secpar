@@ -101,7 +101,7 @@ fun HomeScreen(
     val c = LocalMidnight.current
     var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
     Column(Modifier.fillMaxSize().background(c.bg).safeDrawingPadding()) {
-        Header(updateAvailable, a.updates, account, acts) { tab = HomeTab.COMPUTERS }
+        Header(updateAvailable, a.updates, account, acts)
         BrandLine()
         if (tab != HomeTab.SETTINGS) account.error?.let { ErrorBar(it, acts.dismissError) }
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter) {
@@ -128,16 +128,21 @@ private fun BrandLine() {
 }
 
 @Composable
-private fun Header(updateAvailable: Boolean, onUpdates: () -> Unit, account: AccountUi, acts: AccountActions, signIn: () -> Unit) {
+private fun Header(updateAvailable: Boolean, onUpdates: () -> Unit, account: AccountUi, acts: AccountActions) {
     val c = LocalMidnight.current
     Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         // The version lives in Settings, so the header carries only the wordmark and its actions.
         SecparWordmark(Modifier.width(112.dp).height(27.dp))
         Spacer(Modifier.weight(1f))
-        HeaderAction(R.drawable.lucide_refresh_cw, "Refresh", acts.refresh, account.user != null && !account.busy)
-        HeaderAction(if (account.user == null) R.drawable.lucide_circle_user else R.drawable.lucide_log_out,
-            if (account.user == null) "Sign in" else "Sign out", if (account.user == null) signIn else acts.signOut, !account.busy)
         HeaderAction(R.drawable.lucide_download, if (updateAvailable) "Update available" else "Check for updates", onUpdates, accent = updateAvailable)
+        // Signed in, the account is one round initial whose menu holds Refresh and Sign out. Signed out,
+        // the sign-in form is the Computers page, so the header needs nothing more.
+        account.user?.let { user ->
+            AvatarMenu(user.handle, "Account", listOf(
+                MenuItem(R.drawable.lucide_refresh_cw, "Refresh") { if (!account.busy) acts.refresh() },
+                MenuItem(R.drawable.lucide_log_out, "Sign out") { if (!account.busy) acts.signOut() },
+            ))
+        }
     }
 }
 
@@ -185,12 +190,31 @@ private fun ComputersPage(
     val c = LocalMidnight.current
     val rows = remember(cards, account.computers, account.friendComputers) { ComputerList.rows(cards, account.computers, account.friendComputers) }
     val landscape=LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    LazyVerticalGrid(columns = GridCells.Fixed(if (landscape) 2 else 1), modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageMargin, end = PageMargin, top = 8.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    // The chosen computer large at the top, with its full card; the others as small tiles under it.
+    // Tapping a tile makes it the chosen one, as the list does on the desktop.
+    var chosenKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val hero = rows.firstOrNull { it.key == chosenKey } ?: rows.firstOrNull()
+    val others = rows.filter { it.key != hero?.key }
+    LazyVerticalGrid(columns = GridCells.Fixed(if (landscape) 3 else 2), modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageMargin, end = PageMargin, top = 12.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         if (account.user == null) item("sign-in", span = { GridItemSpan(maxLineSpan) }) { com.pcremote.account.SignInForm(acts, account.busy) }
         // Computers come from the account: signed out, the sign-in form is the whole page.
         if (rows.isEmpty() && account.user != null) item("empty", span = { GridItemSpan(maxLineSpan) }) { EmptyState() }
-        items(rows, key = { it.key }) { row ->
+        if (hero != null) item(hero.key, span = { GridItemSpan(maxLineSpan) }) {
+            CompositionLocalProvider(LocalHero provides true) { FullCard(hero, cards, thumbs, implemented, a, account, acts) }
+        }
+        items(others, key = { it.key }) { row ->
+            MiniTile(row, thumbs, account) { chosenKey = row.key }
+        }
+    }
+}
+
+/** Whether a card is the chosen computer at the top of Computers: it gets the accent ring and a Connect pill. */
+private val LocalHero = compositionLocalOf { false }
+
+@Composable
+private fun FullCard(row: ComputerRow, cards: List<PcCardUi>, thumbs: Map<String, ImageBitmap>, implemented: Set<Mode>, a: HomeActions,
+    account: AccountUi, acts: AccountActions) {
             when (row) {
                 is ComputerRow.Saved -> SavedCard(row.card, thumbs[row.card.id], implemented, a, ComputerList.viewers(row.card, account.computers))
                 // The account may still call a computer online for 90 s after it went to sleep; Wake
@@ -200,9 +224,40 @@ private fun ComputersPage(
                         ?.takeIf { it.primary == PrimaryAction.WAKE }?.let { card -> { a.primary(card) } })
                 is ComputerRow.Friends -> FriendCard(row.computer, thumbs[row.computer.id], account, acts)
             }
+}
+
+/** A computer that is not the chosen one: its screen, a dot, its name and one line. Tapping chooses it. */
+@Composable
+private fun MiniTile(row: ComputerRow, thumbs: Map<String, ImageBitmap>, account: AccountUi, choose: () -> Unit) {
+    val c = LocalMidnight.current
+    val (id, name, line, status) = when (row) {
+        is ComputerRow.Saved -> Quad(row.card.id, row.card.name, ComputerList.platform(row.card.os.substringBefore(' ')), ComputerList.status(row.card))
+        is ComputerRow.FromAccount -> Quad(row.computer.id, row.computer.name, ComputerList.platform(row.computer.platform), ComputerList.status(row.computer))
+        is ComputerRow.Friends -> Quad(row.computer.id, row.computer.name, FriendsConnect.owner(row.computer.ownerHandle), ComputerStatus.ONLINE)
+    }
+    val online = status != ComputerStatus.OFFLINE
+    val label = name
+    Column(Modifier.fillMaxWidth().focusRing(MidnightShapes.card).clip(MidnightShapes.card).background(c.surface)
+        .border(1.dp, c.border, MidnightShapes.card)
+        .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label, onClick = choose)) {
+        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(c.bg), contentAlignment = Alignment.Center) {
+            val thumb = thumbs[id]?.takeIf { online }
+            if (thumb != null) Image(thumb, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            else Icon(painterResource(R.drawable.lucide_monitor), null, tint = if (online) c.textDim else c.border, modifier = Modifier.size(24.dp))
+        }
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                StatusDot(statusColor(status), 7.dp)
+                Spacer(Modifier.width(6.dp))
+                Text(name, color = if (online) c.text else c.textDim, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Text(listOf(statusText(status), line).filter { it.isNotEmpty() }.joinToString(" · "), color = c.textDim,
+                style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
+
+private data class Quad(val id: String, val name: String, val line: String, val status: ComputerStatus)
 
 @Composable
 private fun EmptyState() {
@@ -256,8 +311,9 @@ private fun CardFrame(content: @Composable ColumnScope.() -> Unit) {
     val c = LocalMidnight.current
     var selected by remember { mutableStateOf(false) }
     // A TV remote or keyboard on anything in the card: the whole card gets the accent border.
+    val hero = LocalHero.current
     Column(Modifier.fillMaxWidth().onFocusChanged { selected = it.hasFocus }.clip(MidnightShapes.card).background(c.surface)
-        .border(if (selected) 2.dp else 1.dp, if (selected) c.accent else c.border, MidnightShapes.card).padding(12.dp),
+        .border(if (selected || hero) 2.dp else 1.dp, if (selected || hero) c.accent else c.border, MidnightShapes.card).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
 }
 
@@ -285,6 +341,7 @@ private fun AccountCard(computer: OwnedComputer, thumb: ImageBitmap?, connecting
         if (computer.online && computer.viewers.isNotEmpty()) Text(computer.viewers.joinToString(", "), color = LocalMidnight.current.textDim,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (connecting == computer.id) GhostButton(stringResource(R.string.pcr_cancel), acts.cancelConnect)
+        else if (LocalHero.current) PrimaryButton(stringResource(R.string.pcr_connect), { acts.connect(computer) }, Modifier.fillMaxWidth(), enabled = ready && computer.online)
     }
 }
 
@@ -302,6 +359,8 @@ private fun FriendCard(computer: FriendComputer, thumb: ImageBitmap?, account: A
         CardTitle(computer.name, ComputerList.platform(computer.platform), ComputerStatus.ONLINE)
         Text(FriendsConnect.owner(computer.ownerHandle) + " · " + ComputerList.access(computer), color = c.textDim,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (progress == null && LocalHero.current) PrimaryButton(stringResource(R.string.pcr_connect),
+            { acts.connectFriend(computer, ComputerList.connectPermissions(computer), Mode.SCREEN) }, Modifier.fillMaxWidth(), enabled = ready)
         if (progress != null) {
             Text(FriendsConnect.phaseText(progress), color = c.textDim, style = MaterialTheme.typography.bodyMedium)
             GhostButton(FriendsConnect.CANCEL, acts.cancelFriendConnect)
@@ -348,6 +407,8 @@ private fun SavedCard(card: PcCardUi, thumb: ImageBitmap?, implemented: Set<Mode
         // Who is on it now, as the account last heard from the computer.
         if (viewers.isNotEmpty()) Text(viewers.joinToString(", "), color = LocalMidnight.current.textDim,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (LocalHero.current && (card.online || tapToWake)) PrimaryButton(stringResource(if (tapToWake) R.string.pcr_wake else R.string.pcr_connect),
+            { a.primary(card) }, Modifier.fillMaxWidth())
         if (card.online && (modes.isNotEmpty() || (card.locked && card.canUnlock))) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             modes.forEach { m -> GlyphTile(m.iconRes(), stringResource(m.label()), Modifier.weight(1f)) { a.open(card, m) } }
             if (card.locked && card.canUnlock) GlyphTile(R.drawable.lucide_fingerprint, stringResource(R.string.pcr_unlock), Modifier.weight(1f), onClick = unlock)

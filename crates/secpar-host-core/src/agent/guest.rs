@@ -251,6 +251,8 @@ pub fn verdict(m: &ClientMsg, gate: &Gate) -> Verdict {
         ThumbSub { .. } => need("view"),
         // Browsing this computer's files: only when the owner lets this friend.
         FsList { .. } | FsGet { .. } => if gate.has("browse") && gate.has("files") { Allow } else { Deny },
+        // Changing files on the host: owner devices only. No friend grant carries it yet.
+        FsMkdir { .. } | FsRename { .. } | FsMove { .. } | FsDelete { .. } => Deny,
         // Owner only, whatever the grant says.
         Pair { .. } | Hello { .. } | Guest { .. } | MediaSub { .. }
         | MediaCmd { .. } | Power { .. } | Net | Unlock { .. } => Deny,
@@ -271,6 +273,7 @@ pub fn out_allowed(m: &ServerMsg, gate: &Gate) -> bool {
         Paired { .. } | Media { .. }
         | Net { .. } | Remote { .. } | UnlockResult { .. } => false,
         FsList { .. } => gate.has("browse") && gate.has("files"),
+        FsDone { .. } => false,
     }
 }
 

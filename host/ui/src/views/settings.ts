@@ -83,6 +83,7 @@ export async function settings(): Promise<HTMLElement> {
       "div.group",
       {},
       toggle("Receive files", "", config.allow_files, (v) => save({ allow_files: v })),
+      ...(config.allow_files && config.allow_file_edits !== undefined ? [toggle("Change files", "Your own devices can make folders, rename, move and delete files here. Friends never can.", config.allow_file_edits === true, (v) => save({ allow_file_edits: v }))] : []),
       toggle("Share clipboard", "", config.allow_clip, (v) => save({ allow_clip: v })),
       toggle("Let friends connect", "", config.friends, async (v) => {
         await save({ friends: v });

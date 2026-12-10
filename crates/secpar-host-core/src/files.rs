@@ -164,9 +164,16 @@ impl Incoming {
     }
 
     pub fn begin(&mut self, id: &str, name: &str, size: u64) -> ServerMsg {
+        let base = self.dir.clone();
+        self.begin_in(&base, id, name, size)
+    }
+
+    /// Like [`begin`](Self::begin) but lands in `base`, a folder the caller has
+    /// already checked (see `fs_edit::target_dir`) instead of the downloads folder.
+    pub fn begin_in(&mut self, base: &Path, id: &str, name: &str, size: u64) -> ServerMsg {
         let Some(key) = parse_uuid(id) else { return Self::error(id, "denied") };
         let rel = safe_rel(name);
-        let dir = rel.parent().map_or(self.dir.clone(), |p| self.dir.join(p));
+        let dir = rel.parent().map_or(base.to_path_buf(), |p| base.join(p));
         let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
         if std::fs::create_dir_all(&dir).is_err() {
             return Self::error(id, "denied");
@@ -180,7 +187,7 @@ impl Incoming {
             let _ = file.set_len(0);
             len = 0;
         }
-        if self.hooks.free_space.and_then(|f| f(&self.dir)).is_some_and(|f| f < size - len) {
+        if self.hooks.free_space.and_then(|f| f(base)).is_some_and(|f| f < size - len) {
             return Self::error(id, "disk_full");
         }
         // Resuming: the final hash covers the whole file, so fold in what is already there.
@@ -457,6 +464,22 @@ mod tests {
         assert_eq!(done, ServerMsg::FileDone { id: ID.into(), path: path.to_string_lossy().into() });
         assert_eq!(std::fs::read(&path).unwrap(), data);
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no .part left");
+    }
+
+    #[test]
+    fn begin_in_lands_in_the_browsed_folder() {
+        let d = tmp("begin-in");
+        let other = tmp("begin-in-target");
+        std::fs::create_dir_all(&other).unwrap();
+        let data = b"into the folder".to_vec();
+        let mut rx = Incoming::new(d.clone());
+        assert_eq!(rx.begin_in(&other, ID, "../pic.png", data.len() as u64), ServerMsg::FileReady { id: ID.into(), offset: 0 });
+        let id = parse_uuid(ID).unwrap();
+        assert_eq!(rx.chunk(&chunk_frame(&id, 0, &data)), None);
+        let path = other.join("pic.png");
+        assert_eq!(rx.end(ID, &sha(&data)), ServerMsg::FileDone { id: ID.into(), path: path.to_string_lossy().into() });
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert!(!d.join("pic.png").exists());
     }
 
     #[test]
