@@ -167,6 +167,10 @@ struct State {
     fps:u32,
     decoded: u64,
 }
+/// Frames waiting to be decoded before the queue is given up for a key frame. A repaired frame
+/// releases the frames held behind it all at once; at 3 that burst alone wiped the queue and
+/// asked for a key frame: a freeze, a big key frame and a softer picture (a visible pulse).
+const BACKLOG: usize = 8;
 /// Frames kept while the decoder starts: about two seconds, the newest keyframe onward.
 const WARMING_LIMIT: usize = 120;
 impl State {
@@ -185,7 +189,7 @@ impl State {
             }
             if self.waiting_key {self.request_key = true; return;}
         }
-        if self.queue.len() >= 3 {
+        if self.queue.len() >= BACKLOG {
             self.queue.clear();
             self.waiting_key = true;
             self.generation += 1;
@@ -457,8 +461,9 @@ mod tests {
     #[test]
     fn overflow_discards_dependent_frames_and_waits_for_a_keyframe() {
         let mut state = State::default();
-        for id in 0..3 { state.submit(frame(id,id==0)); }
-        state.submit(frame(3,false));
+        let n = BACKLOG as u32;
+        for id in 0..n { state.submit(frame(id,id==0)); }
+        state.submit(frame(n,false));
         assert!(state.queue.is_empty());
         assert!(state.request_key);
         state.submit(frame(4,false));

@@ -239,12 +239,13 @@ class Receiver(
     }
 
     private fun report() {
+        var expected = 0
         if (maxSeq >= 0) {
-            val expected = maxSeq - periodStartSeq
+            expected = maxSeq - periodStartSeq
             lossPermille = if (expected <= 0) 0 else ((expected - periodReceived).coerceAtLeast(0) * 1000L / expected).toInt().coerceAtMost(1000)
             periodStartSeq = maxSeq; periodReceived = 0
         }
-        send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt(), queue.takeMs()))
+        send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt(), queue.takeMs(), expected))
     }
 
     private fun delivered(f: Frame) {
@@ -266,9 +267,10 @@ class Receiver(
 
     companion object {
         /** Bytes 12-13: frame queueing delay, ms ([QueueDelay]); hosts before 4.2.0-r22 ignore it. */
-        fun reportBytes(lastFrame: Int, lossPermille: Int, jitterMs: Int, decodeMs: Int, rttMs: Int, queueMs: Int = 0): ByteArray =
+        /** [packets]: how many packets the report covers, so the host judges loss by packets, not by sparse reports. */
+        fun reportBytes(lastFrame: Int, lossPermille: Int, jitterMs: Int, decodeMs: Int, rttMs: Int, queueMs: Int = 0, packets: Int = 0): ByteArray =
             ByteBuffer.allocate(16).putInt(lastFrame).putShort(lossPermille.toShort())
                 .putShort(jitterMs.coerceIn(0, 65535).toShort()).putShort(decodeMs.coerceIn(0, 65535).toShort())
-                .putShort(rttMs.coerceIn(0, 65535).toShort()).putShort(queueMs.coerceIn(0, 65535).toShort()).putShort(0).array()
+                .putShort(rttMs.coerceIn(0, 65535).toShort()).putShort(queueMs.coerceIn(0, 65535).toShort()).putShort(packets.coerceIn(0, 65535).toShort()).array()
     }
 }

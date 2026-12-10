@@ -133,6 +133,10 @@ struct Peer {
 }
 impl Peer {
     fn new(socket: UdpSocket) -> (Self, mpsc::Receiver<Packet>) {
+        // A key frame arrives as a burst of a few hundred kilobytes within milliseconds. The
+        // system's default receive buffer (64 KB on Windows) overflowed whenever the reader thread
+        // was descheduled, and that loss on this machine looked like loss on the link.
+        let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(4 << 20);
         let socket = Arc::new(socket);
         let turn = Arc::new(Mutex::new(None::<Arc<Turn>>));
         let live = Arc::new(AtomicBool::new(true));
@@ -456,6 +460,9 @@ pub async fn run(
     let mut session_id = None;
     let mut peer_t = 0u64;
     let start = Instant::now();
+    // NACKs, the frame gap wait and frame release run on this tick. Windows' default 15.6 ms
+    // timer turned the 5 ms tick into 16 ms steps and released frames in batches.
+    let _timer = FineTimer::new();
     let mut tick = tokio::time::interval(Duration::from_millis(5));
     let mut queue = crate::receiver::QueueDelay::new(start);
     let mut queue_route = None;
@@ -616,7 +623,7 @@ pub async fn run(
                     if queue_route!=peer.confirmed {queue_route=peer.confirmed;queue.reset(Instant::now());}
                     for (capture_us,arrived) in r.assembler.arrivals.drain(..){queue.add(capture_us,arrived);}
                     if probe_at.elapsed()>Duration::from_millis(if peer.confirmed.is_some(){500}else{200}){probe_at=Instant::now();let mut body=(start.elapsed().as_micros() as u64).to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());emit(r,&peer,Type::Probe,&body)?;}
-                    if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};let mut body=[0;16];body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());body[12..14].copy_from_slice(&queue.take_ms().to_be_bytes());emit(r,&peer,Type::Report,&body)?;report_base=high_seq.unwrap_or(0);received=0;}
+                    if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};let mut body=[0;16];body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());body[12..14].copy_from_slice(&queue.take_ms().to_be_bytes());body[14..16].copy_from_slice(&(expected.min(u16::MAX as u32) as u16).to_be_bytes());emit(r,&peer,Type::Report,&body)?;report_base=high_seq.unwrap_or(0);received=0;}
                     if (r.assembler.needs_keyframe() || r.assembler.recover || events.needs_keyframe()) && idr_at.elapsed()>Duration::from_millis(250){idr_at=Instant::now();log_keys+=1;
                         // Only a lost frame on a refreshing stream: [1], a refresh sweep heals it. Anything else needs a key frame.
                         let sweep=!(r.assembler.needs_keyframe()||events.needs_keyframe());
@@ -699,5 +706,31 @@ mod guest_tests {
         for end in [json!({"code":"guest_ended"}),json!({"code":"busy"}),json!({"code":"locked"}),json!({"code":"unsupported","of":"clip"}),json!({})] {
             assert!(soft_error(&end).is_none(),"{end} must end the session");
         }
+    }
+}
+
+/// 1 ms system timer resolution while a stream runs (Windows; elsewhere timers are already fine).
+struct FineTimer;
+impl FineTimer {
+    fn new() -> Self {
+        #[cfg(windows)]
+        // SAFETY: balanced with timeEndPeriod in Drop.
+        unsafe { winmm::timeBeginPeriod(1); }
+        FineTimer
+    }
+}
+impl Drop for FineTimer {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        // SAFETY: matches the timeBeginPeriod in new.
+        unsafe { winmm::timeEndPeriod(1); }
+    }
+}
+#[cfg(windows)]
+mod winmm {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        pub fn timeBeginPeriod(period: u32) -> u32;
+        pub fn timeEndPeriod(period: u32) -> u32;
     }
 }

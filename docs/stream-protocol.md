@@ -116,7 +116,8 @@ All integers are big-endian.
 | `jitterMs` | u16 | inter-arrival jitter |
 | `decodeMs` | u16 | average decode time |
 | `rttMs` | u16 | from PROBE echo |
-| reserved | u32 | 0 |
+| `queueMs` | u16 | frame queueing delay above the recent minimum (0: not measured) |
+| `packets` | u16 | packets the report period covers (0: not counted; older clients) |
 
 ### PROBE and connection setup
 - The phone sends PROBE every 200 ms from the socket it will receive on, until it gets the first VIDEO packet, then once a second as keepalive.
@@ -124,6 +125,7 @@ All integers are big-endian.
 - RTT is measured from the `echo` field.
 
 ### Adaptive bitrate (host)
+- Clients that send `packets` are judged by packets over the last second (10 reports), and only once that holds 200 packets: a still screen sends a few packets per report, and one lost packet there used to read as 10-50% loss and cut the rate (a visible pulse). With counts: loss below 2% climbs, 2-10% holds the rate and sets FEC to about twice the loss (5-50%), above 10% without queueing steps down ×0.85 (not below 6 Mbps), and loss with queueing cuts ×0.75. The rules below apply to clients that don't send counts.
 - Loss above 2% over 300 ms → FEC up to 25% (50% above 10% loss), and bitrate × 0.75 when above 6 Mbps or when RTT shows queueing. Below 6 Mbps without queueing, loss is treated as random (radio) loss and answered with FEC only.
 - Streams start at 12 Mbps (or `maxKbps` if lower).
 - Loss below 0.5% and stable RTT for 1 s → bitrate × 1.10, up to `maxKbps`.
