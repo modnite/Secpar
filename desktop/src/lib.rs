@@ -244,9 +244,9 @@ enum Footer { Connected, Paired }
 /// Settings sections, in order. Hosting only where this app can host.
 fn settings_sections() -> &'static [(icons::Icon, &'static str)] {
     if cfg!(any(windows, target_os = "linux")) {
-        &[(icons::Icon::Display, "Stream"), (icons::Icon::Decoder, "Hosting"), (icons::Icon::Users, "Account"), (icons::Icon::Stats, "About and logs")]
+        &[(icons::Icon::Display, "Stream"), (icons::Icon::Decoder, "Hosting"), (icons::Icon::Users, "General")]
     } else {
-        &[(icons::Icon::Display, "Stream"), (icons::Icon::Users, "Account"), (icons::Icon::Stats, "About and logs")]
+        &[(icons::Icon::Display, "Stream"), (icons::Icon::Users, "General")]
     }
 }
 const SECTION_HOST: usize = 1;
@@ -1579,7 +1579,7 @@ impl App {
                                         if ui.button("Refresh").clicked() { self.account.refresh(); }
                                         if ui.button("Account settings").clicked() {
                                             self.page = Page::Settings;
-                                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings-section"), section_index("Account")));
+                                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings-section"), section_index("General")));
                                         }
                                         if ui.button("Sign out").clicked() { self.account.sign_out(); }
                                     });
@@ -1816,8 +1816,10 @@ impl App {
                                 match sections[section].1 {
                                     "Stream" => { if this.client.ui(ui) { this.options=this.client.options(); this.client.save(); } }
                                     "Hosting" => this.hosting.inline_ui(ui, ctx, &mut this.account),
-                                    "Account" => this.account.account_ui(ui),
+                                    // Account, About and Logs on one page (owner's choice, 2026-12-10).
                                     _ => {
+                                        this.account.account_ui(ui);
+                                        ui.add_space(8.);
                                         this.updates.about_ui(ui);
                                         ui.add_space(8.);
                                         this.logs.ui(ui);
