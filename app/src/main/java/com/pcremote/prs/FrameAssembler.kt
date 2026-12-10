@@ -1,7 +1,54 @@
 package com.pcremote.prs
 
 /** A complete encoded video frame, ready for the decoder. */
-class Frame(val id: Int, val header: FrameHeader, val data: ByteArray, val receivedUs: Long, val firstUs: Long = receivedUs)
+class Frame(val id: Int, val header: FrameHeader, val data: ByteArray, val receivedUs: Long, val firstUs: Long = receivedUs) {
+    /** Decode it but keep the last picture on screen: a lost frame left its moving parts broken
+     *  and the refresh sweep that heals them hasn't finished yet. */
+    var conceal = false
+}
+
+/** Frames until the picture is whole again, from a recovery point SEI in this access unit (the
+ *  mark on the first frame of a gradual refresh sweep); null without one. Mirrors the desktop's
+ *  `secpar_stream::frame::recovery_frames`. */
+fun recoveryFrames(codec: Int, data: ByteArray): Int? {
+    var i = 0
+    while (i + 3 <= data.size) {
+        if (data[i].toInt() != 0 || data[i + 1].toInt() != 0 || data[i + 2].toInt() != 1) { i++; continue }
+        val start = i + 3
+        var end = start
+        while (end + 3 <= data.size && !(data[end].toInt() == 0 && data[end + 1].toInt() == 0 && data[end + 2].toInt() == 1)) end++
+        if (end + 3 > data.size) end = data.size
+        i = end
+        if (start >= end) continue
+        val b0 = data[start].toInt() and 0xff
+        var p = when {
+            codec == 1 && b0 and 0x1f == 6 -> start + 1
+            codec == 2 && (b0 shr 1) and 0x3f == 39 && end - start > 2 -> start + 2
+            else -> continue
+        }
+        while (p < end) {
+            var kind = 0; while (p < end) { val v = data[p++].toInt() and 0xff; kind += v; if (v != 0xff) break }
+            var size = 0; while (p < end) { val v = data[p++].toInt() and 0xff; size += v; if (v != 0xff) break }
+            if (p >= end) break
+            if (kind == 6) {
+                val count = expGolomb(data, p, minOf(end, p + size)) ?: return null
+                return if (codec == 2) (if (count % 2 == 1) (count + 1) / 2 else 0) else count
+            }
+            p += size
+            if (p >= end || (data[p].toInt() and 0xff) == 0x80) break
+        }
+    }
+    return null
+}
+
+private fun expGolomb(b: ByteArray, from: Int, to: Int): Int? {
+    fun bit(i: Int): Int? { val at = from + i / 8; return if (at < to) (b[at].toInt() shr (7 - i % 8)) and 1 else null }
+    var zeros = 0
+    while ((bit(zeros) ?: return null) == 0) { zeros++; if (zeros > 30) return null }
+    var v = 1L
+    for (k in 0 until zeros) v = (v shl 1) or (bit(zeros + 1 + k) ?: return null).toLong()
+    return (v - 1).toInt()
+}
 
 /**
  * Collects VIDEO/FEC shards into frames, in order. A frame FEC can't rebuild is asked for again
@@ -53,6 +100,15 @@ class FrameAssembler(
      *  by itself, so frames keep flowing and no keyframe is asked for. */
     private var refreshing = false
     private var lastIdrUs = Long.MIN_VALUE / 2
+    /** (newest frame lost, when) while frames after a loss on a refreshing stream are hidden. */
+    private var healingSinceUs: Long? = null
+    /** Until a sweep that began after the loss completes: asked for again every [HEAL_RETRY_US]. */
+    private var unhealedId: Int? = null
+    private var healAskedUs = 0L
+    private var healUntil: Int? = null
+    /** Frames that sent no packet at all, asked for whole: id to (first noticed, last asked, asks). */
+    private val gaps = HashMap<Int, LongArray>()
+    var concealed = 0; private set
 
     /** Round trip to the host, for when to ask again and when to give up. */
     var rttUs = 50_000L
@@ -98,6 +154,9 @@ class FrameAssembler(
         release(nowUs)
         nack(nowUs)
         if (needKey) idr(nowUs)
+        // The sweep request, or the sweep, can be lost in the same hiccup; on a still screen
+        // nothing else would ever repaint the broken area.
+        if (unhealedId != null && nowUs - healAskedUs >= HEAL_RETRY_US) { healAskedUs = nowUs; recover(nowUs) }
     }
 
     private fun nack(nowUs: Long) {
@@ -112,6 +171,22 @@ class FrameAssembler(
             f.nacks++; f.nackedUs = nowUs
             onNack(id, missing)
         }
+        // Frames between the last one handed out and the newest seen that sent nothing: a small
+        // frame is one or two packets, so a short Wi-Fi burst loses it whole. No fragments asks
+        // for all of it (hosts before 4.2.0-r65 ignore that).
+        if (started && seen) {
+            var id = lastDone + 1
+            repeat(8) {
+                if (newest - id <= 0) return@repeat
+                if (id !in pending && held.none { it.id == id }) {
+                    val g = gaps.getOrPut(id) { longArrayOf(nowUs, Long.MIN_VALUE, 0) }
+                    val due = if (g[2] == 0L) nowUs - g[0] >= NACK_WAIT_US else g[2] < 2 && nowUs - g[1] >= again
+                    if (due) { g[1] = nowUs; g[2]++; onNack(id, IntArray(0)) }
+                }
+                id++
+            }
+        }
+        gaps.keys.removeAll { it - lastDone <= 0 || it in pending }
     }
 
     /** Hands out complete frames that no older incomplete frame blocks, in order. */
@@ -127,7 +202,7 @@ class FrameAssembler(
             if (started && first.id - lastDone > 1) {
                 if (!needKey && !first.header.keyframe && nowUs - first.firstUs < GAP_WAIT_US) break
                 dropped += first.id - lastDone - 1
-                if (!refreshing) needKey = true else recover(nowUs)
+                if (!refreshing) needKey = true else lostOnRefresh(first.id - 1, nowUs)
             }
             held.removeAt(0)
             if (started && first.id - lastDone <= 0) continue // an older drop already moved past it
@@ -135,6 +210,16 @@ class FrameAssembler(
             if (needKey && !first.header.keyframe) { idr(nowUs); continue }
             needKey = false
             refreshing = first.header.refresh
+            if (first.header.keyframe) { healingSinceUs = null; unhealedId = null; healUntil = null }
+            unhealedId?.let { lost ->
+                // Any sweep that began after the lost frame makes the picture independent of it.
+                if (healUntil == null && first.id - lost > 0) healUntil = recoveryFrames(first.header.codec, first.data)?.let { first.id + it }
+                if (healUntil?.let { first.id - it >= 0 } == true) { healingSinceUs = null; unhealedId = null; healUntil = null }
+            }
+            healingSinceUs?.let { since ->
+                if (unhealedId == null || nowUs - since > HEAL_LIMIT_US) healingSinceUs = null
+                else { first.conceal = true; concealed++ }
+            }
             delivered++
             onFrame(first)
         }
@@ -143,7 +228,13 @@ class FrameAssembler(
     private fun giveUp(id: Int, nowUs: Long) {
         if (!started || id - lastDone > 0) { lastDone = id; started = true }
         dropped++
-        if (!refreshing) { needKey = true; idr(nowUs) } else recover(nowUs)
+        if (!refreshing) { needKey = true; idr(nowUs) } else lostOnRefresh(id, nowUs)
+    }
+
+    /** Frame [id] is gone on a refreshing stream: hide what it broke and ask for a sweep. */
+    private fun lostOnRefresh(id: Int, nowUs: Long) {
+        healingSinceUs = nowUs; unhealedId = id; healAskedUs = nowUs; healUntil = null
+        recover(nowUs)
     }
 
     /** Asks for a refresh sweep, at most once per [idrGapUs] like key frames. */
@@ -165,6 +256,10 @@ class FrameAssembler(
         const val GAP_WAIT_US = 30_000L
         /** Waiting for a frame's shards before asking again: reordering on Wi-Fi. */
         const val NACK_WAIT_US = 3_000L
-        const val MAX_NACKS = 2
+        /** Two asks left most of the wait unused on a fast LAN; a resend lost again cost the frame. */
+        const val MAX_NACKS = 4
+        /** The longest the last picture stays up while a sweep heals a loss. */
+        const val HEAL_LIMIT_US = 700_000L
+        const val HEAL_RETRY_US = 300_000L
     }
 }

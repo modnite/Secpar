@@ -171,10 +171,14 @@ class VideoDecoder(
                     continue
                 }
                 buf.put(f.data)
+                if (f.conceal) synchronized(hidden) { hidden.addLast(f.receivedUs); while (hidden.size > 64) hidden.removeFirst() }
                 c.queueInputBuffer(idx, 0, f.data.size, f.receivedUs, if (f.header.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
             } catch (e: IllegalStateException) { return fail("decoder input: ${e.message}") }
         }
     }
+
+    /** Presentation times of frames decoded but kept off screen. */
+    private val hidden = java.util.ArrayDeque<Long>()
 
     private val callback = object : MediaCodec.Callback() {
         override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
@@ -186,6 +190,8 @@ class VideoDecoder(
         override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
             if (dead) { runCatching { codec.releaseOutputBuffer(index, false) }; return }
             decodedTotal.incrementAndGet()
+            // Decoded to keep the decoder's pictures current, but not shown (see Frame.conceal).
+            if (synchronized(hidden) { hidden.remove(info.presentationTimeUs) }) { runCatching { codec.releaseOutputBuffer(index, false) }; return }
             pictures.offer(VideoOutputQueue.Picture(index, info.presentationTimeUs))?.let {
                 outputDrops.incrementAndGet()
                 runCatching { codec.releaseOutputBuffer(it.index, false) }

@@ -89,6 +89,41 @@ class FrameAssemblerTest {
         assertEquals(2, idrs); assertEquals(2, a.dropped)
     }
 
+    @Test fun framesBrokenByALossStayHiddenUntilTheSweepHeals() {
+        // A P-slice, or with sweep a recovery point SEI of 3 frames (ue(3) = 00100).
+        fun body(sweep: Boolean) = (if (sweep) byteArrayOf(0, 0, 1, 6, 6, 1, 0b0010_0000, 0x80.toByte()) else ByteArray(0)) + byteArrayOf(0, 0, 1, 0x41, 9, 9)
+        fun whole(id: Int, at: Long, sweep: Boolean = false) { packetize(id, id == 1, body(sweep), refresh = true).forEach { (h, d) -> a.onShard(h, d, at) }; a.tick(at + 31_000) }
+        whole(1, 0)
+        whole(3, 1_000) // frame 2 lost
+        whole(4, 40_000)
+        whole(5, 41_000, sweep = true)
+        whole(6, 42_000); whole(7, 43_000); whole(8, 44_000)
+        assertEquals(listOf(1 to true, 3 to false, 4 to false, 5 to false, 6 to false, 7 to false, 8 to true), frames.map { it.id to !it.conceal })
+        assertEquals(5, a.concealed)
+        assertEquals("one sweep asked for", 1, idrs)
+        a.tick(2_000_000); assertEquals("healed: no more asks", 1, idrs)
+        // Frame 9 lost and no sweep comes: asked again every 300 ms, shown again after 700 ms.
+        whole(10, 2_000_000)
+        a.tick(2_400_000); assertEquals(3, idrs)
+        whole(11, 2_800_000)
+        assertTrue(frames.last().id == 11 && !frames.last().conceal)
+    }
+
+    @Test fun aFrameThatSentNothingIsAskedForWhole() {
+        packetize(1, true, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 0) }
+        packetize(3, false, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 1_000) }
+        a.tick(5_000)
+        assertEquals(listOf(2 to emptyList<Int>()), nacks)
+        packetize(2, false, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 10_000) }
+        assertEquals(listOf(1, 2, 3), frames.map { it.id }); assertEquals(0, idrs)
+    }
+
+    @Test fun recoveryFrameCountsFromH264AndHevc() {
+        assertEquals(5, recoveryFrames(1, byteArrayOf(0, 0, 0, 1, 0x67, 1, 0, 0, 1, 6, 5, 2, 9, 9, 6, 1, 0b0011_0100, 0x80.toByte(), 0, 0, 1, 0x65, 0x88.toByte())))
+        assertEquals(null, recoveryFrames(1, byteArrayOf(0, 0, 1, 6, 5, 1, 7, 0x80.toByte(), 0, 0, 1, 0x41, 1)))
+        assertEquals(6, recoveryFrames(2, byteArrayOf(0, 0, 1, 0x4e, 1, 6, 1, 0b0001_1000, 0x80.toByte())))
+    }
+
     @Test fun laterFrameWaitsForResentShards() {
         packetize(1, true, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 0) }
         val f2 = packetize(2, false, ByteArray(3000))
@@ -220,7 +255,8 @@ class ReceiverTest {
         assertEquals(7, b.getInt(0))
         assertEquals((3 * 1000) / (pkts.size + 3), b.getShort(4).toInt())
         assertEquals(4, b.getShort(8).toInt())
-        assertEquals(0, b.getInt(12))
+        assertEquals("no queueing", 0, b.getShort(12).toInt())
+        assertEquals("packets the report covers", pkts.size + 3, b.getShort(14).toInt())
     }
 
     @Test fun measuresRttFromProbeEcho() {
