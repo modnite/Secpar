@@ -487,3 +487,8 @@ See delivery-status.md for the system GPU sample and installer checks.
   for an update, its network blinked), the client connects again by itself for up to a minute and
   carries on, with a system banner while it does and when it is back. A refusal (device removed)
   ends it at once. Android already resumed by itself (its control connection reconnects with backoff).
+- 4.2.0-r69 (2026-12-10, every platform: Windows, Linux, Android, macOS Intel and Apple Silicon), the
+  "Dankest release": the option H look on desktop and Android, the host process at high CPU priority
+  (two software-rendered emulators had starved NIGG10's capture for up to 425 ms), automatic reconnect
+  after a host restart, and every Wi-Fi hiccup fix since r63. The Mac client is built from main by
+  .github/workflows/macos.yml (bundle version 69); hosting on a Mac is still PR 4. Next is 4.2.1.
