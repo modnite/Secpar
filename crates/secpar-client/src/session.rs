@@ -414,9 +414,44 @@ fn pad_kind_message(kind:&str,caps:&[String])->Option<serde_json::Value> {
 /// Runs a paired control connection and its PRS stream until Stop, disconnect or UI closure.
 /// UI state is bounded/coalesced; a stalled UI cannot stop network keepalives.
 pub async fn run(
-    mut conn: Connected,
+    conn: Connected,
     options: Options,
     mut commands: mpsc::Receiver<Command>,
+    events: mpsc::Sender<Event>,
+) -> Result<(), String> {
+    run_with(conn, options, &mut commands, events).await
+}
+
+/// An ending a fresh connection may get past: the host went away (restarted for an update,
+/// its network blinked) rather than refused or ended the stream on purpose.
+pub fn host_went_away(error: &str) -> bool {
+    ["Host ended the stream", "Connection closed", "Stream packets stopped arriving"].iter().any(|e| error.starts_with(e))
+}
+
+/// The host answered and said no (the device was removed, pairing refused): not worth retrying.
+pub fn refused(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    ["not paired", "unauthorized", "refused", "revoked"].iter().any(|w| e.contains(w))
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    #[test]
+    fn a_host_restart_is_worth_reconnecting_but_a_refusal_is_not() {
+        assert!(super::host_went_away("Host ended the stream"));
+        assert!(super::host_went_away("Connection closed"));
+        assert!(super::host_went_away("Stream packets stopped arriving for 15 seconds"));
+        assert!(!super::host_went_away("Host did not negotiate H.264"));
+        assert!(super::refused("this device is not paired"));
+        assert!(!super::refused("Computer is offline"));
+    }
+}
+
+/// [`run`], keeping the command channel so a reconnect can carry on with it.
+pub async fn run_with(
+    mut conn: Connected,
+    options: Options,
+    commands: &mut mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
 ) -> Result<(), String> {
     let mut events=UiEvents::new(events);
