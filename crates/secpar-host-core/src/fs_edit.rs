@@ -254,15 +254,21 @@ mod tests {
 
     #[test]
     fn roots_relative_paths_and_protected_folders_are_off_limits() {
-        let protected = vec![PathBuf::from("/usr"), PathBuf::from("C:\\Windows")];
+        // Absolute means a drive letter on Windows.
+        let r = if cfg!(windows) { "C:" } else { "" };
+        let p = |x: &str| format!("{r}{x}");
+        let protected = vec![PathBuf::from(p("/usr")), PathBuf::from("C:\\Windows")];
         assert_eq!(editable("relative/x", &protected), Err(Refusal::Protected));
-        assert_eq!(editable("/home/a/../../usr/bin", &protected), Err(Refusal::Protected));
-        assert_eq!(editable("/", &protected), Err(Refusal::Protected));
-        assert_eq!(editable("/usr", &protected), Err(Refusal::Protected));
-        assert_eq!(editable("/usr/bin/ls", &protected), Err(Refusal::Protected));
-        assert!(editable("/usrlocal/x", &protected).is_ok());
-        assert_eq!(editable("/mnt/d/$Recycle.Bin/x", &protected), Err(Refusal::Protected));
-        assert!(editable("/home/a/notes.txt", &protected).is_ok());
+        assert_eq!(editable(&p("/home/a/../../usr/bin"), &protected), Err(Refusal::Protected));
+        assert_eq!(editable(&p("/"), &protected), Err(Refusal::Protected));
+        assert_eq!(editable(&p("/usr"), &protected), Err(Refusal::Protected));
+        assert_eq!(editable(&p("/usr/bin/ls"), &protected), Err(Refusal::Protected));
+        assert!(editable(&p("/usrlocal/x"), &protected).is_ok());
+        assert_eq!(editable(&p("/mnt/d/$Recycle.Bin/x"), &protected), Err(Refusal::Protected));
+        assert!(editable(&p("/home/a/notes.txt"), &protected).is_ok());
+        if cfg!(windows) {
+            assert_eq!(editable("c:\\windows\\system32", &protected), Err(Refusal::Protected), "case is ignored");
+        }
     }
 
     #[test]
