@@ -34,8 +34,19 @@ fn host_log() -> Result<String, String> {
     let value = rt.block_on(crate::local_host::call("host_log", serde_json::json!({})))?;
     Ok(value.as_str().unwrap_or_default().to_string())
 }
+/// The hosting log. macOS: the preview host keeps no log yet, so say whether hosting is on.
+#[cfg(target_os = "macos")]
+fn host_log() -> Result<String, String> {
+    Ok(if std::env::var_os("SECPAR_MACOS_HOST").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        "Hosting is on (SECPAR_MACOS_HOST=1). The macOS preview host does not keep a log yet.
+".into()
+    } else {
+        "Hosting is off on this Mac (SECPAR_MACOS_HOST is not set).
+".into()
+    })
+}
 /// The hosting log. Linux: hosting runs in this app and writes to the user journal.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn host_log() -> Result<String, String> {
     let out = std::process::Command::new("journalctl")
         .args(["--user", "--no-pager", "-o", "short-iso", "--since", "-2 days"])

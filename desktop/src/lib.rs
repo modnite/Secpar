@@ -67,6 +67,10 @@ use tokio::sync::mpsc;
 
 pub(crate) fn device_name() -> String {
     let name=std::env::var("COMPUTERNAME").or_else(|_|std::env::var("HOSTNAME")).ok();
+    // macOS sets neither variable and has no /etc/hostname; its Sharing name comes from scutil.
+    #[cfg(target_os = "macos")]
+    let name=name.or_else(||std::process::Command::new("/usr/sbin/scutil").args(["--get","ComputerName"]).output().ok()
+        .filter(|o|o.status.success()).and_then(|o|String::from_utf8(o.stdout).ok()));
     #[cfg(unix)]
     let name=name.or_else(||std::fs::read_to_string("/etc/hostname").ok());
     let name=name.unwrap_or_else(||"Secpar Desktop".into());
