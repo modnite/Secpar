@@ -131,8 +131,13 @@ impl Previews {
 /// Part of the picture that fills a 16:9 box without stretching it. Wider or taller pictures
 /// lose the same amount from both edges.
 pub fn cover_uv(width: usize, height: usize) -> egui::Rect {
+    cover_uv_for(width, height, WIDTH / HEIGHT)
+}
+
+/// The same for a box of any shape, given as width over height.
+pub fn cover_uv_for(width: usize, height: usize, frame: f32) -> egui::Rect {
     let (w, h) = (width.max(1) as f32, height.max(1) as f32);
-    let (picture, frame) = (w / h, WIDTH / HEIGHT);
+    let picture = w / h;
     let (kx, ky) = if picture > frame { (frame / picture, 1.) } else { (1., picture / frame) };
     egui::Rect::from_min_max(egui::pos2((1. - kx) / 2., (1. - ky) / 2.), egui::pos2((1. + kx) / 2., (1. + ky) / 2.))
 }

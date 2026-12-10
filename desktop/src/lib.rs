@@ -605,6 +605,9 @@ impl App {
                         open = if shown { None } else { Some(section) };
                     }
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(env!("CARGO_PKG_VERSION")).size(12.).color(design::MUTED));
+                });
             });
         });
         ui.ctx().data_mut(|d| match open { Some(section) => d.insert_temp(key, section), None => d.remove::<Footer>(key) });
@@ -1477,6 +1480,7 @@ impl App {
         }
         if self.command.is_none() || self.managed_stream {
             egui::TopBottomPanel::top("toolbar")
+                .show_separator_line(false)
                 .frame(
                     egui::Frame::new()
                         .fill(design::BG)
@@ -1485,7 +1489,14 @@ impl App {
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.image((self.brand.id(), egui::vec2(112., 27.)));
-                        ui.label(egui::RichText::new(env!("CARGO_PKG_VERSION")).size(11.).color(design::MUTED));
+                        if self.command.is_none() {
+                            // The main sections as pills beside the wordmark.
+                            ui.add_space(12.);
+                            let chosen = if matches!(self.page, Page::Settings | Page::Hosting | Page::ClientSettings) { 1 } else { 0 };
+                            if let Some(picked) = design::tabs(ui, &["Computers", "Settings"], chosen) {
+                                self.page = if picked == 0 { Page::Computers } else { Page::Settings };
+                            }
+                        }
                         if self.command.is_none() {
                             // Refresh, sign in or out, and updates, as on Android.
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1531,7 +1542,14 @@ impl App {
                     });
                 });
         }
-        if self.command.is_none() || self.managed_stream {
+        if self.command.is_none() {
+            egui::TopBottomPanel::top("brand-line")
+                .show_separator_line(false)
+                .exact_height(2.)
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| design::brand_line(ui));
+        }
+        if self.command.is_some() && self.managed_stream {
             egui::TopBottomPanel::top("navigation")
                 .frame(
                     egui::Frame::new()
@@ -1579,7 +1597,7 @@ impl App {
                 // A flat notice under the tabs: the message on the left, its actions on the right.
                 egui::TopBottomPanel::top("connection-error")
                     .show_separator_line(false)
-                    .frame(egui::Frame::new().fill(Color32::from_rgb(17, 21, 28)).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 4 }))
+                    .frame(egui::Frame::new().fill(design::BG).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 4 }))
                     .show(ctx,|ui|{
                     let frame=egui::Frame::new().fill(Color32::from_rgb(38, 24, 28)).stroke(egui::Stroke::new(1_f32,Color32::from_rgb(92, 46, 52)))
                         .corner_radius(7).inner_margin(egui::Margin { left: 14, right: 8, top: 8, bottom: 8 });
@@ -1616,7 +1634,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(17, 21, 28))
+                    .fill(design::BG)
                     .inner_margin(if self.command.is_none() {
                         egui::Margin::symmetric(20, 16)
                     } else {
@@ -1734,7 +1752,20 @@ impl App {
                             self.account.manual = self.computer.as_ref().filter(|_| self.computer_account.is_none()).map(|c| (c.id.clone(), c.name.clone()));
                             // Someone waiting for an answer comes first.
                             if !self.account.restoring { self.account.requests_ui(ui); }
-                            if let Some(id) = self.account.computers_ui(ui) {
+                            let client = &mut self.client;
+                            let options = &mut self.options;
+                            let mut quality = |ui: &mut egui::Ui| {
+                                // The common sizes one click away; the rest stay in Settings.
+                                const PRESETS: [(&str, (u32, u32)); 4] = [("720p", (1280, 720)), ("1080p", (1920, 1080)), ("1440p", (2560, 1440)), ("Native", (0, 0))];
+                                let chosen = PRESETS.iter().position(|(_, size)| *size == (options.width, options.height)).unwrap_or(usize::MAX);
+                                let labels: Vec<&str> = PRESETS.iter().map(|(label, _)| *label).collect();
+                                if let Some(picked) = design::segmented(ui, &labels, chosen) {
+                                    let (w, h) = PRESETS[picked].1;
+                                    options.width = w; options.height = h;
+                                    client.width = w; client.height = h; client.save();
+                                }
+                            };
+                            if let Some(id) = self.account.computers_ui(ui, &mut quality) {
                                 let name=self.account.computers.iter().find(|c|c.id==id).map(|c|c.name.clone()).unwrap_or_default();
                                 self.files.wait_for(&id, &name);
                                 self.account.connect_owned_for_files(id);
