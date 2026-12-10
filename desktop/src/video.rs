@@ -166,6 +166,14 @@ struct State {
     warming: bool,
     fps:u32,
     decoded: u64,
+    /// Decoded pictures dropped because two newer ones were waiting: decoded, never drawn.
+    replaced: u64,
+    /// Time spent in the decoder, for the connection log: total, calls, longest since last taken.
+    decode_us: u64,
+    decode_calls: u64,
+    decode_max_us: u64,
+    /// Frames thrown away unseen while waiting for a key frame.
+    discarded: u64,
 }
 /// Frames kept while the decoder starts: about two seconds, the newest keyframe onward.
 const WARMING_LIMIT: usize = 120;
@@ -186,11 +194,13 @@ impl State {
             if self.waiting_key {self.request_key = true; return;}
         }
         if self.queue.len() >= 3 {
+            self.discarded += self.queue.len() as u64;
             self.queue.clear();
             self.waiting_key = true;
             self.generation += 1;
         }
         if self.waiting_key && !frame.header.keyframe {
+            self.discarded += 1;
             self.request_key = true;
             return;
         }
@@ -208,6 +218,14 @@ pub struct Output {
     pub backend: Option<&'static str>,
     /// Pictures the decoder has finished since it started, drawn or not.
     pub decoded: u64,
+    /// Running totals since the decoder started: pictures replaced before drawing, frames
+    /// discarded while waiting for a key frame, decoder time and calls. The longest call is
+    /// since the previous output.
+    pub replaced: u64,
+    pub discarded: u64,
+    pub decode_us: u64,
+    pub decode_calls: u64,
+    pub decode_max_us: u64,
 }
 #[derive(Clone)]
 struct Submitter {state:Arc<(Mutex<State>,Condvar)>}
@@ -266,7 +284,7 @@ impl Worker {
                     let mut state=output.0.lock().unwrap();
                     if !state.stopped && state.generation==generation {
                         state.images.push_back(image);
-                        if state.images.len()>2 {state.images.pop_front();}
+                        if state.images.len()>2 {state.images.pop_front();state.replaced+=1;}
                         state.decoded+=1;
                         state.backend=Some("H.264 · VA-API");
                         secpar_stream::timing::mark(secpar_stream::timing::Stage::Decoded);
@@ -319,6 +337,11 @@ impl Worker {
                         decoder.decode(&frame.data,codec,frame.header.capture_us,rate,generation)
                     };
                     secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Decode,timing);
+                    {
+                        let us=began.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                        let mut state=lock.lock().unwrap();
+                        state.decode_us=state.decode_us.saturating_add(us);state.decode_calls+=1;state.decode_max_us=state.decode_max_us.max(us);
+                    }
                     if cfg!(windows) && decoder.is_hardware() && budget.exceeded(began.elapsed()) {
                         slow_fallback = true;
                         result = Err(DecodeError::Device);
@@ -364,6 +387,7 @@ impl Worker {
                         }
                         if error==DecodeError::Backpressure && decoder.is_hardware() {eprintln!("video_decoder recovery=keyframe reason={error:?} attempts={bad_run}");}
                         let mut state = lock.lock().unwrap();
+                        state.discarded += state.queue.len() as u64;
                         state.queue.clear();
                         state.waiting_key = true;
                         state.request_key = true;
@@ -372,7 +396,7 @@ impl Worker {
                 };
                 let mut state = lock.lock().unwrap();
                 if generation == state.generation && !state.stopped {
-                    if let Some(image) = image { #[cfg(windows)] let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>2 {state.images.pop_front();} state.decoded += 1;
+                    if let Some(image) = image { #[cfg(windows)] let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>2 {state.images.pop_front();state.replaced+=1;} state.decoded += 1;
                         #[cfg(not(windows))] let on_gpu=false;
                         state.backend=Some(if slow_fallback {"H.264 · software (hardware too slow)"} else if on_gpu {"H.264 · Hardware (D3D11, drawn from the GPU)"} else {decoder.label(codec)}); }
                 }
@@ -389,7 +413,9 @@ impl Worker {
         let request_key = state.request_key && state.key_requested.is_none_or(|at| at.elapsed() >= Duration::from_millis(250));
         if request_key { state.request_key = false; state.key_requested = Some(Instant::now()); }
         let image = state.images.pop_front();
-        Output { image, more: !state.images.is_empty(), request_key, error: state.error.take(), backend:state.backend.take(), decoded: state.decoded }
+        let decode_max_us = std::mem::take(&mut state.decode_max_us);
+        Output { image, more: !state.images.is_empty(), request_key, error: state.error.take(), backend:state.backend.take(), decoded: state.decoded,
+            replaced: state.replaced, discarded: state.discarded, decode_us: state.decode_us, decode_calls: state.decode_calls, decode_max_us }
     }
 }
 impl Drop for Worker {

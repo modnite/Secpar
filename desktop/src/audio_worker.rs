@@ -16,7 +16,7 @@ impl Route {
     pub fn output(&self,worker:Option<&Worker>){*self.0.lock().unwrap()=worker.map(|w|w.sender.clone());}
 }
 #[derive(Default)]
-struct State {details:String,failed:bool}
+struct State {details:String,summary:String,failed:bool}
 pub struct Worker {sender:Sender,state:Arc<Mutex<State>>,live:Arc<AtomicBool>}
 impl Worker {
     pub fn start()->Result<Self,String> {
@@ -26,7 +26,7 @@ impl Worker {
         let live=Arc::new(AtomicBool::new(true));let running=live.clone();
         std::thread::spawn(move||{
             let mut player=match Audio::new(){Ok(player)=>player,Err(error)=>{let _=started.send(Err(error));return;}};
-            status.lock().unwrap().details=player.details();
+            {let mut s=status.lock().unwrap();s.details=player.details();s.summary=player.summary();}
             if started.send(Ok(())).is_err(){return;}
             let mut report=Instant::now();
             while running.load(Ordering::Acquire) {
@@ -36,7 +36,7 @@ impl Worker {
                     Err(mpsc::RecvTimeoutError::Timeout)=>{},
                 }
                 if player.failed(){status.lock().unwrap().failed=true;break;}
-                if report.elapsed()>=Duration::from_millis(200){status.lock().unwrap().details=player.details();report=Instant::now();}
+                if report.elapsed()>=Duration::from_millis(200){let mut s=status.lock().unwrap();s.details=player.details();s.summary=player.summary();report=Instant::now();}
             }
             // Output and decoder are destroyed on the thread that created them.
         });
@@ -48,6 +48,7 @@ impl Worker {
     }
     pub fn failed(&self)->bool {self.state.lock().unwrap().failed}
     pub fn details(&self)->String {self.state.lock().unwrap().details.clone()}
+    pub fn summary(&self)->String {self.state.lock().unwrap().summary.clone()}
     pub fn packet(&self,packet:&[u8]){let _=self.sender.try_send((Instant::now(),packet.to_vec()));}
 }
 impl Drop for Worker {fn drop(&mut self){self.live.store(false,Ordering::Release);}}

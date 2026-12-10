@@ -316,6 +316,9 @@ struct App {
     /// Frames decoded and frames taken to draw in the current second, for the stats strip:
     /// (window start, decoded count at its start, drawn so far, last decoded fps, last drawn fps).
     frame_rates: (Instant, u64, u32, f32, f32),
+    /// The connection log's video line every 10 s: window start, drawn in it, longest decode in
+    /// it, and the decoder's running totals at its start (decoded, replaced, discarded, time, calls).
+    video_log: (Instant, u64, u64, [u64; 5]),
 
     stream_stats: Option<(Option<u16>,f32,f32)>,
     options: Options,
@@ -466,6 +469,7 @@ impl App {
             dimensions: [0, 0],
             stream_fps: 60,
             frame_rates: (Instant::now(), 0, 0, 0., 0.),
+            video_log: (Instant::now(), 0, 0, [0; 5]),
 
             stream_stats: None,
             options,
@@ -757,8 +761,9 @@ impl App {
         self.audio_error=None;
         self.audio_route.output(None);
         self.audio=if self.client.audio {match audio_worker::Worker::start() {
-            Ok(output)=>Some(output), Err(error)=>{self.audio_error=Some(error);None}
-        }} else {None};
+            Ok(output)=>{secpar_client::connlog::note("audio","audio",&format!("output open {}",output.summary()),0);Some(output)},
+            Err(error)=>{secpar_client::connlog::note("audio","audio",&format!("output failed: {error}"),0);self.audio_error=Some(error);None}
+        }} else {secpar_client::connlog::note("audio","audio","sound is off in settings",0);None};
         self.audio_route.output(self.audio.as_ref());
     }
     fn capture(&mut self, ctx: &egui::Context, on: bool) {
@@ -978,7 +983,7 @@ impl App {
                         if let Some(audio)=self.audio.as_mut(){audio.packet(&packet);}
                     }
                 }
-                Event::AudioUnavailable(error)=>self.notice=Some(format!("Host audio: {error}")),
+                Event::AudioUnavailable(error)=>{secpar_client::connlog::note("audio","audio",&format!("host: {error}"),0);self.notice=Some(format!("Host audio: {error}"))},
                 Event::ClipboardUnavailable(error)=>{self.clipboard=None;self.notice=Some(error);},
                 Event::Clipboard(text)=>{if let Some(bridge)=&self.clipboard {bridge.set(text);}},
                 Event::FullColour(on)=>self.full_colour=on,
@@ -1101,7 +1106,7 @@ impl App {
             decoder.set_frame_rate(self.stream_fps);
             let output = decoder.output();
             if let Some(backend)=output.backend {
-                if self.client.active_decoder.as_deref()!=Some(backend) {self.client.active_decoder=Some(backend.into());}
+                if self.client.active_decoder.as_deref()!=Some(backend) {self.client.active_decoder=Some(backend.into());secpar_client::connlog::note("video","video",&format!("decoder {backend}"),0);}
             }
             if let Some(error) = output.error {
                 self.status = error;
@@ -1111,7 +1116,25 @@ impl App {
             if output.more { ctx.request_repaint(); }
             // Decoded against drawn: frames lost between them were decoded but never reached the window.
             let (start, decoded_at, drawn, _, _) = self.frame_rates;
-            if output.image.is_some() { self.frame_rates.2 = drawn + 1; }
+            if output.image.is_some() { self.frame_rates.2 = drawn + 1; self.video_log.1 += 1; }
+            self.video_log.2 = self.video_log.2.max(output.decode_max_us);
+            let totals = [output.decoded, output.replaced, output.discarded, output.decode_us, output.decode_calls];
+            // A new decoder starts its totals again; start the window with it.
+            if totals.iter().zip(self.video_log.3).any(|(now, then)| *now < then) { self.video_log = (Instant::now(), 0, 0, [0; 5]); }
+            let secs = self.video_log.0.elapsed().as_secs_f32();
+            if secs >= 10. {
+                let d: Vec<u64> = totals.iter().zip(self.video_log.3).map(|(now, then)| now - then).collect();
+                // Log lines are short: decoded and drawn per second, pictures replaced before
+                // drawing, frames discarded waiting for a key frame, decode average/longest.
+                secpar_client::connlog::note("video", "video", &format!(
+                    "{:.0} decoded {:.0} drawn fps repl {} disc {} decode {:.1}/{:.1} ms",
+                    d[0] as f32 / secs, self.video_log.1 as f32 / secs, d[1], d[2],
+                    if d[4] > 0 { d[3] as f32 / d[4] as f32 / 1000. } else { 0. }, self.video_log.2 as f32 / 1000.), 0);
+                self.video_log = (Instant::now(), 0, 0, totals);
+                if let Some(audio) = &self.audio {
+                    secpar_client::connlog::note("audio", "audio", &format!("{}{}", if audio.failed() { "failed " } else { "" }, audio.summary()), 0);
+                }
+            }
             let span = start.elapsed().as_secs_f32();
             if span >= 0.5 {
                 let decoded = output.decoded.saturating_sub(decoded_at) as f32 / span;
