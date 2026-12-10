@@ -133,6 +133,17 @@ impl Audio {
         if self.pulse.as_ref().is_some_and(pulse::Output::failed) { return true; }
         self.failed.load(Ordering::Relaxed)
     }
+    /// The counts in a few words for the connection log, whose lines are short.
+    pub fn summary(&self) -> String {
+        #[cfg(target_os = "linux")]
+        if self.pulse.is_some() {
+            return format!("pulse rx {} err {}", self.received_packets, self.decode_errors);
+        }
+        let b = self.buffer.lock().unwrap();
+        let rate = self.output.rsplit(" · ").nth(1).unwrap_or("").replace(' ', "");
+        format!("{rate} rx {} err {} dec {} rend {} aud {} drop {} q {}", self.received_packets, self.decode_errors,
+            b.pushed_frames, b.rendered_frames, b.audible_frames, b.dropped_frames, b.pcm.len() / 2)
+    }
     /// Counts only; never includes captured audio, credentials, or remote addresses.
     pub fn details(&self) -> String {
         #[cfg(target_os = "linux")]

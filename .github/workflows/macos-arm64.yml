@@ -19,7 +19,9 @@ jobs:
     timeout-minutes: 25
     env:
       CARGO_TARGET_DIR: /tmp/secpar-target
-      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      MACOSX_DEPLOYMENT_TARGET: '10.15'
+      # Development artifact only; package.py accepts vX.Y.Z or a -secpar-desktop-dev.N tag.
+      SECPAR_RELEASE_TAG: v4.2.0-secpar-desktop-dev.${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,7 +37,7 @@ jobs:
           done
       - name: Test and package Apple Silicon desktop client
         run: |
-          for manifest in crates/secpar-stream/Cargo.toml crates/secpar-network/Cargo.toml crates/secpar-client/Cargo.toml desktop/Cargo.toml; do
+          for manifest in crates/secpar-stream/Cargo.toml crates/secpar-network/Cargo.toml crates/secpar-client/Cargo.toml crates/secpar-host-macos/Cargo.toml desktop/Cargo.toml; do
             cargo test --locked --manifest-path "$manifest"
           done
           if [ "${{ inputs.cross_compile }}" = "true" ]; then
