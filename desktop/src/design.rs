@@ -42,9 +42,15 @@ pub fn configure(ctx: &egui::Context) {
     style.spacing.button_padding = egui::vec2(12., 7.);
     style.spacing.interact_size.y = CONTROL;
     // A plain bar in its own gutter. The default floating one is thin and lies over the controls.
+    // Only the handle shows, no track, and it keeps clear of the frame's edge.
     style.spacing.scroll = egui::style::ScrollStyle::solid();
-    style.spacing.scroll.bar_width = 8.;
-    style.spacing.scroll.bar_inner_margin = 14.;
+    style.spacing.scroll.bar_width = 6.;
+    style.spacing.scroll.bar_inner_margin = 8.;
+    style.spacing.scroll.bar_outer_margin = 3.;
+    style.spacing.scroll.dormant_handle_opacity = 0.45;
+    style.spacing.scroll.active_handle_opacity = 0.7;
+    style.spacing.scroll.active_background_opacity = 0.;
+    style.spacing.scroll.interact_background_opacity = 0.;
     style
         .text_styles
         .insert(egui::TextStyle::Body, egui::FontId::proportional(14.));

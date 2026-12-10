@@ -24,7 +24,6 @@ const VISIBLE: usize = 3;
 const KEEP: usize = 400;
 const SMALL: f32 = 12.;
 /// Height of the buttons inside list and transfer rows.
-const SMALL_BUTTON: f32 = 24.;
 /// Height of the first line of a transfer row.
 
 
@@ -1177,7 +1176,17 @@ impl Panel {
             }
             ui.spacing_mut().item_spacing.y = 0.;
             // The rows sit beside the scroll bar's gutter, so the header leaves room for it too.
-            let columns = Columns::new(ui.available_width() - ui.spacing().scroll.allocated_width());
+            // The list's bar lies over the rows' right margin, so rows and header run edge to edge.
+            let mut bar = ui.spacing().scroll;
+            bar.floating = true;
+            bar.floating_allocated_width = 0.;
+            bar.floating_width = 6.;
+            bar.foreground_color = false;
+            bar.dormant_background_opacity = 0.;
+            bar.dormant_handle_opacity = 0.9;
+            bar.active_handle_opacity = 1.;
+            ui.spacing_mut().scroll = bar;
+            let columns = Columns::new(ui.available_width());
             let heading_height = if inner >= 72. {
                 if let Some(column) = header(ui, &columns, self.view.sort, self.view.descending) { self.view.sort_by(column); }
                 26.
@@ -1366,13 +1375,15 @@ struct Columns {
     size: f32,
     date: f32,
 }
+/// Room at each side of a row. The right one also holds the list's scroll bar.
 const PAD: f32 = 12.;
+const PAD_RIGHT: f32 = 18.;
 impl Columns {
     fn new(width: f32) -> Self {
-        Self { width, button: 32., size: 65., date: if width >= 590. { 88. } else { 0. } }
+        Self { width, button: 28., size: 65., date: if width >= 590. { 88. } else { 0. } }
     }
     fn right(&self) -> f32 {
-        self.width - PAD
+        self.width - PAD_RIGHT
     }
     fn button_x(&self) -> f32 {
         self.right() - self.button
@@ -1433,6 +1444,7 @@ enum RowAction {
 const CHECK: f32 = 24.;
 fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry, selected: bool, edit: bool) -> RowAction {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(c.width, ROW), egui::Sense::click());
+    let response_hovered = response.hovered();
     let mut action = RowAction::None;
     if selected {
         ui.painter().rect_filled(rect, 0., Color32::from_rgb(20, 46, 42));
@@ -1487,13 +1499,16 @@ fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry, selected: bool, edit: bool) ->
         p.text(egui::pos2(rect.left() + c.size_right(), y), egui::Align2::RIGHT_CENTER, human_size(e.size), font, design::MUTED);
     }
     p.hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1_f32, Color32::from_rgb(33, 41, 53)));
-    let button = egui::Rect::from_center_size(egui::pos2(rect.left() + c.button_x() + c.button / 2., y), egui::vec2(c.button, 32.));
-    // A child ui, so the button does not move the row cursor.
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(button));
-    child.set_clip_rect(child.clip_rect().intersect(rect));
-    child.spacing_mut().interact_size.y = SMALL_BUTTON;
-    child.spacing_mut().button_padding.y = 3.;
-    if icons::button(&mut child, Icon::Download, &format!("Download {}{}", if e.dir { "folder " } else { "" }, e.name), true) {
+    // A quiet glyph that lights up under the pointer, so the rows keep their air.
+    let button = egui::Rect::from_center_size(egui::pos2(rect.left() + c.button_x() + c.button / 2., y), egui::vec2(28., 28.));
+    let label = format!("Download {}{}", if e.dir { "folder " } else { "" }, e.name);
+    let hit = ui.interact(button, ui.id().with(("download", &e.path)), egui::Sense::click()).on_hover_text(&label);
+    hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+    if hit.hovered() {
+        ui.painter().rect_filled(button, 6, Color32::from_rgb(44, 54, 70));
+    }
+    icons::paint(ui, Icon::Download, egui::Rect::from_center_size(button.center(), egui::vec2(16., 16.)), if hit.hovered() || response_hovered { design::TEXT } else { design::MUTED });
+    if hit.clicked() {
         action = RowAction::Download;
     }
     action
