@@ -561,6 +561,9 @@ impl Panel {
                             FriendComputer { id: "00000000-0000-4000-8000-000000000020".into(), name: "Jamie's desktop".into(), platform: "windows".into(), owner_handle: "Jamie".into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false },
                             FriendComputer { id: "00000000-0000-4000-8000-000000000021".into(), name: "Riley's laptop".into(), platform: "linux".into(), owner_handle: "Riley".into(), connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: false },
                         ]
+                    } else if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("friends-many")) {
+                        // A friend with more computers than fit, to check the page scrolls.
+                        (0..7).map(|i| FriendComputer { id: format!("00000000-0000-4000-8000-0000000000{:02}", 30 + i), name: format!("Jamie's PC {}", i + 1), platform: "windows".into(), owner_handle: "Jamie".into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false }).collect()
                     } else {
                         Vec::new()
                     },
@@ -1330,17 +1333,23 @@ impl Panel {
             if theirs.is_empty() {
                 ui.label(egui::RichText::new("None online right now.").color(design::MUTED));
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(crate::card::TILE_GAP, crate::card::TILE_GAP);
-                for computer in theirs {
-                    let platform = match computer.platform.as_str() { "windows" => "Windows", "linux" => "Linux", "macos" => "macOS", _ => "" };
-                    let status = computer.access();
-                    let enabled = !this.busy && !this.session_open;
-                    let preview = this.textures.get(&computer.id).cloned();
-                    let card = crate::card::Card { name: &computer.name, status: Some((status.as_str(), design::OK)), platform, preview: preview.as_ref(), connect: Some(enabled), files: None, menu: None };
-                    if crate::card::tile(ui, card, 220.).connect { this.connect_friend(computer.clone()); }
-                }
-            });
+            // Rows of tiles sized to the page, so they wrap downwards and the page scrolls,
+            // rather than one row running off the right edge.
+            let (count, width) = crate::card::columns(ui.available_width());
+            for row in theirs.chunks(count) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = crate::card::TILE_GAP;
+                    for computer in row.iter().cloned() {
+                        let platform = match computer.platform.as_str() { "windows" => "Windows", "linux" => "Linux", "macos" => "macOS", _ => "" };
+                        let status = computer.access();
+                        let enabled = !this.busy && !this.session_open;
+                        let preview = this.textures.get(&computer.id).cloned();
+                        let card = crate::card::Card { name: &computer.name, status: Some((status.as_str(), design::OK)), platform, preview: preview.as_ref(), connect: Some(enabled), files: None, menu: None };
+                        if crate::card::tile(ui, card, width).connect { this.connect_friend(computer.clone()); }
+                    }
+                });
+                ui.add_space(crate::card::TILE_GAP);
+            }
         };
         if split {
             ui.horizontal_top(|ui| {
