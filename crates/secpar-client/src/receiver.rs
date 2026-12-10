@@ -1,6 +1,6 @@
 use secpar_stream::{
     fec,
-    frame::{self, FrameHeader},
+    frame::{self, recovery_frames, FrameHeader},
     Crypt, Dir, Header, Type, SHARD,
 };
 use std::collections::HashMap;
@@ -20,6 +20,9 @@ pub struct VideoFrame {
     pub id: u32,
     pub header: FrameHeader,
     pub data: Vec<u8>,
+    /// Decode it but keep the last picture on screen: a lost frame left the moving parts of
+    /// this one broken, and the refresh sweep that heals them hasn't finished yet.
+    pub conceal: bool,
 }
 struct Pending {
     k: usize,
@@ -79,7 +82,14 @@ pub struct Assembler {
     /// A frame was lost on a refreshing stream: ask the host for a refresh sweep (sent as a key
     /// frame request; the host answers with a sweep where it can).
     pub recover: bool,
+    /// (the newest frame lost, when) while frames after a loss on a refreshing stream are still
+    /// broken; frames are concealed until a sweep that began after it has run its course.
+    healing: Option<(u32, Instant)>,
+    /// The frame from which the picture is whole again (the sweep's recovery point).
+    heal_until: Option<u32>,
     pub dropped: u64,
+    /// Frames decoded but not shown while a loss healed.
+    pub concealed: u64,
     /// Round-trip time to the host, for when to ask again and when to give up.
     pub rtt: Duration,
 }
@@ -95,13 +105,19 @@ impl Default for Assembler {
             need_key: false,
             refreshing: false,
             recover: false,
+            healing: None,
+            heal_until: None,
             dropped: 0,
+            concealed: 0,
             rtt: Duration::from_millis(50),
         }
     }
 }
 /// How long a frame waits for one before it that sent no packet at all, in case it is only late.
 const GAP_WAIT: Duration = Duration::from_millis(30);
+/// The longest the last picture stays up while a refresh sweep heals a loss: a host that never
+/// sweeps (or a sweep lost too) shows the picture again rather than freezing.
+const HEAL_LIMIT: Duration = Duration::from_millis(700);
 fn newer(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
 }
@@ -121,17 +137,25 @@ impl Assembler {
         stale.sort_by(oldest_first);
         for id in stale {
             self.pending.remove(&id);
-            self.drop_frame(id);
+            self.drop_frame(id, now);
         }
         self.release(now);
     }
-    fn drop_frame(&mut self, id: u32) {
+    fn drop_frame(&mut self, id: u32, now: Instant) {
         if self.last.is_none_or(|last| newer(id, last)) {
             self.last = Some(id);
         }
+        self.lost(id, now);
+        self.dropped += 1;
+    }
+    /// Frame `id` (and maybe some before it) will never arrive.
+    fn lost(&mut self, id: u32, now: Instant) {
         self.need_key |= !self.refreshing;
         self.recover |= self.refreshing;
-        self.dropped += 1;
+        if self.refreshing {
+            self.healing = Some((id, now));
+            self.heal_until = None;
+        }
     }
     pub fn needs_keyframe(&self) -> bool {
         self.need_key
@@ -181,11 +205,10 @@ impl Assembler {
                 if !self.need_key && !key && now.saturating_duration_since(arrived) < GAP_WAIT {
                     break;
                 }
-                self.need_key |= !self.refreshing;
-                self.recover |= self.refreshing;
+                self.lost(id.wrapping_sub(1), now);
                 self.dropped += u64::from(id.wrapping_sub(last).wrapping_sub(1));
             }
-            let (f, arrived) = self.held.remove(0);
+            let (mut f, arrived) = self.held.remove(0);
             if self.arrivals.len() < 1024 {
                 self.arrivals.push((f.header.capture_us, arrived));
             }
@@ -198,6 +221,23 @@ impl Assembler {
             }
             self.need_key = false;
             self.refreshing = f.header.refresh;
+            if f.header.keyframe {
+                self.healing = None;
+            }
+            if let Some((lost, since)) = self.healing {
+                // Any sweep that began after the lost frame makes the picture independent of it.
+                if self.heal_until.is_none() && newer(f.id, lost) {
+                    self.heal_until = recovery_frames(f.header.codec, &f.data).map(|n| f.id.wrapping_add(n));
+                }
+                let healed = self.heal_until.is_some_and(|until| !newer(until, f.id));
+                if healed || now.saturating_duration_since(since) > HEAL_LIMIT {
+                    self.healing = None;
+                    self.heal_until = None;
+                } else {
+                    f.conceal = true;
+                    self.concealed += 1;
+                }
+            }
             self.ready.push_back(f);
         }
     }
@@ -227,7 +267,7 @@ impl Assembler {
             let oldest = self.pending.keys().copied().min_by(oldest_first);
             if let Some(id) = oldest {
                 self.pending.remove(&id);
-                self.drop_frame(id);
+                self.drop_frame(id, now);
                 self.release(now);
             }
             if self.last.is_some_and(|last| !newer(h.frame_id, last)) {
@@ -255,8 +295,8 @@ impl Assembler {
         }
         let f = self.pending.remove(&h.frame_id)?;
         match frame::assemble(k, p, f.shards) {
-            Some((header, data)) => self.held.push((VideoFrame { id: h.frame_id, header, data }, f.first)),
-            None => self.drop_frame(h.frame_id),
+            Some((header, data)) => self.held.push((VideoFrame { id: h.frame_id, header, data, conceal: false }, f.first)),
+            None => self.drop_frame(h.frame_id, now),
         }
         self.release(now);
         self.pop()
@@ -514,6 +554,38 @@ mod tests {
         assert_eq!(a.pop().map(|f| f.id), Some(5));
         assert!(!a.needs_keyframe());
         assert_eq!(a.dropped, 2);
+    }
+    #[test]
+    fn frames_broken_by_a_loss_are_hidden_until_the_sweep_heals_them() {
+        let mut a = Assembler::default();
+        let now = Instant::now();
+        // Frame data: a P-slice, or with `sweep` a recovery point SEI of 3 frames (ue(3) = 00100).
+        let refreshing = |id: u32, key: bool, sweep: bool| {
+            let mut data = vec![0, 0, 1, 0x41, 9, 9];
+            if sweep {
+                data.splice(0..0, [0, 0, 1, 0x06, 6, 1, 0b0010_0000, 0x80]);
+            }
+            frame::packetize(id, &FrameHeader { refresh: true, len: data.len() as u32, capture_us: 42, keyframe: key, codec: frame::Codec::H264 }, &data, 30)
+        };
+        let mut shown = |a: &mut Assembler, id, sweep, at| {
+            let out: Vec<_> = refreshing(id, id == 1, sweep).into_iter().filter_map(|(h, b)| a.push(h, b, at)).collect();
+            a.tick(at + GAP_WAIT + Duration::from_millis(1));
+            out.into_iter().chain(std::iter::from_fn(|| a.pop())).map(|f| (f.id, !f.conceal)).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&mut a, 1, false, now), vec![(1, true)]);
+        // Frame 2 is lost: 3 and 4 decode but stay hidden; a sweep starts at 5 and heals by 8.
+        assert_eq!(shown(&mut a, 3, false, now), vec![(3, false)]);
+        assert!(a.recover);
+        assert_eq!(shown(&mut a, 4, false, now), vec![(4, false)]);
+        assert_eq!(shown(&mut a, 5, true, now), vec![(5, false)]);
+        assert_eq!(shown(&mut a, 6, false, now), vec![(6, false)]);
+        assert_eq!(shown(&mut a, 7, false, now), vec![(7, false)]);
+        assert_eq!(shown(&mut a, 8, false, now), vec![(8, true)]);
+        assert_eq!(a.concealed, 5);
+        // A host that never sweeps: the picture comes back after HEAL_LIMIT rather than freezing.
+        let later = now + Duration::from_millis(100);
+        assert_eq!(shown(&mut a, 10, false, later), vec![(10, false)]);
+        assert_eq!(shown(&mut a, 11, false, later + GAP_WAIT + HEAL_LIMIT + Duration::from_millis(2)), vec![(11, true)]);
     }
     #[test]
     fn timeout_requires_keyframe_and_bounds_pending_memory() {

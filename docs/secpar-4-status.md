@@ -451,3 +451,12 @@ See delivery-status.md for the system GPU sample and installer checks.
   rate-limited separately. Client: 4 MB receive buffer, 1 ms timer while streaming, up to four
   NACKs per frame, and the decode queue is given up for a key frame at 8 frames, not 3 (a repaired
   frame releases the ones behind it at once).
+- 4.2.0-r64 (2026-12-10, Windows; Linux and Android stay r61): video inside a window (a camera
+  feed on NIGG10 watched from the T480 on 6 GHz Wi-Fi) broke into blocky smears now and then
+  while the rest of the desktop stayed clean. The link lost 2-4% of packets at 8-20 Mbps and a few
+  frames every 10 s for good. On a refreshing stream the client kept decoding after a lost frame,
+  so moving areas stayed broken until the host's refresh sweep (30 frames, half a second) passed.
+  Now the client decodes those frames but keeps the last good picture up until a sweep that began
+  after the loss has run its course (the count comes from the recovery point mark), or 700 ms
+  at most; and NVENC's heal sweeps run fps/10 frames (6 at 60 fps). The client's 10 s stats line
+  counts hidden frames. Not tested on the Wi-Fi link before release.

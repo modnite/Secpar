@@ -309,6 +309,9 @@ impl Worker {
                 };
                 if decoder.take_progress() {bad_run=0;}
                 let codec = frame.as_ref().map_or(Codec::H264, |f| f.header.codec);
+                // Decoded to keep the decoder's pictures current, but not shown: still broken
+                // from a lost frame (the last good picture stays up until it heals).
+                let conceal = frame.as_ref().is_some_and(|f| f.conceal);
                 let mut decoded = if let Some(fault) = fault {
                     slow_fallback = fault == AsyncFault::Slow;
                     Err(DecodeError::Device)
@@ -376,7 +379,7 @@ impl Worker {
                 };
                 let mut state = lock.lock().unwrap();
                 if generation == state.generation && !state.stopped {
-                    if let Some(image) = image { #[cfg(windows)] let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>2 {state.images.pop_front();} state.decoded += 1;
+                    if let Some(image) = image.filter(|_| !conceal) { #[cfg(windows)] let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>2 {state.images.pop_front();} state.decoded += 1;
                         #[cfg(not(windows))] let on_gpu=false;
                         state.backend=Some(if slow_fallback {"H.264 · software (hardware too slow)"} else if on_gpu {"H.264 · Hardware (D3D11, drawn from the GPU)"} else {decoder.label(codec)}); }
                 }
@@ -415,7 +418,7 @@ mod tests {
         let rgb:Vec<u8>=(0..128*128).flat_map(|_|[40,200,20]).collect();
         let yuv=YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb,(128,128)));
         let bytes=Encoder::new().unwrap().encode(&yuv).unwrap().to_vec();
-        let make_frame=|id|VideoFrame{id,header:FrameHeader{refresh: false, len:bytes.len() as u32,capture_us:0,keyframe:true,codec:Codec::H264},data:bytes.clone()};
+        let make_frame=|id|VideoFrame{id,header:FrameHeader{refresh: false, len:bytes.len() as u32,capture_us:0,keyframe:true,codec:Codec::H264},data:bytes.clone(),conceal:false};
         let read=|worker:&Worker| {
             let deadline=Instant::now()+Duration::from_secs(2);
             loop {if let Some(image)=worker.output().image {break image;}
@@ -456,7 +459,7 @@ mod tests {
         assert_eq!(switched,Some(60+119),"two seconds of slow decoding after the first");
     }
     fn frame(id:u32,key:bool) -> VideoFrame {
-        VideoFrame { id, header:FrameHeader {refresh: false, len:1,capture_us:0,keyframe:key,codec:Codec::H264},data:vec![0] }
+        VideoFrame { id, header:FrameHeader {refresh: false, len:1,capture_us:0,keyframe:key,codec:Codec::H264},data:vec![0],conceal:false }
     }
     #[test]
     fn overflow_discards_dependent_frames_and_waits_for_a_keyframe() {

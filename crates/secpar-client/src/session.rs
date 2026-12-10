@@ -492,6 +492,7 @@ pub async fn run(
     let (mut stats_at,mut stats_bytes,mut stats_frames,mut rtt_known)=(Instant::now(),0u64,0u32,false);
     // Every 10 s into the connection log ("Send logs"): what this device received and asked for.
     let (mut log_at,mut log_bytes,mut log_frames,mut log_dropped,mut log_keys,mut log_resends)=(Instant::now(),0u64,0u32,0u64,0u32,0u32);
+    let mut log_hidden=0u64;
     let result:Result<(),String>=async {loop{
         tokio::select!{
             command=commands.recv()=>match command{
@@ -605,8 +606,10 @@ pub async fn run(
                 if log_at.elapsed()>=Duration::from_secs(10) {
                     let secs=log_at.elapsed().as_secs_f32();
                     let dropped=receiver.as_ref().map_or(log_dropped,|r|r.assembler.dropped);
-                    crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stats",&format!("{:.0} fps received, {:.1} Mbps, rtt {rtt} ms, {} frames lost, {log_keys} key frame requests, {log_resends} resend requests",log_frames as f32/secs,log_bytes as f32*8./secs/1_000_000.,dropped.saturating_sub(log_dropped)),start.elapsed().as_millis() as u64);
-                    (log_at,log_bytes,log_frames,log_dropped,log_keys,log_resends)=(Instant::now(),0,0,dropped,0,0);
+                    let hidden=receiver.as_ref().map_or(log_hidden,|r|r.assembler.concealed);
+                    // Kept under the log's 90-character detail limit.
+                    crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stats",&format!("{:.0} fps in, {:.1} Mbps, rtt {rtt} ms, lost {}, hidden {}, key asks {log_keys}, resends {log_resends}",log_frames as f32/secs,log_bytes as f32*8./secs/1_000_000.,dropped.saturating_sub(log_dropped),hidden.saturating_sub(log_hidden)),start.elapsed().as_millis() as u64);
+                    (log_at,log_bytes,log_frames,log_dropped,log_keys,log_resends,log_hidden)=(Instant::now(),0,0,dropped,0,0,hidden);
                 }
                 if start.elapsed()>Duration::from_secs(20) && last_packet.elapsed()>Duration::from_secs(15){
                     return Err(if received_authenticated{"Stream packets stopped arriving for 15 seconds"}else{"Host control connected, but no authenticated stream packets arrived"}.into());
