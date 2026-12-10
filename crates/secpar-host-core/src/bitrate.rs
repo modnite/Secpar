@@ -20,6 +20,16 @@ pub const LOSS_CUT_ABOVE: u32 = 6_000;
 const STEP_DOWN_AFTER: Duration = Duration::from_secs(6);
 /// A notch back up once the link has been clean this long with room above the floor.
 const STEP_UP_AFTER: Duration = Duration::from_secs(30);
+/// Clients that send their packet counts are judged over about a second of packets, never over
+/// one sparse report: a still desktop sends a few packets per 100 ms, and one lost packet there
+/// read as 100-500‰ loss, cut the rate by a quarter and set FEC to 50%. The picture then softened
+/// and climbed back every few seconds (the "pulse"), on a clean Wi-Fi link.
+const COUNTED_REPORTS: usize = 10;
+/// Fewer packets than this in the window are too few to judge loss by.
+const COUNTED_MIN_PACKETS: u32 = 200;
+/// With counts, loss alone (no queueing) only cuts above this; below it is radio loss that FEC
+/// and resends answer, and a lower rate wouldn't make it go away.
+pub const RANDOM_LOSS_CUT_PERMILLE: u32 = 100;
 
 /// Full colour (4:4:4) is sent as a frame twice the picture's height, so it needs about twice the
 /// bits for the same sharpness. Below about 0.07 bits per encoded pixel a 4:2:0 picture looks much
@@ -98,6 +108,10 @@ pub struct Bitrate {
     good_since: Option<Duration>,
     floor_since: Option<Duration>,
     clean_since: Option<Duration>,
+    /// The client sends packet counts: loss is judged over [`COUNTED_REPORTS`] by packets.
+    counted: bool,
+    /// (packets expected, packets lost) per report, newest last.
+    window: std::collections::VecDeque<(u32, u32)>,
 }
 
 impl Bitrate {
@@ -118,6 +132,8 @@ impl Bitrate {
             good_since: None,
             floor_since: None,
             clean_since: None,
+            counted: false,
+            window: Default::default(),
         }
     }
 
@@ -143,6 +159,17 @@ impl Bitrate {
     /// [`Bitrate::on_report_queue`] with the host's own share of that delay ([`HostDelay`]) taken
     /// off the client's figure.
     pub fn on_report_net(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16, host_ms: u16) -> Option<Target> {
+        self.on_report_counted(now, loss_permille, rtt_ms, queue_ms, host_ms, 0)
+    }
+
+    /// [`Bitrate::on_report_net`] with the number of packets the report covers (0: not sent).
+    pub fn on_report_counted(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16, host_ms: u16, packets: u16) -> Option<Target> {
+        if packets > 0 {
+            self.counted = true;
+        }
+        if self.counted {
+            return self.on_counted(now, loss_permille, rtt_ms, queue_ms, host_ms, packets);
+        }
         self.measures_queue |= queue_ms > 0;
         let queue_ms = queue_ms.saturating_sub(host_ms);
         let before = self.t;
@@ -198,6 +225,83 @@ impl Bitrate {
             self.floor_since = None;
             // recovered: clean for a while with at least 3x the floor -> a notch back up
             if loss_permille < 5 && !congested {
+                let since = *self.clean_since.get_or_insert(now);
+                if self.t.notch > 0 && self.t.kbps >= 3 * self.floor() && now.saturating_sub(since) >= STEP_UP_AFTER {
+                    self.t.notch -= 1;
+                    self.clean_since = Some(now);
+                }
+            } else {
+                self.clean_since = None;
+            }
+        }
+        (self.t != before).then_some(self.t)
+    }
+
+    /// Queueing and RTT as in [`Bitrate::on_report_net`]; loss by packets over about a second.
+    fn on_counted(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16, host_ms: u16, packets: u16) -> Option<Target> {
+        self.measures_queue |= queue_ms > 0;
+        let queue_ms = queue_ms.saturating_sub(host_ms);
+        let before = self.t;
+        self.high_queue = if queue_ms >= QUEUE_LINE_MS { self.high_queue.saturating_add(1) } else { 0 };
+        if rtt_ms > 0 {
+            self.min_rtt = self.min_rtt.min(rtt_ms);
+            self.srtt = if self.srtt == 0.0 { rtt_ms as f64 } else { self.srtt + (rtt_ms as f64 - self.srtt) / 8.0 };
+        }
+        let expected = packets as u32;
+        let lost = (expected * loss_permille.min(1000) as u32 + 500) / 1000;
+        self.window.push_back((expected, lost));
+        while self.window.len() > COUNTED_REPORTS {
+            self.window.pop_front();
+        }
+        let (sum_expected, sum_lost) = self.window.iter().fold((0, 0), |(e, l), &(pe, pl)| (e + pe, l + pl));
+        let judged = sum_expected >= COUNTED_MIN_PACKETS;
+        let loss = if sum_expected == 0 { 0 } else { sum_lost * 1000 / sum_expected };
+        let line = self.min_rtt as f64 + 30f64.max(self.min_rtt as f64 / 2.0);
+        self.high_rtt = if self.min_rtt != u16::MAX && self.srtt > line { self.high_rtt.saturating_add(1) } else { 0 };
+        let congested = (self.high_rtt >= 3 && !self.measures_queue) || self.high_queue >= 2;
+        let can_cut = self.last_cut.is_none_or(|t| now.saturating_sub(t) >= CUT_EVERY);
+        // FEC follows the measured loss: about twice it, in 5% steps, 5-50%.
+        let fec_for = |loss: u32| ((5 + loss / 5).div_ceil(5) * 5).clamp(5, 50) as u8;
+
+        if judged && loss > 20 && congested && can_cut {
+            self.cut(now, 0.75);
+            self.window.clear();
+            self.t.fec = self.t.fec.max(fec_for(loss));
+        } else if judged && loss > RANDOM_LOSS_CUT_PERMILLE && self.t.kbps > LOSS_CUT_ABOVE && can_cut {
+            // Heavy loss without queueing: a gentler step, never below the loss-insensitive rate.
+            self.cut(now, 0.85);
+            self.t.kbps = self.t.kbps.max(LOSS_CUT_ABOVE.min(self.max));
+            self.window.clear();
+            self.t.fec = self.t.fec.max(fec_for(loss));
+        } else if congested && can_cut {
+            self.cut(now, 0.85);
+        } else {
+            if judged && loss > 5 {
+                self.t.fec = self.t.fec.max(fec_for(loss));
+            }
+            // Like WebRTC's loss controller: climb below 2%, hold from 2% to the cut line.
+            if (!judged || loss < 20) && !congested && queue_ms < QUEUE_LINE_MS {
+                let since = *self.good_since.get_or_insert(now);
+                if now.saturating_sub(since) >= RAISE_AFTER {
+                    self.t.kbps = ((self.t.kbps as f64 * 1.10) as u32).min(self.max);
+                    self.t.fec = self.t.fec.saturating_sub(5).max(5);
+                    self.good_since = Some(now);
+                }
+            } else if congested || loss > 20 {
+                self.good_since = None;
+            }
+        }
+
+        let clean = (!judged || loss < 20) && !congested;
+        if self.t.kbps <= self.floor() && congested {
+            let since = *self.floor_since.get_or_insert(now);
+            if now.saturating_sub(since) >= STEP_DOWN_AFTER && self.t.notch < self.max_notch {
+                self.t.notch += 1;
+                self.floor_since = Some(now);
+            }
+        } else if self.t.kbps > self.floor() {
+            self.floor_since = None;
+            if clean {
                 let since = *self.clean_since.get_or_insert(now);
                 if self.t.notch > 0 && self.t.kbps >= 3 * self.floor() && now.saturating_sub(since) >= STEP_UP_AFTER {
                     self.t.notch -= 1;
@@ -448,6 +552,51 @@ mod tests {
         }
         assert_eq!(b.target().fec, 50);
         assert_eq!(b.target().notch, 0);
+    }
+
+    #[test]
+    fn one_lost_packet_on_a_still_screen_is_not_a_cut() {
+        // A still desktop: 8 packets per report, one of them lost every second report.
+        let mut b = Bitrate::new(15_000, 3);
+        let mut t = 0;
+        for i in 0..600u64 {
+            t += 100;
+            let loss = if i % 2 == 0 { 125 } else { 0 };
+            b.on_report_counted(ms(t), loss, 4, 0, 0, 8);
+        }
+        assert_eq!(b.target().kbps, 15_000, "climbs to the cap and stays");
+        // A busy screen: 120 packets per report, 1-2 lost per second (0.15%): no cut, light FEC.
+        for i in 0..600u64 {
+            t += 100;
+            let loss = if i % 5 == 0 { 8 } else { 0 };
+            b.on_report_counted(ms(t), loss, 4, 0, 0, 120);
+        }
+        assert_eq!(b.target().kbps, 15_000);
+        assert!(b.target().fec <= 10, "fec {}", b.target().fec);
+    }
+
+    #[test]
+    fn counted_radio_loss_answers_with_fec_and_heavy_loss_still_steps_down() {
+        let mut b = Bitrate::new(20_000, 3);
+        let mut t = 0;
+        for _ in 0..300 {
+            t += 100;
+            b.on_report_counted(ms(t), 50, 4, 0, 0, 120);
+        }
+        assert_eq!(b.target().kbps, START_KBPS, "5% radio loss alone neither cuts nor climbs");
+        assert!(b.target().fec >= 15, "fec {}", b.target().fec);
+        for _ in 0..300 {
+            t += 100;
+            b.on_report_counted(ms(t), 200, 4, 0, 0, 120);
+        }
+        assert_eq!(b.target().kbps, LOSS_CUT_ABOVE);
+        assert_eq!(b.target().fec, 45, "about twice the loss");
+        // Queueing with loss still cuts hard, to the floor if it lasts.
+        for _ in 0..300 {
+            t += 100;
+            b.on_report_counted(ms(t), 50, 4, 60, 0, 120);
+        }
+        assert_eq!(b.target().kbps, FLOOR_KBPS);
     }
 
     #[test]

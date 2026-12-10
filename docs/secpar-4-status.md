@@ -437,3 +437,17 @@ See delivery-status.md for the system GPU sample and installer checks.
   mode (Bryan's PC: 20-28 ms a frame at 1920x804, about 35-50 fps) keeps two frames in flight so
   the GPU starts the next while it finishes the last, for one frame more delay (owner's choice).
   A still screen pushes the held picture out at the next slot. Other encoders are unchanged.
+- 4.2.0-r63 (2026-12-10, Windows; Linux and Android stay r61): stream pulsing on a clean 6 GHz
+  Wi-Fi link (T480 to NIGG10). NIGG10's host log showed the client's loss figure swinging
+  0-500‰ at 2-10 ms RTT and no queue, and the rate cut by a quarter (FEC to 50%) every few
+  seconds: a still screen sends a few packets per 100 ms report, so one lost packet read as
+  10-50% loss. Clients now send each report's packet count and the host judges loss over a
+  second of packets (at least 200): below 2% it climbs, 2-10% holds with FEC about twice the loss,
+  above 10% without queueing steps down x0.85 (not below 6 Mbps); queueing still cuts. NVENC key
+  frames get twice a P-frame's bits (ULL gave them the same, so each came out blurred) and a
+  two-frame VBV. After the screen stops changing the host keeps encoding at the full rate for
+  half a second, so the last picture sharpens at once instead of in half-second steps; a loss on a
+  still screen heals with a refresh sweep instead of a key frame. Sweep and key frame requests are
+  rate-limited separately. Client: 4 MB receive buffer, 1 ms timer while streaming, up to four
+  NACKs per frame, and the decode queue is given up for a key frame at 8 frames, not 3 (a repaired
+  frame releases the ones behind it at once).

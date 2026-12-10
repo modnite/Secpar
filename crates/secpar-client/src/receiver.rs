@@ -11,8 +11,10 @@ const MAX_SHARDS: usize = 4096;
 const MAX_PENDING: usize = 12;
 /// Waiting for a frame's packets before asking for them again: reordering on Wi-Fi.
 const NACK_WAIT: Duration = Duration::from_millis(3);
-/// Asks per frame: the first NACK, then one more after about a round trip.
-const MAX_NACKS: u8 = 2;
+/// Asks per frame: the first NACK, then again about every round trip while the frame can still
+/// wait. Two asks left most of the wait unused on a fast LAN (RTT 5 ms), so a resend lost again
+/// on Wi-Fi cost the frame.
+const MAX_NACKS: u8 = 4;
 
 pub struct VideoFrame {
     pub id: u32,

@@ -3798,6 +3798,7 @@ dependencies = [
  "secpar-stream",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -3814,7 +3815,7 @@ dependencies = [
 
 [[package]]
 name = "secpar-desktop"
-version = "4.2.0-r62"
+version = "4.2.0-r63"
 dependencies = [
  "base64",
  "bytemuck",
@@ -3866,7 +3867,7 @@ dependencies = [
 
 [[package]]
 name = "secpar-host"
-version = "4.2.0-r62"
+version = "4.2.0-r63"
 dependencies = [
  "base64",
  "cc",

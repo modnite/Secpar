@@ -94,10 +94,15 @@ struct Encoder {
         config.gopLength = NVENC_INFINITE_GOPLENGTH; config.frameIntervalP = 1;
         config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         config.rcParams.averageBitRate = kbps * 1000; config.rcParams.maxBitRate = kbps * 1000;
-        config.rcParams.vbvBufferSize = std::max(kbps * 1000 / fps, 20000u);
+        // Two frames of buffer: with one, a busier frame (a scroll, a window drag) had to take a
+        // big quantiser jump on its own and the picture pumped under motion.
+        config.rcParams.vbvBufferSize = std::max(kbps * 1000 * 2 / fps, 20000u);
         config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
         config.rcParams.enableLookahead = 0; config.rcParams.lookaheadDepth = 0;
         config.rcParams.zeroReorderDelay = 1; config.rcParams.enableAQ = 0;
+        // Ultra-low-latency tuning gives a key frame the bits of a P-frame by default: every key
+        // frame came out blurred and sharpened over the next frames, a flash.
+        config.rcParams.lowDelayKeyFrameScale = 2;
         config.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
         if (codec == 1) {
             config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
@@ -205,7 +210,7 @@ struct Encoder {
     NVENCSTATUS bitrate(unsigned kbps) {
         auto previous = config.rcParams;
         config.rcParams.averageBitRate = config.rcParams.maxBitRate = kbps * 1000;
-        config.rcParams.vbvBufferSize = std::max(kbps * 1000 / init.frameRateNum, 20000u);
+        config.rcParams.vbvBufferSize = std::max(kbps * 1000 * 2 / init.frameRateNum, 20000u);
         config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
         NV_ENC_RECONFIGURE_PARAMS p{}; p.version = NV_ENC_RECONFIGURE_PARAMS_VER; p.reInitEncodeParams = init;
         auto status = api.nvEncReconfigureEncoder(session, &p);

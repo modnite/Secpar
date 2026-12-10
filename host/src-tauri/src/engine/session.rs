@@ -26,6 +26,8 @@ pub fn quality_limit(profile: &str, w:u32, h:u32, fps:u32)->(u32,u32,u32) {
 }
 
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+/// Key frame and refresh-sweep requests are each honoured at most this often (separately: a
+/// sweep request must not swallow a key frame request that follows it).
 const IDR_EVERY: Duration = Duration::from_millis(250);
 /// Hole punching (docs/remote-protocol.md): PROBE every phone candidate this often, for this long.
 const PUNCH_EVERY: Duration = Duration::from_millis(100);
@@ -275,8 +277,9 @@ fn source_in_slot(capture_us:u64, clock_us:u64, now:Instant, slot:Instant) -> bo
 
 /// REPORT plaintext: (lossPermille, rttMs).
 /// (loss ‰, RTT ms, frame queueing delay ms: bytes 12-13, zero from clients before 4.2.0-r22).
-fn parse_report(p: &[u8]) -> Option<(u16, u16, u16)> {
-    (p.len() >= 16).then(|| (u16::from_be_bytes([p[4], p[5]]), u16::from_be_bytes([p[10], p[11]]), u16::from_be_bytes([p[12], p[13]])))
+/// (loss ‰, rtt ms, queue ms, packets the report covers; 0 from clients that don't count them).
+fn parse_report(p: &[u8]) -> Option<(u16, u16, u16, u16)> {
+    (p.len() >= 16).then(|| (u16::from_be_bytes([p[4], p[5]]), u16::from_be_bytes([p[10], p[11]]), u16::from_be_bytes([p[12], p[13]]), u16::from_be_bytes([p[14], p[15]])))
 }
 
 fn probe(echo: u64) -> [u8; 16] {
@@ -292,6 +295,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
     let start = Instant::now();
     let (mut wait, mut next_punch) = (Duration::ZERO, start);
     let (mut last_rx, mut last_idr, mut probe_seq) = (Instant::now(), None::<Instant>, None::<u32>);
+    let mut last_sweep = None::<Instant>;
     let mut dedup = Dedup::default();
     let (mut input_pkts, mut input_log) = (0u64, Instant::now());
     let (mut resent, mut resent_log) = (0u64, Instant::now());
@@ -355,9 +359,9 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 evs.into_iter().for_each(&mut *input)
             }
             Type::Report => {
-                if let Some((loss, rtt, queue)) = parse_report(&p) {
+                if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
                     let host = sh.host_delay.lock().unwrap().take_ms();
-                    if let Some(t) = br.on_report_net(start.elapsed(), loss, rtt, queue, host) {
+                    if let Some(t) = br.on_report_counted(start.elapsed(), loss, rtt, queue, host, packets) {
                         if t.notch != sh.target.lock().unwrap().notch || t.kbps * 4 < sh.target.lock().unwrap().kbps * 3 {
                             crate::log::line(&format!("bitrate: {} kbps, fec {}%, notch {} (loss {loss}‰, rtt {rtt} ms, queue {queue} ms)", t.kbps, t.fec, t.notch));
                         }
@@ -365,10 +369,14 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                     }
                 }
             }
-            Type::Idr if last_idr.is_none_or(|t| t.elapsed() >= IDR_EVERY) => {
+            // [1]: a lost frame that a refresh sweep can heal; empty: a real key frame.
+            Type::Idr if p.first() == Some(&1) && last_sweep.is_none_or(|t: Instant| t.elapsed() >= IDR_EVERY) => {
+                last_sweep = Some(Instant::now());
+                sh.sweep.store(true, Ordering::Relaxed);
+            }
+            Type::Idr if p.first() != Some(&1) && last_idr.is_none_or(|t| t.elapsed() >= IDR_EVERY) => {
                 last_idr = Some(Instant::now());
-                // [1]: a lost frame that a refresh sweep can heal; empty: a real key frame.
-                if p.first() == Some(&1) { sh.sweep.store(true, Ordering::Relaxed) } else { sh.idr.store(true, Ordering::Relaxed) }
+                sh.idr.store(true, Ordering::Relaxed);
                 if secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_request");}
             }
             Type::Nack => {
@@ -554,6 +562,10 @@ impl Video {
         let mut source_clock = false;
         let mut last_send = Instant::now() - interval * 2;
         let mut sweep_remaining = 0u32;
+        // Frames still encoded at the full rate after the screen stops changing. CBR spends them
+        // sharpening the last, soft-from-motion picture; at the half-second idle cadence that took
+        // seconds and the picture visibly sharpened in steps.
+        let mut settle_left = 0u32;
         // An encoder with two frames in flight (Quick Sync without low power) holds the newest
         // picture until the next one goes in: on a still screen a repeat pushes it out at the
         // next slot instead of the idle repeat half a second later.
@@ -854,7 +866,7 @@ impl Video {
             }
             let encode_now = prepared.is_empty();
             let repeat = encode_now && !pending;
-            if repeat && !held && !idle_repeat_due(last_send.elapsed(), key_all || members.iter().any(|m| {
+            if repeat && !held && settle_left == 0 && sweep_remaining == 0 && !idle_repeat_due(last_send.elapsed(), key_all || members.iter().any(|m| {
                 m.sh.idr.load(Ordering::Relaxed) || m.sh.sweep.load(Ordering::Relaxed)
             })) {
                 continue;
@@ -869,8 +881,9 @@ impl Video {
                 secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Convert, timing);
                 let timing = secpar_stream::timing::begin();
                 let (join, asked) = take_key(&members, &mut key_all);
-                // A sweep needs a run of frames. Finish recovery in one frame on a still screen.
-                let force = join || (repeat && (asked || sweep_remaining > 0)) || (asked && !self.enc.recover());
+                // A sweep needs a run of frames: repeats keep coming at the full rate while one runs,
+                // so a loss on a still screen heals without a key frame (each was a visible flash).
+                let force = join || (asked && !self.enc.recover());
                 if force { sweep_remaining = 0; }
                 else if asked { sweep_remaining = (self.fps / 2).max(10); }
                 if force && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_encode repeat=true");}
@@ -907,6 +920,7 @@ impl Video {
             st.sent += 1;
             st.repeats += repeat as u32;
             sweep_remaining = sweep_remaining.saturating_sub(1);
+            settle_left = if repeat { settle_left.saturating_sub(1) } else { (self.fps / 2).max(10) };
             secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Send,timing);
             secpar_stream::timing::mark(secpar_stream::timing::Stage::Sent);
             last_send = Instant::now();
