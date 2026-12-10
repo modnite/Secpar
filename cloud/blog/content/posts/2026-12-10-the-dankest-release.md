@@ -21,7 +21,7 @@ After this we go back to boring numbers: 4.2.1 and up. Enjoy it while it lasts.
 - **Week one:** the fork becomes Secpar. Pairing through a relay so you can connect from anywhere, accounts with verified email, friends, and guest access you have to actually approve.
 - **Week one, still:** a Linux host. Wayland, KDE Plasma, PipeWire capture, gamepads, file transfer. Linux got the same features as Windows.
 - **4.0:** one desktop app that both hosts and connects, plus the Android client, all streaming to each other. In 4.0.9 the third-party streaming engines got ripped out. **Every device now streams with Secpar's own engine.**
-- **The 4.2.0 revisions:** this is where it went from "works" to "feels good". Frame pacing, latency, full colour (4:4:4) on devices that can handle it, Android TV and Chromecast, a cast picker, a stats bar, a whole lot of polish.
+- **The 4.2.0 revisions:** this is where it went from "works" to "feels good". Frame pacing, latency, full colour (4:4:4) on devices that can handle it, Android TV and Chromecast, a stats bar, a whole lot of polish.
 - **Mac:** the Mac client showed up as previews this month, and as of r69 it's a real release.
 
 ## What's actually new in r69
