@@ -49,7 +49,7 @@ pub fn configure(ctx: &egui::Context) {
     style.spacing.scroll.bar_outer_margin = 3.;
     // The handle takes the text colour, faint until the pointer comes near, so it stands out on
     // every surface without a track.
-    // The handle is the buttons' mint, painted by `scroll`; it brightens as the pointer comes near.
+    // The handle is the buttons' solid mint, painted by `scroll`.
     style.spacing.scroll.foreground_color = true;
     style.spacing.scroll.dormant_handle_opacity = 1.;
     style.spacing.scroll.active_handle_opacity = 1.;
@@ -318,11 +318,11 @@ pub fn banner<R>(ui: &mut egui::Ui, icon: crate::icons::Icon, text: impl Into<eg
 /// the normal colours back.
 pub fn scroll<R>(ui: &mut egui::Ui, area: egui::ScrollArea, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::scroll_area::ScrollAreaOutput<R> {
     let saved = ui.visuals().widgets.clone();
-    let mint = |alpha: f32| Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), (alpha * 255.) as u8);
+    // Solid, exactly the buttons' fill; a touch lighter under the pointer, as a button is.
     let w = &mut ui.visuals_mut().widgets;
-    w.inactive.fg_stroke.color = mint(0.5);
-    w.hovered.fg_stroke.color = mint(0.8);
-    w.active.fg_stroke.color = mint(1.);
+    w.inactive.fg_stroke.color = ACCENT;
+    w.hovered.fg_stroke.color = ACCENT.lerp_to_gamma(Color32::WHITE, 0.25);
+    w.active.fg_stroke.color = ACCENT.lerp_to_gamma(Color32::WHITE, 0.25);
     let inner = saved.clone();
     let out = area.show(ui, move |ui| { ui.visuals_mut().widgets = inner; add(ui) });
     ui.visuals_mut().widgets = saved;
