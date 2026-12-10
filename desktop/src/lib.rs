@@ -601,8 +601,8 @@ impl App {
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             if let Some(section) = open {
-                egui::ScrollArea::vertical().id_salt(("computers-footer-list", section as u8))
-                    .max_height(max_list_height).show(ui, |ui| {
+                design::scroll(ui, egui::ScrollArea::vertical().id_salt(("computers-footer-list", section as u8))
+                    .max_height(max_list_height), |ui| {
                         // Room between rows, so one row's buttons do not sit on the next row's.
                         ui.spacing_mut().item_spacing.y = 10.;
                         match section {
@@ -1778,7 +1778,7 @@ impl App {
                         let mut section: usize = ctx.data(|d| d.get_temp(key)).unwrap_or(first).min(sections.len() - 1);
                         let wide = ui.available_width() >= 600.;
                         let mut body = |this: &mut Self, ui: &mut egui::Ui, section: usize| {
-                            design::to_window_edge(ui, |ui| settings_scroll.show(ui, |ui| {
+                            design::to_window_edge(ui, |ui| design::scroll(ui, settings_scroll.clone(), |ui| {
                                 ui.set_width(ui.available_width());
                                 match sections[section].1 {
                                     "Stream" => { if this.client.ui(ui) { this.options=this.client.options(); this.client.save(); } }
@@ -1821,7 +1821,7 @@ impl App {
                             .show_inside(ui, |ui| self.footer_ui(ui, max_list_height));
                         ui.add_space(8.);
                         // Narrow windows keep the Android-style card order and scroll as one list.
-                        let shown = design::to_window_edge(ui, |ui| egui::ScrollArea::vertical().id_salt("computers-page").auto_shrink([false, false]).show(ui, |ui| {
+                        let shown = design::to_window_edge(ui, |ui| design::scroll(ui, egui::ScrollArea::vertical().id_salt("computers-page").auto_shrink([false, false]), |ui| {
                             self.account.manual = self.computer.as_ref().filter(|_| self.computer_account.is_none()).map(|c| (c.id.clone(), c.name.clone()));
                             // Someone waiting for an answer comes first.
                             if !self.account.restoring { self.account.requests_ui(ui); }

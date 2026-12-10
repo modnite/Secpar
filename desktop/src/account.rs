@@ -1324,15 +1324,15 @@ impl Panel {
             ui.horizontal_top(|ui| {
                 let height = ui.available_height();
                 ui.allocate_ui_with_layout(egui::vec2(list_w, height), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    egui::ScrollArea::vertical().id_salt("friends-list").auto_shrink([false, false]).show(ui, |ui| list(self, ui));
+                    design::scroll(ui, egui::ScrollArea::vertical().id_salt("friends-list").auto_shrink([false, false]), |ui| list(self, ui));
                 });
                 ui.add_space(14.);
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    design::to_window_edge(ui, |ui| egui::ScrollArea::vertical().id_salt("friend-detail").auto_shrink([false, false]).show(ui, |ui| detail(self, ui)));
+                    design::to_window_edge(ui, |ui| design::scroll(ui, egui::ScrollArea::vertical().id_salt("friend-detail").auto_shrink([false, false]), |ui| detail(self, ui)));
                 });
             });
         } else {
-            design::to_window_edge(ui, |ui| egui::ScrollArea::vertical().id_salt("friends-page").auto_shrink([false, false]).show(ui, |ui| {
+            design::to_window_edge(ui, |ui| design::scroll(ui, egui::ScrollArea::vertical().id_salt("friends-page").auto_shrink([false, false]), |ui| {
                 list(self, ui);
                 ui.add_space(12.);
                 detail(self, ui);

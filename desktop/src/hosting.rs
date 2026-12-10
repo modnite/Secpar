@@ -411,7 +411,7 @@ impl Panel {
             } else { ui.label(egui::RichText::new("Hosting unavailable").color(design::MUTED)); }
             }
         };
-        if inline { contents(ui); } else { egui::ScrollArea::vertical().show(ui, contents); }
+        if inline { contents(ui); } else { design::scroll(ui, egui::ScrollArea::vertical(), contents); }
         if self.account_open {
             egui::Modal::new(egui::Id::new("hosting-account")).show(ctx, |ui| {
                 ui.set_width(420_f32.min(ctx.content_rect().width() - 48.));

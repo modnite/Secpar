@@ -179,7 +179,7 @@ impl App {
                             }
                         } else if page==2 {
                             let mut selected=None;
-                            egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-90.).max(80.)).show(ui,|ui|{
+                            design::scroll(ui, egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-90.).max(80.)),|ui|{
                                 for (id,name) in &self.displays {if row(ui,Icon::Display,name,"",false,self.display==*id,false).clicked(){selected=Some(id.clone());}}
                                 // The others can also open beside this one, each in its own window.
                                 if let Some(computer)=self.computer.clone().filter(|_| !self.guest_session && self.displays.len()>1) {
@@ -195,7 +195,7 @@ impl App {
                             });
                             if let Some(id)=selected {self.display=id.clone();self.send(Command::Display(id));self.menu_page=0;}
                         } else {
-                            egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-170.).max(80.)).show(ui,|ui|{
+                            design::scroll(ui, egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-170.).max(80.)),|ui|{
                                 ui.add_space(4.);
                                 let details=self.audio.as_ref().map(|a|a.details());
                                 egui::Frame::new().inner_margin(egui::Margin{left:FOOTER_LEFT as i8,..Default::default()}).show(ui,|ui|{

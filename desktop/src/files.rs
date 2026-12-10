@@ -1182,7 +1182,6 @@ impl Panel {
             bar.floating_allocated_width = 0.;
             bar.floating_width = 6.;
             bar.dormant_background_opacity = 0.;
-            bar.dormant_handle_opacity = 0.45;
             ui.spacing_mut().scroll = bar;
             let columns = Columns::new(ui.available_width());
             let heading_height = if inner >= 72. {
@@ -1193,7 +1192,7 @@ impl Panel {
             let mut toggle = None;
             let (mut menu, mut moving) = (None, None);
             let shown = self.view.shown();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).min_scrolled_height(0.).max_height((inner - heading_height).max(0.)).show(ui, |ui| {
+            design::scroll(ui, egui::ScrollArea::vertical().auto_shrink([false, false]).min_scrolled_height(0.).max_height((inner - heading_height).max(0.)), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 if shown.is_empty() {
                     ui.add_space(12.);
