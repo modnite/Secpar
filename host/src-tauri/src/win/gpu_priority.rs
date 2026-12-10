@@ -10,7 +10,7 @@ use windows::Win32::Security::{
     TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, SetPriorityClass, HIGH_PRIORITY_CLASS};
 
 /// D3DKMT_SCHEDULINGPRIORITYCLASS values.
 const HIGH: i32 = 4;
@@ -42,11 +42,15 @@ pub fn raise() -> String {
         };
         let set: unsafe extern "system" fn(HANDLE, i32) -> i32 = std::mem::transmute(set);
         let status = set(GetCurrentProcess(), class);
+        // The CPU side too: on 2026-12-10 two software-rendered Android emulators took about 70% of
+        // NIGG10's CPU, and capture, conversion and encoding stalled for up to 195 ms at normal
+        // priority (frames sent fell to 24-48 a second). Sunshine runs its process high as well.
+        let cpu = if SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS).is_ok() { ", CPU priority high" } else { ", CPU priority not raised" };
         let name = if nvidia { "high" } else { "realtime" };
         if status == 0 {
-            format!("stream: GPU priority raised to {name}")
+            format!("stream: GPU priority raised to {name}{cpu}")
         } else {
-            format!("stream: GPU priority not raised to {name} (status {status:#x})")
+            format!("stream: GPU priority not raised to {name} (status {status:#x}){cpu}")
         }
     }
 }
