@@ -420,6 +420,8 @@ pub struct Panel {
     pub manual_clicked: (bool, bool, bool),
     /// The computer shown large beside the list, by id.
     selected: Option<String>,
+    /// The computer streamed last, by id, from the client settings.
+    pub last_computer: String,
     guest_choice: Option<(FriendComputer, [bool; 5])>,
     guest_waiting: Option<String>,
     /// Set by the window: a session is open, so no second one starts.
@@ -543,7 +545,7 @@ impl Panel {
                         Vec::new()
                     },
                     manual: None,
-                    manual_clicked: (false, false, false), selected: None,
+                    manual_clicked: (false, false, false), selected: None, last_computer: String::new(),
                     guest_choice: None,
                     guest_waiting: None,
                     session_open: false,
@@ -585,7 +587,7 @@ impl Panel {
             requests: vec![],
             friend_computers: Vec::new(),
             manual: None,
-            manual_clicked: (false, false, false), selected: None,
+            manual_clicked: (false, false, false), selected: None, last_computer: String::new(),
             guest_choice: None,
             guest_waiting: None,
             session_open: false,
@@ -860,7 +862,9 @@ impl Panel {
             // Wide enough: the list on the left, the chosen computer large on the right.
             let split = ui.available_width() >= 540. && !tiles.is_empty();
             if split {
+                // Opens on the computer streamed last, else the first one that can connect.
                 let chosen = self.selected.as_ref().and_then(|id| tiles.iter().position(|t| &t.id == id))
+                    .or_else(|| tiles.iter().position(|t| !self.last_computer.is_empty() && t.id == self.last_computer))
                     .or_else(|| tiles.iter().position(|t| t.connect)).unwrap_or(0);
                 let list_w = (ui.available_width() * 0.34).clamp(200., 280.);
                 let mut pick = None;
@@ -895,7 +899,8 @@ impl Panel {
                             connect: Some(tile.connect), files: Some(tile.files),
                             menu: if tile.manual || tile.power { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
                         };
-                        actions.push((tile.friend, tile.id.clone(), tile.manual, crate::card::pane(ui, card, quality)));
+                        let last = !self.last_computer.is_empty() && tile.id == self.last_computer;
+                        actions.push((tile.friend, tile.id.clone(), tile.manual, crate::card::pane(ui, card, last, quality)));
                     });
                 });
                 if let Some(id) = pick { self.selected = Some(id); }

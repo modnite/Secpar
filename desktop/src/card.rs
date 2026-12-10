@@ -211,7 +211,7 @@ pub fn row(ui: &mut egui::Ui, name: &str, status: &str, colour: Color32, preview
 
 /// The chosen computer at full size: its screen with the name on it, then the stream quality
 /// (drawn by the caller), Connect and the other actions.
-pub fn pane(ui: &mut egui::Ui, mut card: Card, quality: &mut dyn FnMut(&mut egui::Ui)) -> Action {
+pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, quality: &mut dyn FnMut(&mut egui::Ui)) -> Action {
     let mut clicked = Action::default();
     let can_connect = card.connect == Some(true);
     let width = ui.available_width();
@@ -226,6 +226,13 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, quality: &mut dyn FnMut(&mut egui
             egui::Image::new(texture).uv(uv).corner_radius(12).paint_at(ui, rect);
         }
         None => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(rect.center() - egui::vec2(0., 20.), egui::vec2(40., 40.)), if can_connect { design::MUTED } else { design::LINE }),
+    }
+    if last {
+        // The computer streamed last, as on the pitch: a small label in the corner of its screen.
+        let label = one_line(ui, "JUMP BACK IN", 11., design::ACCENT, 200.);
+        let chip = egui::Rect::from_min_size(rect.min + egui::vec2(10., 10.), label.size() + egui::vec2(14., 6.));
+        ui.painter().rect_filled(chip, 4, Color32::from_rgba_unmultiplied(5, 7, 10, 230));
+        ui.painter().galley(chip.min + egui::vec2(7., 3.), label, design::ACCENT);
     }
     // The name sits on the picture, on a dark band, so the screen stays the largest thing here.
     let band = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 54.), rect.max);

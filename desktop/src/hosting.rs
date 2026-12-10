@@ -612,6 +612,9 @@ impl Panel {
         self.connected_rows(owner).len()
     }
 
+    /// The hosting service answered: this computer can be reached.
+    pub fn available(&self) -> bool { self.state.is_some() }
+
     pub fn paired_count(&self) -> usize {
         self.state.as_ref().map_or(0, |s| s.devices.len())
     }

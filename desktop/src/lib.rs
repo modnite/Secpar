@@ -1426,6 +1426,12 @@ impl App {
         let streaming = if self.command.is_some() { self.owned_connecting.as_ref().map(|(_, id)| id.clone()).or_else(|| self.computer.as_ref().map(|c| c.id.clone())) } else { None };
         let manual = self.computer.clone().filter(|_| self.computer_account.is_none());
         self.account.sync_previews(ctx, streaming.as_deref(), manual.as_ref());
+        // Remember the computer being streamed: Computers opens on it next time.
+        if let Some(id) = streaming.as_ref().filter(|id| **id != self.client.last_computer) {
+            self.client.last_computer = id.clone();
+            self.client.save();
+        }
+        self.account.last_computer.clone_from(&self.client.last_computer);
         let signed_out = std::mem::take(&mut self.account.signed_out);
         if signed_out && self.computer_account.is_some() {
             self.clipboard=None;self.audio_route.output(None);self.audio=None;self.capture(ctx,false); self.send(Command::Stop);
@@ -1502,6 +1508,17 @@ impl App {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 self.updates.button(ui);
                                 if self.account.toolbar(ui) { self.page = Page::Computers; }
+                                // Whether this computer can be reached; opens its hosting settings.
+                                #[cfg(any(windows, target_os = "linux"))]
+                                {
+                                    ui.add_space(6.);
+                                    let on = self.hosting.available();
+                                    let hint = if on { "This computer can be reached. Open hosting settings." } else { "Hosting is not running. Open hosting settings." };
+                                    if design::badge(ui, if on { "Hosting" } else { "Hosting off" }, on).on_hover_text(hint).clicked() {
+                                        self.page = Page::Settings;
+                                        ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-section"), 1usize));
+                                    }
+                                }
                             });
                         } else {
                             ui.label(&self.status);

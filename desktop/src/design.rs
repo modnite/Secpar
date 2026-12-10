@@ -43,8 +43,8 @@ pub fn configure(ctx: &egui::Context) {
     style.spacing.interact_size.y = CONTROL;
     // A plain bar in its own gutter. The default floating one is thin and lies over the controls.
     style.spacing.scroll = egui::style::ScrollStyle::solid();
-    style.spacing.scroll.bar_width = 10.;
-    style.spacing.scroll.bar_inner_margin = 6.;
+    style.spacing.scroll.bar_width = 8.;
+    style.spacing.scroll.bar_inner_margin = 14.;
     style
         .text_styles
         .insert(egui::TextStyle::Body, egui::FontId::proportional(14.));
@@ -83,6 +83,19 @@ pub fn brand_line(ui: &mut egui::Ui) {
     ui.painter().rect_filled(rect, 0, LINE);
     ui.painter().rect_filled(mint, 0, ACCENT);
     ui.painter().rect_filled(orange, 0, ORANGE);
+}
+
+/// A small pill with a status dot, such as Hosting in the header. Returns its response.
+pub fn badge(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
+    let font = egui::FontId::proportional(13.);
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.into(), font, if on { TEXT } else { MUTED }));
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 34., 30.), egui::Sense::click());
+    let fill = if response.hovered() { Color32::from_rgb(28, 35, 46) } else { SURFACE };
+    ui.painter().rect(rect, 15, fill, Stroke::new(1_f32, LINE), egui::StrokeKind::Inside);
+    ui.painter().circle_filled(egui::pos2(rect.left() + 15., rect.center().y), 3.5, if on { ACCENT } else { Color32::from_rgb(75, 85, 99) });
+    ui.painter().galley(egui::pos2(rect.left() + 25., rect.center().y - galley.size().y / 2.), galley, TEXT);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// The main sections as pills in one strip. Returns the index clicked, if any.
