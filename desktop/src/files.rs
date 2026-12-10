@@ -313,6 +313,8 @@ pub struct Panel {
     ctx: egui::Context,
     save_dir: PathBuf,
     save_changed: Option<String>,
+    /// Back to Computers was pressed.
+    leave: bool,
     chosen: Option<String>,
     /// An account computer waiting for the account worker to hand over its credential.
     pending: Option<String>,
@@ -349,6 +351,7 @@ impl Panel {
             ctx,
             save_dir,
             save_changed: None,
+            leave: false,
             chosen: None,
             pending: None,
             pending_since: None,
@@ -471,6 +474,8 @@ impl Panel {
         panel
     }
 
+    /// Back to Computers was pressed, once.
+    pub fn take_leave(&mut self) -> bool { std::mem::take(&mut self.leave) }
     /// A new save folder to remember, once.
     pub fn take_save_dir(&mut self) -> Option<String> {
         self.save_changed.take()
@@ -739,7 +744,11 @@ impl Panel {
             self.fail(&why);
         }
         let mut action = None;
-        design::page_header(ui, "Files", |ui| {
+        let mut leave = false;
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            leave = design::icon_button(ui, crate::icons::Icon::Back, "Back to computers").clicked();
+            ui.heading("Files");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if self.view.conn != Conn::Idle && !matches!(self.view.conn, Conn::Closed(_)) && ui.add(egui::Button::new(if self.view.conn == Conn::Online { "Disconnect" } else { "Cancel" })).clicked() {
                 self.close();
             }
@@ -750,6 +759,8 @@ impl Panel {
                 });
             }
         });
+        });
+        if leave { self.leave = true; }
         ui.add_space(6.);
         match self.view.conn.clone() {
             Conn::Idle | Conn::Closed(_) => {
@@ -919,7 +930,8 @@ impl Panel {
                 return;
             }
             ui.spacing_mut().item_spacing.y = 0.;
-            let columns = Columns::new(ui.available_width());
+            // The rows sit beside the scroll bar's gutter, so the header leaves room for it too.
+            let columns = Columns::new(ui.available_width() - ui.spacing().scroll.allocated_width());
             let heading_height = if inner >= 72. { header(ui, &columns); 26. } else { 0. };
             let mut open = None;
             egui::ScrollArea::vertical().auto_shrink([false, false]).min_scrolled_height(0.).max_height((inner - heading_height).max(0.)).show(ui, |ui| {

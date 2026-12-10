@@ -117,7 +117,8 @@ pub fn tabs(ui: &mut egui::Ui, labels: &[&str], chosen: usize) -> Option<usize> 
         let pos = rect.center() - galley.size() / 2.;
         ui.painter().galley(pos, galley, TEXT);
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
-        if response.clicked() && !on { picked = Some(index); }
+        // The chosen tab still answers: from a page under it, such as Files, it goes back up.
+        if response.clicked() { picked = Some(index); }
     }
     picked
 }
@@ -232,6 +233,80 @@ pub fn segmented(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<u
         }
     }
     picked
+}
+
+/// A round initial, for the account and for friends.
+pub fn avatar(ui: &mut egui::Ui, name: &str, size: f32, sense: egui::Sense) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), sense);
+    let fill = if response.hovered() && sense.senses_click() { Color32::from_rgb(41, 51, 66) } else { Color32::from_rgb(31, 39, 51) };
+    ui.painter().circle_filled(rect.center(), size / 2., fill);
+    let initial: String = name.trim_start_matches('@').chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initial, egui::FontId::proportional((size * 0.42).round()), TEXT);
+    response
+}
+
+/// A small upper-case heading over a part of a list, such as Yours or Friends.
+pub fn list_heading(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(6.);
+    ui.horizontal(|ui| {
+        ui.add_space(10.);
+        ui.label(RichText::new(text.to_uppercase()).size(11.).strong().color(MUTED).extra_letter_spacing(0.6));
+    });
+    ui.add_space(2.);
+}
+
+/// A pill text field with a leading search glyph. Returns its response.
+pub fn search(ui: &mut egui::Ui, text: &mut String, hint: &str) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, CONTROL), egui::Sense::hover());
+    ui.painter().rect(rect, (CONTROL / 2.) as u8, Color32::from_rgb(8, 10, 14), Stroke::new(1_f32, LINE), egui::StrokeKind::Inside);
+    crate::icons::paint(ui, crate::icons::Icon::Search, egui::Rect::from_center_size(egui::pos2(rect.left() + 18., rect.center().y), egui::vec2(14., 14.)), MUTED);
+    let field = egui::Rect::from_min_max(egui::pos2(rect.left() + 30., rect.top()), egui::pos2(rect.right() - 10., rect.bottom()));
+    ui.put(field, egui::TextEdit::singleline(text).hint_text(hint).frame(false).vertical_align(egui::Align::Center).margin(egui::vec2(2., 0.)))
+}
+
+/// Settings sections down the left: an icon and a name, the chosen one filled.
+pub fn side_nav(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], chosen: usize) -> Option<usize> {
+    let mut picked = None;
+    for (index, (icon, label)) in items.iter().enumerate() {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.), egui::Sense::click());
+        let on = index == chosen;
+        if on { ui.painter().rect_filled(rect, 8, Color32::from_rgb(28, 35, 47)); }
+        else if response.hovered() { ui.painter().rect_filled(rect, 8, Color32::from_rgb(22, 28, 37)); }
+        crate::icons::paint(ui, *icon, egui::Rect::from_center_size(egui::pos2(rect.left() + 18., rect.center().y), egui::vec2(16., 16.)), if on { ACCENT } else { MUTED });
+        ui.painter().text(egui::pos2(rect.left() + 36., rect.center().y), egui::Align2::LEFT_CENTER, *label,
+            if on { egui::FontId::new(13., egui::FontFamily::Proportional) } else { egui::FontId::proportional(13.) }, if on { TEXT } else { MUTED });
+        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
+        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on { picked = Some(index); }
+        ui.add_space(2.);
+    }
+    picked
+}
+
+/// An in-app banner: a glyph, a line of text and its buttons at the right, on one surface.
+pub fn banner<R>(ui: &mut egui::Ui, icon: crate::icons::Icon, text: impl Into<egui::WidgetText>, buttons: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    surface().inner_margin(egui::Margin { left: 14, right: 8, top: 6, bottom: 6 }).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.set_min_height(30.);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(16., 16.), egui::Sense::hover());
+            crate::icons::paint(ui, icon, rect, ACCENT);
+            ui.add_space(4.);
+            let text = text.into();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let out = buttons(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(text).truncate()));
+                out
+            }).inner
+        }).inner
+    }).inner
+}
+
+/// A small pill button, for banners and rows.
+pub fn pill(text: &str, primary: bool) -> egui::Button<'_> {
+    let button = if primary { egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(0, 38, 28))).fill(ACCENT).stroke(Stroke::NONE) }
+        else { egui::Button::new(text) };
+    button.corner_radius(14).min_size(egui::vec2(72., 28.))
 }
 
 #[cfg(test)]

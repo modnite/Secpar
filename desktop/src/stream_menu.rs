@@ -8,7 +8,7 @@ const RED:Color32=Color32::from_rgb(242,105,94);
 
 fn row(ui:&mut egui::Ui,kind:Icon,label:&str,value:&str,arrow:bool,checked:bool,danger:bool)->Response {
     let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),34.),Sense::click());
-    if response.hovered() || response.has_focus(){ui.painter().rect_filled(rect,3.,Color32::from_white_alpha(12));}
+    if response.hovered() || response.has_focus(){ui.painter().rect_filled(rect,6.,Color32::from_rgb(28,35,47));}
     let color=if danger {RED}else{TEXT};
     icon(ui,kind,Rect::from_min_size(rect.min+egui::vec2(9.,7.),egui::vec2(20.,20.)),color);
     let right=rect.right()-12.;
@@ -66,7 +66,7 @@ impl App {
             .fixed_pos(egui::pos2(12.,12.)).show(ctx,|ui|{
                 ui.spacing_mut().button_padding=egui::vec2(8.,8.);
                 if ui.add_sized([40.,40.],egui::Button::image(egui::Image::new((self.mark.id(),egui::vec2(24.,24.))))
-                    .fill(Color32::from_rgba_unmultiplied(25,27,29,135)).stroke(Stroke::NONE).corner_radius(6))
+                    .fill(Color32::from_rgba_unmultiplied(11,14,19,150)).stroke(Stroke::new(1.,Color32::from_rgba_unmultiplied(49,59,73,150))).corner_radius(20))
                     .on_hover_text("Stream menu").clicked(){self.stream_menu_open=!self.stream_menu_open;self.menu_page=0;}
             }));
         // hidden (escape keys + S): no button, and nothing on screen counts as hovering it
@@ -77,11 +77,13 @@ impl App {
         let strip=self.texture.is_some() && (self.show_stream_stats || waiting.is_some());
         if strip {
             let left=if self.menu_button_hidden {12.} else {60.};
+            // A slim pill centred at the top, sized to its text, clear of the menu button.
+            let width=ctx.content_rect().width();
+            let inner=(width-2.*left-28.).max(80.);
             egui::Area::new(egui::Id::new("stream-stats")).order(egui::Order::Middle).interactable(false)
-                .fixed_pos(egui::pos2(0.,0.)).show(ctx,|ui|{
-                    let width=ctx.content_rect().width();
-                    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(15,17,19,215)).inner_margin(egui::Margin{left:left as i8,right:left as i8,top:0,bottom:0}).show(ui,|ui|{
-                        let inner=width-2.*left;
+                .anchor(Align2::CENTER_TOP,egui::vec2(0.,12.)).show(ctx,|ui|{
+                    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(11,14,19,240)).stroke(Stroke::new(1.,Color32::from_rgb(49,59,73)))
+                        .corner_radius(STRIP_HEIGHT as u8/2+2).inner_margin(egui::Margin::symmetric(14,2)).show(ui,|ui|{
                         let text=if waiting.is_some() {
                             "This computer's Secpar can't resize a live stream yet. Update it there, then pick the resolution again.".to_string()
                         } else {
@@ -90,7 +92,8 @@ impl App {
                                 format!("{:.0} decoded · {:.0} drawn fps · {d}", self.frame_rates.3, self.frame_rates.4)
                             }).as_deref())
                         };
-                        ui.allocate_ui_with_layout(Vec2::new(inner,STRIP_HEIGHT),egui::Layout::centered_and_justified(egui::Direction::LeftToRight),|ui|{
+                        let galley=ui.painter().layout_no_wrap(text.clone(),FontId::proportional(13.),TEXT);
+                        ui.allocate_ui_with_layout(Vec2::new(galley.size().x.min(inner),STRIP_HEIGHT),egui::Layout::centered_and_justified(egui::Direction::LeftToRight),|ui|{
                             ui.add(egui::Label::new(egui::RichText::new(text).size(13.).color(TEXT)).truncate());
                         });
                     });
@@ -101,8 +104,8 @@ impl App {
             return;
         }
         let panel=egui::Area::new(egui::Id::new("stream-menu-panel")).order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(60.,if strip {34.}else{12.})).show(ctx,|ui|{
-                egui::Frame::new().fill(Color32::from_rgba_unmultiplied(25,27,29,246)).corner_radius(5).inner_margin(6).show(ui,|ui|{
+            .fixed_pos(egui::pos2(60.,12.)).show(ctx,|ui|{
+                egui::Frame::new().fill(Color32::from_rgba_unmultiplied(17,21,28,248)).stroke(Stroke::new(1.,Color32::from_rgb(49,59,73))).corner_radius(12).inner_margin(6).show(ui,|ui|{
                     ui.set_width(250.);ui.spacing_mut().item_spacing.y=0.;
                     // Scroll bars beside the rows, not over them.
                     ui.spacing_mut().scroll=egui::style::ScrollStyle::solid();

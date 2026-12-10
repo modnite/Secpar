@@ -232,15 +232,28 @@ fn initial_page() -> Page {
     if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.starts_with("client-settings")) {return Page::ClientSettings;}
     #[cfg(feature="ui-review")]
     if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.starts_with("files")) {return Page::Files;}
+    #[cfg(feature = "ui-review")]
+    if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.starts_with("friends")) {return Page::Friends;}
     #[cfg(feature="ui-review")]
     if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.starts_with("settings")) {return Page::Settings;}
     Page::Computers
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Footer { Connected, Friends, Paired }
+enum Footer { Connected, Paired }
+/// Settings sections, in order. Hosting only where this app can host.
+fn settings_sections() -> &'static [(icons::Icon, &'static str)] {
+    if cfg!(any(windows, target_os = "linux")) {
+        &[(icons::Icon::Display, "Stream"), (icons::Icon::Decoder, "Hosting"), (icons::Icon::Users, "Account"), (icons::Icon::Stats, "About and logs")]
+    } else {
+        &[(icons::Icon::Display, "Stream"), (icons::Icon::Users, "Account"), (icons::Icon::Stats, "About and logs")]
+    }
+}
+const SECTION_HOST: usize = 1;
+fn section_index(name: &str) -> usize { settings_sections().iter().position(|(_, n)| *n == name).unwrap_or(0) }
 #[derive(PartialEq)]
 enum Page {
     Computers,
+    Friends,
     Files,
     Hosting,
     Settings,
@@ -569,12 +582,17 @@ impl App {
         let signed_in = self.account.user.is_some();
         let mut open: Option<Footer> = ui.ctx().data(|d| d.get_temp(key))
             .or_else(|| self.hosting.review_paired_open().then_some(Footer::Paired));
-        if open == Some(Footer::Friends) && !signed_in { open = None; }
         let connected = self.hosting.connected_count(ui.ctx(), owner.as_deref());
         let mut sections = vec![(Footer::Connected, "Connected to this computer", connected)];
-        if signed_in { sections.push((Footer::Friends, "Friends", self.account.friends_count())); }
-        sections.push((Footer::Paired, "Paired devices", self.hosting.paired_count()));
-        design::surface().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+        sections.push((Footer::Paired, "Devices with access", self.hosting.paired_count()));
+        // Closed, it is a plain status line; open, a surface holds the list above it.
+        let frame = if open.is_some() { design::surface().inner_margin(egui::Margin::symmetric(12, 8)) }
+            else { egui::Frame::NONE.inner_margin(egui::Margin { left: 2, right: 2, top: 8, bottom: 0 }) };
+        if open.is_none() {
+            let r = ui.available_rect_before_wrap();
+            ui.painter().hline(r.x_range(), r.top(), egui::Stroke::new(1_f32, design::LINE));
+        }
+        frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             if let Some(section) = open {
                 egui::ScrollArea::vertical().id_salt(("computers-footer-list", section as u8))
@@ -583,7 +601,6 @@ impl App {
                         ui.spacing_mut().item_spacing.y = 10.;
                         match section {
                             Footer::Connected => self.hosting.connected_list_ui(ui, owner.as_deref()),
-                            Footer::Friends => self.account.friends_list_ui(ui),
                             Footer::Paired => self.hosting.paired_list_ui(ui, !signed_in),
                         }
                     });
@@ -1498,16 +1515,38 @@ impl App {
                         if self.command.is_none() {
                             // The main sections as pills beside the wordmark.
                             ui.add_space(12.);
-                            let chosen = if matches!(self.page, Page::Settings | Page::Hosting | Page::ClientSettings) { 1 } else { 0 };
-                            if let Some(picked) = design::tabs(ui, &["Computers", "Settings"], chosen) {
-                                self.page = if picked == 0 { Page::Computers } else { Page::Settings };
+                            // Friends only means something with an account.
+                            let pages: &[(Page, &str)] = if self.account.user.is_some() {
+                                &[(Page::Computers, "Computers"), (Page::Friends, "Friends"), (Page::Settings, "Settings")]
+                            } else { &[(Page::Computers, "Computers"), (Page::Settings, "Settings")] };
+                            if self.page == Page::Friends && self.account.user.is_none() { self.page = Page::Computers; }
+                            let chosen = pages.iter().position(|(page, _)| *page == self.page
+                                || *page == Page::Settings && matches!(self.page, Page::Hosting | Page::ClientSettings)
+                                || *page == Page::Computers && self.page == Page::Files).unwrap_or(0);
+                            let labels: Vec<&str> = pages.iter().map(|(_, label)| *label).collect();
+                            if let Some(picked) = design::tabs(ui, &labels, chosen) {
+                                self.page = match picked { 0 => Page::Computers, 1 if pages.len() == 3 => Page::Friends, _ => Page::Settings };
                             }
                         }
                         if self.command.is_none() {
                             // Refresh, sign in or out, and updates, as on Android.
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                // The account as one round initial; its menu holds what the icons did.
+                                if let Some(handle) = self.account.user.as_ref().map(|u| u.handle.clone()) {
+                                    let avatar = design::avatar(ui, &handle, 30., egui::Sense::click()).on_hover_text(format!("@{handle}"));
+                                    egui::Popup::menu(&avatar).show(|ui| {
+                                        ui.label(egui::RichText::new(format!("@{handle}")).strong());
+                                        ui.separator();
+                                        if ui.button("Refresh").clicked() { self.account.refresh(); }
+                                        if ui.button("Account settings").clicked() {
+                                            self.page = Page::Settings;
+                                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings-section"), section_index("Account")));
+                                        }
+                                        if ui.button("Sign out").clicked() { self.account.sign_out(); }
+                                    });
+                                    ui.add_space(4.);
+                                }
                                 self.updates.button(ui);
-                                if self.account.toolbar(ui) { self.page = Page::Computers; }
                                 // Whether this computer can be reached; opens its hosting settings.
                                 #[cfg(any(windows, target_os = "linux"))]
                                 {
@@ -1710,10 +1749,6 @@ impl App {
                         }
                     }
                 } else if self.command.is_none() || self.managed_stream {
-                    if self.page==Page::Files {
-                        if ui.button("Back to computers").clicked(){self.page=Page::Computers;}
-                        ui.add_space(8.);
-                    }
                     if self.page == Page::Files {
                         let manual = self.computer.clone().filter(|_| self.computer_account.is_none());
                         let picks = self.account.picks(manual.as_ref());
@@ -1721,38 +1756,53 @@ impl App {
                         if let Some(files::Action::Owned(id)) = self.files.ui(ui, &picks, &note) {
                             self.account.connect_owned_for_files(id);
                         }
+                        if self.files.take_leave() { self.page = Page::Computers; }
                         if let Some(dir) = self.files.take_save_dir() {
                             self.client.files_dir = dir;
                             self.client.save();
                         }
+                    } else if self.page == Page::Friends {
+                        self.account.friends_page_ui(ui);
                     } else if matches!(self.page, Page::Settings | Page::ClientSettings | Page::Hosting) {
                         let settings_scroll=egui::ScrollArea::vertical().id_salt("settings-page").auto_shrink([false, false]);
-                        // Sections on the left, the chosen section's rows on the right.
-                        let sections: &[&str] = if cfg!(any(windows,target_os="linux")) { &["Client", "Host", "General"] } else { &["Client", "General"] };
+                        // Sections down the left on a wide window, a segmented strip on a narrow one.
+                        let sections = settings_sections();
                         let key = egui::Id::new("settings-section");
-                        let first = if self.page == Page::Hosting || std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("host")) { 1 } else { 0 };
+                        let first = if self.page == Page::Hosting || std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("host")) { SECTION_HOST } else { 0 };
                         let mut section: usize = ctx.data(|d| d.get_temp(key)).unwrap_or(first).min(sections.len() - 1);
-                        // The sections as one segmented control across the top, then the section.
-                        if let Some(picked) = design::segmented(ui, sections, section) { section = picked; }
-                        ui.add_space(10.);
-                        let size = ui.available_size();
-                        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+                        let wide = ui.available_width() >= 600.;
+                        let mut body = |this: &mut Self, ui: &mut egui::Ui, section: usize| {
                             settings_scroll.show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                match sections[section] {
-                                    "Client" => { if self.client.ui(ui) { self.options=self.client.options(); self.client.save(); } }
-                                    "Host" => self.hosting.inline_ui(ui, ctx, &mut self.account),
-                                    // Account, About and Logs together: each alone left most of the page empty.
+                                ui.set_width(ui.available_width() - 14.);
+                                match sections[section].1 {
+                                    "Stream" => { if this.client.ui(ui) { this.options=this.client.options(); this.client.save(); } }
+                                    "Hosting" => this.hosting.inline_ui(ui, ctx, &mut this.account),
+                                    "Account" => this.account.account_ui(ui),
                                     _ => {
-                                        self.account.account_ui(ui);
+                                        this.updates.about_ui(ui);
                                         ui.add_space(8.);
-                                        self.updates.about_ui(ui);
-                                        ui.add_space(8.);
-                                        self.logs.ui(ui);
+                                        this.logs.ui(ui);
                                     }
                                 }
                             });
-                        });
+                        };
+                        if wide {
+                            ui.horizontal_top(|ui| {
+                                ui.allocate_ui_with_layout(egui::vec2(180., ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    ui.set_width(180.);
+                                    if let Some(picked) = design::side_nav(ui, sections, section) { section = picked; }
+                                });
+                                ui.add_space(14.);
+                                let size = ui.available_size();
+                                ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| body(self, ui, section));
+                            });
+                        } else {
+                            let labels: Vec<&str> = sections.iter().map(|(_, label)| *label).collect();
+                            if let Some(picked) = design::segmented(ui, &labels, section) { section = picked; }
+                            ui.add_space(10.);
+                            let size = ui.available_size();
+                            ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| body(self, ui, section));
+                        }
                         ctx.data_mut(|d| d.insert_temp(key, section));
                     } else {
                         let max_list_height = (ui.available_height() * 0.45).max(44.);
@@ -1826,11 +1876,13 @@ impl App {
                             }
                             // Without an account a computer is still paired by its link, kept out of the way.
                             if self.account.user.is_none() {
-                                ui.add_space(8.);
+                                ui.add_space(12.);
                                 let text = if self.pair_open { "Hide" } else { "Use without an account" };
-                                if ui.add(egui::Label::new(egui::RichText::new(text).color(design::ACCENT)).sense(egui::Sense::click())).clicked() {
-                                    self.pair_open = !self.pair_open;
-                                }
+                                ui.vertical_centered(|ui| {
+                                    if ui.add(egui::Label::new(egui::RichText::new(text).size(13.).color(design::MUTED)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                        self.pair_open = !self.pair_open;
+                                    }
+                                });
                                 if self.pair_open { self.pairing_ui(ui, ctx); }
                             }
                         });

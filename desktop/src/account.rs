@@ -420,6 +420,10 @@ pub struct Panel {
     pub manual_clicked: (bool, bool, bool),
     /// The computer shown large beside the list, by id.
     selected: Option<String>,
+    /// The friend shown beside the list on Friends, by id.
+    friend_selected: Option<String>,
+    /// Filters the computer list.
+    pub computer_filter: String,
     /// The computer streamed last, by id, from the client settings.
     pub last_computer: String,
     guest_choice: Option<(FriendComputer, [bool; 5])>,
@@ -545,7 +549,7 @@ impl Panel {
                         Vec::new()
                     },
                     manual: None,
-                    manual_clicked: (false, false, false), selected: None, last_computer: String::new(),
+                    manual_clicked: (false, false, false), selected: None, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
                     guest_choice: None,
                     guest_waiting: None,
                     session_open: false,
@@ -587,7 +591,7 @@ impl Panel {
             requests: vec![],
             friend_computers: Vec::new(),
             manual: None,
-            manual_clicked: (false, false, false), selected: None, last_computer: String::new(),
+            manual_clicked: (false, false, false), selected: None, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
             guest_choice: None,
             guest_waiting: None,
             session_open: false,
@@ -667,6 +671,8 @@ impl Panel {
             }
         });
     }
+    pub fn refresh(&mut self) { if self.user.is_some() { self.send(Command::Refresh); } }
+    pub fn sign_out(&mut self) { self.send(Command::SignOut); }
     pub fn toolbar(&mut self,ui:&mut eframe::egui::Ui)->bool {
         let signed_in=self.user.is_some();
         let auth=crate::icons::button(ui,if signed_in {crate::icons::Icon::Exit}else{crate::icons::Icon::SignIn},if signed_in {"Sign out"}else{"Sign in"},!self.busy);
@@ -790,11 +796,16 @@ impl Panel {
     }
     /// The sign in, sign up and recovery form.
     pub fn sign_in_ui(&mut self, ui: &mut eframe::egui::Ui) {
-        crate::design::surface().inner_margin(12).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if let Some(request) = self.form.ui(ui, self.busy) {
-                self.send(Command::Auth(request));
-            }
+        // One narrow column in the middle of the page, like the other apps' sign in.
+        let width = ui.available_width().min(340.);
+        ui.add_space(((ui.available_height() - 330.) / 3.).clamp(8., 80.));
+        ui.vertical_centered(|ui| {
+            ui.allocate_ui_with_layout(eframe::egui::vec2(width, 0.), eframe::egui::Layout::top_down(eframe::egui::Align::Min), |ui| {
+                ui.set_width(width);
+                if let Some(request) = self.form.ui(ui, self.busy) {
+                    self.send(Command::Auth(request));
+                }
+            });
         });
     }
     pub fn computers_ui(&mut self, ui: &mut eframe::egui::Ui, quality: &mut dyn FnMut(&mut eframe::egui::Ui)) -> Option<String> {
@@ -872,7 +883,18 @@ impl Panel {
                     ui.allocate_ui_with_layout(egui::vec2(list_w, 0.), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_width(list_w);
                         ui.spacing_mut().item_spacing.y = 2.;
+                        // A long list gets a filter; a short one is read at a glance.
+                        if tiles.len() >= 5 {
+                            design::search(ui, &mut self.computer_filter, "Find a computer");
+                            ui.add_space(2.);
+                        }
+                        let filter = self.computer_filter.trim().to_lowercase();
+                        let both = tiles.iter().any(|t| t.friend.is_some()) && tiles.iter().any(|t| t.friend.is_none());
+                        let mut heading = None;
                         for (index, tile) in tiles.iter().enumerate() {
+                            if tiles.len() >= 5 && !filter.is_empty() && !tile.name.to_lowercase().contains(&filter) { continue; }
+                            let part = if tile.friend.is_some() { "Friends" } else { "Yours" };
+                            if both && heading != Some(part) { design::list_heading(ui, part); heading = Some(part); }
                             let response = crate::card::row(ui, &tile.name, &tile.status, tile.color, tile.preview.as_ref(), index == chosen, tile.connect);
                             if response.clicked() { pick = Some(tile.id.clone()); }
                             if response.double_clicked() && tile.connect {
@@ -1194,23 +1216,14 @@ impl Panel {
             return;
         }
         let mut answered = None;
-        crate::design::group(ui, "Requests", |ui| {
-            ui.spacing_mut().item_spacing.y = 10.;
-            for (id, text, yes, no) in waiting {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(crate::design::CONTROL);
-                    ui.add(egui::Label::new(text).truncate());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!self.busy, egui::Button::new(no.label())).clicked() {
-                            answered = Some((no, id.clone()));
-                        }
-                        if ui.add_enabled(!self.busy, crate::design::primary(yes.label()).min_size(egui::vec2(72., crate::design::CONTROL))).clicked() {
-                            answered = Some((yes, id.clone()));
-                        }
-                    });
-                });
-            }
-        });
+        for (id, text, yes, no) in waiting {
+            let icon = if matches!(yes, Answer::AcceptFriend) { crate::icons::Icon::Users } else { crate::icons::Icon::Display };
+            crate::design::banner(ui, icon, text, |ui| {
+                if ui.add_enabled(!self.busy, crate::design::pill(yes.label(), true)).clicked() { answered = Some((yes, id.clone())); }
+                if ui.add_enabled(!self.busy, crate::design::pill(no.label(), false)).clicked() { answered = Some((no, id.clone())); }
+            });
+            ui.add_space(6.);
+        }
         ui.add_space(8.);
         // An answered request leaves at once rather than at the next refresh.
         if let Some((answer, id)) = answered {
@@ -1218,6 +1231,197 @@ impl Panel {
             self.requests.retain(|r| r.id != id);
             if matches!(answer, Answer::DeclineFriend) { self.friends.retain(|f| f.id != id); }
         }
+    }
+    /// Friends: add people and answer requests on the left, the chosen friend on the right.
+    pub fn friends_page_ui(&mut self, ui: &mut eframe::egui::Ui) {
+        use crate::design;
+        use eframe::egui;
+        let Some(own) = self.user.as_ref().map(|u| u.id.clone()) else { return };
+        let accepted: Vec<Friend> = self.friends.iter().filter(|f| f.state == "accepted").cloned().collect();
+        let incoming: Vec<Friend> = self.friends.iter().filter(|f| f.state == "pending" && f.requester != own).cloned().collect();
+        let sent: Vec<Friend> = self.friends.iter().filter(|f| f.state == "pending" && f.requester == own).cloned().collect();
+        let chosen = self.friend_selected.clone().filter(|id| accepted.iter().chain(&sent).any(|f| &f.id == id))
+            .or_else(|| accepted.first().or(sent.first()).map(|f| f.id.clone()));
+        let split = ui.available_width() >= 540.;
+        let list_w = if split { (ui.available_width() * 0.34).clamp(200., 260.) } else { ui.available_width() };
+        let mut pick = None;
+        let mut list = |this: &mut Self, ui: &mut egui::Ui| {
+            ui.set_width(list_w);
+            ui.spacing_mut().item_spacing.y = 2.;
+            let edit = design::search(ui, &mut this.query, "Add a friend by username");
+            if edit.changed() { this.query_at = Some(Instant::now()); }
+            let wanted = this.query.trim().to_string();
+            if this.asked.as_deref() != Some(&wanted) {
+                if this.query_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(300)) {
+                    this.asked = Some(wanted.clone());
+                    this.query_at = None;
+                    let _ = this.tx.try_send(Command::Search(wanted.clone()));
+                } else {
+                    ui.ctx().request_repaint_after(Duration::from_millis(300));
+                }
+            }
+            if !wanted.is_empty() {
+                ui.add_space(4.);
+                if this.people.is_empty() { ui.horizontal(|ui| { ui.add_space(10.); ui.weak("No one found"); }); }
+                for person in this.people.clone() {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(40.);
+                        ui.add_space(6.);
+                        design::avatar(ui, &person.handle, 28., egui::Sense::hover());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            match person.relation.as_str() {
+                                "none" => if ui.add_enabled(!this.busy, design::pill("Add", true).min_size(egui::vec2(56., 28.))).clicked() {
+                                    this.send(Command::Action(Action::Invite(person.handle.clone())));
+                                },
+                                "friend" => { ui.label(egui::RichText::new("Friend").size(12.).color(design::MUTED)); }
+                                "requested" => { ui.label(egui::RichText::new("Sent").size(12.).color(design::MUTED)); }
+                                _ => { ui.label(egui::RichText::new("Asked you").size(12.).color(design::MUTED)); }
+                            }
+                            ui.add(egui::Label::new(format!("@{}", person.handle)).truncate());
+                        });
+                    });
+                }
+            }
+            if !incoming.is_empty() {
+                design::list_heading(ui, "Requests");
+                for friend in &incoming {
+                    design::surface().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(egui::RichText::new(format!("@{}", friend.handle)).strong()).truncate());
+                        ui.add_space(6.);
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!this.busy, design::pill("Accept", true)).clicked() { this.answer(Answer::AcceptFriend, friend.id.clone()); }
+                            if ui.add_enabled(!this.busy, design::pill("Decline", false)).clicked() { this.answer(Answer::DeclineFriend, friend.id.clone()); }
+                        });
+                    });
+                    ui.add_space(4.);
+                }
+            }
+            let mut person_row = |ui: &mut egui::Ui, friend: &Friend, sub: &str, colour: egui::Color32| {
+                let selected = chosen.as_deref() == Some(friend.id.as_str());
+                let response = crate::card::person(ui, &friend.handle, sub, colour, selected);
+                if response.clicked() { pick = Some(friend.id.clone()); }
+            };
+            design::list_heading(ui, "Friends");
+            if accepted.is_empty() { ui.horizontal(|ui| { ui.add_space(10.); ui.weak("No friends yet"); }); }
+            for friend in &accepted {
+                let online = this.friend_computers.iter().any(|c| c.owner_handle == friend.handle);
+                let (sub, colour) = if online { (format!("@{} · Computer online", friend.handle), design::OK) } else { (format!("@{}", friend.handle), design::MUTED) };
+                person_row(ui, friend, &sub, colour);
+            }
+            if !sent.is_empty() {
+                design::list_heading(ui, "Sent");
+                for friend in &sent { person_row(ui, friend, &format!("@{} · Waiting", friend.handle), design::MUTED); }
+            }
+            if !this.blocked.is_empty() {
+                ui.add_space(6.);
+                egui::CollapsingHeader::new(egui::RichText::new("Blocked").size(12.).color(design::MUTED)).show(ui, |ui| {
+                    for person in this.blocked.clone() {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Label::new(format!("@{}", person.handle)).truncate());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add_enabled(!this.busy, design::pill("Unblock", false)).clicked() { this.send(Command::Action(Action::Unblock(person.id))); }
+                            });
+                        });
+                    }
+                });
+            }
+        };
+        let detail = |this: &mut Self, ui: &mut egui::Ui| {
+            let Some(friend) = chosen.as_ref().and_then(|id| this.friends.iter().find(|f| &f.id == id)).cloned() else {
+                ui.add_space(40.);
+                ui.vertical_centered(|ui| { ui.label(egui::RichText::new("Add a friend by username to share computers.").color(design::MUTED)); });
+                return;
+            };
+            ui.horizontal(|ui| {
+                design::avatar(ui, &friend.handle, 52., egui::Sense::hover());
+                ui.add_space(8.);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    ui.add_space(6.);
+                    ui.label(egui::RichText::new(&friend.handle).size(22.).strong());
+                    ui.label(egui::RichText::new(if friend.state == "accepted" { format!("@{}", friend.handle) } else { format!("@{} · request sent", friend.handle) }).size(13.).color(design::MUTED));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button("…", |ui| {
+                        if ui.button("Block").clicked() { this.send(Command::Action(Action::Block(friend.id.clone()))); ui.close(); }
+                    });
+                    let label = if friend.state == "pending" { "Cancel request" } else { "Remove friend" };
+                    if ui.add_enabled(!this.busy, egui::Button::new(egui::RichText::new(label).color(design::BAD)).corner_radius(15).min_size(egui::vec2(0., 30.))).clicked() {
+                        this.send(Command::Action(Action::Remove(friend.id.clone())));
+                    }
+                });
+            });
+            ui.add_space(12.);
+            if friend.state != "accepted" { return; }
+            design::group(ui, "On your computers", |ui| {
+                design::row(ui, "Allow to connect", |ui| {
+                    let chosen = if friend.connect == "always" { 1 } else { 0 };
+                    ui.allocate_ui(egui::vec2(design::value_width(ui), design::CONTROL + 4.), |ui| {
+                        if let Some(picked) = design::segmented(ui, &["Ask first", "Any time"], chosen) {
+                            let value = if picked == 1 { "always" } else { "ask" };
+                            this.send(Command::Action(Action::Setting { id: friend.id.clone(), input: None, connect: Some(value) }));
+                        }
+                    });
+                });
+                let mut keyboard = friend.keyboard();
+                if ui.add_enabled_ui(!this.busy, |ui| design::switch_row(ui, &mut keyboard, "Use the keyboard")).inner {
+                    this.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: Some(keyboard), mouse: None, browse: None }));
+                }
+                let mut mouse = friend.mouse();
+                if ui.add_enabled_ui(!this.busy, |ui| design::switch_row(ui, &mut mouse, "Use the mouse")).inner {
+                    this.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: None, mouse: Some(mouse), browse: None }));
+                }
+                let mut browse = friend.browse();
+                if ui.add_enabled_ui(!this.busy, |ui| design::switch_row(ui, &mut browse, "Browse your files")).inner {
+                    this.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: None, mouse: None, browse: Some(browse) }));
+                }
+            });
+            let theirs: Vec<FriendComputer> = this.friend_computers.iter().filter(|c| c.owner_handle == friend.handle).cloned().collect();
+            ui.add_space(12.);
+            ui.label(egui::RichText::new(format!("@{}'s computers you can use", friend.handle)).size(12.).color(design::MUTED));
+            ui.add_space(4.);
+            if theirs.is_empty() {
+                ui.label(egui::RichText::new("None online right now.").color(design::MUTED));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(crate::card::TILE_GAP, crate::card::TILE_GAP);
+                for computer in theirs {
+                    let platform = match computer.platform.as_str() { "windows" => "Windows", "linux" => "Linux", "macos" => "macOS", _ => "" };
+                    let status = computer.access();
+                    let enabled = !this.busy && !this.session_open;
+                    let preview = this.textures.get(&computer.id).cloned();
+                    let card = crate::card::Card { name: &computer.name, status: Some((status.as_str(), design::OK)), platform, preview: preview.as_ref(), connect: Some(enabled), files: None, menu: None };
+                    if crate::card::tile(ui, card, 220.).connect { this.connect_friend(computer.clone()); }
+                }
+            });
+        };
+        if split {
+            ui.horizontal_top(|ui| {
+                let height = ui.available_height();
+                ui.allocate_ui_with_layout(egui::vec2(list_w, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    egui::ScrollArea::vertical().id_salt("friends-list").auto_shrink([false, false]).show(ui, |ui| list(self, ui));
+                });
+                ui.add_space(14.);
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    egui::ScrollArea::vertical().id_salt("friend-detail").auto_shrink([false, false]).show(ui, |ui| detail(self, ui));
+                });
+            });
+        } else {
+            egui::ScrollArea::vertical().id_salt("friends-page").auto_shrink([false, false]).show(ui, |ui| {
+                list(self, ui);
+                ui.add_space(12.);
+                detail(self, ui);
+            });
+        }
+        if let Some(id) = pick { self.friend_selected = Some(id); }
+        if !self.note.is_empty() { ui.label(&self.note); }
+    }
+    /// Answers a request at once: it leaves the lists now rather than at the next refresh.
+    fn answer(&mut self, answer: Answer, id: String) {
+        self.send(Command::Answer(answer, id.clone()));
+        self.requests.retain(|r| r.id != id);
+        if matches!(answer, Answer::DeclineFriend) { self.friends.retain(|f| f.id != id); }
     }
     /// Accepted friends, for the count on Computers.
     pub fn friends_count(&self) -> usize {

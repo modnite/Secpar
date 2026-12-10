@@ -209,6 +209,31 @@ pub fn row(ui: &mut egui::Ui, name: &str, status: &str, colour: Color32, preview
     response
 }
 
+/// A person in a list: a round initial, the name and a line under it.
+pub fn person(ui: &mut egui::Ui, name: &str, sub: &str, sub_colour: Color32, selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.), egui::Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect(rect, 8, Color32::from_rgb(28, 35, 47), egui::Stroke::new(1_f32, Color32::from_rgb(55, 66, 82)), egui::StrokeKind::Inside);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 8, design::SURFACE);
+    }
+    let centre = egui::pos2(rect.left() + 25., rect.center().y);
+    painter.circle_filled(centre, 15., Color32::from_rgb(31, 39, 51));
+    let initial: String = name.trim_start_matches('@').chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    painter.text(centre, egui::Align2::CENTER_CENTER, initial, egui::FontId::proportional(13.), design::TEXT);
+    let text_x = rect.left() + 50.;
+    let text_w = rect.right() - 10. - text_x;
+    let name_g = one_line(ui, name, 13., design::TEXT, text_w);
+    let sub_g = one_line(ui, sub, 12., sub_colour, text_w);
+    let top = rect.center().y - (name_g.size().y + sub_g.size().y + 1.) / 2.;
+    ui.painter().galley(egui::pos2(text_x, top), name_g.clone(), design::TEXT);
+    ui.painter().galley(egui::pos2(text_x, top + name_g.size().y + 1.), sub_g, sub_colour);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name));
+    if response.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    response
+}
+
 /// The chosen computer at full size: its screen with the name on it, then the stream quality
 /// (drawn by the caller), Connect and the other actions.
 pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, quality: &mut dyn FnMut(&mut egui::Ui)) -> Action {
