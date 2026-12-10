@@ -115,8 +115,10 @@ impl App {
                         if row(ui,Icon::Decoder,"Decoder","",true,false,false).clicked(){self.menu_page=1;}
                         if row(ui,Icon::Display,"Resolution",&resolution_label(self.options.width,self.options.height),true,false,false).clicked(){self.menu_page=4;}
                         if self.displays.len()>1 && row(ui,Icon::Display,"Switch display","",true,false,false).clicked(){self.menu_page=2;}
-                        // Clipboard sharing lives in Settings; audio details are on the stats page.
-                        if row(ui,Icon::Stats,"Stream stats","",true,false,false).clicked(){self.menu_page=3;}
+                        // The stats bar toggles right here (owner: no separate step); audio details
+                        // have their own page. Clipboard sharing lives in Settings.
+                        if row(ui,Icon::Stats,"Stream stats","",false,self.show_stream_stats,false).clicked(){self.show_stream_stats=!self.show_stream_stats;}
+                        if row(ui,Icon::Audio,"Audio","",true,false,false).clicked(){self.menu_page=3;}
                         divider(ui);
                         if row(ui,Icon::Exit,"Disconnect",&self.client.escape.chord(keys::Escape::Disconnect),false,false,true).clicked(){self.capture(ctx,false);self.send(Command::Stop);self.stream_menu_open=false;}
                         ui.add_space(5.);ui.horizontal(|ui|{
@@ -125,7 +127,7 @@ impl App {
                         });
                     } else {
                         let page=self.menu_page;
-                        let title=match page {1=>"Decoder",2=>"Displays",4=>"Resolution",_=>"Stream stats"};
+                        let title=match page {1=>"Decoder",2=>"Displays",4=>"Resolution",_=>"Audio"};
                         if row(ui,Icon::Back,title,"",false,false,false).clicked(){self.menu_page=0;}
                         divider(ui);
                         if page==1 {
@@ -163,10 +165,6 @@ impl App {
                             });
                             if let Some(id)=selected {self.display=id.clone();self.send(Command::Display(id));self.menu_page=0;}
                         } else {
-                            if row(ui,Icon::Stats,"Show stats bar","",false,self.show_stream_stats,false).clicked(){self.show_stream_stats=!self.show_stream_stats;}
-                            ui.add_space(6.);
-                            // Text on the footer's left edge; the rows keep the panel's.
-                            egui::Frame::new().inner_margin(egui::Margin{left:FOOTER_LEFT as i8,..Default::default()}).show(ui,|ui|ui.label(egui::RichText::new("Audio").size(12.).color(MUTED)));
                             egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-170.).max(80.)).show(ui,|ui|{
                                 ui.add_space(4.);
                                 let details=self.audio.as_ref().map(|a|a.details());
