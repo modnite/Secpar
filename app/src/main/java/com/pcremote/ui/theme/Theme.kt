@@ -30,10 +30,10 @@ val LocalMidnight = staticCompositionLocalOf { Midnight.dark.toColors(true) }
 
 object MidnightShapes {
     /** Cards and settings groups. */
-    val card = RoundedCornerShape(7.dp)
-    val control = RoundedCornerShape(5.dp)
-    val small = RoundedCornerShape(5.dp)
-    /** Only the status chip is a pill. */
+    val card = RoundedCornerShape(10.dp)
+    val control = RoundedCornerShape(6.dp)
+    val small = RoundedCornerShape(6.dp)
+    /** Buttons, segmented controls and the status chip: as on the desktop. */
     val pill = RoundedCornerShape(50)
 }
 

@@ -1,39 +1,43 @@
 use eframe::egui::{self, Color32, RichText, Stroke};
 
 pub const ACCENT: Color32 = Color32::from_rgb(10, 255, 182);
-pub const BG: Color32 = Color32::from_rgb(17, 21, 28);
+pub const BG: Color32 = Color32::from_rgb(11, 14, 19);
+/// Raised surfaces: cards, groups, the tab strip.
+pub const SURFACE: Color32 = Color32::from_rgb(21, 26, 34);
+/// The logo's rear colour. Used only for the brand line under the header.
+pub const ORANGE: Color32 = Color32::from_rgb(217, 84, 0);
 pub const MUTED: Color32 = Color32::from_rgb(152, 162, 184);
 pub const BAD: Color32 = Color32::from_rgb(248, 113, 113);
 pub const OK: Color32 = Color32::from_rgb(52, 211, 153);
 pub const WARN: Color32 = Color32::from_rgb(251, 191, 36);
 pub const TEXT: Color32 = Color32::from_rgb(230, 234, 242);
-pub const LINE: Color32 = Color32::from_rgb(49, 59, 73);
+pub const LINE: Color32 = Color32::from_rgb(38, 46, 59);
 pub const CONTROL: f32 = 32.;
 
 pub fn configure(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = Color32::from_rgb(17, 21, 28);
-    style.visuals.window_fill = Color32::from_rgb(25, 31, 41);
-    style.visuals.extreme_bg_color = Color32::from_rgb(13, 17, 23);
-    style.visuals.faint_bg_color = Color32::from_rgb(27, 34, 44);
+    style.visuals.panel_fill = BG;
+    style.visuals.window_fill = SURFACE;
+    style.visuals.extreme_bg_color = Color32::from_rgb(8, 10, 14);
+    style.visuals.faint_bg_color = Color32::from_rgb(24, 30, 40);
     style.visuals.selection.bg_fill = Color32::from_rgb(24, 90, 75);
     style.visuals.selection.stroke = Stroke::new(1_f32, ACCENT);
     style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, LINE);
     style.visuals.widgets.noninteractive.fg_stroke.color = TEXT;
-    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(31, 39, 51);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(31, 39, 51);
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(65, 77, 94));
+    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(26, 33, 44);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(26, 33, 44);
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(55, 66, 82));
     style.visuals.widgets.inactive.fg_stroke.color = TEXT;
-    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 52, 67);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 52, 67);
+    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(36, 46, 60);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 46, 60);
     style.visuals.widgets.hovered.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(105, 128, 150));
     style.visuals.widgets.active.bg_fill = Color32::from_rgb(35, 65, 65);
     style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(35, 65, 65);
     style.visuals.widgets.active.bg_stroke = Stroke::new(1_f32, ACCENT);
-    style.visuals.widgets.inactive.corner_radius = 5.into();
-    style.visuals.widgets.hovered.corner_radius = 5.into();
-    style.visuals.widgets.active.corner_radius = 5.into();
+    style.visuals.widgets.inactive.corner_radius = 6.into();
+    style.visuals.widgets.hovered.corner_radius = 6.into();
+    style.visuals.widgets.active.corner_radius = 6.into();
     style.spacing.item_spacing = egui::vec2(8., 8.);
     style.spacing.button_padding = egui::vec2(12., 7.);
     style.spacing.interact_size.y = CONTROL;
@@ -58,16 +62,51 @@ pub fn configure(ctx: &egui::Context) {
 }
 pub fn surface() -> egui::Frame {
     egui::Frame::new()
-        .fill(Color32::from_rgb(23, 29, 39))
+        .fill(SURFACE)
         .stroke(Stroke::new(1_f32, LINE))
-        .corner_radius(7)
+        .corner_radius(10)
         .inner_margin(12)
 }
 pub fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).color(Color32::from_rgb(7, 38, 30)))
+    egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(0, 38, 28)))
         .fill(ACCENT)
         .stroke(Stroke::NONE)
+        .corner_radius(CONTROL / 2.)
         .min_size(egui::vec2(144., CONTROL))
+}
+
+/// The line under the header: a short run of the logo's mint, then its orange, then the rule.
+pub fn brand_line(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 2.), egui::Sense::hover());
+    let mint = egui::Rect::from_min_size(rect.min, egui::vec2(96., 2.));
+    let orange = egui::Rect::from_min_size(egui::pos2(mint.right(), rect.top()), egui::vec2(48., 2.));
+    ui.painter().rect_filled(rect, 0, LINE);
+    ui.painter().rect_filled(mint, 0, ACCENT);
+    ui.painter().rect_filled(orange, 0, ORANGE);
+}
+
+/// The main sections as pills in one strip. Returns the index clicked, if any.
+pub fn tabs(ui: &mut egui::Ui, labels: &[&str], chosen: usize) -> Option<usize> {
+    let font = egui::FontId::proportional(13.);
+    let widths: Vec<f32> = labels.iter().map(|l| ui.fonts_mut(|f| f.layout_no_wrap((*l).into(), font.clone(), TEXT).size().x) + 24.).collect();
+    let (outer, _) = ui.allocate_exact_size(egui::vec2(widths.iter().sum::<f32>() + 6. + 4. * (labels.len() as f32 - 1.), 32.), egui::Sense::hover());
+    ui.painter().rect(outer, 8, SURFACE, Stroke::new(1_f32, LINE), egui::StrokeKind::Inside);
+    let mut x = outer.left() + 3.;
+    let mut picked = None;
+    for (index, label) in labels.iter().enumerate() {
+        let rect = egui::Rect::from_min_size(egui::pos2(x, outer.top() + 3.), egui::vec2(widths[index], outer.height() - 6.));
+        x += widths[index] + 4.;
+        let response = ui.interact(rect, ui.id().with(("tab", index)), egui::Sense::click());
+        let on = index == chosen;
+        if on { ui.painter().rect_filled(rect, 6, Color32::from_rgb(37, 45, 58)); }
+        else if response.hovered() { ui.painter().rect_filled(rect, 6, Color32::from_rgb(28, 35, 46)); }
+        let galley = ui.fonts_mut(|f| f.layout_no_wrap((*label).into(), font.clone(), if on { TEXT } else { MUTED }));
+        let pos = rect.center() - galley.size() / 2.;
+        ui.painter().galley(pos, galley, TEXT);
+        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
+        if response.clicked() && !on { picked = Some(index); }
+    }
+    picked
 }
 /// A square button showing one Lucide glyph, named on hover and to screen readers.
 pub fn icon_button(ui: &mut egui::Ui, icon: crate::icons::Icon, label: &str) -> egui::Response {
@@ -158,7 +197,8 @@ pub fn switch_row(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
 pub fn segmented(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<usize> {
     let width = ui.available_width();
     let (outer, _) = ui.allocate_exact_size(egui::vec2(width, CONTROL + 4.), egui::Sense::hover());
-    ui.painter().rect(outer, 7, Color32::from_rgb(23, 29, 39), Stroke::new(1., LINE), egui::StrokeKind::Inside);
+    let round = (outer.height() / 2.) as u8;
+    ui.painter().rect(outer, round, SURFACE, Stroke::new(1_f32, LINE), egui::StrokeKind::Inside);
     let inner = outer.shrink(2.);
     let part = inner.width() / options.len() as f32;
     let mut picked = None;
@@ -167,9 +207,9 @@ pub fn segmented(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<u
         let response = ui.interact(rect, ui.id().with(("segment", index)), egui::Sense::click());
         let on = index == chosen;
         if on {
-            ui.painter().rect_filled(rect, 5, Color32::from_rgb(37, 45, 58));
+            ui.painter().rect_filled(rect, round - 2, Color32::from_rgb(37, 45, 58));
         } else if response.hovered() {
-            ui.painter().rect_filled(rect, 5, Color32::from_rgb(29, 36, 47));
+            ui.painter().rect_filled(rect, round - 2, Color32::from_rgb(29, 36, 47));
         }
         let size = if ui.fonts_mut(|f| f.layout_no_wrap((*name).into(), egui::FontId::proportional(13.), TEXT).size().x) > part - 8. { 12. } else { 13. };
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *name, egui::FontId::proportional(size), if on { ACCENT } else { MUTED });
@@ -190,6 +230,6 @@ mod tests {
         // Windows in light mode: egui is told the system theme is light.
         ctx.set_theme(eframe::egui::Theme::Light);
         assert!(ctx.style().visuals.dark_mode);
-        assert_eq!(ctx.style().visuals.widgets.inactive.bg_fill, eframe::egui::Color32::from_rgb(31, 39, 51));
+        assert_eq!(ctx.style().visuals.widgets.inactive.bg_fill, eframe::egui::Color32::from_rgb(26, 33, 44));
     }
 }

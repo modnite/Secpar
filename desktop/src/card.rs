@@ -108,14 +108,14 @@ pub fn tile(ui: &mut egui::Ui, mut card: Card, width: f32) -> Action {
     let inner = width - 2.;
     let screen_h = (inner * 9. / 16.).round();
     let colour = card.status.map_or(design::ACCENT, |(_, c)| c);
-    egui::Frame::new().fill(Color32::from_rgb(23, 29, 39)).stroke(egui::Stroke::new(1., design::LINE)).corner_radius(7).inner_margin(1).show(ui, |ui| {
+    egui::Frame::new().fill(design::SURFACE).stroke(egui::Stroke::new(1., design::LINE)).corner_radius(10).inner_margin(1).show(ui, |ui| {
         ui.set_width(inner);
         ui.vertical(|ui| {
         ui.set_width(inner);
         ui.spacing_mut().item_spacing = egui::vec2(8., 0.);
         let sense = if can_connect { egui::Sense::click() } else { egui::Sense::hover() };
         let (rect, response) = ui.allocate_exact_size(egui::vec2(inner, screen_h), sense);
-        let top = egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 };
+        let top = egui::CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 };
         ui.painter().rect_filled(rect, top, design::BG);
         match card.preview {
             Some(texture) => {
@@ -163,6 +163,102 @@ pub fn tile(ui: &mut egui::Ui, mut card: Card, width: f32) -> Action {
             });
         });
         });
+    });
+    clicked
+}
+
+/// One line of text cut to `width` with an ellipsis.
+fn one_line(ui: &egui::Ui, text: &str, size: f32, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), egui::FontId::proportional(size), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(10.));
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
+/// Height of one row in the computer list.
+pub const ROW: f32 = 52.;
+
+/// One computer in the list beside the large preview: a small screen, the name and its state.
+/// Clicking selects it, a double click connects.
+pub fn row(ui: &mut egui::Ui, name: &str, status: &str, colour: Color32, preview: Option<&egui::TextureHandle>, selected: bool, enabled: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect(rect, 8, Color32::from_rgb(28, 35, 47), egui::Stroke::new(1_f32, Color32::from_rgb(55, 66, 82)), egui::StrokeKind::Inside);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 8, design::SURFACE);
+    }
+    let screen = egui::Rect::from_min_size(egui::pos2(rect.left() + 10., rect.center().y - 13.), egui::vec2(46., 26.));
+    painter.rect_filled(screen, 3, Color32::from_rgb(5, 7, 10));
+    match preview {
+        Some(texture) => {
+            let [w, h] = texture.size();
+            egui::Image::new(texture).uv(crate::previews::cover_uv(w, h)).corner_radius(3).paint_at(ui, screen);
+        }
+        None => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(screen.center(), egui::vec2(14., 14.)), if enabled { design::MUTED } else { design::LINE }),
+    }
+    let text_x = screen.right() + 10.;
+    let text_w = rect.right() - 24. - text_x;
+    let name_g = one_line(ui, name, 13., if enabled { design::TEXT } else { design::MUTED }, text_w);
+    let status_g = one_line(ui, status, 12., design::MUTED, text_w);
+    let top = rect.center().y - (name_g.size().y + status_g.size().y + 1.) / 2.;
+    ui.painter().galley(egui::pos2(text_x, top), name_g.clone(), design::TEXT);
+    ui.painter().galley(egui::pos2(text_x, top + name_g.size().y + 1.), status_g, design::MUTED);
+    ui.painter().circle_filled(egui::pos2(rect.right() - 14., rect.center().y), 3.5, colour);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name));
+    if response.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    response
+}
+
+/// The chosen computer at full size: its screen with the name on it, then the stream quality
+/// (drawn by the caller), Connect and the other actions.
+pub fn pane(ui: &mut egui::Ui, mut card: Card, quality: &mut dyn FnMut(&mut egui::Ui)) -> Action {
+    let mut clicked = Action::default();
+    let can_connect = card.connect == Some(true);
+    let width = ui.available_width();
+    let height = (width * 9. / 16.).min(340.).round();
+    let sense = if can_connect { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    ui.painter().rect_filled(rect, 12, Color32::from_rgb(5, 7, 10));
+    match card.preview {
+        Some(texture) => {
+            let [w, h] = texture.size();
+            let uv = crate::previews::cover_uv_for(w, h, rect.width() / rect.height());
+            egui::Image::new(texture).uv(uv).corner_radius(12).paint_at(ui, rect);
+        }
+        None => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(rect.center() - egui::vec2(0., 20.), egui::vec2(40., 40.)), if can_connect { design::MUTED } else { design::LINE }),
+    }
+    // The name sits on the picture, on a dark band, so the screen stays the largest thing here.
+    let band = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 54.), rect.max);
+    ui.painter().rect_filled(band, egui::CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 }, Color32::from_rgba_unmultiplied(5, 7, 10, 230));
+    let text_w = band.width() - 28.;
+    let name_g = one_line(ui, card.name, 20., design::TEXT, text_w);
+    let second = match (card.status, card.platform.is_empty()) {
+        (Some((status, _)), false) => format!("{status} · {}", card.platform),
+        (Some((status, _)), true) => status.to_string(),
+        (None, _) => card.platform.to_string(),
+    };
+    let colour = card.status.map_or(design::ACCENT, |(_, c)| c);
+    let status_g = one_line(ui, &second, 12., design::MUTED, text_w - 12.);
+    ui.painter().galley(egui::pos2(band.left() + 14., band.top() + 8.), name_g, design::TEXT);
+    ui.painter().circle_filled(egui::pos2(band.left() + 17., band.bottom() - 14.), 3., colour);
+    ui.painter().galley(egui::pos2(band.left() + 26., band.bottom() - 21.), status_g, design::MUTED);
+    ui.painter().rect_stroke(rect, 12, egui::Stroke::new(if can_connect { 2_f32 } else { 1_f32 }, if can_connect { design::ACCENT } else { design::LINE }), egui::StrokeKind::Inside);
+    if can_connect && response.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    clicked.connect = can_connect && response.double_clicked();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, can_connect, format!("Connect to {}", card.name)));
+    ui.add_space(12.);
+    ui.allocate_ui_with_layout(egui::vec2(width, design::CONTROL + 4.), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if let Some(menu) = card.menu.as_mut() { menu(ui); }
+        if let Some(enabled) = card.files {
+            clicked.files |= crate::icons::button(ui, crate::icons::Icon::Folder, "Files", enabled);
+        }
+        if let Some(enabled) = card.connect {
+            clicked.connect |= ui.add_enabled(enabled, design::primary("Connect").min_size(egui::vec2(150., design::CONTROL + 4.))).clicked();
+        }
+        let rest = ui.available_width() - ui.spacing().item_spacing.x;
+        if rest > 160. {
+            ui.allocate_ui_with_layout(egui::vec2(rest, design::CONTROL + 4.), egui::Layout::left_to_right(egui::Align::Center), |ui| quality(ui));
+        }
     });
     clicked
 }

@@ -418,6 +418,8 @@ pub struct Panel {
     pub manual: Option<(String, String)>,
     /// What was pressed on that tile: connect, files, forget.
     pub manual_clicked: (bool, bool, bool),
+    /// The computer shown large beside the list, by id.
+    selected: Option<String>,
     guest_choice: Option<(FriendComputer, [bool; 5])>,
     guest_waiting: Option<String>,
     /// Set by the window: a session is open, so no second one starts.
@@ -541,7 +543,7 @@ impl Panel {
                         Vec::new()
                     },
                     manual: None,
-                    manual_clicked: (false, false, false),
+                    manual_clicked: (false, false, false), selected: None,
                     guest_choice: None,
                     guest_waiting: None,
                     session_open: false,
@@ -583,7 +585,7 @@ impl Panel {
             requests: vec![],
             friend_computers: Vec::new(),
             manual: None,
-            manual_clicked: (false, false, false),
+            manual_clicked: (false, false, false), selected: None,
             guest_choice: None,
             guest_waiting: None,
             session_open: false,
@@ -793,7 +795,7 @@ impl Panel {
             }
         });
     }
-    pub fn computers_ui(&mut self, ui: &mut eframe::egui::Ui) -> Option<String> {
+    pub fn computers_ui(&mut self, ui: &mut eframe::egui::Ui, quality: &mut dyn FnMut(&mut eframe::egui::Ui)) -> Option<String> {
         let mut files = None;
         use crate::design;
         use eframe::egui;
@@ -852,11 +854,55 @@ impl Panel {
                     });
                 }
             }
-            let (count, width) = crate::card::columns(ui.available_width());
             let mut actions = Vec::new();
             let mut forget = false;
             let mut power_pick = None;
-            for row in tiles.chunks(count) {
+            // Wide enough: the list on the left, the chosen computer large on the right.
+            let split = ui.available_width() >= 540. && !tiles.is_empty();
+            if split {
+                let chosen = self.selected.as_ref().and_then(|id| tiles.iter().position(|t| &t.id == id))
+                    .or_else(|| tiles.iter().position(|t| t.connect)).unwrap_or(0);
+                let list_w = (ui.available_width() * 0.34).clamp(200., 280.);
+                let mut pick = None;
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(list_w, 0.), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(list_w);
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        for (index, tile) in tiles.iter().enumerate() {
+                            let response = crate::card::row(ui, &tile.name, &tile.status, tile.color, tile.preview.as_ref(), index == chosen, tile.connect);
+                            if response.clicked() { pick = Some(tile.id.clone()); }
+                            if response.double_clicked() && tile.connect {
+                                actions.push((tile.friend, tile.id.clone(), tile.manual, crate::card::Action { connect: true, files: false }));
+                            }
+                        }
+                    });
+                    ui.add_space(4.);
+                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        let tile = &tiles[chosen];
+                        let mut menu = |ui: &mut egui::Ui| {
+                            ui.menu_button("…", |ui| {
+                                if tile.manual {
+                                    if ui.button("Forget on this device").clicked() { forget = true; ui.close(); }
+                                } else {
+                                    for (action, label) in POWER_ACTIONS {
+                                        if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
+                                    }
+                                }
+                            });
+                        };
+                        let card = crate::card::Card {
+                            name: &tile.name, status: Some((tile.status.as_str(), tile.color)), platform: tile.platform, preview: tile.preview.as_ref(),
+                            connect: Some(tile.connect), files: Some(tile.files),
+                            menu: if tile.manual || tile.power { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
+                        };
+                        actions.push((tile.friend, tile.id.clone(), tile.manual, crate::card::pane(ui, card, quality)));
+                    });
+                });
+                if let Some(id) = pick { self.selected = Some(id); }
+                ui.add_space(crate::card::TILE_GAP);
+            }
+            let (count, width) = crate::card::columns(ui.available_width());
+            for row in tiles.chunks(count).filter(|_| !split) {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = crate::card::TILE_GAP;
                     for tile in row {

@@ -34,8 +34,6 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.pcremote.BuildConfig
 import com.pcremote.R
 import com.pcremote.account.AccountActions
 import com.pcremote.account.AccountUi
@@ -69,8 +67,10 @@ fun Mode.label(): Int = when (this) {
     Mode.FILES -> R.string.pcr_mode_files
 }
 
-enum class HomeTab(val label: Int) {
-    COMPUTERS(R.string.pcr_tab_computers), FRIENDS(R.string.pcr_tab_friends), SETTINGS(R.string.pcr_tab_settings)
+enum class HomeTab(val label: Int, @androidx.annotation.DrawableRes val icon: Int) {
+    COMPUTERS(R.string.pcr_tab_computers, R.drawable.lucide_monitor),
+    FRIENDS(R.string.pcr_tab_friends, R.drawable.lucide_users),
+    SETTINGS(R.string.pcr_tab_settings, R.drawable.lucide_sliders_horizontal),
 }
 
 class HomeActions(
@@ -102,7 +102,7 @@ fun HomeScreen(
     var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
     Column(Modifier.fillMaxSize().background(c.bg).safeDrawingPadding()) {
         Header(updateAvailable, a.updates, account, acts) { tab = HomeTab.COMPUTERS }
-        TabStrip(tab) { tab = it }
+        BrandLine()
         if (tab != HomeTab.SETTINGS) account.error?.let { ErrorBar(it, acts.dismissError) }
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter) {
             Box(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
@@ -113,6 +113,17 @@ fun HomeScreen(
                 }
             }
         }
+        TabBar(tab) { tab = it }
+    }
+}
+
+/** Under the header: a short run of the logo's mint, then its orange, then the rule. As on the desktop. */
+@Composable
+private fun BrandLine() {
+    val c = LocalMidnight.current
+    Row(Modifier.fillMaxWidth().height(2.dp).background(c.border)) {
+        Box(Modifier.width(96.dp).fillMaxHeight().background(c.accent))
+        Box(Modifier.width(48.dp).fillMaxHeight().background(c.accent2))
     }
 }
 
@@ -120,9 +131,8 @@ fun HomeScreen(
 private fun Header(updateAvailable: Boolean, onUpdates: () -> Unit, account: AccountUi, acts: AccountActions, signIn: () -> Unit) {
     val c = LocalMidnight.current
     Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        // The version lives in Settings, so the header carries only the wordmark and its actions.
         SecparWordmark(Modifier.width(112.dp).height(27.dp))
-        Spacer(Modifier.width(8.dp))
-        Text(BuildConfig.VERSION_NAME, color = c.textDim, fontSize = 11.sp, maxLines = 1)
         Spacer(Modifier.weight(1f))
         HeaderAction(R.drawable.lucide_refresh_cw, "Refresh", acts.refresh, account.user != null && !account.busy)
         HeaderAction(if (account.user == null) R.drawable.lucide_circle_user else R.drawable.lucide_log_out,
@@ -131,19 +141,23 @@ private fun Header(updateAvailable: Boolean, onUpdates: () -> Unit, account: Acc
     }
 }
 
-/** Three text tabs, 100 x 36, the selected one white with a 2dp accent underline. 48dp high to touch. */
+/** The three sections along the bottom, in thumb reach: glyph over label, the chosen one in the accent. */
 @Composable
-private fun TabStrip(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
+private fun TabBar(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
     val c = LocalMidnight.current
-    Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin - 8.dp)) {
-        HomeTab.entries.forEach { t ->
-            val on = t == selected
-            Box(Modifier.height(48.dp).clickable(role = androidx.compose.ui.semantics.Role.Tab) { onSelect(t) }.padding(horizontal = 8.dp),
-                contentAlignment = Alignment.Center) {
-                Box(Modifier.width(84.dp).height(36.dp)) {
-                    Text(stringResource(t.label), color = if (on) c.text else c.textDim, style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.align(Alignment.Center))
-                    if (on) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(2.dp).background(c.accent))
+    Column(Modifier.fillMaxWidth()) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
+        Row(Modifier.fillMaxWidth().height(64.dp).background(c.bg)) {
+            HomeTab.entries.forEach { t ->
+                val on = t == selected
+                val tint = if (on) c.accent else c.textDim
+                Column(Modifier.weight(1f).fillMaxHeight().focusRing()
+                    .clickable(role = androidx.compose.ui.semantics.Role.Tab) { onSelect(t) },
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                    Icon(painterResource(t.icon), null, tint = tint, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.height(4.dp))
+                    Text(stringResource(t.label), color = tint, style = MaterialTheme.typography.bodySmall,
+                        fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
                 }
             }
         }

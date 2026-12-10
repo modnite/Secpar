@@ -20,7 +20,7 @@ class TokensTest {
     @Test fun `dark text and secondary stroke match the desktop`() {
         assertEquals(0xFFE6EAF2, Midnight.dark.text)
         assertEquals(0xFF98A2B8, Midnight.dark.textDim)
-        assertEquals(0xFF414D5E, Midnight.dark.controlBorder)
+        assertEquals(0xFF374252, Midnight.dark.controlBorder)
     }
 
     @Test fun `contrast of black on white is 21`() {
