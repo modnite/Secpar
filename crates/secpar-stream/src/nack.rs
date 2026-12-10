@@ -1,6 +1,8 @@
 //! Asking for lost video packets again (`Type::Nack`, client → host).
 //!
-//! Payload: the frame id (u32), then the fragment indices (u16 each) the client is missing.
+//! Payload: the frame id (u32), then the fragment indices (u16 each) the client is missing. No
+//! indices: the client got no packet of that frame at all and asks for all of it (hosts before
+//! 4.2.0-r65 send nothing back for that).
 //! Hosts keep the sealed packets of their last few frames in a [`History`] and send the asked ones
 //! again unchanged: a packet opens the same way twice, and the assembler ignores pieces it has.
 
@@ -53,9 +55,13 @@ impl History {
         }
     }
 
-    /// The packets to send again; unknown frames and fragments are skipped.
+    /// The packets to send again; unknown frames and fragments are skipped. No fragments: the
+    /// whole frame.
     pub fn take(&self, frame_id: u32, frags: &[u16]) -> Vec<Vec<u8>> {
         let Some((_, pkts)) = self.frames.iter().find(|(id, _)| *id == frame_id) else { return vec![] };
+        if frags.is_empty() {
+            return pkts.iter().flatten().cloned().collect();
+        }
         frags.iter().filter_map(|f| pkts.get(*f as usize).cloned().flatten()).collect()
     }
 }
@@ -78,6 +84,7 @@ mod tests {
         h.record(1, 0, 3, b"a");
         h.record(1, 2, 3, b"c");
         assert_eq!(h.take(1, &[0, 1, 2, 9]), vec![b"a".to_vec(), b"c".to_vec()]);
+        assert_eq!(h.take(1, &[]), vec![b"a".to_vec(), b"c".to_vec()], "a whole frame");
         for id in 2..2 + HISTORY_FRAMES as u32 {
             h.record(id, 0, 1, b"x");
         }

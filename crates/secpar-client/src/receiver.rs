@@ -90,6 +90,8 @@ pub struct Assembler {
     pub dropped: u64,
     /// Frames decoded but not shown while a loss healed.
     pub concealed: u64,
+    /// Frames that sent no packet at all, asked for whole: (first noticed, last asked, asks).
+    gaps: HashMap<u32, (Instant, Option<Instant>, u8)>,
     /// Round-trip time to the host, for when to ask again and when to give up.
     pub rtt: Duration,
 }
@@ -109,6 +111,7 @@ impl Default for Assembler {
             heal_until: None,
             dropped: 0,
             concealed: 0,
+            gaps: HashMap::new(),
             rtt: Duration::from_millis(50),
         }
     }
@@ -187,6 +190,32 @@ impl Assembler {
             f.nacked_at = Some(now);
             out.push((*id, missing));
         }
+        // Frames between the last one handed out and the newest seen that sent nothing: a small
+        // frame is one or two packets, so a short Wi-Fi burst loses it whole. An empty list asks
+        // for all of it.
+        if let (Some(last), Some(newest)) = (self.last, self.newest) {
+            let mut id = last.wrapping_add(1);
+            for _ in 0..8 {
+                if !newer(newest, id) {
+                    break;
+                }
+                if !self.pending.contains_key(&id) && !self.held.iter().any(|(f, _)| f.id == id) {
+                    let g = self.gaps.entry(id).or_insert((now, None, 0));
+                    let due = match g.1 {
+                        None => now.saturating_duration_since(g.0) >= NACK_WAIT,
+                        Some(at) => g.2 < 2 && now.saturating_duration_since(at) >= again,
+                    };
+                    if due {
+                        g.1 = Some(now);
+                        g.2 += 1;
+                        out.push((id, vec![]));
+                    }
+                }
+                id = id.wrapping_add(1);
+            }
+        }
+        let (last, pending) = (self.last, &self.pending);
+        self.gaps.retain(|id, _| last.is_none_or(|l| newer(*id, l)) && !pending.contains_key(id));
         out
     }
     /// Moves complete frames that no older incomplete frame blocks into `ready`, in order.
@@ -526,6 +555,21 @@ mod tests {
         // A late frame that does arrive within the wait is handed out in order.
         assert!(whole(&mut a, 7, false, now + Duration::from_millis(60)).is_empty());
         assert_eq!(whole(&mut a, 6, false, now + Duration::from_millis(70)), vec![6, 7]);
+    }
+    #[test]
+    fn a_frame_that_sent_nothing_is_asked_for_whole_and_heals_the_gap() {
+        let mut a = Assembler::default();
+        let now = Instant::now();
+        let whole = |a: &mut Assembler, id, at| packets(id, id == 1).into_iter().filter_map(|(h, b)| a.push(h, b, at)).map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(whole(&mut a, 1, now), vec![1]);
+        assert!(whole(&mut a, 3, now).is_empty());
+        assert!(a.nacks(now).is_empty(), "reordering gets a moment");
+        assert_eq!(a.nacks(now + NACK_WAIT), vec![(2, vec![])]);
+        assert!(a.nacks(now + NACK_WAIT).is_empty(), "asked once per round trip");
+        // The resend arrives in time: 2 and 3 go out in order, no key frame needed.
+        assert_eq!(whole(&mut a, 2, now + Duration::from_millis(10)), vec![2, 3]);
+        assert!(!a.needs_keyframe());
+        assert!(a.nacks(now + Duration::from_millis(200)).is_empty());
     }
     #[test]
     fn a_gradually_refreshing_stream_keeps_flowing_through_loss() {

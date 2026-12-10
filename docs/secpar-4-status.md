@@ -460,3 +460,9 @@ See delivery-status.md for the system GPU sample and installer checks.
   after the loss has run its course (the count comes from the recovery point mark), or 700 ms
   at most; and NVENC's heal sweeps run fps/10 frames (6 at 60 fps). The client's 10 s stats line
   counts hidden frames. Not tested on the Wi-Fi link before release.
+- 4.2.0-r65 (2026-12-10, Windows; Linux and Android stay r61): released with r64's change (r64 was
+  not released on its own). Owner's bar: the stream rides through Wi-Fi hiccups without visible
+  artifacts. A frame that sent no packet at all (a small frame is one or two packets; the T480
+  lost 31 frames in 10 s during one burst) is now asked for whole: a NACK with no fragment list,
+  and the host resends every packet it kept for that frame (older hosts ignore it). The real
+  RTX 2060 test confirms a heal sweep's recovery mark says 6 frames at 60 fps.
