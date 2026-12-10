@@ -26,7 +26,9 @@ After this we go back to boring numbers: 4.2.1 and up. Enjoy it while it lasts.
 
 ## What's actually new in r69
 
-**A new look.** Desktop and Android got a fresh coat that matches across platforms. The logo and icon stay exactly as they are, because those are already perfect.
+**A new look.** Desktop and Android got a fresh coat that matches across platforms. Jump back into the computer you used last, Friends has its own page again with permissions right there, and settings run down the side when the window is wide. The logo and icon stay exactly as they are, because those are already perfect.
+
+**Files got serious.** Pick a bunch of files and download them in one go, sort by column, filter, and click through the path. Transfers show speed and time left. On your own computers you can now make folders, rename, move and delete. Delete asks first, and friends can't touch your files. You can also turn this off on the host with the new Change files switch.
 
 **Wi-Fi hiccups don't wreck the picture anymore.** I stream from my desktop to my T480 over Wi-Fi, and a hiccup used to turn the picture into blocky JPEG soup, sometimes leaving a chunk of garbage stuck on screen. Now:
 - A broken frame is held back until the picture heals, so a hiccup shows as a tiny freeze instead of blocks.
@@ -39,7 +41,7 @@ Android got all of this too.
 
 **Host restarts don't kick you out.** When the computer you're connected to restarts Secpar (say, for an update), your client waits, reconnects by itself and carries on. No more clicking Retry.
 
-**Stream stats is one click.** Turn on Stream stats in the stream menu and the stats bar shows everything right away.
+**Stream stats is one click.** Turn on Stream stats in the stream menu and the stats bar shows everything right away. You can send logs from there mid-stream too, which is great for people like me who send logs every five minutes.
 
 ## Thanks
 
