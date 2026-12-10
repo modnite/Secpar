@@ -479,3 +479,7 @@ See delivery-status.md for the system GPU sample and installer checks.
   frames, and allows 4 resend asks per frame instead of 2. Linux is rebuilt from the same tree, so
   its client has the r63-r66 receiver changes too. The Android report test now checks the
   packet-count field added in r63.
+- 4.2.0-r67 (2026-12-10, Windows): NIGG10 is also the build PC. While builds ran on all cores the
+  host's conversion stalled for up to 430 ms and the T480 saw resends jump to about 15%, which was
+  most of the day's Wi-Fi hiccups. The host's packet sender and control thread (NACKs, reports,
+  key requests) now get the video thread's MMCSS "Games" scheduling and the 1 ms timer.
