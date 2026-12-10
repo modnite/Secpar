@@ -473,3 +473,9 @@ See delivery-status.md for the system GPU sample and installer checks.
   every 300 ms until a sweep that began after the loss has completed (or a key frame arrives);
   the host accepts sweep requests 125 ms apart. Stream menu: "Stream stats" itself toggles the
   stats bar (owner's ask); audio details moved to an "Audio" row.
+- 4.2.0-r66 Android and Linux (parity, owner's ask): Android gets the Wi-Fi hiccup work the
+  desktop has. It hides frames a loss broke until the sweep heals them (MediaCodec output released
+  unrendered), keeps asking for the sweep every 300 ms until it has run, asks for whole missing
+  frames, and allows 4 resend asks per frame instead of 2. Linux is rebuilt from the same tree, so
+  its client has the r63-r66 receiver changes too. The Android report test now checks the
+  packet-count field added in r63.
