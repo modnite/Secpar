@@ -1181,10 +1181,8 @@ impl Panel {
             bar.floating = true;
             bar.floating_allocated_width = 0.;
             bar.floating_width = 6.;
-            bar.foreground_color = false;
             bar.dormant_background_opacity = 0.;
-            bar.dormant_handle_opacity = 0.9;
-            bar.active_handle_opacity = 1.;
+            bar.dormant_handle_opacity = 0.45;
             ui.spacing_mut().scroll = bar;
             let columns = Columns::new(ui.available_width());
             let heading_height = if inner >= 72. {

@@ -310,6 +310,8 @@ struct App {
     managed_stream: bool,
     menu_page: u8,
     show_stream_stats: bool,
+    /// Send logs from the stats strip: true while sending, then what came back and when.
+    strip_logs: std::sync::Arc<std::sync::Mutex<(bool, Option<(String, std::time::Instant)>)>>,
     /// Held while a stream is connected: the screen must not dim or sleep.
     awake: Option<awake::KeepAwake>,
     awake_tried: bool,
@@ -318,6 +320,8 @@ struct App {
     resize_wait: Option<(Instant, (u32, u32))>,
     stream_menu_bounds: Option<egui::Rect>,
     stream_menu_button_bounds: Option<egui::Rect>,
+    /// The Send logs button beside the stats strip; the pointer there stays local, like the menu button.
+    strip_send_bounds: Option<egui::Rect>,
     brand_scale: f32,
     input: input::Input,
     dimensions: [usize; 2],
@@ -464,12 +468,14 @@ impl App {
             managed_stream: false,
             menu_page: 0,
             show_stream_stats: false,
+            strip_logs: Default::default(),
             awake: None,
             awake_tried: false,
             menu_button_hidden: false,
             resize_wait: None,
             stream_menu_bounds: None,
             stream_menu_button_bounds: None,
+            strip_send_bounds: None,
             brand_scale,
             input: Default::default(),
             dimensions: [0, 0],
@@ -1246,7 +1252,7 @@ impl eframe::App for App {
             let pointer=raw.events.iter().rev().find_map(|e|match e {
                 UiEvent::PointerMoved(p)|UiEvent::PointerButton{pos:p,..}=>Some(*p),_=>None
             }).or_else(||ctx.pointer_latest_pos());
-            let local=self.stream_menu_open || pointer.is_some_and(|p|button.contains(p));
+            let local=self.stream_menu_open || pointer.is_some_and(|p|button.contains(p) || self.strip_send_bounds.is_some_and(|r|r.contains(p)));
             if local {
                 if self.input.enabled {self.capture(ctx,false);}
                 self.remote_keyboard=false;
@@ -1772,8 +1778,8 @@ impl App {
                         let mut section: usize = ctx.data(|d| d.get_temp(key)).unwrap_or(first).min(sections.len() - 1);
                         let wide = ui.available_width() >= 600.;
                         let mut body = |this: &mut Self, ui: &mut egui::Ui, section: usize| {
-                            settings_scroll.show(ui, |ui| {
-                                ui.set_width(ui.available_width() - 14.);
+                            design::to_window_edge(ui, |ui| settings_scroll.show(ui, |ui| {
+                                ui.set_width(ui.available_width());
                                 match sections[section].1 {
                                     "Stream" => { if this.client.ui(ui) { this.options=this.client.options(); this.client.save(); } }
                                     "Hosting" => this.hosting.inline_ui(ui, ctx, &mut this.account),
@@ -1784,7 +1790,7 @@ impl App {
                                         this.logs.ui(ui);
                                     }
                                 }
-                            });
+                            }));
                         };
                         if wide {
                             ui.horizontal_top(|ui| {
@@ -1815,7 +1821,7 @@ impl App {
                             .show_inside(ui, |ui| self.footer_ui(ui, max_list_height));
                         ui.add_space(8.);
                         // Narrow windows keep the Android-style card order and scroll as one list.
-                        let shown = egui::ScrollArea::vertical().id_salt("computers-page").auto_shrink([false, false]).show(ui, |ui| {
+                        let shown = design::to_window_edge(ui, |ui| egui::ScrollArea::vertical().id_salt("computers-page").auto_shrink([false, false]).show(ui, |ui| {
                             self.account.manual = self.computer.as_ref().filter(|_| self.computer_account.is_none()).map(|c| (c.id.clone(), c.name.clone()));
                             // Someone waiting for an answer comes first.
                             if !self.account.restoring { self.account.requests_ui(ui); }
@@ -1885,7 +1891,7 @@ impl App {
                                 });
                                 if self.pair_open { self.pairing_ui(ui, ctx); }
                             }
-                        });
+                        }));
                         #[cfg(feature = "ui-review")]
                         if self.review_frames == 11 {
                             eprintln!("FIT content={:.1} viewport={:.1}", shown.content_size.y, shown.inner_rect.height());

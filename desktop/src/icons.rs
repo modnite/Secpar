@@ -2,7 +2,7 @@
 //! assets/icons/lucide. Rasterized from SVG; tinted after DPI-aware downsampling.
 use eframe::egui::{self,Color32,Rect,TextureHandle,TextureOptions};
 #[derive(Clone,Copy,Debug)]
-pub enum Icon {Window,Windowed,Decoder,Display,Clipboard,Stats,Audio,Mute,Help,Exit,Back,Check,Chevron,ChevronDown,Keyboard,Mouse,Refresh,SignIn,Download,Upload,Folder,File,Close,Users,Search,Gamepad,ChevronUp,Rename,Delete,NewFolder,Move}
+pub enum Icon {Window,Windowed,Decoder,Display,Clipboard,Stats,Audio,Mute,Help,Exit,Back,Check,Chevron,ChevronDown,Keyboard,Mouse,Refresh,SignIn,Download,Upload,Folder,File,Close,Users,Search,Gamepad,ChevronUp,Rename,Delete,NewFolder,Move,Send}
 impl Icon {
     fn png(self)->&'static [u8] {match self {
         Self::Window=>include_bytes!("../../assets/icons/lucide/png/maximize.png"),
@@ -36,6 +36,7 @@ impl Icon {
         Self::Delete=>include_bytes!("../../assets/icons/lucide/png/trash-2.png"),
         Self::NewFolder=>include_bytes!("../../assets/icons/lucide/png/folder-plus.png"),
         Self::Move=>include_bytes!("../../assets/icons/lucide/png/folder-input.png"),
+        Self::Send=>include_bytes!("../../assets/icons/lucide/png/send.png"),
     }}
 }
 pub fn paint(ui:&egui::Ui,kind:Icon,rect:Rect,tint:Color32) {

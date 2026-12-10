@@ -66,7 +66,7 @@ fn collect() -> Vec<(&'static str, String)> {
 }
 
 /// Sends the logs to the account service with this computer's sign-in.
-fn send() -> Result<String, String> {
+pub(crate) fn send() -> Result<String, String> {
     let token = crate::vault::load("account-session")?.ok_or("Sign in to Secpar to send logs")?;
     let files: serde_json::Map<String, serde_json::Value> = collect().into_iter().map(|(n, t)| (n.to_string(), serde_json::Value::String(t))).collect();
     let body = serde_json::json!({"device": crate::device_name(), "platform": std::env::consts::OS, "version": env!("CARGO_PKG_VERSION"), "files": files});

@@ -80,11 +80,14 @@ impl App {
             // A slim pill centred at the top, sized to its text, clear of the menu button.
             let width=ctx.content_rect().width();
             let inner=(width-2.*left-28.).max(80.);
-            egui::Area::new(egui::Id::new("stream-stats")).order(egui::Order::Middle).interactable(false)
+            // What Send logs answered shows in the strip for a few seconds, beside the system banner.
+            let (sending,answer)={let l=self.strip_logs.lock().unwrap();(l.0,l.1.clone().filter(|(_,at)|at.elapsed()<std::time::Duration::from_secs(5)))};
+            if answer.is_some() {ctx.request_repaint_after(std::time::Duration::from_secs(1));}
+            let pill=egui::Area::new(egui::Id::new("stream-stats")).order(egui::Order::Middle).interactable(false)
                 .anchor(Align2::CENTER_TOP,egui::vec2(0.,12.)).show(ctx,|ui|{
                     egui::Frame::new().fill(Color32::from_rgba_unmultiplied(11,14,19,240)).stroke(Stroke::new(1.,Color32::from_rgb(49,59,73)))
                         .corner_radius(STRIP_HEIGHT as u8/2+2).inner_margin(egui::Margin::symmetric(14,2)).show(ui,|ui|{
-                        let text=if waiting.is_some() {
+                        let text=if let (None,Some((answer,_)))=(waiting,&answer) {answer.clone()} else if waiting.is_some() {
                             "This computer's Secpar can't resize a live stream yet. Update it there, then pick the resolution again.".to_string()
                         } else {
                             strip_text(self.dimensions,self.stream_fps,&self.status,self.stream_stats,self.client.active_decoder.as_ref().map(|d| {
@@ -93,12 +96,36 @@ impl App {
                             }).as_deref())
                         };
                         let galley=ui.painter().layout_no_wrap(text.clone(),FontId::proportional(13.),TEXT);
-                        ui.allocate_ui_with_layout(Vec2::new(galley.size().x.min(inner),STRIP_HEIGHT),egui::Layout::centered_and_justified(egui::Direction::LeftToRight),|ui|{
+                        ui.allocate_ui_with_layout(Vec2::new(galley.size().x.min(inner-40.),STRIP_HEIGHT),egui::Layout::centered_and_justified(egui::Direction::LeftToRight),|ui|{
                             ui.add(egui::Label::new(egui::RichText::new(text).size(13.).color(TEXT)).truncate());
                         });
                     });
+                }).response.rect;
+            // Send logs without leaving the stream, in its own small button beside the strip so the
+            // strip itself never takes a click from the stream. The answer comes back as the usual banner.
+            if waiting.is_none() {
+                let at=egui::pos2(pill.right()+6.,pill.top());
+                let send=egui::Area::new(egui::Id::new("stream-stats-send")).order(egui::Order::Foreground).fixed_pos(at).show(ctx,|ui|{
+                    let size=pill.height();
+                    let (rect,hit)=ui.allocate_exact_size(egui::vec2(size,size),if sending {Sense::hover()} else {Sense::click()});
+                    let hit=hit.on_hover_text(if sending {"Sending logs…"} else {"Send logs to the Secpar developer"});
+                    ui.painter().circle(rect.center(),size/2.-0.5,Color32::from_rgba_unmultiplied(11,14,19,240),Stroke::new(1.,Color32::from_rgb(49,59,73)));
+                    icon(ui,Icon::Send,Rect::from_center_size(rect.center(),egui::vec2(14.,14.)),if sending {MUTED} else if hit.hovered() {design::ACCENT} else {TEXT});
+                    hit.clicked()
                 });
-        }
+                self.strip_send_bounds=Some(send.response.rect);
+                if send.inner {
+                    self.strip_logs.lock().unwrap().0=true;
+                    let (state,ctx)=(self.strip_logs.clone(),ctx.clone());
+                    std::thread::spawn(move||{
+                        let text=crate::logs::send().unwrap_or_else(|e|e);
+                        crate::notice("Secpar",&text);
+                        *state.lock().unwrap()=(false,Some((text,std::time::Instant::now())));
+                        ctx.request_repaint();
+                    });
+                }
+            } else { self.strip_send_bounds=None; }
+        } else { self.strip_send_bounds=None; }
         if !self.stream_menu_open {
             self.stream_menu_bounds=None;
             return;

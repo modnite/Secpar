@@ -47,8 +47,12 @@ pub fn configure(ctx: &egui::Context) {
     style.spacing.scroll.bar_width = 6.;
     style.spacing.scroll.bar_inner_margin = 8.;
     style.spacing.scroll.bar_outer_margin = 3.;
-    style.spacing.scroll.dormant_handle_opacity = 0.45;
-    style.spacing.scroll.active_handle_opacity = 0.7;
+    // The handle takes the text colour, faint until the pointer comes near, so it stands out on
+    // every surface without a track.
+    style.spacing.scroll.foreground_color = true;
+    style.spacing.scroll.dormant_handle_opacity = 0.3;
+    style.spacing.scroll.active_handle_opacity = 0.55;
+    style.spacing.scroll.interact_handle_opacity = 0.8;
     style.spacing.scroll.active_background_opacity = 0.;
     style.spacing.scroll.interact_background_opacity = 0.;
     style
@@ -306,6 +310,19 @@ pub fn banner<R>(ui: &mut egui::Ui, icon: crate::icons::Icon, text: impl Into<eg
             }).inner
         }).inner
     }).inner
+}
+
+/// Lays out `add` in the rest of the page widened to the window's right edge, so a page's
+/// scroll bar runs along the window edge instead of inside the page margin. The bar's own
+/// gutter takes back about that much, so the content keeps its right edge.
+pub fn to_window_edge<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let mut rect = ui.available_rect_before_wrap();
+    let edge = ui.ctx().content_rect().right();
+    let gutter = ui.spacing().scroll.allocated_width();
+    rect.max.x = (rect.max.x + gutter).min(edge);
+    let mut clip = ui.clip_rect();
+    clip.max.x = clip.max.x.max(rect.max.x);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| { ui.set_clip_rect(clip); add(ui) }).inner
 }
 
 /// A small pill button, for banners and rows.
