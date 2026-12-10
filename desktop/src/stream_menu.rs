@@ -27,6 +27,22 @@ fn row(ui:&mut egui::Ui,kind:Icon,label:&str,value:&str,arrow:bool,checked:bool,
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// A row that does two things: a click on it flips `checked`, and its chevron at the right opens
+/// a page with more. Returns (flipped, opened).
+fn toggle_more_row(ui:&mut egui::Ui,kind:Icon,label:&str,checked:bool,more:&str)->(bool,bool) {
+    let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),34.),Sense::click());
+    let chevron=Rect::from_min_max(egui::pos2(rect.right()-34.,rect.top()),rect.max);
+    let open=ui.interact(chevron,response.id.with("more"),Sense::click()).on_hover_text(more);
+    if response.hovered() || open.hovered() || response.has_focus(){ui.painter().rect_filled(rect,6.,Color32::from_rgb(28,35,47));}
+    if open.hovered(){ui.painter().rect_filled(chevron.shrink(3.),5.,Color32::from_rgb(40,49,64));}
+    icon(ui,kind,Rect::from_min_size(rect.min+egui::vec2(9.,7.),egui::vec2(20.,20.)),TEXT);
+    ui.painter().text(egui::pos2(rect.left()+39.,rect.center().y),Align2::LEFT_CENTER,label,FontId::proportional(14.),TEXT);
+    if checked {icon(ui,Icon::Check,Rect::from_center_size(egui::pos2(chevron.left()-10.,rect.center().y),egui::vec2(18.,18.)),design::ACCENT);}
+    icon(ui,Icon::Chevron,Rect::from_center_size(chevron.center(),egui::vec2(18.,18.)),MUTED);
+    response.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::Checkbox,true,checked,label));
+    (response.clicked(),open.clicked())
+}
+
 pub(crate) const RESIZE_NOTICE_SHOW:std::time::Duration=std::time::Duration::from_millis(2500);
 pub(crate) const RESIZE_NOTICE_HIDE:std::time::Duration=std::time::Duration::from_millis(8500);
 pub(crate) const STRIP_HEIGHT:f32=28.;
@@ -80,14 +96,15 @@ impl App {
             // A slim pill centred at the top, sized to its text, clear of the menu button.
             let width=ctx.content_rect().width();
             let inner=(width-2.*left-28.).max(80.);
-            // What Send logs answered shows in the strip for a few seconds, beside the system banner.
-            let (sending,answer)={let l=self.strip_logs.lock().unwrap();(l.0,l.1.clone().filter(|(_,at)|at.elapsed()<std::time::Duration::from_secs(5)))};
-            if answer.is_some() {ctx.request_repaint_after(std::time::Duration::from_secs(1));}
+            // What Send logs answered shows on a small line under the strip, fading out over three
+            // seconds, beside the system banner; the stats themselves stay up (owner, 2026-12-10).
+            let (sending,answer)={let l=self.strip_logs.lock().unwrap();(l.0,l.1.clone().filter(|(_,at)|at.elapsed()<std::time::Duration::from_secs(3)))};
+            if answer.is_some() {ctx.request_repaint();}
             let pill=egui::Area::new(egui::Id::new("stream-stats")).order(egui::Order::Middle).interactable(false)
                 .anchor(Align2::CENTER_TOP,egui::vec2(0.,12.)).show(ctx,|ui|{
                     egui::Frame::new().fill(Color32::from_rgba_unmultiplied(11,14,19,240)).stroke(Stroke::new(1.,Color32::from_rgb(49,59,73)))
                         .corner_radius(STRIP_HEIGHT as u8/2+2).inner_margin(egui::Margin::symmetric(14,2)).show(ui,|ui|{
-                        let text=if let (None,Some((answer,_)))=(waiting,&answer) {answer.clone()} else if waiting.is_some() {
+                        let text=if waiting.is_some() {
                             "This computer's Secpar can't resize a live stream yet. Update it there, then pick the resolution again.".to_string()
                         } else {
                             strip_text(self.dimensions,self.stream_fps,&self.status,self.stream_stats,self.client.active_decoder.as_ref().map(|d| {
@@ -114,6 +131,18 @@ impl App {
                     hit.clicked()
                 });
                 self.strip_send_bounds=Some(send.response.rect);
+                if let Some((text,at))=&answer {
+                    // Full for the first second, then fades out by three.
+                    let fade=(1.-(at.elapsed().as_secs_f32()-1.)/2.).clamp(0.,1.);
+                    egui::Area::new(egui::Id::new("stream-stats-logs")).order(egui::Order::Middle).interactable(false)
+                        .anchor(Align2::CENTER_TOP,egui::vec2(0.,pill.bottom()+6.)).show(ctx,|ui|{
+                            ui.set_opacity(fade);
+                            egui::Frame::new().fill(Color32::from_rgba_unmultiplied(11,14,19,230)).stroke(Stroke::new(1.,Color32::from_rgb(49,59,73)))
+                                .corner_radius(11).inner_margin(egui::Margin::symmetric(12,3)).show(ui,|ui|{
+                                    ui.label(egui::RichText::new(text).size(12.).color(TEXT));
+                                });
+                        });
+                }
                 if send.inner {
                     self.strip_logs.lock().unwrap().0=true;
                     let (state,ctx)=(self.strip_logs.clone(),ctx.clone());
@@ -147,10 +176,12 @@ impl App {
                         if row(ui,Icon::Decoder,"Decoder","",true,false,false).clicked(){self.menu_page=1;}
                         if row(ui,Icon::Display,"Resolution",&resolution_label(self.options.width,self.options.height),true,false,false).clicked(){self.menu_page=4;}
                         if self.displays.len()>1 && row(ui,Icon::Display,"Switch display","",true,false,false).clicked(){self.menu_page=2;}
-                        // The stats bar toggles right here (owner: no separate step); audio details
-                        // have their own page. Clipboard sharing lives in Settings.
-                        if row(ui,Icon::Stats,"Stream stats","",false,self.show_stream_stats,false).clicked(){self.show_stream_stats=!self.show_stream_stats;}
-                        if row(ui,Icon::Audio,"Audio","",true,false,false).clicked(){self.menu_page=3;}
+                        // The stats bar toggles right here (owner: no separate step). Audio is not an
+                        // item of its own (owner, 2026-12-10): its details sit behind the chevron, with
+                        // the rest of the stream's numbers. Clipboard sharing lives in Settings.
+                        let (flip,open)=toggle_more_row(ui,Icon::Stats,"Stream stats",self.show_stream_stats,"Audio details");
+                        if flip {self.show_stream_stats=!self.show_stream_stats;}
+                        if open {self.menu_page=3;}
                         divider(ui);
                         if row(ui,Icon::Exit,"Disconnect",&self.client.escape.chord(keys::Escape::Disconnect),false,false,true).clicked(){self.capture(ctx,false);self.send(Command::Stop);self.stream_menu_open=false;}
                         ui.add_space(5.);ui.horizontal(|ui|{
@@ -159,7 +190,7 @@ impl App {
                         });
                     } else {
                         let page=self.menu_page;
-                        let title=match page {1=>"Decoder",2=>"Displays",4=>"Resolution",_=>"Audio"};
+                        let title=match page {1=>"Decoder",2=>"Displays",4=>"Resolution",_=>"Stream stats"};
                         if row(ui,Icon::Back,title,"",false,false,false).clicked(){self.menu_page=0;}
                         divider(ui);
                         if page==1 {

@@ -38,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.painterResource
@@ -131,24 +132,38 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, onLocalUi: (B
 
 @Composable
 private fun StatsStrip(text: String, start: androidx.compose.ui.unit.Dp, modifier: Modifier, canSendLogs: Boolean) {
-    // Send logs without leaving the stream. The answer takes the strip for a few seconds, the same
-    // words Settings shows ("Logs sent.").
+    // Send logs without leaving the stream. The stats stay up; the answer shows on a small line
+    // under the strip that fades out within three seconds (owner, 2026-12-10).
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var sending by remember { mutableStateOf(false) }
     var answer by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(answer) { if (answer != null) { delay(5000); answer = null } }
-    Box(modifier.fillMaxWidth().height(MenuTokens.STRIP_HEIGHT.dp).background(MenuColors.stripFill).padding(horizontal = start),
-        contentAlignment = Alignment.Center) {
-        Text(answer ?: text, color = MenuColors.text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.padding(end = if (canSendLogs) 32.dp else 0.dp))
-        if (canSendLogs) Box(Modifier.align(Alignment.CenterEnd).size(MenuTokens.STRIP_HEIGHT.dp).clip(RoundedCornerShape(50))
-            .semantics { contentDescription = "Send logs" }
-            .clickable(enabled = !sending) {
-                sending = true
-                scope.launch { answer = com.pcremote.account.Diagnostics.send(ctx); sending = false }
-            }, contentAlignment = Alignment.Center) {
-            Icon(painterResource(R.drawable.lucide_send), null, Modifier.size(14.dp), tint = if (sending) MenuColors.muted else MenuColors.text)
+    val fade = remember { androidx.compose.animation.core.Animatable(0f) }
+    LaunchedEffect(answer) {
+        if (answer != null) {
+            fade.snapTo(1f); delay(1000)
+            fade.animateTo(0f, androidx.compose.animation.core.tween(2000))
+            answer = null
+        }
+    }
+    Column(modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.fillMaxWidth().height(MenuTokens.STRIP_HEIGHT.dp).background(MenuColors.stripFill).padding(horizontal = start),
+            contentAlignment = Alignment.Center) {
+            Text(text, color = MenuColors.text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.padding(end = if (canSendLogs) 32.dp else 0.dp))
+            if (canSendLogs) Box(Modifier.align(Alignment.CenterEnd).size(MenuTokens.STRIP_HEIGHT.dp).clip(RoundedCornerShape(50))
+                .semantics { contentDescription = "Send logs" }
+                .clickable(enabled = !sending) {
+                    sending = true
+                    scope.launch { answer = com.pcremote.account.Diagnostics.send(ctx); sending = false }
+                }, contentAlignment = Alignment.Center) {
+                Icon(painterResource(R.drawable.lucide_send), null, Modifier.size(14.dp), tint = if (sending) MenuColors.muted else MenuColors.text)
+            }
+        }
+        answer?.let {
+            Text(it, color = MenuColors.text, fontSize = 12.sp, maxLines = 1,
+                modifier = Modifier.padding(top = 6.dp).graphicsLayer { alpha = fade.value }
+                    .clip(RoundedCornerShape(11.dp)).background(MenuColors.stripFill).padding(horizontal = 12.dp, vertical = 3.dp))
         }
     }
 }

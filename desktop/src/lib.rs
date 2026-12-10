@@ -244,9 +244,9 @@ enum Footer { Connected, Paired }
 /// Settings sections, in order. Hosting only where this app can host.
 fn settings_sections() -> &'static [(icons::Icon, &'static str)] {
     if cfg!(any(windows, target_os = "linux")) {
-        &[(icons::Icon::Display, "Stream"), (icons::Icon::Decoder, "Hosting"), (icons::Icon::Users, "General")]
+        &[(icons::Icon::Display, "Client"), (icons::Icon::Decoder, "Host"), (icons::Icon::Users, "General")]
     } else {
-        &[(icons::Icon::Display, "Stream"), (icons::Icon::Users, "General")]
+        &[(icons::Icon::Display, "Client"), (icons::Icon::Users, "General")]
     }
 }
 const SECTION_HOST: usize = 1;
@@ -1814,8 +1814,8 @@ impl App {
                             design::to_window_edge(ui, |ui| design::scroll(ui, settings_scroll.clone(), |ui| {
                                 ui.set_width(ui.available_width());
                                 match sections[section].1 {
-                                    "Stream" => { if this.client.ui(ui) { this.options=this.client.options(); this.client.save(); } }
-                                    "Hosting" => this.hosting.inline_ui(ui, ctx, &mut this.account),
+                                    "Client" => { if this.client.ui(ui) { this.options=this.client.options(); this.client.save(); } }
+                                    "Host" => this.hosting.inline_ui(ui, ctx, &mut this.account),
                                     // Account, About and Logs on one page (owner's choice, 2026-12-10).
                                     _ => {
                                         this.account.account_ui(ui);
