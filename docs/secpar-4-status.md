@@ -466,3 +466,10 @@ See delivery-status.md for the system GPU sample and installer checks.
   lost 31 frames in 10 s during one burst) is now asked for whole: a NACK with no fragment list,
   and the host resends every packet it kept for that frame (older hosts ignore it). The real
   RTX 2060 test confirms a heal sweep's recovery mark says 6 frames at 60 fps.
+- 4.2.0-r66 (2026-12-10, Windows; Linux and Android stay r61): after a Wi-Fi hiccup a broken
+  patch stayed on the T480's picture (under a still text box) until another window was opened.
+  The sweep request, or the sweep itself, was lost in the same hiccup, or the host's 250 ms gate
+  dropped a retry that jitter brought in early, and nothing asked again. The client now asks
+  every 300 ms until a sweep that began after the loss has completed (or a key frame arrives);
+  the host accepts sweep requests 125 ms apart. Stream menu: "Stream stats" itself toggles the
+  stats bar (owner's ask); audio details moved to an "Audio" row.

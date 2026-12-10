@@ -87,6 +87,9 @@ pub struct Assembler {
     healing: Option<(u32, Instant)>,
     /// The frame from which the picture is whole again (the sweep's recovery point).
     heal_until: Option<u32>,
+    /// (the newest frame lost, when a sweep was last asked for) until a sweep that began after
+    /// it completes: outlives `healing`, which only limits how long the picture is held.
+    unhealed: Option<(u32, Instant)>,
     pub dropped: u64,
     /// Frames decoded but not shown while a loss healed.
     pub concealed: u64,
@@ -109,6 +112,7 @@ impl Default for Assembler {
             recover: false,
             healing: None,
             heal_until: None,
+            unhealed: None,
             dropped: 0,
             concealed: 0,
             gaps: HashMap::new(),
@@ -121,6 +125,9 @@ const GAP_WAIT: Duration = Duration::from_millis(30);
 /// The longest the last picture stays up while a refresh sweep heals a loss: a host that never
 /// sweeps (or a sweep lost too) shows the picture again rather than freezing.
 const HEAL_LIMIT: Duration = Duration::from_millis(700);
+/// Asking again for a sweep that hasn't come: the request, or the sweep, can be lost in the same
+/// Wi-Fi hiccup, and on a still screen nothing else would ever repaint the broken area.
+const HEAL_RETRY: Duration = Duration::from_millis(300);
 fn newer(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
 }
@@ -138,6 +145,10 @@ impl Assembler {
             .map(|(id, _)| *id)
             .collect();
         stale.sort_by(oldest_first);
+        if let Some((id, _)) = self.unhealed.filter(|(_, at)| now.saturating_duration_since(*at) >= HEAL_RETRY) {
+            self.recover = true;
+            self.unhealed = Some((id, now));
+        }
         for id in stale {
             self.pending.remove(&id);
             self.drop_frame(id, now);
@@ -157,6 +168,7 @@ impl Assembler {
         self.recover |= self.refreshing;
         if self.refreshing {
             self.healing = Some((id, now));
+            self.unhealed = Some((id, now));
             self.heal_until = None;
         }
     }
@@ -251,17 +263,20 @@ impl Assembler {
             self.need_key = false;
             self.refreshing = f.header.refresh;
             if f.header.keyframe {
-                self.healing = None;
+                (self.healing, self.unhealed, self.heal_until) = (None, None, None);
             }
-            if let Some((lost, since)) = self.healing {
+            if let Some((lost, _)) = self.unhealed {
                 // Any sweep that began after the lost frame makes the picture independent of it.
                 if self.heal_until.is_none() && newer(f.id, lost) {
                     self.heal_until = recovery_frames(f.header.codec, &f.data).map(|n| f.id.wrapping_add(n));
                 }
-                let healed = self.heal_until.is_some_and(|until| !newer(until, f.id));
-                if healed || now.saturating_duration_since(since) > HEAL_LIMIT {
+                if self.heal_until.is_some_and(|until| !newer(until, f.id)) {
+                    (self.healing, self.unhealed, self.heal_until) = (None, None, None);
+                }
+            }
+            if let Some((_, since)) = self.healing {
+                if self.unhealed.is_none() || now.saturating_duration_since(since) > HEAL_LIMIT {
                     self.healing = None;
-                    self.heal_until = None;
                 } else {
                     f.conceal = true;
                     self.concealed += 1;
@@ -629,7 +644,20 @@ mod tests {
         // A host that never sweeps: the picture comes back after HEAL_LIMIT rather than freezing.
         let later = now + Duration::from_millis(100);
         assert_eq!(shown(&mut a, 10, false, later), vec![(10, false)]);
+        a.recover = false; // sent
+        a.tick(later + GAP_WAIT + HEAL_RETRY + Duration::from_millis(2));
+        assert!(a.recover, "a sweep that never came is asked for again");
         assert_eq!(shown(&mut a, 11, false, later + GAP_WAIT + HEAL_LIMIT + Duration::from_millis(2)), vec![(11, true)]);
+        // Still not healed, so still asking; a sweep that finally runs ends it.
+        a.recover = false;
+        a.tick(later + Duration::from_secs(2));
+        assert!(a.recover);
+        a.recover = false;
+        let t = later + Duration::from_secs(2);
+        assert_eq!(shown(&mut a, 12, true, t), vec![(12, true)]);
+        for id in 13..16 { shown(&mut a, id, false, t); }
+        a.tick(t + Duration::from_secs(1));
+        assert!(!a.recover, "healed: no more asks");
     }
     #[test]
     fn timeout_requires_keyframe_and_bounds_pending_memory() {

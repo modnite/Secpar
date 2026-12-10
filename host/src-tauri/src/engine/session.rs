@@ -370,7 +370,9 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 }
             }
             // [1]: a lost frame that a refresh sweep can heal; empty: a real key frame.
-            Type::Idr if p.first() == Some(&1) && last_sweep.is_none_or(|t: Instant| t.elapsed() >= IDR_EVERY) => {
+            // Sweeps are cheap; the client asks at most every 250 ms, and jitter must not make
+            // the host drop a retry that arrives a little early (a broken area would stay).
+            Type::Idr if p.first() == Some(&1) && last_sweep.is_none_or(|t: Instant| t.elapsed() >= IDR_EVERY / 2) => {
                 last_sweep = Some(Instant::now());
                 sh.sweep.store(true, Ordering::Relaxed);
             }
