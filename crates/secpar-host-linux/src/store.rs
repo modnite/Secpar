@@ -124,6 +124,8 @@ pub struct Config {
     pub display: String,
     pub max_quality: String,
     pub allow_files: bool,
+    /// Your own devices may make folders, rename, move and delete here (never friends).
+    pub allow_file_edits: bool,
     pub allow_clip: bool,
     /// Friends may connect (they still need approval unless set to connect at any time).
     pub friends: bool,
@@ -146,6 +148,7 @@ impl Default for Config {
             display: String::new(),
             max_quality: "auto".into(),
             allow_files: true,
+            allow_file_edits: true,
             allow_clip: true,
             friends: true,
             anywhere: false,

@@ -129,7 +129,9 @@ jobs:
           from pathlib import Path
           version = tomllib.loads(Path("desktop/Cargo.toml").read_text())["package"]["version"]
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-              env.write(f"SECPAR_RELEASE_TAG=v{version}\n")
+              base, _, revision = version.partition("-r")  # 4.2.0-rN packages as 4.2.0, bundle build N
+              tag = f"v{base}-secpar-desktop-dev.{revision}" if revision else f"v{version}"
+              env.write(f"SECPAR_RELEASE_TAG={tag}\n")
           PY
       - run: |
           for manifest in crates/secpar-host-core/Cargo.toml crates/secpar-stream/Cargo.toml crates/secpar-network/Cargo.toml crates/secpar-client/Cargo.toml desktop/Cargo.toml; do

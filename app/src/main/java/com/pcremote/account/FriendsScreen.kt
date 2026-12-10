@@ -28,7 +28,6 @@ import com.pcremote.R
 import com.pcremote.ui.components.*
 import com.pcremote.ui.theme.LocalMidnight
 
-private val AvatarFill = Color(0xFF203036)
 
 /** Friends use the same account and permissions; this page only arranges their controls. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -175,8 +174,9 @@ private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: Acc
     val label = FriendsModel.label(friend, ownId)
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Box(Modifier.size(32.dp).clip(RoundedCornerShape(6.dp)).background(AvatarFill), contentAlignment = Alignment.Center) {
-                Text(FriendsModel.initial(friend.handle), color = c.accent, style = MaterialTheme.typography.bodyMedium)
+            // A round initial, as in the header and on the desktop.
+            Box(Modifier.size(36.dp).clip(RoundedCornerShape(18.dp)).background(c.surfaceHigh), contentAlignment = Alignment.Center) {
+                Text(FriendsModel.initial(friend.handle), color = c.text, style = MaterialTheme.typography.labelLarge)
             }
             Text(friend.handle, color = c.text, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f))

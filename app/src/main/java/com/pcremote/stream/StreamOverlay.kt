@@ -58,6 +58,7 @@ import com.pcremote.ui.theme.LocalMidnight
 import com.pcremote.ui.theme.MenuColors
 import com.pcremote.ui.theme.MenuTokens
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import com.pcremote.ui.theme.MidnightShapes
 import com.pcremote.ui.theme.rememberHaptics
 
@@ -108,7 +109,7 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, onLocalUi: (B
         }
         val strip = state.showPerf || state.resizeNotice
         if (strip) StatsStrip(StreamMenuModel.stripText(state.resizeNotice, RESIZE_UNSUPPORTED, state.perfText),
-            if (state.buttonHidden) 12.dp else 60.dp, Modifier.align(Alignment.TopStart))
+            if (state.buttonHidden) 12.dp else 60.dp, Modifier.align(Alignment.TopStart), canSendLogs = !state.resizeNotice)
         AnimatedVisibility(state.keyboardOpen, Modifier.align(Alignment.TopCenter).padding(top = 56.dp),
             enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut()) {
             KeyboardBar(state, a)
@@ -129,10 +130,26 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, onLocalUi: (B
 }
 
 @Composable
-private fun StatsStrip(text: String, start: androidx.compose.ui.unit.Dp, modifier: Modifier) {
+private fun StatsStrip(text: String, start: androidx.compose.ui.unit.Dp, modifier: Modifier, canSendLogs: Boolean) {
+    // Send logs without leaving the stream. The answer takes the strip for a few seconds, the same
+    // words Settings shows ("Logs sent.").
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var sending by remember { mutableStateOf(false) }
+    var answer by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(answer) { if (answer != null) { delay(5000); answer = null } }
     Box(modifier.fillMaxWidth().height(MenuTokens.STRIP_HEIGHT.dp).background(MenuColors.stripFill).padding(horizontal = start),
         contentAlignment = Alignment.Center) {
-        Text(text, color = MenuColors.text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        Text(answer ?: text, color = MenuColors.text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.padding(end = if (canSendLogs) 32.dp else 0.dp))
+        if (canSendLogs) Box(Modifier.align(Alignment.CenterEnd).size(MenuTokens.STRIP_HEIGHT.dp).clip(RoundedCornerShape(50))
+            .semantics { contentDescription = "Send logs" }
+            .clickable(enabled = !sending) {
+                sending = true
+                scope.launch { answer = com.pcremote.account.Diagnostics.send(ctx); sending = false }
+            }, contentAlignment = Alignment.Center) {
+            Icon(painterResource(R.drawable.lucide_send), null, Modifier.size(14.dp), tint = if (sending) MenuColors.muted else MenuColors.text)
+        }
     }
 }
 

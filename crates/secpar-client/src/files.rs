@@ -75,6 +75,14 @@ pub enum Request {
     Send(PathBuf),
     /// Upload this file under `name`, which may be `folder/file` to keep a folder layout.
     SendAs(PathBuf, String),
+    /// Upload this file as `name` into the host folder `dir` (needs `Notice::Ready { edit: true }`).
+    SendInto(PathBuf, String, String),
+    /// New folder `name` inside `parent`.
+    Mkdir { parent: String, name: String },
+    Rename { path: String, name: String },
+    Move { paths: Vec<String>, to: String },
+    /// Permanent on the host: confirm with the person first.
+    Delete(Vec<String>),
     Cancel(String),
     /// Stop current downloads, including folder children offered later. Uploads keep moving.
     CancelDownloads,
@@ -84,11 +92,14 @@ pub enum Request {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
-    /// What the host offers. Both are true when the host did not say.
-    Ready { browse: bool, upload: bool },
+    /// What the host offers. `browse` and `upload` are true when the host did not say; `edit`
+    /// (new folder, rename, move, delete, upload into a folder) only when it says so.
+    Ready { browse: bool, upload: bool, edit: bool },
     Listed { path: String, entries: Vec<Entry> },
-    /// A list or download request the host refused.
+    /// A list, download or edit request the host refused.
     Problem(String),
+    /// An edit finished; `path` is the folder to list again.
+    Changed { path: String },
     Transfer(Transfer),
     Closed(String),
 }
@@ -199,8 +210,27 @@ pub fn reason(code: &str) -> &'static str {
 }
 /// What the host's "file transfer is off" refusal turns into.
 pub const OFF: &str = "File transfer is turned off on this computer.";
-/// Plain words for an `error` reply to `fs.list` or `fs.get`.
+/// Plain words for an `error` reply to `fs.list`, `fs.get` or an edit.
 fn problem(code: &str, of: &str) -> String {
+    let what = match of {
+        "fs.mkdir" => "The folder could not be made",
+        "fs.rename" => "That could not be renamed",
+        "fs.move" => "That could not be moved",
+        "fs.delete" => "That could not be deleted",
+        _ => "",
+    };
+    if !what.is_empty() {
+        return match code {
+            "unsupported" => "Changing files is turned off on this computer.".into(),
+            "forbidden" => "Friends cannot change files on this computer.".into(),
+            "protected" => format!("{what}. Secpar does not change system folders or drive roots."),
+            "bad_name" => format!("{what}. Names cannot be empty or use \\ / : * ? \" < > |."),
+            "exists" => format!("{what}. Something with that name is already there."),
+            "missing" => format!("{what}. It is no longer there."),
+            "into_itself" => "A folder cannot be moved into itself.".into(),
+            _ => format!("{what}. It may be in use, or this computer's account cannot change it."),
+        };
+    }
     match (code, of) {
         ("unsupported", _) => OFF.into(),
         (_, "fs.get") => "That could not be downloaded.".into(),
@@ -247,6 +277,8 @@ enum Step {
 }
 struct Upload {
     key: [u8; 16],
+    /// Host folder to land in; None is the host's received-files folder.
+    dir: Option<String>,
     file: File,
     sent: u64,
     hash: Context,
@@ -298,9 +330,14 @@ impl Engine {
             }
             Request::Send(path) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-                self.queue_upload(path, name)
+                self.queue_upload(path, name, None)
             }
-            Request::SendAs(path, name) => self.queue_upload(path, name),
+            Request::SendAs(path, name) => self.queue_upload(path, name, None),
+            Request::SendInto(path, name, dir) => self.queue_upload(path, name, Some(dir)),
+            Request::Mkdir { parent, name } => vec![Out::Text(json!({"t":"fs.mkdir","path":parent,"name":name}))],
+            Request::Rename { path, name } => vec![Out::Text(json!({"t":"fs.rename","path":path,"name":name}))],
+            Request::Move { paths, to } => vec![Out::Text(json!({"t":"fs.move","paths":paths,"to":to}))],
+            Request::Delete(paths) => vec![Out::Text(json!({"t":"fs.delete","paths":paths}))],
             Request::Cancel(id) => self.cancel(&id),
             Request::CancelDownloads => self.cancel_downloads(),
             Request::Stop => {
@@ -323,7 +360,7 @@ impl Engine {
         out
     }
 
-    fn queue_upload(&mut self, path: PathBuf, name: String) -> Vec<Out> {
+    fn queue_upload(&mut self, path: PathBuf, name: String, dir: Option<String>) -> Vec<Out> {
         let (key, id) = new_id();
         let opened = std::fs::metadata(&path).and_then(|m| {
             if m.is_dir() {
@@ -342,7 +379,7 @@ impl Engine {
         };
         let t = Transfer::new(&id, &name, true, size);
         let mut out = vec![Self::note(&t)];
-        self.uploads.push_back(Upload { key, file, sent: 0, hash: Context::new(&SHA256), step: Step::Queued, t });
+        self.uploads.push_back(Upload { key, dir, file, sent: 0, hash: Context::new(&SHA256), step: Step::Queued, t });
         out.extend(self.start_upload());
         out
     }
@@ -355,7 +392,11 @@ impl Engine {
         }
         u.step = Step::Waiting;
         u.t.phase = Phase::Active;
-        vec![Out::Text(json!({"t":"file.begin","id":u.t.id,"name":u.t.name,"size":u.t.size})), Self::note(&u.t)]
+        let mut begin = json!({"t":"file.begin","id":u.t.id,"name":u.t.name,"size":u.t.size});
+        if let Some(dir) = &u.dir {
+            begin["dir"] = json!(dir);
+        }
+        vec![Out::Text(begin), Self::note(&u.t)]
     }
 
     fn cancel(&mut self, id: &str) -> Vec<Out> {
@@ -429,9 +470,10 @@ impl Engine {
                 vec![Out::Note(Notice::Listed { path: v["path"].as_str().unwrap_or("").into(), entries })]
             }
             "error" => match v["of"].as_str() {
-                Some(of @ ("fs.list" | "fs.get")) => vec![Out::Note(Notice::Problem(problem(v["code"].as_str().unwrap_or(""), of)))],
+                Some(of @ ("fs.list" | "fs.get" | "fs.mkdir" | "fs.rename" | "fs.move" | "fs.delete")) => vec![Out::Note(Notice::Problem(problem(v["code"].as_str().unwrap_or(""), of)))],
                 _ => vec![],
             },
+            "fs.done" => vec![Out::Note(Notice::Changed { path: v["path"].as_str().unwrap_or("").into() })],
             "file.offer" => {
                 let (Some(name), Some(size)) = (v["name"].as_str(), v["size"].as_u64()) else { return vec![] };
                 if parse_uuid(id).is_none() || !self.seen.insert(id.to_string()) {
@@ -710,7 +752,7 @@ pub async fn run(conn: Connected, save_dir: PathBuf, mut requests: mpsc::Unbound
     let mut listed_once = false;
     let (mut tx, mut rx) = socket.split();
     let have = |c: &str| caps.is_empty() || caps.iter().any(|x| x == c);
-    let _ = notices.send(Notice::Ready { browse: have("fsbrowse"), upload: have("files") });
+    let _ = notices.send(Notice::Ready { browse: have("fsbrowse"), upload: have("files"), edit: caps.iter().any(|c| c == "fsedit") });
     wake();
     let mut engine = Engine::new(save_dir);
     engine.batch_supported = caps.iter().any(|c| c == "fsbatch");

@@ -12,6 +12,7 @@ use secpar_host_core::{
     agent::{Agent, AgentHandle, BoxFut, Event, GuestAdmission, Handlers, Outbox, Session},
     guest_policy::Gate,
     files::{self, Incoming, Outgoing},
+    fs_edit,
     media::Cmd,
     pad::{self, PadState, Pads},
     proto::{ClientMsg, PcInfo, ServerMsg},
@@ -407,6 +408,9 @@ impl Handlers for Backend {
     }
     fn caps(&self) -> Vec<String> {
         let mut caps: Vec<String> = ["stream", "input", "clip", "media", "files", "fsbrowse", "fsbatch", "power", "pathprobe"].map(String::from).to_vec();
+        if { let st = self.store.lock().unwrap(); st.config().allow_files && st.config().allow_file_edits } {
+            caps.push("fsedit".into());
+        }
         if thumb::available() {
             caps.push("thumb".into());
         }
@@ -626,6 +630,7 @@ impl Session for OwnerSession {
     fn on_msg(&mut self, msg: ClientMsg) -> Option<ServerMsg> {
         if self.gate.is_some()
             && matches!(msg, ClientMsg::Power { .. } | ClientMsg::Unlock { .. } | ClientMsg::FsList { .. } | ClientMsg::FsGet { .. }
+                | ClientMsg::FsMkdir { .. } | ClientMsg::FsRename { .. } | ClientMsg::FsMove { .. } | ClientMsg::FsDelete { .. }
                 | ClientMsg::Net | ClientMsg::MediaSub { .. } | ClientMsg::MediaCmd { .. } | ClientMsg::ThumbSub { .. })
         {
             return Some(ServerMsg::error("forbidden", "This is not allowed for a friend.", Some(msg.t())));
@@ -690,11 +695,19 @@ impl Session for OwnerSession {
                 }
                 None
             }
-            ClientMsg::FileBegin { id, name, size } => Some(if self.store.lock().unwrap().config().allow_files {
-                self.incoming.begin(&id, &name, size)
-            } else {
-                ServerMsg::FileError { id, code: "denied".into() }
-            }),
+            ClientMsg::FileBegin { id, name, size, dir } => {
+                let (files_on, edits_on) = { let st = self.store.lock().unwrap(); (st.config().allow_files, st.config().allow_file_edits) };
+                Some(match dir {
+                    _ if !files_on => ServerMsg::FileError { id, code: "denied".into() },
+                    None => self.incoming.begin(&id, &name, size),
+                    // Uploading into the folder being browsed is a file edit: same switch, never for friends.
+                    Some(_) if !edits_on || self.gate.is_some() => ServerMsg::FileError { id, code: "denied".into() },
+                    Some(d) => match fs_edit::target_dir(&d, &fs_edit::system_folders()) {
+                        Ok(base) => self.incoming.begin_in(&base, &id, &name, size),
+                        Err(_) => ServerMsg::FileError { id, code: "denied".into() },
+                    },
+                })
+            }
             ClientMsg::FileEnd { id, sha256 } => Some(self.incoming.end(&id, &sha256)),
             ClientMsg::FileAccept { id, offset } => {
                 let Some(path) = self.outgoing.lock().unwrap().remove(&id) else {
@@ -744,6 +757,15 @@ impl Session for OwnerSession {
                         out.send(ServerMsg::error("denied", &e.to_string(), Some("fs.get")));
                     }
                 });
+                None
+            }
+            m @ (ClientMsg::FsMkdir { .. } | ClientMsg::FsRename { .. } | ClientMsg::FsMove { .. } | ClientMsg::FsDelete { .. }) => {
+                let (files_on, edits_on) = { let st = self.store.lock().unwrap(); (st.config().allow_files, st.config().allow_file_edits) };
+                if !files_on || !edits_on {
+                    return Some(ServerMsg::error("unsupported", "Changing files is off in Hosting settings", Some(m.t())));
+                }
+                let out = self.out.clone();
+                tokio::task::spawn_blocking(move || out.send(fs_edit::run(m, &fs_edit::system_folders())));
                 None
             }
             ClientMsg::ClipSub{on}=>{
@@ -1005,7 +1027,7 @@ mod tests {
     async fn files_are_refused_until_the_setting_is_on() {
         let mut r = rig("off", false);
         let denied = ServerMsg::FileError { id: ID.into(), code: "denied".into() };
-        assert_eq!(r.session.on_msg(ClientMsg::FileBegin { id: ID.into(), name: "a.txt".into(), size: 1 }), Some(denied));
+        assert_eq!(r.session.on_msg(ClientMsg::FileBegin { id: ID.into(), name: "a.txt".into(), size: 1, dir: None }), Some(denied));
         for m in [ClientMsg::FsList { path: String::new() }, ClientMsg::FsGet { path: "/".into(), batch: None }] {
             let of = m.t();
             assert_eq!(r.session.on_msg(m), Some(ServerMsg::error("unsupported", "File transfer is off in Hosting settings", Some(of))));
@@ -1017,7 +1039,7 @@ mod tests {
         let mut r = rig("upload", true);
         let data = b"hello from the phone".to_vec();
         assert_eq!(
-            r.session.on_msg(ClientMsg::FileBegin { id: ID.into(), name: "Trip/a.txt".into(), size: data.len() as u64 }),
+            r.session.on_msg(ClientMsg::FileBegin { id: ID.into(), name: "Trip/a.txt".into(), size: data.len() as u64, dir: None }),
             Some(ServerMsg::FileReady { id: ID.into(), offset: 0 })
         );
         let key = files::parse_uuid(ID).unwrap();
@@ -1026,13 +1048,62 @@ mod tests {
         assert_eq!(PathBuf::from(&path), r.dir.join("inbox").join("Trip").join("a.txt"));
         assert_eq!(std::fs::read(path).unwrap(), data);
         // a wrong hash is rejected and leaves nothing behind
-        r.session.on_msg(ClientMsg::FileBegin { id: ID.into(), name: "b.txt".into(), size: 1 });
+        r.session.on_msg(ClientMsg::FileBegin { id: ID.into(), name: "b.txt".into(), size: 1, dir: None });
         r.session.on_binary(&secpar_host_core::proto::chunk_frame(&key, 0, b"x"));
         assert_eq!(
             r.session.on_msg(ClientMsg::FileEnd { id: ID.into(), sha256: sha(b"y") }),
             Some(ServerMsg::FileError { id: ID.into(), code: "bad_hash".into() })
         );
         assert!(!r.dir.join("inbox").join("b.txt").exists());
+    }
+
+    async fn next(rx: &mut OutboxRx) -> ServerMsg {
+        loop {
+            if let Some(m) = rx.msg() {
+                break m;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn own_devices_change_files_and_upload_into_the_open_folder() {
+        let mut r = rig("edits", true);
+        assert!(r.host.caps().iter().any(|c| c == "fsedit"));
+        let shared = r.dir.join("share");
+        std::fs::create_dir_all(&shared).unwrap();
+        let here = shared.to_string_lossy().into_owned();
+        assert_eq!(r.session.on_msg(ClientMsg::FsMkdir { path: here.clone(), name: "Photos".into() }), None);
+        assert_eq!(next(&mut r.rx).await, ServerMsg::FsDone { of: "fs.mkdir".into(), path: here.clone() });
+        assert!(shared.join("Photos").is_dir());
+        // an upload with a folder lands there, not in the received-files folder
+        let into = shared.join("Photos").to_string_lossy().into_owned();
+        let data = b"into Photos".to_vec();
+        assert_eq!(
+            r.session.on_msg(ClientMsg::FileBegin { id: ID.into(), name: "a.jpg".into(), size: data.len() as u64, dir: Some(into.clone()) }),
+            Some(ServerMsg::FileReady { id: ID.into(), offset: 0 })
+        );
+        let key = files::parse_uuid(ID).unwrap();
+        r.session.on_binary(&secpar_host_core::proto::chunk_frame(&key, 0, &data));
+        let Some(ServerMsg::FileDone { path, .. }) = r.session.on_msg(ClientMsg::FileEnd { id: ID.into(), sha256: sha(&data) }) else { panic!("file.done") };
+        assert_eq!(PathBuf::from(path), shared.join("Photos").join("a.jpg"));
+        // system folders stay off limits, for uploads and edits alike
+        assert_eq!(
+            r.session.on_msg(ClientMsg::FileBegin { id: ID.into(), name: "x".into(), size: 1, dir: Some("/etc".into()) }),
+            Some(ServerMsg::FileError { id: ID.into(), code: "denied".into() })
+        );
+        r.session.on_msg(ClientMsg::FsDelete { paths: vec!["/etc/hostname".into()] });
+        assert!(matches!(next(&mut r.rx).await, ServerMsg::Error { .. }));
+        r.session.on_msg(ClientMsg::FsDelete { paths: vec![into] });
+        assert_eq!(next(&mut r.rx).await, ServerMsg::FsDone { of: "fs.delete".into(), path: here });
+        assert!(!shared.join("Photos").exists());
+        // the Hosting switch turns all of it off
+        let mut c = r.host.store.lock().unwrap().config();
+        c.allow_file_edits = false;
+        r.host.store.lock().unwrap().set_config(c).unwrap();
+        assert!(!r.host.caps().iter().any(|c| c == "fsedit"));
+        let off = r.session.on_msg(ClientMsg::FsMkdir { path: shared.to_string_lossy().into(), name: "No".into() });
+        assert_eq!(off, Some(ServerMsg::error("unsupported", "Changing files is off in Hosting settings", Some("fs.mkdir"))));
     }
 
     #[tokio::test]

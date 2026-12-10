@@ -115,7 +115,7 @@ impl Form {
     }
     fn field(ui: &mut egui::Ui, value: &mut String, hint: &str, password: bool) -> egui::Response {
         let width = ui.available_width().min(360.);
-        ui.add_sized([width, design::CONTROL], egui::TextEdit::singleline(value).hint_text(hint).password(password).margin(egui::vec2(10., 7.)))
+        ui.add_sized([width, 38.], egui::TextEdit::singleline(value).hint_text(hint).password(password).margin(egui::vec2(12., 10.)))
     }
     fn link(ui: &mut egui::Ui, text: &str) -> bool {
         ui.add(egui::Label::new(RichText::new(text).color(design::ACCENT)).sense(egui::Sense::click())).clicked()
@@ -130,16 +130,19 @@ impl Form {
         let mut send = None;
         ui.spacing_mut().item_spacing.y = 8.;
         let title = match self.step {
-            Step::SignIn => "Sign in",
+            Step::SignIn => "Sign in to Secpar",
             Step::SignUp => "Create an account",
             Step::Code { reset: false } => "Enter the code",
             Step::Code { reset: true } => "Choose a new password",
             Step::Forgot => "Reset your password",
         };
-        ui.label(RichText::new(title).strong());
+        ui.label(RichText::new(title).size(20.).strong());
         if !self.info.is_empty() {
             ui.label(RichText::new(&self.info).color(design::MUTED));
+        } else if self.step == Step::SignIn {
+            ui.label(RichText::new("Your computers and friends follow your account.").size(13.).color(design::MUTED));
         }
+        ui.add_space(4.);
         let mut enter = false;
         match self.step {
             Step::SignIn | Step::SignUp | Step::Forgot => {
@@ -170,7 +173,8 @@ impl Form {
             Step::Code { reset: true } => "Save password",
             Step::Forgot => "Send code",
         };
-        let pressed = ui.add_enabled(!busy, design::primary(label)).clicked() || (enter && !busy);
+        let width = ui.available_width().min(360.);
+        let pressed = ui.add_enabled_ui(!busy, |ui| ui.add_sized([width, 40.], design::primary(label).corner_radius(20))).inner.clicked() || (enter && !busy);
         if pressed {
             send = self.check();
         }

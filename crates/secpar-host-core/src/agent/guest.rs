@@ -256,6 +256,8 @@ pub fn verdict(m: &ClientMsg, gate: &Gate) -> Verdict {
         DevStart { .. } => need("mic"),
         // Stopping always passes, so taking the permission away never leaves a device running.
         DevStop { .. } => Allow,
+        // Changing files on the host: owner devices only. No friend grant carries it yet.
+        FsMkdir { .. } | FsRename { .. } | FsMove { .. } | FsDelete { .. } => Deny,
         // Owner only, whatever the grant says.
         Pair { .. } | Hello { .. } | Guest { .. } | MediaSub { .. }
         | MediaCmd { .. } | Power { .. } | Net | Unlock { .. } => Deny,
@@ -278,6 +280,7 @@ pub fn out_allowed(m: &ServerMsg, gate: &Gate) -> bool {
         Paired { .. } | Media { .. }
         | Net { .. } | Remote { .. } | UnlockResult { .. } => false,
         FsList { .. } => gate.has("browse") && gate.has("files"),
+        FsDone { .. } => false,
     }
 }
 

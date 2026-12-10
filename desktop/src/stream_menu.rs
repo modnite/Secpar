@@ -8,7 +8,7 @@ const RED:Color32=Color32::from_rgb(242,105,94);
 
 fn row(ui:&mut egui::Ui,kind:Icon,label:&str,value:&str,arrow:bool,checked:bool,danger:bool)->Response {
     let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),34.),Sense::click());
-    if response.hovered() || response.has_focus(){ui.painter().rect_filled(rect,3.,Color32::from_white_alpha(12));}
+    if response.hovered() || response.has_focus(){ui.painter().rect_filled(rect,6.,Color32::from_rgb(28,35,47));}
     let color=if danger {RED}else{TEXT};
     icon(ui,kind,Rect::from_min_size(rect.min+egui::vec2(9.,7.),egui::vec2(20.,20.)),color);
     let right=rect.right()-12.;
@@ -66,7 +66,7 @@ impl App {
             .fixed_pos(egui::pos2(12.,12.)).show(ctx,|ui|{
                 ui.spacing_mut().button_padding=egui::vec2(8.,8.);
                 if ui.add_sized([40.,40.],egui::Button::image(egui::Image::new((self.mark.id(),egui::vec2(24.,24.))))
-                    .fill(Color32::from_rgba_unmultiplied(25,27,29,135)).stroke(Stroke::NONE).corner_radius(6))
+                    .fill(Color32::from_rgba_unmultiplied(11,14,19,150)).stroke(Stroke::new(1.,Color32::from_rgba_unmultiplied(49,59,73,150))).corner_radius(20))
                     .on_hover_text("Stream menu").clicked(){self.stream_menu_open=!self.stream_menu_open;self.menu_page=0;}
             }));
         // hidden (escape keys + S): no button, and nothing on screen counts as hovering it
@@ -77,12 +77,17 @@ impl App {
         let strip=self.texture.is_some() && (self.show_stream_stats || waiting.is_some());
         if strip {
             let left=if self.menu_button_hidden {12.} else {60.};
-            egui::Area::new(egui::Id::new("stream-stats")).order(egui::Order::Middle).interactable(false)
-                .fixed_pos(egui::pos2(0.,0.)).show(ctx,|ui|{
-                    let width=ctx.content_rect().width();
-                    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(15,17,19,215)).inner_margin(egui::Margin{left:left as i8,right:left as i8,top:0,bottom:0}).show(ui,|ui|{
-                        let inner=width-2.*left;
-                        let text=if waiting.is_some() {
+            // A slim pill centred at the top, sized to its text, clear of the menu button.
+            let width=ctx.content_rect().width();
+            let inner=(width-2.*left-28.).max(80.);
+            // What Send logs answered shows in the strip for a few seconds, beside the system banner.
+            let (sending,answer)={let l=self.strip_logs.lock().unwrap();(l.0,l.1.clone().filter(|(_,at)|at.elapsed()<std::time::Duration::from_secs(5)))};
+            if answer.is_some() {ctx.request_repaint_after(std::time::Duration::from_secs(1));}
+            let pill=egui::Area::new(egui::Id::new("stream-stats")).order(egui::Order::Middle).interactable(false)
+                .anchor(Align2::CENTER_TOP,egui::vec2(0.,12.)).show(ctx,|ui|{
+                    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(11,14,19,240)).stroke(Stroke::new(1.,Color32::from_rgb(49,59,73)))
+                        .corner_radius(STRIP_HEIGHT as u8/2+2).inner_margin(egui::Margin::symmetric(14,2)).show(ui,|ui|{
+                        let text=if let (None,Some((answer,_)))=(waiting,&answer) {answer.clone()} else if waiting.is_some() {
                             "This computer's Secpar can't resize a live stream yet. Update it there, then pick the resolution again.".to_string()
                         } else {
                             strip_text(self.dimensions,self.stream_fps,&self.status,self.stream_stats,self.client.active_decoder.as_ref().map(|d| {
@@ -90,19 +95,44 @@ impl App {
                                 format!("{:.0} decoded · {:.0} drawn fps · {d}", self.frame_rates.3, self.frame_rates.4)
                             }).as_deref())
                         };
-                        ui.allocate_ui_with_layout(Vec2::new(inner,STRIP_HEIGHT),egui::Layout::centered_and_justified(egui::Direction::LeftToRight),|ui|{
+                        let galley=ui.painter().layout_no_wrap(text.clone(),FontId::proportional(13.),TEXT);
+                        ui.allocate_ui_with_layout(Vec2::new(galley.size().x.min(inner-40.),STRIP_HEIGHT),egui::Layout::centered_and_justified(egui::Direction::LeftToRight),|ui|{
                             ui.add(egui::Label::new(egui::RichText::new(text).size(13.).color(TEXT)).truncate());
                         });
                     });
+                }).response.rect;
+            // Send logs without leaving the stream, in its own small button beside the strip so the
+            // strip itself never takes a click from the stream. The answer comes back as the usual banner.
+            if waiting.is_none() {
+                let at=egui::pos2(pill.right()+6.,pill.top());
+                let send=egui::Area::new(egui::Id::new("stream-stats-send")).order(egui::Order::Foreground).fixed_pos(at).show(ctx,|ui|{
+                    let size=pill.height();
+                    let (rect,hit)=ui.allocate_exact_size(egui::vec2(size,size),if sending {Sense::hover()} else {Sense::click()});
+                    let hit=hit.on_hover_text(if sending {"Sending logs…"} else {"Send logs to the Secpar developer"});
+                    ui.painter().circle(rect.center(),size/2.-0.5,Color32::from_rgba_unmultiplied(11,14,19,240),Stroke::new(1.,Color32::from_rgb(49,59,73)));
+                    icon(ui,Icon::Send,Rect::from_center_size(rect.center(),egui::vec2(14.,14.)),if sending {MUTED} else if hit.hovered() {design::ACCENT} else {TEXT});
+                    hit.clicked()
                 });
-        }
+                self.strip_send_bounds=Some(send.response.rect);
+                if send.inner {
+                    self.strip_logs.lock().unwrap().0=true;
+                    let (state,ctx)=(self.strip_logs.clone(),ctx.clone());
+                    std::thread::spawn(move||{
+                        let text=crate::logs::send().unwrap_or_else(|e|e);
+                        crate::notice("Secpar",&text);
+                        *state.lock().unwrap()=(false,Some((text,std::time::Instant::now())));
+                        ctx.request_repaint();
+                    });
+                }
+            } else { self.strip_send_bounds=None; }
+        } else { self.strip_send_bounds=None; }
         if !self.stream_menu_open {
             self.stream_menu_bounds=None;
             return;
         }
         let panel=egui::Area::new(egui::Id::new("stream-menu-panel")).order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(60.,if strip {34.}else{12.})).show(ctx,|ui|{
-                egui::Frame::new().fill(Color32::from_rgba_unmultiplied(25,27,29,246)).corner_radius(5).inner_margin(6).show(ui,|ui|{
+            .fixed_pos(egui::pos2(60.,12.)).show(ctx,|ui|{
+                egui::Frame::new().fill(Color32::from_rgba_unmultiplied(17,21,28,248)).stroke(Stroke::new(1.,Color32::from_rgb(49,59,73))).corner_radius(12).inner_margin(6).show(ui,|ui|{
                     ui.set_width(250.);ui.spacing_mut().item_spacing.y=0.;
                     // Scroll bars beside the rows, not over them.
                     ui.spacing_mut().scroll=egui::style::ScrollStyle::solid();
@@ -151,7 +181,7 @@ impl App {
                             }
                         } else if page==2 {
                             let mut selected=None;
-                            egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-90.).max(80.)).show(ui,|ui|{
+                            design::scroll(ui, egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-90.).max(80.)),|ui|{
                                 for (id,name) in &self.displays {if row(ui,Icon::Display,name,"",false,self.display==*id,false).clicked(){selected=Some(id.clone());}}
                                 // The others can also open beside this one, each in its own window.
                                 if let Some(computer)=self.computer.clone().filter(|_| !self.guest_session && self.displays.len()>1) {
@@ -167,7 +197,7 @@ impl App {
                             });
                             if let Some(id)=selected {self.display=id.clone();self.send(Command::Display(id));self.menu_page=0;}
                         } else {
-                            egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-170.).max(80.)).show(ui,|ui|{
+                            design::scroll(ui, egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-170.).max(80.)),|ui|{
                                 ui.add_space(4.);
                                 let details=self.audio.as_ref().map(|a|a.details());
                                 egui::Frame::new().inner_margin(egui::Margin{left:FOOTER_LEFT as i8,..Default::default()}).show(ui,|ui|{

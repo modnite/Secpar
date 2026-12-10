@@ -423,6 +423,26 @@ fn an_upload_can_carry_a_relative_name() {
     assert_eq!(out[0]["name"], "Trip/sub/b.txt");
 }
 
+#[test]
+fn edits_become_the_wire_messages_and_answers_become_notices() {
+    let dir = tmp("edits");
+    let file = dir.join("c.txt");
+    std::fs::write(&file, b"c").unwrap();
+    let mut e = Engine::new(dir);
+    assert_eq!(texts(&e.request(Request::Mkdir { parent: "/d".into(), name: "New".into() })), vec![json!({"t":"fs.mkdir","path":"/d","name":"New"})]);
+    assert_eq!(texts(&e.request(Request::Rename { path: "/d/a".into(), name: "b".into() })), vec![json!({"t":"fs.rename","path":"/d/a","name":"b"})]);
+    assert_eq!(texts(&e.request(Request::Move { paths: vec!["/d/a".into()], to: "/e".into() })), vec![json!({"t":"fs.move","paths":["/d/a"],"to":"/e"})]);
+    assert_eq!(texts(&e.request(Request::Delete(vec!["/d/a".into()]))), vec![json!({"t":"fs.delete","paths":["/d/a"]})]);
+    // an upload into the open folder names it; a plain upload does not
+    let out = texts(&e.request(Request::SendInto(file, "c.txt".into(), "/d".into())));
+    assert_eq!(out[0]["dir"], "/d");
+    assert_eq!(e.on_text(&json!({"t":"fs.done","of":"fs.mkdir","path":"/d"})), vec![Out::Note(Notice::Changed { path: "/d".into() })]);
+    let Out::Note(Notice::Problem(why)) = &e.on_text(&json!({"t":"error","code":"exists","msg":"exists","of":"fs.rename"}))[0] else { panic!() };
+    assert_eq!(why, "That could not be renamed. Something with that name is already there.");
+    let Out::Note(Notice::Problem(why)) = &e.on_text(&json!({"t":"error","code":"protected","of":"fs.delete"}))[0] else { panic!() };
+    assert!(why.contains("system folders"), "{why}");
+}
+
 /// The whole `run` loop against a scripted host over real TLS and WebSocket: browse, upload,
 /// download and a clean stop. The host stand-in only knows the wire format.
 #[tokio::test]
@@ -493,7 +513,7 @@ async fn run_talks_to_a_scripted_host_over_tls() {
     let (req_tx, req_rx) = mpsc::unbounded_channel();
     let (note_tx, mut notes) = mpsc::unbounded_channel();
     let task = tokio::spawn(run(conn, dir.join("save"), req_rx, note_tx, Arc::new(|| {})));
-    assert_eq!(notes.recv().await, Some(Notice::Ready { browse: true, upload: true }));
+    assert_eq!(notes.recv().await, Some(Notice::Ready { browse: true, upload: true, edit: false }));
     req_tx.send(Request::List("/h".into())).unwrap();
     let Some(Notice::Listed { entries, .. }) = notes.recv().await else { panic!("a listing") };
     assert_eq!(entries[0].name, "down.bin");
