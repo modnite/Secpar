@@ -105,10 +105,21 @@ pub struct View {
     pub problem: Option<String>,
     back: Vec<String>,
     pub transfers: Vec<Transfer>,
+    /// The column the folder is sorted by and whether it runs backwards. Folders always come first.
+    pub sort: Sort,
+    pub descending: bool,
+    /// Narrows the folder to names containing this, case ignored.
+    pub filter: String,
+    /// Picked rows, by path, for doing one thing to several at once.
+    pub selected: std::collections::BTreeSet<String>,
+    /// The row a shift-click runs from.
+    anchor: Option<String>,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Sort { #[default] Name, Modified, Size }
 impl Default for View {
     fn default() -> Self {
-        Self { conn: Conn::Idle, browse: true, upload: true, path: String::new(), entries: vec![], loading: false, problem: None, back: vec![], transfers: vec![] }
+        Self { conn: Conn::Idle, browse: true, upload: true, path: String::new(), entries: vec![], loading: false, problem: None, back: vec![], transfers: vec![], sort: Sort::Name, descending: false, filter: String::new(), selected: Default::default(), anchor: None }
     }
 }
 impl View {
@@ -126,6 +137,8 @@ impl View {
             }
             Notice::Listed { path, entries } => {
                 if path == self.path {
+                    // A refresh keeps the picks that are still there.
+                    self.selected.retain(|p| entries.iter().any(|e| &e.path == p));
                     self.entries = entries;
                     self.loading = false;
                     self.problem = None;
@@ -156,6 +169,7 @@ impl View {
                 None
             }
             Notice::Closed(why) => {
+                self.clear_selection();
                 self.conn = Conn::Closed(if why == "Disconnected" { String::new() } else { why });
                 self.loading = false;
                 None
@@ -169,11 +183,15 @@ impl View {
         }
         self.loading = true;
         self.problem = None;
+        self.filter.clear();
+        self.clear_selection();
         Request::List(path.to_string())
     }
     pub fn go_back(&mut self) -> Option<Request> {
         let path = self.back.pop()?;
         self.path = path.clone();
+        self.filter.clear();
+        self.clear_selection();
         self.loading = true;
         self.problem = None;
         Some(Request::List(path))
@@ -185,6 +203,55 @@ impl View {
         self.loading = true;
         self.problem = None;
         Request::List(self.path.clone())
+    }
+    /// The folder as shown: filtered, folders first, then by the chosen column.
+    pub fn shown(&self) -> Vec<&Entry> {
+        let filter = self.filter.trim().to_lowercase();
+        let mut rows: Vec<&Entry> = self.entries.iter().filter(|e| filter.is_empty() || e.name.to_lowercase().contains(&filter)).collect();
+        rows.sort_by(|a, b| {
+            let order = match self.sort {
+                Sort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                Sort::Modified => a.mtime.cmp(&b.mtime),
+                Sort::Size => a.size.cmp(&b.size),
+            };
+            b.dir.cmp(&a.dir).then(if self.descending { order.reverse() } else { order })
+        });
+        rows
+    }
+    pub fn clear_selection(&mut self) { self.selected.clear(); self.anchor = None; }
+    /// A click on a row's box, or on a file: flips that row. With Shift, every row from the last
+    /// one clicked to this one takes that row's new state. With Ctrl or Cmd, as a plain click.
+    pub fn toggle(&mut self, path: &str, range: bool) {
+        let shown: Vec<String> = self.shown().iter().map(|e| e.path.clone()).collect();
+        let on = !self.selected.contains(path);
+        let span = range.then(|| self.anchor.as_ref().and_then(|a| shown.iter().position(|p| p == a))).flatten()
+            .zip(shown.iter().position(|p| p == path));
+        match span {
+            Some((a, b)) => for p in &shown[a.min(b)..=a.max(b)] { if on { self.selected.insert(p.clone()); } else { self.selected.remove(p); } },
+            None => { if on { self.selected.insert(path.to_string()); } else { self.selected.remove(path); } }
+        }
+        self.anchor = Some(path.to_string());
+    }
+    /// Every row the filter shows, or none when they all are already.
+    pub fn select_all(&mut self) {
+        let shown: Vec<String> = self.shown().iter().map(|e| e.path.clone()).collect();
+        if shown.iter().all(|p| self.selected.contains(p)) { self.clear_selection(); } else { self.selected.extend(shown); }
+    }
+    /// One download request for each picked row, in the order shown, then the picks clear.
+    pub fn download_selected(&mut self) -> Vec<Request> {
+        let out = self.shown().iter().filter(|e| self.selected.contains(&e.path)).map(|e| Request::Get(e.path.clone())).collect();
+        self.clear_selection();
+        out
+    }
+    /// How many rows are picked, how many of them are folders, and the files' total size.
+    pub fn selection_summary(&self) -> (usize, usize, u64) {
+        let picked: Vec<&Entry> = self.entries.iter().filter(|e| self.selected.contains(&e.path)).collect();
+        (picked.len(), picked.iter().filter(|e| e.dir).count(), picked.iter().filter(|e| !e.dir).map(|e| e.size).sum())
+    }
+    /// A header click: the same column flips its direction, another one starts ascending,
+    /// except dates and sizes, which start with the newest and largest.
+    pub fn sort_by(&mut self, column: Sort) {
+        if self.sort == column { self.descending = !self.descending; } else { self.sort = column; self.descending = column != Sort::Name; }
     }
     /// Rows to draw: unfinished first, then the newest finished ones. Returns them and how many more exist.
     pub fn visible(&self, max: usize) -> (Vec<&Transfer>, usize) {
@@ -299,6 +366,8 @@ enum Event {
 enum Picked {
     Files(Result<Vec<PathBuf>, String>),
     Folder(Result<Option<PathBuf>, String>),
+    /// A whole folder to send, keeping its layout.
+    SendFolder(Result<Option<PathBuf>, String>),
 }
 struct Session {
     id: String,
@@ -315,6 +384,8 @@ pub struct Panel {
     save_changed: Option<String>,
     /// Back to Computers was pressed.
     leave: bool,
+    /// Each running transfer's speed: bytes then, when, and a smoothed bytes per second.
+    rates: std::collections::HashMap<String, (u64, Instant, f64)>,
     chosen: Option<String>,
     /// An account computer waiting for the account worker to hand over its credential.
     pending: Option<String>,
@@ -352,6 +423,7 @@ impl Panel {
             save_dir,
             save_changed: None,
             leave: false,
+            rates: Default::default(),
             chosen: None,
             pending: None,
             pending_since: None,
@@ -467,6 +539,10 @@ impl Panel {
                     v.path = "/home/player/Documents/Photos from the coast".into();
                     v.transfers = (0..8).map(|i| t(&format!("folder-{i}"), &format!("Photos from the coast/photo-{i:03}.jpg"), false, 8_388_608, if i == 0 { 2_097_152 } else { 0 }, if i == 0 { Phase::Active } else { Phase::Queued }, "", "")).collect();
                     v.transfers.push(t("upload", "notes.txt", true, 812, 400, Phase::Active, "", ""));
+                }
+                if page.contains("picked") {
+                    v.selected = ["Invoices 2026", "budget.xlsx", "scan 0042.pdf"].iter().map(|n| format!("/home/player/Documents/{n}")).collect();
+                    v.transfers.truncate(2);
                 }
 
             }
@@ -704,8 +780,9 @@ impl Panel {
                         self.save_dir = dir.clone();
                         self.send(Request::SaveTo(dir));
                     }
-                    Picked::Folder(Ok(None)) => {}
-                    Picked::Files(Err(e)) | Picked::Folder(Err(e)) => self.message = e,
+                    Picked::SendFolder(Ok(Some(dir))) => self.upload(vec![dir]),
+                    Picked::Folder(Ok(None)) | Picked::SendFolder(Ok(None)) => {}
+                    Picked::Files(Err(e)) | Picked::Folder(Err(e)) | Picked::SendFolder(Err(e)) => self.message = e,
                 }
             }
         }
@@ -721,7 +798,9 @@ impl Panel {
         }
     }
 
-    fn pick(&mut self, folder: bool) {
+    fn pick(&mut self, folder: bool) { self.pick_as(if folder { 1 } else { 0 }) }
+    /// 0 files to send, 1 the save folder, 2 a folder to send.
+    fn pick_as(&mut self, kind: u8) {
         if self.dialog.is_some() {
             return;
         }
@@ -729,7 +808,11 @@ impl Panel {
         let (tx, rx) = std_mpsc::channel();
         let (ctx, start) = (self.ctx.clone(), self.save_dir.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(if folder { Picked::Folder(dialogs::pick_folder(&start)) } else { Picked::Files(dialogs::pick_files()) });
+            let _ = tx.send(match kind {
+                1 => Picked::Folder(dialogs::pick_folder(&start)),
+                2 => Picked::SendFolder(dialogs::pick_folder(&start)),
+                _ => Picked::Files(dialogs::pick_files()),
+            });
             ctx.request_repaint();
         });
         self.dialog = Some(rx);
@@ -843,16 +926,20 @@ impl Panel {
         let mut requests = vec![];
         // Room for transfer rows after the path bar, the bottom bar and a list worth looking at.
         let budget = ui.available_height() - 36. - 110. - 64.;
-        let rows = (budget / 76.).floor().clamp(0., VISIBLE as f32) as usize;
+        // The folder stays the main thing: transfers take a bit under half the page at most.
+        let share = ((ui.available_height() * 0.45 - 98.) / 76.).floor().max(0.);
+        let rows = (budget / 76.).floor().min(share).clamp(0., VISIBLE as f32) as usize;
         // Reserve the complete control area even in short windows. The panel's default
         // half-height limit otherwise clips cancellation while the file list takes its minimum.
-        let bottom_height = if self.view.transfers.is_empty() { 78. } else if rows == 0 { 102. } else { 98. + rows as f32 * 76. };
+        let more_line = if self.view.transfers.len() > rows { 20. } else { 0. };
+        let bottom_height = if self.view.transfers.is_empty() { 78. } else if rows == 0 { 102. } else { 98. + rows as f32 * 76. + more_line };
         egui::TopBottomPanel::bottom("files-bottom").exact_height(bottom_height).frame(egui::Frame::new()).show_separator_line(false).show_inside(ui, |ui| {
             ui.add_space(6.);
             self.transfers(ui, &mut requests, rows);
             self.bottom_bar(ui);
         });
         self.navigation(ui, &mut requests);
+        self.selection_bar(ui, &mut requests);
         self.listing(ui, &mut requests);
         // Files dropped on the window go up.
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
@@ -869,32 +956,87 @@ impl Panel {
             return;
         }
         let mut go = None;
+        // Backspace goes back and F5 reloads, unless a text field has the keys.
+        let typing = ui.ctx().wants_keyboard_input();
+        let (back_key, reload_key) = ui.ctx().input(|i| (i.key_pressed(egui::Key::Backspace), i.key_pressed(egui::Key::F5)));
+        if !typing && back_key && self.view.can_go_back() { requests.extend(self.view.go_back()); }
+        if reload_key && !self.view.loading { requests.push(self.view.refresh()); }
         ui.horizontal(|ui| {
-            if icons::button(ui, Icon::Back, "Back", self.view.can_go_back()) {
+            if icons::button(ui, Icon::Back, "Back (Backspace)", self.view.can_go_back()) {
                 requests.extend(self.view.go_back());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::button(ui, Icon::Refresh, "Refresh folder", !self.view.loading) {
+                if icons::button(ui, Icon::Refresh, "Refresh folder (F5)", !self.view.loading) {
                     requests.push(self.view.refresh());
+                }
+                // A filter for the folder, when there is room for it beside the path.
+                if ui.available_width() >= 420. && !self.view.path.is_empty() {
+                    ui.allocate_ui(egui::vec2(170., 32.), |ui| { design::search(ui, &mut self.view.filter, "Filter"); });
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let steps = crumbs(&self.view.path);
-                    let label = steps.last().map(|s| s.0.as_str()).unwrap_or("Computer");
-                    let response = ui.add_sized([ui.available_width(), 32.], egui::Button::new(label).truncate());
-                    response.clone().on_hover_text(if self.view.path.is_empty() { "Computer" } else { &self.view.path });
-                    egui::Popup::menu(&response).show(|ui| {
-                        for (label, path) in &steps {
-                            if ui.selectable_label(path == &self.view.path, label).clicked() {
-                                go = Some(path.clone());
-                                ui.close();
+                    let width = ui.available_width();
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 32.), egui::Sense::hover());
+                    ui.painter().rect(rect, 16, Color32::from_rgb(8, 10, 14), egui::Stroke::new(1_f32, design::LINE), egui::StrokeKind::Inside);
+                    // The path as steps, each one a click away. When they do not all fit, the
+                    // first ones fold into "…", which lists every step.
+                    let font = egui::FontId::proportional(13.);
+                    let widths: Vec<f32> = steps.iter().map(|(label, _)| ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), design::TEXT).size().x) + 12.).collect();
+                    let room = rect.width() - 24.;
+                    let mut first = steps.len() - 1;
+                    let mut used = widths[first].min(room);
+                    while first > 0 && used + widths[first - 1] + 14. + 28. <= room { first -= 1; used += widths[first] + 14.; }
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(10., 0.))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    child.spacing_mut().item_spacing.x = 2.;
+                    child.set_clip_rect(rect);
+                    if first > 0 {
+                        let more = child.add(egui::Button::new("…").frame(false)).on_hover_text("Every folder on the way here");
+                        egui::Popup::menu(&more).show(|ui| {
+                            for (label, path) in &steps {
+                                if ui.selectable_label(path == &self.view.path, label).clicked() { go = Some(path.clone()); ui.close(); }
                             }
+                        });
+                        icons::paint(&child, Icon::Chevron, egui::Rect::from_center_size(child.cursor().min + egui::vec2(6., 16.), egui::vec2(12., 12.)), design::MUTED);
+                        child.add_space(12.);
+                    }
+                    for (index, (label, path)) in steps.iter().enumerate().skip(first) {
+                        let last = index + 1 == steps.len();
+                        let text = RichText::new(label).size(13.).color(if last { design::TEXT } else { design::MUTED });
+                        let button = child.add(egui::Button::new(text).frame(false).truncate()).on_hover_text(if path.is_empty() { "Computer" } else { path.as_str() });
+                        if button.clicked() && !last { go = Some(path.clone()); }
+                        if !last {
+                            icons::paint(&child, Icon::Chevron, egui::Rect::from_center_size(child.cursor().min + egui::vec2(6., 16.), egui::vec2(12., 12.)), design::MUTED);
+                            child.add_space(12.);
                         }
-                    });
+                    }
                 });
             });
         });
         if let Some(path) = go { requests.push(self.view.go(&path)); }
         ui.add_space(2.);
+    }
+
+    /// Shown while rows are picked: what is picked, and what can be done to all of them at once.
+    fn selection_bar(&mut self, ui: &mut egui::Ui, requests: &mut Vec<Request>) {
+        if !self.view.browse { return; }
+        let typing = ui.ctx().wants_keyboard_input();
+        let (all_key, clear_key) = ui.ctx().input(|i| (i.modifiers.command && i.key_pressed(egui::Key::A), i.key_pressed(egui::Key::Escape)));
+        if !typing && all_key { self.view.select_all(); }
+        if clear_key && !self.view.selected.is_empty() { self.view.clear_selection(); }
+        let (count, folders, bytes) = self.view.selection_summary();
+        if count == 0 { return; }
+        let mut text = format!("{count} picked");
+        if folders > 0 { text += &format!(" · {folders} folder{}", if folders == 1 { "" } else { "s" }); }
+        if bytes > 0 { text += &format!(" · {}", human_size(bytes)); }
+        design::banner(ui, Icon::Check, RichText::new(text).size(13.), |ui| {
+            if ui.add(design::pill(&format!("Download {count}"), true).min_size(egui::vec2(96., 28.))).on_hover_text("Download every picked file and folder").clicked() {
+                requests.extend(self.view.download_selected());
+            }
+            let every = self.view.shown().iter().all(|e| self.view.selected.contains(&e.path));
+            if ui.add(design::pill(if every { "Pick none" } else { "Pick all" }, false)).on_hover_text("Ctrl+A").clicked() { self.view.select_all(); }
+            if ui.add(design::pill("Clear", false)).on_hover_text("Esc").clicked() { self.view.clear_selection(); }
+        });
+        ui.add_space(4.);
     }
 
     fn listing(&mut self, ui: &mut egui::Ui, requests: &mut Vec<Request>) {
@@ -932,18 +1074,29 @@ impl Panel {
             ui.spacing_mut().item_spacing.y = 0.;
             // The rows sit beside the scroll bar's gutter, so the header leaves room for it too.
             let columns = Columns::new(ui.available_width() - ui.spacing().scroll.allocated_width());
-            let heading_height = if inner >= 72. { header(ui, &columns); 26. } else { 0. };
+            let heading_height = if inner >= 72. {
+                if let Some(column) = header(ui, &columns, self.view.sort, self.view.descending) { self.view.sort_by(column); }
+                26.
+            } else { 0. };
             let mut open = None;
+            let mut toggle = None;
+            let shown = self.view.shown();
             egui::ScrollArea::vertical().auto_shrink([false, false]).min_scrolled_height(0.).max_height((inner - heading_height).max(0.)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
-                for entry in &self.view.entries {
-                    match row(ui, &columns, entry) {
+                if shown.is_empty() {
+                    ui.add_space(12.);
+                    ui.horizontal(|ui| { ui.add_space(12.); ui.label(RichText::new("Nothing here matches the filter").color(design::MUTED)); });
+                }
+                for entry in shown {
+                    match row(ui, &columns, entry, self.view.selected.contains(&entry.path)) {
                         RowAction::Open => open = Some(entry.path.clone()),
                         RowAction::Download => requests.push(Request::Get(entry.path.clone())),
+                        RowAction::Toggle(range) => toggle = Some((entry.path.clone(), range)),
                         RowAction::None => {}
                     }
                 }
             });
+            if let Some((path, range)) = toggle { self.view.toggle(&path, range); }
             if let Some(path) = open {
                 requests.push(self.view.go(&path));
             }
@@ -957,6 +1110,10 @@ impl Panel {
                 if ui.button("Cancel downloads").on_hover_text("Cancel all downloads, including pending folder contents. Uploads continue.").clicked() {
                     requests.push(Request::CancelDownloads);
                 }
+                let uploads: Vec<String> = self.view.transfers.iter().filter(|t| t.upload && !t.finished()).map(|t| t.id.clone()).collect();
+                if !uploads.is_empty() && ui.button("Cancel uploads").on_hover_text("Stop every file still going to this computer").clicked() {
+                    requests.extend(uploads.into_iter().map(Request::Cancel));
+                }
                 if self.view.transfers.iter().any(Transfer::finished) && icons::button(ui, Icon::Close, "Clear finished transfers", true) {
                     self.view.clear_finished();
                 }
@@ -967,12 +1124,26 @@ impl Panel {
             ui.label(RichText::new(self.view.summary()).size(SMALL).color(design::MUTED));
             return;
         }
+        // Speed, smoothed over half-second steps so the time left does not jump about.
+        let now = Instant::now();
+        self.rates.retain(|id, _| self.view.transfers.iter().any(|t| &t.id == id && t.phase == Phase::Active));
+        for t in self.view.transfers.iter().filter(|t| t.phase == Phase::Active) {
+            let entry = self.rates.entry(t.id.clone()).or_insert((t.done, now, 0.));
+            let seconds = now.duration_since(entry.1).as_secs_f64();
+            if seconds >= 0.5 {
+                let sample = t.done.saturating_sub(entry.0) as f64 / seconds;
+                entry.2 = if entry.2 == 0. { sample } else { entry.2 * 0.7 + sample * 0.3 };
+                entry.0 = t.done;
+                entry.1 = now;
+            }
+        }
         let (rows, more) = self.view.visible(max);
         design::surface().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.;
             for t in rows {
-                if transfer_row(ui, t) {
+                let rate = self.rates.get(&t.id).map(|r| r.2).filter(|r| *r > 0.);
+                if transfer_row(ui, t, rate) {
                     requests.push(Request::Cancel(t.id.clone()));
                 }
             }
@@ -986,13 +1157,18 @@ impl Panel {
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(self.view.upload && self.dialog.is_none(), design::primary("Upload files")).on_hover_text("Send files to this computer").clicked() {
+                if ui.add_enabled(self.view.upload && self.dialog.is_none(), design::primary("Upload files")).on_hover_text("Send files to this computer. They land in its received files folder, Downloads\\Secpar unless its Hosting settings name another. Dropping files on this window works too.").clicked() {
                     self.pick(false);
+                }
+                if ui.add_enabled(self.view.upload && self.dialog.is_none(), egui::Button::new("Upload folder")).on_hover_text("Send a whole folder, keeping what is inside it in place").clicked() {
+                    self.pick_as(2);
                 }
                 if ui.add_enabled(self.dialog.is_none(), egui::Button::new("Change")).on_hover_text("Choose the download folder").clicked() { self.pick(true); }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let text = self.save_dir.to_string_lossy();
-                    ui.add(egui::Label::new(RichText::new(format!("Save to {text}")).size(SMALL).color(design::MUTED)).truncate()).on_hover_text(text.as_ref());
+                    let label = ui.add(egui::Label::new(RichText::new(format!("Save to {text}")).size(SMALL).color(design::MUTED)).truncate().sense(egui::Sense::click()))
+                        .on_hover_text(format!("{text}\nClick to open it")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if label.clicked() { let _ = open::that_detached(&self.save_dir); }
                 });
             });
         });
@@ -1032,36 +1208,75 @@ impl Columns {
     }
 }
 
-fn header(ui: &mut egui::Ui, c: &Columns) {
+/// The column names. Each one sorts by itself; the sorted one carries an arrow.
+fn header(ui: &mut egui::Ui, c: &Columns, sort: Sort, descending: bool) -> Option<Sort> {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(c.width, 26.), egui::Sense::hover());
-    let p = ui.painter();
     let font = egui::FontId::proportional(SMALL);
     let y = rect.center().y;
-    p.text(egui::pos2(rect.left() + PAD + 18., y), egui::Align2::LEFT_CENTER, "Name", font.clone(), design::MUTED);
-    if c.date > 0. { p.text(egui::pos2(rect.left() + c.date_x(), y), egui::Align2::LEFT_CENTER, "Modified", font.clone(), design::MUTED); }
-    p.text(egui::pos2(rect.left() + c.size_right(), y), egui::Align2::RIGHT_CENTER, "Size", font, design::MUTED);
-    p.hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1_f32, design::LINE));
+    let mut picked = None;
+    let mut column = |ui: &mut egui::Ui, label: &str, kind: Sort, x: f32, align: egui::Align2| {
+        let on = kind == sort;
+        let text = label.to_string();
+        let galley = ui.painter().layout_no_wrap(text.clone(), font.clone(), design::MUTED);
+        let left = if align == egui::Align2::RIGHT_CENTER { x - galley.size().x } else { x };
+        let hit = egui::Rect::from_min_size(egui::pos2(left - 4., rect.top()), egui::vec2(galley.size().x + 8., rect.height()));
+        // The sorted column carries a Lucide chevron beside its name: up for rising, down for falling.
+        if on {
+            let at = if align == egui::Align2::RIGHT_CENTER { left - 9. } else { left + galley.size().x + 9. };
+            icons::paint(ui, if descending { Icon::ChevronDown } else { Icon::ChevronUp }, egui::Rect::from_center_size(egui::pos2(at, y), egui::vec2(12., 12.)), design::TEXT);
+        }
+        let response = ui.interact(hit, ui.id().with(("sort", label)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let colour = if on || response.hovered() { design::TEXT } else { design::MUTED };
+        ui.painter().text(egui::pos2(x, y), align, text, font.clone(), colour);
+        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, format!("Sort by {label}")));
+        if response.clicked() { picked = Some(kind); }
+    };
+    column(ui, "Name", Sort::Name, rect.left() + PAD + CHECK + 18., egui::Align2::LEFT_CENTER);
+    if c.date > 0. { column(ui, "Modified", Sort::Modified, rect.left() + c.date_x(), egui::Align2::LEFT_CENTER); }
+    column(ui, "Size", Sort::Size, rect.left() + c.size_right(), egui::Align2::RIGHT_CENTER);
+    ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1_f32, design::LINE));
+    picked
 }
 
 enum RowAction {
     None,
     Open,
     Download,
+    /// Pick or unpick the row; true with Shift, for a run of rows.
+    Toggle(bool),
 }
-fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry) -> RowAction {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(c.width, ROW), if e.dir { egui::Sense::click() } else { egui::Sense::hover() });
+/// The pick box's width, before the row's glyph.
+const CHECK: f32 = 24.;
+fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry, selected: bool) -> RowAction {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(c.width, ROW), egui::Sense::click());
     let mut action = RowAction::None;
-    if response.hovered() {
+    if selected {
+        ui.painter().rect_filled(rect, 0., Color32::from_rgb(20, 46, 42));
+    } else if response.hovered() {
         ui.painter().rect_filled(rect, 0., Color32::from_rgb(31, 39, 51));
     }
-    if e.dir && response.clicked() {
-        action = RowAction::Open;
-    }
     let y = rect.center().y;
-    icons::paint(ui, if e.dir { Icon::Folder } else { Icon::File }, egui::Rect::from_center_size(egui::pos2(rect.left() + PAD + 4., y), egui::vec2(16., 16.)), design::MUTED);
-    response.widget_info(|| egui::WidgetInfo::labeled(if e.dir { egui::WidgetType::Button } else { egui::WidgetType::Label }, true, &e.name));
+    let check = egui::Rect::from_center_size(egui::pos2(rect.left() + PAD + 7., y), egui::vec2(14., 14.));
+    let check_hit = ui.interact(check.expand(6.), ui.id().with(("pick", &e.path)), egui::Sense::click());
+    check_hit.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, selected, format!("Pick {}", e.name)));
+    let shown = selected || response.hovered() || check_hit.hovered();
+    if selected {
+        ui.painter().rect_filled(check, 3, design::ACCENT);
+        icons::paint(ui, Icon::Check, check.shrink(1.), Color32::from_rgb(0, 38, 28));
+    } else if shown {
+        ui.painter().rect_stroke(check, 3, egui::Stroke::new(1.5_f32, design::MUTED), egui::StrokeKind::Inside);
+    }
+    let (shift, command) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+    if check_hit.clicked() {
+        action = RowAction::Toggle(shift);
+    } else if response.clicked() {
+        // A folder opens; a file, or any row with Shift or Ctrl held, is picked instead.
+        action = if e.dir && !shift && !command { RowAction::Open } else { RowAction::Toggle(shift) };
+    }
+    icons::paint(ui, if e.dir { Icon::Folder } else { Icon::File }, egui::Rect::from_center_size(egui::pos2(rect.left() + PAD + CHECK + 4., y), egui::vec2(16., 16.)), design::MUTED);
+    response.widget_info(|| egui::WidgetInfo::selected(if e.dir { egui::WidgetType::Button } else { egui::WidgetType::Checkbox }, true, selected, &e.name));
     response.on_hover_text(&e.name);
-    let name_left = rect.left() + PAD + 18.;
+    let name_left = rect.left() + PAD + CHECK + 18.;
     let max = (rect.left() + c.name_right() - name_left).max(40.);
     let mut job = egui::text::LayoutJob::simple_singleline(e.name.clone(), egui::FontId::proportional(14.), design::TEXT);
     job.wrap = egui::text::TextWrapping { max_width: max, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
@@ -1087,12 +1302,27 @@ fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry) -> RowAction {
 }
 
 /// One transfer. Returns true when Cancel was clicked.
-fn transfer_row(ui: &mut egui::Ui, t: &Transfer) -> bool {
+/// Time left at this speed, in plain words.
+pub fn time_left(bytes: u64, rate: f64) -> String {
+    let seconds = (bytes as f64 / rate.max(1.)).ceil() as u64;
+    match seconds {
+        0..=59 => format!("{seconds} s left"),
+        60..=3599 => format!("{} min left", seconds.div_ceil(60)),
+        _ => format!("{} h {} min left", seconds / 3600, (seconds % 3600) / 60),
+    }
+}
+
+fn transfer_row(ui: &mut egui::Ui, t: &Transfer, rate: Option<f64>) -> bool {
     let mut cancel = false;
     ui.horizontal(|ui| {
         icons::status(ui, if t.upload { Icon::Upload } else { Icon::Download }, if t.upload { "Upload" } else { "Download" }, true);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !t.finished() { cancel = icons::button(ui, Icon::Close, "Cancel this transfer", true); }
+            // A finished download opens its folder here.
+            if t.phase == Phase::Done && !t.upload && !t.path.is_empty() && icons::button(ui, Icon::Folder, "Show in folder", true) {
+                let path = std::path::Path::new(&t.path);
+                let _ = open::that_detached(path.parent().unwrap_or(path));
+            }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(egui::Label::new(&t.name).truncate()).on_hover_text(&t.name);
             });
@@ -1100,7 +1330,10 @@ fn transfer_row(ui: &mut egui::Ui, t: &Transfer) -> bool {
     });
     let status = match t.phase {
         Phase::Queued => "Waiting".into(),
-        Phase::Active => format!("{} of {}", human_size(t.done), human_size(t.size)),
+        Phase::Active => match rate {
+            Some(rate) => format!("{} of {} · {}/s · {}", human_size(t.done), human_size(t.size), human_size(rate as u64), time_left(t.size.saturating_sub(t.done), rate)),
+            None => format!("{} of {}", human_size(t.done), human_size(t.size)),
+        },
         Phase::Done => "Done".into(),
         Phase::Failed => if t.error == "Cancelled" { "Cancelled".into() } else { "Failed".into() },
     };
@@ -1301,9 +1534,10 @@ mod tests {
                 egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
                     origin = ui.cursor().min;
                     let columns = Columns::new(ui.available_width());
-                    out = match row(ui, &columns, e) {
+                    out = match row(ui, &columns, e, false) {
                         RowAction::Open => "open",
                         RowAction::Download => "download",
+                        RowAction::Toggle(_) => "pick",
                         RowAction::None => "none",
                     };
                 });
@@ -1319,11 +1553,51 @@ mod tests {
         assert_eq!(click_row(&folder, egui::vec2(c.button_x() + c.button / 2., ROW / 2.)), "download");
     }
     #[test]
-    fn clicking_a_file_name_does_nothing_and_its_button_downloads_it() {
+    fn clicking_a_file_picks_it_and_its_button_downloads_it() {
         let c = Columns::new(800.);
         let file = entry("a.txt", false);
-        assert_eq!(click_row(&file, egui::vec2(100., ROW / 2.)), "none");
+        assert_eq!(click_row(&file, egui::vec2(100., ROW / 2.)), "pick");
+        // The box picks a folder rather than opening it.
+        assert_eq!(click_row(&entry("Photos", true), egui::vec2(PAD + 7., ROW / 2.)), "pick");
         assert_eq!(click_row(&file, egui::vec2(c.button_x() + c.button / 2., ROW / 2.)), "download");
+    }
+
+    #[test]
+    fn sorting_keeps_folders_first_and_flips_on_a_second_click() {
+        let mut v = View::default();
+        v.entries = vec![Entry { size: 5, mtime: 3, ..entry("b.txt", false) }, Entry { size: 9, mtime: 1, ..entry("a.txt", false) }, entry("Zed", true)];
+        let names = |v: &View| v.shown().iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&v), ["Zed", "a.txt", "b.txt"]);
+        v.sort_by(Sort::Size);
+        assert_eq!(names(&v), ["Zed", "a.txt", "b.txt"]);
+        v.sort_by(Sort::Size);
+        assert_eq!(names(&v), ["Zed", "b.txt", "a.txt"]);
+        v.filter = "B.".into();
+        assert_eq!(names(&v), ["b.txt"]);
+    }
+    #[test]
+    fn picks_run_with_shift_download_together_and_clear_on_leaving() {
+        let mut v = View::default();
+        v.entries = ["a", "b", "c", "d"].iter().map(|n| entry(n, false)).collect();
+        v.toggle(&entry("a", false).path, false);
+        v.toggle(&entry("c", false).path, true);
+        assert_eq!(v.selection_summary().0, 3);
+        let gets = v.download_selected();
+        assert_eq!(gets.len(), 3);
+        assert!(v.selected.is_empty());
+        v.select_all();
+        assert_eq!(v.selected.len(), 4);
+        v.select_all();
+        assert!(v.selected.is_empty());
+        v.select_all();
+        let _ = v.go("/elsewhere");
+        assert!(v.selected.is_empty());
+    }
+    #[test]
+    fn time_left_reads_plainly() {
+        assert_eq!(time_left(100, 10.), "10 s left");
+        assert_eq!(time_left(6_000, 10.), "10 min left");
+        assert_eq!(time_left(7_200 * 10, 10.), "2 h 0 min left");
     }
 
     /// Draws the page `width` wide and returns the heights of its rows.
