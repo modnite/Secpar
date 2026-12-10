@@ -601,55 +601,6 @@ impl Panel {
             events,
         }
     }
-    /// A friend's permissions from Secpar 3, each changed in place: mouse,
-    /// keyboard, and when they may connect.
-    /// The friend's controls, drawn in `order` (0 Connect, 1 Keyboard, 2 Mouse, 3 Files). The
-    /// permissions are glyph buttons, named on hover and to screen readers.
-    fn permission_controls(&mut self, ui: &mut eframe::egui::Ui, friend: &Friend, order: &[u8]) {
-        for item in order {
-            match item {
-                0 => self.connect_choice(ui, friend, 112.),
-                item => self.permission_switch(ui, friend, *item),
-            }
-        }
-    }
-    fn permission_switch(&mut self, ui: &mut eframe::egui::Ui, friend: &Friend, item: u8) {
-        use eframe::egui;
-                let busy = self.busy;
-                let switch = |ui: &mut egui::Ui, on: bool, icon: crate::icons::Icon, label: &str| -> bool {
-                    let button = egui::Button::new("").selected(on).min_size(egui::vec2(crate::design::CONTROL + 4., crate::design::CONTROL));
-                    let response = ui.add_enabled(!busy, button).on_hover_text(if on { format!("{label} allowed") } else { format!("{label} not allowed") });
-                    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, !busy, on, label));
-                    let rect = response.rect;
-                    crate::icons::paint(ui, icon, egui::Rect::from_center_size(rect.center(), egui::vec2(16., 16.)), if on { crate::design::ACCENT } else { crate::design::MUTED });
-                    response.clicked()
-                };
-                if item == 2 && switch(ui, friend.mouse(), crate::icons::Icon::Mouse, "Mouse") {
-                    self.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: None, mouse: Some(!friend.mouse()), browse: None }));
-                }
-                if item == 1 && switch(ui, friend.keyboard(), crate::icons::Icon::Keyboard, "Keyboard") {
-                    self.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: Some(!friend.keyboard()), mouse: None, browse: None }));
-                }
-                if item == 3 && switch(ui, friend.browse(), crate::icons::Icon::Folder, "Files") {
-                    self.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: None, mouse: None, browse: Some(!friend.browse()) }));
-                }
-    }
-    fn connect_choice(&mut self, ui: &mut eframe::egui::Ui, friend: &Friend, width: f32) {
-        use eframe::egui;
-                let current = if friend.connect == "always" { "Any time" } else { "Ask first" };
-                egui::ComboBox::from_id_salt(("connect", &friend.id))
-                    .width(width - 8.)
-                    .selected_text(current)
-                    .show_ui(ui, |ui| {
-                        for (value, label) in [("always", "Any time"), ("ask", "Ask first")] {
-                            if ui.selectable_label(friend.connect == value, label).clicked() && friend.connect != value {
-                                self.send(Command::Action(Action::Setting { id: friend.id.clone(), input: None, connect: Some(value) }));
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text("When this friend may connect");
-    }
     /// Settings, Account: who is signed in, whether others can find them, and Sign out.
     pub fn account_ui(&mut self, ui: &mut eframe::egui::Ui) {
         use crate::design;
@@ -673,13 +624,6 @@ impl Panel {
     }
     pub fn refresh(&mut self) { if self.user.is_some() { self.send(Command::Refresh); } }
     pub fn sign_out(&mut self) { self.send(Command::SignOut); }
-    pub fn toolbar(&mut self,ui:&mut eframe::egui::Ui)->bool {
-        let signed_in=self.user.is_some();
-        let auth=crate::icons::button(ui,if signed_in {crate::icons::Icon::Exit}else{crate::icons::Icon::SignIn},if signed_in {"Sign out"}else{"Sign in"},!self.busy);
-        if auth && signed_in {self.send(Command::SignOut);}
-        if crate::icons::button(ui,crate::icons::Icon::Refresh,"Refresh",signed_in && !self.busy){self.send(Command::Refresh);}
-        auth && !signed_in
-    }
     fn send(&mut self, command: Command) {
         if self.tx.try_send(command).is_ok() {
             self.busy = true;
@@ -763,26 +707,6 @@ impl Panel {
     /// The computer this app hosts from, when the local host is linked to the account.
     pub fn local_id(&self) -> Option<&str> {
         match &self.host { Some(Ok(state)) => state.computer.as_deref(), _ => self.local_computer.as_deref() }
-    }
-    /// Computers that friends share with you, drawn like your own.
-    fn friend_cards(&mut self, ui: &mut eframe::egui::Ui) {
-        use crate::design;
-        for computer in self.friend_computers.clone() {
-            let platform = match computer.platform.as_str() { "windows" => "Windows", "linux" => "Linux", "macos" => "macOS", _ => "" };
-            let status = format!("@{} · {}", computer.owner_handle, computer.access());
-            let enabled = !self.busy && !self.session_open;
-            let preview = self.textures.get(&computer.id).cloned();
-            let clicked = crate::card::show(ui, crate::card::Card { name: &computer.name, status: Some((status.as_str(), design::OK)), platform, preview: preview.as_ref(), connect: Some(enabled), files: Some(enabled), menu: None });
-            if clicked.files {
-                // Browsing a friend's disks is never allowed. Sending files to them is, with the files permission.
-                let owner = computer.owner_handle.clone();
-                if self.tx.try_send(Command::RequestGuest { computer, permissions: vec!["files".to_string()] }).is_ok() {
-                    self.guest_waiting = Some(owner);
-                }
-            } else if clicked.connect {
-                self.connect_friend(computer);
-            }
-        }
     }
     /// Asks the owner's account for access to a friend's computer and connects once it is given.
     fn connect_friend(&mut self, computer: FriendComputer) {
@@ -1423,10 +1347,6 @@ impl Panel {
         self.requests.retain(|r| r.id != id);
         if matches!(answer, Answer::DeclineFriend) { self.friends.retain(|f| f.id != id); }
     }
-    /// Accepted friends, for the count on Computers.
-    pub fn friends_count(&self) -> usize {
-        self.friends.iter().filter(|f| f.state == "accepted").count()
-    }
     /// The waiting line and the permission choice for a friend's computer. True when one is showing,
     /// and the list of computers stays hidden meanwhile.
     fn guest_flow_ui(&mut self, ui: &mut eframe::egui::Ui) -> bool {
@@ -1473,194 +1393,6 @@ impl Panel {
             }
         }
         false
-    }
-    fn friend_computers_ui(&mut self, ui: &mut eframe::egui::Ui) {
-        use eframe::egui;
-        egui::CollapsingHeader::new("Friends' computers").default_open(true).show(ui, |ui| {
-            if self.guest_flow_ui(ui) {
-                return;
-            }
-            if self.friend_computers.is_empty() {
-                ui.weak("No friends' computers online");
-            }
-            for computer in self.friend_computers.clone() {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(&computer.name).truncate());
-                    ui.label(egui::RichText::new(format!("@{}", computer.owner_handle)).size(12.).color(crate::design::MUTED));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!self.session_open, egui::Button::new("Connect")).clicked() {
-                            self.connect_friend(computer.clone());
-                        }
-                    });
-                });
-            }
-        });
-    }
-    fn people_ui(&mut self, ui: &mut eframe::egui::Ui) {
-        use eframe::egui;
-        egui::CollapsingHeader::new("Find people").default_open(self.friends.is_empty()).show(ui, |ui| {
-            let width = ui.available_width().max(80.);
-            let edit = ui.add_sized(
-                [width, crate::design::CONTROL],
-                egui::TextEdit::singleline(&mut self.query).hint_text("Search by username").margin(egui::vec2(10., 7.)),
-            );
-            if edit.changed() {
-                self.query_at = Some(Instant::now());
-            }
-            let wanted = self.query.trim().to_string();
-            if self.asked.as_deref() != Some(&wanted) {
-                if self.query_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(300)) {
-                    self.asked = Some(wanted.clone());
-                    self.query_at = None;
-                    let _ = self.tx.try_send(Command::Search(wanted));
-                } else {
-                    ui.ctx().request_repaint_after(Duration::from_millis(300));
-                }
-            }
-            if self.people.is_empty() {
-                ui.weak("No one found");
-            }
-            for person in self.people.clone() {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(format!("@{}", person.handle)).truncate());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match person.relation.as_str() {
-                        "none" => {
-                            if ui.add_enabled(!self.busy, egui::Button::new("Add")).clicked() {
-                                self.send(Command::Action(Action::Invite(person.handle.clone())));
-                            }
-                        }
-                        "friend" => { ui.label(egui::RichText::new("Friend").size(12.).color(crate::design::MUTED)); }
-                        "requested" => { crate::icons::status(ui,crate::icons::Icon::Help,"Request sent",false); }
-                        _ => { ui.label(egui::RichText::new("Sent you a request").size(12.).color(crate::design::MUTED)); }
-                    });
-                });
-            }
-        });
-    }
-    /// Computers › Friends: finding people, friends and what each may do on this account's computers.
-    pub fn friends_list_ui(&mut self, ui: &mut eframe::egui::Ui) {
-        use eframe::egui;
-        if self.user.is_some() {
-            self.people_ui(ui);
-            ui.add_space(8.);
-            let own = self.user.as_ref().unwrap().id.clone();
-            // Requests to this account are answered under Requests at the top of the page.
-            let friends: Vec<Friend> = self.friends.iter().filter(|f| !(f.state == "pending" && f.requester != own)).cloned().collect();
-            if friends.is_empty() {
-                ui.weak("No friends yet");
-            }
-            ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.;
-                    for (index, friend) in friends.into_iter().enumerate() {
-                        if index > 0 {
-                            ui.separator();
-                        }
-                        // A narrow window puts a friend's permissions on their own line.
-                        let narrow = ui.available_width() < 520.;
-                        ui.horizontal(|ui| {
-                            let (avatar, _) =
-                                ui.allocate_exact_size(egui::vec2(32., 32.), egui::Sense::hover());
-                            ui.painter().rect_filled(
-                                avatar,
-                                6,
-                                egui::Color32::from_rgb(32, 48, 54),
-                            );
-                            ui.painter().text(
-                                avatar.center(),
-                                egui::Align2::CENTER_CENTER,
-                                friend
-                                    .handle
-                                    .chars()
-                                    .next()
-                                    .unwrap_or('?')
-                                    .to_uppercase()
-                                    .to_string(),
-                                egui::FontId::proportional(14.),
-                                crate::design::ACCENT,
-                            );
-                            let controls = if friend.state == "accepted" && !narrow { 300. } else { 128. };
-                            ui.allocate_ui_with_layout(egui::vec2((ui.available_width()-controls).max(48.),32.),egui::Layout::left_to_right(egui::Align::Center),|ui| {
-                                ui.add(egui::Label::new(&friend.handle).truncate());
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.menu_button("…", |ui| {
-                                        if ui.button("Block").clicked() {
-                                            self.send(Command::Action(Action::Block(
-                                                friend.id.clone(),
-                                            )));
-                                            ui.close();
-                                        }
-                                        if ui
-                                            .button(if friend.state == "pending" {
-                                                "Cancel request"
-                                            } else {
-                                                "Remove friend"
-                                            })
-                                            .clicked()
-                                        {
-                                            self.send(Command::Action(Action::Remove(
-                                                friend.id.clone(),
-                                            )));
-                                            ui.close();
-                                        }
-                                    });
-                                    if friend.state == "accepted" && !narrow {
-                                        self.permission_controls(ui, &friend, &[3, 2, 1, 0]);
-                                    }
-                                    if friend.state == "pending" {
-                                        if friend.requester != own {
-                                            if ui
-                                                .add_enabled(
-                                                    !self.busy,
-                                                    egui::Button::new("Accept"),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.send(Command::Action(Action::Accept(
-                                                    friend.id.clone(),
-                                                )));
-                                            }
-                                        } else {
-                                            ui.label(egui::RichText::new("Request sent").size(12.).color(crate::design::MUTED));
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                        if friend.state == "accepted" && narrow {
-                            // One row under the name, in the same order as on a wide window.
-                            ui.horizontal(|ui| {
-                                ui.add_space(40.);
-                                self.permission_controls(ui, &friend, &[0, 1, 2, 3]);
-                            });
-                        }
-                    }
-                });
-        }
-        if !self.blocked.is_empty() {
-            eframe::egui::CollapsingHeader::new("Blocked people").show(ui, |ui| {
-                for person in self.blocked.clone() {
-                    ui.horizontal(|ui| {
-                        ui.label(&person.handle);
-                        if ui
-                            .add_enabled(!self.busy, eframe::egui::Button::new("Unblock"))
-                            .clicked()
-                        {
-                            self.send(Command::Action(Action::Unblock(person.id)));
-                        }
-                    });
-                }
-            });
-        }
-        if !self.note.is_empty() {
-            ui.add_space(8.);
-            ui.label(&self.note);
-        }
-        if self.busy {
-            ui.spinner();
-        }
     }
 }
 #[derive(Clone)]
