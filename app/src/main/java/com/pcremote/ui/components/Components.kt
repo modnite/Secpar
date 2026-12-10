@@ -78,7 +78,7 @@ private val ButtonMinWidth = 144.dp
 @Composable
 private fun ButtonFace(text: String, onClick: () -> Unit, modifier: Modifier, enabled: Boolean, @DrawableRes icon: Int?,
     fill: Color, content: Color, border: Color?, compact: Boolean = false) {
-    val shape = MidnightShapes.control
+    val shape = MidnightShapes.pill
     val c = LocalMidnight.current
     val interaction = remember { MutableInteractionSource() }
     // A remote or keyboard needs a visible focus: a ring in the accent, or in the text colour on the
