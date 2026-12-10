@@ -16,7 +16,7 @@ Remote desktop for Windows, macOS, Linux and Android. Sign in with the same acco
 | macOS 11+ on Apple Silicon (preview) | `Secpar-macOS-AppleSilicon.tar.gz` | Client, experimental host |
 | Android and Android TV | `Secpar.apk` | Client |
 
-Each package is one app. On Windows and Linux the same app hosts this computer and connects to others. The apps check for updates and install them when you choose to. The macOS builds are a [preview release](https://github.com/modnite/Secpar/releases/tag/v4.2.0-mac-preview.1): they are not signed or notarized (right-click the app and choose Open the first time) and do not update themselves.
+Each package is one app. On Windows and Linux the same app hosts this computer and connects to others. The apps check for updates and install them when you choose to. The macOS builds are a [preview release](https://github.com/modnite/Secpar/releases/tag/v4.2.0-mac-preview.2): they are not signed or notarized (right-click the app and choose Open the first time) and do not update themselves.
 
 ## What it does
 
