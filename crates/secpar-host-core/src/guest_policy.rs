@@ -28,6 +28,8 @@ pub struct Policy {
     /// Set when the owner chose keyboard and mouse separately. Absent means follow `input`.
     pub keyboard: Option<bool>,
     pub mouse: Option<bool>,
+    /// The friend may send a microphone to this computer. Off unless the owner turned it on.
+    pub mic: bool,
 }
 impl Policy {
     pub fn allows_keyboard(&self) -> bool {
@@ -114,6 +116,8 @@ struct GateState {
     /// Given by the owner during the session, beyond what the grant carried.
     keyboard_on: AtomicBool,
     mouse_on: AtomicBool,
+    /// The owner took the microphone away during the session (it is never given beyond the grant).
+    mic_off: AtomicBool,
     streaming: AtomicBool,
     announced: AtomicBool,
     handle: std::sync::Mutex<String>,
@@ -128,7 +132,7 @@ impl PartialEq for Gate {
 impl Eq for Gate {}
 impl Gate {
     fn new(permissions: BTreeSet<String>) -> Self {
-        Self(Arc::new(GateState { permissions, open: AtomicBool::new(true), keyboard_off: AtomicBool::new(false), mouse_off: AtomicBool::new(false), keyboard_on: AtomicBool::new(false), mouse_on: AtomicBool::new(false), streaming: AtomicBool::new(false), announced: AtomicBool::new(false), handle: std::sync::Mutex::new(String::new()), closed: tokio::sync::Notify::new(), reason: std::sync::Mutex::new("ended") }))
+        Self(Arc::new(GateState { permissions, open: AtomicBool::new(true), keyboard_off: AtomicBool::new(false), mouse_off: AtomicBool::new(false), keyboard_on: AtomicBool::new(false), mouse_on: AtomicBool::new(false), mic_off: AtomicBool::new(false), streaming: AtomicBool::new(false), announced: AtomicBool::new(false), handle: std::sync::Mutex::new(String::new()), closed: tokio::sync::Notify::new(), reason: std::sync::Mutex::new("ended") }))
     }
     pub fn has(&self, permission: &str) -> bool {
         self.0.open.load(Ordering::SeqCst)
@@ -137,6 +141,7 @@ impl Gate {
                 || (permission == "mouse" && self.0.mouse_on.load(Ordering::SeqCst)))
             && !(self.0.keyboard_off.load(Ordering::SeqCst) && permission == "keyboard")
             && !(self.0.mouse_off.load(Ordering::SeqCst) && permission == "mouse")
+            && !(self.0.mic_off.load(Ordering::SeqCst) && permission == "mic")
     }
     pub fn view(&self) -> bool {
         self.has("view")
@@ -227,6 +232,11 @@ impl Gate {
         self.0.mouse_on.store(on, Ordering::SeqCst);
         self.0.mouse_off.store(!on, Ordering::SeqCst);
     }
+    /// The owner's current microphone choice for this friend. Off stops it at once; on only
+    /// restores what the grant carried.
+    pub fn set_mic(&self, on: bool) {
+        self.0.mic_off.store(!on, Ordering::SeqCst);
+    }
 }
 /// `signed` is the permission set of the verified grant.
 pub fn admit(
@@ -250,6 +260,7 @@ pub fn admit(
         .filter(|p| match p.as_str() {
             "keyboard" => policy.allows_keyboard(),
             "mouse" => policy.allows_mouse(),
+            "mic" => policy.mic,
             _ => true,
         })
         .cloned()
@@ -384,5 +395,26 @@ mod tests {
         full.close();
         assert!(!full.keyboard(), "a closed gate allows nothing");
     }
-
+    #[test]
+    fn mic_reaches_a_friend_only_when_the_owner_allows_it() {
+        let r = Roster::parse(&json!([
+            {"id":"eve","handle":"eve","input":"view","connect":"always","mic":true},
+            {"id":"fay","handle":"fay","input":"full","connect":"always"},
+        ]))
+        .unwrap();
+        let Admission::Allow(eve) = admit(&r, &lease("eve", &["view", "mic"], true), &set(&["view", "mic"]), "eve").unwrap() else { panic!() };
+        assert!(eve.has("mic"));
+        let Admission::Allow(fay) = admit(&r, &lease("fay", &["view", "mic"], true), &set(&["view", "mic"]), "fay").unwrap() else { panic!() };
+        assert!(fay.view() && !fay.has("mic"), "absent means off, even for a full friend");
+        assert_eq!(
+            admit(&r, &lease("fay", &["mic"], true), &set(&["mic"]), "fay").unwrap_err(),
+            Denied::NoPermissions
+        );
+        eve.set_mic(false);
+        assert!(!eve.has("mic") && eve.view(), "the owner can take the microphone away mid-session");
+        eve.set_mic(true);
+        assert!(eve.has("mic"));
+        eve.close();
+        assert!(!eve.has("mic"), "a closed gate stops the microphone too");
+    }
 }

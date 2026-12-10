@@ -9,6 +9,7 @@ pub mod guest_grant;
 pub mod guest_policy;
 pub mod limits;
 pub mod media;
+pub mod mic;
 pub mod pad;
 pub mod pairing_codes;
 pub mod proto;

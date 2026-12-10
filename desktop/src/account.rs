@@ -65,11 +65,16 @@ pub struct Friend {
     /// Whether this friend may browse your files. An older service leaves it out.
     #[serde(default)]
     pub browse: Option<bool>,
+    /// Whether this friend may send their microphone to your computers. An older service leaves it out,
+    /// and then the setting is not shown.
+    #[serde(default)]
+    pub mic: Option<bool>,
 }
 impl Friend {
     pub fn keyboard(&self) -> bool { self.keyboard.unwrap_or(self.input == "full") }
     pub fn mouse(&self) -> bool { self.mouse.unwrap_or(self.input == "full") }
     pub fn browse(&self) -> bool { self.browse.unwrap_or(false) }
+    pub fn mic(&self) -> bool { self.mic.unwrap_or(false) }
 }
 /// What this friend may do on the computers you host. Shown beside the name.
 pub fn friend_summary(friend: &Friend) -> String {
@@ -139,6 +144,9 @@ pub struct FriendComputer {
     /// Whether the owner lets you browse this computer's files.
     #[serde(default)]
     pub browse: bool,
+    /// Whether the owner lets you send your microphone there.
+    #[serde(default)]
+    pub mic: bool,
 }
 impl FriendComputer {
     /// The owner's settings for you, in the words of the friends list.
@@ -175,8 +183,11 @@ pub enum Guest {
 /// What a click on a friend's computer asks for. Keyboard and mouse are always asked for: the
 /// account service keeps only what the owner allows right now, and the host follows later changes
 /// in the owner's Friends tab, so a settings list that is a few seconds old cannot leave them out.
-pub fn connect_permissions(_computer: &FriendComputer) -> Vec<String> {
-    ["view", "audio", "gamepad", "clipboard", "keyboard", "mouse"].map(String::from).to_vec()
+pub fn connect_permissions(computer: &FriendComputer) -> Vec<String> {
+    let mut list = ["view", "audio", "gamepad", "clipboard", "keyboard", "mouse"].map(String::from).to_vec();
+    // Only when the owner allows it: a service that predates the microphone refuses the name.
+    if computer.mic { list.push("mic".into()); }
+    list
 }
 pub const PERMISSION_LABELS: [&str; 5] = ["View", "Audio", "Keyboard and mouse", "Controller", "Clipboard"];
 pub const PERMISSION_DEFAULTS: [bool; 5] = [true, true, true, false, false];
@@ -323,6 +334,8 @@ pub enum Action {
     Setting { id: String, input: Option<&'static str>, connect: Option<&'static str> },
     /// Keyboard and mouse, each on its own.
     Input { id: String, keyboard: Option<bool>, mouse: Option<bool>, browse: Option<bool> },
+    /// Whether this friend may send their microphone to your computers.
+    Mic { id: String, on: bool },
 }
 pub enum Command {
     /// The account service says something changed: fetch the lists again, quietly.
@@ -536,8 +549,8 @@ impl Panel {
                     busy: false,
                     friend_computers: if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("owned")) {
                         vec![
-                            FriendComputer { id: "00000000-0000-4000-8000-000000000020".into(), name: "Jamie's desktop".into(), platform: "windows".into(), owner_handle: "Jamie".into(), connect: "always".into(), keyboard: true, mouse: true, browse: false },
-                            FriendComputer { id: "00000000-0000-4000-8000-000000000021".into(), name: "Riley's laptop".into(), platform: "linux".into(), owner_handle: "Riley".into(), connect: "ask".into(), keyboard: false, mouse: false, browse: false },
+                            FriendComputer { id: "00000000-0000-4000-8000-000000000020".into(), name: "Jamie's desktop".into(), platform: "windows".into(), owner_handle: "Jamie".into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false },
+                            FriendComputer { id: "00000000-0000-4000-8000-000000000021".into(), name: "Riley's laptop".into(), platform: "linux".into(), owner_handle: "Riley".into(), connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: false },
                         ]
                     } else {
                         Vec::new()
@@ -623,6 +636,9 @@ impl Panel {
                 }
                 if item == 1 && switch(ui, friend.keyboard(), crate::icons::Icon::Keyboard, "Keyboard") {
                     self.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: Some(!friend.keyboard()), mouse: None, browse: None }));
+                }
+                if item == 4 && friend.mic.is_some() && switch(ui, friend.mic(), crate::icons::Icon::Mic, "Microphone") {
+                    self.send(Command::Action(Action::Mic { id: friend.id.clone(), on: !friend.mic() }));
                 }
                 if item == 3 && switch(ui, friend.browse(), crate::icons::Icon::Folder, "Files") {
                     self.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: None, mouse: None, browse: Some(!friend.browse()) }));
@@ -1398,7 +1414,7 @@ impl Panel {
                                         }
                                     });
                                     if friend.state == "accepted" && !narrow {
-                                        self.permission_controls(ui, &friend, &[3, 2, 1, 0]);
+                                        self.permission_controls(ui, &friend, &[4, 3, 2, 1, 0]);
                                     }
                                     if friend.state == "pending" {
                                         if friend.requester != own {
@@ -1424,7 +1440,7 @@ impl Panel {
                             // One row under the name, in the same order as on a wide window.
                             ui.horizontal(|ui| {
                                 ui.add_space(40.);
-                                self.permission_controls(ui, &friend, &[0, 1, 2, 3]);
+                                self.permission_controls(ui, &friend, &[0, 1, 2, 3, 4]);
                             });
                         }
                     }
@@ -1743,7 +1759,7 @@ fn action_request(action: &Action) -> Result<(Method, String), String> {
         Action::Remove(id) => (Method::DELETE, format!("/v1/friends/{}", path_id(id)?)),
         Action::Block(id) => (Method::PUT, format!("/v1/blocks/{}", path_id(id)?)),
         Action::Unblock(id) => (Method::DELETE, format!("/v1/blocks/{}", path_id(id)?)),
-        Action::Setting { id, .. } | Action::Input { id, .. } => (Method::PUT, format!("/v1/friends/{}/settings", path_id(id)?)),
+        Action::Setting { id, .. } | Action::Input { id, .. } | Action::Mic { id, .. } => (Method::PUT, format!("/v1/friends/{}/settings", path_id(id)?)),
     })
 }
 fn action_body(action: &Action) -> Option<Value> {
@@ -1753,6 +1769,7 @@ fn action_body(action: &Action) -> Option<Value> {
             Some(browse) => json!({"keyboard": keyboard, "mouse": mouse, "browse": browse}),
             None => json!({"keyboard": keyboard, "mouse": mouse}),
         }),
+        Action::Mic { on, .. } => Some(json!({"mic": on})),
         _ => None,
     }
 }
@@ -2552,7 +2569,7 @@ mod tests {
         assert!(!u.visible);
     }
     fn friend(id: &str, state: &str, requester: &str) -> Friend {
-        Friend { id: id.into(), handle: id.into(), state: state.into(), requester: requester.into(), input: "view".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None }
+        Friend { id: id.into(), handle: id.into(), state: state.into(), requester: requester.into(), input: "view".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None, mic: None }
     }
     #[test]
     fn a_friend_who_connects_is_announced_once_and_not_on_start() {
@@ -2936,5 +2953,22 @@ mod status_tests {
     fn strings() {
         assert_eq!(pairing_with("Office"), "Pairing with Office…");
         assert_eq!(NO_COMPUTERS, "No computers yet");
+    }
+}
+
+#[cfg(test)]
+mod mic_tests {
+    use super::*;
+
+    #[test]
+    fn the_microphone_is_asked_for_only_where_the_owner_allows_it() {
+        let mut computer = FriendComputer { id: "c".into(), name: "PC".into(), platform: "linux".into(), owner_handle: "o".into(), connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: false };
+        assert!(!connect_permissions(&computer).contains(&"mic".to_string()));
+        computer.mic = true;
+        assert!(connect_permissions(&computer).contains(&"mic".to_string()));
+        assert_eq!(action_body(&Action::Mic { id: "a".into(), on: true }), Some(serde_json::json!({"mic": true})));
+        let old: Friend = serde_json::from_value(serde_json::json!({"id":"a","handle":"a","state":"accepted","requester":"a","input":"view","connect":"ask"})).unwrap();
+        assert_eq!(old.mic, None, "an older service: the switch stays hidden");
+        assert!(!old.mic());
     }
 }

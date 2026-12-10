@@ -113,6 +113,8 @@ The host releases every key and button that is still held when a connection clos
 
 **PC → phone:** the host sends `{"t":"file.offer","id","name","size"}`. The phone replies `{"t":"file.accept","id","offset"}` or `{"t":"file.reject","id"}`. Chunks and `file.end` follow in the same format as above, in the other direction.
 
+**Microphone from the device (cap `mic`):** `dev.start` / `dev.ready` / `dev.stop` with `"kind":"mic"`, then MIC packets on the stream's UDP path. See Microphone in `docs/stream-protocol.md`. A Linux host offers it when Hosting settings › Microphones from devices is on and PipeWire is present; a friend also needs the owner's Microphone permission for them (grant permission `mic`). Windows and macOS hosts do not offer it yet.
+
 **Browsing the PC (cap `fsbrowse`, only while the PC allows files):**
 ```json
 → {"t":"fs.list","path":""}

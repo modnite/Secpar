@@ -493,6 +493,13 @@ impl Receiver {
         self.seal_flags(typ, 0, plain)
     }
     pub fn seal_flags(&mut self, typ: Type, flags: u8, plain: &[u8]) -> Option<Vec<u8>> {
+        self.seal_full(typ, flags, 0, plain)
+    }
+    /// A packet whose `frameId` carries a number of its own (MIC: the microphone packet number).
+    pub fn seal_numbered(&mut self, typ: Type, frame_id: u32, plain: &[u8]) -> Option<Vec<u8>> {
+        self.seal_full(typ, 0, frame_id, plain)
+    }
+    fn seal_full(&mut self, typ: Type, flags: u8, frame_id: u32, plain: &[u8]) -> Option<Vec<u8>> {
         if self.exhausted || plain.len() > secpar_stream::MAX_PLAIN {
             return None;
         }
@@ -509,7 +516,7 @@ impl Receiver {
                 flags,
                 k: 0,
                 seq,
-                frame_id: 0,
+                frame_id,
                 frag: 0,
                 count: 0,
             },

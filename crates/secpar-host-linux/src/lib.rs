@@ -17,6 +17,8 @@ pub mod lock;
 #[cfg(target_os = "linux")]
 pub mod media;
 #[cfg(target_os = "linux")]
+pub mod mic;
+#[cfg(target_os = "linux")]
 pub mod portal;
 pub mod pointer;
 #[cfg(target_os = "linux")]

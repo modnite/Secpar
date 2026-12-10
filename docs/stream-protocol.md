@@ -75,6 +75,8 @@ All integers are big-endian.
 | 7 | CURSOR | host→phone | `x` i16 ‖ `y` i16 (stream pixel coordinates) ‖ `visible` u8 |
 | 8 | PROBE | both | `t` u64 (sender's monotonic µs) ‖ `echo` u64 (last `t` received from the peer, or 0) |
 | 9 | BYE | both | empty |
+| 10 | NACK | phone→host | lost video packets to send again (`secpar-stream/src/nack.rs`) |
+| 11 | MIC | phone→host | `captureUs` u64 ‖ one Opus packet (48 kHz mono, 20 ms); `frameId` = the client's mic packet number. Only after `dev.ready` for `mic`, see Microphone below |
 
 ### Video frames and FEC
 - **Frame payload:** a 16-byte frame header followed by the encoded frame (Annex B, with parameter sets prepended on keyframes):
@@ -100,6 +102,21 @@ All integers are big-endian.
 ### Audio
 - One Opus packet per datagram, with no FEC (Opus packet loss concealment covers gaps).
 - The phone plays packets as they arrive, with a 20–60 ms adaptive buffer.
+
+### Microphone (phone→host)
+A client can send its microphone to the host, which shows it to apps as a microphone of its own. The host lists `mic` in `welcome.caps` only when its owner allows it (Hosting settings) and, for a friend, when the friend's grant carries `mic`.
+
+```json
+→ {"t":"dev.start","kind":"mic"}
+← {"t":"dev.ready","kind":"mic"}
+→ {"t":"dev.stop","kind":"mic"}
+← {"t":"dev.stop","kind":"mic","code":"off_on_host|not_allowed|no_device|ended","msg":"…"}
+```
+
+- `dev.start` asks for the device; the host answers `dev.ready` once its virtual microphone exists, or `dev.stop` with a code. A host may also send `dev.stop` at any time (the owner turned it off, a friend's permission was taken away, the stream ended). The client then stops capturing.
+- `dev.stop` from the client removes the virtual microphone. Ending the stream or the connection does too.
+- MIC packets carry Opus at 48 kHz, one channel, 20 ms per packet, with in-band FEC. The host keeps a short jitter buffer (about 40 ms), recovers a single lost packet from the next one's FEC and conceals longer gaps. The host drops MIC packets for a device it has not made ready, and for a friend whose gate no longer allows `mic`.
+- `kind` is `mic` only for now. Other kinds are refused with `dev.stop` code `no_device`.
 
 ### Input (phone→host)
 ```json

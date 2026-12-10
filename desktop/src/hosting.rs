@@ -531,6 +531,10 @@ impl Panel {
                 self.setting_toggle(ui, &config, "allow_files", "Receive and browse files", "Allow paired devices to send files to this computer and to browse it.");
                 self.setting_toggle(ui, &config, "allow_clip", "Share clipboard", "Allow clipboard exchange with paired devices.");
                 self.setting_toggle(ui, &config, "previews", "Show desktop preview thumbnail", "Your other devices and your friends see a small still of this screen. Off keeps it private.");
+                self.setting_toggle(ui, &config, "allow_mic", "Microphones from devices", "Connected devices can send their microphone here. Apps see it as Secpar Microphone. Friends also need your permission.");
+                if config["allow_mic"].as_bool() == Some(true) && self.settings["mic"]["ok"].as_bool() == Some(false) {
+                    ui.label(egui::RichText::new(self.settings["mic"]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
+                }
 
                 if !pad_ok {ui.horizontal(|ui| {
                     design::dot(ui,design::MUTED);

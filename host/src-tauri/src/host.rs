@@ -478,6 +478,10 @@ impl Session for HostSession {
                 });
                 None
             }
+            // No virtual microphone on Windows yet (docs/stream-protocol.md, Microphone), so `mic` is
+            // never in caps; a client that asks anyway is told plainly.
+            ClientMsg::DevStart { kind } => Some(ServerMsg::DevStop { kind, code: "no_device".into(), msg: "This computer cannot use a microphone from a device yet.".into() }),
+            ClientMsg::DevStop { .. } => None,
             _ => err("unsupported", "not supported by this PC yet"),
         }
     }

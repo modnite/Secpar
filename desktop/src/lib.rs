@@ -16,6 +16,7 @@ mod previews;
 mod gpu;
 mod audio;
 mod audio_worker;
+mod mic;
 mod design;
 mod dialogs;
 mod files;
@@ -265,6 +266,12 @@ struct App {
     page: Page,
     status: String,
     command: Option<mpsc::Sender<Command>>,
+    /// What the host offers this connection (`welcome.caps`).
+    host_caps: Vec<String>,
+    /// The person turned this device's microphone on for this stream (the host may still refuse).
+    mic_asked: bool,
+    /// The microphone being captured and sent, once the host made its own ready.
+    mic: Option<mic::Capture>,
     /// The stream's frames carry 4:4:4 packed.
     full_colour: bool,
     events: Option<mpsc::Receiver<Event>>,
@@ -424,6 +431,9 @@ impl App {
             page: initial_page(),
             status: initial_status(),
             command: None,
+            host_caps: Vec::new(),
+            mic_asked: false,
+            mic: None,
             events: None,
             computer: None,
             computer_account: None,
@@ -742,6 +752,16 @@ impl App {
             });
         });
     }
+    /// The stream menu's Microphone row: asks the host first; capture starts once it is ready.
+    fn toggle_mic(&mut self) {
+        if std::mem::take(&mut self.mic_asked) {
+            self.mic=None;
+            self.send(Command::Mic(false));
+        } else {
+            self.mic_asked=true;
+            self.send(Command::Mic(true));
+        }
+    }
     fn send(&mut self, command: Command) {
         if self
             .command
@@ -939,6 +959,9 @@ impl App {
         if self.audio.as_ref().is_some_and(|audio|audio.failed()) {
             self.audio_route.output(None);self.audio=None;self.audio_error=Some("Audio output stopped. Check the selected system output and retry.".into());
         }
+        if let Some(problem)=self.mic.as_ref().and_then(|m|m.problem()) {
+            self.mic=None;self.mic_asked=false;self.send(Command::Mic(false));self.notice=Some(format!("Microphone: {problem}"));
+        }
         let mut messages = vec![];
         if let Some(rx) = self.events.as_mut() {
             for _ in 0..8 {
@@ -968,7 +991,16 @@ impl App {
                     }
                 }
                 Event::Status(s) => { self.status=s; }
-                Event::Caps(_) => {}
+                Event::Caps(caps) => self.host_caps=caps,
+                Event::Mic{on:true,..} => if self.mic_asked && self.mic.is_none() {
+                    let (feed,packets)=mpsc::channel(8);
+                    self.send(Command::MicFeed(packets));
+                    self.mic=Some(mic::Capture::start(feed));
+                },
+                Event::Mic{on:false,reason} => {
+                    self.mic=None;
+                    if std::mem::take(&mut self.mic_asked) {if let Some(reason)=reason {self.notice=Some(format!("Microphone: {reason}"));}}
+                },
                 Event::Managed(on) => { self.managed_stream=on; }
                 Event::Notice(text) => self.notice=Some(text),
                 Event::Audio{packet,received_at} => {
@@ -1054,6 +1086,7 @@ impl App {
                 }
                 Event::Rumble(levels) => for (id, (lo, hi)) in levels.into_iter().enumerate() { self.pads.rumble(id as u8, lo, hi); },
                 Event::Ended(s) => {
+                    self.mic=None;self.mic_asked=false;self.host_caps.clear();
                     self.guest_error=self.guest_session && s!="Disconnected";
                     self.guest_session=false;
                     self.managed_stream=false;
