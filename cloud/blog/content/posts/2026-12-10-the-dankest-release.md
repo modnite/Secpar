@@ -39,6 +39,8 @@ Android got all of this too.
 
 **The host fights for its CPU.** It turns out a busy PC (big builds, or a couple of Android emulators chewing through the processor) was starving the stream. The host now runs its video, network and loss-recovery work at high priority, so the stream comes first.
 
+**Your mic, on the other computer.** Connecting to a Linux host? Turn on Microphone in the stream menu and apps on that computer see a "Secpar Microphone" with your voice. The host owner switches it on under Hosting first, and friends only get it if you let them.
+
 **Host restarts don't kick you out.** When the computer you're connected to restarts Secpar (say, for an update), your client waits, reconnects by itself and carries on. No more clicking Retry.
 
 **Stream stats is one click.** Turn on Stream stats in the stream menu and the stats bar shows everything right away. You can send logs from there mid-stream too, which is great for people like me who send logs every five minutes.
