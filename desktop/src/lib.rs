@@ -539,7 +539,7 @@ impl App {
                         let Some(data)=bytes.get(at+5..at+5+len) else {break};
                         at+=5+len;
                         let header=secpar_stream::frame::FrameHeader{refresh: false, len:len as u32,capture_us:0,keyframe:key,codec:secpar_stream::frame::Codec::H264};
-                        if tx.blocking_send(Event::Video(secpar_client::receiver::VideoFrame{id,header,data:data.to_vec()})).is_err() {break}
+                        if tx.blocking_send(Event::Video(secpar_client::receiver::VideoFrame{id,header,data:data.to_vec(),conceal:false})).is_err() {break}
                         id+=1;ctx.request_repaint();
                         if jitter {
                             next+=Duration::from_millis(pattern[step%pattern.len()]);step+=1;

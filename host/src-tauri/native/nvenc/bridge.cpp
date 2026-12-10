@@ -181,7 +181,10 @@ struct Encoder {
         p.inputBuffer = mapped; p.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
         p.outputBitstream = output; p.completionEvent = event; p.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         if (mode == 2 && refresh) {
-            p.codecPicParams.h264PicParams.forceIntraRefreshWithFrameCnt = cycle;
+            // A sweep heals a client's loss, and the client keeps its last good picture up until
+            // it is done (the count is in the recovery point mark): about a tenth of a second,
+            // not half a second of broken moving areas. `refresh` is only ever on for H.264.
+            p.codecPicParams.h264PicParams.forceIntraRefreshWithFrameCnt = std::max(init.frameRateNum / 10, 4u);
         }
         p.inputTimeStamp = timestamp; p.inputDuration = 1000000 / init.frameRateNum;
         if (idr) p.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
