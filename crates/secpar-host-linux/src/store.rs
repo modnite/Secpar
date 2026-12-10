@@ -136,6 +136,9 @@ pub struct Config {
     /// The desktop paints its pointer into the picture. Off leaves it out and the connecting
     /// device draws the pointer itself, which follows the mouse without the desktop's delay.
     pub pointer_in_picture: bool,
+    /// Connected devices may send their microphone here, where apps see it as "Secpar Microphone".
+    /// Off until the owner turns it on; friends also need the owner's per-friend permission.
+    pub allow_mic: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -152,6 +155,7 @@ impl Default for Config {
             files_dir: String::new(),
             previews: true,
             pointer_in_picture: true,
+            allow_mic: false,
         }
     }
 }

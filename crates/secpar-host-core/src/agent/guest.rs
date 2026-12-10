@@ -86,6 +86,7 @@ impl GuestAdmission {
                 if let Some(policy) = roster.policy(&pass.guest) {
                     pass.gate.set_keyboard(policy.allows_keyboard());
                     pass.gate.set_mouse(policy.allows_mouse());
+                    pass.gate.set_mic(policy.mic);
                 }
                 Recheck::Good
             }
@@ -251,6 +252,10 @@ pub fn verdict(m: &ClientMsg, gate: &Gate) -> Verdict {
         ThumbSub { .. } => need("view"),
         // Browsing this computer's files: only when the owner lets this friend.
         FsList { .. } | FsGet { .. } => if gate.has("browse") && gate.has("files") { Allow } else { Deny },
+        // Sending a microphone to this computer: only when the owner lets this friend.
+        DevStart { .. } => need("mic"),
+        // Stopping always passes, so taking the permission away never leaves a device running.
+        DevStop { .. } => Allow,
         // Changing files on the host: owner devices only. No friend grant carries it yet.
         FsMkdir { .. } | FsRename { .. } | FsMove { .. } | FsDelete { .. } => Deny,
         // Owner only, whatever the grant says.
@@ -267,6 +272,8 @@ pub fn out_allowed(m: &ServerMsg, gate: &Gate) -> bool {
         Clip { .. } => gate.has("clipboard"),
         FileReady { .. } | FileDone { .. } | FileError { .. } | FileOffer { .. } | FileEnd { .. } => gate.has("files"),
         Rumble { .. } => gate.has("gamepad"),
+        DevReady { .. } => gate.has("mic"),
+        ServerMsg::DevStop { .. } => true,
         StreamReady { .. } | StreamError { .. } | StreamDisplays { .. } | CursorShape { .. } | StreamCand { .. } => {
             gate.view()
         }
@@ -287,6 +294,7 @@ pub(crate) fn caps(all: &[String], gate: &Gate) -> Vec<String> {
             "files" => gate.has("files"),
             "fsbrowse" => gate.has("browse") && gate.has("files"),
             "pad" => gate.has("gamepad"),
+            "mic" => gate.has("mic"),
             c if c.starts_with("pad.") => gate.has("gamepad"),
             "thumb" => gate.view(),
             // Path-test probes: part of streaming, so with view.
@@ -478,5 +486,16 @@ mod tests {
         assert_eq!(caps(&all, &gate(&["view", "keyboard"], "view")), vec!["thumb", "stream"]);
         assert_eq!(caps(&all, &gate(&["view", "keyboard"], "full")), vec!["input", "thumb", "stream"]);
         assert_eq!(caps(&all, &gate(&["gamepad"], "view")), vec!["pad"]);
+    }
+
+    #[test]
+    fn microphone_needs_the_mic_permission_but_stopping_never_does() {
+        let start = || ClientMsg::DevStart { kind: "mic".into() };
+        let stop = || ClientMsg::DevStop { kind: "mic".into() };
+        let viewer = gate(&["view"], "view");
+        assert!(matches!(verdict(&start(), &viewer), Verdict::Deny));
+        assert!(allowed(stop(), &viewer));
+        assert!(!out_allowed(&ServerMsg::DevReady { kind: "mic".into() }, &viewer));
+        assert!(caps(&["stream".to_string(), "mic".to_string()], &viewer) == vec!["stream"]);
     }
 }

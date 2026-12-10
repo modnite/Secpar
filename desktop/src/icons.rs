@@ -2,7 +2,7 @@
 //! assets/icons/lucide. Rasterized from SVG; tinted after DPI-aware downsampling.
 use eframe::egui::{self,Color32,Rect,TextureHandle,TextureOptions};
 #[derive(Clone,Copy,Debug)]
-pub enum Icon {Window,Windowed,Decoder,Display,Clipboard,Stats,Audio,Mute,Help,Exit,Back,Check,Chevron,ChevronDown,Keyboard,Mouse,Refresh,SignIn,Download,Upload,Folder,File,Close,Users,Search,Gamepad,ChevronUp,Rename,Delete,NewFolder,Move,Send}
+pub enum Icon {Window,Windowed,Decoder,Display,Clipboard,Stats,Audio,Mute,Help,Exit,Back,Check,Chevron,ChevronDown,Keyboard,Mouse,Refresh,SignIn,Download,Upload,Folder,File,Close,Users,Search,Gamepad,ChevronUp,Rename,Delete,NewFolder,Move,Send,Mic}
 impl Icon {
     fn png(self)->&'static [u8] {match self {
         Self::Window=>include_bytes!("../../assets/icons/lucide/png/maximize.png"),
@@ -28,6 +28,7 @@ impl Icon {
         Self::File=>include_bytes!("../../assets/icons/lucide/png/file.png"),
         Self::Close=>include_bytes!("../../assets/icons/lucide/png/x.png"),
         Self::Mouse=>include_bytes!("../../assets/icons/lucide/png/mouse.png"),
+        Self::Mic=>include_bytes!("../../assets/icons/lucide/png/mic.png"),
         Self::ChevronUp=>include_bytes!("../../assets/icons/lucide/png/chevron-up.png"),
         Self::Users=>include_bytes!("../../assets/icons/lucide/png/users.png"),
         Self::Search=>include_bytes!("../../assets/icons/lucide/png/search.png"),

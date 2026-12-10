@@ -319,7 +319,8 @@ impl Backend {
                     (true, false) => json!({"ok":false,"setup":true,"text":"Xbox 360 controllers work. DualShock 4 and DualSense need controller setup."}),
                     (false, _) => json!({"ok":false,"setup":true,"text":"Controllers need setup on this computer."}),
                 };
-                Ok(json!({"config":self.store.lock().unwrap().config(),"displays":[],"encoders":encoders,"pad":pad}))
+                let mic = if crate::mic::available() { json!({"ok":true}) } else { json!({"ok":false,"text":crate::mic::missing()}) };
+                Ok(json!({"config":self.store.lock().unwrap().config(),"displays":[],"encoders":encoders,"pad":pad,"mic":mic}))
             }
             "set_config" => {
                 let config: Config = serde_json::from_value(args["config"].clone())
@@ -421,6 +422,9 @@ impl Handlers for Backend {
                 caps.extend(["pad.ds4".to_string(), "pad.dualsense".to_string()]);
             }
         }
+        if self.store.lock().unwrap().config().allow_mic && crate::mic::available() {
+            caps.push("mic".into());
+        }
         caps
     }
     fn session(&self, device: &str, out: Outbox) -> Box<dyn Session> {
@@ -484,6 +488,8 @@ impl Backend {
             }),
             gate,
             last_start: None,
+            mic: Default::default(),
+            device: device.to_string(),
         })
     }
 }
@@ -515,6 +521,10 @@ struct OwnerSession {
     gate: Option<Gate>,
     /// The last `stream.start`, so `stream.display` can restart the stream on another screen.
     last_start: Option<ClientMsg>,
+    /// The client's microphone on this computer, while it sends one.
+    mic: stream::SharedMic,
+    /// The paired device's name (`guest:<id>` for a friend), for the microphone's name.
+    device: String,
 }
 
 /// The screens a client may pick: the first one shared, those picked since, and a new one (the
@@ -816,10 +826,19 @@ impl Session for OwnerSession {
                     chroma444: chroma == "444",
                     display,
                     displays: Vec::new(),
+                    mic: self.mic.clone(),
                 });
                 None
             }
+            ClientMsg::DevStart { kind } => self.mic_start(&kind),
+            ClientMsg::DevStop { kind } => {
+                if kind == "mic" {
+                    self.mic_stop();
+                }
+                None
+            }
             ClientMsg::StreamStop => {
+                self.mic_stop();
                 self.stop();
                 Some(ServerMsg::Ok {
                     of: "stream.stop".into(),
@@ -858,8 +877,53 @@ impl Session for OwnerSession {
         }
     }
 }
+impl OwnerSession {
+    /// `dev.start` for the microphone: checks this computer's setting and the friend's gate,
+    /// then makes the PipeWire source on a thread of its own (it takes a moment).
+    fn mic_start(&mut self, kind: &str) -> Option<ServerMsg> {
+        let stop = |code: &str, msg: &str| Some(ServerMsg::DevStop { kind: kind.into(), code: code.into(), msg: msg.into() });
+        if kind != "mic" {
+            return stop("no_device", "This computer cannot use that device.");
+        }
+        if !self.store.lock().unwrap().config().allow_mic {
+            return stop("off_on_host", "Microphones from devices are off in this computer's Hosting settings.");
+        }
+        if self.gate.as_ref().is_some_and(|g| !g.has("mic")) {
+            return stop("not_allowed", "The owner has not allowed your microphone on this computer.");
+        }
+        if self.mic.lock().unwrap().is_some() {
+            return Some(ServerMsg::DevReady { kind: kind.into() });
+        }
+        if !crate::mic::available() {
+            return stop("no_device", crate::mic::missing());
+        }
+        let name = match &self.gate {
+            Some(gate) => gate.handle(),
+            None => self.device.clone(),
+        };
+        let (slot, out) = (self.mic.clone(), self.out.clone());
+        std::thread::spawn(move || match crate::mic::Mic::start(&name) {
+            Ok(mic) => {
+                *slot.lock().unwrap() = Some(mic);
+                out.send(ServerMsg::DevReady { kind: "mic".into() });
+            }
+            Err(error) => {
+                eprintln!("secpar: mic: {error}");
+                out.send(ServerMsg::DevStop { kind: "mic".into(), code: "no_device".into(), msg: error });
+            }
+        });
+        None
+    }
+    /// Removes the microphone, off the control connection's thread.
+    fn mic_stop(&self) {
+        if let Some(mic) = self.mic.lock().unwrap().take() {
+            std::thread::spawn(move || drop(mic));
+        }
+    }
+}
 impl Drop for OwnerSession {
     fn drop(&mut self) {
+        self.mic_stop();
         if let Some(task) = self.media_task.take() {
             task.abort();
         }
@@ -939,6 +1003,24 @@ mod tests {
         assert!(!config["pad"]["text"].as_str().unwrap().is_empty());
         assert_eq!(config["config"]["allow_files"], json!(false), "this rig turned it off");
         assert!(crate::store::Config::default().allow_files, "on by default, like the Windows host");
+    }
+
+    #[tokio::test]
+    async fn microphones_are_refused_until_the_owner_turns_them_on() {
+        let mut r = rig("mic", true);
+        assert!(!crate::store::Config::default().allow_mic, "off by default");
+        assert!(!r.host.caps().iter().any(|c| c == "mic"));
+        let Some(ServerMsg::DevStop { code, .. }) = r.session.on_msg(ClientMsg::DevStart { kind: "mic".into() }) else { panic!("dev.stop") };
+        assert_eq!(code, "off_on_host");
+        let mut c = r.host.store.lock().unwrap().config();
+        c.allow_mic = true;
+        r.host.store.lock().unwrap().set_config(c).unwrap();
+        assert_eq!(r.host.caps().iter().any(|c| c == "mic"), crate::mic::available());
+        let Some(ServerMsg::DevStop { code, .. }) = r.session.on_msg(ClientMsg::DevStart { kind: "cam".into() }) else { panic!("dev.stop") };
+        assert_eq!(code, "no_device", "only the microphone so far");
+        assert_eq!(r.session.on_msg(ClientMsg::DevStop { kind: "mic".into() }), None, "stopping what never started is fine");
+        let config = r.host.command("get_config", Value::Null).await.unwrap();
+        assert_eq!(config["mic"]["ok"], json!(crate::mic::available()));
     }
 
     #[tokio::test]

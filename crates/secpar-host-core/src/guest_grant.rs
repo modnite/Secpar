@@ -133,7 +133,7 @@ pub fn verify(
         || claims.exp <= claims.iat
         || claims.exp - claims.iat > 60
         || claims.permissions.is_empty()
-        || claims.permissions.len() > 7
+        || claims.permissions.len() > 9
     {
         return Err(invalid);
     }
@@ -146,6 +146,7 @@ pub fn verify(
         "clipboard",
         "files",
         "browse",
+        "mic",
     ];
     let mut permissions = BTreeSet::new();
     for permission in claims.permissions {

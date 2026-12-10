@@ -27,6 +27,12 @@ pub enum Command {
     Size(u32,u32),
     Clipboard(String),
     ClipboardSharing(bool),
+    /// Start or stop sending this device's microphone (hosts that list `mic`).
+    Mic(bool),
+    /// Where the microphone's packets come from once the host made its microphone ready
+    /// ([Event::Mic] on): (packet number, `captureUs` u64 then 20 ms of Opus). A channel of its
+    /// own, so a busy microphone never crowds out input. Dropping the sender ends the feed.
+    MicFeed(mpsc::Receiver<(u32, Vec<u8>)>),
 }
 pub enum Event {
     Paired(Computer),
@@ -52,6 +58,9 @@ pub enum Event {
     Notice(String),
     /// What the host allows this connection to do, from a friend's `welcome`.
     Caps(Vec<String>),
+    /// The host's microphone for this device is ready (`on`), or it stopped or was refused, with
+    /// the host's reason when it gave one.
+    Mic { on: bool, reason: Option<String> },
     /// The stream runs in the bundled component on the managed engine, so this
     /// window keeps its normal page instead of showing a picture of its own.
     Managed(bool),
@@ -522,6 +531,7 @@ pub async fn run_with(
     let mut switched_at: Option<Instant> = None;
     let (turn_tx, mut turn_rx) = mpsc::channel::<Option<SocketAddrV4>>(1);
     let mut inputs = std::collections::VecDeque::new();
+    let mut mic_feed: Option<mpsc::Receiver<(u32, Vec<u8>)>> = None;
     let mut rumble=[(0u8,0u8);4];
     let mut input_id = 0u64;
     let (mut stats_at,mut stats_bytes,mut stats_frames,mut rtt_known)=(Instant::now(),0u64,0u32,false);
@@ -538,6 +548,8 @@ pub async fn run_with(
                 Some(Command::Clipboard(text))=>if clipboard_enabled && text.len()<=1_000_000 {
                     control::send(&mut conn.socket,json!({"t":"clip","mime":"text/plain","data":text})).await?;
                 },
+                Some(Command::Mic(on))=>control::send(&mut conn.socket,json!({"t":if on {"dev.start"} else {"dev.stop"},"kind":"mic"})).await?,
+                Some(Command::MicFeed(feed))=>mic_feed=Some(feed),
                 Some(Command::ClipboardSharing(on))=>{
                     clipboard_enabled=on;
                     control::send(&mut conn.socket,json!({"t":"clip.sub","on":on})).await?;
@@ -553,6 +565,15 @@ pub async fn run_with(
                         emit(r,&peer,Type::Input,&bytes)?;
                     }
                 }
+            },
+            packet=async{match mic_feed.as_mut(){Some(feed)=>feed.recv().await,None=>std::future::pending().await}}=>match packet{
+                Some((number,payload))=>if let Some(r)=receiver.as_mut(){
+                    if payload.len()<=secpar_stream::MAX_PLAIN {
+                        let packet=r.seal_numbered(Type::Mic,number,&payload).ok_or("Stream packet sequence exhausted; reconnect to rekey")?;
+                        peer.send(&packet);
+                    }
+                },
+                None=>mic_feed=None,
             },
             message=control::next(&mut conn.socket)=>{
                 let v=message?;
@@ -588,6 +609,10 @@ pub async fn run_with(
                     "clip"=>if clipboard_enabled && v["mime"]=="text/plain" {
                         if let Some(text)=v["data"].as_str().filter(|s|s.len()<=1_000_000){events.emit(Event::Clipboard(text.into()))?;}
                     },
+                    "dev.ready" if v["kind"]=="mic"=>events.emit(Event::Mic{on:true,reason:None})?,
+                    "dev.stop" if v["kind"]=="mic"=>events.emit(Event::Mic{on:false,reason:v["msg"].as_str().map(str::to_string)})?,
+                    // A host that predates the microphone: never end the stream over it.
+                    "error" if matches!(v["of"].as_str(),Some("dev.start"|"dev.stop"))=>events.emit(Event::Mic{on:false,reason:v["msg"].as_str().map(str::to_string)})?,
                     "error" if soft_error(&v).is_some()=>events.emit(Event::Notice(soft_error(&v).unwrap_or_default().into()))?,
                     "error" if v["code"]=="audio_unavailable"=>events.emit(Event::AudioUnavailable(v["msg"].as_str().unwrap_or("Host audio is unavailable").into()))?,
                     "error" if matches!(v["of"].as_str(),Some("clip"|"clip.sub"))=>{

@@ -142,6 +142,8 @@ impl App {
                             let muted=crate::audio::MUTED.load(std::sync::atomic::Ordering::Relaxed);
                             if row(ui,Icon::Mute,"Mute audio","",false,muted,false).clicked(){crate::audio::MUTED.store(!muted,std::sync::atomic::Ordering::Relaxed);}
                         }
+                        // Only when the host lets this connection send it (Hosting settings, and the owner for a friend).
+                        if self.host_caps.iter().any(|c|c=="mic") && row(ui,Icon::Mic,"Microphone",if self.mic_asked && self.mic.is_none() {"Starting"} else {""},false,self.mic.is_some(),false).clicked(){self.toggle_mic();}
                         if row(ui,Icon::Decoder,"Decoder","",true,false,false).clicked(){self.menu_page=1;}
                         if row(ui,Icon::Display,"Resolution",&resolution_label(self.options.width,self.options.height),true,false,false).clicked(){self.menu_page=4;}
                         if self.displays.len()>1 && row(ui,Icon::Display,"Switch display","",true,false,false).clicked(){self.menu_page=2;}

@@ -169,3 +169,47 @@ async fn paused_ui(direct:bool) {
         let _=client.await.unwrap();server.await.unwrap();
     }).await.expect("Paused-UI stream must recover promptly");
 }
+
+/// The microphone: `dev.start` over the control connection, MIC packets over the encrypted UDP
+/// path once the host says `dev.ready`, and a host that stops it ends only the microphone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn microphone_packets_follow_dev_ready_and_a_host_stop_leaves_the_stream_running() {
+    tokio::time::timeout(Duration::from_secs(12),async{
+        let _=rustls::crypto::ring::default_provider().install_default();
+        let rcgen::CertifiedKey{cert,signing_key}=rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pin:[u8;32]=ring::digest::digest(&ring::digest::SHA256,cert.der()).as_ref().try_into().unwrap();
+        let cfg=rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert.der().clone()],PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into()).unwrap();
+        let accept=TlsAcceptor::from(Arc::new(cfg));let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let port=listener.local_addr().unwrap().port();
+        let udp=UdpSocket::bind("127.0.0.1:0").await.unwrap();let stream_addr=udp.local_addr().unwrap();
+        let server=tokio::spawn(async move{
+            let(tcp,_)=listener.accept().await.unwrap();let mut ws=tokio_tungstenite::accept_async(accept.accept(tcp).await.unwrap()).await.unwrap();
+            let _pair=ws.next().await.unwrap().unwrap();
+            let token=base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([17;32]);
+            ws.send(Message::text(json!({"t":"paired","pc":{"id":"pc1","name":"Fixture"},"token":token}).to_string())).await.unwrap();
+            let start:Value=serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();assert_eq!(start["t"],"stream.start");
+            let crypt=Crypt::new(&[7;32],9);
+            ws.send(Message::text(json!({"t":"stream.ready","codec":"h264","w":320,"h":240,"fps":60,"port":stream_addr.port(),"session":9,"key":base64::engine::general_purpose::STANDARD.encode([7;32]),"cands":[stream_addr.to_string()]}).to_string())).await.unwrap();
+            let mut b=[0;2048];
+            let(n,peer)=udp.recv_from(&mut b).await.unwrap();let(_,probe)=crypt.open(Dir::PhoneToHost,&b[..n]).unwrap();
+            let mut echo=100u64.to_be_bytes().to_vec();echo.extend_from_slice(&probe[..8]);
+            udp.send_to(&crypt.seal(Dir::HostToPhone,&Header{typ:Type::Probe,flags:0,k:0,seq:1,frame_id:0,frag:0,count:0},&echo),peer).await.unwrap();
+            loop{let v:Value=serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();if v["t"]=="dev.start"{assert_eq!(v["kind"],"mic");break;}}
+            ws.send(Message::text(json!({"t":"dev.ready","kind":"mic"}).to_string())).await.unwrap();
+            loop{let(n,_)=udp.recv_from(&mut b).await.unwrap();let Some((h,p))=crypt.open(Dir::PhoneToHost,&b[..n])else{continue};
+                if h.typ==Type::Mic{assert_eq!(h.frame_id,3);assert_eq!(p,[0,0,0,0,0,0,0,5,0xF8,0xFF]);break;}}
+            ws.send(Message::text(json!({"t":"dev.stop","kind":"mic","code":"not_allowed","msg":"Turned off by the owner"}).to_string())).await.unwrap();
+            loop{let m=ws.next().await.unwrap().unwrap();if let Message::Text(t)=m{let v:Value=serde_json::from_str(&t).unwrap();if v["t"]=="stream.stop"{break;}}}
+            let _=ws.close(None).await;
+        });
+        let p=Pairing{name:"Fixture".into(),hosts:vec!["127.0.0.1".into()],port,fingerprint:pin,otp:"once".into(),relay_url:None,pc_id:Some("pc1".into())};
+        let c=Connected::pair(p,"Secpar test").await.unwrap();let(tx,rx)=mpsc::channel(8);let(ev_tx,mut ev_rx)=mpsc::channel(8);
+        let client=tokio::spawn(session::run(c,Options{discover_public:false,audio:false,..Default::default()},rx,ev_tx));
+        loop{if let Event::StreamInfo{..}=ev_rx.recv().await.unwrap(){break;}}
+        tx.send(Command::Mic(true)).await.unwrap();
+        loop{if let Event::Mic{on,..}=ev_rx.recv().await.unwrap(){assert!(on);break;}}
+        let(feed,feed_rx)=mpsc::channel(4);tx.send(Command::MicFeed(feed_rx)).await.unwrap();
+        feed.send((3,vec![0,0,0,0,0,0,0,5,0xF8,0xFF])).await.unwrap();
+        loop{if let Event::Mic{on,reason}=ev_rx.recv().await.unwrap(){assert!(!on);assert_eq!(reason.as_deref(),Some("Turned off by the owner"));break;}}
+        tx.send(Command::Stop).await.unwrap();client.await.unwrap().unwrap();server.await.unwrap();
+    }).await.expect("Loopback microphone must finish promptly");
+}

@@ -145,7 +145,11 @@ pub struct Options {
     pub display: String,
     /// The screens to offer in `stream.displays`, and which one this is.
     pub displays: Vec<Display>,
+    /// The client's microphone on this computer, once `dev.start` made it: MIC packets go here.
+    pub mic: SharedMic,
 }
+/// Shared between the control connection (which makes and removes it) and the media channel.
+pub type SharedMic = Arc<Mutex<Option<crate::mic::Mic>>>;
 /// Shared between the control connection and the media channel (both carry `pad`).
 pub type SharedPads = Arc<Mutex<Option<secpar_host_core::pad::Pads>>>;
 /// The most addresses a pairing link carries. The client refuses a link with more.
@@ -372,6 +376,7 @@ impl Stream {
         });
         let rx_shared = shared.clone();
         let rx_input = input.clone();
+        let (rx_mic, rx_gate, rx_out) = (options.mic.clone(), options.gate.clone(), out.clone());
         let mut bitrate = bitrate;
         std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
@@ -448,6 +453,16 @@ impl Stream {
                     Type::Nack => {
                         if let Some((frame_id, frags)) = secpar_stream::nack::decode(&p) {
                             rx_shared.resend(frame_id, &frags);
+                        }
+                    }
+                    Type::Mic => {
+                        // The same gate as the control connection: the owner can take it away mid-session.
+                        if rx_gate.as_ref().is_some_and(|g| !g.has("mic")) {
+                            if rx_mic.lock().unwrap().take().is_some() {
+                                rx_out.send(ServerMsg::DevStop { kind: "mic".into(), code: "not_allowed".into(), msg: "Your microphone is no longer allowed on this computer.".into() });
+                            }
+                        } else if let Some(mic) = rx_mic.lock().unwrap().as_ref() {
+                            mic.push(h.frame_id, &p);
                         }
                     }
                     Type::Bye => break,

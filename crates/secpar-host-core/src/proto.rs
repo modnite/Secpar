@@ -138,6 +138,12 @@ pub enum ClientMsg {
     /// Download a file or folder from the PC: answered with `file.offer`s.
     #[serde(rename = "fs.get")]
     FsGet { path: String, #[serde(default, skip_serializing_if = "Option::is_none")] batch: Option<u64> },
+    /// Start sending one of this client's devices (`mic`) to the host (cap `mic`).
+    #[serde(rename = "dev.start")]
+    DevStart { kind: String },
+    /// Stop sending it; the host removes its virtual device.
+    #[serde(rename = "dev.stop")]
+    DevStop { kind: String },
     /// Make the folder `name` in `path` (cap `fsedit`). Answered with `fs.done` or an `error`.
     #[serde(rename = "fs.mkdir")]
     FsMkdir { path: String, name: String },
@@ -223,6 +229,8 @@ impl ClientMsg {
             ClientMsg::FileCancel { .. } => "file.cancel",
             ClientMsg::FsList { .. } => "fs.list",
             ClientMsg::FsGet { .. } => "fs.get",
+            ClientMsg::DevStart { .. } => "dev.start",
+            ClientMsg::DevStop { .. } => "dev.stop",
             ClientMsg::FsMkdir { .. } => "fs.mkdir",
             ClientMsg::FsRename { .. } => "fs.rename",
             ClientMsg::FsMove { .. } => "fs.move",
@@ -336,6 +344,12 @@ pub enum ServerMsg {
     Lock { locked: bool },
     #[serde(rename = "fs.list")]
     FsList { path: String, entries: Vec<FsEntry> },
+    /// The host's virtual device for `kind` exists: the client may send it now.
+    #[serde(rename = "dev.ready")]
+    DevReady { kind: String },
+    /// The device stopped or was refused (`code`: off_on_host, not_allowed, no_device, ended).
+    #[serde(rename = "dev.stop")]
+    DevStop { kind: String, code: String, msg: String },
     /// An `fs.mkdir`, `fs.rename`, `fs.move` or `fs.delete` worked; `path` is the folder to list again.
     #[serde(rename = "fs.done")]
     FsDone { of: String, path: String },
