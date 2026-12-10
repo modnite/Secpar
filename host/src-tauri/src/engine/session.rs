@@ -1304,7 +1304,11 @@ impl StreamSession {
         // drops to a smaller size on its own (owner, 2026-12-04).
         let mut br = Bitrate::new(p.max_kbps, 0);
         let ssh = sh.clone();
+        // The sender and the control thread (NACKs, reports, key requests) get the video thread's
+        // scheduling too: on a busy host (a build on all cores) they were starved, packets went out
+        // in late bursts and a Wi-Fi client lost them.
         let sender = std::thread::spawn(move || {
+            let _prio = Realtime::enter();
             while let Ok((packets, due)) = out_rx.recv() {
                 ssh.send_paced_at(&packets, due);
                 if let Some(fh) = packets.first().filter(|(h, _)| h.typ == Type::Video && h.frag == 0).and_then(|(_, p)| FrameHeader::decode(p)) {
@@ -1314,7 +1318,10 @@ impl StreamSession {
         });
         let mut threads = vec![sender];
         let csh = sh.clone();
-        threads.push(std::thread::spawn(move || control(&csh, &mut input, &mut br, TIMEOUT)));
+        threads.push(std::thread::spawn(move || {
+            let _prio = Realtime::enter();
+            control(&csh, &mut input, &mut br, TIMEOUT)
+        }));
         if p.audio && p.gate.as_ref().is_none_or(|g| g.has("audio")) {
             let ash = sh.clone();
             threads.push(std::thread::spawn(move || {
