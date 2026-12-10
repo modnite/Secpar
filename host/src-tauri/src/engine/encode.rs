@@ -615,6 +615,8 @@ mod tests {
         }
         assert!(frames[0].key);
         assert!(frames[1..].iter().all(|f| !f.key),"no key frames after the first");
+        // The heal sweep is short (a tenth of a second) and says so, for the client to wait it out.
+        assert_eq!(secpar_stream::frame::recovery_frames(Codec::H264,&frames[41].data),Some(6),"the sweep asked for at frame 41");
         if let Ok(dir)=std::env::var("SECPAR_REFRESH_DUMP") {
             let all:Vec<u8>=frames.iter().flat_map(|f| f.data.clone()).collect();
             let head=&frames[0].data[..frames[0].data.windows(4).position(|w| w==[0,0,1,0x65]).unwrap()];
