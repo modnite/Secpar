@@ -1,6 +1,6 @@
 # Secpar
 
-Remote desktop for Windows, Linux and Android. Sign in with the same account on each device and your computers appear in the app, ready to connect. Secpar started as a fork of [PC Remote](https://github.com/SadikTD/pc-remote).
+Remote desktop for Windows, macOS, Linux and Android. Sign in with the same account on each device and your computers appear in the app, ready to connect. Secpar started as a fork of [PC Remote](https://github.com/SadikTD/pc-remote).
 
 ![Secpar Computers page with a tile for each computer, showing its screen, name and state](cloud/site/public/assets/desktop-preview.png)
 
@@ -12,9 +12,11 @@ Remote desktop for Windows, Linux and Android. Sign in with the same account on 
 |---|---|---|
 | Windows 10 and 11 | `Secpar-Windows-x64-setup.exe` | Host and client |
 | Linux x86-64 | `Secpar-Linux-x64.AppImage` | Host and client |
+| macOS 10.15+ on Intel (preview) | `Secpar-macOS-Intel.tar.gz` | Client, experimental host |
+| macOS 11+ on Apple Silicon (preview) | `Secpar-macOS-AppleSilicon.tar.gz` | Client, experimental host |
 | Android and Android TV | `Secpar.apk` | Client |
 
-Each package is one app. On Windows and Linux the same app hosts this computer and connects to others. The apps check for updates and install them when you choose to.
+Each package is one app. On Windows and Linux the same app hosts this computer and connects to others. The apps check for updates and install them when you choose to. The macOS builds are a [preview release](https://github.com/modnite/Secpar/releases/tag/v4.2.0-mac-preview.1): they are not signed or notarized (right-click the app and choose Open the first time) and do not update themselves.
 
 ## What it does
 
@@ -38,7 +40,8 @@ The [help page](https://secpar.win/help/) covers setup, the stream menu, setting
 - The virtual display is available on Windows only.
 - Router ports (UPnP) are available on Windows only.
 - Android connects to computers; it does not host. The same APK runs on phones, tablets, Android TV and Chromecast with Google TV.
-- macOS and iOS are not supported.
+- macOS is a preview. Hosting a Mac is experimental and off unless Secpar is started with `SECPAR_MACOS_HOST=1`; it captures with ScreenCaptureKit on macOS 12.3 and later and the older display stream on 10.15 to 12.2. Sound is sent only from macOS 13. See the [help page](https://secpar.win/help/#mac-preview).
+- iOS is not supported.
 
 ## Build
 

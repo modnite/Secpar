@@ -1,6 +1,6 @@
 # Secpar desktop application
 
-The desktop application hosts and connects through one interface on Windows. Hosting → Pair a device pairs Android and desktop clients with the same Windows service. The combined Windows installer includes that service and the desktop UI, preserving existing Secpar owner pairings and TLS identity. Android stays client-only. Linux/macOS builds currently connect only; their hosting backends remain unfinished. PC Remote stays separate.
+The desktop application hosts and connects through one interface on Windows. Hosting → Pair a device pairs Android and desktop clients with the same Windows service. The combined Windows installer includes that service and the desktop UI, preserving existing Secpar owner pairings and TLS identity. Android stays client-only. Linux hosts and connects. macOS is a preview that connects; its hosting is experimental and only runs when started with `SECPAR_MACOS_HOST=1`. PC Remote stays separate.
 
 Implemented: pairing links for pinned direct TLS and signed relay bootstrap, OS credential-store persistence for the last paired computer, encrypted UDP video, bounded frame assembly/FEC, duplicate rejection, direct candidate probing, STUN discovery, TURN allocation/channel/permission refresh, Opus audio playback, bounded worker decoding with verified Linux VA-API and OpenH264 fallback to a GPU-rendered window, host-native/720p/1080p/1440p/4K resolution choice, native cursor images, display switching, fullscreen, relative mouse/keyboard, configurable Ctrl+Alt+G cursor capture/release and held-input cleanup on focus loss/disconnect.
 
@@ -28,7 +28,7 @@ Remaining client work: Windows/macOS hardware decoding, audio/video timing and j
 
 ## Development packages
 
-Windows provides a standalone x64 executable. Linux provides an x64 archive with a user-level launcher installer and the triangle icon; extract it and run `install-user.sh` if you want a desktop entry. The Linux binary is built on the OMV runner, so older distributions may need a source build. macOS provides separate Apple Silicon and Intel app bundles for macOS 13 or later, with the triangle Dock icon. Mac builds are ad hoc signed, not notarized; Windows builds are unsigned. These are client development packages, not unified host/client installers.
+Windows provides a standalone x64 executable. Linux provides an x64 archive with a user-level launcher installer and the triangle icon; extract it and run `install-user.sh` if you want a desktop entry. The Linux binary is built on the OMV runner, so older distributions may need a source build. macOS provides separate app bundles: Intel for macOS 10.15 or later and Apple Silicon for macOS 11 or later, with the triangle Dock icon. ScreenCaptureKit is weak-linked so the Intel build still opens on Catalina. Mac builds are ad hoc signed, not notarized; Windows builds are unsigned. These are client development packages, not unified host/client installers.
 
 ## Account sign-in
 
