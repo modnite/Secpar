@@ -6,6 +6,7 @@ use secpar_host_core::guest_policy::Gate;
 use crate::proto::{ClientMsg, PcInfo, ServerMsg};
 use crate::store::Store;
 use crate::files::{self, Incoming, Outgoing};
+use secpar_host_core::fs_edit;
 use crate::pad::{self, Pads};
 use crate::engine::session::{Params, StreamSession};
 use crate::{clip, commands, input, media, net, power, thumb, win};
@@ -87,6 +88,10 @@ impl Handlers for Host {
 
     fn caps(&self) -> Vec<String> {
         let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe"].map(String::from).to_vec();
+        let edits = { let st = self.store.lock().unwrap(); st.config().allow_files && st.config().allow_file_edits };
+        if edits {
+            c.push("fsedit".into());
+        }
         if let Some(bus) = self.bus() {
             c.push("pad".into());
             c.extend(bus.kinds().iter().map(|k| format!("pad.{}", k.name())));
@@ -230,6 +235,7 @@ impl Session for HostSession {
         if let Some(g) = &self.gate {
             // The agent already filtered this. These never run for a friend, whatever the grant says.
             if matches!(m, ClientMsg::Power { .. } | ClientMsg::Unlock { .. } | ClientMsg::FsList { .. } | ClientMsg::FsGet { .. }
+                | ClientMsg::FsMkdir { .. } | ClientMsg::FsRename { .. } | ClientMsg::FsMove { .. } | ClientMsg::FsDelete { .. }
                 | ClientMsg::Net | ClientMsg::MediaSub { .. } | ClientMsg::MediaCmd { .. } | ClientMsg::ThumbSub { .. }) {
                 return err("forbidden", "This is not allowed for a friend.");
             }
@@ -413,11 +419,19 @@ impl Session for HostSession {
                     None => err("bad_request", "unsupported or oversized clipboard data"),
                 }
             }
-            ClientMsg::FileBegin { id, name, size } => Some(if self.store.lock().unwrap().config().allow_files {
-                self.incoming.begin(&id, &name, size)
-            } else {
-                ServerMsg::FileError { id, code: "denied".into() }
-            }),
+            ClientMsg::FileBegin { id, name, size, dir } => {
+                let (files_on, edits_on) = { let st = self.store.lock().unwrap(); (st.config().allow_files, st.config().allow_file_edits) };
+                Some(match dir {
+                    _ if !files_on => ServerMsg::FileError { id, code: "denied".into() },
+                    None => self.incoming.begin(&id, &name, size),
+                    // Uploading into the folder being browsed is a file edit: same switch, never for friends.
+                    Some(_) if !edits_on || self.gate.is_some() => ServerMsg::FileError { id, code: "denied".into() },
+                    Some(d) => match fs_edit::target_dir(&d, &fs_edit::system_folders()) {
+                        Ok(base) => self.incoming.begin_in(&base, &id, &name, size),
+                        Err(_) => ServerMsg::FileError { id, code: "denied".into() },
+                    },
+                })
+            }
             ClientMsg::FileEnd { id, sha256 } => Some(self.incoming.end(&id, &sha256)),
             ClientMsg::FileAccept { id, offset } => {
                 let Some(path) = self.outgoing.lock().unwrap().remove(&id) else {
@@ -467,6 +481,15 @@ impl Session for HostSession {
                         out.send(ServerMsg::error("denied", &e.to_string(), Some("fs.get")));
                     }
                 });
+                None
+            }
+            m @ (ClientMsg::FsMkdir { .. } | ClientMsg::FsRename { .. } | ClientMsg::FsMove { .. } | ClientMsg::FsDelete { .. }) => {
+                let edits_on = { let st = self.store.lock().unwrap(); st.config().allow_files && st.config().allow_file_edits };
+                if !edits_on {
+                    return err("unsupported", "changing files is off on this PC");
+                }
+                let out = self.out.clone();
+                tokio::task::spawn_blocking(move || out.send(fs_edit::run(m, &fs_edit::system_folders())));
                 None
             }
             ClientMsg::Unlock { secret } => {

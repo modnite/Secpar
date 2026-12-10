@@ -74,7 +74,7 @@ async fn main() {
     // Browsing
     loop {
         match notices.recv().await.expect("notice") {
-            Notice::Ready { browse, upload } => {
+            Notice::Ready { browse, upload, .. } => {
                 println!("ready: browse={browse} upload={upload}");
                 break;
             }

@@ -166,7 +166,7 @@ impl Panel {
             } else {
                 Vec::new()
             },
-            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_clip":true,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080"},"vdd":true,"displays":[],"encoders":[{"id":"nvenc","name":"NVIDIA NVENC","available":true},{"id":"ffmpeg-nvenc","name":"NVIDIA NVENC (FFmpeg)","available":true},{"id":"ffmpeg-amf","name":"AMD AMF","available":false,"reason":"Not available on this GPU"},{"id":"ffmpeg-qsv","name":"Intel Quick Sync","available":false,"reason":"Not available on this GPU"}],"pad":{"ok":true,"text":"Gamepad ready"}}),
+            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080"},"vdd":true,"displays":[],"encoders":[{"id":"nvenc","name":"NVIDIA NVENC","available":true},{"id":"ffmpeg-nvenc","name":"NVIDIA NVENC (FFmpeg)","available":true},{"id":"ffmpeg-amf","name":"AMD AMF","available":false,"reason":"Not available on this GPU"},{"id":"ffmpeg-qsv","name":"Intel Quick Sync","available":false,"reason":"Not available on this GPU"}],"pad":{"ok":true,"text":"Gamepad ready"}}),
             error: String::new(),
             busy: false,
             refreshing: false,
@@ -529,6 +529,9 @@ impl Panel {
             });
             design::group(ui, "Who can use it", |ui| {
                 self.setting_toggle(ui, &config, "allow_files", "Receive and browse files", "Allow paired devices to send files to this computer and to browse it.");
+                if config["allow_files"].as_bool() == Some(true) && config.get("allow_file_edits").is_some() {
+                    self.setting_toggle(ui, &config, "allow_file_edits", "Change files", "Your own devices can make folders, rename, move and delete files here. Friends never can.");
+                }
                 self.setting_toggle(ui, &config, "allow_clip", "Share clipboard", "Allow clipboard exchange with paired devices.");
                 self.setting_toggle(ui, &config, "previews", "Show desktop preview thumbnail", "Your other devices and your friends see a small still of this screen. Off keeps it private.");
 
@@ -758,6 +761,9 @@ impl Panel {
             });
             design::group(ui, "Who can use it", |ui| {
                 self.setting_toggle(ui,&config,"allow_files","Receive files","Allow paired devices to send files to this computer.");
+                if config["allow_files"].as_bool() == Some(true) && config.get("allow_file_edits").is_some() {
+                    self.setting_toggle(ui,&config,"allow_file_edits","Change files","Your own devices can make folders, rename, move and delete files here. Friends never can.");
+                }
                 self.setting_toggle(ui,&config,"allow_clip","Share clipboard","Allow clipboard exchange with paired devices.");
                 self.setting_toggle(ui,&config,"previews","Show desktop preview thumbnail","Your other devices and your friends see a small still of this screen. Off keeps it private.");
                 if let Some(ok @ false) = self.settings["pad"]["ok"].as_bool() {

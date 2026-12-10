@@ -72,7 +72,7 @@ Android has no push service here. Turning on Notify me of requests starts a fore
 
 A friend with the view permission may subscribe to thumbnails (`thumb.sub`, listed as `thumb` in `welcome.caps`). A session that holds only `view` and never starts a stream is a preview. Clients use one for the card of a friend set to connect at any time. The host does not tell its owner about a preview. It announces the friend when they start a stream. A preview gives way to a real connection, from the same friend or from another when all three seats are taken, and the host frees one seat.
 
-Browsing the host's disks (`fs.list`, `fs.get`) is never allowed for a friend. A friend with the `files` permission can send files to the host and receive files the host offers. The Files page of a friend's computer is therefore an upload page.
+Browsing or changing the host's disks (`fs.list`, `fs.get`, `fs.mkdir`, `fs.rename`, `fs.move`, `fs.delete`, `file.begin` with `dir`) is never allowed for a friend. A friend with the `files` permission can send files to the host and receive files the host offers. The Files page of a friend's computer is therefore an upload page.
 
 
 ## Friends page controls

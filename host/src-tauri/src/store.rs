@@ -29,6 +29,8 @@ pub struct Config {
     pub max_quality: String,
     pub encoder: crate::engine::encode::Settings,
     pub allow_files: bool,
+    /// Your own devices may make folders, rename, move and delete here (never friends).
+    pub allow_file_edits: bool,
     pub allow_clip: bool,
     /// Friends may connect (they still need your approval or an "any time" setting).
     pub friends: bool,
@@ -50,6 +52,7 @@ impl Default for Config {
             max_quality: "auto".into(),
             encoder: Default::default(),
             allow_files: true,
+            allow_file_edits: true,
             allow_clip: true,
             friends: true,
             anywhere: false,

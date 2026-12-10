@@ -68,7 +68,14 @@ pub enum ClientMsg {
     #[serde(rename = "clip")]
     Clip { mime: String, data: String },
     #[serde(rename = "file.begin")]
-    FileBegin { id: String, name: String, size: u64 },
+    FileBegin {
+        id: String,
+        name: String,
+        size: u64,
+        /// The host folder to put it in (cap `fsedit`). Absent: the received-files folder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dir: Option<String>,
+    },
     #[serde(rename = "file.end")]
     FileEnd { id: String, sha256: String },
     #[serde(rename = "file.accept")]
@@ -131,6 +138,18 @@ pub enum ClientMsg {
     /// Download a file or folder from the PC: answered with `file.offer`s.
     #[serde(rename = "fs.get")]
     FsGet { path: String, #[serde(default, skip_serializing_if = "Option::is_none")] batch: Option<u64> },
+    /// Make the folder `name` in `path` (cap `fsedit`). Answered with `fs.done` or an `error`.
+    #[serde(rename = "fs.mkdir")]
+    FsMkdir { path: String, name: String },
+    /// Give `path` the name `name` in the same folder (cap `fsedit`).
+    #[serde(rename = "fs.rename")]
+    FsRename { path: String, name: String },
+    /// Move every path into the folder `to` (cap `fsedit`).
+    #[serde(rename = "fs.move")]
+    FsMove { paths: Vec<String>, to: String },
+    /// Delete every path for good (cap `fsedit`). The client asks the person first.
+    #[serde(rename = "fs.delete")]
+    FsDelete { paths: Vec<String> },
 }
 
 /// The phone may send `null` for optional fields; treat it like an absent field.
@@ -204,6 +223,10 @@ impl ClientMsg {
             ClientMsg::FileCancel { .. } => "file.cancel",
             ClientMsg::FsList { .. } => "fs.list",
             ClientMsg::FsGet { .. } => "fs.get",
+            ClientMsg::FsMkdir { .. } => "fs.mkdir",
+            ClientMsg::FsRename { .. } => "fs.rename",
+            ClientMsg::FsMove { .. } => "fs.move",
+            ClientMsg::FsDelete { .. } => "fs.delete",
         }
     }
 }
@@ -313,6 +336,9 @@ pub enum ServerMsg {
     Lock { locked: bool },
     #[serde(rename = "fs.list")]
     FsList { path: String, entries: Vec<FsEntry> },
+    /// An `fs.mkdir`, `fs.rename`, `fs.move` or `fs.delete` worked; `path` is the folder to list again.
+    #[serde(rename = "fs.done")]
+    FsDone { of: String, path: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -473,7 +499,8 @@ mod tests {
             ClientMsg::FileBegin {
                 id: "u".into(),
                 name: "photo.jpg".into(),
-                size: 123456
+                size: 123456,
+                dir: None
             }
         );
         assert_eq!(

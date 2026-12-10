@@ -135,6 +135,27 @@ Against hosts without `fsbatch`, after cancel-all the client rejects later offer
 reconnecting before another download, because those hosts cannot distinguish old folder children
 from a new request. Optional fields preserve Android and older-client compatibility.
 
+Hosts with `fsedit` let the owner's own devices change files. Friends never can, and a host
+leaves `fsedit` out while file transfer or "Change files" is off in its Hosting settings.
+
+```
+→ {"t":"fs.mkdir","path":"C:\\Users\\Ada\\Documents","name":"Receipts"}
+→ {"t":"fs.rename","path":"C:\\Users\\Ada\\Documents\\a.txt","name":"b.txt"}
+→ {"t":"fs.move","paths":["C:\\Users\\Ada\\Documents\\b.txt"],"to":"D:\\Backup"}
+→ {"t":"fs.delete","paths":["C:\\Users\\Ada\\Documents\\Old"]}
+← {"t":"fs.done","of":"fs.mkdir","path":"C:\\Users\\Ada\\Documents"}
+→ {"t":"file.begin","id":"<uuid>","name":"photo.jpg","size":123456,"dir":"C:\\Users\\Ada\\Pictures"}
+```
+
+- `fs.done` names the folder to list again. A refusal is an `error` whose `of` is the request,
+  with `code` one of `protected`, `bad_name`, `exists`, `missing`, `into_itself`, `denied`,
+  `unsupported` (switched off) or `forbidden` (a friend).
+- Delete is permanent; clients confirm first. Moves across drives copy, then remove.
+- No edit reaches a drive or filesystem root, a relative path, a path with `..`, or the system
+  folders (`%WINDIR%`, Program Files, ProgramData; `/etc`, `/usr`, `/var` and the like).
+- `dir` on `file.begin` lands the upload in that folder under the same rules; without it the
+  upload goes to the received-files folder as before.
+
 
 **Binary chunk layout:** `[0x01][16-byte uuid][8-byte offset, big-endian][data ≤ 256 KiB]`.
 
