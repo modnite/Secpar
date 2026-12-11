@@ -276,18 +276,28 @@ impl Panel {
         if inline {
             // Settings, This computer: what it is and whether it hosts, as rows.
             ui.spacing_mut().item_spacing.y = 8.;
-            design::group(ui, "This computer", |ui| {
-                let name = self.state.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "This computer".into());
-                design::row(ui, "Name", |ui| { ui.label(egui::RichText::new(name).color(design::MUTED)); });
-                let status = match &self.state {
-                    Some(state) if state.locked => "Locked",
-                    Some(_) => "Hosting",
-                    None if cfg!(windows) => "Hosting service unavailable",
-                    None => "Not hosting",
-                };
-                design::row(ui, "Status", |ui| { ui.label(egui::RichText::new(status).color(design::MUTED)); });
-                design::row(ui, "Hosting account", |ui| {
-                    if ui.add(egui::Button::new("Manage").min_size(egui::vec2(96., design::CONTROL))).clicked() { self.account_open = true; }
+            // This computer as a card: its name large, ringed in mint while it hosts. Whether it
+            // hosts is the header badge's job, so only a problem is spelled out here.
+            let name = self.state.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "This computer".into());
+            let problem = match &self.state {
+                Some(state) if state.locked => Some("Locked until you sign in on this PC"),
+                Some(_) => None,
+                None if cfg!(windows) => Some("Hosting service unavailable"),
+                None => Some("Not hosting"),
+            };
+            let frame = design::surface().inner_margin(egui::Margin { left: 18, right: 14, top: 14, bottom: 14 });
+            let frame = if problem.is_none() { frame.stroke(egui::Stroke::new(2_f32, design::ACCENT)) } else { frame };
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        ui.add(egui::Label::new(egui::RichText::new(&name).font(design::display(28.))).truncate());
+                        ui.label(egui::RichText::new(problem.unwrap_or("Ready for you and your friends")).size(12.).color(if problem.is_some() { design::WARN } else { design::MUTED }));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(design::pill("Manage account", false).min_size(egui::vec2(0., design::CONTROL))).clicked() { self.account_open = true; }
+                    });
                 });
             });
         } else {

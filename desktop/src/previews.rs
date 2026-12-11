@@ -42,6 +42,19 @@ pub struct Wanted {
 }
 
 type Pending = Arc<Mutex<HashMap<String, Option<ColorImage>>>>;
+/// Recent control round trips per computer, oldest first. `None` is a probe that got no answer.
+pub type Pings = Arc<Mutex<HashMap<String, std::collections::VecDeque<Option<u16>>>>>;
+/// How many round trips are kept: the bars on the Computers page.
+pub const PING_HISTORY: usize = 16;
+/// Time between probes.
+const PING_EVERY: Duration = Duration::from_secs(2);
+fn note_ping(pings: &Pings, id: &str, sample: Option<u16>) {
+    if let Ok(mut all) = pings.lock() {
+        let list = all.entry(id.to_string()).or_default();
+        list.push_back(sample);
+        while list.len() > PING_HISTORY { list.pop_front(); }
+    }
+}
 
 /// Open connections that can change hands. A preview keeps an authenticated connection to a
 /// computer; the Files page asks for it instead of connecting a second time. The connection comes
@@ -93,23 +106,25 @@ pub fn handoffs() -> &'static Handoffs<Connected> {
 pub struct Previews {
     wanted: Option<watch::Sender<Wanted>>,
     pending: Pending,
+    pings: Pings,
 }
 impl Previews {
     pub fn new(ctx: egui::Context) -> Self {
         let (wanted, rx) = watch::channel(Wanted::default());
         let pending = Pending::default();
-        let shared = pending.clone();
+        let pings = Pings::default();
+        let (shared, shared_pings) = (pending.clone(), pings.clone());
         std::thread::spawn(move || {
             if let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                runtime.block_on(manage(rx, shared, ctx));
+                runtime.block_on(manage(rx, shared, shared_pings, ctx));
             }
         });
-        Self { wanted: Some(wanted), pending }
+        Self { wanted: Some(wanted), pending, pings }
     }
     /// No worker. Used by the screenshot review.
     #[cfg(feature = "ui-review")]
     pub fn inert() -> Self {
-        Self { wanted: None, pending: Pending::default() }
+        Self { wanted: None, pending: Pending::default(), pings: Pings::default() }
     }
     pub fn set(&self, wanted: Wanted) {
         if let Some(tx) = &self.wanted {
@@ -121,6 +136,14 @@ impl Previews {
                 changed
             });
         }
+    }
+    /// Recent round trips to `id`, oldest first; empty when it is not being watched.
+    pub fn pings(&self, id: &str) -> Vec<Option<u16>> {
+        self.pings.lock().ok().and_then(|p| p.get(id).map(|l| l.iter().copied().collect())).unwrap_or_default()
+    }
+    #[cfg(feature = "ui-review")]
+    pub fn set_pings(&self, id: &str, samples: &[Option<u16>]) {
+        if let Ok(mut p) = self.pings.lock() { p.insert(id.into(), samples.iter().copied().collect()); }
     }
     /// Newest frame per computer since the last call. `None` means the preview is gone.
     pub fn take(&self) -> Vec<(String, Option<ColorImage>)> {
@@ -236,7 +259,7 @@ fn publish(pending: &Pending, ctx: &egui::Context, id: &str, image: Option<Color
     ctx.request_repaint();
 }
 
-async fn manage(mut wanted: watch::Receiver<Wanted>, pending: Pending, ctx: egui::Context) {
+async fn manage(mut wanted: watch::Receiver<Wanted>, pending: Pending, pings: Pings, ctx: egui::Context) {
     let mut tasks: HashMap<String, Task> = HashMap::new();
     let mut retry: HashMap<String, Instant> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -259,6 +282,7 @@ async fn manage(mut wanted: watch::Receiver<Wanted>, pending: Pending, ctx: egui
             };
             retry.insert(key.clone(), Instant::now() + wait);
             publish(&pending, &ctx, &task.id, None);
+            if let Ok(mut p) = pings.lock() { p.remove(&task.id); }
             false
         });
         retry.retain(|key, _| want.targets.iter().any(|t| t.key == *key));
@@ -280,7 +304,7 @@ async fn manage(mut wanted: watch::Receiver<Wanted>, pending: Pending, ctx: egui
             let Some(target) = want.targets.iter().find(|t| t.key == key).cloned() else { continue };
             let (stop, live, unsupported, handed) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
             let id = target.id.clone();
-            let handle = tokio::spawn(watch_one(target, stop.clone(), live.clone(), unsupported.clone(), handed.clone(), pending.clone(), ctx.clone()));
+            let handle = tokio::spawn(watch_one(target, stop.clone(), live.clone(), unsupported.clone(), handed.clone(), pending.clone(), pings.clone(), ctx.clone()));
             tasks.insert(key, Task { id, handle, stop, live, unsupported, handed, stopping: false });
         }
     }
@@ -291,7 +315,8 @@ async fn manage(mut wanted: watch::Receiver<Wanted>, pending: Pending, ctx: egui
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
-async fn watch_one(target: Target, stop: Arc<Notify>, live: Arc<AtomicBool>, unsupported: Arc<AtomicBool>, handed: Arc<AtomicBool>, pending: Pending, ctx: egui::Context) {
+#[allow(clippy::too_many_arguments)]
+async fn watch_one(target: Target, stop: Arc<Notify>, live: Arc<AtomicBool>, unsupported: Arc<AtomicBool>, handed: Arc<AtomicBool>, pending: Pending, pings: Pings, ctx: egui::Context) {
     let Some(saved) = vault::load(&target.key)
         .ok()
         .flatten()
@@ -317,8 +342,17 @@ async fn watch_one(target: Target, stop: Arc<Notify>, live: Arc<AtomicBool>, uns
         return;
     }
     let mut offer = handoffs().offer(&target.key);
+    // A control ping every two seconds: the host answers pong, and the round trip feeds the bars.
+    let mut probe = tokio::time::interval(PING_EVERY);
+    probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut sent: Option<Instant> = None;
     let request = loop {
         tokio::select! {
+            _ = probe.tick() => {
+                if sent.take().is_some() { note_ping(&pings, &target.id, None); ctx.request_repaint(); }
+                if control::send(&mut conn.socket, json!({"t":"ping"})).await.is_err() { return; }
+                sent = Some(Instant::now());
+            }
             request = offer.requests.recv() => break request,
             _ = stop.notified() => {
                 let off = control::send(&mut conn.socket, json!({"t":"thumb.sub","on":false}));
@@ -334,13 +368,28 @@ async fn watch_one(target: Target, stop: Arc<Notify>, live: Arc<AtomicBool>, uns
                         }
                     }
                 }
-                Ok(Incoming::Text(_)) => {}
+                Ok(Incoming::Text(message)) => {
+                    if message.get("t").and_then(|t| t.as_str()) == Some("pong") {
+                        if let Some(at) = sent.take() {
+                            note_ping(&pings, &target.id, Some(at.elapsed().as_millis().min(u16::MAX as u128) as u16));
+                            ctx.request_repaint();
+                        }
+                    }
+                }
                 Err(_) => return,
             },
         }
     };
     // The Files page wants this connection: stop the thumbnails, then give it over.
     drop(offer);
+    // A pong still on its way would land in the Files page's reader; wait it out briefly.
+    if sent.is_some() {
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            while let Ok(message) = control::next_incoming(&mut conn.socket).await {
+                if matches!(&message, Incoming::Text(m) if m.get("t").and_then(|t| t.as_str()) == Some("pong")) { break; }
+            }
+        }).await;
+    }
     if let Some(reply) = request {
         if control::send(&mut conn.socket, json!({"t":"thumb.sub","on":false})).await.is_ok() {
             handed.store(true, Ordering::Release);
@@ -420,7 +469,7 @@ mod tests {
     }
     #[test]
     fn newest_frame_wins_in_the_pending_slot() {
-        let previews = Previews { wanted: None, pending: Pending::default() };
+        let previews = Previews { wanted: None, pending: Pending::default(), pings: Pings::default() };
         let ctx = egui::Context::default();
         publish(&previews.pending, &ctx, "a", Some(ColorImage::example()));
         publish(&previews.pending, &ctx, "a", None);

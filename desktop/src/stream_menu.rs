@@ -104,17 +104,35 @@ impl App {
                 .anchor(Align2::CENTER_TOP,egui::vec2(0.,12.)).show(ctx,|ui|{
                     egui::Frame::new().fill(Color32::from_rgba_unmultiplied(11,14,19,240)).stroke(Stroke::new(1.,Color32::from_rgb(49,59,73)))
                         .corner_radius(STRIP_HEIGHT as u8/2+2).inner_margin(egui::Margin::symmetric(14,2)).show(ui,|ui|{
+                        let decoder=self.client.active_decoder.as_ref().map(|d| {
+                            let d = if self.full_colour {format!("{d} · 4:4:4")} else {d.clone()};
+                            format!("{:.0} decoded · {:.0} drawn fps · {d}", self.frame_rates.3, self.frame_rates.4)
+                        });
                         let text=if waiting.is_some() {
                             "This computer's Secpar can't resize a live stream yet. Update it there, then pick the resolution again.".to_string()
                         } else {
-                            strip_text(self.dimensions,self.stream_fps,&self.status,self.stream_stats,self.client.active_decoder.as_ref().map(|d| {
-                                let d = if self.full_colour {format!("{d} · 4:4:4")} else {d.clone()};
-                                format!("{:.0} decoded · {:.0} drawn fps · {d}", self.frame_rates.3, self.frame_rates.4)
-                            }).as_deref())
+                            strip_text(self.dimensions,self.stream_fps,&self.status,self.stream_stats,decoder.as_deref())
                         };
-                        let galley=ui.painter().layout_no_wrap(text.clone(),FontId::proportional(13.),TEXT);
-                        ui.allocate_ui_with_layout(Vec2::new(galley.size().x.min(inner-40.),STRIP_HEIGHT),egui::Layout::centered_and_justified(egui::Direction::LeftToRight),|ui|{
-                            ui.add(egui::Label::new(egui::RichText::new(text).size(13.).color(TEXT)).truncate());
+                        // The ping bars lead: the last sixteen round trips, the latest large in mint.
+                        let ping=self.rtt_history.iter().rev().flatten().next().copied().filter(|_|waiting.is_none());
+                        let text=match (ping,self.stream_stats) {
+                            (Some(_),Some((_,mbps,received)))=>strip_text(self.dimensions,self.stream_fps,&self.status,Some((None,mbps,received)),decoder.as_deref()),
+                            _=>text,
+                        };
+                        ui.horizontal(|ui|{
+                            ui.spacing_mut().item_spacing.x=8.;
+                            let mut room=inner-40.;
+                            if let Some(ms)=ping {
+                                let samples:Vec<Option<u16>>=self.rtt_history.iter().copied().collect();
+                                let (bars,_)=ui.allocate_exact_size(Vec2::new(16.*6.-2.,18.),Sense::hover());
+                                design::ping_bars(ui.painter(),bars,&samples,crate::previews::PING_HISTORY);
+                                let big=ui.label(egui::RichText::new(format!("{ms} ms")).font(design::display(15.)).color(design::ACCENT));
+                                room-=bars.width()+big.rect.width()+16.;
+                            }
+                            let galley=ui.painter().layout_no_wrap(text.clone(),FontId::proportional(12.5),MUTED);
+                            ui.allocate_ui_with_layout(Vec2::new(galley.size().x.min(room.max(40.)),STRIP_HEIGHT),egui::Layout::centered_and_justified(egui::Direction::LeftToRight),|ui|{
+                                ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(if ping.is_some(){MUTED}else{TEXT})).truncate());
+                            });
                         });
                     });
                 }).response.rect;

@@ -244,14 +244,14 @@ enum Footer { Connected, Paired }
 /// Settings sections, in order. Hosting only where this app can host.
 fn settings_sections() -> &'static [(icons::Icon, &'static str)] {
     if cfg!(any(windows, target_os = "linux")) {
-        &[(icons::Icon::Display, "Client"), (icons::Icon::Decoder, "Host"), (icons::Icon::Users, "General")]
+        &[(icons::Icon::Display, "Client"), (icons::Icon::Host, "Host"), (icons::Icon::Users, "General")]
     } else {
         &[(icons::Icon::Display, "Client"), (icons::Icon::Users, "General")]
     }
 }
 const SECTION_HOST: usize = 1;
 fn section_index(name: &str) -> usize { settings_sections().iter().position(|(_, n)| *n == name).unwrap_or(0) }
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 enum Page {
     Computers,
     Friends,
@@ -338,6 +338,8 @@ struct App {
     frame_rates: (Instant, u64, u32, f32, f32),
 
     stream_stats: Option<(Option<u16>,f32,f32)>,
+    /// The stream's recent round trips, oldest first: the ping bars in the stats strip.
+    rtt_history: std::collections::VecDeque<Option<u16>>,
     options: Options,
     displays: Vec<(String, String)>,
     display: String,
@@ -493,6 +495,7 @@ impl App {
             frame_rates: (Instant::now(), 0, 0, 0., 0.),
 
             stream_stats: None,
+            rtt_history: Default::default(),
             options,
             displays: vec![],
             full_colour: false,
@@ -531,7 +534,7 @@ impl App {
             let image=egui::ColorImage::new([640,360],vec![Color32::from_rgb(37,48,56);640*360]);
             app.texture=Some(ctx.load_texture("Stream sample",image,TextureOptions::LINEAR));
             app.dimensions=[1280,720];app.stream_fps=60;app.status="Direct".into();
-            app.client.active_decoder=Some("H.264 · software".into());app.stream_stats=Some((Some(2),18.4,60.));
+            app.client.active_decoder=Some("H.264 · software".into());app.stream_stats=Some((Some(6),18.4,60.));app.rtt_history=[6,7,6,8,7,6,31,7,8,7,6,7,8,7,6,6].map(Some).into_iter().collect();
             app.displays=vec![("1".into(),"Display 1".into()),("2".into(),"Display 2".into())];app.display="1".into();
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("bars")) {
                 if let Some(handle)=&app.gpu {gpu::submit(handle,picture::Picture::bars(1280,720));app.gpu_live=true;}
@@ -706,7 +709,7 @@ impl App {
         let clipboard=self.client.clipboard && guest.as_ref().is_none_or(|g|g.allows("clipboard"));
         self.clipboard=clipboard.then(secpar_clipboard::Bridge::start);
         self.notice=None;self.connection_error=None;self.pad_unsupported=false;
-        self.stream_stats=None;
+        self.stream_stats=None;self.rtt_history.clear();
         let options = Options {
             audio: self.client.audio && guest.as_ref().is_none_or(|g|g.allows("audio")),
             chroma444: self.client.full_colour,
@@ -1060,7 +1063,13 @@ impl App {
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(width as f32 / 2. / scale, height as f32 / 2. / scale)));
                     }
                 },
-                Event::Stats{rtt_ms,mbps,received_fps}=>self.stream_stats=Some((rtt_ms,mbps,received_fps)),
+                Event::Stats{rtt_ms,mbps,received_fps}=>{
+                    self.stream_stats=Some((rtt_ms,mbps,received_fps));
+                    if rtt_ms.is_some() {
+                        self.rtt_history.push_back(rtt_ms);
+                        while self.rtt_history.len()>previews::PING_HISTORY {self.rtt_history.pop_front();}
+                    }
+                }
                 Event::Displays(v) => {
                     self.display = v["current"].as_str().unwrap_or("").into();
                     self.displays = v["list"]
@@ -1555,16 +1564,15 @@ impl App {
                             // The main sections as pills beside the wordmark.
                             ui.add_space(12.);
                             // Friends only means something with an account.
-                            let pages: &[(Page, &str)] = if self.account.user.is_some() {
-                                &[(Page::Computers, "Computers"), (Page::Friends, "Friends"), (Page::Settings, "Settings")]
-                            } else { &[(Page::Computers, "Computers"), (Page::Settings, "Settings")] };
+                            let pages: &[(Page, icons::Icon, &str)] = if self.account.user.is_some() {
+                                &[(Page::Computers, icons::Icon::Display, "Computers"), (Page::Friends, icons::Icon::Users, "Friends"), (Page::Files, icons::Icon::Folder, "Files"), (Page::Settings, icons::Icon::Settings, "Settings")]
+                            } else { &[(Page::Computers, icons::Icon::Display, "Computers"), (Page::Files, icons::Icon::Folder, "Files"), (Page::Settings, icons::Icon::Settings, "Settings")] };
                             if self.page == Page::Friends && self.account.user.is_none() { self.page = Page::Computers; }
-                            let chosen = pages.iter().position(|(page, _)| *page == self.page
-                                || *page == Page::Settings && matches!(self.page, Page::Hosting | Page::ClientSettings)
-                                || *page == Page::Computers && self.page == Page::Files).unwrap_or(0);
-                            let labels: Vec<&str> = pages.iter().map(|(_, label)| *label).collect();
-                            if let Some(picked) = design::tabs(ui, &labels, chosen) {
-                                self.page = match picked { 0 => Page::Computers, 1 if pages.len() == 3 => Page::Friends, _ => Page::Settings };
+                            let chosen = pages.iter().position(|(page, _, _)| *page == self.page
+                                || *page == Page::Settings && matches!(self.page, Page::Hosting | Page::ClientSettings)).unwrap_or(0);
+                            let items: Vec<(icons::Icon, &str)> = pages.iter().map(|(_, icon, label)| (*icon, *label)).collect();
+                            if let Some(picked) = design::tabs(ui, &items, chosen) {
+                                self.page = pages[picked].0;
                             }
                         }
                         if self.command.is_none() {
@@ -1640,7 +1648,7 @@ impl App {
         if self.command.is_none() {
             egui::TopBottomPanel::top("brand-line")
                 .show_separator_line(false)
-                .exact_height(2.)
+                .exact_height(3.)
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| design::brand_line(ui));
         }
