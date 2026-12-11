@@ -8,6 +8,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import kotlin.math.roundToInt
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -20,6 +22,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.pcremote.R
 import kotlinx.coroutines.launch
 import com.pcremote.home.RemoteWake
@@ -40,6 +43,8 @@ object SettingsOptions {
     val resolutionLabels: List<String> = STREAM_SIZES.map { (w, h) -> sizeLabel(w, h) }
     val frameRateLabels: List<String> = SettingsModel.FRAME_RATES.map { "$it fps" }
     val bitrateLabels: List<String> = SettingsModel.BITRATES_MBPS.map { "$it Mbps" }
+    /** Short pill labels, as on the desktop. */
+    val resolutionPills: List<String> = STREAM_SIZES.map { (w, h) -> if (w == 0) "Native" else if (h >= 2160) "4K" else "${h}p" }
 }
 
 /**
@@ -66,52 +71,32 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     val c = LocalMidnight.current
 
     Column(modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, top = 8.dp)) {
-        SegmentedControl(listOf("Streaming", "Controls", "Computers", "About"), section) { section = it }
+        // Client is how this phone streams, Controls is touch and pads, General is the app itself.
+        SegmentedControl(listOf("Client", "Controls", "General"), section.coerceIn(0, 2)) { section = it }
         Spacer(Modifier.height(10.dp))
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            when (section) {
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            when (section.coerceIn(0, 2)) {
                 0 -> {
-                    Group(R.string.pcr_set_video) {
-                        DropdownRow(stringResource(R.string.pcr_resolution), sizeLabel(resolution.first, resolution.second), SettingsOptions.resolutionLabels) { i ->
-                            resolution = SettingsOptions.resolutions[i]; model.resolution = resolution
+                    GroupText("Stream") {
+                        // Smallest first, Native last, as on the desktop.
+                        val sizes = SettingsOptions.resolutions.reversed()
+                        PillsRow(stringResource(R.string.pcr_resolution), SettingsOptions.resolutionPills.reversed(),
+                            sizes.indexOf(resolution)) { i ->
+                            resolution = sizes[i]; model.resolution = resolution
                         }
-                        DropdownRow(stringResource(R.string.pcr_frame_rate), "$fps fps", SettingsOptions.frameRateLabels) { i ->
+                        PillsRow(stringResource(R.string.pcr_frame_rate), SettingsModel.FRAME_RATES.map { "$it" },
+                            SettingsModel.FRAME_RATES.indexOf(fps)) { i ->
                             fps = SettingsModel.FRAME_RATES[i]; model.frameRate = fps
                         }
-                        DropdownRow(stringResource(R.string.pcr_bitrate_limit), "$bitrate Mbps", SettingsOptions.bitrateLabels) { i ->
-                            bitrate = SettingsModel.BITRATES_MBPS[i]; model.bitrateMbps = bitrate
-                        }
+                        // A stepped slider with the value in mint, as on the desktop.
+                        BitrateRow(stringResource(R.string.pcr_bitrate_limit), bitrate) { bitrate = it; model.bitrateMbps = it }
                         SwitchRow("Full colour (4:4:4)", fullColour) { fullColour = it; model.fullColour = it }
                     }
                     GroupText("Sound and clipboard") {
                         SwitchRow("Play sound here", audio) { audio = it; model.playHostAudio = it }
                         SwitchRow("Share clipboard", clipboard) { clipboard = it; model.shareClipboard = it }
                     }
-                }
-                1 -> {
-                    Group(R.string.pcr_set_controls) {
-                        SwitchRow(stringResource(R.string.pcr_haptics), haptics) { haptics = it; model.haptics = it }
-                        SwitchRow(stringResource(R.string.pcr_natural_scroll), natural) { natural = it; model.naturalScroll = it }
-                        SliderRow(R.string.pcr_pointer_speed, pointer, 0.5f..3f) { pointer = it; model.pointerSpeed = it }
-                        SliderRow(R.string.pcr_gyro_sensitivity, gyro, 0.25f..3f) { gyro = it; model.gyroSensitivity = it }
-                    }
-                    GroupText("Controllers") {
-                        DropdownRow("Appears as", PadKinds.label(padKind), PadKinds.ALL.map { it.second }) { i ->
-                            padKind = PadKinds.ALL[i].first; model.padKind = padKind
-                        }
-                    }
-                    Group(R.string.pcr_set_appearance) {
-                        val themes = listOf(ThemeChoice.SYSTEM to R.string.pcr_theme_system, ThemeChoice.DARK to R.string.pcr_theme_dark,
-                            ThemeChoice.LIGHT to R.string.pcr_theme_light)
-                        Spacer(Modifier.height(4.dp))
-                        SegmentedControl(themes.map { stringResource(it.second) }, themes.indexOfFirst { it.first == theme }.coerceAtLeast(0)) { i ->
-                            theme = themes[i].first; model.theme = theme; onThemeChanged()
-                        }
-                        Spacer(Modifier.height(6.dp))
-                    }
-                }
-                2 -> {
                     GroupText("Paired on this phone") {
                         if (computers.isEmpty()) {
                             Text("No computers paired on this phone.",
@@ -124,9 +109,29 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                     WakeGroup()
                     UnlockGroup()
                 }
+                1 -> {
+                    Group(R.string.pcr_set_controls) {
+                        SwitchRow(stringResource(R.string.pcr_haptics), haptics) { haptics = it; model.haptics = it }
+                        SwitchRow(stringResource(R.string.pcr_natural_scroll), natural) { natural = it; model.naturalScroll = it }
+                        SliderRow(R.string.pcr_pointer_speed, pointer, 0.5f..3f) { pointer = it; model.pointerSpeed = it }
+                        SliderRow(R.string.pcr_gyro_sensitivity, gyro, 0.25f..3f) { gyro = it; model.gyroSensitivity = it }
+                    }
+                    GroupText("Controllers") {
+                        PillsRow("Appears as", PadKinds.ALL.map { it.second }, PadKinds.ALL.indexOfFirst { it.first == padKind }) { i ->
+                            padKind = PadKinds.ALL[i].first; model.padKind = padKind
+                        }
+                    }
+                }
                 else -> {
+                    Group(R.string.pcr_set_appearance) {
+                        val themes = listOf(ThemeChoice.SYSTEM to R.string.pcr_theme_system, ThemeChoice.DARK to R.string.pcr_theme_dark,
+                            ThemeChoice.LIGHT to R.string.pcr_theme_light)
+                        PillsRow(null, themes.map { stringResource(it.second) }, themes.indexOfFirst { it.first == theme }.coerceAtLeast(0)) { i ->
+                            theme = themes[i].first; model.theme = theme; onThemeChanged()
+                        }
+                    }
                     Group(R.string.pcr_set_about) {
-                        SettingRow("Version") { Text(com.pcremote.BuildConfig.VERSION_NAME, color = c.textDim, style = MaterialTheme.typography.bodyMedium) }
+                        SettingRow("Version") { Text(com.pcremote.BuildConfig.VERSION_NAME, color = c.accent, style = com.pcremote.ui.theme.displayStyle(15)) }
                         SettingRow("Updates") { GhostButton("Check for updates", updates, compact = true) }
                         SettingRow("Logs") {
                             val scope = rememberCoroutineScope()
@@ -146,6 +151,52 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                 }
             }
         }
+    }
+}
+
+/** A label over one row of pills on a dark 3 dp track; the chosen one mint in Inter Bold, as on the desktop. */
+@Composable
+private fun PillsRow(label: String?, options: List<String>, chosen: Int, onPick: (Int) -> Unit) {
+    val c = LocalMidnight.current
+    val h = rememberHaptics()
+    Column(Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        label?.let { Text(it, color = c.text, style = MaterialTheme.typography.bodyMedium) }
+        // Scrolls sideways on a narrow phone rather than wrapping onto a second row. The track is drawn
+        // outside the scroll so it keeps its round ends; inside it, 480p to Native fit a 411 dp phone.
+        Row(Modifier.clip(MidnightShapes.pill).background(c.bg).horizontalScroll(rememberScrollState()).padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            options.forEachIndexed { i, text ->
+                val on = i == chosen
+                Box(Modifier.height(34.dp).clip(MidnightShapes.pill).background(if (on) c.accent else androidx.compose.ui.graphics.Color.Transparent)
+                    .clickable(role = androidx.compose.ui.semantics.Role.RadioButton) { h.tick(); onPick(i) }
+                    .padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+                    Text(text, color = if (on) c.onAccent else c.text, maxLines = 1,
+                        style = if (on) com.pcremote.ui.theme.chosenStyle(13) else MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp))
+                }
+            }
+        }
+    }
+}
+
+/** Bitrate as a slider over the offered steps, the value in mint at the right. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BitrateRow(label: String, mbps: Int, onChange: (Int) -> Unit) {
+    val c = LocalMidnight.current
+    val steps = SettingsModel.BITRATES_MBPS
+    val at = steps.indexOf(mbps).coerceAtLeast(0)
+    val source = remember { MutableInteractionSource() }
+    Column(Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, color = c.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            Text("$mbps Mb/s", color = c.accent, style = com.pcremote.ui.theme.displayStyle(15))
+        }
+        val colors = SliderDefaults.colors(thumbColor = c.accent, activeTrackColor = c.accent, inactiveTrackColor = c.surfaceHigh,
+            activeTickColor = androidx.compose.ui.graphics.Color.Transparent, inactiveTickColor = androidx.compose.ui.graphics.Color.Transparent)
+        Slider(at.toFloat(), { v -> val i = v.roundToInt().coerceIn(0, steps.lastIndex); if (steps[i] != mbps) onChange(steps[i]) },
+            valueRange = 0f..steps.lastIndex.toFloat(), steps = (steps.size - 2).coerceAtLeast(0), interactionSource = source, colors = colors,
+            thumb = { SliderDefaults.Thumb(source, colors = colors, thumbSize = DpSize(16.dp, 16.dp)) },
+            track = { state -> SliderDefaults.Track(state, Modifier.height(4.dp), colors = colors, drawStopIndicator = null, thumbTrackGapSize = 0.dp) })
     }
 }
 
@@ -221,8 +272,8 @@ private fun Group(title: Int, content: @Composable ColumnScope.() -> Unit) = Gro
 private fun GroupText(title: String, content: @Composable ColumnScope.() -> Unit) {
     val c = LocalMidnight.current
     Column(Modifier.fillMaxWidth().clip(MidnightShapes.card).background(c.surface)
-        .border(1.dp, c.border, MidnightShapes.card).padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 4.dp)) {
-        Text(title, color = c.textDim, style = MaterialTheme.typography.bodySmall)
+        .padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 6.dp)) {
+        Text(title, color = c.text, style = com.pcremote.ui.theme.displayStyle(15))
         content()
     }
 }

@@ -18,9 +18,9 @@ class TokensTest {
     @Test fun `light palette derived from same tokens also meets AA`() = check(Midnight.light)
 
     @Test fun `dark text and secondary stroke match the desktop`() {
-        assertEquals(0xFFE6EAF2, Midnight.dark.text)
-        assertEquals(0xFF98A2B8, Midnight.dark.textDim)
-        assertEquals(0xFF374252, Midnight.dark.controlBorder)
+        assertEquals(0xFFEAF0F7, Midnight.dark.text)
+        assertEquals(0xFF8D98AD, Midnight.dark.textDim)
+        assertEquals(0xFF2A3340, Midnight.dark.controlBorder)
     }
 
     @Test fun `contrast of black on white is 21`() {

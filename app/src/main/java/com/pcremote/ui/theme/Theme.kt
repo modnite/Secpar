@@ -30,8 +30,8 @@ val LocalMidnight = staticCompositionLocalOf { Midnight.dark.toColors(true) }
 
 object MidnightShapes {
     /** Cards and settings groups. */
-    val card = RoundedCornerShape(10.dp)
-    val control = RoundedCornerShape(6.dp)
+    val card = RoundedCornerShape(16.dp)
+    val control = RoundedCornerShape(50)
     val small = RoundedCornerShape(6.dp)
     /** Buttons, segmented controls and the status chip: as on the desktop. */
     val pill = RoundedCornerShape(50)
@@ -61,15 +61,26 @@ object TypeScale {
     const val SMALL_LINE = 16
 }
 
-private val sans = androidx.compose.ui.text.font.FontFamily.SansSerif
+/** Body text: Inter, as in the mocks and on the desktop. Sans only (owner, 2026-12-11). */
+val Sans = androidx.compose.ui.text.font.FontFamily(
+    androidx.compose.ui.text.font.Font(com.pcremote.R.font.inter_medium, FontWeight.Medium),
+    androidx.compose.ui.text.font.Font(com.pcremote.R.font.inter_bold, FontWeight.Bold))
+private val sans = Sans
+/** What is chosen, as in the mocks: Inter Bold. */
+fun chosenStyle(size: Int) = TextStyle(fontFamily = Sans, fontWeight = FontWeight.Bold, fontSize = size.sp, lineHeight = (size * 1.3f).sp)
+/** The display face: Space Grotesk Bold, for names, headings and big numbers (as on the desktop). */
+val Display = androidx.compose.ui.text.font.FontFamily(
+    androidx.compose.ui.text.font.Font(com.pcremote.R.font.space_grotesk_bold, FontWeight.Bold))
+fun displayStyle(size: Int) = TextStyle(fontFamily = Display, fontWeight = FontWeight.Bold, fontSize = size.sp,
+    lineHeight = (size * 1.15f).sp, letterSpacing = (-0.02f * size).sp)
 private fun style(size: Int, line: Int, weight: FontWeight) = TextStyle(
     fontFamily = sans, fontWeight = weight, fontSize = size.sp, lineHeight = line.sp, letterSpacing = 0.sp,
 )
 
 private val type = Typography().run {
     val body = style(TypeScale.BODY, TypeScale.BODY_LINE, FontWeight.Normal)
-    val heading = style(TypeScale.HEADING, TypeScale.HEADING_LINE, FontWeight.SemiBold)
-    val title = style(TypeScale.TITLE, TypeScale.BODY_LINE, FontWeight.SemiBold)
+    val heading = style(TypeScale.HEADING, TypeScale.HEADING_LINE, FontWeight.Bold).copy(fontFamily = Display)
+    val title = style(TypeScale.TITLE, TypeScale.BODY_LINE, FontWeight.Bold).copy(fontFamily = Display)
     val small = style(TypeScale.SMALL, TypeScale.SMALL_LINE, FontWeight.Normal)
     copy(
         headlineLarge = heading, headlineMedium = heading, headlineSmall = heading,
@@ -81,7 +92,7 @@ private val type = Typography().run {
 }
 
 /** Big tabular numbers for latency, PIN, timers. */
-val NumberStyle = TextStyle(fontSize = 44.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-1).sp,
+val NumberStyle = TextStyle(fontFamily = Display, fontSize = 44.sp, fontWeight = FontWeight.Bold, letterSpacing = (-1).sp,
     fontFeatureSettings = "tnum")
 
 @Composable

@@ -19,6 +19,7 @@ object StreamMenuModel {
     const val DISCONNECT_HINT = "Ctrl+Alt+Q"
     const val AUDIO_OFF = "Host audio is off in settings"
     const val SHOW_STATS_BAR = "Show stats bar"
+    const val VIDEO_HEADING = "Video"
     const val AUDIO_HEADING = "Audio"
     const val AUDIO_COPY_DETAILS = "Copy details"
     const val AUDIO_REOPEN = "Reopen output"

@@ -244,14 +244,14 @@ enum Footer { Connected, Paired }
 /// Settings sections, in order. Hosting only where this app can host.
 fn settings_sections() -> &'static [(icons::Icon, &'static str)] {
     if cfg!(any(windows, target_os = "linux")) {
-        &[(icons::Icon::Display, "Stream"), (icons::Icon::Decoder, "Hosting"), (icons::Icon::Users, "General")]
+        &[(icons::Icon::Display, "Client"), (icons::Icon::Host, "Host"), (icons::Icon::Users, "General")]
     } else {
-        &[(icons::Icon::Display, "Stream"), (icons::Icon::Users, "General")]
+        &[(icons::Icon::Display, "Client"), (icons::Icon::Users, "General")]
     }
 }
 const SECTION_HOST: usize = 1;
 fn section_index(name: &str) -> usize { settings_sections().iter().position(|(_, n)| *n == name).unwrap_or(0) }
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 enum Page {
     Computers,
     Friends,
@@ -338,6 +338,8 @@ struct App {
     frame_rates: (Instant, u64, u32, f32, f32),
 
     stream_stats: Option<(Option<u16>,f32,f32)>,
+    /// The stream's recent round trips, oldest first: the ping bars in the stats strip.
+    rtt_history: std::collections::VecDeque<Option<u16>>,
     options: Options,
     displays: Vec<(String, String)>,
     display: String,
@@ -493,6 +495,7 @@ impl App {
             frame_rates: (Instant::now(), 0, 0, 0., 0.),
 
             stream_stats: None,
+            rtt_history: Default::default(),
             options,
             displays: vec![],
             full_colour: false,
@@ -528,11 +531,20 @@ impl App {
         #[cfg(feature="ui-review")]
         if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.starts_with("stream")) {
             let (tx,rx)=mpsc::channel(256);app.command=Some(tx);app.review_commands=Some(rx);
-            let image=egui::ColorImage::new([640,360],vec![Color32::from_rgb(37,48,56);640*360]);
+            // The mocks' dusk skyline, so the bar is judged over a picture like theirs.
+            let mut pixels=Vec::with_capacity(640*360);
+            for y in 0..360usize {for x in 0..640usize {
+                let t=y as f32/360.;let mix=|a:u8,b:u8|(a as f32+(b as f32-a as f32)*t) as u8;
+                let building=(140..236).contains(&x)&&y>130 || (300..356).contains(&x)&&y>178 || (496..672).contains(&x)&&y>84;
+                pixels.push(if y>=242 {Color32::from_rgb(36,58,40)} else if building {Color32::from_rgb(44,60,82)} else {Color32::from_rgb(mix(22,34),mix(32,48),mix(46,66))});
+            }}
+            let image=egui::ColorImage{size:[640,360],source_size:egui::vec2(640.,360.),pixels};
             app.texture=Some(ctx.load_texture("Stream sample",image,TextureOptions::LINEAR));
             app.dimensions=[1280,720];app.stream_fps=60;app.status="Direct".into();
-            app.client.active_decoder=Some("H.264 · software".into());app.stream_stats=Some((Some(2),18.4,60.));
+            app.client.active_decoder=Some("H.264 · software".into());app.stream_stats=Some((Some(6),18.4,60.));app.rtt_history=[6,7,6,8,7,6,31,7,8,7,6,7,8,7,6,6].map(Some).into_iter().collect();
             app.displays=vec![("1".into(),"Display 1".into()),("2".into(),"Display 2".into())];app.display="1".into();
+            app.computer=Some(secpar_client::control::Computer{id:"review".into(),name:"Studio PC".into(),hosts:vec![],port:0,fingerprint:[0;32],token:String::new(),relay:None});
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("logs")) {*app.strip_logs.lock().unwrap()=(false,Some(("Logs sent".into(),std::time::Instant::now())));}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("bars")) {
                 if let Some(handle)=&app.gpu {gpu::submit(handle,picture::Picture::bars(1280,720));app.gpu_live=true;}
             }
@@ -706,7 +718,7 @@ impl App {
         let clipboard=self.client.clipboard && guest.as_ref().is_none_or(|g|g.allows("clipboard"));
         self.clipboard=clipboard.then(secpar_clipboard::Bridge::start);
         self.notice=None;self.connection_error=None;self.pad_unsupported=false;
-        self.stream_stats=None;
+        self.stream_stats=None;self.rtt_history.clear();
         let options = Options {
             audio: self.client.audio && guest.as_ref().is_none_or(|g|g.allows("audio")),
             chroma444: self.client.full_colour,
@@ -1060,7 +1072,13 @@ impl App {
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(width as f32 / 2. / scale, height as f32 / 2. / scale)));
                     }
                 },
-                Event::Stats{rtt_ms,mbps,received_fps}=>self.stream_stats=Some((rtt_ms,mbps,received_fps)),
+                Event::Stats{rtt_ms,mbps,received_fps}=>{
+                    self.stream_stats=Some((rtt_ms,mbps,received_fps));
+                    if rtt_ms.is_some() {
+                        self.rtt_history.push_back(rtt_ms);
+                        while self.rtt_history.len()>previews::PING_HISTORY {self.rtt_history.pop_front();}
+                    }
+                }
                 Event::Displays(v) => {
                     self.display = v["current"].as_str().unwrap_or("").into();
                     self.displays = v["list"]
@@ -1555,16 +1573,15 @@ impl App {
                             // The main sections as pills beside the wordmark.
                             ui.add_space(12.);
                             // Friends only means something with an account.
-                            let pages: &[(Page, &str)] = if self.account.user.is_some() {
-                                &[(Page::Computers, "Computers"), (Page::Friends, "Friends"), (Page::Settings, "Settings")]
-                            } else { &[(Page::Computers, "Computers"), (Page::Settings, "Settings")] };
+                            let pages: &[(Page, icons::Icon, &str)] = if self.account.user.is_some() {
+                                &[(Page::Computers, icons::Icon::Display, "Computers"), (Page::Friends, icons::Icon::Users, "Friends"), (Page::Files, icons::Icon::Folder, "Files"), (Page::Settings, icons::Icon::Settings, "Settings")]
+                            } else { &[(Page::Computers, icons::Icon::Display, "Computers"), (Page::Files, icons::Icon::Folder, "Files"), (Page::Settings, icons::Icon::Settings, "Settings")] };
                             if self.page == Page::Friends && self.account.user.is_none() { self.page = Page::Computers; }
-                            let chosen = pages.iter().position(|(page, _)| *page == self.page
-                                || *page == Page::Settings && matches!(self.page, Page::Hosting | Page::ClientSettings)
-                                || *page == Page::Computers && self.page == Page::Files).unwrap_or(0);
-                            let labels: Vec<&str> = pages.iter().map(|(_, label)| *label).collect();
-                            if let Some(picked) = design::tabs(ui, &labels, chosen) {
-                                self.page = match picked { 0 => Page::Computers, 1 if pages.len() == 3 => Page::Friends, _ => Page::Settings };
+                            let chosen = pages.iter().position(|(page, _, _)| *page == self.page
+                                || *page == Page::Settings && matches!(self.page, Page::Hosting | Page::ClientSettings)).unwrap_or(0);
+                            let items: Vec<(icons::Icon, &str)> = pages.iter().map(|(_, icon, label)| (*icon, *label)).collect();
+                            if let Some(picked) = design::tabs(ui, &items, chosen) {
+                                self.page = pages[picked].0;
                             }
                         }
                         if self.command.is_none() {
@@ -1640,7 +1657,7 @@ impl App {
         if self.command.is_none() {
             egui::TopBottomPanel::top("brand-line")
                 .show_separator_line(false)
-                .exact_height(2.)
+                .exact_height(3.)
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| design::brand_line(ui));
         }
@@ -1758,7 +1775,6 @@ impl App {
                         }
                     }
                     #[cfg(feature="ui-review")]
-                    if self.review_commands.is_some() {ui.painter().text(picture.center(),egui::Align2::CENTER_CENTER,"Stream layout sample",egui::FontId::proportional(16.),design::MUTED);}
                     if self.cursor.2 && (self.input.captured || !self.pointer_in_video) {
                         let p = picture.min
                             + egui::vec2(self.cursor.0 as f32, self.cursor.1 as f32) * scale;
@@ -1807,17 +1823,19 @@ impl App {
                         // Sections down the left on a wide window, a segmented strip on a narrow one.
                         let sections = settings_sections();
                         let key = egui::Id::new("settings-section");
-                        let first = if self.page == Page::Hosting || std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("host")) { SECTION_HOST } else { 0 };
+                        let first = if self.page == Page::Hosting || std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("host")) { SECTION_HOST }
+                            else if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("general")) { section_index("General") } else { 0 };
                         let mut section: usize = ctx.data(|d| d.get_temp(key)).unwrap_or(first).min(sections.len() - 1);
                         let wide = ui.available_width() >= 600.;
                         let mut body = |this: &mut Self, ui: &mut egui::Ui, section: usize| {
                             design::to_window_edge(ui, |ui| design::scroll(ui, settings_scroll.clone(), |ui| {
                                 ui.set_width(ui.available_width());
                                 match sections[section].1 {
-                                    "Stream" => { if this.client.ui(ui) { this.options=this.client.options(); this.client.save(); } }
-                                    "Hosting" => this.hosting.inline_ui(ui, ctx, &mut this.account),
+                                    "Client" => { design::section_title(ui, "Client", "Applies when you connect from this PC"); if this.client.ui(ui) { this.options=this.client.options(); this.client.save(); } }
+                                    "Host" => { design::section_title(ui, "Host", "Sharing this PC with you and friends"); this.hosting.inline_ui(ui, ctx, &mut this.account) }
                                     // Account, About and Logs on one page (owner's choice, 2026-12-10).
                                     _ => {
+                                        design::section_title(ui, "General", "Account, updates and logs");
                                         this.account.account_ui(ui);
                                         ui.add_space(8.);
                                         this.updates.about_ui(ui);
@@ -1866,8 +1884,10 @@ impl App {
                                 // The common sizes one click away; the rest stay in Settings.
                                 const PRESETS: [(&str, (u32, u32)); 4] = [("720p", (1280, 720)), ("1080p", (1920, 1080)), ("1440p", (2560, 1440)), ("Native", (0, 0))];
                                 let chosen = PRESETS.iter().position(|(_, size)| *size == (options.width, options.height)).unwrap_or(usize::MAX);
-                                let labels: Vec<&str> = PRESETS.iter().map(|(label, _)| *label).collect();
-                                if let Some(picked) = design::segmented(ui, &labels, chosen) {
+                                // With the frame rate, as in the mock: 1080p60.
+                                let owned: Vec<String> = PRESETS.iter().map(|(label, size)| if size.0 == 0 { (*label).to_string() } else { format!("{label}{}", client.fps) }).collect();
+                                let labels: Vec<&str> = owned.iter().map(|l| l.as_str()).collect();
+                                if let Some(picked) = design::pills(ui, &labels, chosen) {
                                     let (w, h) = PRESETS[picked].1;
                                     options.width = w; options.height = h;
                                     client.width = w; client.height = h; client.save();

@@ -1,20 +1,45 @@
 use eframe::egui::{self, Color32, RichText, Stroke};
 
 pub const ACCENT: Color32 = Color32::from_rgb(10, 255, 182);
-pub const BG: Color32 = Color32::from_rgb(11, 14, 19);
+pub const BG: Color32 = Color32::from_rgb(6, 8, 11);
 /// Raised surfaces: cards, groups, the tab strip.
-pub const SURFACE: Color32 = Color32::from_rgb(21, 26, 34);
+pub const SURFACE: Color32 = Color32::from_rgb(15, 20, 27);
+/// One step above a surface: the chosen row, a field on a card.
+pub const RAISED: Color32 = Color32::from_rgb(22, 29, 39);
 /// The logo's rear colour. Used only for the brand line under the header.
 pub const ORANGE: Color32 = Color32::from_rgb(217, 84, 0);
-pub const MUTED: Color32 = Color32::from_rgb(152, 162, 184);
+pub const MUTED: Color32 = Color32::from_rgb(141, 152, 173);
 pub const BAD: Color32 = Color32::from_rgb(248, 113, 113);
 pub const OK: Color32 = Color32::from_rgb(52, 211, 153);
 pub const WARN: Color32 = Color32::from_rgb(251, 191, 36);
-pub const TEXT: Color32 = Color32::from_rgb(230, 234, 242);
-pub const LINE: Color32 = Color32::from_rgb(38, 46, 59);
+pub const TEXT: Color32 = Color32::from_rgb(234, 240, 247);
+pub const LINE: Color32 = Color32::from_rgb(35, 44, 57);
+/// Text on mint.
+pub const ON_ACCENT: Color32 = Color32::from_rgb(4, 17, 12);
+/// The display face: Space Grotesk Bold, for names, headings and big numbers.
+pub const DISPLAY: &str = "display";
+pub fn display(size: f32) -> egui::FontId { egui::FontId::new(size, egui::FontFamily::Name(DISPLAY.into())) }
 pub const CONTROL: f32 = 32.;
+/// Inter Bold, for what is chosen.
+pub const BOLD: &str = "bold";
+pub fn bold(size: f32) -> egui::FontId { egui::FontId::new(size, egui::FontFamily::Name(BOLD.into())) }
 
 pub fn configure(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(DISPLAY.into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../../assets/fonts/SpaceGrotesk-Bold.ttf"))));
+    // Inter for body text, as in the mocks; egui's own face stays behind it for anything Inter lacks.
+    fonts.font_data.insert("inter".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../../assets/fonts/Inter-Medium.ttf"))));
+    if let Some(body) = fonts.families.get_mut(&egui::FontFamily::Proportional) { body.insert(0, "inter".into()); }
+    // Inter Bold for the chosen tab and pill, as in the mocks (font-weight 700).
+    fonts.font_data.insert(BOLD.into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../../assets/fonts/Inter-Bold.ttf"))));
+    let mut bold = vec![BOLD.to_string()];
+    bold.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(egui::FontFamily::Name(BOLD.into()), bold);
+    // Space Grotesk first, then the body face for anything it lacks.
+    let mut display = vec![DISPLAY.to_string()];
+    display.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(egui::FontFamily::Name(DISPLAY.into()), display);
+    ctx.set_fonts(fonts);
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = BG;
@@ -25,9 +50,9 @@ pub fn configure(ctx: &egui::Context) {
     style.visuals.selection.stroke = Stroke::new(1_f32, ACCENT);
     style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, LINE);
     style.visuals.widgets.noninteractive.fg_stroke.color = TEXT;
-    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(26, 33, 44);
+    style.visuals.widgets.inactive.weak_bg_fill = RAISED;
     style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(26, 33, 44);
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(55, 66, 82));
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(42, 51, 64));
     style.visuals.widgets.inactive.fg_stroke.color = TEXT;
     style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(36, 46, 60);
     style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 46, 60);
@@ -35,9 +60,9 @@ pub fn configure(ctx: &egui::Context) {
     style.visuals.widgets.active.bg_fill = Color32::from_rgb(35, 65, 65);
     style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(35, 65, 65);
     style.visuals.widgets.active.bg_stroke = Stroke::new(1_f32, ACCENT);
-    style.visuals.widgets.inactive.corner_radius = 6.into();
-    style.visuals.widgets.hovered.corner_radius = 6.into();
-    style.visuals.widgets.active.corner_radius = 6.into();
+    style.visuals.widgets.inactive.corner_radius = 16.into();
+    style.visuals.widgets.hovered.corner_radius = 16.into();
+    style.visuals.widgets.active.corner_radius = 16.into();
     style.spacing.item_spacing = egui::vec2(8., 8.);
     style.spacing.button_padding = egui::vec2(12., 7.);
     style.spacing.interact_size.y = CONTROL;
@@ -74,25 +99,76 @@ pub fn configure(ctx: &egui::Context) {
 pub fn surface() -> egui::Frame {
     egui::Frame::new()
         .fill(SURFACE)
-        .stroke(Stroke::new(1_f32, LINE))
-        .corner_radius(10)
+        .corner_radius(16)
         .inner_margin(12)
 }
 pub fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(0, 38, 28)))
+    egui::Button::new(RichText::new(text).font(display(15.)).color(ON_ACCENT))
         .fill(ACCENT)
         .stroke(Stroke::NONE)
         .corner_radius(CONTROL / 2.)
         .min_size(egui::vec2(144., CONTROL))
 }
+/// The big Connect: mint pill, display type, a play glyph.
+pub fn connect_button(ui: &mut egui::Ui, enabled: bool, height: f32) -> egui::Response {
+    let font = display((height * 0.36).round());
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap("Connect".into(), font, ON_ACCENT));
+    let icon = (height * 0.32).round();
+    let width = galley.size().x + icon + height * 0.9 + 8.;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let fill = if !enabled { Color32::from_rgb(40, 52, 60) } else if response.hovered() { ACCENT.lerp_to_gamma(Color32::WHITE, 0.2) } else { ACCENT };
+    ui.painter().rect_filled(rect, (height / 2.) as u8, fill);
+    let left = rect.center().x - (icon + 8. + galley.size().x) / 2.;
+    crate::icons::paint(ui, crate::icons::Icon::Play, egui::Rect::from_min_size(egui::pos2(left, rect.center().y - icon / 2.), egui::vec2(icon, icon)), ON_ACCENT);
+    ui.painter().galley(egui::pos2(left + icon + 8., rect.center().y - galley.size().y / 2.), galley, ON_ACCENT);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Connect"));
+    if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
+}
 
-/// The line under the header: a short run of the logo's mint, then its orange, then the rule.
+/// How a ping sample is drawn in the bars: its height (0..1) and colour. Fast and steady is a full
+/// mint bar; a spike well above the best recent ping is short and amber; a lost probe is a red stub.
+pub fn ping_bar(sample: Option<u16>, best: u16) -> (f32, Color32) {
+    match sample {
+        None => (0.2, BAD),
+        Some(ms) => {
+            let best = best.max(1) as f32;
+            let ms = ms as f32;
+            let height = (1. - (ms - best) / (best + 60.)).clamp(0.3, 1.);
+            let spike = ms > best + best.max(15.);
+            (if spike { height.min(0.45) } else { height }, if spike { WARN } else { ACCENT })
+        }
+    }
+}
+/// The ping history as a row of bars, newest at the right, filling `rect`.
+pub fn ping_bars(painter: &egui::Painter, rect: egui::Rect, samples: &[Option<u16>], count: usize) {
+    let best = samples.iter().flatten().copied().min().unwrap_or(1);
+    let gap = (rect.width() / count as f32 * 0.35).clamp(1., 3.);
+    let bar = (rect.width() - gap * (count as f32 - 1.)) / count as f32;
+    let start = count.saturating_sub(samples.len());
+    for i in 0..count {
+        let x = rect.left() + i as f32 * (bar + gap);
+        let (h, colour) = if i < start { (0.15, LINE) } else { ping_bar(samples[i - start], best) };
+        let top = rect.bottom() - (rect.height() * h).max(2.);
+        painter.rect_filled(egui::Rect::from_min_max(egui::pos2(x, top), egui::pos2(x + bar, rect.bottom())), 1, colour);
+    }
+}
+/// Four-step signal for a ping: 4 under 15 ms, 3 under 40, 2 under 90, else 1.
+pub fn signal_level(ms: u16) -> usize { match ms { 0..15 => 4, 15..40 => 3, 40..90 => 2, _ => 1 } }
+/// The four-bar signal glyph, `height` tall, bottom-left at `at`. Returns its width.
+pub fn signal(painter: &egui::Painter, at: egui::Pos2, height: f32, level: usize) -> f32 {
+    for i in 0..4 {
+        let h = 4. + i as f32 * (height - 4.) / 3.;
+        let x = at.x + i as f32 * 5.;
+        painter.rect_filled(egui::Rect::from_min_max(egui::pos2(x, at.y - h), egui::pos2(x + 3., at.y)), 1, if i < level { ACCENT } else { Color32::from_rgb(42, 51, 64) });
+    }
+    18.
+}
+
+/// The line under the header: the logo's mint across, ending in a run of its orange.
 pub fn brand_line(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 2.), egui::Sense::hover());
-    let mint = egui::Rect::from_min_size(rect.min, egui::vec2(96., 2.));
-    let orange = egui::Rect::from_min_size(egui::pos2(mint.right(), rect.top()), egui::vec2(48., 2.));
-    ui.painter().rect_filled(rect, 0, LINE);
-    ui.painter().rect_filled(mint, 0, ACCENT);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.), egui::Sense::hover());
+    let orange = egui::Rect::from_min_max(egui::pos2(rect.right() - 120., rect.top()), rect.max);
+    ui.painter().rect_filled(rect, 0, ACCENT);
     ui.painter().rect_filled(orange, 0, ORANGE);
 }
 
@@ -100,36 +176,35 @@ pub fn brand_line(ui: &mut egui::Ui) {
 pub fn badge(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
     let font = egui::FontId::proportional(13.);
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.into(), font, if on { TEXT } else { MUTED }));
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 34., 30.), egui::Sense::click());
-    let fill = if response.hovered() { Color32::from_rgb(28, 35, 46) } else { SURFACE };
-    ui.painter().rect(rect, 15, fill, Stroke::new(1_f32, LINE), egui::StrokeKind::Inside);
-    ui.painter().circle_filled(egui::pos2(rect.left() + 15., rect.center().y), 3.5, if on { ACCENT } else { Color32::from_rgb(75, 85, 99) });
-    ui.painter().galley(egui::pos2(rect.left() + 25., rect.center().y - galley.size().y / 2.), galley, TEXT);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 36., 32.), egui::Sense::click());
+    let fill = if response.hovered() { SURFACE } else { BG };
+    ui.painter().rect(rect, 16, fill, Stroke::new(1_f32, LINE), egui::StrokeKind::Inside);
+    ui.painter().circle_filled(egui::pos2(rect.left() + 16., rect.center().y), 4., if on { ACCENT } else { Color32::from_rgb(75, 85, 99) });
+    ui.painter().galley(egui::pos2(rect.left() + 27., rect.center().y - galley.size().y / 2.), galley, TEXT);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// The main sections as pills in one strip. Returns the index clicked, if any.
-pub fn tabs(ui: &mut egui::Ui, labels: &[&str], chosen: usize) -> Option<usize> {
+/// The main sections as pills with their glyphs; the chosen one filled mint. Returns the index clicked.
+pub fn tabs(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], chosen: usize) -> Option<usize> {
     let font = egui::FontId::proportional(13.);
-    let widths: Vec<f32> = labels.iter().map(|l| ui.fonts_mut(|f| f.layout_no_wrap((*l).into(), font.clone(), TEXT).size().x) + 24.).collect();
-    let (outer, _) = ui.allocate_exact_size(egui::vec2(widths.iter().sum::<f32>() + 6. + 4. * (labels.len() as f32 - 1.), 32.), egui::Sense::hover());
-    ui.painter().rect(outer, 8, SURFACE, Stroke::new(1_f32, LINE), egui::StrokeKind::Inside);
-    let mut x = outer.left() + 3.;
     let mut picked = None;
-    for (index, label) in labels.iter().enumerate() {
-        let rect = egui::Rect::from_min_size(egui::pos2(x, outer.top() + 3.), egui::vec2(widths[index], outer.height() - 6.));
-        x += widths[index] + 4.;
-        let response = ui.interact(rect, ui.id().with(("tab", index)), egui::Sense::click());
+    ui.spacing_mut().item_spacing.x = 2.;
+    for (index, (icon, label)) in items.iter().enumerate() {
         let on = index == chosen;
-        if on { ui.painter().rect_filled(rect, 6, Color32::from_rgb(37, 45, 58)); }
-        else if response.hovered() { ui.painter().rect_filled(rect, 6, Color32::from_rgb(28, 35, 46)); }
-        let galley = ui.fonts_mut(|f| f.layout_no_wrap((*label).into(), font.clone(), if on { TEXT } else { MUTED }));
-        let pos = rect.center() - galley.size() / 2.;
-        ui.painter().galley(pos, galley, TEXT);
+        let galley = ui.fonts_mut(|f| f.layout_no_wrap((*label).into(), font.clone(), TEXT));
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 50., 32.), egui::Sense::click());
+        let colour = if on { ON_ACCENT } else if response.hovered() { TEXT } else { MUTED };
+        if on { ui.painter().rect_filled(rect, 16, ACCENT); }
+        else if response.hovered() { ui.painter().rect_filled(rect, 16, SURFACE); }
+        crate::icons::paint(ui, *icon, egui::Rect::from_center_size(egui::pos2(rect.left() + 22., rect.center().y), egui::vec2(15., 15.)), colour);
+        let text = if on { RichText::new(*label).strong() } else { RichText::new(*label) };
+        let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), if on { bold(13.) } else { font.clone() }, colour));
+        let _ = text;
+        ui.painter().galley(egui::pos2(rect.left() + 36., rect.center().y - galley.size().y / 2.), galley, colour);
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
         // The chosen tab still answers: from a page under it, such as Files, it goes back up.
-        if response.clicked() { picked = Some(index); }
+        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { picked = Some(index); }
     }
     picked
 }
@@ -150,7 +225,7 @@ pub fn page_header(ui: &mut egui::Ui, title: &str, actions: impl FnOnce(&mut egu
         egui::vec2(ui.available_width(), 32.),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            ui.heading(title);
+            ui.label(RichText::new(title).font(display(26.)).color(TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), actions);
         },
     );
@@ -167,15 +242,36 @@ pub fn back_button(ui:&mut egui::Ui)->bool {
 /// A titled settings group: one surface, its rows inside, full width.
 pub fn group<R>(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
     surface()
-        .inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 12 })
+        .inner_margin(egui::Margin { left: 16, right: 16, top: 12, bottom: 10 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.;
-            ui.label(RichText::new(title).size(12.).color(MUTED));
-            ui.add_space(2.);
+            ui.label(RichText::new(title).font(display(14.)).color(MUTED));
+            ui.add_space(4.);
             contents(ui)
         })
         .inner
+}
+
+/// A settings section's title as in the mocks: the name large in the display face, a muted line after it.
+pub fn section_title(ui: &mut egui::Ui, title: &str, line: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.;
+        ui.label(RichText::new(title).font(display(30.)).color(TEXT));
+        ui.add(egui::Label::new(RichText::new(line).size(13.).color(MUTED)).truncate());
+    });
+    ui.add_space(6.);
+}
+
+/// A dropdown as wide as its text needs, as in the mocks, never wider than the row allows.
+pub fn fit(ui: &egui::Ui, width: f32, text: &str) -> f32 {
+    let text_w = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(14.), TEXT)).size().x;
+    (text_w + 44.).clamp(110., width)
+}
+
+/// The dropdown's chevron, the Lucide one, instead of egui's filled triangle.
+pub fn chevron(ui: &egui::Ui, rect: egui::Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
+    crate::icons::paint(ui, crate::icons::Icon::ChevronDown, egui::Rect::from_center_size(rect.center(), egui::vec2(14., 14.)), visuals.fg_stroke.color);
 }
 
 /// How wide the value of a settings row is: about half the row, within limits.
@@ -198,17 +294,17 @@ pub fn row<R>(ui: &mut egui::Ui, label: &str, contents: impl FnOnce(&mut egui::U
 
 /// An on and off switch. Returns true when it was flipped.
 pub fn switch(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
-    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(34., 28.), egui::Sense::click());
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(44., 28.), egui::Sense::click());
     if response.clicked() {
         *value = !*value;
         response.mark_changed();
     }
     let on = *value;
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), on, label));
-    let track = egui::Rect::from_center_size(rect.center(), egui::vec2(32., 18.));
-    ui.painter().rect_filled(track, 9, if on { ACCENT } else { Color32::from_rgb(62, 73, 87) });
-    let x = if on { track.right() - 9. } else { track.left() + 9. };
-    ui.painter().circle_filled(egui::pos2(x, track.center().y), 6., if on { Color32::from_rgb(7, 38, 30) } else { Color32::from_rgb(205, 216, 226) });
+    let track = egui::Rect::from_center_size(rect.center(), egui::vec2(42., 24.));
+    ui.painter().rect_filled(track, 12, if on { ACCENT } else { Color32::from_rgb(42, 51, 64) });
+    let x = if on { track.right() - 12. } else { track.left() + 12. };
+    ui.painter().circle_filled(egui::pos2(x, track.center().y), 9., if on { ON_ACCENT } else { MUTED });
     response.changed()
 }
 
@@ -223,8 +319,8 @@ pub fn segmented(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<u
     let width = ui.available_width();
     let (outer, _) = ui.allocate_exact_size(egui::vec2(width, CONTROL + 4.), egui::Sense::hover());
     let round = (outer.height() / 2.) as u8;
-    ui.painter().rect(outer, round, SURFACE, Stroke::new(1_f32, LINE), egui::StrokeKind::Inside);
-    let inner = outer.shrink(2.);
+    ui.painter().rect_filled(outer, round, BG);
+    let inner = outer.shrink(3.);
     let part = inner.width() / options.len() as f32;
     let mut picked = None;
     for (index, name) in options.iter().enumerate() {
@@ -232,12 +328,12 @@ pub fn segmented(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<u
         let response = ui.interact(rect, ui.id().with(("segment", index)), egui::Sense::click());
         let on = index == chosen;
         if on {
-            ui.painter().rect_filled(rect, round - 2, Color32::from_rgb(37, 45, 58));
+            ui.painter().rect_filled(rect, round - 3, ACCENT);
         } else if response.hovered() {
-            ui.painter().rect_filled(rect, round - 2, Color32::from_rgb(29, 36, 47));
+            ui.painter().rect_filled(rect, round - 3, RAISED);
         }
         let size = if ui.fonts_mut(|f| f.layout_no_wrap((*name).into(), egui::FontId::proportional(13.), TEXT).size().x) > part - 8. { 12. } else { 13. };
-        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *name, egui::FontId::proportional(size), if on { ACCENT } else { MUTED });
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *name, if on { bold(size) } else { egui::FontId::proportional(size) }, if on { ON_ACCENT } else { TEXT });
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *name));
         if response.clicked() && !on {
             picked = Some(index);
@@ -246,13 +342,84 @@ pub fn segmented(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<u
     picked
 }
 
+/// Pills sized to their words on a dark track, the chosen one mint. Returns a new choice.
+pub fn pills(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<usize> {
+    // The mocks' segmented pills: a 3 px dark track, 28 px pills 3 px apart, Inter 12, the chosen one
+    // mint in Inter Bold.
+    let font = egui::FontId::proportional(12.);
+    let widths: Vec<f32> = options.iter().enumerate().map(|(i, o)| ui.fonts_mut(|f| f.layout_no_wrap((*o).into(), if i == chosen { bold(12.) } else { font.clone() }, TEXT).size().x) + 20.).collect();
+    let h = 28.;
+    let (outer, _) = ui.allocate_exact_size(egui::vec2(widths.iter().sum::<f32>() + 6. + 3. * (options.len() as f32 - 1.), h + 6.), egui::Sense::hover());
+    ui.painter().rect_filled(outer, 17, BG);
+    let mut x = outer.left() + 3.;
+    let mut picked = None;
+    for (index, name) in options.iter().enumerate() {
+        let rect = egui::Rect::from_min_size(egui::pos2(x, outer.top() + 3.), egui::vec2(widths[index], h));
+        x += widths[index] + 3.;
+        let response = ui.interact(rect, ui.id().with(("pill", index, *name)), egui::Sense::click());
+        let on = index == chosen;
+        if on { ui.painter().rect_filled(rect, 14, ACCENT); } else if response.hovered() { ui.painter().rect_filled(rect, 14, RAISED); }
+        let f = if on { bold(12.) } else { font.clone() };
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *name, f, if on { ON_ACCENT } else { TEXT });
+        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *name));
+        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on { picked = Some(index); }
+    }
+    picked
+}
+/// A settings row whose value is a set of pills, kept at their own width at the right.
+pub fn pills_row(ui: &mut egui::Ui, label: &str, options: &[&str], chosen: usize) -> Option<usize> {
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), CONTROL + 12.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.label(label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Right to left: lay the pills out in a left-to-right child at the far right.
+            let font = egui::FontId::proportional(12.5);
+            let w: f32 = options.iter().map(|o| ui.fonts_mut(|f| f.layout_no_wrap((*o).into(), font.clone(), TEXT).size().x) + 25.).sum::<f32>() + 6.;
+            ui.allocate_ui_with_layout(egui::vec2(w, CONTROL + 6.), egui::Layout::left_to_right(egui::Align::Center), |ui| pills(ui, options, chosen)).inner
+        }).inner
+    }).inner
+}
+/// A stepped slider: a mint track and knob, with the chosen step's words in the display face.
+pub fn steps_row(ui: &mut egui::Ui, label: &str, steps: &[&str], chosen: usize) -> Option<usize> {
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), CONTROL + 10.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.label(label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let text = steps.get(chosen).copied().unwrap_or("");
+            let (value, _) = ui.allocate_exact_size(egui::vec2(76., CONTROL), egui::Sense::hover());
+            ui.painter().text(value.left_center(), egui::Align2::LEFT_CENTER, text, display(15.), ACCENT);
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(170., CONTROL), egui::Sense::click_and_drag());
+            let track = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width() - 16., 6.));
+            let n = steps.len().max(2) - 1;
+            let at = |i: usize| track.left() + track.width() * i as f32 / n as f32;
+            ui.painter().rect_filled(track, 3, Color32::from_rgb(42, 51, 64));
+            ui.painter().rect_filled(egui::Rect::from_min_max(track.min, egui::pos2(at(chosen), track.max.y)), 3, ACCENT);
+            ui.painter().circle_filled(egui::pos2(at(chosen), track.center().y), 8., ACCENT);
+            response.widget_info(|| egui::WidgetInfo::slider(true, chosen as f64, label));
+            let mut picked = None;
+            if let Some(pos) = response.interact_pointer_pos().filter(|_| response.clicked() || response.dragged()) {
+                let i = (((pos.x - track.left()) / track.width()) * n as f32).round().clamp(0., n as f32) as usize;
+                if i != chosen { picked = Some(i); }
+            }
+            if response.hovered() {
+                let delta = ui.input(|i| (i.key_pressed(egui::Key::ArrowRight) as i32) - (i.key_pressed(egui::Key::ArrowLeft) as i32));
+                let i = (chosen as i32 + delta).clamp(0, n as i32) as usize;
+                if i != chosen { picked = Some(i); }
+            }
+            picked
+        }).inner
+    }).inner
+}
+
 /// A round initial, for the account and for friends.
 pub fn avatar(ui: &mut egui::Ui, name: &str, size: f32, sense: egui::Sense) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), sense);
-    let fill = if response.hovered() && sense.senses_click() { Color32::from_rgb(41, 51, 66) } else { Color32::from_rgb(31, 39, 51) };
+    // Each person keeps one colour, picked from their name.
+    const TINTS: [Color32; 4] = [ACCENT, Color32::from_rgb(125, 211, 252), Color32::from_rgb(196, 181, 253), Color32::from_rgb(252, 165, 165)];
+    let key = name.trim_start_matches('@').to_lowercase().bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    let mut fill = TINTS[key as usize % TINTS.len()];
+    if response.hovered() && sense.senses_click() { fill = fill.lerp_to_gamma(Color32::WHITE, 0.2); }
     ui.painter().circle_filled(rect.center(), size / 2., fill);
     let initial: String = name.trim_start_matches('@').chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initial, egui::FontId::proportional((size * 0.42).round()), TEXT);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initial, display((size * 0.44).round()), ON_ACCENT);
     response
 }
 
@@ -267,29 +434,38 @@ pub fn list_heading(ui: &mut egui::Ui, text: &str) {
 }
 
 /// A pill text field with a leading search glyph. Returns its response.
-pub fn search(ui: &mut egui::Ui, text: &mut String, hint: &str) -> egui::Response {
+pub fn search(ui: &mut egui::Ui, text: &mut String, hint: &str) -> egui::Response { search_with(ui, text, hint, crate::icons::Icon::Search) }
+/// A search field with another glyph, such as the add-a-friend person.
+pub fn search_with(ui: &mut egui::Ui, text: &mut String, hint: &str, glyph: crate::icons::Icon) -> egui::Response {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, CONTROL), egui::Sense::hover());
-    ui.painter().rect(rect, (CONTROL / 2.) as u8, Color32::from_rgb(8, 10, 14), Stroke::new(1_f32, LINE), egui::StrokeKind::Inside);
-    crate::icons::paint(ui, crate::icons::Icon::Search, egui::Rect::from_center_size(egui::pos2(rect.left() + 18., rect.center().y), egui::vec2(14., 14.)), MUTED);
+    ui.painter().rect_filled(rect, (CONTROL / 2.) as u8, RAISED);
+    crate::icons::paint(ui, glyph, egui::Rect::from_center_size(egui::pos2(rect.left() + 18., rect.center().y), egui::vec2(14., 14.)), MUTED);
     let field = egui::Rect::from_min_max(egui::pos2(rect.left() + 30., rect.top()), egui::pos2(rect.right() - 10., rect.bottom()));
     ui.put(field, egui::TextEdit::singleline(text).hint_text(hint).frame(false).vertical_align(egui::Align::Center).margin(egui::vec2(2., 0.)))
 }
 
-/// Settings sections down the left: an icon and a name, the chosen one filled.
+/// Settings sections down the left: a glyph, the name in the display face and a line under it;
+/// the chosen one raised with a mint edge.
 pub fn side_nav(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], chosen: usize) -> Option<usize> {
     let mut picked = None;
     for (index, (icon, label)) in items.iter().enumerate() {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.), egui::Sense::click());
         let on = index == chosen;
-        if on { ui.painter().rect_filled(rect, 8, Color32::from_rgb(28, 35, 47)); }
-        else if response.hovered() { ui.painter().rect_filled(rect, 8, Color32::from_rgb(22, 28, 37)); }
-        crate::icons::paint(ui, *icon, egui::Rect::from_center_size(egui::pos2(rect.left() + 18., rect.center().y), egui::vec2(16., 16.)), if on { ACCENT } else { MUTED });
-        ui.painter().text(egui::pos2(rect.left() + 36., rect.center().y), egui::Align2::LEFT_CENTER, *label,
-            if on { egui::FontId::new(13., egui::FontFamily::Proportional) } else { egui::FontId::proportional(13.) }, if on { TEXT } else { MUTED });
+        if on {
+            ui.painter().rect_filled(rect, 14, RAISED);
+            ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(0., 12.), egui::vec2(3., rect.height() - 24.)), 1, ACCENT);
+        } else if response.hovered() { ui.painter().rect_filled(rect, 14, SURFACE); }
+        crate::icons::paint(ui, *icon, egui::Rect::from_center_size(egui::pos2(rect.left() + 22., rect.center().y), egui::vec2(18., 18.)), if on { ACCENT } else { MUTED });
+        let sub = match *label { "Client" => "Streams on this PC", "Host" => "Sharing this PC", "General" => "Account, updates, logs", _ => "" };
+        let name = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), display(15.), TEXT));
+        let line = ui.fonts_mut(|f| f.layout_no_wrap(sub.into(), egui::FontId::proportional(11.), MUTED));
+        let top = rect.center().y - (name.size().y + line.size().y) / 2.;
+        ui.painter().galley(egui::pos2(rect.left() + 42., top), name.clone(), TEXT);
+        ui.painter().galley(egui::pos2(rect.left() + 42., top + name.size().y), line, MUTED);
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on { picked = Some(index); }
-        ui.add_space(2.);
+        ui.add_space(4.);
     }
     picked
 }
@@ -343,6 +519,24 @@ pub fn to_window_edge<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R
 }
 
 /// A small pill button, for banners and rows.
+/// The quiet red pill for Disconnect, as on the stream bar: red text on a dark red fill.
+pub fn danger_pill(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).font(display(13.)).color(Color32::from_rgb(242, 105, 94)))
+        .fill(Color32::from_rgb(64, 24, 28)).stroke(Stroke::NONE).corner_radius(14).min_size(egui::vec2(72., 28.))
+}
+
+/// A transfer's progress: a 6 px mint bar on a dark track, with a soft glow under the filled part.
+pub fn progress(ui: &mut egui::Ui, fraction: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 3., Color32::from_rgb(33, 41, 53));
+    let mut fill = rect;
+    fill.set_width(rect.width() * fraction.clamp(0., 1.));
+    if fill.width() > 0. {
+        ui.painter().add(egui::Shadow { offset: [0, 0], blur: 10, spread: 0, color: Color32::from_rgba_unmultiplied(10, 255, 182, 60) }.as_shape(fill, 3.));
+        ui.painter().rect_filled(fill, 3., ACCENT);
+    }
+}
+
 pub fn pill(text: &str, primary: bool) -> egui::Button<'_> {
     let button = if primary { egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(0, 38, 28))).fill(ACCENT).stroke(Stroke::NONE) }
         else { egui::Button::new(text) };

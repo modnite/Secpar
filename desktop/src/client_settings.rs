@@ -75,22 +75,20 @@ impl Settings {
         ui.spacing_mut().item_spacing.y=8.;
         design::group(ui,"Picture",|ui| {
             let width=design::value_width(ui);
-            design::row(ui,"Resolution",|ui| {
-                egui::ComboBox::from_id_salt("client-resolution").width(width).selected_text(resolution_label(self.width,self.height)).show_ui(ui,|ui| {
-                    for (w,h) in RESOLUTIONS {
-                        if ui.selectable_label(self.width==w,resolution_label(w,h)).clicked(){self.width=w;self.height=h;}
-                    }
-                });
-            });
-            design::row(ui,"Frame rate",|ui| {
-                egui::ComboBox::from_id_salt("client-fps").width(width).selected_text(format!("{} fps",self.fps)).show_ui(ui,|ui| {for fps in [60,90,120] {ui.selectable_value(&mut self.fps,fps,format!("{fps} fps"));}});
-            });
-            design::row(ui,"Bitrate",|ui| {
-                egui::ComboBox::from_id_salt("client-bitrate").width(width).selected_text(format!("{} Mbps",self.kbps/1000)).show_ui(ui,|ui| {for kbps in [5000,10000,20000,30000,50000,80000] {ui.selectable_value(&mut self.kbps,kbps,format!("{} Mbps",kbps/1000));}});
-            });
+            // Smallest to largest, then the host's own size.
+            const SIZES:[(&str,(u32,u32));6]=[("480p",(854,480)),("720p",(1280,720)),("1080p",(1920,1080)),("1440p",(2560,1440)),("4K",(3840,2160)),("Native",(0,0))];
+            let chosen=SIZES.iter().position(|(_,s)|*s==(self.width,self.height)).unwrap_or(1);
+            let labels:Vec<&str>=SIZES.iter().map(|(l,_)|*l).collect();
+            if let Some(i)=design::pills_row(ui,"Resolution",&labels,chosen) {(self.width,self.height)=SIZES[i].1;}
+            const RATES:[u32;3]=[60,90,120];
+            if let Some(i)=design::pills_row(ui,"Frame rate",&["60","90","120"],RATES.iter().position(|r|*r==self.fps).unwrap_or(0)) {self.fps=RATES[i];}
+            const RATES_KBPS:[u32;6]=[5000,10000,20000,30000,50000,80000];
+            let labels=["5 Mb/s","10 Mb/s","20 Mb/s","30 Mb/s","50 Mb/s","80 Mb/s"];
+            let near=RATES_KBPS.iter().enumerate().min_by_key(|(_,k)|k.abs_diff(self.kbps)).map(|(i,_)|i).unwrap_or(3);
+            if let Some(i)=design::steps_row(ui,"Bitrate",&labels,near) {self.kbps=RATES_KBPS[i];}
             let hardware=video::hardware_available();
             design::row(ui,"Decoder",|ui| {
-                egui::ComboBox::from_id_salt("client-decoder").width(width).selected_text(self.decoder.label()).show_ui(ui,|ui| {
+                egui::ComboBox::from_id_salt("client-decoder").icon(design::chevron).width(design::fit(ui,width,&(self.decoder.label()).to_string())).selected_text(self.decoder.label()).show_ui(ui,|ui| {
                     ui.selectable_value(&mut self.decoder,video::Preference::Automatic,video::Preference::Automatic.label());
                     if hardware!=Some(false) {ui.selectable_value(&mut self.decoder,video::Preference::HARDWARE,video::Preference::HARDWARE.label());}
                     ui.selectable_value(&mut self.decoder,video::Preference::Software,video::Preference::Software.label());
@@ -112,7 +110,7 @@ impl Settings {
             design::switch_row(ui,&mut self.system_keys,"Send system shortcuts");
             let width=design::value_width(ui);
             design::row(ui,"Release keys",|ui| {
-                egui::ComboBox::from_id_salt("client-escape").width(width).selected_text(self.escape.label()).show_ui(ui,|ui| {
+                egui::ComboBox::from_id_salt("client-escape").icon(design::chevron).width(design::fit(ui,width,&(self.escape.label()).to_string())).selected_text(self.escape.label()).show_ui(ui,|ui| {
                     for keys in keys::EscapeKeys::ALL {ui.selectable_value(&mut self.escape,keys,keys.label());}
                 });
             });
@@ -134,7 +132,7 @@ impl Settings {
         design::group(ui,"Controllers",|ui| {
             let width=design::value_width(ui);
             design::row(ui,"Appears as",|ui| {
-                egui::ComboBox::from_id_salt("client-controller").width(width).selected_text(controller_label(&self.controller)).show_ui(ui,|ui| {
+                egui::ComboBox::from_id_salt("client-controller").icon(design::chevron).width(design::fit(ui,width,&(controller_label(&self.controller)).to_string())).selected_text(controller_label(&self.controller)).show_ui(ui,|ui| {
                     for (kind,label) in CONTROLLERS {
                         if ui.selectable_label(self.controller==kind,label).clicked(){self.controller=kind.into();}
                     }

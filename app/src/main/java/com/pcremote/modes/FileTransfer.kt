@@ -45,9 +45,11 @@ class FileSender(
     private val onProgress: (Float) -> Unit = {},
     /** Bytes still queued on the socket; uploads pause above [MAX_BACKLOG] so the socket never overflows. */
     private val backlog: () -> Long = { 0 },
+    /** The computer's folder to put the file in; null = its received-files folder. */
+    private val dir: String? = null,
 ) {
     suspend fun run(awaitReady: suspend () -> Long) {
-        send(Msg.FileBegin(id.toString(), name, size))
+        send(Msg.FileBegin(id.toString(), name, size, dir))
         val offset = awaitReady().coerceIn(0, size)
         val md = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(FileFraming.MAX_CHUNK)

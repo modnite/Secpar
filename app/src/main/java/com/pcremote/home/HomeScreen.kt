@@ -70,7 +70,7 @@ fun Mode.label(): Int = when (this) {
 enum class HomeTab(val label: Int, @androidx.annotation.DrawableRes val icon: Int) {
     COMPUTERS(R.string.pcr_tab_computers, R.drawable.lucide_monitor),
     FRIENDS(R.string.pcr_tab_friends, R.drawable.lucide_users),
-    SETTINGS(R.string.pcr_tab_settings, R.drawable.lucide_sliders_horizontal),
+    SETTINGS(R.string.pcr_tab_settings, R.drawable.lucide_settings),
 }
 
 class HomeActions(
@@ -97,6 +97,7 @@ fun HomeScreen(
     account: AccountUi = AccountUi(), acts: AccountActions = AccountActions(),
     updateAvailable: Boolean = false, initialTab: HomeTab = HomeTab.COMPUTERS,
     friends: @Composable () -> Unit = {}, settings: @Composable () -> Unit = {},
+    pings: Map<String, List<Int>> = emptyMap(),
 ) {
     val c = LocalMidnight.current
     var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
@@ -107,7 +108,15 @@ fun HomeScreen(
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter) {
             Box(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
                 when (tab) {
-                    HomeTab.COMPUTERS -> ComputersPage(cards, thumbs, implemented, a, account, acts)
+                    HomeTab.COMPUTERS -> {
+                        // Account computers reach the same round trips through this phone's pairing of them.
+                        val all = remember(pings, cards, account.computers) {
+                            pings + account.computers.mapNotNull { pc ->
+                                cards.firstOrNull { it.fingerprint.isNotEmpty() && it.fingerprint == pc.certificateFp }?.let { card -> pings[card.id]?.let { pc.id to it } }
+                            }
+                        }
+                        CompositionLocalProvider(LocalPings provides all) { ComputersPage(cards, thumbs, implemented, a, account, acts) }
+                    }
                     HomeTab.FRIENDS -> friends()
                     HomeTab.SETTINGS -> settings()
                 }
@@ -117,13 +126,13 @@ fun HomeScreen(
     }
 }
 
-/** Under the header: a short run of the logo's mint, then its orange, then the rule. As on the desktop. */
+/** Under the header: the logo's mint across, ending in a run of its orange. As on the desktop. */
 @Composable
 private fun BrandLine() {
     val c = LocalMidnight.current
-    Row(Modifier.fillMaxWidth().height(2.dp).background(c.border)) {
-        Box(Modifier.width(96.dp).fillMaxHeight().background(c.accent))
-        Box(Modifier.width(48.dp).fillMaxHeight().background(c.accent2))
+    Row(Modifier.fillMaxWidth().height(3.dp).background(c.accent)) {
+        Spacer(Modifier.weight(1f))
+        Box(Modifier.width(70.dp).fillMaxHeight().background(c.accent2))
     }
 }
 
@@ -152,17 +161,21 @@ private fun TabBar(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
     val c = LocalMidnight.current
     Column(Modifier.fillMaxWidth()) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
-        Row(Modifier.fillMaxWidth().height(64.dp).background(c.bg)) {
+        Row(Modifier.fillMaxWidth().height(68.dp).background(c.bg)) {
             HomeTab.entries.forEach { t ->
                 val on = t == selected
                 val tint = if (on) c.accent else c.textDim
                 Column(Modifier.weight(1f).fillMaxHeight().focusRing()
                     .clickable(role = androidx.compose.ui.semantics.Role.Tab) { onSelect(t) },
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                    Icon(painterResource(t.icon), null, tint = tint, modifier = Modifier.size(22.dp))
+                    // The chosen tab's glyph sits on a dark mint pill.
+                    Box(Modifier.width(56.dp).height(30.dp).clip(MidnightShapes.pill).background(if (on) c.accent.copy(alpha = 0.16f) else Color.Transparent),
+                        contentAlignment = Alignment.Center) {
+                        Icon(painterResource(t.icon), null, tint = tint, modifier = Modifier.size(22.dp))
+                    }
                     Spacer(Modifier.height(4.dp))
                     Text(stringResource(t.label), color = tint, style = MaterialTheme.typography.bodySmall,
-                        fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
+                        fontWeight = if (on) FontWeight.Bold else FontWeight.Normal, maxLines = 1)
                 }
             }
         }
@@ -209,6 +222,22 @@ private fun ComputersPage(
     }
 }
 
+/** Recent round trips per computer id, for the ping bars. */
+private val LocalPings = compositionLocalOf<Map<String, List<Int>>> { emptyMap() }
+
+/** On the chosen computer: the ping bars and the latest round trip large in mint, as on the desktop. */
+@Composable
+private fun HeroPing(id: String) {
+    if (!LocalHero.current) return
+    val samples = LocalPings.current[id].orEmpty()
+    if (samples.isEmpty()) return
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        com.pcremote.ui.components.PingBars(samples, Modifier.width(96.dp).height(22.dp))
+        Spacer(Modifier.width(10.dp))
+        Text("${samples.last()} ms", color = LocalMidnight.current.accent, style = com.pcremote.ui.theme.displayStyle(20), maxLines = 1)
+    }
+}
+
 /** Whether a card is the chosen computer at the top of Computers: it gets the accent ring and a Connect pill. */
 private val LocalHero = compositionLocalOf { false }
 
@@ -238,9 +267,11 @@ private fun MiniTile(row: ComputerRow, thumbs: Map<String, ImageBitmap>, account
     val online = status != ComputerStatus.OFFLINE
     val label = name
     Column(Modifier.fillMaxWidth().focusRing(MidnightShapes.card).clip(MidnightShapes.card).background(c.surface)
-        .border(1.dp, c.border, MidnightShapes.card)
         .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label, onClick = choose)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(c.bg), contentAlignment = Alignment.Center) {
+        // Inset in the tile's surface like the chosen card's screen. Flush at the top, its page-coloured
+        // well read as part of the page and the glyph seemed to float above the card.
+        Box(Modifier.padding(start = 6.dp, top = 6.dp, end = 6.dp).fillMaxWidth().aspectRatio(16f / 9f)
+            .clip(RoundedCornerShape(8.dp)).background(c.bg), contentAlignment = Alignment.Center) {
             val thumb = thumbs[id]?.takeIf { online }
             if (thumb != null) Image(thumb, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             else Icon(painterResource(R.drawable.lucide_monitor), null, tint = if (online) c.textDim else c.border, modifier = Modifier.size(24.dp))
@@ -249,7 +280,14 @@ private fun MiniTile(row: ComputerRow, thumbs: Map<String, ImageBitmap>, account
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StatusDot(statusColor(status), 7.dp)
                 Spacer(Modifier.width(6.dp))
-                Text(name, color = if (online) c.text else c.textDim, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(name, color = if (online) c.text else c.textDim, style = com.pcremote.ui.theme.displayStyle(14), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false))
+                LocalPings.current[id]?.lastOrNull()?.takeIf { online }?.let { ms ->
+                    Spacer(Modifier.weight(1f).widthIn(min = 6.dp))
+                    com.pcremote.ui.components.SignalGlyph(ms, Modifier.size(width = 14.dp, height = 11.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("$ms ms", color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                }
             }
             Text(listOf(statusText(status), line).filter { it.isNotEmpty() }.joinToString(" · "), color = c.textDim,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -293,10 +331,11 @@ private fun statusText(s: ComputerStatus) = stringResource(when (s) {
 private fun CardTitle(name: String, platform: String, status: ComputerStatus, menu: (@Composable (Modifier) -> Unit)? = null) {
     val c = LocalMidnight.current
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
-        Box(Modifier.padding(top = 6.dp)) { StatusDot(statusColor(status)) }
+        Box(Modifier.padding(top = if (LocalHero.current) 14.dp else 6.dp)) { StatusDot(statusColor(status)) }
         Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f)) {
-            Text(name, color = c.text, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(name, color = c.text, style = if (LocalHero.current) com.pcremote.ui.theme.displayStyle(30) else MaterialTheme.typography.titleSmall,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(statusText(status), color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
         }
         if (platform.isNotEmpty()) Text(platform, color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1,
@@ -313,7 +352,7 @@ private fun CardFrame(content: @Composable ColumnScope.() -> Unit) {
     // A TV remote or keyboard on anything in the card: the whole card gets the accent border.
     val hero = LocalHero.current
     Column(Modifier.fillMaxWidth().onFocusChanged { selected = it.hasFocus }.clip(MidnightShapes.card).background(c.surface)
-        .border(if (selected || hero) 2.dp else 1.dp, if (selected || hero) c.accent else c.border, MidnightShapes.card).padding(12.dp),
+        .border(2.dp, if (selected || hero) c.accent else Color.Transparent, MidnightShapes.card).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
 }
 
@@ -337,11 +376,12 @@ private fun AccountCard(computer: OwnedComputer, thumb: ImageBitmap?, connecting
         CardTitle(computer.name, ComputerList.platform(computer.platform), status, menu = items.takeIf { it.isNotEmpty() }?.let { list -> { m: Modifier ->
             AnchoredMenu(stringResource(R.string.pcr_more), list, m)
         } })
+        HeroPing(computer.id)
         // Who is on it now.
         if (computer.online && computer.viewers.isNotEmpty()) Text(computer.viewers.joinToString(", "), color = LocalMidnight.current.textDim,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (connecting == computer.id) GhostButton(stringResource(R.string.pcr_cancel), acts.cancelConnect)
-        else if (LocalHero.current) PrimaryButton(stringResource(R.string.pcr_connect), { acts.connect(computer) }, Modifier.fillMaxWidth(), enabled = ready && computer.online)
+        else if (LocalHero.current) PrimaryButton(stringResource(R.string.pcr_connect), { acts.connect(computer) }, Modifier.fillMaxWidth().height(52.dp), enabled = ready && computer.online, icon = R.drawable.lucide_play)
     }
 }
 
@@ -357,10 +397,11 @@ private fun FriendCard(computer: FriendComputer, thumb: ImageBitmap?, account: A
             acts.connectFriend(computer, ComputerList.connectPermissions(computer), Mode.SCREEN)
         }
         CardTitle(computer.name, ComputerList.platform(computer.platform), ComputerStatus.ONLINE)
+        HeroPing(computer.id)
         Text(FriendsConnect.owner(computer.ownerHandle) + " · " + ComputerList.access(computer), color = c.textDim,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (progress == null && LocalHero.current) PrimaryButton(stringResource(R.string.pcr_connect),
-            { acts.connectFriend(computer, ComputerList.connectPermissions(computer), Mode.SCREEN) }, Modifier.fillMaxWidth(), enabled = ready)
+            { acts.connectFriend(computer, ComputerList.connectPermissions(computer), Mode.SCREEN) }, Modifier.fillMaxWidth().height(52.dp), enabled = ready, icon = R.drawable.lucide_play)
         if (progress != null) {
             Text(FriendsConnect.phaseText(progress), color = c.textDim, style = MaterialTheme.typography.bodyMedium)
             GhostButton(FriendsConnect.CANCEL, acts.cancelFriendConnect)
@@ -404,11 +445,12 @@ private fun SavedCard(card: PcCardUi, thumb: ImageBitmap?, implemented: Set<Mode
         CardTitle(card.name, ComputerList.platform(card.os.substringBefore(' ')), ComputerList.status(card)) { m ->
             AnchoredMenu(stringResource(R.string.pcr_more), items, m)
         }
+        HeroPing(card.id)
         // Who is on it now, as the account last heard from the computer.
         if (viewers.isNotEmpty()) Text(viewers.joinToString(", "), color = LocalMidnight.current.textDim,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (LocalHero.current && (card.online || tapToWake)) PrimaryButton(stringResource(if (tapToWake) R.string.pcr_wake else R.string.pcr_connect),
-            { a.primary(card) }, Modifier.fillMaxWidth())
+            { a.primary(card) }, Modifier.fillMaxWidth().height(52.dp), icon = if (tapToWake) null else R.drawable.lucide_play)
         if (card.online && (modes.isNotEmpty() || (card.locked && card.canUnlock))) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             modes.forEach { m -> GlyphTile(m.iconRes(), stringResource(m.label()), Modifier.weight(1f)) { a.open(card, m) } }
             if (card.locked && card.canUnlock) GlyphTile(R.drawable.lucide_fingerprint, stringResource(R.string.pcr_unlock), Modifier.weight(1f), onClick = unlock)
@@ -424,8 +466,7 @@ private fun SavedCard(card: PcCardUi, thumb: ImageBitmap?, implemented: Set<Mode
 private fun Screen(thumb: ImageBitmap?, enabled: Boolean, label: String, onClick: () -> Unit) {
     val c = LocalMidnight.current
     val haptics = com.pcremote.ui.theme.rememberHaptics()
-    Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(MidnightShapes.control).background(c.bg)
-        .border(1.dp, c.border, MidnightShapes.control)
+    Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(12.dp)).background(c.bg)
         .then(if (enabled) Modifier.clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
             androidx.compose.material3.ripple(), role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label) { haptics.tick(); onClick() } else Modifier)
         .semantics { contentDescription = label }, contentAlignment = Alignment.Center) {

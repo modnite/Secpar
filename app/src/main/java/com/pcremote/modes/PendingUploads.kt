@@ -6,7 +6,7 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 
 @Serializable
-data class PendingUpload(val id: String, val uri: String, val name: String, val size: Long)
+data class PendingUpload(val id: String, val uri: String, val name: String, val size: Long, val dir: String? = null)
 
 /** Unfinished uploads per PC, kept so they resume with the same id (the host keeps `<name>.part`). */
 class PendingUploads(private val kv: KeyValue, pcId: String) {

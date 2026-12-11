@@ -26,6 +26,11 @@ class StreamStripTest {
             "59 decoded · 41 drawn fps · c2.amlogic.hevc.decoder · 4:4:4", stripText(s))
     }
 
+    @Test fun `bar line is the desktop's short form`() {
+        assertEquals("720p60 · 18 Mb/s · Direct", compactText(StripStats(1280, 720, 60, "Direct", 0, 18_400, 59, "")))
+        assertEquals("1080p30 · 0 Mb/s", compactText(StripStats(1920, 1080, 30, "", 0, 0, 0, "")))
+    }
+
     @Test fun `strip leaves out what is unknown`() {
         assertEquals("1280 × 720   ·   30 fps   ·   Connecting   ·   0.0 Mbps   ·   0.0 received fps",
             stripText(StripStats(1280, 720, 30, "Connecting", 0, 0, 0, "")))

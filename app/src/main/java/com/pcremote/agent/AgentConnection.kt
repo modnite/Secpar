@@ -239,6 +239,10 @@ class AgentConnection(
             val m = Wire.decode(s) ?: return
             if (m is Msg.Remote) _remote.value = m
             if (m is Msg.Lock) _locked.value = m.locked
+            // A probe's answer: the round trip for the ping bars.
+            if (m is Msg.Pong) probeAt.getAndSet(0L).takeIf { it != 0L }?.let { at ->
+                _rtt.value = (_rtt.value + ((System.nanoTime() - at) / 1_000_000L).toInt().coerceAtLeast(1)).takeLast(com.pcremote.ui.components.PING_HISTORY)
+            }
             val hs = handshake
             if (hs != null && !hs.isCompleted) hs.complete(m) else _incoming.tryEmit(m)
         }
@@ -382,6 +386,18 @@ class AgentConnection(
     }
 
     fun send(m: Msg): Boolean = ws?.send(Wire.encode(m)) ?: false
+
+    private val probeAt = java.util.concurrent.atomic.AtomicLong(0L)
+    private val _rtt = kotlinx.coroutines.flow.MutableStateFlow<List<Int>>(emptyList())
+    /** The last round trips of [probe], oldest first, for the Computers page's ping bars (as on the desktop). */
+    val rtt: kotlinx.coroutines.flow.StateFlow<List<Int>> = _rtt
+
+    /** Sends a ping and times its pong. One at a time; a probe with no answer is dropped by the next. */
+    fun probe() {
+        if (_state.value !is AgentState.Online) return
+        probeAt.set(System.nanoTime())
+        if (ws?.send(Wire.encode(Msg.Ping)) != true) probeAt.set(0L)
+    }
 
     /** Sends only while authenticated; reads the live state, so it's safe to capture in long-lived callbacks. */
     fun sendIfOnline(m: Msg): Boolean = _state.value is AgentState.Online && send(m)

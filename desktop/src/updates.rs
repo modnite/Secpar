@@ -428,14 +428,23 @@ impl Panel {
     }
     /// Settings, About: the version and the update check.
     pub fn about_ui(&mut self, ui: &mut egui::Ui) {
-        crate::design::group(ui, "About", |ui| {
-            crate::design::row(ui, "Version", |ui| { ui.label(egui::RichText::new(env!("CARGO_PKG_VERSION")).color(crate::design::MUTED)); });
-            let label = if self.release.is_some() { "Update available" } else { "Check for updates" };
-            crate::design::row(ui, "Updates", |ui| {
-                if ui.add(egui::Button::new(label).min_size(egui::vec2(140., crate::design::CONTROL))).clicked() { self.open = true; self.start_check(ui.ctx()); }
+        use crate::design;
+        design::group(ui, "Updates", |ui| {
+            // The version large, as in the mock, its state under it, and Check at the right.
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 52.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    ui.label(egui::RichText::new(env!("CARGO_PKG_VERSION").replace('-', " ")).font(design::display(22.)).color(design::TEXT));
+                    let state = if self.release.is_some() { "Update available" } else if self.busy { "Checking…" } else { "Installed" };
+                    ui.label(egui::RichText::new(state).size(12.).color(if self.release.is_some() { design::ACCENT } else { design::MUTED }));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if self.release.is_some() { "Update" } else { "Check now" };
+                    if ui.add(design::pill(label, true).min_size(egui::vec2(104., design::CONTROL))).clicked() { self.open = true; self.start_check(ui.ctx()); }
+                });
             });
-            crate::design::row(ui, "Help", |ui| {
-                if ui.add(egui::Button::new("Open help").min_size(egui::vec2(140., crate::design::CONTROL))).clicked() { let _ = open::that("https://secpar.win/help/"); }
+            design::row(ui, "Help", |ui| {
+                if ui.add(design::pill("Open help", false).min_size(egui::vec2(104., design::CONTROL))).clicked() { let _ = open::that("https://secpar.win/help/"); }
             });
         });
     }

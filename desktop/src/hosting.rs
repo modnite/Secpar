@@ -276,18 +276,28 @@ impl Panel {
         if inline {
             // Settings, This computer: what it is and whether it hosts, as rows.
             ui.spacing_mut().item_spacing.y = 8.;
-            design::group(ui, "This computer", |ui| {
-                let name = self.state.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "This computer".into());
-                design::row(ui, "Name", |ui| { ui.label(egui::RichText::new(name).color(design::MUTED)); });
-                let status = match &self.state {
-                    Some(state) if state.locked => "Locked",
-                    Some(_) => "Hosting",
-                    None if cfg!(windows) => "Hosting service unavailable",
-                    None => "Not hosting",
-                };
-                design::row(ui, "Status", |ui| { ui.label(egui::RichText::new(status).color(design::MUTED)); });
-                design::row(ui, "Hosting account", |ui| {
-                    if ui.add(egui::Button::new("Manage").min_size(egui::vec2(96., design::CONTROL))).clicked() { self.account_open = true; }
+            // This computer as a card: its name large, ringed in mint while it hosts. Whether it
+            // hosts is the header badge's job, so only a problem is spelled out here.
+            let name = self.state.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "This computer".into());
+            let problem = match &self.state {
+                Some(state) if state.locked => Some("Locked until you sign in on this PC"),
+                Some(_) => None,
+                None if cfg!(windows) => Some("Hosting service unavailable"),
+                None => Some("Not hosting"),
+            };
+            let frame = design::surface().inner_margin(egui::Margin { left: 18, right: 14, top: 14, bottom: 14 });
+            let frame = if problem.is_none() { frame.stroke(egui::Stroke::new(2_f32, design::ACCENT)) } else { frame };
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        ui.add(egui::Label::new(egui::RichText::new(&name).font(design::display(28.))).truncate());
+                        ui.label(egui::RichText::new(problem.unwrap_or("Ready for you and your friends")).size(12.).color(if problem.is_some() { design::WARN } else { design::MUTED }));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(design::pill("Manage account", false).min_size(egui::vec2(0., design::CONTROL))).clicked() { self.account_open = true; }
+                    });
                 });
             });
         } else {
@@ -573,12 +583,11 @@ impl Panel {
         let mut quality = config["max_quality"].as_str().unwrap_or("auto").to_string();
         let old = quality.clone();
         let choices = [("auto", "No limit"), ("battery", "1280 × 720 · 60 fps"), ("smooth", "1920 × 1080 · 60 fps"), ("sharp", "2560 × 1440 · 60 fps"), ("2160p60", "3840 × 2160 · 60 fps")];
-        let label = choices.iter().find(|(value, _)| *value == quality).map(|(_, label)| *label).unwrap_or("Custom");
-        design::row(ui, "Quality limit", |ui| {
-            egui::ComboBox::from_id_salt("host-quality").width(width).selected_text(label).show_ui(ui, |ui| {
-                for (value, label) in choices { ui.selectable_value(&mut quality, value.into(), label); }
-            });
-        });
+        // Pills, as in the mock. A value set elsewhere that is not one of these shows none chosen.
+        let short = ["No limit", "720p", "1080p", "1440p", "4K"];
+        let chosen = choices.iter().position(|(value, _)| *value == quality).unwrap_or(usize::MAX);
+        let _ = width;
+        if let Some(i) = design::pills_row(ui, "Quality limit", &short, chosen) { quality = choices[i].0.into(); }
         if quality != old { self.send(Command::Patch(json!({"max_quality": quality}))); }
     }
     /// Computers › Paired devices: who may use this computer and who is on it now. Each row is the
@@ -677,7 +686,7 @@ impl Panel {
             choices.iter().find(|c|c["id"].as_str()==Some(&backend)).and_then(|c|c["name"].as_str()).unwrap_or("Encoder unavailable")
         };
         design::row(ui,"Encoder",|ui| {
-            egui::ComboBox::from_id_salt("host-encoder").width(width).selected_text(selected).show_ui(ui,|ui| {
+            egui::ComboBox::from_id_salt("host-encoder").icon(design::chevron).width(design::fit(ui,width,&(selected).to_string())).selected_text(selected).show_ui(ui,|ui| {
                 ui.selectable_value(&mut backend,"auto".into(),"Automatic");
                 for choice in &choices {
                     let id=choice["id"].as_str().unwrap_or("");
@@ -696,22 +705,15 @@ impl Panel {
             // NVIDIA's own encoder offers its whole preset range.
             let current=match preset.as_str(){"balanced"=>"p4".to_string(),"quality"=>"p7".to_string(),"fast"=>"p1".to_string(),p=>p.to_string()};
             let label=|id:&str| match id {"p1"=>"P1 · fastest".to_string(),"p7"=>"P7 · best quality".to_string(),p=>p.to_uppercase()};
-            let mut chosen=current.clone();
-            design::row(ui,"Encoder preset",|ui| {
-                egui::ComboBox::from_id_salt("host-encoder-preset").width(width).selected_text(label(&current)).show_ui(ui,|ui| {
-                    for id in ["p1","p2","p3","p4","p5","p6","p7"] {ui.selectable_value(&mut chosen,id.to_string(),label(id));}
-                });
-            });
-            if chosen!=current {preset=chosen;}
+            let ids=["p1","p2","p3","p4","p5","p6","p7"];
+            let names=["P1","P2","P3","P4","P5","P6","P7"];
+            let at=ids.iter().position(|id|*id==current).unwrap_or(usize::MAX);
+            let _=label;
+            if let Some(i)=design::pills_row(ui,"Encoder preset",&names,at) {preset=ids[i].to_string();}
         } else if effective!="media-foundation" {
-            let labels=if effective.contains("nvenc") {["P1 · fastest","P4 · balanced","P7 · best quality"]}
-                else if effective.contains("qsv") {["Very fast","Medium","Slow"]}else{["Speed","Balanced","Quality"]};
+            let labels=if effective.contains("qsv") {["Very fast","Medium","Slow"]}else{["Fastest","Balanced","Quality"]};
             let index=match preset.as_str(){"balanced"|"p3"|"p4"|"p5"=>1,"quality"|"p6"|"p7"=>2,_=>0};
-            design::row(ui,"Encoder preset",|ui| {
-                egui::ComboBox::from_id_salt("host-encoder-preset").width(width).selected_text(labels[index]).show_ui(ui,|ui| {
-                    for (id,label) in ["fast","balanced","quality"].into_iter().zip(labels) {ui.selectable_value(&mut preset,id.into(),label);}
-                });
-            });
+            if let Some(i)=design::pills_row(ui,"Encoder preset",&labels,index) {preset=["fast","balanced","quality"][i].into();}
         }
         if old!=(backend.clone(),preset.clone()) {self.send(Command::Patch(json!({"encoder":{"backend":backend,"preset":preset}})));}
     }
@@ -734,7 +736,7 @@ impl Panel {
                 };
                 let displays = self.settings["displays"].clone();
                 design::row(ui, "Display", |ui| {
-                    egui::ComboBox::from_id_salt("host-display").width(width).selected_text(selected).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("host-display").icon(design::chevron).width(design::fit(ui,width,&(selected).to_string())).selected_text(selected).show_ui(ui, |ui| {
                         ui.selectable_value(&mut display, String::new(), "Primary display");
                         for d in displays.as_array().into_iter().flatten() {
                             if let (Some(id), Some(name)) = (d["id"].as_str(), d["name"].as_str()) {
@@ -750,7 +752,7 @@ impl Panel {
                         let mut size = config["virtual_size"].as_str().unwrap_or("1920x1080").to_string();
                         let old = size.clone();
                         design::row(ui, "Virtual display size", |ui| {
-                            egui::ComboBox::from_id_salt("virtual-size").width(width).selected_text(size.replace('x', " × ")).show_ui(ui, |ui| {
+                            egui::ComboBox::from_id_salt("virtual-size").icon(design::chevron).width(design::fit(ui,width,&(size.replace('x', " × ")).to_string())).selected_text(size.replace('x', " × ")).show_ui(ui, |ui| {
                                 for (w, h) in [(1280, 720), (1366, 768), (1600, 900), (1920, 1080), (1920, 1200), (2560, 1440), (2560, 1600), (3840, 2160)] {
                                     ui.selectable_value(&mut size, format!("{w}x{h}"), format!("{w} × {h}"));
                                 }

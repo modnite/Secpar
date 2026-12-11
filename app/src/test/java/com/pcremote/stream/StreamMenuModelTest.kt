@@ -58,15 +58,16 @@ class StreamMenuModelTest {
         assertEquals("Reopen output", StreamMenuModel.AUDIO_REOPEN)
     }
 
-    @Test fun `panel sits 60 across and 12 down or 34 with the strip`() {
+    @Test fun `panel sits 60 across and 12 down, or 60 down under the open bar`() {
         assertEquals(60, MenuTokens.PANEL_X)
         assertEquals(12, StreamMenuModel.panelTop(false))
-        assertEquals(34, StreamMenuModel.panelTop(true))
+        assertEquals(60, StreamMenuModel.panelTop(true))
     }
 
     @Test fun `geometry matches the desktop menu`() {
         assertEquals(40, MenuTokens.BUTTON); assertEquals(24, MenuTokens.LOGO)
-        assertEquals(262, MenuTokens.PANEL_WIDTH); assertEquals(6, MenuTokens.PANEL_PADDING)
+        assertEquals(266, MenuTokens.PANEL_WIDTH); assertEquals(8, MenuTokens.PANEL_PADDING)
+        assertEquals(16, MenuTokens.PANEL_RADIUS); assertEquals(6, MenuTokens.ROW_RADIUS)
         assertEquals(34, MenuTokens.ROW_HEIGHT); assertEquals(20, MenuTokens.ICON)
         assertEquals(28, MenuTokens.STRIP_HEIGHT)
         // icon at x+9, label at x+39: 10 between them; panel content is 250 wide
@@ -75,15 +76,17 @@ class StreamMenuModelTest {
         // a check or chevron is 18 wide, centred 15 from the right edge: 6 from the edge, 6 clear of the value
         assertEquals(6, MenuTokens.TRAILING_CENTRE - MenuTokens.TRAILING_ICON / 2)
         assertEquals(6, MenuTokens.VALUE_END_WITH_TRAILING - MenuTokens.TRAILING_ICON - (MenuTokens.TRAILING_CENTRE - MenuTokens.TRAILING_ICON / 2))
-        // footer text starts 15 from the panel edge, in line with the icons (6 padding + 9)
+        // footer text starts 17 from the panel edge, in line with the icons (8 padding + 9)
         assertEquals(MenuTokens.FOOTER_X, MenuTokens.PANEL_PADDING + MenuTokens.ICON_X)
     }
 
     @Test fun `colours are the desktop menu colours`() {
-        assertEquals(0xF6191B1D, MenuTokens.FILL)
-        assertEquals(246L, MenuTokens.FILL ushr 24)
-        assertEquals(135L, MenuTokens.BUTTON_FILL ushr 24)
-        assertEquals(215L, MenuTokens.STRIP_FILL ushr 24)
+        assertEquals(0xF80F141B, MenuTokens.FILL)
+        assertEquals(248L, MenuTokens.FILL ushr 24)
+        assertEquals(0x960B0E13, MenuTokens.BUTTON_FILL)
+        assertEquals(0xF2090C10, MenuTokens.STRIP_FILL)
+        assertEquals(0xFF232C39, MenuTokens.LINE)
+        assertEquals(0x96313B49, MenuTokens.BUTTON_LINE)
         assertEquals(0xFFE9EBEDL, MenuTokens.TEXT)
         assertEquals(0xFF94999EL, MenuTokens.MUTED)
         assertEquals(0xFFF2695EL, MenuTokens.DANGER)

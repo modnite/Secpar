@@ -27,7 +27,13 @@ class LayoutReviewActivity : ComponentActivity() {
                             modifier = Modifier.align(Alignment.Center))
                         com.pcremote.stream.StreamOverlay(com.pcremote.stream.ToolbarState().apply {
                             connected = true; canPip = true; pcName = "Studio computer"
-                        }, object : com.pcremote.stream.ToolbarActions {
+                            // "stats": a live stream's numbers and ping bars, to check the open bar fits a phone.
+                            if (intent.getBooleanExtra("stats", false)) {
+                                perfText = "1080p60 · 18 Mb/s · Direct"
+                                perfDetails = "1920 × 1080   ·   60 fps   ·   Direct   ·   18.4 Mbps   ·   59.8 received fps"
+                                rttHistory = listOf(9, 11, 8, 12, 10, 9, 14, 11, 9, 8, 10, 12, 9, 11, 10, 9)
+                            }
+                        },object : com.pcremote.stream.ToolbarActions {
                             override fun shortcut(s: com.pcremote.stream.Shortcut) {}
                             override fun keyboard() {}
                             override fun setTrackpad(on: Boolean) {}
@@ -35,6 +41,26 @@ class LayoutReviewActivity : ComponentActivity() {
                             override fun keys(events: List<com.pcremote.stream.KeyEvt>) {}
                             override fun selectDisplay(id: String) {}
                         })
+                    } else if (intent.getBooleanExtra("files", false)) {
+                        // Browse with made-up folders and files; edits answer at once and change nothing.
+                        val day = 1_765_400_000L // seconds, as the host sends
+                        val sample = object : com.pcremote.modes.FsSource {
+                            override val listProblem: String? = null
+                            override suspend fun list(path: String) = listOf(
+                                com.pcremote.agent.FsEntry("Renders", "D:\\Projects\\Renders", true, mtime = day),
+                                com.pcremote.agent.FsEntry("Textures", "D:\\Projects\\Textures", true, mtime = day - 86_400),
+                                com.pcremote.agent.FsEntry("level-03.blend", "D:\\Projects\\level-03.blend", false, 48_200_000, day - 3_600),
+                                com.pcremote.agent.FsEntry("notes.txt", "D:\\Projects\\notes.txt", false, 2_400, day - 7_200),
+                                com.pcremote.agent.FsEntry("trailer-cut.mp4", "D:\\Projects\\trailer-cut.mp4", false, 612_000_000, day - 172_800))
+                            override suspend fun edit(m: com.pcremote.agent.Msg): String? = null
+                            override fun download(path: String) = Unit
+                        }
+                        Column(Modifier.fillMaxSize().statusBarsPadding().background(LocalMidnight.current.bg)) {
+                            Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                                com.pcremote.ui.components.SegmentedControl(listOf("Transfers", "Browse"), 1) {}
+                            }
+                            com.pcremote.modes.Browser(sample, canEdit = true, start = "D:\\Projects") { _, _ -> }
+                        }
                     } else if (intent.getBooleanExtra("friends", false)) {
                         val state = com.pcremote.account.AccountUi(ready = true,
                             user = com.pcremote.account.AccountUser("review", "Layout sample"),

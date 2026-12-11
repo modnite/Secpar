@@ -23,8 +23,19 @@ class ProtocolTest {
             Msg.Power("lock"), Msg.Ok("power"), Msg.ThumbSub(true),
             Msg.Status(true, "Pixel"), Msg.NetReq, Msg.Net(listOf("192.168.0.2"), null, false, false),
             Msg.Error("revoked", "gone", null),
+            Msg.FileBegin("u", "a.jpg", 10, "C:\\Users\\a"), Msg.FsMkdir("/home/a", "New"), Msg.FsRename("/home/a/b", "c"),
+            Msg.FsMove(listOf("/a", "/b"), "/c"), Msg.FsDelete(listOf("/a")), Msg.FsDone("fs.move", "/c"),
         )
         for (m in all) assertEquals(m, Wire.decode(Wire.encode(m)))
+    }
+
+    @Test fun `folder edits speak the host's protocol`() {
+        assertEquals("""{"t":"fs.mkdir","path":"/home/a","name":"New"}""", Wire.encode(Msg.FsMkdir("/home/a", "New")))
+        assertEquals("""{"t":"fs.move","paths":["/a"],"to":"/c"}""", Wire.encode(Msg.FsMove(listOf("/a"), "/c")))
+        // Without a folder the upload goes to the received-files folder: no dir key at all.
+        assertEquals("""{"t":"file.begin","id":"u","name":"a","size":1}""", Wire.encode(Msg.FileBegin("u", "a", 1)))
+        assertEquals("""{"t":"file.begin","id":"u","name":"a","size":1,"dir":"/x"}""", Wire.encode(Msg.FileBegin("u", "a", 1, "/x")))
+        assertEquals(Msg.FsDone("fs.delete", "/x"), Wire.decode("""{"t":"fs.done","of":"fs.delete","path":"/x"}"""))
     }
 
     @Test fun `type discriminator is t with dotted names`() {

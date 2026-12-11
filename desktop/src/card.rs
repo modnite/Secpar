@@ -175,35 +175,50 @@ fn one_line(ui: &egui::Ui, text: &str, size: f32, color: Color32, width: f32) ->
 }
 
 /// Height of one row in the computer list.
-pub const ROW: f32 = 52.;
+pub const ROW: f32 = 58.;
 
 /// One computer in the list beside the large preview: a small screen, the name and its state.
 /// Clicking selects it, a double click connects.
-pub fn row(ui: &mut egui::Ui, name: &str, status: &str, colour: Color32, preview: Option<&egui::TextureHandle>, selected: bool, enabled: bool) -> egui::Response {
+pub fn row(ui: &mut egui::Ui, name: &str, status: &str, colour: Color32, preview: Option<&egui::TextureHandle>, selected: bool, enabled: bool, ping: Option<u16>) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::click());
     let painter = ui.painter();
     if selected {
-        painter.rect(rect, 8, Color32::from_rgb(28, 35, 47), egui::Stroke::new(1_f32, Color32::from_rgb(55, 66, 82)), egui::StrokeKind::Inside);
+        painter.rect_filled(rect, 14, design::RAISED);
+        painter.rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(0., 12.), egui::vec2(3., rect.height() - 24.)), 1, design::ACCENT);
     } else if response.hovered() {
-        painter.rect_filled(rect, 8, design::SURFACE);
+        painter.rect_filled(rect, 14, design::SURFACE);
     }
-    let screen = egui::Rect::from_min_size(egui::pos2(rect.left() + 10., rect.center().y - 13.), egui::vec2(46., 26.));
-    painter.rect_filled(screen, 3, Color32::from_rgb(5, 7, 10));
+    let screen = egui::Rect::from_min_size(egui::pos2(rect.left() + 12., rect.center().y - 17.), egui::vec2(56., 34.));
+    painter.rect_filled(screen, 7, Color32::from_rgb(5, 7, 10));
     match preview {
         Some(texture) => {
             let [w, h] = texture.size();
-            egui::Image::new(texture).uv(crate::previews::cover_uv(w, h)).corner_radius(3).paint_at(ui, screen);
+            let uv = crate::previews::cover_uv_for(w, h, screen.width() / screen.height());
+            egui::Image::new(texture).uv(uv).corner_radius(7).paint_at(ui, screen);
         }
         None => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(screen.center(), egui::vec2(14., 14.)), if enabled { design::MUTED } else { design::LINE }),
     }
     let text_x = screen.right() + 10.;
-    let text_w = rect.right() - 24. - text_x;
-    let name_g = one_line(ui, name, 13., if enabled { design::TEXT } else { design::MUTED }, text_w);
-    let status_g = one_line(ui, status, 12., design::MUTED, text_w);
-    let top = rect.center().y - (name_g.size().y + status_g.size().y + 1.) / 2.;
+    // A ping shows as the signal glyph and its number; without one, the state's dot.
+    let right_w = match ping {
+        Some(ms) => {
+            let g = ui.fonts_mut(|f| f.layout_no_wrap(format!("{ms} ms"), egui::FontId::proportional(11.), design::MUTED));
+            let w = g.size().x;
+            ui.painter().galley(egui::pos2(rect.right() - 10. - w, rect.center().y - g.size().y / 2.), g, design::MUTED);
+            design::signal(ui.painter(), egui::pos2(rect.right() - 10. - w - 22., rect.center().y + 6.), 12., design::signal_level(ms));
+            w + 34.
+        }
+        None => {
+            ui.painter().circle_filled(egui::pos2(rect.right() - 14., rect.center().y), 3.5, colour);
+            24.
+        }
+    };
+    let text_w = rect.right() - right_w - 4. - text_x;
+    let name_g = one_line_font(ui, name, design::display(15.), if enabled { design::TEXT } else { design::MUTED }, text_w);
+    let status_g = one_line(ui, status, 11., design::MUTED, text_w);
+    let top = rect.center().y - (name_g.size().y + status_g.size().y) / 2.;
     ui.painter().galley(egui::pos2(text_x, top), name_g.clone(), design::TEXT);
-    ui.painter().galley(egui::pos2(text_x, top + name_g.size().y + 1.), status_g, design::MUTED);
-    ui.painter().circle_filled(egui::pos2(rect.right() - 14., rect.center().y), 3.5, colour);
+    ui.painter().galley(egui::pos2(text_x, top + name_g.size().y), status_g, design::MUTED);
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name));
     if response.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     response
@@ -234,65 +249,114 @@ pub fn person(ui: &mut egui::Ui, name: &str, sub: &str, sub_colour: Color32, sel
     response
 }
 
-/// The chosen computer at full size: its screen with the name on it, then the stream quality
-/// (drawn by the caller), Connect and the other actions.
-pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, quality: &mut dyn FnMut(&mut egui::Ui)) -> Action {
+/// The ping readout under a name: the bars, the latest round trip large, and `line` beside it.
+/// Draws nothing but `line` when there is no ping yet. Returns the width used.
+fn ping_readout(ui: &egui::Ui, at: egui::Pos2, pings: &[Option<u16>], bar_h: f32, line: &str, max_w: f32) -> f32 {
+    let latest = pings.iter().rev().flatten().next().copied();
+    let mut x = at.x;
+    if let Some(ms) = latest {
+        let bars = egui::Rect::from_min_max(egui::pos2(x, at.y - bar_h), egui::pos2(x + bar_h * 4.8, at.y));
+        design::ping_bars(ui.painter(), bars, pings, previews::PING_HISTORY);
+        x = bars.right() + 12.;
+        let big = ui.fonts_mut(|f| f.layout_no_wrap(format!("{ms} ms"), design::display((bar_h * 0.8).round()), design::ACCENT));
+        let small = one_line(ui, line, 11., design::MUTED, (max_w - (x - at.x)).max(40.));
+        let top = at.y - bar_h / 2. - (big.size().y + small.size().y) / 2.;
+        ui.painter().galley(egui::pos2(x, top), big.clone(), design::ACCENT);
+        ui.painter().galley(egui::pos2(x, top + big.size().y - 2.), small.clone(), design::MUTED);
+        x += big.size().x.max(small.size().x);
+    } else {
+        let small = one_line(ui, line, 13., design::MUTED, max_w);
+        ui.painter().galley(egui::pos2(x, at.y - bar_h / 2. - small.size().y / 2.), small.clone(), design::MUTED);
+        x += small.size().x;
+    }
+    x - at.x
+}
+
+/// The chosen computer at full size: its screen with a mint ring, the stream quality over its top
+/// corner (drawn by the caller), and on a dark band its name large, the ping bars and Connect.
+pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>], quality: &mut dyn FnMut(&mut egui::Ui)) -> Action {
     let mut clicked = Action::default();
     let can_connect = card.connect == Some(true);
     let width = ui.available_width();
-    let height = (width * 9. / 16.).min(340.).round();
+    // Fill the column down to the status bar, as in the mock, but never taller than it is wide.
+    // The visible area's bottom, so this works inside a scroll area too.
+    let room = ui.clip_rect().bottom() - ui.cursor().top();
+    let height = if room.is_finite() { (room - 16.).clamp(240., width * 0.95) } else { (width * 9. / 16.).clamp(240., 420.) }.round();
     let sense = if can_connect { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
-    ui.painter().rect_filled(rect, 12, Color32::from_rgb(5, 7, 10));
+    const R: u8 = 20;
+    // A soft mint glow under the card, the mock's box-shadow.
+    ui.painter().add(egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_rgba_unmultiplied(10, 255, 182, 26) }.as_shape(rect, R));
+    ui.painter().rect_filled(rect, R, Color32::from_rgb(5, 7, 10));
     match card.preview {
         Some(texture) => {
             let [w, h] = texture.size();
-            let uv = crate::previews::cover_uv_for(w, h, rect.width() / rect.height());
-            egui::Image::new(texture).uv(uv).corner_radius(12).paint_at(ui, rect);
+            // The screen fills the card above the band, as in the mock; the band sits below it, not over it.
+            let shot = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.bottom() - 130.));
+            let uv = crate::previews::cover_uv_for(w, h, shot.width() / shot.height());
+            egui::Image::new(texture).uv(uv).corner_radius(egui::CornerRadius { nw: R, ne: R, sw: 0, se: 0 }).paint_at(ui, shot);
         }
-        None => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(rect.center() - egui::vec2(0., 20.), egui::vec2(40., 40.)), if can_connect { design::MUTED } else { design::LINE }),
+        None => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(rect.center() - egui::vec2(0., 50.), egui::vec2(44., 44.)), if can_connect { design::MUTED } else { design::LINE }),
     }
+    // The band: name, ping and Connect sit on the picture, so the screen stays the largest thing.
+    let band_h = 130.;
+    let band = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - band_h), rect.max);
+    let solid = Color32::from_rgb(9, 13, 18);
+    ui.painter().rect_filled(band, egui::CornerRadius { nw: 0, ne: 0, sw: R, se: R }, solid);
+    // Connect at the band's right.
+    let connect_h: f32 = 48.;
+    let mut connect_w = 0.;
+    if let Some(enabled) = card.connect {
+        let probe = ui.fonts_mut(|f| f.layout_no_wrap("Connect".into(), design::display((connect_h * 0.36).round()), design::ON_ACCENT)).size().x;
+        connect_w = probe + (connect_h * 0.32).round() + connect_h * 0.9 + 8.;
+        let at = egui::Rect::from_min_size(egui::pos2(band.right() - 20. - connect_w, band.bottom() - 20. - connect_h), egui::vec2(connect_w, connect_h));
+        let r = ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| design::connect_button(ui, enabled, connect_h)).inner;
+        clicked.connect |= r.clicked();
+        connect_w += 20.;
+    }
+    let text_w = band.width() - 40. - connect_w;
+    let name_w = band.width() - 40.;
+    let mut size: f32 = 44.;
+    let name_g = loop {
+        let g = ui.fonts_mut(|f| f.layout_no_wrap(card.name.to_string(), design::display(size), design::TEXT));
+        if g.size().x <= name_w || size <= 26. { break if g.size().x <= name_w { g } else { one_line_font(ui, card.name, design::display(size), design::TEXT, name_w) }; }
+        size -= 2.;
+    };
+    let name_top = band.top() + 14.;
     if last {
-        // The computer streamed last, as on the pitch: a small label in the corner of its screen.
-        let label = one_line(ui, "JUMP BACK IN", 11., design::ACCENT, 200.);
-        let chip = egui::Rect::from_min_size(rect.min + egui::vec2(10., 10.), label.size() + egui::vec2(14., 6.));
-        ui.painter().rect_filled(chip, 4, Color32::from_rgba_unmultiplied(5, 7, 10, 230));
-        ui.painter().galley(chip.min + egui::vec2(7., 3.), label, design::ACCENT);
+        let label = one_line(ui, "JUMP BACK IN", 10., design::ACCENT, 200.);
+        ui.painter().galley(egui::pos2(band.left() + 22., name_top - 2.), label, design::ACCENT);
     }
-    // The name sits on the picture, on a dark band, so the screen stays the largest thing here.
-    let band = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 54.), rect.max);
-    ui.painter().rect_filled(band, egui::CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 }, Color32::from_rgba_unmultiplied(5, 7, 10, 230));
-    let text_w = band.width() - 28.;
-    let name_g = one_line(ui, card.name, 20., design::TEXT, text_w);
+    ui.painter().galley(egui::pos2(band.left() + 20., name_top + if last { 10. } else { 4. }), name_g, design::TEXT);
     let second = match (card.status, card.platform.is_empty()) {
         (Some((status, _)), false) => format!("{status} · {}", card.platform),
         (Some((status, _)), true) => status.to_string(),
         (None, _) => card.platform.to_string(),
     };
-    let colour = card.status.map_or(design::ACCENT, |(_, c)| c);
-    let status_g = one_line(ui, &second, 12., design::MUTED, text_w - 12.);
-    ui.painter().galley(egui::pos2(band.left() + 14., band.top() + 8.), name_g, design::TEXT);
-    ui.painter().circle_filled(egui::pos2(band.left() + 17., band.bottom() - 14.), 3., colour);
-    ui.painter().galley(egui::pos2(band.left() + 26., band.bottom() - 21.), status_g, design::MUTED);
-    ui.painter().rect_stroke(rect, 12, egui::Stroke::new(if can_connect { 2_f32 } else { 1_f32 }, if can_connect { design::ACCENT } else { design::LINE }), egui::StrokeKind::Inside);
-    if can_connect && response.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-    clicked.connect = can_connect && response.double_clicked();
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, can_connect, format!("Connect to {}", card.name)));
-    ui.add_space(12.);
-    ui.allocate_ui_with_layout(egui::vec2(width, design::CONTROL + 4.), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    ping_readout(ui, egui::pos2(band.left() + 22., band.bottom() - 22.), pings, 24., &second, text_w);
+    ui.painter().rect_stroke(rect, R, egui::Stroke::new(if can_connect { 2_f32 } else { 1_f32 }, if can_connect { design::ACCENT } else { design::LINE }), egui::StrokeKind::Inside);
+    // Quality over the top-left corner, Files and the menu over the top-right one.
+    if rect.width() > 380. {
+        // The picker draws its own dark track, as in the mock.
+        let q = egui::Rect::from_min_size(rect.min + egui::vec2(16., 14.), egui::vec2((rect.width() - 150.).max(120.), design::CONTROL + 6.));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(q).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| quality(ui));
+    }
+    let tools = egui::Rect::from_min_max(egui::pos2(rect.right() - 120., rect.top() + 14.), egui::pos2(rect.right() - 16., rect.top() + 14. + design::CONTROL));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(tools).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         if let Some(menu) = card.menu.as_mut() { menu(ui); }
         if let Some(enabled) = card.files {
             clicked.files |= crate::icons::button(ui, crate::icons::Icon::Folder, "Files", enabled);
         }
-        if let Some(enabled) = card.connect {
-            clicked.connect |= ui.add_enabled(enabled, design::primary("Connect").min_size(egui::vec2(150., design::CONTROL + 4.))).clicked();
-        }
-        let rest = ui.available_width() - ui.spacing().item_spacing.x;
-        if rest > 160. {
-            ui.allocate_ui_with_layout(egui::vec2(rest, design::CONTROL + 4.), egui::Layout::left_to_right(egui::Align::Center), |ui| quality(ui));
-        }
     });
+    if can_connect && response.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    clicked.connect |= can_connect && response.double_clicked();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, can_connect, format!("Connect to {}", card.name)));
     clicked
+}
+fn one_line_font(ui: &egui::Ui, text: &str, font: egui::FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(10.));
+    ui.fonts_mut(|f| f.layout_job(job))
 }
 
 /// Android's card order: identity, preview, then the connection action.
@@ -389,14 +453,14 @@ mod tests {
     fn a_preview_does_not_make_the_card_taller_than_it_needs_to_be() {
         let plain = height(640., "Garage PC", false);
         let with = height(640., "Garage PC", true);
-        assert!((plain - (design::CONTROL + 2. * MARGIN + 2.)).abs() < 0.5);
-        assert!((with - (previews::HEIGHT + 2. * MARGIN + 2.)).abs() < 0.5);
+        assert!((plain - (design::CONTROL + 2. * MARGIN)).abs() < 2.5, "plain {plain}"); // Inter sets two lines 2 px taller than egui's face.
+        assert!((with - (previews::HEIGHT + 2. * MARGIN)).abs() < 0.5);
         assert!(with - plain <= 13.);
     }
     #[test]
     fn a_long_name_stays_on_one_line_at_the_default_width() {
         let long = "Brother's Gaming Laptop (Linux)";
-        assert!((height(680., long, true) - (previews::HEIGHT + 2. * MARGIN + 2.)).abs() < 0.5);
+        assert!((height(680., long, true) - (previews::HEIGHT + 2. * MARGIN)).abs() < 0.5);
     }
     #[test]
     fn a_long_name_wraps_instead_of_being_cut_in_a_narrow_window() {

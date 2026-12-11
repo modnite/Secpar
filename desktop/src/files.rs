@@ -903,15 +903,20 @@ impl Panel {
         let mut leave = false;
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             leave = design::icon_button(ui, crate::icons::Icon::Back, "Back to computers").clicked();
-            ui.heading("Files");
+            // Signal: the page name large in the display face, the computer after it as a muted line.
+            ui.label(RichText::new("Files").font(design::display(30.)).color(design::TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if self.view.conn != Conn::Idle && !matches!(self.view.conn, Conn::Closed(_)) && ui.add(egui::Button::new(if self.view.conn == Conn::Online { "Disconnect" } else { "Cancel" })).clicked() {
-                self.close();
+            if self.view.conn != Conn::Idle && !matches!(self.view.conn, Conn::Closed(_)) {
+                let online = self.view.conn == Conn::Online;
+                if ui.add(if online { design::danger_pill("Disconnect") } else { design::pill("Cancel", false) }).clicked() {
+                    self.close();
+                }
             }
             if self.view.conn == Conn::Online {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    design::dot(ui, design::OK);
-                    ui.add(egui::Label::new(&self.name).truncate()).on_hover_text(format!("Connected to {}", self.name));
+                    ui.add_space(4.);
+                    design::dot(ui, design::ACCENT);
+                    ui.add(egui::Label::new(RichText::new(&self.name).size(13.).color(design::MUTED)).truncate()).on_hover_text(format!("Connected to {}", self.name));
                 });
             }
         });
@@ -1292,13 +1297,15 @@ impl Panel {
 
     fn transfers(&mut self, ui: &mut egui::Ui, requests: &mut Vec<Request>, max: usize) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Transfers").size(SMALL).strong());
+            ui.label(RichText::new("Transfers").font(design::display(18.)).color(design::TEXT));
+            let going = self.view.transfers.iter().filter(|t| !t.finished()).count();
+            if going > 0 { ui.label(RichText::new(format!("{going} going")).size(SMALL).color(design::MUTED)); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Cancel downloads").on_hover_text("Cancel all downloads, including pending folder contents. Uploads continue.").clicked() {
+                if ui.add(design::pill("Cancel downloads", false)).on_hover_text("Cancel all downloads, including pending folder contents. Uploads continue.").clicked() {
                     requests.push(Request::CancelDownloads);
                 }
                 let uploads: Vec<String> = self.view.transfers.iter().filter(|t| t.upload && !t.finished()).map(|t| t.id.clone()).collect();
-                if !uploads.is_empty() && ui.button("Cancel uploads").on_hover_text("Stop every file still going to this computer").clicked() {
+                if !uploads.is_empty() && ui.add(design::pill("Cancel uploads", false)).on_hover_text("Stop every file still going to this computer").clicked() {
                     requests.extend(uploads.into_iter().map(Request::Cancel));
                 }
                 if self.view.transfers.iter().any(Transfer::finished) && icons::button(ui, Icon::Close, "Clear finished transfers", true) {
@@ -1400,12 +1407,13 @@ impl Columns {
 /// The column names. Each one sorts by itself; the sorted one carries an arrow.
 fn header(ui: &mut egui::Ui, c: &Columns, sort: Sort, descending: bool) -> Option<Sort> {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(c.width, 26.), egui::Sense::hover());
-    let font = egui::FontId::proportional(SMALL);
+    let font = design::bold(11.);
     let y = rect.center().y;
     let mut picked = None;
     let mut column = |ui: &mut egui::Ui, label: &str, kind: Sort, x: f32, align: egui::Align2| {
         let on = kind == sort;
-        let text = label.to_string();
+        // Small capitals, letter-spaced, as the lists' headings elsewhere.
+        let text = label.to_uppercase();
         let galley = ui.painter().layout_no_wrap(text.clone(), font.clone(), design::MUTED);
         let left = if align == egui::Align2::RIGHT_CENTER { x - galley.size().x } else { x };
         let hit = egui::Rect::from_min_size(egui::pos2(left - 4., rect.top()), egui::vec2(galley.size().x + 8., rect.height()));
@@ -1528,6 +1536,10 @@ fn transfer_row(ui: &mut egui::Ui, t: &Transfer, rate: Option<f64>) -> bool {
         icons::status(ui, if t.upload { Icon::Upload } else { Icon::Download }, if t.upload { "Upload" } else { "Download" }, true);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !t.finished() { cancel = icons::button(ui, Icon::Close, "Cancel this transfer", true); }
+            // How far along, in mint in the display face, as the ping is on the bar.
+            if t.phase == Phase::Active && t.size > 0 {
+                ui.label(RichText::new(format!("{:.0}%", t.done as f64 * 100. / t.size as f64)).font(design::display(15.)).color(design::ACCENT));
+            }
             // A finished download opens its folder here.
             if t.phase == Phase::Done && !t.upload && !t.path.is_empty() && icons::button(ui, Icon::Folder, "Show in folder", true) {
                 let path = std::path::Path::new(&t.path);
@@ -1550,12 +1562,7 @@ fn transfer_row(ui: &mut egui::Ui, t: &Transfer, rate: Option<f64>) -> bool {
     ui.label(RichText::new(status).size(SMALL).color(design::MUTED));
     match t.phase {
         Phase::Active | Phase::Queued => {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 2., Color32::from_rgb(33, 41, 53));
-            let fraction = if t.size == 0 { 0. } else { (t.done as f32 / t.size as f32).clamp(0., 1.) };
-            let mut fill = rect;
-            fill.set_width(rect.width() * fraction);
-            ui.painter().rect_filled(fill, 2., design::ACCENT);
+            design::progress(ui, if t.size == 0 { 0. } else { t.done as f32 / t.size as f32 });
         }
         Phase::Done if !t.path.is_empty() => {
             ui.add(egui::Label::new(RichText::new(format!("{} {}", if t.upload { "Sent to" } else { "Saved to" }, t.path)).size(SMALL).color(design::MUTED)).truncate());
