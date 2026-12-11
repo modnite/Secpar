@@ -147,6 +147,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
     val mint = Color(0xFF0AFFB6)
     val pings = if (state.resizeNotice || state.perfText.isEmpty()) emptyList() else state.rttHistory
     val text = StreamMenuModel.stripText(state.resizeNotice, RESIZE_UNSUPPORTED, state.perfText)
+    val numbers = pings.isEmpty() || maxWidth >= 480.dp
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Row(Modifier.widthIn(max = maxWidth).height(MenuTokens.BUTTON.dp).clip(RoundedCornerShape(50))
             .background(if (open) MenuColors.stripFill else MenuColors.buttonFill)
@@ -159,12 +160,13 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
             }
             if (open) {
                 Spacer(Modifier.width(if (showLogo) 2.dp else 6.dp))
-                // The computer's name on a raised chip: the stream menu.
-                Row(Modifier.height(30.dp).clip(RoundedCornerShape(50)).background(Color(0xFF161D27))
+                // The computer's name on a raised chip: the stream menu. It gives way first on a narrow phone
+                // so Send logs and Disconnect always fit.
+                Row(Modifier.weight(1f, fill = false).height(30.dp).clip(RoundedCornerShape(50)).background(Color(0xFF161D27))
                     .semantics { contentDescription = "Stream menu" }.clickable { toggleMenu() }.padding(start = 12.dp, end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Text(state.pcName ?: "Secpar", style = com.pcremote.ui.theme.displayStyle(13), color = MenuColors.text, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 110.dp))
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false).widthIn(max = 110.dp))
                     Icon(painterResource(R.drawable.lucide_chevron_down), null, Modifier.padding(start = 4.dp).size(14.dp), tint = MenuColors.muted)
                 }
                 Spacer(Modifier.width(10.dp))
@@ -173,9 +175,10 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                     com.pcremote.ui.components.PingBars(pings, Modifier.width(62.dp).height(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("${pings.last()} ms", style = com.pcremote.ui.theme.displayStyle(14), color = mint, maxLines = 1)
-                    Spacer(Modifier.width(8.dp))
+                    if (numbers) Spacer(Modifier.width(8.dp))
                 }
-                Text(text, color = if (pings.isNotEmpty()) MenuColors.muted else MenuColors.text, fontSize = 12.sp, maxLines = 1,
+                // On a phone (411 dp) the numbers do not fit beside the bars and ms; they show from 480 dp.
+                if (numbers) Text(text, color = if (pings.isNotEmpty()) MenuColors.muted else MenuColors.text, fontSize = 12.sp, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 if (!state.resizeNotice) Box(Modifier.size(34.dp).clip(RoundedCornerShape(50))
                     .semantics { contentDescription = "Send logs" }
