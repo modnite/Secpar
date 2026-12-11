@@ -68,7 +68,10 @@ itself, at the compositor's `repeat_info` rate and delay, and never modifiers (4
 - Linux on Wayland: the client asks the compositor to pass its shortcuts with the
   `keyboard-shortcuts-inhibit` protocol (`desktop/src/wayland_keys.rs`) while the stream has
   the keyboard. On KDE Plasma 6.8 (the X250) Super reaches the host and the launcher stays
-  closed; checked 2026-12-04 by streaming the X250's client into the main PC. X11 has no grab.
+  closed; checked 2026-12-04 by streaming the X250's client into the main PC. On X11 the client grabs the keyboard for its own window instead
+  (`desktop/src/x11_keys.rs`, 4.2.0-r69), on a connection of its own, with XKB detectable
+  auto-repeat so held keys repeat on the host. While the grab is up, volume and media keys go
+  to the host too.
 - Android: a physical keyboard's Meta key maps to Win (`DesktopInput.virtualKey`), but some
   Android versions and launchers take Meta for their own shortcuts before the app sees it.
 - A per-session "keyboard disabled" state does not exist in the protocol yet. The hook

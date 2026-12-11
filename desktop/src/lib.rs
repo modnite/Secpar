@@ -26,6 +26,8 @@ mod input;
 mod keys;
 #[cfg(target_os="linux")]
 mod wayland_keys;
+#[cfg(target_os = "linux")]
+mod x11_keys;
 #[cfg(windows)]
 mod keyhook;
 mod stream_menu;
@@ -348,7 +350,7 @@ struct App {
     fs: keys::Fullscreen,
     focused: bool,
     #[cfg(target_os="linux")]
-    wayland: Option<wayland_keys::Keyboard>,
+    wayland: Option<wayland_keys::SystemKeys>,
     #[cfg(target_os="linux")]
     wayland_hooked: bool,
     pads: gamepad::Runner,
@@ -391,7 +393,7 @@ impl App {
             #[cfg(windows)]
             native_window::NativeWindow::from_context(cc),
             #[cfg(target_os = "linux")]
-            wayland_keys::Keyboard::new(cc),
+            wayland_keys::SystemKeys::new(cc),
         )
     }
 
@@ -400,7 +402,7 @@ impl App {
         #[cfg(any(windows, target_os = "linux"))] tray: Option<tray::Tray>,
         gpu: Option<gpu::Handle>,
         #[cfg(windows)] native: Option<native_window::NativeWindow>,
-        #[cfg(target_os = "linux")] wayland: Option<wayland_keys::Keyboard>,
+        #[cfg(target_os = "linux")] wayland: Option<wayland_keys::SystemKeys>,
     ) -> Self {
         design::configure(ctx);
         #[cfg(target_os = "linux")]

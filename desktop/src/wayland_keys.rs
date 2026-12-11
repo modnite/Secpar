@@ -12,6 +12,16 @@ use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
 };
 
 pub enum Output { Key(u16,bool), Escape(Escape) }
+/// The stream's hold on system keys on Linux: the shortcut inhibitor on Wayland, a keyboard grab on X11.
+pub enum SystemKeys { Wayland(Keyboard), X11(crate::x11_keys::Keyboard) }
+impl SystemKeys {
+    pub fn new(cc:&eframe::CreationContext<'_>)->Option<Self> {
+        Keyboard::new(cc).map(Self::Wayland).or_else(||crate::x11_keys::Keyboard::new(cc).map(Self::X11))
+    }
+    pub fn update(&mut self,wanted:bool,escape:EscapeKeys)->(bool,Vec<Output>) {
+        match self {Self::Wayland(k)=>k.update(wanted,escape),Self::X11(k)=>k.update(wanted,escape)}
+    }
+}
 #[derive(Default)]
 struct State {
     surface:u32,

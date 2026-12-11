@@ -102,6 +102,8 @@ required-features = ["ui-review"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 raw-window-handle = "0.6.2"
+# X11 sessions: the stream's keyboard grab (x11_keys.rs).
+x11rb = { version = "0.13.2", features = ["xkb"] }
 # The tray icon, as a StatusNotifierItem over D-Bus: KDE shows it natively, with no GTK.
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 wayland-client = { version = "=0.31.15", features = ["system", "dlopen"] }
