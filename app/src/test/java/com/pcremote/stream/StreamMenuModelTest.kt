@@ -58,7 +58,7 @@ class StreamMenuModelTest {
         assertEquals("Reopen output", StreamMenuModel.AUDIO_REOPEN)
     }
 
-    @Test fun `panel sits 60 across and 12 down or 34 with the strip`() {
+    @Test fun `panel sits 60 across and 12 down, or 60 down under the open bar`() {
         assertEquals(60, MenuTokens.PANEL_X)
         assertEquals(12, StreamMenuModel.panelTop(false))
         assertEquals(60, StreamMenuModel.panelTop(true))
