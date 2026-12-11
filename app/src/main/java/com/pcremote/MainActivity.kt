@@ -286,6 +286,7 @@ class MainActivity : ComponentActivity() {
                         LifecycleResumeEffect(accountRevision) { home.start(); onPauseOrDispose { home.stop() } }
                         val cards by home.cards.collectAsState()
                         val thumbs by home.thumbs.collectAsState()
+                        val pings by home.pings.collectAsState()
                         val pairState by pairing.state.collectAsState()
                         val accountState by account.state.collectAsState()
                         val friendThumbs by account.friendThumbs.collectAsState()
@@ -349,6 +350,7 @@ class MainActivity : ComponentActivity() {
                             connection = { card -> home.connection(card.id) },
                             updates = { startActivity(Intent(this@MainActivity, com.pcremote.update.UpdatesActivity::class.java)) },
                         ), shown, accountActions, updateAvailable = update.release != null,
+                            pings = pings,
                             friends = { com.pcremote.account.FriendsPage(shown, accountActions, alertsOn = alertsOn) },
                             settings = { com.pcremote.settings.SettingsPage(settings,
                                 onThemeChanged = { themeTick++; if (settings.theme == com.pcremote.settings.ThemeChoice.LIGHT) recreate() },

@@ -34,6 +34,9 @@ class HomeController(private val ctx: Context, private val scope: CoroutineScope
     private val locked = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     private val _thumbs = MutableStateFlow<Map<String, ImageBitmap>>(emptyMap())
     val thumbs: StateFlow<Map<String, ImageBitmap>> = _thumbs
+    private val _pings = MutableStateFlow<Map<String, List<Int>>>(emptyMap())
+    /** Recent round trips per paired computer, for the ping bars on Computers (as on the desktop). */
+    val pings: StateFlow<Map<String, List<Int>>> = _pings
     private val conns = mutableMapOf<String, AgentConnection>()
     private val jobs = mutableListOf<Job>()
     private var active = false
@@ -104,6 +107,9 @@ class HomeController(private val ctx: Context, private val scope: CoroutineScope
             }
         }
         jobs += scope.launch { c.locked.collect { locked.value = locked.value + (pc.id to it) } }
+        // Ping every two seconds while Home shows, as the desktop does for its list.
+        jobs += scope.launch { while (true) { kotlinx.coroutines.delay(2_000); c.probe() } }
+        jobs += scope.launch { c.rtt.collect { if (it.isNotEmpty()) _pings.value = _pings.value + (pc.id to it) } }
         jobs += scope.launch {
             c.binary.collect { b ->
                 if (b.isNotEmpty() && b[0].toInt() == 2) {

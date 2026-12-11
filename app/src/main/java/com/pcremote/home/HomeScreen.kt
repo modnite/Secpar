@@ -97,6 +97,7 @@ fun HomeScreen(
     account: AccountUi = AccountUi(), acts: AccountActions = AccountActions(),
     updateAvailable: Boolean = false, initialTab: HomeTab = HomeTab.COMPUTERS,
     friends: @Composable () -> Unit = {}, settings: @Composable () -> Unit = {},
+    pings: Map<String, List<Int>> = emptyMap(),
 ) {
     val c = LocalMidnight.current
     var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
@@ -107,7 +108,15 @@ fun HomeScreen(
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter) {
             Box(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
                 when (tab) {
-                    HomeTab.COMPUTERS -> ComputersPage(cards, thumbs, implemented, a, account, acts)
+                    HomeTab.COMPUTERS -> {
+                        // Account computers reach the same round trips through this phone's pairing of them.
+                        val all = remember(pings, cards, account.computers) {
+                            pings + account.computers.mapNotNull { pc ->
+                                cards.firstOrNull { it.fingerprint.isNotEmpty() && it.fingerprint == pc.certificateFp }?.let { card -> pings[card.id]?.let { pc.id to it } }
+                            }
+                        }
+                        CompositionLocalProvider(LocalPings provides all) { ComputersPage(cards, thumbs, implemented, a, account, acts) }
+                    }
                     HomeTab.FRIENDS -> friends()
                     HomeTab.SETTINGS -> settings()
                 }
@@ -213,6 +222,22 @@ private fun ComputersPage(
     }
 }
 
+/** Recent round trips per computer id, for the ping bars. */
+private val LocalPings = compositionLocalOf<Map<String, List<Int>>> { emptyMap() }
+
+/** On the chosen computer: the ping bars and the latest round trip large in mint, as on the desktop. */
+@Composable
+private fun HeroPing(id: String) {
+    if (!LocalHero.current) return
+    val samples = LocalPings.current[id].orEmpty()
+    if (samples.isEmpty()) return
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        com.pcremote.ui.components.PingBars(samples, Modifier.width(96.dp).height(22.dp))
+        Spacer(Modifier.width(10.dp))
+        Text("${samples.last()} ms", color = LocalMidnight.current.accent, style = com.pcremote.ui.theme.displayStyle(20), maxLines = 1)
+    }
+}
+
 /** Whether a card is the chosen computer at the top of Computers: it gets the accent ring and a Connect pill. */
 private val LocalHero = compositionLocalOf { false }
 
@@ -255,7 +280,14 @@ private fun MiniTile(row: ComputerRow, thumbs: Map<String, ImageBitmap>, account
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StatusDot(statusColor(status), 7.dp)
                 Spacer(Modifier.width(6.dp))
-                Text(name, color = if (online) c.text else c.textDim, style = com.pcremote.ui.theme.displayStyle(14), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(name, color = if (online) c.text else c.textDim, style = com.pcremote.ui.theme.displayStyle(14), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false))
+                LocalPings.current[id]?.lastOrNull()?.takeIf { online }?.let { ms ->
+                    Spacer(Modifier.weight(1f).widthIn(min = 6.dp))
+                    com.pcremote.ui.components.SignalGlyph(ms, Modifier.size(width = 14.dp, height = 11.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("$ms ms", color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                }
             }
             Text(listOf(statusText(status), line).filter { it.isNotEmpty() }.joinToString(" · "), color = c.textDim,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -344,6 +376,7 @@ private fun AccountCard(computer: OwnedComputer, thumb: ImageBitmap?, connecting
         CardTitle(computer.name, ComputerList.platform(computer.platform), status, menu = items.takeIf { it.isNotEmpty() }?.let { list -> { m: Modifier ->
             AnchoredMenu(stringResource(R.string.pcr_more), list, m)
         } })
+        HeroPing(computer.id)
         // Who is on it now.
         if (computer.online && computer.viewers.isNotEmpty()) Text(computer.viewers.joinToString(", "), color = LocalMidnight.current.textDim,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -364,6 +397,7 @@ private fun FriendCard(computer: FriendComputer, thumb: ImageBitmap?, account: A
             acts.connectFriend(computer, ComputerList.connectPermissions(computer), Mode.SCREEN)
         }
         CardTitle(computer.name, ComputerList.platform(computer.platform), ComputerStatus.ONLINE)
+        HeroPing(computer.id)
         Text(FriendsConnect.owner(computer.ownerHandle) + " · " + ComputerList.access(computer), color = c.textDim,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (progress == null && LocalHero.current) PrimaryButton(stringResource(R.string.pcr_connect),
@@ -411,6 +445,7 @@ private fun SavedCard(card: PcCardUi, thumb: ImageBitmap?, implemented: Set<Mode
         CardTitle(card.name, ComputerList.platform(card.os.substringBefore(' ')), ComputerList.status(card)) { m ->
             AnchoredMenu(stringResource(R.string.pcr_more), items, m)
         }
+        HeroPing(card.id)
         // Who is on it now, as the account last heard from the computer.
         if (viewers.isNotEmpty()) Text(viewers.joinToString(", "), color = LocalMidnight.current.textDim,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)

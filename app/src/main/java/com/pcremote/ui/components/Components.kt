@@ -360,3 +360,19 @@ fun PingBars(samples: List<Int>, modifier: Modifier = Modifier) {
         }
     }
 }
+
+/** Four rising bars lit by how quick the latest round trip was, as on the desktop's computer rows. */
+@Composable
+fun SignalGlyph(ms: Int, modifier: Modifier = Modifier) {
+    val mint = Color(0xFF0AFFB6); val off = Color(0xFF2A3340)
+    val level = when { ms < 15 -> 4; ms < 40 -> 3; ms < 90 -> 2; else -> 1 }  // desktop: design::signal_level
+    Canvas(modifier) {
+        val gap = size.width / 10f
+        val w = (size.width - gap * 3) / 4
+        for (i in 0 until 4) {
+            val h = size.height * (i + 1) / 4f
+            drawRoundRect(if (i < level) mint else off, topLeft = androidx.compose.ui.geometry.Offset(i * (w + gap), size.height - h),
+                size = androidx.compose.ui.geometry.Size(w, h), cornerRadius = androidx.compose.ui.geometry.CornerRadius(w / 3))
+        }
+    }
+}
