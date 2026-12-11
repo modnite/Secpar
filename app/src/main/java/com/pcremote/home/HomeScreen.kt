@@ -289,7 +289,7 @@ private fun WideComputersPage(
     val rows = remember(cards, account.computers, account.friendComputers) { ComputerList.rows(cards, account.computers, account.friendComputers) }
     if (account.user == null) {
         // Signed out, the sign-in form alone, centred as on the desktop.
-        Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 48.dp), contentAlignment = Alignment.TopCenter) {
+        Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 96.dp), contentAlignment = Alignment.TopCenter) {
             Box(Modifier.widthIn(max = 420.dp).fillMaxWidth().padding(horizontal = PageMargin)) { com.pcremote.account.SignInForm(acts, account.busy) }
         }
         return
@@ -301,35 +301,34 @@ private fun WideComputersPage(
     val long = rows.size >= 5
     val shown = if (long && filter.isNotBlank()) rows.filter { rowName(it).contains(filter.trim(), ignoreCase = true) } else rows
     val both = rows.any { it is ComputerRow.Friends } && rows.any { it !is ComputerRow.Friends }
-    Row(Modifier.fillMaxSize().padding(start = PageMargin, end = PageMargin, top = 16.dp)) {
-        androidx.compose.foundation.lazy.LazyColumn(Modifier.width(300.dp).fillMaxHeight(), contentPadding = PaddingValues(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            if (long) item("filter") {
-                FlatField(filter, { filter = it }, "Find a computer", Modifier.fillMaxWidth().padding(bottom = 6.dp))
-            }
-            var heading: String? = null
-            shown.forEach { row ->
-                val part = if (row is ComputerRow.Friends) "Friends" else "Yours"
-                if (both && heading != part) {
-                    heading = part
-                    item("h:$part") {
-                        Text(part.uppercase(), color = c.textDim, style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(start = 12.dp, top = 10.dp, bottom = 4.dp))
+    // The list and the chosen computer side by side, centred together. The card is as big as the
+    // window allows while its Connect stays in view.
+    BoxWithConstraints(Modifier.fillMaxSize().padding(start = PageMargin, end = PageMargin, top = 16.dp), contentAlignment = Alignment.TopCenter) {
+        val listW = 300.dp
+        val gap = 20.dp
+        val cardW = ((maxHeight - 270.dp) * (16f / 9f)).coerceIn(360.dp, 960.dp).coerceAtMost(maxWidth - listW - gap)
+        Row(Modifier.fillMaxHeight()) {
+            androidx.compose.foundation.lazy.LazyColumn(Modifier.width(listW).fillMaxHeight(), contentPadding = PaddingValues(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (long) item("filter") {
+                    FlatField(filter, { filter = it }, "Find a computer", Modifier.fillMaxWidth().padding(bottom = 6.dp))
+                }
+                var heading: String? = null
+                shown.forEach { row ->
+                    val part = if (row is ComputerRow.Friends) "Friends" else "Yours"
+                    if (both && heading != part) {
+                        heading = part
+                        item("h:$part") {
+                            Text(part.uppercase(), color = c.textDim, style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(start = 12.dp, top = 10.dp, bottom = 4.dp))
+                        }
                     }
+                    item(row.key) { ListRow(row, thumbs, row.key == hero.key, { chosenKey = row.key }) { connectRow(row, cards, a, acts) } }
                 }
-                item(row.key) { ListRow(row, thumbs, row.key == hero.key, { chosenKey = row.key }) { connectRow(row, cards, a, acts) } }
             }
-        }
-        Spacer(Modifier.width(16.dp))
-        // The chosen computer as big as the window allows while its Connect stays in view.
-        BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
-            val fit = ((maxHeight - 250.dp) * (16f / 9f)).coerceAtLeast(320.dp)
-            // Next to the list, as on the desktop, rather than centred with a gap between them.
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
-                horizontalAlignment = Alignment.Start) {
-                Box(Modifier.widthIn(max = fit).fillMaxWidth()) {
-                    CompositionLocalProvider(LocalHero provides true) { FullCard(hero, cards, thumbs, implemented, a, account, acts) }
-                }
+            Spacer(Modifier.width(gap))
+            Column(Modifier.width(cardW).fillMaxHeight().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+                CompositionLocalProvider(LocalHero provides true) { FullCard(hero, cards, thumbs, implemented, a, account, acts) }
             }
         }
     }

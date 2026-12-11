@@ -97,9 +97,9 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         SwitchRow("Play sound here", audio) { audio = it; model.playHostAudio = it }
                         SwitchRow("Share clipboard", clipboard) { clipboard = it; model.shareClipboard = it }
                     }
-                    GroupText("Paired on this phone") {
+                    GroupText("Paired on this device") {
                         if (computers.isEmpty()) {
-                            Text("No computers paired on this phone.",
+                            Text("No computers paired on this device.",
                                 color = c.textDim, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(vertical = 8.dp))
                         }
                         computers.forEach { (id, name) ->
@@ -161,7 +161,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                 }
             }
             Spacer(Modifier.width(20.dp))
-            Column(Modifier.weight(1f).widthIn(max = 760.dp)) {
+            Box(Modifier.weight(1f)) { Column(Modifier.widthIn(max = 820.dp).fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.padding(bottom = 12.dp)) {
                     Text(sections[section.coerceIn(0, 2)].first, color = c.text, style = com.pcremote.ui.theme.displayStyle(28))
                     Spacer(Modifier.width(12.dp))
@@ -169,7 +169,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         modifier = Modifier.padding(bottom = 5.dp))
                 }
                 body()
-            }
+            } }
         }
     } else Column(modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, top = 8.dp)) {
         SegmentedControl(sections.map { it.first }, section.coerceIn(0, 2)) { section = it }

@@ -47,7 +47,7 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
     // In a wide window the page keeps a readable width in the middle; the wheel scrolls it anywhere.
     val wide = com.pcremote.home.LocalWide.current
     Box(modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.TopCenter) {
-    Column(Modifier.fillMaxWidth().widthIn(max = if (wide) 680.dp else androidx.compose.ui.unit.Dp.Infinity)
+    Column(Modifier.widthIn(max = if (wide) 680.dp else androidx.compose.ui.unit.Dp.Infinity).fillMaxWidth()
         .padding(horizontal = 20.dp, vertical = if (wide) 16.dp else 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (user == null) {
