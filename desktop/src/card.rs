@@ -255,7 +255,7 @@ fn ping_readout(ui: &egui::Ui, at: egui::Pos2, pings: &[Option<u16>], bar_h: f32
     let latest = pings.iter().rev().flatten().next().copied();
     let mut x = at.x;
     if let Some(ms) = latest {
-        let bars = egui::Rect::from_min_max(egui::pos2(x, at.y - bar_h), egui::pos2(x + bar_h * 3.1, at.y));
+        let bars = egui::Rect::from_min_max(egui::pos2(x, at.y - bar_h), egui::pos2(x + bar_h * 4.8, at.y));
         design::ping_bars(ui.painter(), bars, pings, previews::PING_HISTORY);
         x = bars.right() + 12.;
         let big = ui.fonts_mut(|f| f.layout_no_wrap(format!("{ms} ms"), design::display((bar_h * 0.8).round()), design::ACCENT));
@@ -278,23 +278,31 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     let mut clicked = Action::default();
     let can_connect = card.connect == Some(true);
     let width = ui.available_width();
-    let height = (width * 9. / 16.).clamp(240., 420.).round();
+    // Fill the column down to the status bar, as in the mock, but never taller than it is wide.
+    // The visible area's bottom, so this works inside a scroll area too.
+    let room = ui.clip_rect().bottom() - ui.cursor().top();
+    let height = if room.is_finite() { (room - 16.).clamp(240., width * 0.95) } else { (width * 9. / 16.).clamp(240., 420.) }.round();
     let sense = if can_connect { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
     const R: u8 = 20;
+    // A soft mint glow under the card, the mock's box-shadow.
+    ui.painter().add(egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_rgba_unmultiplied(10, 255, 182, 26) }.as_shape(rect, R));
     ui.painter().rect_filled(rect, R, Color32::from_rgb(5, 7, 10));
     match card.preview {
         Some(texture) => {
             let [w, h] = texture.size();
-            let uv = crate::previews::cover_uv_for(w, h, rect.width() / rect.height());
-            egui::Image::new(texture).uv(uv).corner_radius(R).paint_at(ui, rect);
+            // The screen fills the card above the band, as in the mock; the band sits below it, not over it.
+            let shot = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.bottom() - 130.));
+            let uv = crate::previews::cover_uv_for(w, h, shot.width() / shot.height());
+            egui::Image::new(texture).uv(uv).corner_radius(egui::CornerRadius { nw: R, ne: R, sw: 0, se: 0 }).paint_at(ui, shot);
         }
         None => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(rect.center() - egui::vec2(0., 50.), egui::vec2(44., 44.)), if can_connect { design::MUTED } else { design::LINE }),
     }
     // The band: name, ping and Connect sit on the picture, so the screen stays the largest thing.
-    let band_h = 140.;
+    let band_h = 130.;
     let band = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - band_h), rect.max);
-    ui.painter().rect_filled(band, egui::CornerRadius { nw: 0, ne: 0, sw: R, se: R }, Color32::from_rgba_unmultiplied(6, 8, 11, 214));
+    let solid = Color32::from_rgb(9, 13, 18);
+    ui.painter().rect_filled(band, egui::CornerRadius { nw: 0, ne: 0, sw: R, se: R }, solid);
     // Connect at the band's right.
     let connect_h: f32 = 48.;
     let mut connect_w = 0.;
@@ -445,7 +453,7 @@ mod tests {
     fn a_preview_does_not_make_the_card_taller_than_it_needs_to_be() {
         let plain = height(640., "Garage PC", false);
         let with = height(640., "Garage PC", true);
-        assert!((plain - (design::CONTROL + 2. * MARGIN)).abs() < 1.5, "plain {plain}");
+        assert!((plain - (design::CONTROL + 2. * MARGIN)).abs() < 2.5, "plain {plain}"); // Inter sets two lines 2 px taller than egui's face.
         assert!((with - (previews::HEIGHT + 2. * MARGIN)).abs() < 0.5);
         assert!(with - plain <= 13.);
     }

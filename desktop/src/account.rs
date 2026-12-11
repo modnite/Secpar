@@ -2916,10 +2916,16 @@ fn review_textures(ctx: &eframe::egui::Context) -> previews::Cache<eframe::egui:
     use eframe::egui::{Color32, ColorImage, TextureOptions};
     let mut cache = previews::Cache::default();
     if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("preview")) {
-        // Flat blocks standing in for a desktop, so edges and rounding are easy to judge.
+        // A dusk skyline standing in for a desktop, the same scene as the mocks.
         let (w, h) = (320usize, 180usize);
-        let mut pixels = vec![Color32::from_rgb(30, 70, 110); w * h];
-        for (x0, y0, x1, y1, color) in [(0, 152, 320, 180, Color32::from_rgb(20, 24, 30)), (24, 20, 190, 120, Color32::from_rgb(235, 238, 244)), (120, 56, 296, 140, Color32::from_rgb(60, 66, 80))] {
+        let mut pixels = Vec::with_capacity(w * h);
+        for y in 0..h {
+            let t = y as f32 / h as f32;
+            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
+            for _ in 0..w { pixels.push(Color32::from_rgb(mix(22, 38), mix(30, 52), mix(42, 70))); }
+        }
+        for (x0, y0, x1, y1, color) in [(60, 78, 112, 150, Color32::from_rgb(52, 68, 92)), (124, 104, 156, 150, Color32::from_rgb(58, 76, 102)),
+            (210, 40, 286, 150, Color32::from_rgb(46, 62, 86)), (0, 150, 320, 180, Color32::from_rgb(34, 48, 36))] {
             for y in y0..y1 { for x in x0..x1 { pixels[y * w + x] = color; } }
         }
         let image = ColorImage { size: [w, h], source_size: eframe::egui::vec2(w as f32, h as f32), pixels };

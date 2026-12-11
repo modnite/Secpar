@@ -24,6 +24,9 @@ pub const CONTROL: f32 = 32.;
 pub fn configure(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(DISPLAY.into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../../assets/fonts/SpaceGrotesk-Bold.ttf"))));
+    // Inter for body text, as in the mocks; egui's own face stays behind it for anything Inter lacks.
+    fonts.font_data.insert("inter".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../../assets/fonts/Inter-Medium.ttf"))));
+    if let Some(body) = fonts.families.get_mut(&egui::FontFamily::Proportional) { body.insert(0, "inter".into()); }
     // Space Grotesk first, then the body face for anything it lacks.
     let mut display = vec![DISPLAY.to_string()];
     display.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
