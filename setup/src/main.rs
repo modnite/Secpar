@@ -397,6 +397,8 @@ impl eframe::App for Setup {
             ui.spacing_mut().item_spacing = egui::vec2(10., 10.);
             let (title, text): (&str, String) = match (&step, updating) {
                 (Step::Ready, false) => ("Install Secpar", "Connect to your computers, or let your paired devices connect to this PC.".into()),
+                (Step::Ready, true) if self.existing.as_ref().is_some_and(|e| e.0 == VERSION) => ("Reinstall Secpar", format!(
+                    "Secpar {VERSION} is already on this PC. This installs it again. Your settings, pairings and friends stay as they are.")),
                 (Step::Ready, true) => ("Update Secpar", format!(
                     "Secpar {} is on this PC. This updates it to {VERSION}. Your settings, pairings and friends stay as they are.",
                     self.existing.as_ref().map(|e| e.0.as_str()).unwrap_or(""))),
@@ -446,7 +448,8 @@ impl eframe::App for Setup {
             row.spacing_mut().item_spacing.x = 10.;
             match &step {
                 Step::Ready | Step::Failed(_) => {
-                    let label = if updating { "Update" } else { "Install" };
+                    let same = self.existing.as_ref().is_some_and(|e| e.0 == VERSION);
+                    let label = if same { "Reinstall" } else if updating { "Update" } else { "Install" };
                     let label = if matches!(step, Step::Failed(_)) { "Try again" } else { label };
                     if pill(&mut row, label, true, !self.folder.trim().is_empty()).clicked() && std::env::var_os("SECPAR_SETUP_PAGE").is_none() {
                         self.install(ctx);
