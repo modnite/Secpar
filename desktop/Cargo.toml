@@ -65,10 +65,12 @@ tauri-winres = "0.3.6"
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native"] }
 
 # Controllers on Windows and macOS come through SDL's gamepad mappings (Linux reads evdev).
-[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-sdl3-sys = { version = "=0.7.3", default-features = false, features = ["build-from-source-static", "no-sdl-libc", "no-sdl-audio", "no-sdl-video", "no-sdl-gpu", "no-sdl-render", "no-sdl-camera", "no-sdl-haptic", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
+# macOS builds SDL with the C library: its I/O code needs errno there.
+[target.'cfg(target_os = "macos")'.dependencies]
+sdl3-sys = { version = "=0.7.3", default-features = false, features = ["build-from-source-static", "no-sdl-audio", "no-sdl-video", "no-sdl-gpu", "no-sdl-render", "no-sdl-camera", "no-sdl-haptic", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
 
 [target.'cfg(windows)'.dependencies]
+sdl3-sys = { version = "=0.7.3", default-features = false, features = ["build-from-source-static", "no-sdl-libc", "no-sdl-audio", "no-sdl-video", "no-sdl-gpu", "no-sdl-render", "no-sdl-camera", "no-sdl-haptic", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
 # The hosting service and server run from this same executable (--service, --server).
 secpar-host = { path = "../host/src-tauri", default-features = false }
 raw-window-handle = "0.6.2"
