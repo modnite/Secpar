@@ -1,0 +1,25 @@
+[package]
+name = "secpar-setup"
+version = "4.2.0-r69"
+edition = "2021"
+license = "GPL-3.0"
+description = "Secpar Setup: the Windows installer window, in the app's look, around the NSIS installer"
+publish = false
+
+[dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["wgpu", "default_fonts"] }
+wgpu = { version = "27", default-features = false, features = ["dx12"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+rfd = { version = "0.15", default-features = false }
+raw-window-handle = "0.6.2"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_Graphics_Dwm", "Win32_Security"] }
+
+[build-dependencies]
+tauri-winres = "0.3.6"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
