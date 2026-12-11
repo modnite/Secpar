@@ -1,4 +1,4 @@
-//! The Windows client reads SDL's mapped gamepads on the controller worker thread.
+//! The Windows and macOS clients read SDL's mapped gamepads on the controller worker thread.
 use super::{logic::*, Source};
 use sdl3_sys::{
     gamepad::*,
@@ -227,6 +227,7 @@ mod tests {
     /// Every controller type a Windows host creates, read back through SDL as a game would: A held,
     /// left stick right and up, left trigger half way. Needs libVIIPER.dll beside the test and the
     /// usbip-win2 driver: `cargo test --lib host_controller_kinds -- --ignored`.
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn host_controller_kinds_read_back_as_sent() {

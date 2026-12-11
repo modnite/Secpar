@@ -8,6 +8,7 @@ import android.util.Base64
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -253,6 +254,43 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
         }
         onDispose { activity?.streamChords = null }
     }
+    // This device's microphone on the computer, as on the desktop: the menu row asks, the computer
+    // answers dev.ready, then MIC packets flow on the stream until either side stops it.
+    toolbar.micOffered = (agent as? AgentState.Online)?.caps?.contains("mic") == true && MicCapture.supported
+    val mic = remember { java.util.concurrent.atomic.AtomicReference<MicCapture?>() }
+    val currentPipe by rememberUpdatedState(pipe)
+    val micStopped: (String?) -> Unit = { reason ->
+        mic.getAndSet(null)?.stop()
+        toolbar.micLive = false
+        if (toolbar.micOn) { toolbar.micOn = false; reason?.let { toolbar.notice = "Microphone: $it" } }
+    }
+    val askMic = rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted && toolbar.micOn) session.send(Msg.DevStart("mic"))
+        else micStopped("allow Secpar to use the microphone in Android's settings")
+    }
+    LaunchedEffect(session) {
+        session.conn.incoming.collect { m ->
+            when {
+                m is Msg.DevReady && m.kind == "mic" -> if (toolbar.micOn && mic.get() == null) {
+                    toolbar.micLive = true
+                    mic.set(MicCapture({ n, p -> currentPipe?.sendMic(n, p) }) { reason ->
+                        scope.launch { session.send(Msg.DevStop("mic")); micStopped(reason) }
+                    })
+                }
+                m is Msg.DevStop && m.kind == "mic" -> micStopped(m.msg)
+                // A computer that predates the microphone: never end the stream over it.
+                m is Msg.Error && (m.of == "dev.start" || m.of == "dev.stop") -> micStopped(m.msg.ifEmpty { null })
+            }
+        }
+    }
+    // A new stream (a reconnect) starts without the computer's microphone: ask again.
+    LaunchedEffect(pipe) {
+        mic.getAndSet(null)?.stop(); toolbar.micLive = false
+        if (pipe != null && toolbar.micOn) session.send(Msg.DevStart("mic"))
+    }
+    DisposableEffect(Unit) {
+        onDispose { mic.getAndSet(null)?.stop(); if (toolbar.micOn) session.send(Msg.DevStop("mic")); toolbar.micOn = false; toolbar.micLive = false }
+    }
     val trackpad = remember { TrackpadModel(settings.pointerSpeed, settings.naturalScroll) }
     val pointer = remember(pipe) { LocalPointer() }
     val direct = remember { DirectTouchModel(settings.naturalScroll) }
@@ -276,6 +314,12 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             }
             override fun reopenAudio() { pipe?.reopenAudio() }
             override fun setMuted(on: Boolean) { pipe?.setMuted(on) }
+            override fun setMic(on: Boolean) {
+                if (!on) { session.send(Msg.DevStop("mic")); micStopped(null); return }
+                if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED) session.send(Msg.DevStart("mic"))
+                else askMic.launch(android.Manifest.permission.RECORD_AUDIO)
+            }
             override fun selectDisplay(id: String) {
                 // The old stream says goodbye at once; Windows keeps its stream, so the guard lapses by itself.
                 moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }

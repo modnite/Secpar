@@ -50,6 +50,14 @@ impl EscapeKeys {
     }
 }
 
+/// What a native keyboard source (Wayland, X11, the macOS tap) hands the window: a key for the host,
+/// or the escape chord.
+#[allow(dead_code)]
+pub enum Output {
+    Key(u16, bool),
+    Escape(Escape),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Escape {
     Fullscreen,

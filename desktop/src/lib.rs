@@ -26,6 +26,10 @@ mod input;
 mod keys;
 #[cfg(target_os="linux")]
 mod wayland_keys;
+#[cfg(target_os = "linux")]
+mod x11_keys;
+#[cfg(target_os = "macos")]
+mod mac_keys;
 #[cfg(windows)]
 mod keyhook;
 mod stream_menu;
@@ -348,9 +352,13 @@ struct App {
     fs: keys::Fullscreen,
     focused: bool,
     #[cfg(target_os="linux")]
-    wayland: Option<wayland_keys::Keyboard>,
+    wayland: Option<wayland_keys::SystemKeys>,
     #[cfg(target_os="linux")]
     wayland_hooked: bool,
+    #[cfg(target_os="macos")]
+    mac_keys: mac_keys::Keyboard,
+    #[cfg(target_os="macos")]
+    mac_hooked: bool,
     pads: gamepad::Runner,
     /// A pairing link being typed, and whether its box is open. Only used without an account.
     pair_link: String,
@@ -391,7 +399,7 @@ impl App {
             #[cfg(windows)]
             native_window::NativeWindow::from_context(cc),
             #[cfg(target_os = "linux")]
-            wayland_keys::Keyboard::new(cc),
+            wayland_keys::SystemKeys::new(cc),
         )
     }
 
@@ -400,7 +408,7 @@ impl App {
         #[cfg(any(windows, target_os = "linux"))] tray: Option<tray::Tray>,
         gpu: Option<gpu::Handle>,
         #[cfg(windows)] native: Option<native_window::NativeWindow>,
-        #[cfg(target_os = "linux")] wayland: Option<wayland_keys::Keyboard>,
+        #[cfg(target_os = "linux")] wayland: Option<wayland_keys::SystemKeys>,
     ) -> Self {
         design::configure(ctx);
         #[cfg(target_os = "linux")]
@@ -508,6 +516,10 @@ impl App {
             wayland,
             #[cfg(target_os="linux")]
             wayland_hooked: false,
+            #[cfg(target_os="macos")]
+            mac_keys: Default::default(),
+            #[cfg(target_os="macos")]
+            mac_hooked: false,
             pads: Default::default(),
             pair_link: String::new(),
             pair_open: false,
@@ -928,6 +940,29 @@ impl App {
         }
         if wanted {ctx.request_repaint_after(Duration::from_millis(8));}
     }
+    /// The macOS event tap: system shortcuts go to the host while the stream has the keyboard.
+    #[cfg(target_os="macos")]
+    fn manage_mac_keys(&mut self,ctx:&egui::Context) {
+        let wanted=keys::HookWanted {setting:self.client.system_keys,stream_on_screen:self.stream_active(),
+            window_focused:self.focused,keys_go_to_host:self.remote_keyboard && !self.stream_menu_open,
+            keyboard_allowed:self.keyboard_allowed()}.yes();
+        #[cfg(feature="ui-review")]
+        let wanted=wanted && std::env::var_os("SECPAR_REVIEW_HOOK").is_some();
+        let (active,events,notice)=self.mac_keys.update(wanted,self.client.escape,ctx);
+        if let Some(notice)=notice {self.notice=Some(notice.into());}
+        if active!=self.mac_hooked {
+            self.mac_hooked=active;
+            for message in self.input.keys_to_hook(active){self.send(Command::Input(message));}
+        }
+        for event in events {
+            match event {
+                keys::Output::Key(vk,down)=>self.send(Command::Input(serde_json::json!({"t":"key","vk":vk,"down":down}))),
+                keys::Output::Escape(action)=>self.escape(ctx,action),
+            }
+        }
+        // The tap passes keys through when the window stops checking in.
+        if wanted {ctx.request_repaint_after(Duration::from_millis(250));}
+    }
     /// Keeps the Windows keyboard hook up exactly while the host should get every key.
     #[cfg(windows)]
     fn manage_key_hook(&mut self, ctx: &egui::Context) {
@@ -1246,6 +1281,15 @@ impl eframe::App for App {
             // The native stream has the exact key order, including Meta. Do not send
             // egui's duplicate keyboard events or trigger the escape chord twice.
             if self.wayland_hooked {
+                raw.events.retain(|event|!matches!(event,UiEvent::Key{..}|UiEvent::Copy|UiEvent::Cut|UiEvent::Paste(_)|UiEvent::Text(_)));
+            }
+        }
+        #[cfg(target_os="macos")]
+        {
+            self.focused=raw.focused;
+            self.manage_mac_keys(ctx);
+            // The tap has the exact key order, including Cmd. Do not send egui's duplicates.
+            if self.mac_hooked {
                 raw.events.retain(|event|!matches!(event,UiEvent::Key{..}|UiEvent::Copy|UiEvent::Cut|UiEvent::Paste(_)|UiEvent::Text(_)));
             }
         }

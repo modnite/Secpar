@@ -69,5 +69,10 @@ class StreamStripTest {
         assertNull(StreamChords.match(KeyEvent.KEYCODE_Q, ctrl = true, alt = false))
         assertNull(StreamChords.match(KeyEvent.KEYCODE_Q, ctrl = false, alt = true))
         assertNull(StreamChords.match(KeyEvent.KEYCODE_W, ctrl = true, alt = true))
+        // The chosen escape keys must be down exactly, as on the desktop.
+        assertNull(StreamChords.match(KeyEvent.KEYCODE_Q, ctrl = true, alt = true, shift = true))
+        assertEquals(StreamChord.DISCONNECT, StreamChords.match(KeyEvent.KEYCODE_Q, ctrl = true, alt = false, shift = true, keys = EscapeKeys.CTRL_SHIFT))
+        assertNull(StreamChords.match(KeyEvent.KEYCODE_Q, ctrl = true, alt = true, keys = EscapeKeys.CTRL_SHIFT))
+        assertEquals(StreamChord.TOGGLE_BUTTON, StreamChords.match(KeyEvent.KEYCODE_S, ctrl = true, alt = true, shift = true, keys = EscapeKeys.CTRL_ALT_SHIFT))
     }
 }

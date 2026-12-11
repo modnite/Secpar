@@ -143,6 +143,9 @@ class Receiver(
         later { send(Header(Prs.INPUT), payload) }
     }
 
+    /** One microphone packet ([Prs.MIC]): `payload` is captureUs then 20 ms of Opus. */
+    fun sendMic(number: Int, payload: ByteArray) = later { send(Header(Prs.MIC, frameId = number), payload) }
+
     /** Converts a host capture timestamp to our clock (PROBE-estimated offset). */
     fun hostToLocalUs(hostUs: Long) = hostUs - offsetUs
     fun audioCaptureToLocalUs(hostUs: Long): Long? = if (clockReady) hostToLocalUs(hostUs) else null

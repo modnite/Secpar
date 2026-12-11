@@ -393,7 +393,8 @@ class MainActivity : ComponentActivity() {
             return true
         }
         if (chords != null && event.isFromSource(android.view.InputDevice.SOURCE_KEYBOARD) && event.device?.isVirtual == false) {
-            val chord = com.pcremote.stream2.StreamChords.match(event.keyCode, event.isCtrlPressed, event.isAltPressed)
+            val chord = com.pcremote.stream2.StreamChords.match(event.keyCode, event.isCtrlPressed, event.isAltPressed,
+                event.isShiftPressed, com.pcremote.settings.SettingsModel.get(this).escapeKeys)
             if (chord != null) {
                 if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) { chordKey = event.keyCode; chords(chord) }
                 return true

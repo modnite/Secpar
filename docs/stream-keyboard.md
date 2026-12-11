@@ -53,7 +53,12 @@ that registration and restores it when the hook comes down. The ignored test
 
 The wire protocol carries Windows virtual keys. The hook sends the virtual key the client
 layout reports, with left and right Shift, Ctrl, Alt and Win kept apart. The host maps it to
-its own layout. Auto-repeat is not resent, as before: the host keeps the key down.
+its own layout. A held key repeats on the host as it does on the client: every client sends the
+repeat downs it gets (Windows hook, the window's key events, Android's repeat count). A Windows host
+injects each one, because Windows does not repeat injected keys; a Linux host drops them, because
+its compositor repeats held keys itself. Wayland sends no repeat events at all, so while the
+Linux client has the keyboard through `keyboard-shortcuts-inhibit` it repeats the last key pressed
+itself, at the compositor's `repeat_info` rate and delay, and never modifiers (4.2.0-r69).
 
 ## What cannot be intercepted
 
@@ -63,7 +68,16 @@ its own layout. Auto-repeat is not resent, as before: the host keeps the key dow
 - Linux on Wayland: the client asks the compositor to pass its shortcuts with the
   `keyboard-shortcuts-inhibit` protocol (`desktop/src/wayland_keys.rs`) while the stream has
   the keyboard. On KDE Plasma 6.8 (the X250) Super reaches the host and the launcher stays
-  closed; checked 2026-12-04 by streaming the X250's client into the main PC. X11 has no grab.
+  closed; checked 2026-12-04 by streaming the X250's client into the main PC. On X11 the client grabs the keyboard for its own window instead
+  (`desktop/src/x11_keys.rs`, 4.2.0-r69), on a connection of its own, with XKB detectable
+  auto-repeat so held keys repeat on the host. While the grab is up, volume and media keys go
+  to the host too.
+- macOS: a session event tap (`desktop/src/mac_keys.rs`, 4.2.0-r69) takes keys before macOS
+  acts on them while the stream has the keyboard, so Cmd+Tab, Cmd+Space and Mission Control
+  reach the host (Cmd is Win, Option is Alt). macOS creates the tap only once Secpar is allowed
+  under Privacy & Security > Accessibility; until then keys reach the host through the window as
+  before and the stream says once how to allow it. Keys pass through if the window stops checking
+  in for 2 s. Not verified on a Mac yet.
 - Android: a physical keyboard's Meta key maps to Win (`DesktopInput.virtualKey`), but some
   Android versions and launchers take Meta for their own shortcuts before the app sees it.
 - A per-session "keyboard disabled" state does not exist in the protocol yet. The hook

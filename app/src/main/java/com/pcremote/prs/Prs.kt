@@ -16,6 +16,8 @@ object Prs {
     const val IDR = 6; const val CURSOR = 7; const val PROBE = 8; const val BYE = 9
     /** Client asks for lost video packets again: frame id (u32), then fragment indices (u16 each). */
     const val NACK = 10
+    /** Client's microphone: frame id = packet number, then captureUs (u64) and 20 ms of Opus. */
+    const val MIC = 11
     /** PROBE flag: a timing probe on the other path; hosts listing `pathprobe` answer it without moving the stream. */
     const val PATH_TEST = 1
 
