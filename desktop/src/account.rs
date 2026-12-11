@@ -302,7 +302,11 @@ fn run_power(connection: OwnedConnection, action: &'static str, name: String, ct
             Ok(runtime) => runtime.block_on(async {
                 let device = crate::device_name();
                 let (connected, paired) = match connection {
-                    OwnedConnection::Cached { computer, .. } => (Connected::reconnect(computer, &device).await, None),
+                    OwnedConnection::Cached { computer, .. } => {
+                        let connected = Connected::reconnect(computer, &device).await;
+                        if let Ok(c) = &connected { save_learned(c); }
+                        (connected, None)
+                    }
                     OwnedConnection::Pair { owner, id, pairing } => {
                         let connected = Connected::pair_lan_first(pairing, &device).await;
                         let paired = connected.as_ref().ok().map(|c| (owner, id, c.computer.clone()));
@@ -1838,7 +1842,32 @@ fn action_body(action: &Action) -> Option<Value> {
 }
 pub(crate) fn owned_key(owner: &str, id: &str) -> Result<String,String> {
     path_id(owner)?; path_id(id)?;
-    Ok(format!("owned-pairing:{owner}:{id}"))
+    let key = format!("owned-pairing:{owner}:{id}");
+    if let Ok(mut keys) = credential_keys().lock() { keys.insert(id.to_string(), key.clone()); }
+    Ok(key)
+}
+/// True the first time in this run that `id` is re-paired for a missing relay.
+fn relay_repair_once(id: &str) -> bool {
+    static ASKED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    ASKED.get_or_init(Default::default).lock().map(|mut asked| asked.insert(id.to_string())).unwrap_or(false)
+}
+/// Where each account computer's credential is saved, by computer id, for `save_learned`.
+fn credential_keys() -> &'static std::sync::Mutex<HashMap<String, String>> {
+    static KEYS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(Default::default)
+}
+/// A connection that found the relay ticket the saved credential lacked (it was paired while the
+/// relay was out of reach) saves the credential again, so the computer is reachable from outside
+/// the LAN from then on. Android does the same with every `remote` it gets.
+pub(crate) fn save_learned(connected: &Connected) {
+    if !connected.relay_learned { return; }
+    let key = credential_keys().lock().ok().and_then(|keys| keys.get(&connected.computer.id).cloned());
+    let Some(key) = key else { return };
+    let still_ours = vault::load(&key).ok().flatten().and_then(|v| serde_json::from_str::<Computer>(&v).ok())
+        .is_some_and(|saved| saved.fingerprint == connected.computer.fingerprint && saved.token == connected.computer.token);
+    if still_ours {
+        if let Ok(value) = serde_json::to_string(&connected.computer) { let _ = vault::save(&key, &value); }
+    }
 }
 struct PendingGuest {
     id: String,
@@ -1913,7 +1942,17 @@ fn ms(since: Instant) -> u64 { since.elapsed().as_millis() as u64 }
 /// date, or asks the computer for a new one through the account.
 async fn connect_owned(api: &Api, owner: &str, id: &str, known: &[OwnedComputer], saved: &impl Fn(&str, &str) -> Option<Computer>, pending_pair: &mut Option<PendingPair>, events: &mpsc::Sender<Event>) -> Result<String, (StatusCode, String)> {
     let started = Instant::now();
-    let credential = saved(owner, id);
+    let mut credential = saved(owner, id);
+    // A credential without the relay only works on the LAN. When the account says the computer is
+    // online, ask it for a fresh credential once per run: away from home that is the only way in,
+    // and at home the new one comes with the relay as well.
+    if credential.as_ref().is_some_and(|c| c.relay.is_none())
+        && known.iter().any(|c| c.id == id && c.online == 1 && c.linked == 1)
+        && relay_repair_once(id)
+    {
+        connlog::note(id, "credential", "no relay, asking the account", ms(started));
+        credential = None;
+    }
     if plan_open(known, id, credential.as_ref().map(|c| &c.fingerprint)) == Plan::UseSaved {
         if let Some(credential) = credential {
             *pending_pair = None;

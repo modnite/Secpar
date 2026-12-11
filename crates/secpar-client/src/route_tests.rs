@@ -93,7 +93,13 @@ async fn host(ips: &[&str], deny: bool) -> Host {
                             }
                             _ => return,
                         };
+                        let welcomed = reply["t"] == "welcome";
                         let _ = ws.send(Message::text(reply.to_string())).await;
+                        // Like the real host: the relay ticket follows every welcome.
+                        if welcomed {
+                            let remote = json!({"t": "remote", "url": "wss://relay.example", "dev": "dev1", "ticket": token()});
+                            let _ = ws.send(Message::text(remote.to_string())).await;
+                        }
                         while let Some(Ok(m)) = ws.next().await {
                             if m.is_close() {
                                 break;
@@ -268,4 +274,24 @@ async fn pairing_with_a_silent_address_in_front_is_quick() {
     // 200 ms of stagger and the wait for remote credentials, which this host has none to send.
     assert!(started.elapsed() < ms(900), "{:?}", started.elapsed());
     assert_eq!(c.direct_host.as_deref(), Some("127.0.0.1"));
+}
+
+#[tokio::test]
+async fn a_credential_without_the_relay_learns_it_on_the_lan() {
+    let (_real, _holes, computer) = rig(0, false).await;
+    assert!(computer.relay.is_none());
+    let c = Connected::reconnect_with(computer, "Test", &timing()).await.unwrap();
+    assert!(c.relay_learned);
+    let relay = c.computer.relay.as_ref().expect("relay learned");
+    assert_eq!(relay.url, "wss://relay.example");
+    assert_eq!(relay.dev, "dev1");
+}
+
+#[tokio::test]
+async fn a_credential_with_the_relay_is_left_alone() {
+    let (_real, _holes, mut computer) = rig(0, false).await;
+    computer.relay = Some(relay_to(9));
+    let c = Connected::reconnect_with(computer, "Test", &timing()).await.unwrap();
+    assert!(!c.relay_learned);
+    assert_eq!(c.computer.relay.as_ref().unwrap().url, "wss://127.0.0.1:9");
 }
