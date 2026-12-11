@@ -403,11 +403,13 @@ pub fn list_heading(ui: &mut egui::Ui, text: &str) {
 }
 
 /// A pill text field with a leading search glyph. Returns its response.
-pub fn search(ui: &mut egui::Ui, text: &mut String, hint: &str) -> egui::Response {
+pub fn search(ui: &mut egui::Ui, text: &mut String, hint: &str) -> egui::Response { search_with(ui, text, hint, crate::icons::Icon::Search) }
+/// A search field with another glyph, such as the add-a-friend person.
+pub fn search_with(ui: &mut egui::Ui, text: &mut String, hint: &str, glyph: crate::icons::Icon) -> egui::Response {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, CONTROL), egui::Sense::hover());
     ui.painter().rect_filled(rect, (CONTROL / 2.) as u8, RAISED);
-    crate::icons::paint(ui, crate::icons::Icon::Search, egui::Rect::from_center_size(egui::pos2(rect.left() + 18., rect.center().y), egui::vec2(14., 14.)), MUTED);
+    crate::icons::paint(ui, glyph, egui::Rect::from_center_size(egui::pos2(rect.left() + 18., rect.center().y), egui::vec2(14., 14.)), MUTED);
     let field = egui::Rect::from_min_max(egui::pos2(rect.left() + 30., rect.top()), egui::pos2(rect.right() - 10., rect.bottom()));
     ui.put(field, egui::TextEdit::singleline(text).hint_text(hint).frame(false).vertical_align(egui::Align::Center).margin(egui::vec2(2., 0.)))
 }

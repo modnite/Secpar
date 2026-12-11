@@ -78,14 +78,23 @@ impl Friend {
 }
 /// What this friend may do on the computers you host. Shown beside the name.
 /// A friend's computer as a pill: its name and a mint play button. True when clicked.
-fn computer_chip(ui: &mut eframe::egui::Ui, name: &str, hint: &str, enabled: bool) -> bool {
+fn computer_chip(ui: &mut eframe::egui::Ui, name: &str, hint: &str, enabled: bool, ping: Option<u16>) -> bool {
     use eframe::egui;
     use crate::design;
     let g = ui.fonts_mut(|f| f.layout_no_wrap(name.to_string(), design::display(13.), design::TEXT));
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(g.size().x + 54., 36.), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    // The latest round trip, as on the mock: signal glyph and ms between the name and play.
+    let ms = ping.map(|ms| ui.fonts_mut(|f| f.layout_no_wrap(format!("{ms} ms"), egui::FontId::proportional(12.), design::MUTED)));
+    let extra = ms.as_ref().map_or(0., |m| m.size().x + 34.);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(g.size().x + 54. + extra, 36.), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
     let fill = if enabled && response.hovered() { egui::Color32::from_rgb(30, 39, 52) } else { design::RAISED };
     ui.painter().rect(rect, 18, fill, egui::Stroke::new(1_f32, design::LINE), egui::StrokeKind::Inside);
+    let name_w = g.size().x;
     ui.painter().galley(egui::pos2(rect.left() + 14., rect.center().y - g.size().y / 2.), g, if enabled { design::TEXT } else { design::MUTED });
+    if let (Some(m), Some(ms)) = (ms, ping) {
+        let x = rect.left() + 14. + name_w + 10.;
+        design::signal(ui.painter(), egui::pos2(x, rect.center().y + 6.), 12., design::signal_level(ms));
+        ui.painter().galley(egui::pos2(x + 22., rect.center().y - m.size().y / 2.), m, design::MUTED);
+    }
     let play = egui::Rect::from_center_size(egui::pos2(rect.right() - 18., rect.center().y), egui::vec2(26., 26.));
     ui.painter().circle_filled(play.center(), 13., if enabled { design::ACCENT } else { design::LINE });
     crate::icons::paint(ui, crate::icons::Icon::Play, play.shrink(8.), design::ON_ACCENT);
@@ -520,7 +529,12 @@ impl Panel {
                         handle: "Player".into(),
                         visible: true,
                     }),
-                    friends: if sample {
+                    friends: if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("friends-mock")) {
+                        // The Friends mock's people: three online, two offline, one asking.
+                        let f = |n: u8, handle: &str, state: &str| Friend { id: format!("00000000-0000-4000-8000-0000000001{n:02}"), handle: handle.into(), state: state.into(),
+                            requester: if state == "pending" { "someone".into() } else { own.clone() }, input: "full".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None, mic: None };
+                        vec![f(1, "Jamie", "accepted"), f(2, "Rook", "accepted"), f(3, "Sasha", "accepted"), f(4, "Dee", "accepted"), f(5, "Kofi", "accepted"), f(6, "Milo", "pending")]
+                    } else if sample {
                         vec![
                             Friend {
                                 id: "00000000-0000-4000-8000-000000000002".into(),
@@ -577,6 +591,9 @@ impl Panel {
                             FriendComputer { id: "00000000-0000-4000-8000-000000000020".into(), name: "Jamie's desktop".into(), platform: "windows".into(), owner_handle: "Jamie".into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false },
                             FriendComputer { id: "00000000-0000-4000-8000-000000000021".into(), name: "Riley's laptop".into(), platform: "linux".into(), owner_handle: "Riley".into(), connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: false },
                         ]
+                    } else if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("friends-mock")) {
+                        [("GAMER-PC", "Jamie", 40), ("Office", "Jamie", 41), ("Laptop", "Jamie", 42), ("ROOK-RIG", "Rook", 43), ("HTPC", "Rook", 44), ("STUDIO", "Sasha", 45)].iter()
+                            .map(|(name, owner, n)| FriendComputer { id: format!("00000000-0000-4000-8000-0000000000{n}"), name: (*name).into(), platform: "windows".into(), owner_handle: (*owner).into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false }).collect()
                     } else if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("friends-many")) {
                         // A friend with more computers than fit, to check the page scrolls.
                         (0..7).map(|i| FriendComputer { id: format!("00000000-0000-4000-8000-0000000000{:02}", 30 + i), name: format!("Jamie's PC {}", i + 1), platform: "windows".into(), owner_handle: "Jamie".into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false }).collect()
@@ -1204,6 +1221,7 @@ impl Panel {
         // The friend whose settings are open under their card, if any.
         let open = self.friend_selected.clone().filter(|id| accepted.iter().any(|f| &f.id == id));
         let mut pick: Option<Option<String>> = None;
+        let side_pick: std::cell::Cell<Option<Option<String>>> = std::cell::Cell::new(None);
         let wide = ui.available_width() >= 600.;
         let side_w = if wide { 236. } else { ui.available_width() };
         // Add a friend, requests and blocked people: a column at the right, or on top when narrow.
@@ -1214,7 +1232,7 @@ impl Panel {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 8.;
                 ui.label(egui::RichText::new("Add a friend").font(design::display(15.)));
-                let edit = design::search(ui, &mut this.query, "Username");
+                let edit = design::search_with(ui, &mut this.query, "Username", crate::icons::Icon::UserPlus);
                 if edit.changed() { this.query_at = Some(Instant::now()); }
                 let wanted = this.query.trim().to_string();
                 if this.asked.as_deref() != Some(&wanted) {
@@ -1261,12 +1279,37 @@ impl Panel {
                     for friend in &incoming {
                         ui.horizontal(|ui| {
                             design::avatar(ui, &friend.handle, 30., egui::Sense::hover());
-                            ui.add(egui::Label::new(egui::RichText::new(&friend.handle).font(design::display(14.))).truncate());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                // Round decline and accept, as on the mock.
+                                let busy = this.busy;
+                                let round = |ui: &mut egui::Ui, glyph: crate::icons::Icon, fill: egui::Color32, ink: egui::Color32, tip: &str| {
+                                    let (rect, hit) = ui.allocate_exact_size(egui::vec2(32., 32.), if busy { egui::Sense::hover() } else { egui::Sense::click() });
+                                    let hit = hit.on_hover_text(tip);
+                                    ui.painter().circle(rect.center(), 15.5, fill, egui::Stroke::new(1_f32, if fill == design::ACCENT { fill } else { design::LINE }));
+                                    crate::icons::paint(ui, glyph, egui::Rect::from_center_size(rect.center(), egui::vec2(15., 15.)), ink);
+                                    hit.clicked()
+                                };
+                                if round(ui, crate::icons::Icon::Close, design::SURFACE, design::MUTED, "Decline") { this.answer(Answer::DeclineFriend, friend.id.clone()); }
+                                if round(ui, crate::icons::Icon::Check, design::ACCENT, design::ON_ACCENT, "Accept") { this.answer(Answer::AcceptFriend, friend.id.clone()); }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(egui::RichText::new(&friend.handle).font(design::display(14.))).truncate());
+                                });
+                            });
                         });
-                        ui.horizontal(|ui| {
-                            if ui.add_enabled(!this.busy, design::pill("Accept", true).min_size(egui::vec2(0., 28.))).clicked() { this.answer(Answer::AcceptFriend, friend.id.clone()); }
-                            if ui.add_enabled(!this.busy, design::pill("Decline", false).min_size(egui::vec2(0., 28.))).clicked() { this.answer(Answer::DeclineFriend, friend.id.clone()); }
-                        });
+                    }
+                });
+            }
+            // Friends with nothing online: a quiet list, as on the mock. Click one for their settings.
+            let offline: Vec<&Friend> = accepted.iter().filter(|f| !this.friend_computers.iter().any(|c| c.owner_handle == f.handle)).collect();
+            if !offline.is_empty() {
+                design::surface().inner_margin(14).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.;
+                    ui.label(egui::RichText::new("Offline").font(design::display(15.)));
+                    for friend in offline {
+                        let hit = ui.add(egui::Label::new(egui::RichText::new(&friend.handle).size(12.5).color(design::MUTED)).truncate().sense(egui::Sense::click()))
+                            .on_hover_text("What they can do on your computers").on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if hit.clicked() { side_pick.set(Some(if open.as_deref() == Some(friend.id.as_str()) { None } else { Some(friend.id.clone()) })); }
                     }
                 });
             }
@@ -1319,6 +1362,8 @@ impl Panel {
             let enabled = !this.busy && !this.session_open;
             for friend in &accepted {
                 let theirs: Vec<FriendComputer> = this.friend_computers.iter().filter(|c| c.owner_handle == friend.handle).cloned().collect();
+                // Offline friends live in the side list; a card shows only while their settings are open.
+                if theirs.is_empty() && open.as_deref() != Some(friend.id.as_str()) { continue; }
                 // A friend on one of your computers right now.
                 let watching = this.computers.iter().find(|c| c.viewers.iter().any(|v| v.trim_start_matches('@').eq_ignore_ascii_case(&friend.handle))).map(|c| c.name.clone());
                 let is_open = open.as_deref() == Some(friend.id.as_str());
@@ -1331,7 +1376,7 @@ impl Panel {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.;
                             ui.label(egui::RichText::new(&friend.handle).font(design::display(17.)));
-                            let state = if theirs.is_empty() { format!("@{} · no computers online", friend.handle) } else { format!("@{} · online", friend.handle) };
+                            let state = if theirs.is_empty() { "Offline".to_string() } else if theirs.len() == 1 { "Online · 1 computer".to_string() } else { format!("Online · {} computers", theirs.len()) };
                             ui.label(egui::RichText::new(state).size(12.).color(design::MUTED));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1355,7 +1400,8 @@ impl Panel {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6., 6.);
                             for computer in &theirs {
-                                if computer_chip(ui, &computer.name, &computer.access(), enabled) { this.connect_friend(computer.clone()); }
+                let ping = this.previews.pings(&computer.id).into_iter().rev().flatten().next();
+                                if computer_chip(ui, &computer.name, &computer.access(), enabled, ping) { this.connect_friend(computer.clone()); }
                             }
                         });
                     }
@@ -1413,7 +1459,7 @@ impl Panel {
                 main(self, ui);
             }));
         }
-        if let Some(id) = pick { self.friend_selected = id; }
+        if let Some(id) = pick.or(side_pick.take()) { self.friend_selected = id; }
         if !self.note.is_empty() { ui.label(&self.note); }
     }
     /// Answers a request at once: it leaves the lists now rather than at the next refresh.
@@ -2908,6 +2954,9 @@ fn review_pings() -> previews::Previews {
     for (i, id) in ["00000000-0000-4000-8000-000000000010", "00000000-0000-4000-8000-000000000011", "00000000-0000-4000-8000-000000000013", "00000000-0000-4000-8000-000000000015", "00000000-0000-4000-8000-000000000016"].iter().enumerate() {
         let samples: Vec<Option<u16>> = steady.iter().map(|s| s.map(|v| v + i as u16 * 9)).collect();
         previews.set_pings(id, &samples);
+    }
+    for (n, ms) in [(40, 9), (41, 22), (42, 31), (43, 12), (44, 18), (45, 40)] {
+        previews.set_pings(&format!("00000000-0000-4000-8000-0000000000{n}"), &[Some(ms)]);
     }
     previews
 }
