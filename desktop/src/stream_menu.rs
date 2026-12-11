@@ -255,7 +255,7 @@ impl App {
             if collapse && strip {self.show_stream_stats=false;self.stream_menu_open=false;}
             if clicks.0 {self.stream_menu_open=!self.stream_menu_open;self.menu_page=0;}
             if clicks.2 {self.set_fullscreen(ctx,!self.fs.on);}
-            if clicks.3 {self.capture(ctx,false);self.send(Command::Stop);self.stream_menu_open=false;}
+            if clicks.3 {secpar_client::connlog::note("stream","ended","Disconnect in the stream bar",0);self.capture(ctx,false);self.send(Command::Stop);self.stream_menu_open=false;}
             if let Some((text,at))=&answer {
                 // Full for the first second, then fades out by three.
                 let fade=(1.-(at.elapsed().as_secs_f32()-1.)/2.).clamp(0.,1.);

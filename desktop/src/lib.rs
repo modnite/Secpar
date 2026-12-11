@@ -771,6 +771,7 @@ impl App {
         self.decoder = None;
         self.stream_fps=options.fps;
         self.ensure_video_decoder(&ctx);
+        secpar_client::connlog::note("video","decoder",&format!("setting {}",self.client.decoder.label()),0);
         self.client.active_decoder = None;
         self.texture = None;
         self.displays.clear();
@@ -923,6 +924,7 @@ impl App {
             keys::Escape::Fullscreen => self.set_fullscreen(ctx, !self.fs.on),
             keys::Escape::Disconnect => {
                 if self.command.is_some() {
+                    secpar_client::connlog::note("stream","ended","escape keys + Q",0);
                     self.capture(ctx, false);
                     self.send(Command::Stop);
                     self.stream_menu_open = false;
@@ -1183,6 +1185,8 @@ impl App {
                 }
                 Event::Rumble(levels) => for (id, (lo, hi)) in levels.into_iter().enumerate() { self.pads.rumble(id as u8, lo, hi); },
                 Event::Ended(s) => {
+                    // Why it ended, for Send logs: "Disconnected" is this side's own Disconnect.
+                    secpar_client::connlog::note("stream","ended",&s,0);
                     self.mic=None;self.mic_asked=false;self.host_caps.clear();
                     self.guest_error=self.guest_session && s!="Disconnected";
                     self.guest_session=false;
@@ -1237,6 +1241,7 @@ impl App {
                 }
             }
             if let Some(error) = output.error {
+                secpar_client::connlog::note("video","stopped",&format!("decoder error: {error}"),0);
                 self.status = error;
                 self.send(Command::Stop);
             }
