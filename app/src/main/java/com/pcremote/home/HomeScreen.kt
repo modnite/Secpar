@@ -5,6 +5,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import android.content.res.Configuration
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -22,6 +25,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -101,28 +109,70 @@ fun HomeScreen(
 ) {
     val c = LocalMidnight.current
     var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
-    Column(Modifier.fillMaxSize().background(c.bg).safeDrawingPadding()) {
-        Header(updateAvailable, a.updates, account, acts)
+    // DeX, desktop windowing or a tablet on a monitor: the desktop app's layout, tabs in the header.
+    val wide = com.pcremote.ui.components.rememberWideWindow()
+    Column(Modifier.fillMaxSize().background(c.bg).safeDrawingPadding()
+        .onPreviewKeyEvent { e ->
+            // Ctrl+1, 2 and 3 switch tabs from a keyboard, as on the desktop.
+            if (e.type != androidx.compose.ui.input.key.KeyEventType.KeyDown || !e.isCtrlPressed) return@onPreviewKeyEvent false
+            val to = when (e.key) {
+                androidx.compose.ui.input.key.Key.One -> HomeTab.COMPUTERS
+                androidx.compose.ui.input.key.Key.Two -> HomeTab.FRIENDS
+                androidx.compose.ui.input.key.Key.Three -> HomeTab.SETTINGS
+                else -> null
+            } ?: return@onPreviewKeyEvent false
+            tab = to; true
+        }) {
+        Header(updateAvailable, a.updates, account, acts, tabs = if (wide) ({ HeaderTabs(tab) { tab = it } }) else null)
         BrandLine()
         if (tab != HomeTab.SETTINGS) account.error?.let { ErrorBar(it, acts.dismissError) }
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter) {
-            Box(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
-                when (tab) {
-                    HomeTab.COMPUTERS -> {
-                        // Account computers reach the same round trips through this phone's pairing of them.
-                        val all = remember(pings, cards, account.computers) {
-                            pings + account.computers.mapNotNull { pc ->
-                                cards.firstOrNull { it.fingerprint.isNotEmpty() && it.fingerprint == pc.certificateFp }?.let { card -> pings[card.id]?.let { pc.id to it } }
+            Box(Modifier.widthIn(max = if (wide) 1280.dp else 760.dp).fillMaxSize()) {
+                CompositionLocalProvider(LocalWide provides wide) {
+                    when (tab) {
+                        HomeTab.COMPUTERS -> {
+                            // Account computers reach the same round trips through this phone's pairing of them.
+                            val all = remember(pings, cards, account.computers) {
+                                pings + account.computers.mapNotNull { pc ->
+                                    cards.firstOrNull { it.fingerprint.isNotEmpty() && it.fingerprint == pc.certificateFp }?.let { card -> pings[card.id]?.let { pc.id to it } }
+                                }
+                            }
+                            CompositionLocalProvider(LocalPings provides all) {
+                                if (wide) WideComputersPage(cards, thumbs, implemented, a, account, acts)
+                                else ComputersPage(cards, thumbs, implemented, a, account, acts)
                             }
                         }
-                        CompositionLocalProvider(LocalPings provides all) { ComputersPage(cards, thumbs, implemented, a, account, acts) }
+                        HomeTab.FRIENDS -> friends()
+                        HomeTab.SETTINGS -> settings()
                     }
-                    HomeTab.FRIENDS -> friends()
-                    HomeTab.SETTINGS -> settings()
                 }
             }
         }
-        TabBar(tab) { tab = it }
+        if (!wide) TabBar(tab) { tab = it }
+    }
+}
+
+/** Whether Home has the desktop layout: Friends and Settings read it to lay out their pages. */
+val LocalWide = compositionLocalOf { false }
+
+/** The desktop's header tabs: glyph and label in a pill, the chosen one filled mint. */
+@Composable
+private fun HeaderTabs(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
+    val c = LocalMidnight.current
+    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+        HomeTab.entries.forEach { t ->
+            val on = t == selected
+            Row(Modifier.height(38.dp).focusRing(MidnightShapes.pill).clip(MidnightShapes.pill)
+                .background(if (on) c.accent else Color.Transparent)
+                .hoverSurface(MidnightShapes.pill, enabled = !on)
+                .clickable(role = androidx.compose.ui.semantics.Role.Tab) { onSelect(t) }
+                .padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(painterResource(t.icon), null, tint = if (on) c.onAccent else c.textDim, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(t.label), color = if (on) c.onAccent else c.textDim, maxLines = 1,
+                    style = if (on) com.pcremote.ui.theme.chosenStyle(14) else MaterialTheme.typography.bodyMedium)
+            }
+        }
     }
 }
 
@@ -137,11 +187,13 @@ private fun BrandLine() {
 }
 
 @Composable
-private fun Header(updateAvailable: Boolean, onUpdates: () -> Unit, account: AccountUi, acts: AccountActions) {
+private fun Header(updateAvailable: Boolean, onUpdates: () -> Unit, account: AccountUi, acts: AccountActions,
+    tabs: (@Composable () -> Unit)? = null) {
     val c = LocalMidnight.current
     Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         // The version lives in Settings, so the header carries only the wordmark and its actions.
         SecparWordmark(Modifier.width(112.dp).height(27.dp))
+        if (tabs != null) { Spacer(Modifier.width(20.dp)); tabs() }
         Spacer(Modifier.weight(1f))
         HeaderAction(R.drawable.lucide_download, if (updateAvailable) "Update available" else "Check for updates", onUpdates, accent = updateAvailable)
         // Signed in, the account is one round initial whose menu holds Refresh and Sign out. Signed out,
@@ -165,7 +217,7 @@ private fun TabBar(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
             HomeTab.entries.forEach { t ->
                 val on = t == selected
                 val tint = if (on) c.accent else c.textDim
-                Column(Modifier.weight(1f).fillMaxHeight().focusRing()
+                Column(Modifier.weight(1f).fillMaxHeight().focusRing().hoverSurface()
                     .clickable(role = androidx.compose.ui.semantics.Role.Tab) { onSelect(t) },
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                     // The chosen tab's glyph sits on a dark mint pill.
@@ -222,6 +274,127 @@ private fun ComputersPage(
     }
 }
 
+/**
+ * The desktop's Computers in a wide window: the list at the left (a filter once it is long, Yours and
+ * Friends headings when both are there), the chosen computer large at the right. Double-click a row
+ * to connect, as on the desktop.
+ */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun WideComputersPage(
+    cards: List<PcCardUi>, thumbs: Map<String, ImageBitmap>, implemented: Set<Mode>, a: HomeActions,
+    account: AccountUi, acts: AccountActions,
+) {
+    val c = LocalMidnight.current
+    val rows = remember(cards, account.computers, account.friendComputers) { ComputerList.rows(cards, account.computers, account.friendComputers) }
+    if (account.user == null) {
+        // Signed out, the sign-in form alone, centred as on the desktop.
+        Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 96.dp), contentAlignment = Alignment.TopCenter) {
+            Box(Modifier.widthIn(max = 420.dp).fillMaxWidth().padding(horizontal = PageMargin)) { com.pcremote.account.SignInForm(acts, account.busy) }
+        }
+        return
+    }
+    if (rows.isEmpty()) { Box(Modifier.padding(PageMargin)) { EmptyState() }; return }
+    var chosenKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var filter by rememberSaveable { mutableStateOf("") }
+    val hero = rows.firstOrNull { it.key == chosenKey } ?: rows.firstOrNull { rowStatus(it) != ComputerStatus.OFFLINE } ?: rows.first()
+    val long = rows.size >= 5
+    val shown = if (long && filter.isNotBlank()) rows.filter { rowName(it).contains(filter.trim(), ignoreCase = true) } else rows
+    val both = rows.any { it is ComputerRow.Friends } && rows.any { it !is ComputerRow.Friends }
+    // The list and the chosen computer side by side, centred together. The card is as big as the
+    // window allows while its Connect stays in view.
+    BoxWithConstraints(Modifier.fillMaxSize().padding(start = PageMargin, end = PageMargin, top = 16.dp), contentAlignment = Alignment.TopCenter) {
+        val listW = 300.dp
+        val gap = 20.dp
+        val cardW = ((maxHeight - 270.dp) * (16f / 9f)).coerceIn(360.dp, 960.dp).coerceAtMost(maxWidth - listW - gap)
+        Row(Modifier.fillMaxHeight()) {
+            androidx.compose.foundation.lazy.LazyColumn(Modifier.width(listW).fillMaxHeight(), contentPadding = PaddingValues(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (long) item("filter") {
+                    FlatField(filter, { filter = it }, "Find a computer", Modifier.fillMaxWidth().padding(bottom = 6.dp))
+                }
+                var heading: String? = null
+                shown.forEach { row ->
+                    val part = if (row is ComputerRow.Friends) "Friends" else "Yours"
+                    if (both && heading != part) {
+                        heading = part
+                        item("h:$part") {
+                            Text(part.uppercase(), color = c.textDim, style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(start = 12.dp, top = 10.dp, bottom = 4.dp))
+                        }
+                    }
+                    item(row.key) { ListRow(row, thumbs, row.key == hero.key, { chosenKey = row.key }) { connectRow(row, cards, a, acts) } }
+                }
+            }
+            Spacer(Modifier.width(gap))
+            Column(Modifier.width(cardW).fillMaxHeight().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+                CompositionLocalProvider(LocalHero provides true) { FullCard(hero, cards, thumbs, implemented, a, account, acts) }
+            }
+        }
+    }
+}
+
+private fun rowName(row: ComputerRow) = when (row) {
+    is ComputerRow.Saved -> row.card.name
+    is ComputerRow.FromAccount -> row.computer.name
+    is ComputerRow.Friends -> row.computer.name
+}
+
+private fun rowStatus(row: ComputerRow) = when (row) {
+    is ComputerRow.Saved -> ComputerList.status(row.card)
+    is ComputerRow.FromAccount -> ComputerList.status(row.computer)
+    is ComputerRow.Friends -> ComputerStatus.ONLINE
+}
+
+/** What a double-click on a list row does: the same as the chosen card's Connect. */
+private fun connectRow(row: ComputerRow, cards: List<PcCardUi>, a: HomeActions, acts: AccountActions) {
+    when (row) {
+        is ComputerRow.Saved -> if (row.card.online || row.card.primary == PrimaryAction.WAKE) a.primary(row.card)
+        is ComputerRow.FromAccount -> if (row.computer.online && row.computer.linked) acts.connect(row.computer)
+        is ComputerRow.Friends -> acts.connectFriend(row.computer, ComputerList.connectPermissions(row.computer), Mode.SCREEN)
+    }
+}
+
+/** One row of the wide list: a small screen, name, status and ping. The chosen one has a mint edge. */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun ListRow(row: ComputerRow, thumbs: Map<String, ImageBitmap>, chosen: Boolean, choose: () -> Unit, connect: () -> Unit) {
+    val c = LocalMidnight.current
+    val (id, name, line, status) = when (row) {
+        is ComputerRow.Saved -> Quad(row.card.id, row.card.name, ComputerList.platform(row.card.os.substringBefore(' ')), ComputerList.status(row.card))
+        is ComputerRow.FromAccount -> Quad(row.computer.id, row.computer.name, ComputerList.platform(row.computer.platform), ComputerList.status(row.computer))
+        is ComputerRow.Friends -> Quad(row.computer.id, row.computer.name, FriendsConnect.owner(row.computer.ownerHandle), ComputerStatus.ONLINE)
+    }
+    val online = status != ComputerStatus.OFFLINE
+    Row(Modifier.fillMaxWidth().height(60.dp).focusRing(MidnightShapes.control).clip(MidnightShapes.control)
+        .background(if (chosen) c.surface else Color.Transparent)
+        .hoverSurface(MidnightShapes.control, enabled = !chosen)
+        .combinedClickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = name, onClick = choose, onDoubleClick = connect),
+        verticalAlignment = Alignment.CenterVertically) {
+        Spacer(Modifier.width(5.dp))
+        Box(Modifier.width(3.dp).height(28.dp).clip(MidnightShapes.pill).background(if (chosen) c.accent else Color.Transparent))
+        Spacer(Modifier.width(8.dp))
+        Box(Modifier.width(64.dp).height(36.dp).clip(RoundedCornerShape(6.dp)).background(c.bg), contentAlignment = Alignment.Center) {
+            val thumb = thumbs[id]?.takeIf { online }
+            if (thumb != null) Image(thumb, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            else Icon(painterResource(R.drawable.lucide_monitor), null, tint = if (online) c.textDim else c.border, modifier = Modifier.size(16.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(name, color = if (online) c.text else c.textDim, style = com.pcremote.ui.theme.displayStyle(14), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(listOf(statusText(status), line).filter { it.isNotEmpty() }.joinToString(" · "), color = c.textDim,
+                style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        val ms = LocalPings.current[id]?.lastOrNull()?.takeIf { online }
+        if (ms != null) {
+            com.pcremote.ui.components.SignalGlyph(ms, Modifier.size(width = 14.dp, height = 11.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("$ms ms", color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+        } else StatusDot(statusColor(status), 7.dp)
+        Spacer(Modifier.width(12.dp))
+    }
+}
+
 /** Recent round trips per computer id, for the ping bars. */
 private val LocalPings = compositionLocalOf<Map<String, List<Int>>> { emptyMap() }
 
@@ -267,6 +440,7 @@ private fun MiniTile(row: ComputerRow, thumbs: Map<String, ImageBitmap>, account
     val online = status != ComputerStatus.OFFLINE
     val label = name
     Column(Modifier.fillMaxWidth().focusRing(MidnightShapes.card).clip(MidnightShapes.card).background(c.surface)
+        .hoverSurface(MidnightShapes.card)
         .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label, onClick = choose)) {
         // Inset in the tile's surface like the chosen card's screen. Flush at the top, its page-coloured
         // well read as part of the page and the glyph seemed to float above the card.
@@ -467,7 +641,7 @@ private fun Screen(thumb: ImageBitmap?, enabled: Boolean, label: String, onClick
     val c = LocalMidnight.current
     val haptics = com.pcremote.ui.theme.rememberHaptics()
     Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(12.dp)).background(c.bg)
-        .then(if (enabled) Modifier.clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+        .then(if (enabled) Modifier.pointerHoverIcon(androidx.compose.ui.input.pointer.PointerIcon.Hand).clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
             androidx.compose.material3.ripple(), role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label) { haptics.tick(); onClick() } else Modifier)
         .semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
         if (thumb != null) Image(thumb, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -490,6 +664,7 @@ private fun GlyphTile(@androidx.annotation.DrawableRes icon: Int, label: String,
     val haptics = com.pcremote.ui.theme.rememberHaptics()
     Box(modifier.height(44.dp).clip(MidnightShapes.control).background(if (primary) c.accent else c.surfaceHigh)
         .then(if (primary) Modifier else Modifier.border(1.dp, c.controlBorder, MidnightShapes.control))
+        .hoverSurface(MidnightShapes.control)
         .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label) { haptics.tick(); onClick() }
         .semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
         Icon(painterResource(icon), null, tint = if (primary) c.onAccent else c.text, modifier = Modifier.size(22.dp))

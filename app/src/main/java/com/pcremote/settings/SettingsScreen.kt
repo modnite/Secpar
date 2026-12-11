@@ -70,10 +70,10 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     val ctx = LocalContext.current
     val c = LocalMidnight.current
 
-    Column(modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, top = 8.dp)) {
-        // Client is how this phone streams, Controls is touch and pads, General is the app itself.
-        SegmentedControl(listOf("Client", "Controls", "General"), section.coerceIn(0, 2)) { section = it }
-        Spacer(Modifier.height(10.dp))
+    // Client is how this phone streams, Controls is touch and pads, General is the app itself.
+    val sections = listOf("Client" to "Streams on this device", "Controls" to "Touch, mouse and pads", "General" to "Appearance, updates, logs")
+    val icons = listOf(R.drawable.lucide_monitor, R.drawable.lucide_gamepad_2, R.drawable.lucide_settings)
+    val body: @Composable () -> Unit = {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             when (section.coerceIn(0, 2)) {
@@ -97,9 +97,9 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         SwitchRow("Play sound here", audio) { audio = it; model.playHostAudio = it }
                         SwitchRow("Share clipboard", clipboard) { clipboard = it; model.shareClipboard = it }
                     }
-                    GroupText("Paired on this phone") {
+                    GroupText("Paired on this device") {
                         if (computers.isEmpty()) {
-                            Text("No computers paired on this phone.",
+                            Text("No computers paired on this device.",
                                 color = c.textDim, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(vertical = 8.dp))
                         }
                         computers.forEach { (id, name) ->
@@ -150,6 +150,50 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                     }
                 }
             }
+        }
+    }
+    if (com.pcremote.home.LocalWide.current) {
+        // A wide window: the desktop's Settings, the sections down a side list and the page beside it.
+        Row(modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, top = 16.dp)) {
+            Column(Modifier.width(230.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                sections.forEachIndexed { i, (title, note) ->
+                    SideNavRow(icons[i], title, note, i == section.coerceIn(0, 2)) { section = i }
+                }
+            }
+            Spacer(Modifier.width(20.dp))
+            Box(Modifier.weight(1f)) { Column(Modifier.widthIn(max = 820.dp).fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.padding(bottom = 12.dp)) {
+                    Text(sections[section.coerceIn(0, 2)].first, color = c.text, style = com.pcremote.ui.theme.displayStyle(28))
+                    Spacer(Modifier.width(12.dp))
+                    Text(sections[section.coerceIn(0, 2)].second, color = c.textDim, style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(bottom = 5.dp))
+                }
+                body()
+            } }
+        }
+    } else Column(modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, top = 8.dp)) {
+        SegmentedControl(sections.map { it.first }, section.coerceIn(0, 2)) { section = it }
+        Spacer(Modifier.height(10.dp))
+        body()
+    }
+}
+
+/** One section in the wide Settings side list: glyph, title and a muted note, the chosen one with a mint edge. */
+@Composable
+private fun SideNavRow(@androidx.annotation.DrawableRes icon: Int, title: String, note: String, on: Boolean, onClick: () -> Unit) {
+    val c = LocalMidnight.current
+    Row(Modifier.fillMaxWidth().height(56.dp).focusRing(MidnightShapes.control).clip(MidnightShapes.control)
+        .background(if (on) c.surface else androidx.compose.ui.graphics.Color.Transparent)
+        .hoverSurface(MidnightShapes.control, enabled = !on)
+        .clickable(role = androidx.compose.ui.semantics.Role.Tab, onClick = onClick), verticalAlignment = Alignment.CenterVertically) {
+        Spacer(Modifier.width(5.dp))
+        Box(Modifier.width(3.dp).height(28.dp).clip(MidnightShapes.pill).background(if (on) c.accent else androidx.compose.ui.graphics.Color.Transparent))
+        Spacer(Modifier.width(10.dp))
+        Icon(painterResource(icon), null, tint = if (on) c.accent else c.textDim, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(12.dp))
+        Column {
+            Text(title, color = c.text, style = if (on) com.pcremote.ui.theme.chosenStyle(14) else MaterialTheme.typography.bodyMedium, maxLines = 1)
+            Text(note, color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
         }
     }
 }

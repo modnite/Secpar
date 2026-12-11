@@ -44,7 +44,7 @@ import kotlin.math.sin
 fun MediaScreen(pcId: String, onBack: () -> Unit) {
     val session = rememberAgentSession(pcId)
     var media by remember { mutableStateOf(Msg.Media()) }
-    ModeScaffold(R.string.pcr_mode_media, session, onBack) { state ->
+    ModeScaffold(R.string.pcr_mode_media, session, onBack, maxWidth = 720.dp) { state ->
         val online = state is AgentState.Online
         val send: (Msg) -> Unit = remember(session) { { m: Msg -> session?.send(m); Unit } }
         LaunchedEffect(online) { if (online) session?.send(Msg.MediaSub(true)) }

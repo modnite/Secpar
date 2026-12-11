@@ -35,6 +35,9 @@ import com.pcremote.ui.components.FlatDialog
 import com.pcremote.ui.components.FlatField
 import com.pcremote.ui.components.MenuItem
 import com.pcremote.ui.components.SegmentedControl
+import com.pcremote.ui.components.hoverSurface
+import com.pcremote.ui.components.onPointerEvent
+import com.pcremote.ui.components.onSecondaryClick
 import com.pcremote.ui.theme.displayStyle
 import kotlinx.coroutines.launch
 import com.pcremote.ui.theme.LocalMidnight
@@ -54,7 +57,7 @@ fun FilesScreen(pcId: String, onBack: () -> Unit, showPower: Boolean = true, ini
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> if (uris.isNotEmpty()) hub.send(uris, into) }
     val folder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> uri?.let { hub.sendTree(it, into) } }
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    ModeScaffold(R.string.pcr_mode_files, session, onBack, showPower) { st ->
+    ModeScaffold(R.string.pcr_mode_files, session, onBack, showPower, maxWidth = 960.dp) { st ->
         val online = st as? com.pcremote.agent.AgentState.Online
         val canBrowse = online != null && "fsbrowse" in online.caps
         val canEdit = online != null && "fsedit" in online.caps
@@ -210,6 +213,8 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", onUplo
         }
     }
     BackHandler(enabled = stack.isNotEmpty()) { up() }
+    // Ctrl or Shift held on the last mouse press: that click picks the row instead of opening it.
+    var pickModifier by remember { mutableStateOf(false) }
     val list = entries?.distinctBy { it.path }
     Column(Modifier.fillMaxSize()) {
         // Where you are: the folder's name large, the full path muted under it.
@@ -269,10 +274,19 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", onUplo
                 items(list, key = { it.path }) { e ->
                     val on = e.path in picked
                     val picking = picked.isNotEmpty()
+                    val menuOpen = remember(e.path) { mutableStateOf(false) }
+                    val canPick = path.isNotEmpty() && moving.isEmpty()
                     Row(Modifier.fillMaxWidth().glass(MidnightShapes.control)
                         .then(if (on) Modifier.background(c.accent.copy(alpha = 0.10f)).border(1.dp, c.accent.copy(alpha = 0.45f), MidnightShapes.control) else Modifier)
+                        // With a mouse: a right click opens the row's menu, Ctrl or Shift and a click picks, as on the desktop.
+                        .then(if (canPick && canEdit && !picking) Modifier.onSecondaryClick { menuOpen.value = true } else Modifier)
+                        .onPointerEvent { mods -> pickModifier = mods }
+                        .hoverSurface(MidnightShapes.control)
                         .combinedClickable(
-                            onClick = { if (picking) { if (on) picked.remove(e.path) else picked.add(e.path) } else if (e.dir) open(e.path) },
+                            onClick = {
+                                if (canPick && pickModifier && !picking) picked.add(e.path)
+                                else if (picking) { if (on) picked.remove(e.path) else picked.add(e.path) } else if (e.dir) open(e.path)
+                            },
                             onLongClick = { if (path.isNotEmpty() && moving.isEmpty()) { if (on) picked.remove(e.path) else picked.add(e.path) } },
                         ).padding(start = 14.dp, top = 6.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically) {
@@ -286,7 +300,7 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", onUplo
                                 color = c.textDim, style = MaterialTheme.typography.bodySmall)
                         }
                         if (path.isNotEmpty() && !picking && moving.isEmpty()) {
-                            if (canEdit) AnchoredMenu(stringResource(R.string.pcr_files_more, e.name), listOf(
+                            if (canEdit) AnchoredMenu(stringResource(R.string.pcr_files_more, e.name), state = menuOpen, items = listOf(
                                 MenuItem(R.drawable.lucide_download, stringResource(R.string.pcr_files_download)) { hub.download(e.path) },
                                 MenuItem(R.drawable.lucide_pencil, stringResource(R.string.pcr_files_rename)) { editing = FileEdit.Name(e.path, e.name) },
                                 MenuItem(R.drawable.lucide_folder_input, stringResource(R.string.pcr_files_move)) { moving = listOf(e.path) },
