@@ -1,0 +1,18 @@
+# Secpar
+
+> Secpar is a free, open source (GPL-3.0) remote desktop app. Use a Windows or Linux PC from another computer, an Android phone or tablet, or Android TV, with sound, controllers, files and clipboard.
+
+- Windows and Linux computers host and connect. Macs connect, and hosting a Mac is an early preview.
+- The Android app connects to computers; it does not host.
+- Sign in with the same account on each device and your computers appear under Computers.
+- Friends can connect to your computers with the permissions you choose for each friend.
+- Up to three devices can stream from one computer at the same time.
+- Secpar connects directly when it can and goes through Secpar's relay when a direct route is blocked.
+
+## Pages
+
+- [Downloads](https://secpar.win/#downloads): installers for Windows, macOS, Linux and Android
+- [Help](https://secpar.win/help/): connecting, friends, the stream menu, files, Linux hosting, the Mac preview and fixes for common problems
+- [Blog](https://secpar.win/blog/): release notes and news
+- [Source code](https://github.com/modnite/Secpar)
+- [Releases and checksums](https://github.com/modnite/Secpar/releases)
