@@ -8,6 +8,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import kotlin.math.roundToInt
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -77,18 +79,18 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
             when (section.coerceIn(0, 2)) {
                 0 -> {
                     GroupText("Stream") {
-                        PillsRow(stringResource(R.string.pcr_resolution), SettingsOptions.resolutionPills,
-                            SettingsOptions.resolutions.indexOf(resolution)) { i ->
-                            resolution = SettingsOptions.resolutions[i]; model.resolution = resolution
+                        // Smallest first, Native last, as on the desktop.
+                        val sizes = SettingsOptions.resolutions.reversed()
+                        PillsRow(stringResource(R.string.pcr_resolution), SettingsOptions.resolutionPills.reversed(),
+                            sizes.indexOf(resolution)) { i ->
+                            resolution = sizes[i]; model.resolution = resolution
                         }
                         PillsRow(stringResource(R.string.pcr_frame_rate), SettingsModel.FRAME_RATES.map { "$it" },
                             SettingsModel.FRAME_RATES.indexOf(fps)) { i ->
                             fps = SettingsModel.FRAME_RATES[i]; model.frameRate = fps
                         }
-                        PillsRow(stringResource(R.string.pcr_bitrate_limit) + " (Mb/s)", SettingsModel.BITRATES_MBPS.map { "$it" },
-                            SettingsModel.BITRATES_MBPS.indexOf(bitrate)) { i ->
-                            bitrate = SettingsModel.BITRATES_MBPS[i]; model.bitrateMbps = bitrate
-                        }
+                        // A stepped slider with the value in mint, as on the desktop.
+                        BitrateRow(stringResource(R.string.pcr_bitrate_limit), bitrate) { bitrate = it; model.bitrateMbps = it }
                         SwitchRow("Full colour (4:4:4)", fullColour) { fullColour = it; model.fullColour = it }
                     }
                     GroupText("Sound and clipboard") {
@@ -152,25 +154,48 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     }
 }
 
-/** A label over a wrapping row of pills; the chosen one is filled mint, as on the desktop. */
-@OptIn(ExperimentalLayoutApi::class)
+/** A label over one row of pills on a dark 3 dp track; the chosen one mint in Inter Bold, as on the desktop. */
 @Composable
 private fun PillsRow(label: String?, options: List<String>, chosen: Int, onPick: (Int) -> Unit) {
     val c = LocalMidnight.current
     val h = rememberHaptics()
     Column(Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         label?.let { Text(it, color = c.text, style = MaterialTheme.typography.bodyMedium) }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Scrolls sideways on a narrow phone rather than wrapping onto a second row.
+        Row(Modifier.horizontalScroll(rememberScrollState()).clip(MidnightShapes.pill).background(c.bg).padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp)) {
             options.forEachIndexed { i, text ->
                 val on = i == chosen
-                Box(Modifier.heightIn(min = 36.dp).clip(MidnightShapes.pill).background(if (on) c.accent else c.surfaceHigh)
+                Box(Modifier.height(34.dp).clip(MidnightShapes.pill).background(if (on) c.accent else androidx.compose.ui.graphics.Color.Transparent)
                     .clickable(role = androidx.compose.ui.semantics.Role.RadioButton) { h.tick(); onPick(i) }
-                    .padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
-                    Text(text, color = if (on) c.onAccent else c.text,
+                    .padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                    Text(text, color = if (on) c.onAccent else c.text, maxLines = 1,
                         style = if (on) com.pcremote.ui.theme.chosenStyle(13) else MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp))
                 }
             }
         }
+    }
+}
+
+/** Bitrate as a slider over the offered steps, the value in mint at the right. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BitrateRow(label: String, mbps: Int, onChange: (Int) -> Unit) {
+    val c = LocalMidnight.current
+    val steps = SettingsModel.BITRATES_MBPS
+    val at = steps.indexOf(mbps).coerceAtLeast(0)
+    val source = remember { MutableInteractionSource() }
+    Column(Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, color = c.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            Text("$mbps Mb/s", color = c.accent, style = com.pcremote.ui.theme.displayStyle(15))
+        }
+        val colors = SliderDefaults.colors(thumbColor = c.accent, activeTrackColor = c.accent, inactiveTrackColor = c.surfaceHigh,
+            activeTickColor = androidx.compose.ui.graphics.Color.Transparent, inactiveTickColor = androidx.compose.ui.graphics.Color.Transparent)
+        Slider(at.toFloat(), { v -> val i = v.roundToInt().coerceIn(0, steps.lastIndex); if (steps[i] != mbps) onChange(steps[i]) },
+            valueRange = 0f..steps.lastIndex.toFloat(), steps = (steps.size - 2).coerceAtLeast(0), interactionSource = source, colors = colors,
+            thumb = { SliderDefaults.Thumb(source, colors = colors, thumbSize = DpSize(16.dp, 16.dp)) },
+            track = { state -> SliderDefaults.Track(state, Modifier.height(4.dp), colors = colors, drawStopIndicator = null, thumbTrackGapSize = 0.dp) })
     }
 }
 
