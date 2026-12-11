@@ -43,6 +43,11 @@
         android:enableOnBackInvokedCallback="false"
         android:theme="@android:style/Theme.Material.NoActionBar">
 
+        <!-- Samsung DeX: keep running (and keep a stream going) when DeX starts or stops or the
+             density changes, rather than being restarted. The activity handles those changes itself. -->
+        <meta-data android:name="com.samsung.android.keepalive.density" android:value="true" />
+        <meta-data android:name="com.samsung.android.multidisplay.keep_process_alive" android:value="true" />
+
         <activity
             android:name="com.pcremote.MainActivity"
             android:exported="true"
@@ -51,7 +56,9 @@
             android:supportsPictureInPicture="true"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|fontScale|keyboard|keyboardHidden|navigation|uiMode|layoutDirection">
-            <layout android:defaultWidth="600dp" android:defaultHeight="420dp" android:gravity="center" />
+            <!-- DeX and desktop windowing open it at the desktop app's size, in the wide layout. -->
+            <layout android:defaultWidth="1024dp" android:defaultHeight="680dp" android:gravity="center"
+                android:minWidth="320dp" android:minHeight="320dp" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

@@ -48,9 +48,11 @@ private class BelowEnd : PopupPositionProvider {
  * 6dp padding, radius 5.
  */
 @Composable
-fun AnchoredMenu(label: String, items: List<MenuItem>, modifier: Modifier = Modifier) {
+fun AnchoredMenu(label: String, items: List<MenuItem>, modifier: Modifier = Modifier,
+    /** Lets the row around it open the menu too, from a right click. */
+    state: MutableState<Boolean>? = null) {
     val c = LocalMidnight.current
-    var open by remember { mutableStateOf(false) }
+    var open by state ?: remember { mutableStateOf(false) }
     Box(modifier) {
         IconButton({ open = true }, Modifier.size(48.dp).focusRing(androidx.compose.foundation.shape.CircleShape)) {
             Icon(painterResource(R.drawable.lucide_ellipsis), label, tint = c.textDim, modifier = Modifier.size(20.dp))

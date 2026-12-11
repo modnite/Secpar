@@ -44,7 +44,11 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
         if (findOpen && state.user != null) { kotlinx.coroutines.delay(300); acts.search(query) }
     }
     val user = state.user
-    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
+    // In a wide window the page keeps a readable width in the middle; the wheel scrolls it anywhere.
+    val wide = com.pcremote.home.LocalWide.current
+    Box(modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.TopCenter) {
+    Column(Modifier.fillMaxWidth().widthIn(max = if (wide) 820.dp else androidx.compose.ui.unit.Dp.Infinity)
+        .padding(horizontal = 20.dp, vertical = if (wide) 16.dp else 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (user == null) {
             Text("Sign in on Computers.", color = c.textDim, style = MaterialTheme.typography.bodyMedium)
@@ -101,6 +105,7 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
         if (loose.isNotEmpty()) FriendSection { FriendComputersList(state, acts, loose, heading = true) }
         if (state.blocked.isNotEmpty()) FriendSection { BlockedList(state.blocked, state.working, acts) }
         state.note?.let { Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall) }
+    }
     }
     if (preferencesOpen && user != null) ModalBottomSheet(onDismissRequest = { preferencesOpen = false },
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = c.surface) {

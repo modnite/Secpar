@@ -60,7 +60,7 @@ fun PadScreen(pcId: String, onBack: () -> Unit) {
     DisposableEffect(Unit) {
         val prev = activity?.requestedOrientation
         // Fixed landscape so gyro axes always mean the same thing
-        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        if (activity != null && !com.pcremote.ui.components.DesktopWindow.isFreeWindow(activity)) activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         onDispose { activity?.requestedOrientation = prev ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
     }
     KeepScreenOn()
