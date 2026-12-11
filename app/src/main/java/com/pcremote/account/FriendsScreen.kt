@@ -50,10 +50,15 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
             Text("Sign in on Computers.", color = c.textDim, style = MaterialTheme.typography.bodyMedium)
             return@Column
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val accepted = state.friends.filter { it.accepted }
+        val joinable = state.friendComputers.size
+        Text("Friends", color = c.text, style = com.pcremote.ui.theme.displayStyle(28))
+        Text("${accepted.size} ${if (accepted.size == 1) "friend" else "friends"} · $joinable ${if (joinable == 1) "computer" else "computers"} you can join",
+            color = c.textDim, style = MaterialTheme.typography.bodyMedium)
+        Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             PrimaryButton(if (findOpen) "Close search" else FriendsModel.FIND_PEOPLE, { findOpen = !findOpen },
-                modifier = Modifier.weight(1f), compact = true)
-            GhostButton("Settings", { preferencesOpen = true }, compact = true)
+                modifier = Modifier.weight(1f), compact = true, icon = if (findOpen) null else R.drawable.lucide_user_plus)
+            GhostButton("Settings", { preferencesOpen = true }, compact = true, icon = R.drawable.lucide_settings)
         }
         if (findOpen) FriendSection {
             FlatField(query, { query = it }, FriendsModel.SEARCH_HINT, Modifier.fillMaxWidth())
@@ -70,7 +75,7 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
         }
         val waiting = FriendsModel.waiting(state.requests, user.id)
         if (waiting.isNotEmpty()) FriendSection {
-            Text("Connection requests", color = c.text, style = MaterialTheme.typography.titleSmall)
+            Text("Connection requests", color = c.text, style = com.pcremote.ui.theme.displayStyle(15))
             waiting.forEach { request ->
                 Text(FriendsModel.requestText(request), color = c.text, style = MaterialTheme.typography.bodyMedium)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -81,18 +86,19 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
         }
         val requests = state.friends.filterNot { it.accepted }
         if (requests.isNotEmpty()) FriendSection {
-            Text("Friend requests", color = c.text, style = MaterialTheme.typography.titleSmall)
+            Text("Friend requests", color = c.text, style = com.pcremote.ui.theme.displayStyle(15))
             requests.forEach { FriendRow(it, user.id, state.working, acts) }
         }
-        val friends = state.friends.filter { it.accepted }
-        if (friends.isEmpty()) Text(FriendsModel.EMPTY, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
-        else FriendSection {
-            friends.forEachIndexed { index, friend ->
-                if (index > 0) HorizontalDivider(color = c.border)
-                FriendRow(friend, user.id, state.working, acts)
+        if (accepted.isEmpty()) Text(FriendsModel.EMPTY, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
+        accepted.forEach { friend ->
+            FriendSection {
+                FriendRow(friend, user.id, state.working, acts, state.friendComputers.filter { it.owner == friend.id || it.ownerHandle == friend.handle }.size)
+                FriendComputersList(state, acts, state.friendComputers.filter { it.owner == friend.id || it.ownerHandle == friend.handle })
             }
         }
-        if (state.friendComputers.isNotEmpty()) FriendSection { FriendComputersList(state, acts) }
+        // Computers whose owner is not in the list yet (an older service) still show.
+        val loose = state.friendComputers.filter { fc -> accepted.none { it.id == fc.owner || it.handle == fc.ownerHandle } }
+        if (loose.isNotEmpty()) FriendSection { FriendComputersList(state, acts, loose, heading = true) }
         if (state.blocked.isNotEmpty()) FriendSection { BlockedList(state.blocked, state.working, acts) }
         state.note?.let { Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall) }
     }
@@ -116,9 +122,9 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
 @Composable
 private fun FriendSection(content: @Composable ColumnScope.() -> Unit) {
     val c = LocalMidnight.current
-    val shape = RoundedCornerShape(8.dp)
-    Column(Modifier.fillMaxWidth().clip(shape).background(c.surface).border(1.dp, c.border, shape).padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+    val shape = RoundedCornerShape(16.dp)
+    Column(Modifier.fillMaxWidth().clip(shape).background(c.surface).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -131,27 +137,37 @@ private fun FriendGlyph(@androidx.annotation.DrawableRes icon: Int, label: Strin
     }
 }
 
-/** Computers of friends that are online and let friends connect. Connect opens the permission choices. */
+/** A friend's online computers as mint chips. Tapping one opens the permission choices to ask with. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FriendComputersList(state: AccountUi, acts: AccountActions) {
-    if (state.friendComputers.isEmpty()) return
+private fun FriendComputersList(state: AccountUi, acts: AccountActions, computers: List<FriendComputer>, heading: Boolean = false) {
+    if (computers.isEmpty()) return
     val c = LocalMidnight.current
     var picking by remember { mutableStateOf<String?>(null) }
     var choices by remember { mutableStateOf(GuestChoices()) }
-    Text(FriendsConnect.HEADING, color = c.text, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp))
-    state.friendComputers.forEach { computer ->
-        val progress = state.guest?.takeIf { it.computerId == computer.id }
-        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Column(Modifier.weight(1f)) {
-                Text(computer.name, color = c.text, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(FriendsConnect.owner(computer.ownerHandle), color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis)
+    if (heading) Text(FriendsConnect.HEADING, color = c.text, style = com.pcremote.ui.theme.displayStyle(15))
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        computers.forEach { computer ->
+            val chosen = picking == computer.id || state.guest?.computerId == computer.id
+            Row(Modifier.heightIn(min = 40.dp).clip(RoundedCornerShape(20.dp))
+                .background(if (chosen) c.accent.copy(alpha = 0.16f) else c.surfaceHigh)
+                .clickable(enabled = state.guest == null) { choices = GuestChoices(); picking = if (picking == computer.id) null else computer.id }
+                .padding(start = 14.dp, end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(if (heading) "${computer.name} · @${computer.ownerHandle}" else computer.name, color = c.text,
+                    style = com.pcremote.ui.theme.displayStyle(14), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Box(Modifier.size(28.dp).clip(RoundedCornerShape(14.dp)).background(c.accent), contentAlignment = Alignment.Center) {
+                    Icon(painterResource(R.drawable.lucide_play), FriendsConnect.CONNECT, tint = c.onAccent, modifier = Modifier.size(14.dp))
+                }
             }
-            if (progress != null) GhostButton(FriendsConnect.CANCEL, acts.cancelFriendConnect, compact = true)
-            else PrimaryButton(FriendsConnect.CONNECT, { choices = GuestChoices(); picking = if (picking == computer.id) null else computer.id },
-                compact = true, enabled = state.guest == null)
         }
-        if (progress != null) Text(FriendsConnect.phaseText(progress), color = c.textDim, style = MaterialTheme.typography.bodyMedium)
+    }
+    computers.forEach { computer ->
+        val progress = state.guest?.takeIf { it.computerId == computer.id }
+        if (progress != null) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(FriendsConnect.phaseText(progress), color = c.textDim, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            GhostButton(FriendsConnect.CANCEL, acts.cancelFriendConnect, compact = true)
+        }
         else if (picking == computer.id) {
             FlatCheckbox(choices.view, FriendsConnect.VIEW, { choices = choices.copy(view = it) })
             FlatCheckbox(choices.audio, FriendsConnect.AUDIO, { choices = choices.copy(audio = it) })
@@ -160,46 +176,64 @@ private fun FriendComputersList(state: AccountUi, acts: AccountActions) {
             FlatCheckbox(choices.clipboard, FriendsConnect.CLIPBOARD, { choices = choices.copy(clipboard = it) })
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PrimaryButton(FriendsConnect.ASK, { picking = null; acts.connectFriend(computer, choices.permissions(), com.pcremote.nav.Mode.SCREEN) },
-                    enabled = choices.permissions().isNotEmpty())
+                    enabled = choices.permissions().isNotEmpty(), icon = R.drawable.lucide_play)
                 GhostButton(FriendsConnect.CANCEL, { picking = null })
             }
         }
-        HorizontalDivider(color = c.border)
+    }
+}
+
+/** A round initial tinted by the name, the same four tints as on the desktop. */
+@Composable
+private fun Avatar(handle: String, size: Int = 40) {
+    val tints = listOf(Color(0xFF0AFFB6), Color(0xFF38BDF8), Color(0xFFA78BFA), Color(0xFFFB7185))
+    val tint = tints[Math.floorMod(handle.fold(0) { h, ch -> h * 31 + ch.code }, tints.size)]
+    Box(Modifier.size(size.dp).clip(RoundedCornerShape((size / 2).dp)).background(tint.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
+        Text(FriendsModel.initial(handle), color = tint, style = com.pcremote.ui.theme.displayStyle(size * 2 / 5 + 2))
     }
 }
 
 @Composable
-private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: AccountActions) {
+private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: AccountActions, online: Int = 0) {
     val c = LocalMidnight.current
     val label = FriendsModel.label(friend, ownId)
-    Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            // A round initial, as in the header and on the desktop.
-            Box(Modifier.size(36.dp).clip(RoundedCornerShape(18.dp)).background(c.surfaceHigh), contentAlignment = Alignment.Center) {
-                Text(FriendsModel.initial(friend.handle), color = c.text, style = MaterialTheme.typography.labelLarge)
+    var settingsOpen by remember(friend.id) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Avatar(friend.handle)
+            Column(Modifier.weight(1f)) {
+                Text(friend.handle, color = c.text, style = com.pcremote.ui.theme.displayStyle(17), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (friend.accepted) Text(when (online) { 0 -> "No computers online"; 1 -> "1 computer online"; else -> "$online computers online" },
+                    color = if (online > 0) c.accent else c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
             }
-            Text(friend.handle, color = c.text, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f))
             when (label) {
                 FriendLabel.ACCEPT -> PrimaryButton(FriendsModel.ACCEPT, { acts.friend(FriendAction.ACCEPT, friend.id) }, compact = true, enabled = !working)
                 FriendLabel.FRIEND -> {}
                 else -> Text(FriendsModel.labelText(label), color = c.textDim, style = MaterialTheme.typography.bodySmall)
+            }
+            if (friend.accepted) Box(Modifier.size(40.dp).clip(RoundedCornerShape(20.dp)).background(if (settingsOpen) c.surfaceHigh else Color.Transparent)
+                .toggleable(value = settingsOpen, role = androidx.compose.ui.semantics.Role.Switch) { settingsOpen = it }
+                .semantics { contentDescription = "What ${friend.handle} can do" }, contentAlignment = Alignment.Center) {
+                Icon(painterResource(R.drawable.lucide_settings), null, tint = if (settingsOpen) c.accent else c.textDim, modifier = Modifier.size(18.dp))
             }
             AnchoredMenu(friend.handle, listOf(
                 MenuItem(R.drawable.lucide_ban, FriendsModel.BLOCK) { acts.friend(FriendAction.BLOCK, friend.id) },
                 MenuItem(R.drawable.lucide_user_minus, FriendsModel.removeText(friend)) { acts.friend(FriendAction.REMOVE, friend.id) },
             ))
         }
-        // Secpar 3's permissions, changed in place, as on the desktop.
-        if (friend.accepted) Row(Modifier.fillMaxWidth().padding(start = 40.dp, top = 2.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            FlatDropdown("", if (friend.connect == "always") "Any time" else "Ask first", listOf("Any time", "Ask first"), { i ->
-                val value = if (i == 0) "always" else "ask"
-                if (value != friend.connect) acts.friendSetting(friend.id, null, value)
-            }, Modifier.weight(1f))
-            PermissionToggle(R.drawable.lucide_keyboard, "Keyboard", friend.keyboard, Modifier) { acts.friendInput(friend.id, !friend.keyboard, null) }
-            PermissionToggle(R.drawable.lucide_mouse, "Mouse", friend.mouse, Modifier) { acts.friendInput(friend.id, null, !friend.mouse) }
-            PermissionToggle(R.drawable.lucide_folder, "Files", friend.browse, Modifier) { acts.friendBrowse(friend.id, !friend.browse) }
+        // What this friend may do on your computers, behind the gear as on the desktop.
+        if (friend.accepted && settingsOpen) Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(c.bg).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("What they can do on your computers", color = c.textDim, style = MaterialTheme.typography.bodySmall)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlatDropdown("", if (friend.connect == "always") "Any time" else "Ask first", listOf("Any time", "Ask first"), { i ->
+                    val value = if (i == 0) "always" else "ask"
+                    if (value != friend.connect) acts.friendSetting(friend.id, null, value)
+                }, Modifier.weight(1f))
+                PermissionToggle(R.drawable.lucide_keyboard, "Keyboard", friend.keyboard, Modifier) { acts.friendInput(friend.id, !friend.keyboard, null) }
+                PermissionToggle(R.drawable.lucide_mouse, "Mouse", friend.mouse, Modifier) { acts.friendInput(friend.id, null, !friend.mouse) }
+                PermissionToggle(R.drawable.lucide_folder, "Files", friend.browse, Modifier) { acts.friendBrowse(friend.id, !friend.browse) }
+            }
         }
     }
 }

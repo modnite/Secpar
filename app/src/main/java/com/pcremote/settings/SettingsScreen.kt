@@ -40,6 +40,8 @@ object SettingsOptions {
     val resolutionLabels: List<String> = STREAM_SIZES.map { (w, h) -> sizeLabel(w, h) }
     val frameRateLabels: List<String> = SettingsModel.FRAME_RATES.map { "$it fps" }
     val bitrateLabels: List<String> = SettingsModel.BITRATES_MBPS.map { "$it Mbps" }
+    /** Short pill labels, as on the desktop. */
+    val resolutionPills: List<String> = STREAM_SIZES.map { (w, h) -> if (w == 0) "Native" else if (h >= 2160) "4K" else "${h}p" }
 }
 
 /**
@@ -66,20 +68,24 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     val c = LocalMidnight.current
 
     Column(modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, top = 8.dp)) {
-        SegmentedControl(listOf("Streaming", "Controls", "Computers", "About"), section) { section = it }
+        // Client is how this phone streams, Controls is touch and pads, General is the app itself.
+        SegmentedControl(listOf("Client", "Controls", "General"), section.coerceIn(0, 2)) { section = it }
         Spacer(Modifier.height(10.dp))
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            when (section) {
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            when (section.coerceIn(0, 2)) {
                 0 -> {
-                    Group(R.string.pcr_set_video) {
-                        DropdownRow(stringResource(R.string.pcr_resolution), sizeLabel(resolution.first, resolution.second), SettingsOptions.resolutionLabels) { i ->
+                    GroupText("Stream") {
+                        PillsRow(stringResource(R.string.pcr_resolution), SettingsOptions.resolutionPills,
+                            SettingsOptions.resolutions.indexOf(resolution)) { i ->
                             resolution = SettingsOptions.resolutions[i]; model.resolution = resolution
                         }
-                        DropdownRow(stringResource(R.string.pcr_frame_rate), "$fps fps", SettingsOptions.frameRateLabels) { i ->
+                        PillsRow(stringResource(R.string.pcr_frame_rate), SettingsModel.FRAME_RATES.map { "$it" },
+                            SettingsModel.FRAME_RATES.indexOf(fps)) { i ->
                             fps = SettingsModel.FRAME_RATES[i]; model.frameRate = fps
                         }
-                        DropdownRow(stringResource(R.string.pcr_bitrate_limit), "$bitrate Mbps", SettingsOptions.bitrateLabels) { i ->
+                        PillsRow(stringResource(R.string.pcr_bitrate_limit) + " (Mb/s)", SettingsModel.BITRATES_MBPS.map { "$it" },
+                            SettingsModel.BITRATES_MBPS.indexOf(bitrate)) { i ->
                             bitrate = SettingsModel.BITRATES_MBPS[i]; model.bitrateMbps = bitrate
                         }
                         SwitchRow("Full colour (4:4:4)", fullColour) { fullColour = it; model.fullColour = it }
@@ -88,30 +94,6 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         SwitchRow("Play sound here", audio) { audio = it; model.playHostAudio = it }
                         SwitchRow("Share clipboard", clipboard) { clipboard = it; model.shareClipboard = it }
                     }
-                }
-                1 -> {
-                    Group(R.string.pcr_set_controls) {
-                        SwitchRow(stringResource(R.string.pcr_haptics), haptics) { haptics = it; model.haptics = it }
-                        SwitchRow(stringResource(R.string.pcr_natural_scroll), natural) { natural = it; model.naturalScroll = it }
-                        SliderRow(R.string.pcr_pointer_speed, pointer, 0.5f..3f) { pointer = it; model.pointerSpeed = it }
-                        SliderRow(R.string.pcr_gyro_sensitivity, gyro, 0.25f..3f) { gyro = it; model.gyroSensitivity = it }
-                    }
-                    GroupText("Controllers") {
-                        DropdownRow("Appears as", PadKinds.label(padKind), PadKinds.ALL.map { it.second }) { i ->
-                            padKind = PadKinds.ALL[i].first; model.padKind = padKind
-                        }
-                    }
-                    Group(R.string.pcr_set_appearance) {
-                        val themes = listOf(ThemeChoice.SYSTEM to R.string.pcr_theme_system, ThemeChoice.DARK to R.string.pcr_theme_dark,
-                            ThemeChoice.LIGHT to R.string.pcr_theme_light)
-                        Spacer(Modifier.height(4.dp))
-                        SegmentedControl(themes.map { stringResource(it.second) }, themes.indexOfFirst { it.first == theme }.coerceAtLeast(0)) { i ->
-                            theme = themes[i].first; model.theme = theme; onThemeChanged()
-                        }
-                        Spacer(Modifier.height(6.dp))
-                    }
-                }
-                2 -> {
                     GroupText("Paired on this phone") {
                         if (computers.isEmpty()) {
                             Text("No computers paired on this phone.",
@@ -124,9 +106,29 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                     WakeGroup()
                     UnlockGroup()
                 }
+                1 -> {
+                    Group(R.string.pcr_set_controls) {
+                        SwitchRow(stringResource(R.string.pcr_haptics), haptics) { haptics = it; model.haptics = it }
+                        SwitchRow(stringResource(R.string.pcr_natural_scroll), natural) { natural = it; model.naturalScroll = it }
+                        SliderRow(R.string.pcr_pointer_speed, pointer, 0.5f..3f) { pointer = it; model.pointerSpeed = it }
+                        SliderRow(R.string.pcr_gyro_sensitivity, gyro, 0.25f..3f) { gyro = it; model.gyroSensitivity = it }
+                    }
+                    GroupText("Controllers") {
+                        PillsRow("Appears as", PadKinds.ALL.map { it.second }, PadKinds.ALL.indexOfFirst { it.first == padKind }) { i ->
+                            padKind = PadKinds.ALL[i].first; model.padKind = padKind
+                        }
+                    }
+                }
                 else -> {
+                    Group(R.string.pcr_set_appearance) {
+                        val themes = listOf(ThemeChoice.SYSTEM to R.string.pcr_theme_system, ThemeChoice.DARK to R.string.pcr_theme_dark,
+                            ThemeChoice.LIGHT to R.string.pcr_theme_light)
+                        PillsRow(null, themes.map { stringResource(it.second) }, themes.indexOfFirst { it.first == theme }.coerceAtLeast(0)) { i ->
+                            theme = themes[i].first; model.theme = theme; onThemeChanged()
+                        }
+                    }
                     Group(R.string.pcr_set_about) {
-                        SettingRow("Version") { Text(com.pcremote.BuildConfig.VERSION_NAME, color = c.textDim, style = MaterialTheme.typography.bodyMedium) }
+                        SettingRow("Version") { Text(com.pcremote.BuildConfig.VERSION_NAME, color = c.accent, style = com.pcremote.ui.theme.displayStyle(15)) }
                         SettingRow("Updates") { GhostButton("Check for updates", updates, compact = true) }
                         SettingRow("Logs") {
                             val scope = rememberCoroutineScope()
@@ -143,6 +145,27 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         LinkRow(R.string.pcr_help) { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HELP_URL))) }
                         LinkRow(R.string.pcr_source) { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(REPO_URL))) }
                     }
+                }
+            }
+        }
+    }
+}
+
+/** A label over a wrapping row of pills; the chosen one is filled mint, as on the desktop. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PillsRow(label: String?, options: List<String>, chosen: Int, onPick: (Int) -> Unit) {
+    val c = LocalMidnight.current
+    val h = rememberHaptics()
+    Column(Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        label?.let { Text(it, color = c.text, style = MaterialTheme.typography.bodyMedium) }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            options.forEachIndexed { i, text ->
+                val on = i == chosen
+                Box(Modifier.heightIn(min = 40.dp).clip(MidnightShapes.pill).background(if (on) c.accent else c.surfaceHigh)
+                    .clickable(role = androidx.compose.ui.semantics.Role.RadioButton) { h.tick(); onPick(i) }
+                    .padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
+                    Text(text, color = if (on) c.onAccent else c.text, style = com.pcremote.ui.theme.displayStyle(14))
                 }
             }
         }
@@ -221,8 +244,8 @@ private fun Group(title: Int, content: @Composable ColumnScope.() -> Unit) = Gro
 private fun GroupText(title: String, content: @Composable ColumnScope.() -> Unit) {
     val c = LocalMidnight.current
     Column(Modifier.fillMaxWidth().clip(MidnightShapes.card).background(c.surface)
-        .border(1.dp, c.border, MidnightShapes.card).padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 4.dp)) {
-        Text(title, color = c.textDim, style = MaterialTheme.typography.bodySmall)
+        .padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 6.dp)) {
+        Text(title, color = c.text, style = com.pcremote.ui.theme.displayStyle(15))
         content()
     }
 }

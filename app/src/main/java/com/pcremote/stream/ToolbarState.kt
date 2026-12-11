@@ -11,6 +11,8 @@ enum class LinkState { GOOD, POOR, RECONNECTING }
 class ToolbarState {
     var link by mutableStateOf(LinkState.GOOD)
     var perfText by mutableStateOf("")
+    /** The stream's recent round trips in ms, oldest first: the ping bars in the stats strip. */
+    var rttHistory by mutableStateOf<List<Int>>(emptyList())
     var showPerf by mutableStateOf(false)
     var trackpad by mutableStateOf(true)
     var keyboardOpen by mutableStateOf(false)

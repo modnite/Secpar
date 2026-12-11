@@ -50,6 +50,7 @@ import com.pcremote.agent.Msg
 import com.pcremote.modes.KeepScreenOn
 import com.pcremote.modes.TrackpadModel
 import com.pcremote.modes.TypingField
+import com.pcremote.ui.components.PING_HISTORY
 import com.pcremote.modes.rememberAgentSession
 import com.pcremote.modes.toMsg
 import com.pcremote.prs.CodecPicker
@@ -185,9 +186,12 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     toolbar.connecting = if (streaming == null && ui is StreamUi.Connecting) session.pc.name else null
     toolbar.link = if (stats.lossPct > 5f || stats.rttMs > 80) LinkState.POOR else LinkState.GOOD
     val route by remember(pipe) { pipe?.route ?: MutableStateFlow("Connecting") }.collectAsState()
+    // Each stats sample adds its round trip to the ping bars; the strip shows the ping there, not in its text.
+    LaunchedEffect(stats) { if (stats.rttMs > 0) toolbar.rttHistory = (toolbar.rttHistory + stats.rttMs).takeLast(PING_HISTORY) }
+    LaunchedEffect(pipe) { toolbar.rttHistory = emptyList() }
     toolbar.perfText = streaming?.let {
         val (decoded, drawn) = pipe?.frameRates() ?: (-1f to -1f)
-        stripText(StripStats(it.w, it.h, it.fps, route, stats.rttMs, stats.kbps, stats.fps, pipe?.decoderName.orEmpty(),
+        stripText(StripStats(it.w, it.h, it.fps, route, 0, stats.kbps, stats.fps, pipe?.decoderName.orEmpty(),
             decoded, drawn, pipe?.fullColour == true))
     }.orEmpty()
 

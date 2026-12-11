@@ -110,7 +110,8 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, onLocalUi: (B
         }
         val strip = state.showPerf || state.resizeNotice
         if (strip) StatsStrip(StreamMenuModel.stripText(state.resizeNotice, RESIZE_UNSUPPORTED, state.perfText),
-            if (state.buttonHidden) 12.dp else 60.dp, Modifier.align(Alignment.TopStart), canSendLogs = !state.resizeNotice)
+            if (state.buttonHidden) 12.dp else 60.dp, Modifier.align(Alignment.TopStart), canSendLogs = !state.resizeNotice,
+            pings = if (state.resizeNotice || state.perfText.isEmpty()) emptyList() else state.rttHistory)
         AnimatedVisibility(state.keyboardOpen, Modifier.align(Alignment.TopCenter).padding(top = 56.dp),
             enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut()) {
             KeyboardBar(state, a)
@@ -131,7 +132,7 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, onLocalUi: (B
 }
 
 @Composable
-private fun StatsStrip(text: String, start: androidx.compose.ui.unit.Dp, modifier: Modifier, canSendLogs: Boolean) {
+private fun StatsStrip(text: String, start: androidx.compose.ui.unit.Dp, modifier: Modifier, canSendLogs: Boolean, pings: List<Int> = emptyList()) {
     // Send logs without leaving the stream. The stats stay up; the answer shows on a small line
     // under the strip that fades out within three seconds (owner, 2026-12-10).
     val ctx = LocalContext.current
@@ -149,8 +150,17 @@ private fun StatsStrip(text: String, start: androidx.compose.ui.unit.Dp, modifie
     Column(modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.fillMaxWidth().height(MenuTokens.STRIP_HEIGHT.dp).background(MenuColors.stripFill).padding(horizontal = start),
             contentAlignment = Alignment.Center) {
-            Text(text, color = MenuColors.text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.padding(end = if (canSendLogs) 32.dp else 0.dp))
+            Row(Modifier.padding(end = if (canSendLogs) 32.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
+                // The ping bars lead, as on the desktop: the last sixteen round trips, the latest large in mint.
+                if (pings.isNotEmpty()) {
+                    com.pcremote.ui.components.PingBars(pings, Modifier.width(78.dp).height(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("${pings.last()} ms", style = com.pcremote.ui.theme.displayStyle(15), color = Color(0xFF0AFFB6), maxLines = 1)
+                    Spacer(Modifier.width(10.dp))
+                }
+                Text(text, color = if (pings.isNotEmpty()) MenuColors.muted else MenuColors.text, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            }
             if (canSendLogs) Box(Modifier.align(Alignment.CenterEnd).size(MenuTokens.STRIP_HEIGHT.dp).clip(RoundedCornerShape(50))
                 .semantics { contentDescription = "Send logs" }
                 .clickable(enabled = !sending) {

@@ -93,7 +93,7 @@ private fun ButtonFace(text: String, onClick: () -> Unit, modifier: Modifier, en
         horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
     ) {
         if (icon != null) { Icon(painterResource(icon), null, tint = content, modifier = Modifier.size(20.dp)); Spacer(Modifier.width(8.dp)) }
-        Text(text, color = content, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+        Text(text, color = content, style = if (fill == c.accent) com.pcremote.ui.theme.displayStyle(15) else MaterialTheme.typography.labelLarge, maxLines = 1)
     }
 }
 
@@ -324,6 +324,37 @@ fun SegmentedControl(options: List<String>, selected: Int, onSelect: (Int) -> Un
                 .clickable(role = Role.Tab) { if (!on) { haptics.tick(); onSelect(i) } }, contentAlignment = Alignment.Center) {
                 Text(text, color = if (on) c.accent else c.textDim, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
             }
+        }
+    }
+}
+
+/** How many round trips the ping bars show. */
+const val PING_HISTORY = 16
+
+/**
+ * Recent round trips as a row of bars, newest at the right (desktop: design::ping_bars). Fast and
+ * steady is a full mint bar; a spike well above the best recent ping is short and amber.
+ */
+@Composable
+fun PingBars(samples: List<Int>, modifier: Modifier = Modifier) {
+    val mint = Color(0xFF0AFFB6); val amber = Color(0xFFFBBF24); val empty = Color(0xFF232C39)
+    Canvas(modifier) {
+        val count = PING_HISTORY
+        val gap = (size.width / count * 0.35f).coerceIn(1f, 3f * density)
+        val bar = (size.width - gap * (count - 1)) / count
+        val best = (samples.minOrNull() ?: 1).coerceAtLeast(1).toFloat()
+        val start = count - samples.size.coerceAtMost(count)
+        val shown = samples.takeLast(count)
+        for (i in 0 until count) {
+            val (h, colour) = if (i < start) 0.15f to empty else {
+                val ms = shown[i - start].toFloat()
+                val height = (1f - (ms - best) / (best + 60f)).coerceIn(0.3f, 1f)
+                val spike = ms > best + maxOf(best, 15f)
+                (if (spike) minOf(height, 0.45f) else height) to (if (spike) amber else mint)
+            }
+            val top = size.height - maxOf(size.height * h, 2f)
+            drawRoundRect(colour, Offset(i * (bar + gap), top), androidx.compose.ui.geometry.Size(bar, size.height - top),
+                androidx.compose.ui.geometry.CornerRadius(1f * density))
         }
     }
 }

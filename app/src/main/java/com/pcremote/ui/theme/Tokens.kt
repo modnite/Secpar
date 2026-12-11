@@ -25,10 +25,10 @@ data class Palette(
 /** Flat tonal surfaces with the Secpar mint/orange accent palette. */
 object Midnight {
     val dark = Palette(
-        bg = 0xFF0B0E13, surface = 0xFF151A22, surfaceHigh = 0xFF1A212C, border = 0xFF262E3B,
-        accent = 0xFF0AFFB6, accent2 = 0xFFD95400, onAccent = 0xFF00261C,
+        bg = 0xFF06080B, surface = 0xFF0F141B, surfaceHigh = 0xFF161D27, border = 0xFF232C39,
+        accent = 0xFF0AFFB6, accent2 = 0xFFD95400, onAccent = 0xFF04110C,
         ok = 0xFF34D399, warn = 0xFFFBBF24, bad = 0xFFF87171,
-        text = 0xFFE6EAF2, textDim = 0xFF98A2B8, controlBorder = 0xFF374252,
+        text = 0xFFEAF0F7, textDim = 0xFF8D98AD, controlBorder = 0xFF2A3340,
     )
     val light = Palette(
         bg = 0xFFF3F5FA, surface = 0xFFFFFFFF, surfaceHigh = 0xFFE9EDF5, border = 0x1A05070C,
