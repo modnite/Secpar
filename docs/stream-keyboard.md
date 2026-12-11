@@ -53,12 +53,14 @@ that registration and restores it when the hook comes down. The ignored test
 
 The wire protocol carries Windows virtual keys. The hook sends the virtual key the client
 layout reports, with left and right Shift, Ctrl, Alt and Win kept apart. The host maps it to
-its own layout. A held key repeats on the host as it does on the client: every client sends the
-repeat downs it gets (Windows hook, the window's key events, Android's repeat count). A Windows host
-injects each one, because Windows does not repeat injected keys; a Linux host drops them, because
-its compositor repeats held keys itself. Wayland sends no repeat events at all, so while the
-Linux client has the keyboard through `keyboard-shortcuts-inhibit` it repeats the last key pressed
-itself, at the compositor's `repeat_info` rate and delay, and never modifiers (4.2.0-r69).
+its own layout. A held key repeats on the host from the host's own keyboard settings, whatever the
+client sends. Windows does not repeat injected keys, and clients differ (Wayland sends no repeat
+events; Windows, X11, macOS and Android do), so a Windows host repeats the last key held down
+itself, never modifiers, at its own keyboard delay and rate, and drops the client's repeat downs
+(`host/src-tauri/src/input.rs`, `Typematic`; 4.2.0-r69). It stops when the key comes up, another
+key goes down, the session ends, or after 30 s, so a lost key-up cannot type forever. A Linux host
+drops repeat downs too: its compositor repeats the held key. The Linux client still repeats on
+Wayland itself for older hosts.
 
 ## What cannot be intercepted
 
