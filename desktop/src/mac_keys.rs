@@ -157,13 +157,14 @@ impl Keyboard {
         // SAFETY: plain query.
         if self.refused || !unsafe { AXIsProcessTrusted() } { self.refused = true; return false; }
         let shared = Arc::new(Mutex::new(Shared { wake: Some(wake), ..Default::default() }));
-        let info = Arc::into_raw(shared.clone()) as *mut c_void; // owned by the tap from here on
+        // Owned by the tap from here on; passed as an address because raw pointers are not Send.
+        let info = Arc::into_raw(shared.clone()) as usize;
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("secpar-keytap".into()).spawn(move || {
             let mask = (1u64 << KEY_DOWN) | (1u64 << KEY_UP) | (1u64 << FLAGS_CHANGED);
             // SAFETY: the callback and info stay valid for the life of the process.
             unsafe {
-                let tap = CGEventTapCreate(SESSION_TAP, HEAD, 0, mask, callback, info);
+                let tap = CGEventTapCreate(SESSION_TAP, HEAD, 0, mask, callback, info as *mut c_void);
                 if tap.is_null() { let _ = tx.send(false); return; }
                 TAP.store(tap, Ordering::Release);
                 let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
