@@ -2,6 +2,8 @@
 
 use crate::proto::ClientMsg;
 use std::collections::BTreeSet;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,21 +68,132 @@ impl HeldSet {
     }
 }
 
-/// One session's input. Dropping it releases every key and button still held.
-pub struct Input<E: Emitter> {
-    e: E,
-    held: HeldSet,
-    rect: Rect,
+/// Keys a keyboard does not repeat: modifiers and locks.
+fn repeats(vk: u16) -> bool {
+    !matches!(vk, 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0x90 | 0x91 | 0xA0..=0xA5)
 }
 
-impl<E: Emitter> Input<E> {
+/// This computer's own key repeat: delay before the first repeat, then the time between repeats.
+fn repeat_timing() -> (Duration, Duration) {
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETKEYBOARDDELAY, SPI_GETKEYBOARDSPEED, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+    let (mut delay, mut speed) = (1u32, 31u32);
+    // SAFETY: both queries write one u32.
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, Some(&mut delay as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        let _ = SystemParametersInfoW(SPI_GETKEYBOARDSPEED, 0, Some(&mut speed as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    // Delay 0..=3 is 250 ms to 1 s; speed 0..=31 is about 2.5 to 30 repeats a second.
+    let per_second = 2.5 + speed.min(31) as f64 * 27.5 / 31.0;
+    (Duration::from_millis(250 * (u64::from(delay.min(3)) + 1)), Duration::from_secs_f64(1.0 / per_second))
+}
+
+/// A held key repeats on this computer as it would from its own keyboard. Windows never repeats
+/// injected keys, and whether a client sends repeats depends on its platform (Wayland sends none,
+/// for one), so the host repeats the last key held down itself and ignores the client's repeats.
+/// A Linux host does the same through its compositor.
+struct Typematic {
+    state: Arc<(Mutex<TypematicState>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+#[derive(Default)]
+struct TypematicState {
+    /// The key repeating, when its next repeat is due, and when it started.
+    key: Option<(u16, Instant, Instant)>,
+    stop: bool,
+}
+/// A lost key-up must not type forever.
+const REPEAT_AT_MOST: Duration = Duration::from_secs(30);
+
+impl Typematic {
+    fn start<E: Emitter + Send + 'static>(e: Arc<Mutex<E>>, every: Duration) -> Self {
+        let state = Arc::new((Mutex::new(TypematicState::default()), Condvar::new()));
+        let shared = state.clone();
+        let thread = std::thread::Builder::new()
+            .name("input-repeat".into())
+            .spawn(move || {
+                let (lock, wake) = &*shared;
+                let mut s = lock.lock().unwrap();
+                loop {
+                    if s.stop {
+                        return;
+                    }
+                    let Some((vk, next, since)) = s.key else {
+                        s = wake.wait(s).unwrap();
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if now.duration_since(since) > REPEAT_AT_MOST {
+                        s.key = None;
+                        continue;
+                    }
+                    if now < next {
+                        s = wake.wait_timeout(s, next - now).unwrap().0;
+                        continue;
+                    }
+                    // Behind by more than a beat (a busy computer): carry on from now rather than catch up.
+                    let after = if next + every <= now { now + every } else { next + every };
+                    s.key = Some((vk, after, since));
+                    // Emit under the state lock: a key-up that stops the repeat waits for it, so no
+                    // repeat can follow the key's release.
+                    e.lock().unwrap().emit(&[Ev::Key { vk, down: true }]);
+                }
+            })
+            .ok();
+        Typematic { state, thread }
+    }
+    fn set(&self, key: Option<u16>, delay: Duration) {
+        let (lock, wake) = &*self.state;
+        let now = Instant::now();
+        lock.lock().unwrap().key = key.map(|vk| (vk, now + delay, now));
+        wake.notify_one();
+    }
+    fn current(&self) -> Option<u16> {
+        self.state.0.lock().unwrap().key.map(|(vk, ..)| vk)
+    }
+}
+impl Drop for Typematic {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.state;
+        lock.lock().unwrap().stop = true;
+        wake.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A shared emitter, so the repeat thread injects through the same one.
+pub struct Shared<E>(Arc<Mutex<E>>);
+impl<E: Emitter> Emitter for Shared<E> {
+    fn emit(&mut self, evs: &[Ev]) {
+        self.0.lock().unwrap().emit(evs)
+    }
+}
+
+/// One session's input. Dropping it releases every key and button still held.
+pub struct Input<E: Emitter + Send + 'static> {
+    e: Shared<E>,
+    held: HeldSet,
+    rect: Rect,
+    typematic: Typematic,
+    delay: Duration,
+}
+
+impl<E: Emitter + Send + 'static> Input<E> {
     pub fn new(e: E) -> Self {
         Self::with_rect(e, Rect::default())
     }
 
     /// Input for one session: absolute positions land on the display that session streams.
     pub fn with_rect(e: E, rect: Rect) -> Self {
-        Input { e, held: HeldSet::default(), rect }
+        let (delay, every) = repeat_timing();
+        Self::with_timing(e, rect, delay, every)
+    }
+
+    fn with_timing(e: E, rect: Rect, delay: Duration, every: Duration) -> Self {
+        let e = Arc::new(Mutex::new(e));
+        let typematic = Typematic::start(e.clone(), every);
+        Input { e: Shared(e), held: HeldSet::default(), rect, typematic, delay }
     }
 
     pub fn handle(&mut self, m: &ClientMsg) -> Result<(), &'static str> {
@@ -104,8 +217,21 @@ impl<E: Emitter> Input<E> {
             }
             ClientMsg::Key { vk, down } => {
                 let vk = u16::try_from(*vk).ok().filter(|v| (1..=254).contains(v)).ok_or("bad_request")?;
-                if *down { self.held.press_key(vk) } else { self.held.release_key(vk) };
-                self.e.emit(&[Ev::Key { vk, down: *down }])
+                if *down {
+                    // The client's own repeat of a held key: this computer repeats it already.
+                    if !self.held.press_key(vk) {
+                        return Ok(());
+                    }
+                    self.e.emit(&[Ev::Key { vk, down: true }]);
+                    // Only the last key pressed repeats, as on a real keyboard.
+                    self.typematic.set(repeats(vk).then_some(vk), self.delay);
+                } else {
+                    self.held.release_key(vk);
+                    if self.typematic.current() == Some(vk) {
+                        self.typematic.set(None, self.delay);
+                    }
+                    self.e.emit(&[Ev::Key { vk, down: false }]);
+                }
             }
             ClientMsg::Text { s } => {
                 let mut evs = Vec::new();
@@ -126,6 +252,7 @@ impl<E: Emitter> Input<E> {
     }
 
     pub fn release_all(&mut self) {
+        self.typematic.set(None, self.delay);
         let held = std::mem::take(&mut self.held);
         let evs: Vec<Ev> = held
             .keys
@@ -139,7 +266,7 @@ impl<E: Emitter> Input<E> {
     }
 }
 
-impl<E: Emitter> Drop for Input<E> {
+impl<E: Emitter + Send + 'static> Drop for Input<E> {
     fn drop(&mut self) {
         self.release_all();
     }
@@ -266,6 +393,46 @@ mod tests {
         fn emit(&mut self, evs: &[Ev]) {
             self.0.lock().unwrap().extend_from_slice(evs);
         }
+    }
+
+    fn keys(rec: &Rec) -> Vec<(u16, bool)> {
+        rec.0.lock().unwrap().iter().filter_map(|e| match *e { Ev::Key { vk, down } => Some((vk, down)), _ => None }).collect()
+    }
+
+    #[test]
+    fn a_held_key_repeats_here_and_client_repeats_are_dropped() {
+        let rec = Rec::default();
+        let mut i = Input::with_timing(rec.clone(), Rect::default(), Duration::from_millis(60), Duration::from_millis(20));
+        i.handle(&ClientMsg::Key { vk: 0x08, down: true }).unwrap();
+        // A client that does send repeats: none of them reach the computer twice.
+        i.handle(&ClientMsg::Key { vk: 0x08, down: true }).unwrap();
+        assert_eq!(keys(&rec), vec![(0x08, true)]);
+        std::thread::sleep(Duration::from_millis(150));
+        i.handle(&ClientMsg::Key { vk: 0x08, down: false }).unwrap();
+        let got = keys(&rec);
+        let repeats = got.iter().filter(|k| **k == (0x08, true)).count();
+        assert!(repeats >= 3, "repeated after the delay: {got:?}");
+        assert_eq!(got.last(), Some(&(0x08, false)));
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(keys(&rec).len(), got.len(), "nothing after the release");
+    }
+
+    #[test]
+    fn modifiers_do_not_repeat_and_a_new_key_takes_over() {
+        let rec = Rec::default();
+        let mut i = Input::with_timing(rec.clone(), Rect::default(), Duration::from_millis(30), Duration::from_millis(10));
+        i.handle(&ClientMsg::Key { vk: 0xA0, down: true }).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(keys(&rec), vec![(0xA0, true)]);
+        i.handle(&ClientMsg::Key { vk: 0x41, down: true }).unwrap();
+        i.handle(&ClientMsg::Key { vk: 0x42, down: true }).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        i.handle(&ClientMsg::Key { vk: 0x41, down: false }).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        drop(i);
+        let got = keys(&rec);
+        assert!(!got[3..].contains(&(0x41, true)), "only the last key pressed repeats: {got:?}");
+        assert!(got.iter().filter(|k| **k == (0x42, true)).count() >= 3);
     }
 
     #[test]
