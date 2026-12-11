@@ -337,8 +337,8 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     ui.painter().rect_stroke(rect, R, egui::Stroke::new(if can_connect { 2_f32 } else { 1_f32 }, if can_connect { design::ACCENT } else { design::LINE }), egui::StrokeKind::Inside);
     // Quality over the top-left corner, Files and the menu over the top-right one.
     if rect.width() > 380. {
-        let q = egui::Rect::from_min_size(rect.min + egui::vec2(16., 14.), egui::vec2((rect.width() * 0.52).min(320.), design::CONTROL + 6.));
-        ui.painter().rect_filled(q, ((design::CONTROL + 6.) / 2.) as u8, Color32::from_rgba_unmultiplied(6, 8, 11, 200));
+        // The picker draws its own dark track, as in the mock.
+        let q = egui::Rect::from_min_size(rect.min + egui::vec2(16., 14.), egui::vec2((rect.width() - 150.).max(120.), design::CONTROL + 6.));
         ui.scope_builder(egui::UiBuilder::new().max_rect(q).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| quality(ui));
     }
     let tools = egui::Rect::from_min_max(egui::pos2(rect.right() - 120., rect.top() + 14.), egui::pos2(rect.right() - 16., rect.top() + 14. + design::CONTROL));

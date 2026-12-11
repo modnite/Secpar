@@ -20,6 +20,9 @@ pub const ON_ACCENT: Color32 = Color32::from_rgb(4, 17, 12);
 pub const DISPLAY: &str = "display";
 pub fn display(size: f32) -> egui::FontId { egui::FontId::new(size, egui::FontFamily::Name(DISPLAY.into())) }
 pub const CONTROL: f32 = 32.;
+/// Inter Bold, for what is chosen.
+pub const BOLD: &str = "bold";
+pub fn bold(size: f32) -> egui::FontId { egui::FontId::new(size, egui::FontFamily::Name(BOLD.into())) }
 
 pub fn configure(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -27,6 +30,11 @@ pub fn configure(ctx: &egui::Context) {
     // Inter for body text, as in the mocks; egui's own face stays behind it for anything Inter lacks.
     fonts.font_data.insert("inter".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../../assets/fonts/Inter-Medium.ttf"))));
     if let Some(body) = fonts.families.get_mut(&egui::FontFamily::Proportional) { body.insert(0, "inter".into()); }
+    // Inter Bold for the chosen tab and pill, as in the mocks (font-weight 700).
+    fonts.font_data.insert(BOLD.into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../../assets/fonts/Inter-Bold.ttf"))));
+    let mut bold = vec![BOLD.to_string()];
+    bold.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(egui::FontFamily::Name(BOLD.into()), bold);
     // Space Grotesk first, then the body face for anything it lacks.
     let mut display = vec![DISPLAY.to_string()];
     display.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
@@ -191,7 +199,7 @@ pub fn tabs(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], chosen: usi
         else if response.hovered() { ui.painter().rect_filled(rect, 16, SURFACE); }
         crate::icons::paint(ui, *icon, egui::Rect::from_center_size(egui::pos2(rect.left() + 22., rect.center().y), egui::vec2(15., 15.)), colour);
         let text = if on { RichText::new(*label).strong() } else { RichText::new(*label) };
-        let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), if on { egui::FontId::new(13., egui::FontFamily::Name(DISPLAY.into())) } else { font.clone() }, colour));
+        let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), if on { bold(13.) } else { font.clone() }, colour));
         let _ = text;
         ui.painter().galley(egui::pos2(rect.left() + 36., rect.center().y - galley.size().y / 2.), galley, colour);
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
@@ -325,7 +333,7 @@ pub fn segmented(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<u
             ui.painter().rect_filled(rect, round - 3, RAISED);
         }
         let size = if ui.fonts_mut(|f| f.layout_no_wrap((*name).into(), egui::FontId::proportional(13.), TEXT).size().x) > part - 8. { 12. } else { 13. };
-        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *name, if on { egui::FontId::new(size, egui::FontFamily::Name(DISPLAY.into())) } else { egui::FontId::proportional(size) }, if on { ON_ACCENT } else { TEXT });
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *name, if on { bold(size) } else { egui::FontId::proportional(size) }, if on { ON_ACCENT } else { TEXT });
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *name));
         if response.clicked() && !on {
             picked = Some(index);
@@ -336,11 +344,13 @@ pub fn segmented(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<u
 
 /// Pills sized to their words on a dark track, the chosen one mint. Returns a new choice.
 pub fn pills(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<usize> {
-    let font = egui::FontId::proportional(12.5);
-    let widths: Vec<f32> = options.iter().map(|o| ui.fonts_mut(|f| f.layout_no_wrap((*o).into(), font.clone(), TEXT).size().x) + 22.).collect();
-    let h = 30.;
+    // The mocks' segmented pills: a 3 px dark track, 28 px pills 3 px apart, Inter 12, the chosen one
+    // mint in Inter Bold.
+    let font = egui::FontId::proportional(12.);
+    let widths: Vec<f32> = options.iter().enumerate().map(|(i, o)| ui.fonts_mut(|f| f.layout_no_wrap((*o).into(), if i == chosen { bold(12.) } else { font.clone() }, TEXT).size().x) + 20.).collect();
+    let h = 28.;
     let (outer, _) = ui.allocate_exact_size(egui::vec2(widths.iter().sum::<f32>() + 6. + 3. * (options.len() as f32 - 1.), h + 6.), egui::Sense::hover());
-    ui.painter().rect_filled(outer, 18, BG);
+    ui.painter().rect_filled(outer, 17, BG);
     let mut x = outer.left() + 3.;
     let mut picked = None;
     for (index, name) in options.iter().enumerate() {
@@ -348,8 +358,8 @@ pub fn pills(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<usize
         x += widths[index] + 3.;
         let response = ui.interact(rect, ui.id().with(("pill", index, *name)), egui::Sense::click());
         let on = index == chosen;
-        if on { ui.painter().rect_filled(rect, 15, ACCENT); } else if response.hovered() { ui.painter().rect_filled(rect, 15, RAISED); }
-        let f = if on { egui::FontId::new(12.5, egui::FontFamily::Name(DISPLAY.into())) } else { font.clone() };
+        if on { ui.painter().rect_filled(rect, 14, ACCENT); } else if response.hovered() { ui.painter().rect_filled(rect, 14, RAISED); }
+        let f = if on { bold(12.) } else { font.clone() };
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *name, f, if on { ON_ACCENT } else { TEXT });
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *name));
         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on { picked = Some(index); }

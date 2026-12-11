@@ -44,6 +44,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.pcremote.ui.theme.LocalMidnight
 import com.pcremote.ui.theme.MidnightShapes
 import com.pcremote.ui.theme.Springs
@@ -311,18 +312,19 @@ fun DropdownRow(label: String, value: String, options: List<String>, onPick: (In
     SettingRow(label) { FlatDropdown("", value, options, onPick, Modifier.width(170.dp)) }
 }
 
-/** A segmented control: one bordered strip, equal parts, the chosen one filled. */
+/** A segmented control as in the mocks: a dark pill track, equal parts, the chosen one mint in Inter Bold. */
 @Composable
 fun SegmentedControl(options: List<String>, selected: Int, onSelect: (Int) -> Unit) {
     val c = LocalMidnight.current
     val haptics = rememberHaptics()
-    Row(Modifier.fillMaxWidth().height(40.dp).clip(MidnightShapes.control).background(c.surface)
-        .border(1.dp, c.border, MidnightShapes.control).padding(2.dp)) {
+    Row(Modifier.fillMaxWidth().height(42.dp).clip(MidnightShapes.pill).background(c.bg).padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp)) {
         options.forEachIndexed { i, text ->
             val on = i == selected
-            Box(Modifier.weight(1f).fillMaxHeight().clip(MidnightShapes.control).background(if (on) c.surfaceHigh else Color.Transparent)
+            Box(Modifier.weight(1f).fillMaxHeight().clip(MidnightShapes.pill).background(if (on) c.accent else Color.Transparent)
                 .clickable(role = Role.Tab) { if (!on) { haptics.tick(); onSelect(i) } }, contentAlignment = Alignment.Center) {
-                Text(text, color = if (on) c.accent else c.textDim, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                Text(text, color = if (on) c.onAccent else c.text, maxLines = 1,
+                    style = if (on) com.pcremote.ui.theme.chosenStyle(13) else MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp))
             }
         }
     }

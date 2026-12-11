@@ -20,6 +20,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.pcremote.R
 import kotlinx.coroutines.launch
 import com.pcremote.home.RemoteWake
@@ -162,10 +163,11 @@ private fun PillsRow(label: String?, options: List<String>, chosen: Int, onPick:
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             options.forEachIndexed { i, text ->
                 val on = i == chosen
-                Box(Modifier.heightIn(min = 40.dp).clip(MidnightShapes.pill).background(if (on) c.accent else c.surfaceHigh)
+                Box(Modifier.heightIn(min = 36.dp).clip(MidnightShapes.pill).background(if (on) c.accent else c.surfaceHigh)
                     .clickable(role = androidx.compose.ui.semantics.Role.RadioButton) { h.tick(); onPick(i) }
                     .padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
-                    Text(text, color = if (on) c.onAccent else c.text, style = com.pcremote.ui.theme.displayStyle(14))
+                    Text(text, color = if (on) c.onAccent else c.text,
+                        style = if (on) com.pcremote.ui.theme.chosenStyle(13) else MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp))
                 }
             }
         }

@@ -1884,8 +1884,10 @@ impl App {
                                 // The common sizes one click away; the rest stay in Settings.
                                 const PRESETS: [(&str, (u32, u32)); 4] = [("720p", (1280, 720)), ("1080p", (1920, 1080)), ("1440p", (2560, 1440)), ("Native", (0, 0))];
                                 let chosen = PRESETS.iter().position(|(_, size)| *size == (options.width, options.height)).unwrap_or(usize::MAX);
-                                let labels: Vec<&str> = PRESETS.iter().map(|(label, _)| *label).collect();
-                                if let Some(picked) = design::segmented(ui, &labels, chosen) {
+                                // With the frame rate, as in the mock: 1080p60.
+                                let owned: Vec<String> = PRESETS.iter().map(|(label, size)| if size.0 == 0 { (*label).to_string() } else { format!("{label}{}", client.fps) }).collect();
+                                let labels: Vec<&str> = owned.iter().map(|l| l.as_str()).collect();
+                                if let Some(picked) = design::pills(ui, &labels, chosen) {
                                     let (w, h) = PRESETS[picked].1;
                                     options.width = w; options.height = h;
                                     client.width = w; client.height = h; client.save();

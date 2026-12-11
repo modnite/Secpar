@@ -62,8 +62,12 @@ object TypeScale {
 }
 
 /** Body text: Inter, as in the mocks and on the desktop. Sans only (owner, 2026-12-11). */
-private val sans = androidx.compose.ui.text.font.FontFamily(
-    androidx.compose.ui.text.font.Font(com.pcremote.R.font.inter_medium, FontWeight.Medium))
+val Sans = androidx.compose.ui.text.font.FontFamily(
+    androidx.compose.ui.text.font.Font(com.pcremote.R.font.inter_medium, FontWeight.Medium),
+    androidx.compose.ui.text.font.Font(com.pcremote.R.font.inter_bold, FontWeight.Bold))
+private val sans = Sans
+/** What is chosen, as in the mocks: Inter Bold. */
+fun chosenStyle(size: Int) = TextStyle(fontFamily = Sans, fontWeight = FontWeight.Bold, fontSize = size.sp, lineHeight = (size * 1.3f).sp)
 /** The display face: Space Grotesk Bold, for names, headings and big numbers (as on the desktop). */
 val Display = androidx.compose.ui.text.font.FontFamily(
     androidx.compose.ui.text.font.Font(com.pcremote.R.font.space_grotesk_bold, FontWeight.Bold))
