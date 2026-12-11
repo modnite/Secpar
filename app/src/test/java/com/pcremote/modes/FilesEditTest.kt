@@ -16,4 +16,14 @@ class FilesEditTest {
         assertEquals("It is deleted for good on this computer, not put in its Recycle Bin or Trash.", deleteNote(1, 0))
         assertEquals("They are deleted for good on this computer, not put in its Recycle Bin or Trash. Everything inside the folders goes too.", deleteNote(3, 2))
     }
+
+    @Test fun `picked banner, sizes and dates read as on the desktop`() {
+        org.junit.Assert.assertEquals("3 picked · 1 folder · 2.3 MB", pickedText(3, 1, 2_411_724))
+        org.junit.Assert.assertEquals("1 picked", pickedText(1, 0, 0))
+        org.junit.Assert.assertEquals("2 picked · 2 folders", pickedText(2, 2, 0))
+        org.junit.Assert.assertEquals("47.1 KB", Format.bytes(48_213))
+        org.junit.Assert.assertEquals("700 MB", Format.bytes(734_003_200))
+        org.junit.Assert.assertEquals("812 B", Format.bytes(812))
+        org.junit.Assert.assertEquals("2026-11-12", isoDate(1_794_500_000))
+    }
 }

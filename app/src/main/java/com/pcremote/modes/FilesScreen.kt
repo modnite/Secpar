@@ -24,6 +24,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.pcremote.R
 import com.pcremote.agent.FsEntry
 import com.pcremote.ui.components.GhostButton
@@ -38,7 +39,6 @@ import com.pcremote.ui.theme.displayStyle
 import kotlinx.coroutines.launch
 import com.pcremote.ui.theme.LocalMidnight
 import com.pcremote.ui.theme.MidnightShapes
-import java.text.DateFormat
 import java.util.Date
 
 @Composable
@@ -234,7 +234,9 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", onUplo
             val chosen = list.filter { it.path in picked }
             Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth().clip(MidnightShapes.pill).background(c.surfaceHigh)
                 .border(1.dp, c.accent.copy(alpha = 0.35f), MidnightShapes.pill).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.pcr_files_picked, chosen.size), color = c.accent, style = displayStyle(15), modifier = Modifier.weight(1f))
+                // As the desktop banner: the count, then how many folders and the size of the files.
+                Text(pickedText(chosen.size, chosen.count { it.dir }, chosen.filter { !it.dir }.sumOf { it.size }), color = c.accent, fontSize = 13.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 IconButton({ chosen.forEach { hub.download(it.path) }; picked.clear() }) { Icon(painterResource(R.drawable.lucide_download), stringResource(R.string.pcr_files_download), tint = c.text) }
                 if (canEdit) {
                     IconButton({ moving = chosen.map { it.path }; picked.clear() }) { Icon(painterResource(R.drawable.lucide_folder_input), stringResource(R.string.pcr_files_move), tint = c.text) }
@@ -271,12 +273,12 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", onUplo
                         ).padding(start = 14.dp, top = 6.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Icon(painterResource(if (on) R.drawable.lucide_check else if (e.dir) R.drawable.lucide_folder else R.drawable.lucide_file), null,
-                            tint = if (on || e.dir) c.accent else c.textDim)
+                            tint = if (on) c.accent else c.textDim)
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
                             Text(e.name, color = c.text, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (!e.dir || e.mtime > 0) Text(listOfNotNull(e.size.takeIf { !e.dir }?.let(Format::bytes),
-                                e.mtime.takeIf { it > 0 }?.let { DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(it * 1000)) }).joinToString(" · "),
+                                e.mtime.takeIf { it > 0 }?.let(::isoDate)).joinToString(" · "),
                                 color = c.textDim, style = MaterialTheme.typography.bodySmall)
                         }
                         if (path.isNotEmpty() && !picking && moving.isEmpty()) {
@@ -322,6 +324,18 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", onUplo
 }
 
 /** The desktop's delete warning, word for word. */
+/** The desktop's picked banner: "3 picked · 1 folder · 2.3 MB". */
+internal fun pickedText(count: Int, folders: Int, bytes: Long): String {
+    var text = "$count picked"
+    if (folders > 0) text += " · $folders folder${if (folders == 1) "" else "s"}"
+    if (bytes > 0) text += " · ${Format.bytes(bytes)}"
+    return text
+}
+
+/** The desktop's modified column: the UTC day as 2026-10-26. */
+internal fun isoDate(secs: Long): String =
+    java.time.Instant.ofEpochSecond(secs).atZone(java.time.ZoneOffset.UTC).toLocalDate().toString()
+
 internal fun deleteNote(count: Int, folders: Int): String {
     var text = if (count == 1) "It is deleted for good on this computer, not put in its Recycle Bin or Trash."
         else "They are deleted for good on this computer, not put in its Recycle Bin or Trash."

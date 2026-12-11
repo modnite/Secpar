@@ -100,11 +100,13 @@ class TransferService : Service() {
 }
 
 object Format {
-    fun bytes(b: Long): String = when {
-        b < 1024 -> "$b B"
-        b < 1024 * 1024 -> "%.0f KB".format(b / 1024.0)
-        b < 1024L * 1024 * 1024 -> "%.1f MB".format(b / 1048576.0)
-        else -> "%.2f GB".format(b / 1073741824.0)
+    /** As the desktop's human_size: "812 B", "47.1 KB", "700 MB", "2.3 GB". */
+    fun bytes(b: Long): String {
+        if (b < 1024) return "$b B"
+        val units = arrayOf("B", "KB", "MB", "GB", "TB")
+        var v = b.toDouble(); var unit = 0
+        while (v >= 1024 && unit < units.lastIndex) { v /= 1024; unit++ }
+        return String.format(java.util.Locale.ROOT, if (v >= 100) "%.0f %s" else "%.1f %s", v, units[unit])
     }
 
     fun eta(s: Long): String = when {
