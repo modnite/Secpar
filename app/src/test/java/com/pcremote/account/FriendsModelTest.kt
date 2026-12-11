@@ -7,6 +7,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FriendsModelTest {
+    @Test fun `avatar tints follow the name as on the desktop`() {
+        // design.rs checks the same names on the desktop.
+        for ((name, index) in listOf("Jamie" to 1, "Rook" to 0, "Dee" to 5, "Kofi" to 6, "@che" to 1, "CHE" to 1)) {
+            assertEquals(name, FriendsModel.AVATAR_TINTS[index], FriendsModel.avatarTint(name))
+        }
+    }
+
     private val me = "me"
     private fun friend(state: String, requester: String) = Friend("f", "river", state, requester)
 

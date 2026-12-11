@@ -4,6 +4,18 @@ package com.pcremote.account
 enum class FriendLabel { FRIEND, ACCEPT, REQUEST_SENT }
 
 object FriendsModel {
+    /** Avatar colours, the desktop's eight (design::AVATAR_TINTS): light tints, never the logo's orange. */
+    val AVATAR_TINTS = longArrayOf(0xFF0AFFB6, 0xFF7DD3FC, 0xFFC4B5FD, 0xFFFCA5A5, 0xFFFDE68A, 0xFF5EEAD4, 0xFFF9A8D4, 0xFFBEF264)
+
+    /** Each person keeps one colour, picked from their name with FNV-1a, so desktop and Android agree. */
+    fun avatarTint(handle: String): Long {
+        var h = 0x811c9dc5L
+        for (b in handle.trimStart('@').lowercase().toByteArray(Charsets.UTF_8)) {
+            h = ((h xor (b.toLong() and 0xFF)) * 0x01000193L) and 0xFFFFFFFFL
+        }
+        return AVATAR_TINTS[(h % AVATAR_TINTS.size).toInt()]
+    }
+
     const val SIGN_IN_PROMPT = "Sign in to add friends."
     const val USERNAME_HINT = "Add by username"
     const val ADD = "Add"

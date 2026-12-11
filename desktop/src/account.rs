@@ -1233,17 +1233,26 @@ impl Panel {
         let open = self.friend_selected.clone().filter(|id| accepted.iter().any(|f| &f.id == id));
         let mut pick: Option<Option<String>> = None;
         let side_pick: std::cell::Cell<Option<Option<String>>> = std::cell::Cell::new(None);
-        let wide = ui.available_width() >= 600.;
-        let side_w = if wide { 236. } else { ui.available_width() };
-        // Add a friend, requests and blocked people: a column at the right, or on top when narrow.
-        let side = |this: &mut Self, ui: &mut egui::Ui| {
-            ui.set_width(side_w);
+        // One column at every width (the owner, 2026-12-11): Add a friend and requests on top, the
+        // friends' cards across the full width, then offline friends, sent requests and blocked people.
+        let top = |this: &mut Self, ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing.y = 10.;
             design::surface().inner_margin(14).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 8.;
-                ui.label(egui::RichText::new("Add a friend").font(design::display(15.)));
-                let edit = design::search_with(ui, &mut this.query, "Username", crate::icons::Icon::UserPlus);
+                let mut edit = None;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.;
+                    ui.label(egui::RichText::new("Add a friend").font(design::display(15.)));
+                    let you = this.user.as_ref().map(|u| format!("You are @{}", u.handle)).unwrap_or_default();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(you).size(11.).color(design::MUTED));
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            edit = Some(design::search_with(ui, &mut this.query, "Username", crate::icons::Icon::UserPlus));
+                        });
+                    });
+                });
+                let edit = edit.expect("the add row always draws its field");
                 if edit.changed() { this.query_at = Some(Instant::now()); }
                 let wanted = this.query.trim().to_string();
                 if this.asked.as_deref() != Some(&wanted) {
@@ -1274,9 +1283,6 @@ impl Panel {
                             });
                         });
                     }
-                }
-                if let Some(handle) = this.user.as_ref().map(|u| u.handle.clone()) {
-                    ui.label(egui::RichText::new(format!("You are @{handle}")).size(11.).color(design::MUTED));
                 }
             });
             if !incoming.is_empty() {
@@ -1310,18 +1316,28 @@ impl Panel {
                     }
                 });
             }
-            // Friends with nothing online: a quiet list, as on the mock. Click one for their settings.
+        };
+        let bottom = |this: &mut Self, ui: &mut egui::Ui| {
+            ui.spacing_mut().item_spacing.y = 10.;
+            // Friends with nothing online: a quiet row of names. Click one for their settings.
             let offline: Vec<&Friend> = accepted.iter().filter(|f| !this.friend_computers.iter().any(|c| c.owner_handle == f.handle)).collect();
             if !offline.is_empty() {
                 design::surface().inner_margin(14).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 4.;
+                    ui.spacing_mut().item_spacing.y = 8.;
                     ui.label(egui::RichText::new("Offline").font(design::display(15.)));
-                    for friend in offline {
-                        let hit = ui.add(egui::Label::new(egui::RichText::new(&friend.handle).size(12.5).color(design::MUTED)).truncate().sense(egui::Sense::click()))
-                            .on_hover_text("What they can do on your computers").on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if hit.clicked() { side_pick.set(Some(if open.as_deref() == Some(friend.id.as_str()) { None } else { Some(friend.id.clone()) })); }
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(16., 8.);
+                        for friend in offline {
+                            let hit = ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.;
+                                design::avatar(ui, &friend.handle, 22., egui::Sense::hover());
+                                ui.label(egui::RichText::new(&friend.handle).size(12.5).color(design::MUTED));
+                            }).response.interact(egui::Sense::click())
+                                .on_hover_text("What they can do on your computers").on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if hit.clicked() { side_pick.set(Some(if open.as_deref() == Some(friend.id.as_str()) { None } else { Some(friend.id.clone()) })); }
+                        }
+                    });
                 });
             }
             if !sent.is_empty() {
@@ -1353,8 +1369,7 @@ impl Panel {
             }
         };
         // One card per friend: who they are, where they are, and their computers as one-tap chips.
-        let mut main = |this: &mut Self, ui: &mut egui::Ui| {
-            ui.spacing_mut().item_spacing.y = 10.;
+        let heading = |this: &mut Self, ui: &mut egui::Ui| {
             let online = accepted.iter().filter(|f| this.friend_computers.iter().any(|c| c.owner_handle == f.handle)).count();
             let joinable = this.friend_computers.len();
             ui.horizontal(|ui| {
@@ -1367,6 +1382,9 @@ impl Panel {
                 };
                 ui.label(egui::RichText::new(line).size(13.).color(design::MUTED));
             });
+        };
+        let mut main = |this: &mut Self, ui: &mut egui::Ui| {
+            ui.spacing_mut().item_spacing.y = 10.;
             if accepted.is_empty() {
                 ui.label(egui::RichText::new("Add a friend by username to share computers.").color(design::MUTED));
             }
@@ -1450,26 +1468,14 @@ impl Panel {
                 });
             }
         };
-        if wide {
-            ui.horizontal_top(|ui| {
-                let side_rect = ui.available_size();
-                let main_w = side_rect.x - side_w - 14.;
-                ui.allocate_ui_with_layout(egui::vec2(main_w, side_rect.y), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    design::scroll(ui, egui::ScrollArea::vertical().id_salt("friends-main").auto_shrink([false, false]), |ui| { ui.set_width(ui.available_width()); main(self, ui) });
-                });
-                ui.add_space(14.);
-                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), side_rect.y), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    design::to_window_edge(ui, |ui| design::scroll(ui, egui::ScrollArea::vertical().id_salt("friends-side").auto_shrink([false, false]), |ui| side(self, ui)));
-                });
-            });
-        } else {
-            design::to_window_edge(ui, |ui| design::scroll(ui, egui::ScrollArea::vertical().id_salt("friends-page").auto_shrink([false, false]), |ui| {
-                ui.set_width(ui.available_width());
-                side(self, ui);
-                ui.add_space(12.);
-                main(self, ui);
-            }));
-        }
+        design::to_window_edge(ui, |ui| design::scroll(ui, egui::ScrollArea::vertical().id_salt("friends-page").auto_shrink([false, false]), |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 10.;
+            heading(self, ui);
+            top(self, ui);
+            main(self, ui);
+            bottom(self, ui);
+        }));
         if let Some(id) = pick.or(side_pick.take()) { self.friend_selected = id; }
         if !self.note.is_empty() { ui.label(&self.note); }
     }
