@@ -97,8 +97,10 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, onLocalUi: (B
         // focus could never reach it, and select opens the menu from anywhere in the stream.
         val button = remember { FocusRequester() }
         val keys = LocalInputModeManager.current.inputMode == InputMode.Keyboard
-        LaunchedEffect(panel, keys, state.buttonHidden) {
-            if (keys && !panel && !state.buttonHidden) { withFrameNanos { }; runCatching { button.requestFocus() } }
+        // Not while the typing field is open: the phone keyboard sends Enter and Backspace as key
+        // events, which switch Compose to keyboard mode, and the button would take focus from the field.
+        LaunchedEffect(panel, keys, state.buttonHidden, state.keyboardOpen) {
+            if (keys && !panel && !state.buttonHidden && !state.keyboardOpen) { withFrameNanos { }; runCatching { button.requestFocus() } }
         }
         val strip = state.showPerf || state.resizeNotice
         // The floating logo button opens into the stream bar and the bar folds back into it, as on
@@ -157,9 +159,15 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
             .border(1.dp, Color(if (open) MenuTokens.LINE else MenuTokens.BUTTON_LINE), RoundedCornerShape(50))
             .animateContentSize(androidx.compose.animation.core.tween(200)),
             verticalAlignment = Alignment.CenterVertically) {
+            // The button holds focus whenever keys are in use (see above), so a focus highlight would sit on it
+            // all the time: it showed as a green ring once typing started (owner, 2026-12-11). It only darkens
+            // while pressed, as the desktop button does.
+            val logoTouch = remember { MutableInteractionSource() }
+            val logoPressed by logoTouch.collectIsPressedAsState()
             if (showLogo) Box(Modifier.size(MenuTokens.BUTTON.dp).focusRequester(logoFocus).clip(RoundedCornerShape(50))
+                .background(if (logoPressed) MenuColors.rowPressed else Color.Transparent)
                 .semantics { contentDescription = if (open) "Close the stream bar" else "Open the stream bar" }
-                .clickable { state.showPerf = !open; if (open && menuOpen) toggleMenu() }, contentAlignment = Alignment.Center) {
+                .clickable(logoTouch, indication = null) { state.showPerf = !open; if (open && menuOpen) toggleMenu() }, contentAlignment = Alignment.Center) {
                 Image(painterResource(R.drawable.secpar_mark), null, Modifier.size(MenuTokens.LOGO.dp))
             }
             if (open) {

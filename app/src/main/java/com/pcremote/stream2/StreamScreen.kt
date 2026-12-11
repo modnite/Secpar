@@ -143,8 +143,19 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     dropFullColour.set(controller::dropFullColour)
     val ui by controller.ui.collectAsState()
 
-    // start once the agent is online and the surface exists; stop when either goes away
-    val ready = agent is AgentState.Online && surface != null
+    // start once the agent is online and the surface exists; stop when either goes away. A running
+    // stream rides out a control connection that is reconnecting (a relay blip): the video comes
+    // over its own UDP path and the host keeps it for a while, so tearing it down at once only
+    // made the phone drop and restart its stream while a laptop on the LAN held steady (owner,
+    // 2026-12-11). A host that ends it anyway says goodbye, and that restarts it as before.
+    // Twenty seconds at most (the host keeps a stream that long): a computer that is really gone
+    // shows the failure with Retry and Back, as before.
+    val reconnecting = agent is AgentState.Connecting ||
+        (agent as? AgentState.Failed)?.reason == com.pcremote.agent.FailReason.UNREACHABLE
+    var rideOver by remember { mutableStateOf(false) }
+    LaunchedEffect(reconnecting) { rideOver = false; if (reconnecting) { delay(RIDE_OUT_MS); rideOver = true } }
+    val riding = reconnecting && !rideOver && pipe != null
+    val ready = (agent is AgentState.Online || riding) && surface != null
     DisposableEffect(controller, ready) {
         if (ready) {
             val base = request(ctx, settings).copy(display = savedDisplay(ctx, pcId))
@@ -283,10 +294,12 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             }
         }
     }
-    // A new stream (a reconnect) starts without the computer's microphone: ask again.
-    LaunchedEffect(pipe) {
+    // A new stream (a reconnect) starts without the computer's microphone: ask again. So does a
+    // control connection that came back under a stream that kept running.
+    val online = agent is AgentState.Online
+    LaunchedEffect(pipe, online) {
         mic.getAndSet(null)?.stop(); toolbar.micLive = false
-        if (pipe != null && toolbar.micOn) session.send(Msg.DevStart("mic"))
+        if (pipe != null && online && toolbar.micOn) session.send(Msg.DevStart("mic"))
     }
     DisposableEffect(Unit) {
         onDispose { mic.getAndSet(null)?.stop(); if (toolbar.micOn) session.send(Msg.DevStop("mic")); toolbar.micOn = false; toolbar.micLive = false }
@@ -582,3 +595,5 @@ private fun savedDisplay(ctx: Context, pcId: String) =
 private fun saveDisplay(ctx: Context, pcId: String, id: String) =
     ctx.getSharedPreferences("pcr_stream2", Context.MODE_PRIVATE).edit().putString("display_$pcId", id).apply()
 
+/** How long a running stream waits for its control connection to come back. */
+private const val RIDE_OUT_MS = 20_000L
