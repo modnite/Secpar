@@ -13,15 +13,17 @@ mod dxva;
 pub use dxva::adapter_ids;
 #[cfg(windows)]
 pub mod dxgl;
+#[cfg(target_os="macos")]
+mod mac;
 mod nal;
 use secpar_stream::frame::Codec;
 #[derive(Clone,Copy,Default,PartialEq,serde::Serialize,serde::Deserialize)]
-pub enum Preference { #[default] Automatic, Software, Vaapi, D3d11 }
+pub enum Preference { #[default] Automatic, Software, Vaapi, D3d11, VideoToolbox }
 impl Preference {
     /// The hardware choice this operating system offers.
-    pub const HARDWARE:Preference=if cfg!(windows) {Preference::D3d11}else{Preference::Vaapi};
+    pub const HARDWARE:Preference=if cfg!(windows) {Preference::D3d11} else if cfg!(target_os="macos") {Preference::VideoToolbox} else {Preference::Vaapi};
     pub fn label(self)->&'static str {
-        match self {Self::Automatic=>"Automatic",Self::Software=>"Software",Self::Vaapi=>"VA-API",Self::D3d11=>"Hardware (D3D11)"}
+        match self {Self::Automatic=>"Automatic",Self::Software=>"Software",Self::Vaapi=>"VA-API",Self::D3d11=>"Hardware (D3D11)",Self::VideoToolbox=>"Hardware (VideoToolbox)"}
     }
     /// Whether hardware may be tried. A choice for the other OS counts as automatic.
     fn wants_hardware(self)->bool {self!=Self::Software}
@@ -31,17 +33,22 @@ fn detected_factory() -> Option<&'static str> {
     *FACTORY.get_or_init(|| {
         #[cfg(target_os="linux")] { linux::probe() }
         #[cfg(windows)] { probe_windows() }
-        #[cfg(not(any(target_os="linux",windows)))] { None }
+        #[cfg(target_os="macos")] { mac::probe(&tiny_h264()?).then_some("videotoolbox") }
+        #[cfg(not(any(target_os="linux",windows,target_os="macos")))] { None }
     })
 }
 /// A real GPU decode of a tiny H.264 stream. Registry or driver presence is not enough.
 #[cfg(windows)]
 fn probe_windows()->Option<&'static str> {
+    dxva::probe(Codec::H264,&tiny_h264()?).then_some("d3d11")
+}
+/// One small H.264 keyframe (with its parameter sets) for the hardware probes.
+#[cfg(any(windows,target_os="macos"))]
+fn tiny_h264()->Option<Vec<u8>> {
     use openh264::encoder::Encoder;
     let rgb:Vec<u8>=(0..128*128).flat_map(|_|[40,200,20]).collect();
     let yuv=openh264::formats::YUVBuffer::from_rgb_source(openh264::formats::RgbSliceU8::new(&rgb,(128,128)));
-    let packet=Encoder::new().ok()?.encode(&yuv).ok()?.to_vec();
-    dxva::probe(Codec::H264,&packet).then_some("d3d11")
+    Some(Encoder::new().ok()?.encode(&yuv).ok()?.to_vec())
 }
 /// Read the last result without opening a decoder. The first stream verifies the hardware.
 pub fn hardware_available() -> Option<bool> {
@@ -53,6 +60,8 @@ enum Backend {
     Hardware(linux::Hardware),
     #[cfg(windows)]
     Hardware(dxva::Hardware),
+    #[cfg(target_os="macos")]
+    Hardware(mac::Hardware),
 }
 /// `Invalid`: this data could not be decoded, ask for a keyframe. `Device`: the decoder itself
 /// is unusable (GPU removed, MFT fell back to system memory), so switch to software.
@@ -97,11 +106,15 @@ impl Backend {
                 if hardware.prepare(Codec::H264).is_ok() {return Ok(Self::Hardware(hardware));}
             }
         }
+        #[cfg(target_os="macos")]
+        if preference.wants_hardware() && detected_factory().is_some() {
+            return Ok(Self::Hardware(mac::Hardware::open()));
+        }
         let _=preference;
         Decoder::new().map(Self::Software).map_err(|_|())
     }
     fn is_hardware(&self)->bool {
-        match self {Self::Software(_)=>false,#[cfg(any(target_os="linux",windows))] Self::Hardware(_)=>true}
+        match self {Self::Software(_)=>false,#[cfg(any(target_os="linux",windows,target_os="macos"))] Self::Hardware(_)=>true}
     }
     fn take_progress(&self)->bool {
         #[cfg(target_os="linux")]
@@ -121,6 +134,15 @@ impl Backend {
         Err(())
     }
     fn label(&self,codec:Codec)->&'static str {
+        #[cfg(target_os="macos")]
+        if let Self::Hardware(hardware)=self {
+            return match (codec,hardware.accelerated()) {
+                (Codec::Hevc,true)=>"HEVC · Hardware (VideoToolbox)",
+                (Codec::Hevc,false)=>"HEVC · VideoToolbox (software)",
+                (_,true)=>"H.264 · Hardware (VideoToolbox)",
+                (_,false)=>"H.264 · VideoToolbox (software)",
+            };
+        }
         match (codec,self.is_hardware(),cfg!(windows)) {
             (Codec::H264,false,_)=>"H.264 · software",
             (Codec::H264,true,true)=>"H.264 · Hardware (D3D11)",
@@ -145,6 +167,8 @@ impl Backend {
             Self::Hardware(decoder)=>decoder.decode_timed(bytes,capture_us,fps,generation).map_err(|error|match error {linux::Failure::Backpressure=>DecodeError::Backpressure,linux::Failure::Device=>DecodeError::Device}),
             #[cfg(windows)]
             Self::Hardware(decoder)=>decoder.decode(codec,bytes),
+            #[cfg(target_os="macos")]
+            Self::Hardware(decoder)=>decoder.decode(codec,bytes).map_err(|error|match error {mac::Failure::Invalid=>DecodeError::Invalid,mac::Failure::Device=>DecodeError::Device}),
         }
     }
 }
@@ -320,13 +344,13 @@ impl Worker {
                     budget.set_rate(rate);
                     let began = Instant::now();
                     let timing = secpar_stream::timing::begin();
-                    let mut result = if cfg!(windows) && decoder.is_hardware() && !started && !nal::has_parameter_sets(codec,&frame.data) {
+                    let mut result = if !cfg!(target_os="linux") && decoder.is_hardware() && !started && !nal::has_parameter_sets(codec,&frame.data) {
                         Err(DecodeError::Invalid)
                     } else {
                         decoder.decode(&frame.data,codec,frame.header.capture_us,rate,generation)
                     };
                     secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Decode,timing);
-                    if cfg!(windows) && decoder.is_hardware() && budget.exceeded(began.elapsed()) {
+                    if !cfg!(target_os="linux") && decoder.is_hardware() && budget.exceeded(began.elapsed()) {
                         slow_fallback = true;
                         result = Err(DecodeError::Device);
                     }
@@ -361,7 +385,7 @@ impl Worker {
                         let reset_failed=error==DecodeError::Backpressure && bad_run<3 && !pressure_failed && decoder.reset_hardware().is_err();
                         // Backpressure can recover on a keyframe. Repeated recovery without
                         // decoded output, a failed reset, or a device fault falls back.
-                        if decoder.is_hardware() && (error==DecodeError::Device || bad_run>=3 || pressure_failed || reset_failed || (!cfg!(windows) && error!=DecodeError::Backpressure)) {
+                        if decoder.is_hardware() && (error==DecodeError::Device || bad_run>=3 || pressure_failed || reset_failed || (cfg!(target_os="linux") && error!=DecodeError::Backpressure)) {
                             eprintln!("video_decoder fallback=software reason={error:?}");
                             bad_run=0;
                             match Backend::new(Preference::Software) {

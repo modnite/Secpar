@@ -68,7 +68,8 @@ with tempfile.TemporaryDirectory(prefix="secpar-package-") as temporary:
             "CFBundleExecutable": "SecparDesktop", "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": version, "CFBundleVersion": build_version,
             "CFBundleIconFile": icon_name, "NSHighResolutionCapable": True,
-            "LSMinimumSystemVersion": "13.0",
+            "LSMinimumSystemVersion": "10.15",
+            "NSMicrophoneUsageDescription": "Secpar sends your microphone to the computer you are streaming from, only when you turn on Microphone in the stream menu.",
             "LSApplicationCategoryType": "public.app-category.productivity",
         }
         with (app / "Info.plist").open("wb") as file:

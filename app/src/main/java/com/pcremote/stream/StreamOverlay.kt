@@ -176,8 +176,12 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                 Spacer(Modifier.width(10.dp))
                 // The ping bars lead the numbers, as on the desktop: the last sixteen round trips, the latest large in mint.
                 if (pings.isNotEmpty()) {
-                    com.pcremote.ui.components.PingBars(pings, Modifier.width(62.dp).height(16.dp))
-                    Spacer(Modifier.width(6.dp))
+                    // Below 360 dp (a narrow DeX or split-screen window) the bars give way so the ms,
+                    // Send logs and Disconnect still fit, the same steps as the desktop bar.
+                    if (maxWidth >= 360.dp) {
+                        com.pcremote.ui.components.PingBars(pings, Modifier.width(62.dp).height(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                    }
                     Text("${pings.last()} ms", style = com.pcremote.ui.theme.displayStyle(14), color = mint, maxLines = 1)
                     if (numbers) Spacer(Modifier.width(8.dp))
                 }

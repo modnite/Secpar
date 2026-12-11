@@ -340,6 +340,9 @@ struct App {
     /// Frames decoded and frames taken to draw in the current second, for the stats strip:
     /// (window start, decoded count at its start, drawn so far, last decoded fps, last drawn fps).
     frame_rates: (Instant, u64, u32, f32, f32),
+    /// Every 10 s the connection log gets frames decoded and drawn, the window and its scale: the
+    /// numbers Send logs needs to tell a slow decoder from slow drawing (started, decoded at, drawn).
+    video_log: (Instant, u64, u32),
 
     stream_stats: Option<(Option<u16>,f32,f32)>,
     /// The stream's recent round trips, oldest first: the ping bars in the stats strip.
@@ -501,6 +504,7 @@ impl App {
             dimensions: [0, 0],
             stream_fps: 60,
             frame_rates: (Instant::now(), 0, 0, 0., 0.),
+            video_log: (Instant::now(), 0, 0),
 
             stream_stats: None,
             rtt_history: Default::default(),
@@ -826,8 +830,9 @@ impl App {
         self.audio_error=None;
         self.audio_route.output(None);
         self.audio=if self.client.audio {match audio_worker::Worker::start() {
-            Ok(output)=>Some(output), Err(error)=>{self.audio_error=Some(error);None}
-        }} else {None};
+            Ok(output)=>Some(output),
+            Err(error)=>{secpar_client::connlog::note("audio","client",&format!("output failed: {error}"),0);self.audio_error=Some(error);None}
+        }} else {secpar_client::connlog::note("audio","client","off in settings",0);None};
         self.audio_route.output(self.audio.as_ref());
     }
     fn capture(&mut self, ctx: &egui::Context, on: bool) {
@@ -1212,7 +1217,10 @@ impl App {
             decoder.set_frame_rate(self.stream_fps);
             let output = decoder.output();
             if let Some(backend)=output.backend {
-                if self.client.active_decoder.as_deref()!=Some(backend) {self.client.active_decoder=Some(backend.into());}
+                if self.client.active_decoder.as_deref()!=Some(backend) {
+                    secpar_client::connlog::note("video","decoder",backend,0);
+                    self.client.active_decoder=Some(backend.into());
+                }
             }
             if let Some(error) = output.error {
                 self.status = error;
@@ -1222,7 +1230,16 @@ impl App {
             if output.more { ctx.request_repaint(); }
             // Decoded against drawn: frames lost between them were decoded but never reached the window.
             let (start, decoded_at, drawn, _, _) = self.frame_rates;
-            if output.image.is_some() { self.frame_rates.2 = drawn + 1; }
+            if output.image.is_some() { self.frame_rates.2 = drawn + 1; self.video_log.2 += 1; }
+            let (logged, logged_decoded, logged_drawn) = self.video_log;
+            if logged.elapsed() >= Duration::from_secs(10) {
+                let secs = logged.elapsed().as_secs_f32();
+                let window = ctx.content_rect().size();
+                secpar_client::connlog::note("video", "drawn", &format!("decoded {:.0} fps, drawn {:.0} fps, picture {}x{}, window {:.0}x{:.0} scale {:.2}",
+                    output.decoded.saturating_sub(logged_decoded) as f32 / secs, logged_drawn as f32 / secs,
+                    self.dimensions[0], self.dimensions[1], window.x, window.y, ctx.pixels_per_point()), 0);
+                self.video_log = (Instant::now(), output.decoded, 0);
+            }
             let span = start.elapsed().as_secs_f32();
             if span >= 0.5 {
                 let decoded = output.decoded.saturating_sub(decoded_at) as f32 / span;

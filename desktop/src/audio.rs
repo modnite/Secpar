@@ -145,6 +145,18 @@ impl Audio {
             self.output, self.received_packets, self.decode_errors, b.pushed_frames,
             b.rendered_frames, b.audible_frames, b.dropped_frames, b.pcm.len()/2)
     }
+    /// One line for the connection log: where the sound goes and whether it got there.
+    pub fn summary(&self) -> String {
+        #[cfg(target_os = "linux")]
+        if self.pulse.is_some() {
+            return format!("pulse packets {} decode errors {}", self.received_packets, self.decode_errors);
+        }
+        let b = self.buffer.lock().unwrap();
+        format!("packets {} errors {} decoded {} rendered {} audible {} dropped {}",
+            self.received_packets, self.decode_errors, b.pushed_frames, b.rendered_frames, b.audible_frames, b.dropped_frames)
+    }
+    /// The output device line, for the log when the output opens.
+    pub fn output_name(&self) -> &str { if self.output.is_empty() { "desktop sound service" } else { &self.output } }
     pub fn packet(&mut self, packet: &[u8]) {
         self.received_packets += 1;
         let mut pcm = [0f32; 5760 * 2];

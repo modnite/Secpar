@@ -492,3 +492,13 @@ See delivery-status.md for the system GPU sample and installer checks.
   (two software-rendered emulators had starved the main PC's capture for up to 425 ms), automatic reconnect
   after a host restart, and every Wi-Fi hiccup fix since r63. The Mac client is built from main by
   .github/workflows/macos.yml (bundle version 69); hosting on a Mac is still PR 4. Next is 4.2.1.
+- After r69 (2026-12-11, owner's report from an M4 Pro Mac Studio: stutter, no sound, stream bar not
+  fitting a window): Macs decoded H.264 in software (OpenH264) because only Windows and Linux had a
+  hardware path. video/mac.rs adds VideoToolbox (media engine on Apple Silicon, Quick Sync or GPU on
+  Intel) returning NV12 to the same shader as VA-API; software stays the fallback. Every desktop
+  client now writes the decoder, decoded and drawn fps, window size and scale, and the audio output
+  and its packet/audible counters into connect.log every 10 s, so Send logs can tell a missing host
+  sound from a silent speaker (Android already logged these to logcat). The Mac's Send logs no longer
+  runs journalctl. The stream bar fits any window: numbers go below 480 points, ping bars below 360
+  (Android: bars below 360 dp too), the name shrinks to its chevron. The Mac bundle declares macOS
+  10.15 as its minimum (was 13.0) and a microphone usage string for mic passthrough.

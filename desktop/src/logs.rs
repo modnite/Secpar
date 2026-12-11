@@ -34,8 +34,13 @@ fn host_log() -> Result<String, String> {
     let value = rt.block_on(crate::local_host::call("host_log", serde_json::json!({})))?;
     Ok(value.as_str().unwrap_or_default().to_string())
 }
+/// The hosting log. macOS: a Mac does not host yet, so there is none (journalctl is Linux only).
+#[cfg(target_os = "macos")]
+fn host_log() -> Result<String, String> {
+    Ok("This Mac does not host, so there is no hosting log. The client's lines are in connect.log.\n".into())
+}
 /// The hosting log. Linux: hosting runs in this app and writes to the user journal.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn host_log() -> Result<String, String> {
     let out = std::process::Command::new("journalctl")
         .args(["--user", "--no-pager", "-o", "short-iso", "--since", "-2 days"])
