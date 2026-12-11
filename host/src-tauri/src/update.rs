@@ -93,8 +93,10 @@ pub struct Installer {
 
 /// The app asks for a release by tag. The tag is only a name: the feed is fetched here, and the
 /// release must be a published, stable, newer one with an installer at the exact download address
-/// and a SHA-256 digest from GitHub.
-pub fn vet(releases: &Value, tag: &str, current: &str) -> Result<Installer, String> {
+/// and a SHA-256 digest from GitHub. With `respin`, the same version is accepted too, so a rebuild
+/// published under an existing number (the owner replaces a release's files) installs without an
+/// admin prompt. Older versions are still refused.
+pub fn vet(releases: &Value, tag: &str, current: &str, respin: bool) -> Result<Installer, String> {
     let release = releases
         .as_array()
         .and_then(|all| all.iter().find(|r| r["tag_name"].as_str() == Some(tag)))
@@ -102,7 +104,9 @@ pub fn vet(releases: &Value, tag: &str, current: &str) -> Result<Installer, Stri
     if release["draft"].as_bool().unwrap_or(false) || release["prerelease"].as_bool().unwrap_or(false) {
         return Err("That release is not a stable one".into());
     }
-    if !crate::commands::is_newer(tag, current) {
+    let same = respin && !crate::commands::is_newer(tag, current) && !crate::commands::is_newer(current, tag)
+        && tag.trim_start_matches('v') == current.trim_start_matches('v');
+    if !crate::commands::is_newer(tag, current) && !same {
         return Err("That release is not newer than this one".into());
     }
     let asset = release["assets"]
@@ -156,21 +160,21 @@ static INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// Downloads release `tag`, checks it against the feed's digest and starts its installer silently.
 /// The installer stops this service and the app, replaces the files and starts the service again.
 /// Returns once the installer is running.
-pub async fn install_tag(dir: &Path, tag: &str) -> Result<String, String> {
+pub async fn install_tag(dir: &Path, tag: &str, respin: bool) -> Result<String, String> {
     use std::sync::atomic::Ordering;
     if INSTALLING.swap(true, Ordering::SeqCst) {
         return Err("An update is already being installed".into());
     }
-    let result = install_inner(dir, tag).await;
+    let result = install_inner(dir, tag, respin).await;
     if result.is_err() {
         INSTALLING.store(false, Ordering::SeqCst);
     }
     result
 }
 
-async fn install_inner(dir: &Path, tag: &str) -> Result<String, String> {
+async fn install_inner(dir: &Path, tag: &str, respin: bool) -> Result<String, String> {
     let feed: Value = serde_json::from_slice(&fetch(FEED, 4_000_000).await?).map_err(|_| "Invalid update response")?;
-    let wanted = vet(&feed, tag, env!("CARGO_PKG_VERSION"))?;
+    let wanted = vet(&feed, tag, env!("CARGO_PKG_VERSION"), respin)?;
     let exe = fetch(&wanted.url, wanted.size).await?;
     let digest = ring::digest::digest(&ring::digest::SHA256, &exe);
     let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
@@ -213,32 +217,40 @@ mod tests {
 
     #[test]
     fn vets_a_newer_stable_release() {
-        assert!(vet(&feed("v4.2.0-r10"), "v4.2.0-r10", "4.2.0-r9").is_ok(), "a revision installs silently");
-        let got = vet(&feed("v3.16.1"), "v3.16.1", "3.16.0").unwrap();
+        assert!(vet(&feed("v4.2.0-r10"), "v4.2.0-r10", "4.2.0-r9", false).is_ok(), "a revision installs silently");
+        let got = vet(&feed("v3.16.1"), "v3.16.1", "3.16.0", false).unwrap();
         assert_eq!(got.sha256, "ab".repeat(32));
         assert_eq!(got.url, "https://github.com/modnite/Secpar/releases/download/v3.16.1/Secpar-Windows-x64-setup.exe");
     }
 
     #[test]
+    fn a_respin_reinstalls_the_same_version_but_never_an_older_one() {
+        assert!(vet(&feed("v4.2.0-r69"), "v4.2.0-r69", "4.2.0-r69", true).is_ok());
+        assert!(vet(&feed("v4.2.0-r69"), "v4.2.0-r69", "4.2.0-r69", false).is_err());
+        assert!(vet(&feed("v4.2.0-r68"), "v4.2.0-r68", "4.2.0-r69", true).is_err(), "downgrade");
+        assert!(vet(&feed("v4.2.1"), "v4.2.1", "4.2.0-r69", true).is_ok(), "newer still fine");
+    }
+
+    #[test]
     fn refuses_what_it_should_not_run_as_system() {
-        assert!(vet(&feed("v3.16.0"), "v3.16.0", "3.16.0").is_err(), "same version");
-        assert!(vet(&feed("v3.15.0"), "v3.15.0", "3.16.0").is_err(), "downgrade");
-        assert!(vet(&feed("v3.16.1"), "v3.17.0", "3.16.0").is_err(), "tag not in the feed");
+        assert!(vet(&feed("v3.16.0"), "v3.16.0", "3.16.0", false).is_err(), "same version");
+        assert!(vet(&feed("v3.15.0"), "v3.15.0", "3.16.0", false).is_err(), "downgrade");
+        assert!(vet(&feed("v3.16.1"), "v3.17.0", "3.16.0", false).is_err(), "tag not in the feed");
         let mut draft = feed("v3.16.1");
         draft[0]["draft"] = json!(true);
-        assert!(vet(&draft, "v3.16.1", "3.16.0").is_err());
+        assert!(vet(&draft, "v3.16.1", "3.16.0", false).is_err());
         let mut pre = feed("v3.16.1");
         pre[0]["prerelease"] = json!(true);
-        assert!(vet(&pre, "v3.16.1", "3.16.0").is_err());
+        assert!(vet(&pre, "v3.16.1", "3.16.0", false).is_err());
         let mut elsewhere = feed("v3.16.1");
         elsewhere[0]["assets"][0]["browser_download_url"] = json!("https://example.com/Secpar-Windows-x64-setup.exe");
-        assert!(vet(&elsewhere, "v3.16.1", "3.16.0").is_err());
+        assert!(vet(&elsewhere, "v3.16.1", "3.16.0", false).is_err());
         let mut nosum = feed("v3.16.1");
         nosum[0]["assets"][0]["digest"] = json!(null);
-        assert!(vet(&nosum, "v3.16.1", "3.16.0").is_err());
+        assert!(vet(&nosum, "v3.16.1", "3.16.0", false).is_err());
         let mut huge = feed("v3.16.1");
         huge[0]["assets"][0]["size"] = json!(900_000_000u64);
-        assert!(vet(&huge, "v3.16.1", "3.16.0").is_err());
+        assert!(vet(&huge, "v3.16.1", "3.16.0", false).is_err());
     }
 
     #[test]

@@ -328,7 +328,7 @@ pub async fn dispatch(app: Arc<App>, cmd: String, args: Value) -> Result<Value, 
             }
             to_value(&text[start..])
         }
-        "install_update" => to_value(crate::update::install_tag(&crate::data_dir(), &arg::<String>(&args, "tag")?).await?),
+        "install_update" => to_value(crate::update::install_tag(&crate::data_dir(), &arg::<String>(&args, "tag")?, args.get("respin").and_then(Value::as_bool).unwrap_or(false)).await?),
         _ => Err(format!("unknown command {cmd}")),
     }
 }
