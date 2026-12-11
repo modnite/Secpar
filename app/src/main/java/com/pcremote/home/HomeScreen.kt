@@ -243,7 +243,10 @@ private fun MiniTile(row: ComputerRow, thumbs: Map<String, ImageBitmap>, account
     val label = name
     Column(Modifier.fillMaxWidth().focusRing(MidnightShapes.card).clip(MidnightShapes.card).background(c.surface)
         .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label, onClick = choose)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(c.bg), contentAlignment = Alignment.Center) {
+        // Inset in the tile's surface like the chosen card's screen. Flush at the top, its page-coloured
+        // well read as part of the page and the glyph seemed to float above the card.
+        Box(Modifier.padding(start = 6.dp, top = 6.dp, end = 6.dp).fillMaxWidth().aspectRatio(16f / 9f)
+            .clip(RoundedCornerShape(8.dp)).background(c.bg), contentAlignment = Alignment.Center) {
             val thumb = thumbs[id]?.takeIf { online }
             if (thumb != null) Image(thumb, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             else Icon(painterResource(R.drawable.lucide_monitor), null, tint = if (online) c.textDim else c.border, modifier = Modifier.size(24.dp))

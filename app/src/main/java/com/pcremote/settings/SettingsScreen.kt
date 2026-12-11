@@ -161,14 +161,15 @@ private fun PillsRow(label: String?, options: List<String>, chosen: Int, onPick:
     val h = rememberHaptics()
     Column(Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         label?.let { Text(it, color = c.text, style = MaterialTheme.typography.bodyMedium) }
-        // Scrolls sideways on a narrow phone rather than wrapping onto a second row.
-        Row(Modifier.horizontalScroll(rememberScrollState()).clip(MidnightShapes.pill).background(c.bg).padding(3.dp),
+        // Scrolls sideways on a narrow phone rather than wrapping onto a second row. The track is drawn
+        // outside the scroll so it keeps its round ends; inside it, 480p to Native fit a 411 dp phone.
+        Row(Modifier.clip(MidnightShapes.pill).background(c.bg).horizontalScroll(rememberScrollState()).padding(3.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp)) {
             options.forEachIndexed { i, text ->
                 val on = i == chosen
                 Box(Modifier.height(34.dp).clip(MidnightShapes.pill).background(if (on) c.accent else androidx.compose.ui.graphics.Color.Transparent)
                     .clickable(role = androidx.compose.ui.semantics.Role.RadioButton) { h.tick(); onPick(i) }
-                    .padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                    .padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
                     Text(text, color = if (on) c.onAccent else c.text, maxLines = 1,
                         style = if (on) com.pcremote.ui.theme.chosenStyle(13) else MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp))
                 }
