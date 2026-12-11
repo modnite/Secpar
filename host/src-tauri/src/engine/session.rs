@@ -361,6 +361,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
             Type::Report => {
                 if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
                     let host = sh.host_delay.lock().unwrap().take_ms();
+                    br.set_peer(from.ip());
                     if let Some(t) = br.on_report_counted(start.elapsed(), loss, rtt, queue, host, packets) {
                         if t.notch != sh.target.lock().unwrap().notch || t.kbps * 4 < sh.target.lock().unwrap().kbps * 3 {
                             crate::log::line(&format!("bitrate: {} kbps, fec {}%, notch {} (loss {loss}‰, rtt {rtt} ms, queue {queue} ms)", t.kbps, t.fec, t.notch));

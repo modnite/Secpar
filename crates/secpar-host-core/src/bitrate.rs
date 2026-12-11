@@ -112,6 +112,10 @@ pub struct Bitrate {
     counted: bool,
     /// (packets expected, packets lost) per report, newest last.
     window: std::collections::VecDeque<(u32, u32)>,
+    /// This stream's place on the host's shared upload link ([`crate::uplink`]).
+    share: crate::uplink::Share,
+    /// The client is outside the local network, so the stream uses the shared upload link.
+    remote: bool,
 }
 
 impl Bitrate {
@@ -134,7 +138,15 @@ impl Bitrate {
             clean_since: None,
             counted: false,
             window: Default::default(),
+            share: crate::uplink::Uplink::global().join(),
+            remote: false,
         }
+    }
+
+    /// Where the client is: a stream to an address outside the local network shares the host's
+    /// upload link with the other remote streams ([`crate::uplink`]).
+    pub fn set_peer(&mut self, peer: std::net::IpAddr) {
+        self.remote = !crate::uplink::is_local(peer);
     }
 
     pub fn target(&self) -> Target {
@@ -164,6 +176,20 @@ impl Bitrate {
 
     /// [`Bitrate::on_report_net`] with the number of packets the report covers (0: not sent).
     pub fn on_report_counted(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16, host_ms: u16, packets: u16) -> Option<Target> {
+        let before = self.t;
+        self.own_report(now, loss_permille, rtt_ms, queue_ms, host_ms, packets);
+        // A cut this report is congestion on this stream's path; with other remote streams
+        // running, the upload link they share takes it into account.
+        let cut = self.last_cut == Some(now) && self.t.kbps < before.kbps;
+        let allowed = self.share.report(self.t.kbps, self.remote, cut);
+        if allowed < self.t.kbps {
+            self.t.kbps = allowed;
+            self.good_since = None;
+        }
+        (self.t != before).then_some(self.t)
+    }
+
+    fn own_report(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16, host_ms: u16, packets: u16) -> Option<Target> {
         if packets > 0 {
             self.counted = true;
         }

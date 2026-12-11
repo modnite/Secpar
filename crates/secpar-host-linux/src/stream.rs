@@ -445,6 +445,7 @@ impl Stream {
                     Type::Report => {
                         if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
                             let host = rx_shared.host_delay.lock().unwrap().take_ms();
+                            bitrate.set_peer(from.ip());
                             if let Some(t) = bitrate.on_report_counted(begun.elapsed(), loss, rtt, queue, host, packets) {
                                 rx_shared.kbps.store(t.kbps, Ordering::Relaxed);
                             }
