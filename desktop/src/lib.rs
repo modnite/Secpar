@@ -531,11 +531,20 @@ impl App {
         #[cfg(feature="ui-review")]
         if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.starts_with("stream")) {
             let (tx,rx)=mpsc::channel(256);app.command=Some(tx);app.review_commands=Some(rx);
-            let image=egui::ColorImage::new([640,360],vec![Color32::from_rgb(37,48,56);640*360]);
+            // The mocks' dusk skyline, so the bar is judged over a picture like theirs.
+            let mut pixels=Vec::with_capacity(640*360);
+            for y in 0..360usize {for x in 0..640usize {
+                let t=y as f32/360.;let mix=|a:u8,b:u8|(a as f32+(b as f32-a as f32)*t) as u8;
+                let building=(140..236).contains(&x)&&y>130 || (300..356).contains(&x)&&y>178 || (496..672).contains(&x)&&y>84;
+                pixels.push(if y>=242 {Color32::from_rgb(36,58,40)} else if building {Color32::from_rgb(44,60,82)} else {Color32::from_rgb(mix(22,34),mix(32,48),mix(46,66))});
+            }}
+            let image=egui::ColorImage{size:[640,360],source_size:egui::vec2(640.,360.),pixels};
             app.texture=Some(ctx.load_texture("Stream sample",image,TextureOptions::LINEAR));
             app.dimensions=[1280,720];app.stream_fps=60;app.status="Direct".into();
             app.client.active_decoder=Some("H.264 · software".into());app.stream_stats=Some((Some(6),18.4,60.));app.rtt_history=[6,7,6,8,7,6,31,7,8,7,6,7,8,7,6,6].map(Some).into_iter().collect();
             app.displays=vec![("1".into(),"Display 1".into()),("2".into(),"Display 2".into())];app.display="1".into();
+            app.computer=Some(secpar_client::control::Computer{id:"review".into(),name:"Studio PC".into(),hosts:vec![],port:0,fingerprint:[0;32],token:String::new(),relay:None});
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("logs")) {*app.strip_logs.lock().unwrap()=(false,Some(("Logs sent".into(),std::time::Instant::now())));}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("bars")) {
                 if let Some(handle)=&app.gpu {gpu::submit(handle,picture::Picture::bars(1280,720));app.gpu_live=true;}
             }
@@ -1766,7 +1775,6 @@ impl App {
                         }
                     }
                     #[cfg(feature="ui-review")]
-                    if self.review_commands.is_some() {ui.painter().text(picture.center(),egui::Align2::CENTER_CENTER,"Stream layout sample",egui::FontId::proportional(16.),design::MUTED);}
                     if self.cursor.2 && (self.input.captured || !self.pointer_in_video) {
                         let p = picture.min
                             + egui::vec2(self.cursor.0 as f32, self.cursor.1 as f32) * scale;

@@ -66,6 +66,15 @@ pub(crate) fn strip_text(size:[usize;2],fps:u32,status:&str,stats:Option<(Option
     parts.join("   ·   ")
 }
 
+/// The bar's short numbers, as in the mock: "1080p60 · 38 Mb/s · Direct". The full strip text is its tooltip.
+pub(crate) fn compact_text(size:[usize;2],fps:u32,mbps:Option<f32>,status:&str)->String {
+    if mbps.is_none() {return WAITING.into()}
+    let mut parts=vec![format!("{}p{fps}",size[1])];
+    if let Some(m)=mbps {parts.push(format!("{m:.0} Mb/s"));}
+    if !status.is_empty() {parts.push(status.to_string());}
+    parts.join(" · ")
+}
+
 /// 1px white line at alpha 23 across the inner width, 5px clear above and below.
 fn divider(ui:&mut egui::Ui) {
     ui.add_space(5.);
@@ -78,7 +87,12 @@ use crate::client_settings::{RESOLUTIONS,resolution_label};
 
 impl App {
     pub(super) fn stream_menu(&mut self,ctx:&egui::Context) {
-        let button=(!self.menu_button_hidden).then(||egui::Area::new(egui::Id::new("stream-menu-button")).order(egui::Order::Foreground)
+        // A bar across the top: stream stats, or the resize notice for an old host.
+        let waiting=self.resize_wait.filter(|(at,_)|resize_notice_state(at.elapsed()).0);
+        if waiting.is_some() && self.resize_wait.is_some_and(|(at,_)|resize_notice_state(at.elapsed()).1) {self.resize_wait=None;}
+        let strip=self.texture.is_some() && (self.show_stream_stats || waiting.is_some());
+        // With the bar up, its computer chip is the menu button.
+        let button=(!self.menu_button_hidden && !strip).then(||egui::Area::new(egui::Id::new("stream-menu-button")).order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(12.,12.)).show(ctx,|ui|{
                 ui.spacing_mut().button_padding=egui::vec2(8.,8.);
                 if ui.add_sized([40.,40.],egui::Button::image(egui::Image::new((self.mark.id(),egui::vec2(24.,24.))))
@@ -87,99 +101,127 @@ impl App {
             }));
         // hidden (escape keys + S): no button, and nothing on screen counts as hovering it
         self.stream_menu_button_bounds=Some(button.map_or(Rect::NOTHING,|b|b.response.rect));
-        // A strip across the top, like Parsec's: stream stats, or the resize notice for an old host.
-        let waiting=self.resize_wait.filter(|(at,_)|resize_notice_state(at.elapsed()).0);
-        if waiting.is_some() && self.resize_wait.is_some_and(|(at,_)|resize_notice_state(at.elapsed()).1) {self.resize_wait=None;}
-        let strip=self.texture.is_some() && (self.show_stream_stats || waiting.is_some());
+        let mut menu_at=egui::pos2(60.,12.);
         if strip {
-            let left=if self.menu_button_hidden {12.} else {60.};
-            // A slim pill centred at the top, sized to its text, clear of the menu button.
-            let width=ctx.content_rect().width();
-            let inner=(width-2.*left-28.).max(80.);
-            // What Send logs answered shows on a small line under the strip, fading out over three
+            // The slim bar from the Signal mock: the computer (opens the menu), the ping bars and the
+            // latest round trip, the compact numbers, Send logs, then fullscreen and Disconnect.
+            // What Send logs answered shows on a small line under the bar, fading out over three
             // seconds, beside the system banner; the stats themselves stay up (owner, 2026-12-10).
             let (sending,answer)={let l=self.strip_logs.lock().unwrap();(l.0,l.1.clone().filter(|(_,at)|at.elapsed()<std::time::Duration::from_secs(3)))};
             if answer.is_some() {ctx.request_repaint();}
-            let pill=egui::Area::new(egui::Id::new("stream-stats")).order(egui::Order::Middle).interactable(false)
-                .anchor(Align2::CENTER_TOP,egui::vec2(0.,12.)).show(ctx,|ui|{
-                    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(11,14,19,240)).stroke(Stroke::new(1.,Color32::from_rgb(49,59,73)))
-                        .corner_radius(STRIP_HEIGHT as u8/2+2).inner_margin(egui::Margin::symmetric(14,2)).show(ui,|ui|{
-                        let decoder=self.client.active_decoder.as_ref().map(|d| {
-                            let d = if self.full_colour {format!("{d} · 4:4:4")} else {d.clone()};
-                            format!("{:.0} decoded · {:.0} drawn fps · {d}", self.frame_rates.3, self.frame_rates.4)
-                        });
-                        let text=if waiting.is_some() {
-                            "This computer's Secpar can't resize a live stream yet. Update it there, then pick the resolution again.".to_string()
-                        } else {
-                            strip_text(self.dimensions,self.stream_fps,&self.status,self.stream_stats,decoder.as_deref())
-                        };
-                        // The ping bars lead: the last sixteen round trips, the latest large in mint.
-                        let ping=self.rtt_history.iter().rev().flatten().next().copied().filter(|_|waiting.is_none());
-                        let text=match (ping,self.stream_stats) {
-                            (Some(_),Some((_,mbps,received)))=>strip_text(self.dimensions,self.stream_fps,&self.status,Some((None,mbps,received)),decoder.as_deref()),
-                            _=>text,
-                        };
+            let width=ctx.content_rect().width();
+            let decoder=self.client.active_decoder.as_ref().map(|d| {
+                let d = if self.full_colour {format!("{d} · 4:4:4")} else {d.clone()};
+                format!("{:.0} decoded · {:.0} drawn fps · {d}", self.frame_rates.3, self.frame_rates.4)
+            });
+            let full=strip_text(self.dimensions,self.stream_fps,&self.status,self.stream_stats,decoder.as_deref());
+            let ping=self.rtt_history.iter().rev().flatten().next().copied().filter(|_|waiting.is_none());
+            let short=if waiting.is_some() {
+                "This computer's Secpar can't resize a live stream yet. Update it there, then pick the resolution again.".to_string()
+            } else {
+                compact_text(self.dimensions,self.stream_fps,self.stream_stats.map(|s|s.1),&self.status)
+            };
+            let name=self.computer.as_ref().map(|c|c.name.clone()).unwrap_or_else(||"Secpar".into());
+            let mut clicks=(false,false,false,false);
+            let bar=egui::Area::new(egui::Id::new("stream-stats")).order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_TOP,egui::vec2(0.,10.)).show(ctx,|ui|{
+                    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9,12,16,242)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57)))
+                        .corner_radius(22).inner_margin(egui::Margin::symmetric(6,6)).show(ui,|ui|{
                         ui.horizontal(|ui|{
-                            ui.spacing_mut().item_spacing.x=8.;
-                            let mut room=inner-40.;
+                            ui.spacing_mut().item_spacing.x=10.;
+                            let mut room=(width-40.).max(200.);
+                            if !self.menu_button_hidden {
+                                // The computer's name on a raised chip, the logo before it: the stream menu.
+                                let label=ui.painter().layout_no_wrap(name.clone(),design::display(14.),TEXT);
+                                let w=(label.size().x.min(140.))+18.+8.+14.+30.;
+                                let (rect,hit)=ui.allocate_exact_size(Vec2::new(w,32.),Sense::click());
+                                let hit=hit.on_hover_text("Stream menu");
+                                ui.painter().rect_filled(rect,16.,if hit.hovered()||self.stream_menu_open {Color32::from_rgb(30,38,50)} else {Color32::from_rgb(22,29,39)});
+                                egui::Image::new((self.mark.id(),egui::vec2(18.,18.))).paint_at(ui,Rect::from_min_size(rect.min+egui::vec2(10.,7.),egui::vec2(18.,18.)));
+                                let galley=ui.painter().layout(name.clone(),design::display(14.),TEXT,140.);
+                                ui.painter().galley(egui::pos2(rect.left()+36.,rect.center().y-galley.size().y/2.),galley,TEXT);
+                                icon(ui,Icon::ChevronDown,Rect::from_center_size(egui::pos2(rect.right()-17.,rect.center().y),egui::vec2(14.,14.)),MUTED);
+                                if hit.clicked() {clicks.0=true;}
+                                room-=w+10.;
+                                menu_at=egui::pos2(rect.left(),rect.bottom()+16.);
+                            }
                             if let Some(ms)=ping {
                                 let samples:Vec<Option<u16>>=self.rtt_history.iter().copied().collect();
-                                let (bars,_)=ui.allocate_exact_size(Vec2::new(16.*6.-2.,18.),Sense::hover());
+                                let (bars,_)=ui.allocate_exact_size(Vec2::new(16.*6.-2.,20.),Sense::hover());
                                 design::ping_bars(ui.painter(),bars,&samples,crate::previews::PING_HISTORY);
                                 let big=ui.label(egui::RichText::new(format!("{ms} ms")).font(design::display(15.)).color(design::ACCENT));
-                                room-=bars.width()+big.rect.width()+16.;
+                                room-=bars.width()+big.rect.width()+20.;
                             }
-                            let galley=ui.painter().layout_no_wrap(text.clone(),FontId::proportional(12.5),MUTED);
-                            ui.allocate_ui_with_layout(Vec2::new(galley.size().x.min(room.max(40.)),STRIP_HEIGHT),egui::Layout::centered_and_justified(egui::Direction::LeftToRight),|ui|{
-                                ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(if ping.is_some(){MUTED}else{TEXT})).truncate());
+                            // Room for Send logs, the divider, fullscreen and Disconnect.
+                            room-=32.+11.+32.+104.+40.;
+                            let galley=ui.painter().layout_no_wrap(short.clone(),FontId::proportional(12.5),MUTED);
+                            ui.allocate_ui_with_layout(Vec2::new(galley.size().x.min(room.max(40.)),32.),egui::Layout::left_to_right(egui::Align::Center),|ui|{
+                                ui.add(egui::Label::new(egui::RichText::new(short.clone()).size(12.5).color(if waiting.is_some(){TEXT}else{MUTED})).truncate())
+                                    .on_hover_text(full.clone());
                             });
+                            if waiting.is_none() {
+                                let glyph=|ui:&mut egui::Ui,kind:Icon,tip:&str,enabled:bool|{
+                                    let (rect,hit)=ui.allocate_exact_size(Vec2::new(32.,32.),if enabled {Sense::click()} else {Sense::hover()});
+                                    let hit=hit.on_hover_text(tip);
+                                    if hit.hovered() {ui.painter().circle_filled(rect.center(),16.,Color32::from_rgb(22,29,39));}
+                                    icon(ui,kind,Rect::from_center_size(rect.center(),egui::vec2(16.,16.)),if !enabled {MUTED} else if hit.hovered() {design::ACCENT} else {TEXT});
+                                    hit.clicked()
+                                };
+                                if glyph(ui,Icon::Send,if sending {"Sending logs…"} else {"Send logs to the Secpar developer"},!sending) {clicks.1=true;}
+                                let (line,_)=ui.allocate_exact_size(Vec2::new(1.,20.),Sense::hover());
+                                ui.painter().rect_filled(line,0.,Color32::from_rgb(42,51,64));
+                                if glyph(ui,if self.fs.on {Icon::Windowed} else {Icon::Window},if self.fs.on {"Window"} else {"Fullscreen"},true) {clicks.2=true;}
+                                // Disconnect: a quiet red pill, red text on a dark red fill.
+                                let text=ui.painter().layout_no_wrap("Disconnect".into(),design::display(13.),RED);
+                                let (rect,hit)=ui.allocate_exact_size(Vec2::new(text.size().x+28.,32.),Sense::click());
+                                let hit=hit.on_hover_text(self.client.escape.chord(keys::Escape::Disconnect));
+                                ui.painter().rect_filled(rect,16.,if hit.hovered() {Color32::from_rgb(92,32,36)} else {Color32::from_rgb(64,24,28)});
+                                ui.painter().galley(rect.center()-text.size()/2.,text,RED);
+                                if hit.clicked() {clicks.3=true;}
+                            }
                         });
                     });
                 }).response.rect;
-            // Send logs without leaving the stream, in its own small button beside the strip so the
-            // strip itself never takes a click from the stream. The answer comes back as the usual banner.
-            if waiting.is_none() {
-                let at=egui::pos2(pill.right()+6.,pill.top());
-                let send=egui::Area::new(egui::Id::new("stream-stats-send")).order(egui::Order::Foreground).fixed_pos(at).show(ctx,|ui|{
-                    let size=pill.height();
-                    let (rect,hit)=ui.allocate_exact_size(egui::vec2(size,size),if sending {Sense::hover()} else {Sense::click()});
-                    let hit=hit.on_hover_text(if sending {"Sending logs…"} else {"Send logs to the Secpar developer"});
-                    ui.painter().circle(rect.center(),size/2.-0.5,Color32::from_rgba_unmultiplied(11,14,19,240),Stroke::new(1.,Color32::from_rgb(49,59,73)));
-                    icon(ui,Icon::Send,Rect::from_center_size(rect.center(),egui::vec2(14.,14.)),if sending {MUTED} else if hit.hovered() {design::ACCENT} else {TEXT});
-                    hit.clicked()
-                });
-                self.strip_send_bounds=Some(send.response.rect);
-                if let Some((text,at))=&answer {
-                    // Full for the first second, then fades out by three.
-                    let fade=(1.-(at.elapsed().as_secs_f32()-1.)/2.).clamp(0.,1.);
-                    egui::Area::new(egui::Id::new("stream-stats-logs")).order(egui::Order::Middle).interactable(false)
-                        .anchor(Align2::CENTER_TOP,egui::vec2(0.,pill.bottom()+6.)).show(ctx,|ui|{
-                            ui.set_opacity(fade);
-                            egui::Frame::new().fill(Color32::from_rgba_unmultiplied(11,14,19,230)).stroke(Stroke::new(1.,Color32::from_rgb(49,59,73)))
-                                .corner_radius(11).inner_margin(egui::Margin::symmetric(12,3)).show(ui,|ui|{
+            self.strip_send_bounds=Some(bar);
+            if !self.menu_button_hidden {self.stream_menu_button_bounds=Some(bar);}
+            if clicks.0 {self.stream_menu_open=!self.stream_menu_open;self.menu_page=0;}
+            if clicks.2 {self.set_fullscreen(ctx,!self.fs.on);}
+            if clicks.3 {self.capture(ctx,false);self.send(Command::Stop);self.stream_menu_open=false;}
+            if let Some((text,at))=&answer {
+                // Full for the first second, then fades out by three.
+                let fade=(1.-(at.elapsed().as_secs_f32()-1.)/2.).clamp(0.,1.);
+                egui::Area::new(egui::Id::new("stream-stats-logs")).order(egui::Order::Middle).interactable(false)
+                    .anchor(Align2::CENTER_TOP,egui::vec2(0.,bar.bottom()+8.)).show(ctx,|ui|{
+                        ui.set_opacity(fade);
+                        egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9,12,16,235)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57)))
+                            .corner_radius(13).inner_margin(egui::Margin::symmetric(12,5)).show(ui,|ui|{
+                                ui.horizontal(|ui|{
+                                    ui.spacing_mut().item_spacing.x=6.;
+                                    let (r,_)=ui.allocate_exact_size(Vec2::new(14.,14.),Sense::hover());
+                                    icon(ui,Icon::Check,r,design::ACCENT);
                                     ui.label(egui::RichText::new(text).size(12.).color(TEXT));
                                 });
-                        });
-                }
-                if send.inner {
-                    self.strip_logs.lock().unwrap().0=true;
-                    let (state,ctx)=(self.strip_logs.clone(),ctx.clone());
-                    std::thread::spawn(move||{
-                        let text=crate::logs::send().unwrap_or_else(|e|e);
-                        crate::notice("Secpar",&text);
-                        *state.lock().unwrap()=(false,Some((text,std::time::Instant::now())));
-                        ctx.request_repaint();
+                            });
                     });
-                }
-            } else { self.strip_send_bounds=None; }
+            }
+            if clicks.1 {
+                self.strip_logs.lock().unwrap().0=true;
+                let (state,ctx)=(self.strip_logs.clone(),ctx.clone());
+                std::thread::spawn(move||{
+                    let text=crate::logs::send().unwrap_or_else(|e|e);
+                    crate::notice("Secpar",&text);
+                    *state.lock().unwrap()=(false,Some((text,std::time::Instant::now())));
+                    ctx.request_repaint();
+                });
+            }
         } else { self.strip_send_bounds=None; }
         if !self.stream_menu_open {
             self.stream_menu_bounds=None;
             return;
         }
         let panel=egui::Area::new(egui::Id::new("stream-menu-panel")).order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(60.,12.)).show(ctx,|ui|{
-                egui::Frame::new().fill(Color32::from_rgba_unmultiplied(17,21,28,248)).stroke(Stroke::new(1.,Color32::from_rgb(49,59,73))).corner_radius(12).inner_margin(6).show(ui,|ui|{
+            .fixed_pos(menu_at).show(ctx,|ui|{
+                egui::Frame::new().fill(Color32::from_rgba_unmultiplied(15,20,27,248)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57))).corner_radius(16).inner_margin(8).show(ui,|ui|{
                     ui.set_width(250.);ui.spacing_mut().item_spacing.y=0.;
                     // Scroll bars beside the rows, not over them.
                     ui.spacing_mut().scroll=egui::style::ScrollStyle::solid();
