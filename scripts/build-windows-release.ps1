@@ -135,6 +135,15 @@ try {
     if (!(Test-Path -LiteralPath $themedSetup)) { throw 'Themed installer is missing' }
     Copy-Item -LiteralPath $themedSetup -Destination $installer -Force
     Remove-Item -LiteralPath $themed -Recurse -Force
+    # Secpar Setup (setup/): the window people see, in the app's Signal look, with this NSIS
+    # installer inside doing the work. Silent switches (/S /UPDATE from the updater) pass through.
+    $env:SECPAR_SETUP_PAYLOAD = (Resolve-Path -LiteralPath $installer).Path
+    $env:SECPAR_SETUP_VERSION = $version
+    $env:CARGO_TARGET_DIR = Join-Path (Split-Path $HostTarget -Parent) 'target-setup'
+    & cargo build --release --locked --manifest-path (Join-Path $repo 'setup/Cargo.toml')
+    if ($LASTEXITCODE) { throw 'Secpar Setup build failed' }
+    Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release/secpar-setup.exe') -Destination $installer -Force
+    Remove-Item Env:SECPAR_SETUP_PAYLOAD, Env:SECPAR_SETUP_VERSION
     Write-Output $installer
 } finally {
     $env:CARGO_TARGET_DIR=$oldTarget; $env:RUSTFLAGS=$oldFlags; $env:SECPAR_RELEASE_TAG=$oldTag
