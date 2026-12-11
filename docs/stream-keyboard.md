@@ -72,6 +72,12 @@ itself, at the compositor's `repeat_info` rate and delay, and never modifiers (4
   (`desktop/src/x11_keys.rs`, 4.2.0-r69), on a connection of its own, with XKB detectable
   auto-repeat so held keys repeat on the host. While the grab is up, volume and media keys go
   to the host too.
+- macOS: a session event tap (`desktop/src/mac_keys.rs`, 4.2.0-r69) takes keys before macOS
+  acts on them while the stream has the keyboard, so Cmd+Tab, Cmd+Space and Mission Control
+  reach the host (Cmd is Win, Option is Alt). macOS creates the tap only once Secpar is allowed
+  under Privacy & Security > Accessibility; until then keys reach the host through the window as
+  before and the stream says once how to allow it. Keys pass through if the window stops checking
+  in for 2 s. Not verified on a Mac yet.
 - Android: a physical keyboard's Meta key maps to Win (`DesktopInput.virtualKey`), but some
   Android versions and launchers take Meta for their own shortcuts before the app sees it.
 - A per-session "keyboard disabled" state does not exist in the protocol yet. The hook

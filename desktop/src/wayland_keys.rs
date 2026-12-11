@@ -1,6 +1,6 @@
 //! Native keyboard events and compositor shortcut inhibition for our own Wayland surface.
 //! No global keyboard grab. Inhibition exists only while a focused stream accepts keys.
-use crate::keys::{Escape, EscapeKeys, Filter};
+use crate::keys::{EscapeKeys, Filter};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
     zwp_keyboard_shortcuts_inhibitor_v1 as inhibitor,
 };
 
-pub enum Output { Key(u16,bool), Escape(Escape) }
+pub use crate::keys::Output;
 /// The stream's hold on system keys on Linux: the shortcut inhibitor on Wayland, a keyboard grab on X11.
 pub enum SystemKeys { Wayland(Keyboard), X11(crate::x11_keys::Keyboard) }
 impl SystemKeys {

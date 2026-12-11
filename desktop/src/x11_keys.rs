@@ -3,7 +3,7 @@
 //! Windows hook and Wayland's shortcut inhibitor. The grab is made on a connection of our own, so its
 //! key events come here and never through winit, in the order they were typed.
 use crate::keys::{EscapeKeys, Filter};
-use crate::wayland_keys::Output;
+use crate::keys::Output;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
