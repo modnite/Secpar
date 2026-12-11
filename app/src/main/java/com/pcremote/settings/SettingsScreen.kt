@@ -154,7 +154,9 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     }
     if (com.pcremote.home.LocalWide.current) {
         // A wide window: the desktop's Settings, the sections down a side list and the page beside it.
-        Row(modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, top = 16.dp)) {
+        // The side list and the page centred together, as Computers and Friends are.
+        Row(modifier.fillMaxSize().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 1110.dp).fillMaxWidth()
+            .padding(start = 20.dp, end = 20.dp, top = 16.dp)) {
             Column(Modifier.width(230.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 sections.forEachIndexed { i, (title, note) ->
                     SideNavRow(icons[i], title, note, i == section.coerceIn(0, 2)) { section = i }
