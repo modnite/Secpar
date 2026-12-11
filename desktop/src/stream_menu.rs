@@ -91,18 +91,20 @@ impl App {
         let waiting=self.resize_wait.filter(|(at,_)|resize_notice_state(at.elapsed()).0);
         if waiting.is_some() && self.resize_wait.is_some_and(|(at,_)|resize_notice_state(at.elapsed()).1) {self.resize_wait=None;}
         let strip=self.texture.is_some() && (self.show_stream_stats || waiting.is_some());
-        // With the bar up, its computer chip is the menu button.
-        let button=(!self.menu_button_hidden && !strip).then(||egui::Area::new(egui::Id::new("stream-menu-button")).order(egui::Order::Foreground)
+        // The floating logo button opens into the bar and the bar folds back into it (owner, 2026-12-11).
+        // t runs 0 (button) to 1 (bar); while it moves, the bar is revealed from the button's edge.
+        let t=ctx.animate_bool_with_time(egui::Id::new("stream-bar-open"),strip,0.2);
+        let button=(!self.menu_button_hidden && t<=0.).then(||egui::Area::new(egui::Id::new("stream-menu-button")).order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(12.,12.)).show(ctx,|ui|{
                 ui.spacing_mut().button_padding=egui::vec2(8.,8.);
                 if ui.add_sized([40.,40.],egui::Button::image(egui::Image::new((self.mark.id(),egui::vec2(24.,24.))))
                     .fill(Color32::from_rgba_unmultiplied(11,14,19,150)).stroke(Stroke::new(1.,Color32::from_rgba_unmultiplied(49,59,73,150))).corner_radius(20))
-                    .on_hover_text("Stream menu").clicked(){self.stream_menu_open=!self.stream_menu_open;self.menu_page=0;}
+                    .on_hover_text("Open the stream bar").clicked(){self.show_stream_stats=true;}
             }));
         // hidden (escape keys + S): no button, and nothing on screen counts as hovering it
         self.stream_menu_button_bounds=Some(button.map_or(Rect::NOTHING,|b|b.response.rect));
         let mut menu_at=egui::pos2(60.,12.);
-        if strip {
+        if t>0. {
             // The slim bar from the Signal mock: the computer (opens the menu), the ping bars and the
             // latest round trip, the compact numbers, Send logs, then fullscreen and Disconnect.
             // What Send logs answered shows on a small line under the bar, fading out over three
@@ -123,23 +125,34 @@ impl App {
             };
             let name=self.computer.as_ref().map(|c|c.name.clone()).unwrap_or_else(||"Secpar".into());
             let mut clicks=(false,false,false,false);
-            let bar=egui::Area::new(egui::Id::new("stream-stats")).order(egui::Order::Foreground)
-                .anchor(Align2::CENTER_TOP,egui::vec2(0.,10.)).show(ctx,|ui|{
+            // How wide the bar was last frame, so the reveal knows where it ends.
+            let full_w:f32=ctx.data(|d|d.get_temp(egui::Id::new("stream-bar-width"))).unwrap_or(600.);
+            let mut collapse=false;
+            let bar=egui::Area::new(egui::Id::new("stream-stats")).order(egui::Order::Foreground).interactable(strip)
+                .fixed_pos(egui::pos2(12.,12.)).show(ctx,|ui|{
+                    let shown=40.+(full_w-40.).max(0.)*egui::emath::easing::cubic_out(t);
+                    ui.set_clip_rect(Rect::from_min_size(egui::pos2(11.,11.),Vec2::new(shown+2.,48.)).intersect(ui.clip_rect()));
                     egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9,12,16,242)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57)))
                         .corner_radius(22).inner_margin(egui::Margin::symmetric(6,6)).show(ui,|ui|{
                         ui.horizontal(|ui|{
                             ui.spacing_mut().item_spacing.x=10.;
                             let mut room=(width-40.).max(200.);
                             if !self.menu_button_hidden {
-                                // The computer's name on a raised chip, the logo before it: the stream menu.
+                                // The logo the bar grew from: it folds the bar back into the button.
+                                let (logo,hit)=ui.allocate_exact_size(Vec2::new(32.,32.),Sense::click());
+                                let hit=hit.on_hover_text("Close the stream bar");
+                                if hit.hovered() {ui.painter().circle_filled(logo.center(),16.,Color32::from_rgb(22,29,39));}
+                                egui::Image::new((self.mark.id(),egui::vec2(20.,20.))).paint_at(ui,Rect::from_center_size(logo.center(),egui::vec2(20.,20.)));
+                                if hit.clicked() {collapse=true;}
+                                room-=42.;
+                                // The computer's name on a raised chip: the stream menu.
                                 let label=ui.painter().layout_no_wrap(name.clone(),design::display(14.),TEXT);
-                                let w=(label.size().x.min(140.))+18.+8.+14.+30.;
+                                let w=(label.size().x.min(140.))+8.+14.+30.;
                                 let (rect,hit)=ui.allocate_exact_size(Vec2::new(w,32.),Sense::click());
                                 let hit=hit.on_hover_text("Stream menu");
                                 ui.painter().rect_filled(rect,16.,if hit.hovered()||self.stream_menu_open {Color32::from_rgb(30,38,50)} else {Color32::from_rgb(22,29,39)});
-                                egui::Image::new((self.mark.id(),egui::vec2(18.,18.))).paint_at(ui,Rect::from_min_size(rect.min+egui::vec2(10.,7.),egui::vec2(18.,18.)));
                                 let galley=ui.painter().layout(name.clone(),design::display(14.),TEXT,140.);
-                                ui.painter().galley(egui::pos2(rect.left()+36.,rect.center().y-galley.size().y/2.),galley,TEXT);
+                                ui.painter().galley(egui::pos2(rect.left()+14.,rect.center().y-galley.size().y/2.),galley,TEXT);
                                 icon(ui,Icon::ChevronDown,Rect::from_center_size(egui::pos2(rect.right()-17.,rect.center().y),egui::vec2(14.,14.)),MUTED);
                                 if hit.clicked() {clicks.0=true;}
                                 room-=w+10.;
@@ -182,8 +195,13 @@ impl App {
                         });
                     });
                 }).response.rect;
+            ctx.data_mut(|d|d.insert_temp(egui::Id::new("stream-bar-width"),bar.width()));
+            if t<1. {ctx.request_repaint();}
+            // What shows of it right now.
+            let bar=Rect::from_min_size(bar.min,Vec2::new((40.+(bar.width()-40.).max(0.)*egui::emath::easing::cubic_out(t)).min(bar.width()),bar.height()));
             self.strip_send_bounds=Some(bar);
             if !self.menu_button_hidden {self.stream_menu_button_bounds=Some(bar);}
+            if collapse && strip {self.show_stream_stats=false;self.stream_menu_open=false;}
             if clicks.0 {self.stream_menu_open=!self.stream_menu_open;self.menu_page=0;}
             if clicks.2 {self.set_fullscreen(ctx,!self.fs.on);}
             if clicks.3 {self.capture(ctx,false);self.send(Command::Stop);self.stream_menu_open=false;}
@@ -191,7 +209,7 @@ impl App {
                 // Full for the first second, then fades out by three.
                 let fade=(1.-(at.elapsed().as_secs_f32()-1.)/2.).clamp(0.,1.);
                 egui::Area::new(egui::Id::new("stream-stats-logs")).order(egui::Order::Middle).interactable(false)
-                    .anchor(Align2::CENTER_TOP,egui::vec2(0.,bar.bottom()+8.)).show(ctx,|ui|{
+                    .pivot(Align2::CENTER_TOP).fixed_pos(egui::pos2(bar.center().x,bar.bottom()+8.)).show(ctx,|ui|{
                         ui.set_opacity(fade);
                         egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9,12,16,235)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57)))
                             .corner_radius(13).inner_margin(egui::Margin::symmetric(12,5)).show(ui,|ui|{
