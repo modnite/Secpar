@@ -85,6 +85,36 @@ fn divider(ui:&mut egui::Ui) {
 
 use crate::client_settings::{RESOLUTIONS,resolution_label};
 
+/// The chip's width without any of the name: its padding and the chevron.
+const CHIP_MIN: f32 = 44.;
+const CHIP_NAME_MAX: f32 = 140.;
+const BARS_W: f32 = 16. * 6. - 2.;
+/// Below these widths (points) the numbers, then the ping bars, leave the bar, as on Android.
+const NUMBERS_FROM: f32 = 480.;
+const BARS_FROM: f32 = 360.;
+/// What the stream bar shows in `avail` points, given the natural widths of the name, the ms and
+/// Disconnect's text. Widths include the 10-point gaps between parts.
+#[derive(Debug, PartialEq)]
+pub(crate) struct BarLayout { pub chip: f32, pub bars: bool, pub numbers: f32 }
+impl BarLayout {
+    pub(crate) fn fit(avail: f32, logo: bool, ping: bool, controls: bool, name_w: f32, ms_w: f32, disconnect_w: f32) -> Self {
+        // Frame margins, then the parts that always stay.
+        let mut room = avail - 12.;
+        if logo { room -= 32. + 10.; }
+        if ping { room -= ms_w + 10.; }
+        // Send logs, the divider, fullscreen, Disconnect.
+        if controls { room -= 32. + 10. + 1. + 10. + 32. + 10. + disconnect_w + 28.; }
+        let chip_natural = if logo { name_w.min(CHIP_NAME_MAX) + 8. + CHIP_MIN } else { 0. };
+        let chip_gap = if logo { 10. } else { 0. };
+        let bars = ping && avail >= BARS_FROM && room - (CHIP_MIN + chip_gap) >= BARS_W + 10.;
+        if bars { room -= BARS_W + 10.; }
+        let chip = if logo { (room - chip_gap).clamp(CHIP_MIN, chip_natural) } else { 0. };
+        room -= chip + chip_gap;
+        let numbers = if (!ping || avail >= NUMBERS_FROM) && room >= 50. { room - 10. } else if !controls { room.max(40.) } else { 0. };
+        Self { chip, bars, numbers }
+    }
+}
+
 impl App {
     pub(super) fn stream_menu(&mut self,ctx:&egui::Context) {
         // A bar across the top: stream stats, or the resize notice for an old host.
@@ -136,7 +166,14 @@ impl App {
                         .corner_radius(22).inner_margin(egui::Margin::symmetric(6,6)).show(ui,|ui|{
                         ui.horizontal(|ui|{
                             ui.spacing_mut().item_spacing.x=10.;
-                            let mut room=(width-40.).max(200.);
+                            // The bar fits the window (owner, 2026-12-11: it ran off small and windowed
+                            // windows). Parts give way in the Android bar's order: the numbers below
+                            // 480 points, then the ping bars below 360, and the computer's name shrinks
+                            // to its chevron. The ms, Send logs, fullscreen and Disconnect always stay.
+                            let layout=BarLayout::fit(width-24.,!self.menu_button_hidden,ping.is_some(),waiting.is_none(),
+                                ui.painter().layout_no_wrap(name.clone(),design::display(14.),TEXT).size().x,
+                                ping.map_or(0.,|ms|ui.painter().layout_no_wrap(format!("{ms} ms"),design::display(15.),design::ACCENT).size().x),
+                                ui.painter().layout_no_wrap("Disconnect".into(),design::display(13.),RED).size().x);
                             if !self.menu_button_hidden {
                                 // The logo the bar grew from: it folds the bar back into the button.
                                 let (logo,hit)=ui.allocate_exact_size(Vec2::new(32.,32.),Sense::click());
@@ -144,34 +181,37 @@ impl App {
                                 if hit.hovered() {ui.painter().circle_filled(logo.center(),16.,Color32::from_rgb(22,29,39));}
                                 egui::Image::new((self.mark.id(),egui::vec2(20.,20.))).paint_at(ui,Rect::from_center_size(logo.center(),egui::vec2(20.,20.)));
                                 if hit.clicked() {collapse=true;}
-                                room-=42.;
-                                // The computer's name on a raised chip: the stream menu.
-                                let label=ui.painter().layout_no_wrap(name.clone(),design::display(14.),TEXT);
-                                let w=(label.size().x.min(140.))+8.+14.+30.;
-                                let (rect,hit)=ui.allocate_exact_size(Vec2::new(w,32.),Sense::click());
-                                let hit=hit.on_hover_text("Stream menu");
+                                // The computer's name on a raised chip: the stream menu. One line, cut
+                                // with an ellipsis when the window is narrow.
+                                let (rect,hit)=ui.allocate_exact_size(Vec2::new(layout.chip,32.),Sense::click());
+                                let hit=hit.on_hover_text(format!("Stream menu · {name}"));
                                 ui.painter().rect_filled(rect,16.,if hit.hovered()||self.stream_menu_open {Color32::from_rgb(30,38,50)} else {Color32::from_rgb(22,29,39)});
-                                let galley=ui.painter().layout(name.clone(),design::display(14.),TEXT,140.);
-                                ui.painter().galley(egui::pos2(rect.left()+14.,rect.center().y-galley.size().y/2.),galley,TEXT);
-                                icon(ui,Icon::ChevronDown,Rect::from_center_size(egui::pos2(rect.right()-17.,rect.center().y),egui::vec2(14.,14.)),MUTED);
+                                if layout.chip>CHIP_MIN {
+                                    let mut job=egui::text::LayoutJob::simple_singleline(name.clone(),design::display(14.),TEXT);
+                                    job.wrap=egui::text::TextWrapping::truncate_at_width(layout.chip-CHIP_MIN);
+                                    let galley=ui.painter().layout_job(job);
+                                    ui.painter().galley(egui::pos2(rect.left()+14.,rect.center().y-galley.size().y/2.),galley,TEXT);
+                                }
+                                let chevron=if layout.chip>CHIP_MIN {egui::pos2(rect.right()-17.,rect.center().y)} else {rect.center()};
+                                icon(ui,Icon::ChevronDown,Rect::from_center_size(chevron,egui::vec2(14.,14.)),MUTED);
                                 if hit.clicked() {clicks.0=true;}
-                                room-=w+10.;
                                 menu_at=egui::pos2(rect.left(),rect.bottom()+16.);
                             }
                             if let Some(ms)=ping {
-                                let samples:Vec<Option<u16>>=self.rtt_history.iter().copied().collect();
-                                let (bars,_)=ui.allocate_exact_size(Vec2::new(16.*6.-2.,20.),Sense::hover());
-                                design::ping_bars(ui.painter(),bars,&samples,crate::previews::PING_HISTORY);
-                                let big=ui.label(egui::RichText::new(format!("{ms} ms")).font(design::display(15.)).color(design::ACCENT));
-                                room-=bars.width()+big.rect.width()+20.;
+                                if layout.bars {
+                                    let samples:Vec<Option<u16>>=self.rtt_history.iter().copied().collect();
+                                    let (bars,_)=ui.allocate_exact_size(Vec2::new(BARS_W,20.),Sense::hover());
+                                    design::ping_bars(ui.painter(),bars,&samples,crate::previews::PING_HISTORY);
+                                }
+                                ui.label(egui::RichText::new(format!("{ms} ms")).font(design::display(15.)).color(design::ACCENT)).on_hover_text(full.clone());
                             }
-                            // Room for Send logs, the divider, fullscreen and Disconnect.
-                            room-=32.+11.+32.+104.+40.;
-                            let galley=ui.painter().layout_no_wrap(short.clone(),FontId::proportional(12.5),MUTED);
-                            ui.allocate_ui_with_layout(Vec2::new(galley.size().x.min(room.max(40.)),32.),egui::Layout::left_to_right(egui::Align::Center),|ui|{
-                                ui.add(egui::Label::new(egui::RichText::new(short.clone()).size(12.5).color(if waiting.is_some(){TEXT}else{MUTED})).truncate())
-                                    .on_hover_text(full.clone());
-                            });
+                            if layout.numbers>0. {
+                                let galley=ui.painter().layout_no_wrap(short.clone(),FontId::proportional(12.5),MUTED);
+                                ui.allocate_ui_with_layout(Vec2::new(galley.size().x.min(layout.numbers),32.),egui::Layout::left_to_right(egui::Align::Center),|ui|{
+                                    ui.add(egui::Label::new(egui::RichText::new(short.clone()).size(12.5).color(if waiting.is_some(){TEXT}else{MUTED})).truncate())
+                                        .on_hover_text(full.clone());
+                                });
+                            }
                             if waiting.is_none() {
                                 let glyph=|ui:&mut egui::Ui,kind:Icon,tip:&str,enabled:bool|{
                                     let (rect,hit)=ui.allocate_exact_size(Vec2::new(32.,32.),if enabled {Sense::click()} else {Sense::hover()});
@@ -347,6 +387,23 @@ mod tests {
         assert_eq!(t,"1280 × 720   ·   60 fps   ·   Connected   ·   Ping (RTT) 2 ms   ·   18.4 Mbps   ·   60.0 received fps   ·   H.264 · software");
         let t=strip_text([1280,720],60,"Connected",Some((None,1.,2.)),None);
         assert!(!t.contains("RTT") && t.ends_with("2.0 received fps"));
+    }
+    #[test]
+    fn bar_fits_every_window_width() {
+        // 1280-wide window: everything, name at full width.
+        let wide = BarLayout::fit(1256., true, true, true, 90., 40., 70.);
+        assert!(wide.bars && wide.numbers > 100. && wide.chip == 90. + 8. + CHIP_MIN);
+        // 640 (the smallest supported): numbers still fit beside a full name.
+        let small = BarLayout::fit(616., true, true, true, 90., 40., 70.);
+        assert!(small.bars && small.chip == 90. + 8. + CHIP_MIN);
+        // Narrower: the numbers go first, then the bars, then the name shrinks; the total never overflows.
+        for avail in [460., 400., 340., 300., 260.] {
+            let l = BarLayout::fit(avail, true, true, true, 200., 40., 70.);
+            assert_eq!(l.numbers, 0., "numbers at {avail}");
+            let used = 12. + 42. + l.chip + 10. + if l.bars { BARS_W + 10. } else { 0. } + 50. + 32. + 10. + 1. + 10. + 32. + 10. + 98.;
+            assert!(used <= avail || l.chip == CHIP_MIN, "{avail}: {used} {l:?}");
+        }
+        assert!(!BarLayout::fit(340., true, true, true, 90., 40., 70.).bars);
     }
     #[test]
     fn menu_strings() {

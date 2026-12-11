@@ -1,0 +1,300 @@
+//! macOS hardware decoding through VideoToolbox (Apple Silicon media engine, Intel Quick Sync or
+//! the Mac's GPU). The stream's Annex B access units are rewritten to length-prefixed samples, and
+//! each frame comes back as limited-range NV12, the same picture the VA-API path hands to the
+//! renderer. Until this existed every Mac decoded H.264 in software on the decode thread.
+#![allow(non_upper_case_globals, non_snake_case)]
+use crate::picture::Picture;
+use secpar_stream::frame::Codec;
+use std::{ffi::c_void, ptr, sync::Mutex};
+
+type OSStatus = i32;
+type CFTypeRef = *const c_void;
+type CFStringRef = *const c_void;
+type CFAllocatorRef = *const c_void;
+type CFDictionaryRef = *const c_void;
+type CFNumberRef = *const c_void;
+type CFBooleanRef = *const c_void;
+type CMFormatDescriptionRef = *const c_void;
+type CMBlockBufferRef = *mut c_void;
+type CMSampleBufferRef = *mut c_void;
+type VTDecompressionSessionRef = *mut c_void;
+type CVImageBufferRef = *mut c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CMTime { value: i64, timescale: i32, flags: u32, epoch: i64 }
+
+type OutputCallback = extern "C" fn(*mut c_void, *mut c_void, OSStatus, u32, CVImageBufferRef, CMTime, CMTime);
+#[repr(C)]
+struct OutputCallbackRecord { callback: OutputCallback, refcon: *mut c_void }
+
+#[repr(C)]
+struct CFDictionaryKeyCallBacks { _private: [usize; 6] }
+#[repr(C)]
+struct CFDictionaryValueCallBacks { _private: [usize; 5] }
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFAllocatorDefault: CFAllocatorRef;
+    static kCFBooleanTrue: CFBooleanRef;
+    static kCFTypeDictionaryKeyCallBacks: CFDictionaryKeyCallBacks;
+    static kCFTypeDictionaryValueCallBacks: CFDictionaryValueCallBacks;
+    fn CFRelease(cf: CFTypeRef);
+    fn CFDictionaryCreate(allocator: CFAllocatorRef, keys: *const CFTypeRef, values: *const CFTypeRef, count: isize,
+        key_callbacks: *const CFDictionaryKeyCallBacks, value_callbacks: *const CFDictionaryValueCallBacks) -> CFDictionaryRef;
+    fn CFNumberCreate(allocator: CFAllocatorRef, kind: isize, value: *const c_void) -> CFNumberRef;
+    fn CFBooleanGetValue(boolean: CFBooleanRef) -> u8;
+}
+#[link(name = "CoreMedia", kind = "framework")]
+extern "C" {
+    fn CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: CFAllocatorRef, count: usize, pointers: *const *const u8,
+        sizes: *const usize, nal_length_size: i32, out: *mut CMFormatDescriptionRef) -> OSStatus;
+    fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: CFAllocatorRef, count: usize, pointers: *const *const u8,
+        sizes: *const usize, nal_length_size: i32, extensions: CFDictionaryRef, out: *mut CMFormatDescriptionRef) -> OSStatus;
+    fn CMBlockBufferCreateWithMemoryBlock(structure_allocator: CFAllocatorRef, memory: *mut c_void, length: usize,
+        block_allocator: CFAllocatorRef, custom_source: *const c_void, offset: usize, data_length: usize, flags: u32,
+        out: *mut CMBlockBufferRef) -> OSStatus;
+    fn CMBlockBufferReplaceDataBytes(source: *const c_void, destination: CMBlockBufferRef, offset: usize, length: usize) -> OSStatus;
+    fn CMSampleBufferCreateReady(allocator: CFAllocatorRef, data: CMBlockBufferRef, format: CMFormatDescriptionRef, samples: isize,
+        timing_entries: isize, timing: *const c_void, size_entries: isize, sizes: *const usize, out: *mut CMSampleBufferRef) -> OSStatus;
+}
+#[link(name = "VideoToolbox", kind = "framework")]
+extern "C" {
+    static kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: CFStringRef;
+    static kVTDecompressionPropertyKey_RealTime: CFStringRef;
+    static kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder: CFStringRef;
+    fn VTDecompressionSessionCreate(allocator: CFAllocatorRef, format: CMFormatDescriptionRef, decoder_specification: CFDictionaryRef,
+        image_attributes: CFDictionaryRef, callback: *const OutputCallbackRecord, out: *mut VTDecompressionSessionRef) -> OSStatus;
+    fn VTDecompressionSessionDecodeFrame(session: VTDecompressionSessionRef, sample: CMSampleBufferRef, flags: u32,
+        frame_refcon: *mut c_void, info_out: *mut u32) -> OSStatus;
+    fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
+    fn VTSessionSetProperty(session: *mut c_void, key: CFStringRef, value: CFTypeRef) -> OSStatus;
+    fn VTSessionCopyProperty(session: *mut c_void, key: CFStringRef, allocator: CFAllocatorRef, out: *mut c_void) -> OSStatus;
+}
+#[link(name = "CoreVideo", kind = "framework")]
+extern "C" {
+    static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+    fn CVPixelBufferLockBaseAddress(buffer: CVImageBufferRef, flags: u64) -> i32;
+    fn CVPixelBufferUnlockBaseAddress(buffer: CVImageBufferRef, flags: u64) -> i32;
+    fn CVPixelBufferGetPixelFormatType(buffer: CVImageBufferRef) -> u32;
+    fn CVPixelBufferGetWidth(buffer: CVImageBufferRef) -> usize;
+    fn CVPixelBufferGetHeight(buffer: CVImageBufferRef) -> usize;
+    fn CVPixelBufferGetBaseAddressOfPlane(buffer: CVImageBufferRef, plane: usize) -> *const u8;
+    fn CVPixelBufferGetBytesPerRowOfPlane(buffer: CVImageBufferRef, plane: usize) -> usize;
+    fn CVPixelBufferGetHeightOfPlane(buffer: CVImageBufferRef, plane: usize) -> usize;
+}
+
+/// '420v': 8-bit 4:2:0 bi-planar, video (limited) range. The renderer's shader expects exactly this.
+const NV12_VIDEO_RANGE: u32 = u32::from_be_bytes(*b"420v");
+const CF_NUMBER_SINT32: isize = 3;
+const LOCK_READ_ONLY: u64 = 1;
+const FRAME_DROPPED: u32 = 1 << 1;
+const BAD_DATA: OSStatus = -12909;
+const INVALID_SESSION: OSStatus = -12903;
+
+pub enum Failure { Invalid, Device }
+
+/// What the output callback hands back for the frame being decoded.
+#[derive(Default)]
+struct Slot { status: OSStatus, picture: Option<Picture>, dropped: bool }
+
+extern "C" fn on_output(refcon: *mut c_void, _frame: *mut c_void, status: OSStatus, flags: u32, image: CVImageBufferRef, _pts: CMTime, _duration: CMTime) {
+    // SAFETY: refcon is the Box<Mutex<Slot>> owned by the session's Hardware, alive until invalidate.
+    let slot = unsafe { &*(refcon as *const Mutex<Slot>) };
+    let mut slot = slot.lock().unwrap();
+    slot.status = status;
+    slot.dropped = flags & FRAME_DROPPED != 0;
+    if status == 0 && !image.is_null() {
+        // SAFETY: the image buffer is valid for the duration of the callback.
+        slot.picture = unsafe { read_nv12(image) };
+    }
+}
+
+/// Copies the decoder's NV12 planes into a Picture while the buffer is locked.
+unsafe fn read_nv12(image: CVImageBufferRef) -> Option<Picture> {
+    if CVPixelBufferGetPixelFormatType(image) != NV12_VIDEO_RANGE { return None; }
+    if CVPixelBufferLockBaseAddress(image, LOCK_READ_ONLY) != 0 { return None; }
+    let (w, h) = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image));
+    let planes = (0..2).map(|plane| {
+        let base = CVPixelBufferGetBaseAddressOfPlane(image, plane);
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane);
+        let rows = CVPixelBufferGetHeightOfPlane(image, plane);
+        (!base.is_null()).then(|| (std::slice::from_raw_parts(base, stride * rows), stride))
+    }).collect::<Option<Vec<_>>>();
+    let picture = planes.and_then(|p| Picture::from_nv12([w, h], p[0], p[1]));
+    CVPixelBufferUnlockBaseAddress(image, LOCK_READ_ONLY);
+    picture
+}
+
+/// Annex B start-code-delimited NAL units (start codes removed).
+fn units(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 { starts.push(i + 3); i += 3; } else { i += 1; }
+    }
+    starts.iter().enumerate().map(|(n, &start)| {
+        let mut end = starts.get(n + 1).map_or(data.len(), |next| next - 3);
+        // A four-byte start code leaves one zero behind; trailing zeros are not payload either.
+        while end > start && data[end - 1] == 0 { end -= 1; }
+        &data[start..end]
+    }).filter(|unit| !unit.is_empty()).collect()
+}
+
+fn unit_type(codec: Codec, unit: &[u8]) -> u8 {
+    match codec { Codec::Hevc => (unit[0] >> 1) & 0x3F, _ => unit[0] & 0x1F }
+}
+fn is_parameter_set(codec: Codec, kind: u8) -> bool {
+    match codec { Codec::Hevc => (32..=34).contains(&kind), _ => kind == 7 || kind == 8 }
+}
+
+pub struct Hardware {
+    session: VTDecompressionSessionRef,
+    format: CMFormatDescriptionRef,
+    parameter_sets: Vec<Vec<u8>>,
+    codec: Codec,
+    slot: Box<Mutex<Slot>>,
+    hardware: bool,
+}
+impl Hardware {
+    pub fn open() -> Self {
+        Self { session: ptr::null_mut(), format: ptr::null(), parameter_sets: Vec::new(), codec: Codec::H264,
+            slot: Box::default(), hardware: false }
+    }
+    /// True once a session exists and VideoToolbox reports it runs on the media engine or GPU.
+    pub fn accelerated(&self) -> bool { self.hardware }
+    fn close(&mut self) {
+        unsafe {
+            if !self.session.is_null() { VTDecompressionSessionInvalidate(self.session); CFRelease(self.session); }
+            if !self.format.is_null() { CFRelease(self.format); }
+        }
+        self.session = ptr::null_mut();
+        self.format = ptr::null();
+    }
+    fn create(&mut self, codec: Codec, sets: Vec<Vec<u8>>) -> Result<(), Failure> {
+        self.close();
+        let pointers: Vec<*const u8> = sets.iter().map(|s| s.as_ptr()).collect();
+        let sizes: Vec<usize> = sets.iter().map(Vec::len).collect();
+        unsafe {
+            let mut format = ptr::null();
+            let status = match codec {
+                Codec::Hevc => CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, sets.len(), pointers.as_ptr(), sizes.as_ptr(), 4, ptr::null(), &mut format),
+                _ => CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, sets.len(), pointers.as_ptr(), sizes.as_ptr(), 4, &mut format),
+            };
+            if status != 0 || format.is_null() { return Err(Failure::Invalid); }
+            self.format = format;
+            let spec_keys = [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder];
+            let spec_values = [kCFBooleanTrue];
+            let spec = CFDictionaryCreate(kCFAllocatorDefault, spec_keys.as_ptr(), spec_values.as_ptr(), 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            let pixel_format = NV12_VIDEO_RANGE as i32;
+            let number = CFNumberCreate(kCFAllocatorDefault, CF_NUMBER_SINT32, &pixel_format as *const i32 as *const c_void);
+            let attr_keys = [kCVPixelBufferPixelFormatTypeKey];
+            let attr_values = [number];
+            let attributes = CFDictionaryCreate(kCFAllocatorDefault, attr_keys.as_ptr(), attr_values.as_ptr(), 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            let record = OutputCallbackRecord { callback: on_output, refcon: &*self.slot as *const Mutex<Slot> as *mut c_void };
+            let mut session = ptr::null_mut();
+            let status = VTDecompressionSessionCreate(kCFAllocatorDefault, format, spec, attributes, &record, &mut session);
+            CFRelease(spec);
+            CFRelease(attributes);
+            CFRelease(number);
+            if status != 0 || session.is_null() { return Err(Failure::Device); }
+            self.session = session;
+            VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+            let mut using: CFBooleanRef = ptr::null();
+            self.hardware = VTSessionCopyProperty(session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                kCFAllocatorDefault, &mut using as *mut CFBooleanRef as *mut c_void) == 0
+                && !using.is_null() && { let yes = CFBooleanGetValue(using) != 0; CFRelease(using); yes };
+        }
+        self.codec = codec;
+        self.parameter_sets = sets;
+        eprintln!("video_decoder videotoolbox codec={codec:?} hardware={}", self.hardware);
+        Ok(())
+    }
+    /// Decodes one access unit synchronously. Ok(None): no picture for this unit (dropped or
+    /// still waiting for parameter sets).
+    pub fn decode(&mut self, codec: Codec, bytes: &[u8]) -> Result<Option<Picture>, Failure> {
+        if codec == Codec::Av1 { return Err(Failure::Device); }
+        let units = units(bytes);
+        let sets: Vec<Vec<u8>> = units.iter().filter(|u| is_parameter_set(codec, unit_type(codec, u))).map(|u| u.to_vec()).collect();
+        if !sets.is_empty() && (self.session.is_null() || sets != self.parameter_sets || codec != self.codec) {
+            // VPS, SPS, PPS order for HEVC; SPS then PPS for H.264.
+            let mut ordered = sets;
+            ordered.sort_by_key(|u| unit_type(codec, u));
+            self.create(codec, ordered)?;
+        }
+        if self.session.is_null() { return Err(Failure::Invalid); }
+        let mut sample = Vec::with_capacity(bytes.len() + 16);
+        for unit in units.iter().filter(|u| !is_parameter_set(codec, unit_type(codec, u))) {
+            sample.extend_from_slice(&(unit.len() as u32).to_be_bytes());
+            sample.extend_from_slice(unit);
+        }
+        if sample.is_empty() { return Ok(None); }
+        *self.slot.lock().unwrap() = Slot::default();
+        let status = unsafe {
+            let mut block = ptr::null_mut();
+            let status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, ptr::null_mut(), sample.len(), kCFAllocatorDefault,
+                ptr::null(), 0, sample.len(), 1, &mut block);
+            if status != 0 || block.is_null() { return Err(Failure::Device); }
+            if CMBlockBufferReplaceDataBytes(sample.as_ptr() as *const c_void, block, 0, sample.len()) != 0 { CFRelease(block); return Err(Failure::Device); }
+            let mut buffer = ptr::null_mut();
+            let size = sample.len();
+            let status = CMSampleBufferCreateReady(kCFAllocatorDefault, block, self.format, 1, 0, ptr::null(), 1, &size, &mut buffer);
+            CFRelease(block);
+            if status != 0 || buffer.is_null() { return Err(Failure::Device); }
+            let mut info = 0u32;
+            // Synchronous: the output callback has run when this returns.
+            let status = VTDecompressionSessionDecodeFrame(self.session, buffer, 0, ptr::null_mut(), &mut info);
+            CFRelease(buffer);
+            status
+        };
+        match status {
+            0 => {}
+            // The session dies across sleep and display changes: start again at the next keyframe.
+            INVALID_SESSION => { self.close(); self.parameter_sets.clear(); return Err(Failure::Invalid); }
+            BAD_DATA => return Err(Failure::Invalid),
+            _ => return Err(Failure::Invalid),
+        }
+        let mut slot = self.slot.lock().unwrap();
+        if slot.status == INVALID_SESSION { drop(slot); self.close(); self.parameter_sets.clear(); return Err(Failure::Invalid); }
+        if slot.status != 0 { return Err(Failure::Invalid); }
+        if slot.dropped { return Ok(None); }
+        Ok(slot.picture.take())
+    }
+}
+impl Drop for Hardware {
+    fn drop(&mut self) { self.close(); }
+}
+
+/// A real decode of a tiny stream. Framework presence alone proves nothing.
+pub fn probe(packet: &[u8]) -> bool {
+    let mut hardware = Hardware::open();
+    matches!(hardware.decode(Codec::H264, packet), Ok(Some(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn splits_annex_b_with_both_start_code_lengths() {
+        let data = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 4, 0];
+        let units = units(&data);
+        assert_eq!(units, vec![&[0x67, 1, 2][..], &[0x68, 3][..], &[0x65, 4][..]]);
+    }
+    #[test]
+    fn decodes_real_h264_through_videotoolbox() {
+        use openh264::{encoder::Encoder, formats::{RgbSliceU8, YUVBuffer}};
+        let rgb: Vec<u8> = (0..320 * 240).flat_map(|i| [(i % 256) as u8, 120, 40]).collect();
+        let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (320, 240)));
+        let mut encoder = Encoder::new().unwrap();
+        let mut hardware = Hardware::open();
+        let mut pictures = 0;
+        for _ in 0..5 {
+            let packet = encoder.encode(&yuv).unwrap().to_vec();
+            if let Ok(Some(picture)) = hardware.decode(Codec::H264, &packet) {
+                assert_eq!(picture.shown_size(), [320, 240]);
+                pictures += 1;
+            }
+        }
+        assert!(pictures >= 4, "VideoToolbox decoded {pictures} of 5 frames");
+    }
+}

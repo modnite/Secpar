@@ -27,15 +27,23 @@ impl Worker {
         std::thread::spawn(move||{
             let mut player=match Audio::new(){Ok(player)=>player,Err(error)=>{let _=started.send(Err(error));return;}};
             status.lock().unwrap().details=player.details();
+            secpar_client::connlog::note("audio","client",&format!("output open {}",player.output_name()),0);
             if started.send(Ok(())).is_err(){return;}
             let mut report=Instant::now();
+            // Every 10 s: zero packets means the host sent no sound; packets without audible
+            // frames means it reached this computer but not the speakers.
+            let mut logged=Instant::now();
             while running.load(Ordering::Acquire) {
                 match packets.recv_timeout(Duration::from_millis(20)) {
                     Ok((received,packet))=>if running.load(Ordering::Acquire) && received.elapsed()<=Duration::from_millis(200){player.packet(&packet);},
                     Err(mpsc::RecvTimeoutError::Disconnected)=>break,
                     Err(mpsc::RecvTimeoutError::Timeout)=>{},
                 }
-                if player.failed(){status.lock().unwrap().failed=true;break;}
+                if player.failed(){
+                    secpar_client::connlog::note("audio","client",&format!("output stopped {}",player.summary()),0);
+                    status.lock().unwrap().failed=true;break;
+                }
+                if logged.elapsed()>=Duration::from_secs(10){secpar_client::connlog::note("audio","client",&player.summary(),0);logged=Instant::now();}
                 if report.elapsed()>=Duration::from_millis(200){status.lock().unwrap().details=player.details();report=Instant::now();}
             }
             // Output and decoder are destroyed on the thread that created them.
