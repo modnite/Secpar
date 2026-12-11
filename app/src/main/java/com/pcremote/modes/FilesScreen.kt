@@ -235,8 +235,12 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", onUplo
             Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth().clip(MidnightShapes.pill).background(c.surfaceHigh)
                 .border(1.dp, c.accent.copy(alpha = 0.35f), MidnightShapes.pill).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 // As the desktop banner: the count, then how many folders and the size of the files.
-                Text(pickedText(chosen.size, chosen.count { it.dir }, chosen.filter { !it.dir }.sumOf { it.size }), color = c.accent, fontSize = 13.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                // On a phone the whole line doesn't fit beside four buttons: the count leads in mint, the rest goes under it.
+                val (count, rest) = pickedText(chosen.size, chosen.count { it.dir }, chosen.filter { !it.dir }.sumOf { it.size }).split(" · ", limit = 2).let { it[0] to it.getOrElse(1) { "" } }
+                Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+                    Text(count, color = c.accent, style = displayStyle(15), maxLines = 1)
+                    if (rest.isNotEmpty()) Text(rest, color = c.textDim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
                 IconButton({ chosen.forEach { hub.download(it.path) }; picked.clear() }) { Icon(painterResource(R.drawable.lucide_download), stringResource(R.string.pcr_files_download), tint = c.text) }
                 if (canEdit) {
                     IconButton({ moving = chosen.map { it.path }; picked.clear() }) { Icon(painterResource(R.drawable.lucide_folder_input), stringResource(R.string.pcr_files_move), tint = c.text) }
