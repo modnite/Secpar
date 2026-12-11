@@ -15,8 +15,36 @@ struct Buffer {
     pushed_frames: u64,
     dropped_frames: u64,
     rendered_frames: u64,
+    /// Audio held before playing again after the queue ran dry; see [`Buffer::ran_dry`].
+    reserve_ms: u32,
+    refilling: bool,
+    playing: bool,
+    last_dry: Option<u64>,
+    calm_from: u64,
 }
+/// A jittery path ran the queue dry again and again, and each late burst then played out at once
+/// and ran dry again: sound that pulsed (owner, 2026-12-11, seen on Android first). After a second
+/// run-dry within 10 s the queue holds 20 ms more before playing on, up to 60 ms; every 30 s
+/// without one gives 10 ms back. The Android client does the same.
+const RESERVE_STEP_MS: u32 = 20;
+const RESERVE_MAX_MS: u32 = 60;
 impl Buffer {
+    fn ran_dry(&mut self, rate: u32) {
+        let now = self.rendered_frames;
+        if self.last_dry.is_some_and(|t| now - t < rate as u64 * 10) {
+            self.reserve_ms = (self.reserve_ms + RESERVE_STEP_MS).min(RESERVE_MAX_MS);
+        }
+        self.last_dry = Some(now);
+        self.calm_from = now;
+        self.playing = false;
+        self.refilling = self.reserve_ms > 0;
+    }
+    fn calm(&mut self, rate: u32) {
+        if self.reserve_ms > 0 && self.rendered_frames - self.calm_from >= rate as u64 * 30 {
+            self.reserve_ms = self.reserve_ms.saturating_sub(10);
+            self.calm_from = self.rendered_frames;
+        }
+    }
     fn push(&mut self, samples: &[f32]) {
         {self.pushed_frames+=(samples.len()/2) as u64;}
         self.pcm.extend(samples.iter().copied());
@@ -28,9 +56,16 @@ impl Buffer {
     }
     fn frame(&mut self, rate: u32) -> [f32; 2] {
         {self.rendered_frames+=1;}
+        if self.refilling {
+            if self.pcm.len() / 2 < (48 * self.reserve_ms) as usize { return [0.; 2]; }
+            self.refilling = false;
+        }
         if self.pcm.len() < 4 {
+            if self.playing { self.ran_dry(rate); }
             return [0.; 2];
         }
+        self.playing = true;
+        self.calm(rate);
         let t = self.position as f32;
         let a = [self.pcm[0], self.pcm[1]];
         let b = [self.pcm[2], self.pcm[3]];
@@ -212,6 +247,23 @@ mod tests {
         b.push(&vec![0.5; MAX_SAMPLES * 3]);
         assert_eq!(b.pcm.len(), MAX_SAMPLES);
         assert_eq!(b.frame(48000), [0.5, 0.5]);
+    }
+    #[test]
+    fn a_jittery_queue_holds_a_little_more_before_playing_on() {
+        let mut b = Buffer::default();
+        let dry = |b: &mut Buffer| { b.push(&[0.5; 20]); for _ in 0..12 { b.frame(48000); } };
+        dry(&mut b);
+        assert_eq!(b.reserve_ms, 0, "one run-dry changes nothing");
+        dry(&mut b);
+        assert_eq!(b.reserve_ms, 20);
+        // 10 ms queued is under the 20 ms reserve: silence until enough has arrived
+        b.push(&[0.5; 960]);
+        assert_eq!(b.frame(48000), [0., 0.]);
+        b.push(&[0.5; 1200]);
+        assert_eq!(b.frame(48000), [0.5, 0.5]);
+        // 30 s of steady sound gives 10 ms back
+        for _ in 0..3_100 { b.push(&[0.5; 960]); for _ in 0..480 { b.frame(48000); } }
+        assert!(b.reserve_ms < 20);
     }
     #[test]
     fn resamples_stereo_and_downstream_can_mix_to_mono() {

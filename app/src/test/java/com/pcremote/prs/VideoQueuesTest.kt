@@ -10,23 +10,25 @@ class VideoQueuesTest {
     @Test fun overflowWaitsForAKeyframeAndDoesNotFeedBrokenDependencies() {
         val queue = VideoInputQueue(60)
         assertTrue(queue.offer(frame(0, true), 1_000).accepted)
-        assertTrue(queue.offer(frame(1), 2_000).accepted)
-        assertTrue(queue.offer(frame(2), 3_000).accepted)
-        val overflow = queue.offer(frame(3), 4_000)
+        // A burst of frames released together after a Wi-Fi hold fits (100 ms at 60 fps).
+        for (i in 1..5) assertTrue(queue.offer(frame(i), 1_000L + i * 1_000).accepted)
+        val overflow = queue.offer(frame(6), 7_000)
         assertFalse(overflow.accepted); assertTrue(overflow.requestKey)
-        assertNull(queue.poll(5_000))
-        val dependent = queue.offer(frame(4), 6_000)
+        assertNull(queue.poll(8_000))
+        val dependent = queue.offer(frame(7), 9_000)
         assertFalse(dependent.accepted); assertFalse(dependent.requestKey)
-        assertTrue(queue.offer(frame(5, true, 7_000), 7_000).accepted)
-        assertEquals(5, queue.poll(8_000)?.id)
+        assertTrue(queue.offer(frame(8, true, 10_000), 10_000).accepted)
+        assertEquals(8, queue.poll(11_000)?.id)
     }
 
     @Test fun stalledInputIsExpiredEvenWithOnlyOneQueuedFrame() {
         val queue = VideoInputQueue(120)
         queue.offer(frame(0, true), 1_000)
-        assertNull(queue.poll(80_000))
-        assertTrue(queue.needsKey(80_000))
-        assertFalse(queue.offer(frame(1, time = 81_000), 81_000).accepted)
+        assertNotNull(queue.poll(80_000)) // a 79 ms hold is ridden out now
+        queue.offer(frame(1, true, 90_000), 90_000)
+        assertNull(queue.poll(191_000))
+        assertTrue(queue.needsKey(191_000))
+        assertFalse(queue.offer(frame(2, time = 192_000), 192_000).accepted)
     }
 
     @Test fun recoveryRequestsAreRetriedButRateLimited() {

@@ -6,8 +6,13 @@ import kotlin.math.ceil
 /** Encoded P frames cannot be skipped independently: resume only at a fresh keyframe. */
 internal class VideoInputQueue(fps: Int) {
     private val frames = ArrayDeque<Frame>()
-    private val budgetUs = maxOf(50_000L, 2_000_000L / fps.coerceAtLeast(1))
-    private val capacity = ceil(fps.coerceAtLeast(1) * budgetUs / 1_000_000.0).toInt().coerceIn(2, 8)
+    // Each overflow throws the queue away and waits for a key frame, and on a jittery path the key
+    // frame's own burst delayed the next frames into another overflow: 58 resyncs in three minutes
+    // and a picture that pulsed until the screen went still (owner, 2026-12-11). A Wi-Fi hold that
+    // releases a handful of frames at once now fits; the decoder catches up and the output queue
+    // drops the pictures that are already late. The desktop client never discards these.
+    private val budgetUs = maxOf(100_000L, 4_000_000L / fps.coerceAtLeast(1))
+    private val capacity = ceil(fps.coerceAtLeast(1) * budgetUs / 1_000_000.0).toInt().coerceIn(2, 12)
     private var waitingForKey = true
     var resyncs = 0; private set
     private var lastRequestUs = Long.MIN_VALUE / 2
