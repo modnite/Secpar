@@ -52,6 +52,8 @@ pub struct Connected {
     pub caps: Vec<String>,
     /// Every route that was tried, with times. Addresses only.
     pub route_log: Vec<route::Trace>,
+    /// The saved credential had no relay and this connection brought one: save `computer` again.
+    pub relay_learned: bool,
 }
 
 impl Relay {
@@ -661,12 +663,12 @@ impl Connected {
             token: paired.token,
             relay: paired.remote,
         };
-        Ok(Self { socket: paired.ws, computer, direct_host, caps: vec![], route_log: trace })
+        Ok(Self { socket: paired.ws, computer, direct_host, caps: vec![], route_log: trace, relay_learned: false })
     }
     pub async fn reconnect(computer: Computer, device: &str) -> Result<Self, String> {
         Self::reconnect_with(computer, device, &Timing::default()).await
     }
-    pub async fn reconnect_with(computer: Computer, device: &str, t: &Timing) -> Result<Self, String> {
+    pub async fn reconnect_with(mut computer: Computer, device: &str, t: &Timing) -> Result<Self, String> {
         let relay = match &computer.relay {
             Some(r) => Some(r.signed_url(&computer.id, now_s(), "phone")?),
             None => None,
@@ -681,6 +683,11 @@ impl Connected {
         // The device credential is not single use, but the host counts one connection per device.
         // Only one route talks to it at a time, and a route that loses never says hello.
         let turn = Arc::new(tokio::sync::Mutex::new(()));
+        // A credential saved without the relay (paired while the relay was not reachable) only
+        // works on the LAN. The host sends the relay ticket right after `welcome` on every
+        // connection, so a direct connection picks it up and the computer is reachable from
+        // anywhere afterwards. The caller saves the credential again when `relay_learned`.
+        let learn = computer.relay.is_none();
         let (won, trace) = route::race(labels, starts, |i| {
             let (route, turn) = (routes[i].clone(), turn.clone());
             let (pin, device, token, id) = (computer.fingerprint, device.to_string(), computer.token.clone(), computer.id.clone());
@@ -731,11 +738,16 @@ impl Connected {
                     .as_array()
                     .map(|a| a.iter().filter_map(|c| c.as_str().map(Into::into)).collect())
                     .unwrap_or_default();
-                Attempt::Done((ws, caps))
+                let relay = if learn && route.direct.is_some() {
+                    tokio::time::timeout(t.remote_wait, next(&mut ws)).await.ok().and_then(Result::ok).and_then(|m| remote(&m))
+                } else {
+                    None
+                };
+                Attempt::Done((ws, caps, relay))
             }
         })
         .await;
-        let (i, (socket, caps)) = match won {
+        let (i, (socket, caps, relay)) = match won {
             Ok(w) => w,
             Err(e) => {
                 log.note("welcome", "failed", log.began().elapsed().as_millis() as u64);
@@ -745,7 +757,12 @@ impl Connected {
         log.note("welcome", &routes[i].kind(), log.began().elapsed().as_millis() as u64);
         let direct_host = routes[i].direct.clone();
         remember(computer.fingerprint, direct_host.clone().map_or(Remembered::Relay, Remembered::Direct));
-        Ok(Self { socket, computer, direct_host, caps, route_log: trace })
+        let relay_learned = relay.is_some();
+        if relay_learned {
+            log.note("relay", "learned", log.began().elapsed().as_millis() as u64);
+            computer.relay = relay;
+        }
+        Ok(Self { socket, computer, direct_host, caps, route_log: trace, relay_learned })
     }
 }
 
@@ -873,6 +890,7 @@ impl Connected {
             direct_host: None,
             caps,
             route_log: Vec::new(),
+            relay_learned: false,
         })
     }
 }

@@ -94,7 +94,7 @@ impl View {
             let Ok(runtime) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else { return };
             runtime.block_on(async move {
                 let result = match Connected::reconnect(computer, &crate::device_name()).await {
-                    Ok(c) => { let mut rx = rx; crate::stay_connected(c, options, &mut rx, ev_tx.clone()).await }
+                    Ok(c) => { crate::account::save_learned(&c); let mut rx = rx; crate::stay_connected(c, options, &mut rx, ev_tx.clone()).await }
                     Err(e) => Err(e),
                 };
                 let _ = ev_tx.send(Event::Ended(result.err().unwrap_or_else(|| "Disconnected".into()))).await;

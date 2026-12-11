@@ -333,6 +333,7 @@ async fn watch_one(target: Target, stop: Arc<Notify>, live: Arc<AtomicBool>, uns
         connected = Connected::reconnect(saved, &device) => connected,
     };
     let Ok(mut conn) = connected else { return };
+    crate::account::save_learned(&conn);
     connlog::note(&connlog::short_label(&conn.computer.id), "preview", "connected", started.elapsed().as_millis() as u64);
     if !conn.caps.iter().any(|cap| cap == "thumb") {
         unsupported.store(true, Ordering::Release);

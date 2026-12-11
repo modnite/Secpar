@@ -688,7 +688,11 @@ impl Panel {
                                 secpar_client::connlog::note(&secpar_client::connlog::short_label(&connected.computer.id), "handoff", "preview", asked.elapsed().as_millis() as u64);
                                 Ok(connected)
                             }
-                            None => Connected::reconnect(computer, &device).await,
+                            None => {
+                                let connected = Connected::reconnect(computer, &device).await;
+                                if let Ok(c) = &connected { crate::account::save_learned(c); }
+                                connected
+                            }
                         }
                     }
                     Source::Pair(pairing) => Connected::pair_lan_first(pairing, &device).await,

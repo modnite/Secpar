@@ -771,7 +771,9 @@ impl App {
                     if lan_first { Connected::pair_lan_first(p, &device_name()).await }
                     else { Connected::pair(p, &device_name()).await }
                 } else if let Some(c) = computer {
-                    Connected::reconnect(c, &device_name()).await
+                    let connected = Connected::reconnect(c, &device_name()).await;
+                    if let Ok(c) = &connected { account::save_learned(c); }
+                    connected
                 } else {
                     Err("Pair a computer first".into())
                 };
@@ -2096,7 +2098,7 @@ pub(crate) async fn stay_connected(
             let _ = events.send(Event::Status("Host restarted. Reconnecting…".into())).await;
             if commands.is_closed() { return Ok(()); }
             match secpar_client::control::Connected::reconnect(computer.clone(), &device_name()).await {
-                Ok(c) => break c,
+                Ok(c) => { account::save_learned(&c); break c }
                 // A host that says this device is no longer paired has ended it on purpose.
                 Err(e) if std::time::Instant::now() >= gave_up || session::refused(&e) => return Err(e),
                 Err(_) => {
