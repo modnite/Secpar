@@ -410,12 +410,27 @@ pub fn steps_row(ui: &mut egui::Ui, label: &str, steps: &[&str], chosen: usize) 
 }
 
 /// A round initial, for the account and for friends.
+/// Avatar colours: eight light tints that read on the dark page, never the logo's orange.
+pub const AVATAR_TINTS: [Color32; 8] = [
+    ACCENT,
+    Color32::from_rgb(125, 211, 252), // sky
+    Color32::from_rgb(196, 181, 253), // lilac
+    Color32::from_rgb(252, 165, 165), // rose
+    Color32::from_rgb(253, 230, 138), // lemon
+    Color32::from_rgb(94, 234, 212),  // teal
+    Color32::from_rgb(249, 168, 212), // pink
+    Color32::from_rgb(190, 242, 100), // lime
+];
+/// Each person keeps one colour, picked from their name (FNV-1a, so Android picks the same one).
+pub fn avatar_tint(name: &str) -> Color32 {
+    let key = name.trim_start_matches('@').to_lowercase().bytes().fold(0x811c9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    AVATAR_TINTS[key as usize % AVATAR_TINTS.len()]
+}
+
 pub fn avatar(ui: &mut egui::Ui, name: &str, size: f32, sense: egui::Sense) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), sense);
     // Each person keeps one colour, picked from their name.
-    const TINTS: [Color32; 4] = [ACCENT, Color32::from_rgb(125, 211, 252), Color32::from_rgb(196, 181, 253), Color32::from_rgb(252, 165, 165)];
-    let key = name.trim_start_matches('@').to_lowercase().bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-    let mut fill = TINTS[key as usize % TINTS.len()];
+    let mut fill = avatar_tint(name);
     if response.hovered() && sense.senses_click() { fill = fill.lerp_to_gamma(Color32::WHITE, 0.2); }
     ui.painter().circle_filled(rect.center(), size / 2., fill);
     let initial: String = name.trim_start_matches('@').chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
@@ -545,6 +560,13 @@ pub fn pill(text: &str, primary: bool) -> egui::Button<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn avatar_tints_follow_the_name_as_on_android() {
+        // FriendsModelTest checks the same names on Android.
+        for (name, index) in [("Jamie", 1), ("Rook", 0), ("Dee", 5), ("Kofi", 6), ("@che", 1), ("CHE", 1)] {
+            assert_eq!(super::avatar_tint(name), super::AVATAR_TINTS[index], "{name}");
+        }
+    }
     #[test]
     fn the_dark_look_stays_when_the_system_is_in_light_mode() {
         let ctx = eframe::egui::Context::default();

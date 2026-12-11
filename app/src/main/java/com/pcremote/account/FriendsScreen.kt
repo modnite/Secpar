@@ -183,13 +183,12 @@ private fun FriendComputersList(state: AccountUi, acts: AccountActions, computer
     }
 }
 
-/** A round initial tinted by the name, the same four tints as on the desktop. */
+/** A round initial on the person's own colour, as on the desktop: a solid tint picked from the name, a dark letter. */
 @Composable
 private fun Avatar(handle: String, size: Int = 40) {
-    val tints = listOf(Color(0xFF0AFFB6), Color(0xFF38BDF8), Color(0xFFA78BFA), Color(0xFFFB7185))
-    val tint = tints[Math.floorMod(handle.fold(0) { h, ch -> h * 31 + ch.code }, tints.size)]
-    Box(Modifier.size(size.dp).clip(RoundedCornerShape((size / 2).dp)).background(tint.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
-        Text(FriendsModel.initial(handle), color = tint, style = com.pcremote.ui.theme.displayStyle(size * 2 / 5 + 2))
+    val tint = Color(FriendsModel.avatarTint(handle))
+    Box(Modifier.size(size.dp).clip(RoundedCornerShape((size / 2).dp)).background(tint), contentAlignment = Alignment.Center) {
+        Text(FriendsModel.initial(handle), color = Color(0xFF04110C), style = com.pcremote.ui.theme.displayStyle(size * 2 / 5 + 2))
     }
 }
 
