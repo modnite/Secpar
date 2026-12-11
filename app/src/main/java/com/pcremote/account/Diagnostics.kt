@@ -21,13 +21,18 @@ import java.util.concurrent.TimeUnit
 object Diagnostics {
     /** Up to this much of the newest log; the service takes 2 MB a request. */
     private const val MAX_LOG = 1_500_000
+    private val NOISE = listOf("setRequestedFrameRate", "InputEventReceiver", "ViewPostIme pointer")
 
     /** A short result for the settings row. */
     suspend fun send(ctx: Context): String = withContext(Dispatchers.IO) {
         val token = AccountRuntime.get(ctx).controller.liveToken() ?: return@withContext "Sign in to Secpar to send logs"
         val log = runCatching {
             val process = ProcessBuilder("logcat", "-d", "-v", "time", "--pid", android.os.Process.myPid().toString()).redirectErrorStream(true).start()
-            process.inputStream.bufferedReader().use { it.readText() }.takeLast(MAX_LOG)
+            // Compose's frame-rate hints and the input pipeline's per-event lines filled most of the
+            // log (2,864 + 936 lines in 2.5 minutes), so the cap kept only minutes of the stream.
+            process.inputStream.bufferedReader().useLines { lines ->
+                lines.filterNot { l -> NOISE.any { l.contains(it) } }.joinToString("\n")
+            }.takeLast(MAX_LOG)
         }.getOrElse { "The Android log could not be read: ${it.message}" }
         val body = buildJsonObject {
             put("device", "${Build.MANUFACTURER} ${Build.MODEL}".trim().take(80))

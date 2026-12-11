@@ -97,6 +97,9 @@ pub struct Options {
     /// Relay credentials from the account, for a friend's computer: there is no relay key to
     /// ask with, and without a relay a friend behind a strict NAT gets no video at all.
     pub turn: Option<GuestTurn>,
+    /// This device's name, for connecting the control connection again under a running stream.
+    /// Empty: a dropped control connection ends the stream, as before.
+    pub device: String,
 }
 /// A TURN server (`host:port`, UDP) with its username and password.
 #[derive(Clone, Debug, PartialEq)]
@@ -121,6 +124,7 @@ impl Default for Options {
             chroma444: false,
             pad_kind: String::new(),
             turn: None,
+            device: String::new(),
         }
     }
 }
@@ -456,6 +460,15 @@ mod reconnect_tests {
     }
 }
 
+/// How long a running stream waits for its control connection to come back (the host keeps it as long).
+pub const RIDE_OUT: Duration = Duration::from_secs(20);
+
+/// A control message, dropped while the control connection is coming back under the stream.
+async fn ctl(socket: &mut control::Socket, down: bool, value: Value) -> Result<(), String> {
+    if down { return Ok(()); }
+    control::send(socket, value).await
+}
+
 /// [`run`], keeping the command channel so a reconnect can carry on with it.
 pub async fn run_with(
     mut conn: Connected,
@@ -538,21 +551,27 @@ pub async fn run_with(
     // Every 10 s into the connection log ("Send logs"): what this device received and asked for.
     let (mut log_at,mut log_bytes,mut log_frames,mut log_dropped,mut log_keys,mut log_resends)=(Instant::now(),0u64,0u32,0u64,0u32,0u32);
     let mut log_hidden=0u64;
+    // The control connection may drop under a running stream (a relay or Wi-Fi blip). The video
+    // and input keep their own UDP path and the host keeps the stream for twenty seconds, so the
+    // control connection comes back underneath it instead of the stream restarting (owner,
+    // 2026-12-11). Control messages meanwhile are dropped; a host that gave up says goodbye.
+    let mut control_down: Option<Instant> = None;
+    let mut redial: Option<std::pin::Pin<Box<dyn std::future::Future<Output=Result<Connected,String>>+Send>>> = None;
     let result:Result<(),String>=async {loop{
         tokio::select!{
             command=commands.recv()=>match command{
                 None|Some(Command::Stop)=>break Ok(()),
-                Some(Command::Display(id))=>control::send(&mut conn.socket,json!({"t":"stream.display","id":id})).await?,
-                Some(Command::Size(w,h))=>control::send(&mut conn.socket,json!({"t":"stream.size","w":w,"h":h})).await?,
+                Some(Command::Display(id))=>ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.display","id":id})).await?,
+                Some(Command::Size(w,h))=>ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.size","w":w,"h":h})).await?,
                 Some(Command::Keyframe)=>if let Some(r)=receiver.as_mut(){emit(r,&peer,Type::Idr,&[])?;},
                 Some(Command::Clipboard(text))=>if clipboard_enabled && text.len()<=1_000_000 {
-                    control::send(&mut conn.socket,json!({"t":"clip","mime":"text/plain","data":text})).await?;
+                    ctl(&mut conn.socket,control_down.is_some(),json!({"t":"clip","mime":"text/plain","data":text})).await?;
                 },
-                Some(Command::Mic(on))=>control::send(&mut conn.socket,json!({"t":if on {"dev.start"} else {"dev.stop"},"kind":"mic"})).await?,
+                Some(Command::Mic(on))=>ctl(&mut conn.socket,control_down.is_some(),json!({"t":if on {"dev.start"} else {"dev.stop"},"kind":"mic"})).await?,
                 Some(Command::MicFeed(feed))=>mic_feed=Some(feed),
                 Some(Command::ClipboardSharing(on))=>{
                     clipboard_enabled=on;
-                    control::send(&mut conn.socket,json!({"t":"clip.sub","on":on})).await?;
+                    ctl(&mut conn.socket,control_down.is_some(),json!({"t":"clip.sub","on":on})).await?;
                 },
                 Some(Command::Input(mut value))=>{
                     let typ=value["t"].as_str().unwrap_or("");
@@ -575,8 +594,39 @@ pub async fn run_with(
                 },
                 None=>mic_feed=None,
             },
-            message=control::next(&mut conn.socket)=>{
-                let v=message?;
+            back=async{redial.as_mut().unwrap().await}, if redial.is_some()=>{
+                redial=None;
+                let lost=control_down.map_or(Duration::ZERO,|t|t.elapsed());
+                match back {
+                    Ok(c)=>{
+                        crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"control","back_under_stream",lost.as_millis() as u64);
+                        conn.socket=c.socket;conn.caps=c.caps;
+                        control_down=None;
+                        if clipboard_enabled {ctl(&mut conn.socket,false,json!({"t":"clip.sub","on":true})).await?;}
+                        if let Some(kind)=pad_kind_message(&options.pad_kind,&conn.caps) {ctl(&mut conn.socket,false,kind).await?;}
+                        events.emit(Event::Status(if peer.confirmed.is_some_and(|c|c.1){"Relay"}else{"Direct"}.into()))?;
+                    }
+                    Err(e) if lost>=RIDE_OUT || refused(&e)=>return Err("Connection closed".into()),
+                    Err(_)=>{
+                        let (computer,device)=(conn.computer.clone(),options.device.clone());
+                        redial=Some(Box::pin(async move{tokio::time::sleep(Duration::from_secs(1)).await;Connected::reconnect(computer,&device).await}));
+                    }
+                }
+            }
+            message=control::next(&mut conn.socket), if control_down.is_none()=>{
+                let v=match message {
+                    Ok(v)=>v,
+                    Err(e) if session_id.is_some() && !options.device.is_empty() && options.turn.is_none()=>{
+                        crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"control","dropped_under_stream",start.elapsed().as_millis() as u64);
+                        events.emit(Event::Status("Reconnecting…".into()))?;
+                        let _=e;
+                        control_down=Some(Instant::now());
+                        let (computer,device)=(conn.computer.clone(),options.device.clone());
+                        redial=Some(Box::pin(async move{Connected::reconnect(computer,&device).await}));
+                        continue;
+                    }
+                    Err(e)=>return Err(e),
+                };
                 match v["t"].as_str().unwrap_or(""){
                     "stream.ready"=>{
                         if v["codec"]!="h264"{return Err("Host did not negotiate H.264".into());}
@@ -654,7 +704,7 @@ pub async fn run_with(
                     _=>{},
                 }
             },
-            Some(relayed)=turn_rx.recv()=>if relay_for_test {relay_ready=relayed.is_some();} else if let Some(c)=relayed{control::send(&mut conn.socket,json!({"t":"stream.cand","c":c.to_string()})).await?;},
+            Some(relayed)=turn_rx.recv()=>if relay_for_test {relay_ready=relayed.is_some();} else if let Some(c)=relayed{ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.cand","c":c.to_string()})).await?;},
             _=tick.tick()=>{
                 events.flush()?;
                 if stats_at.elapsed()>=Duration::from_millis(500) {
@@ -709,7 +759,7 @@ pub async fn run_with(
                         }
                     }
                 }
-                if ping_at.elapsed()>Duration::from_secs(10){ping_at=Instant::now();control::send(&mut conn.socket,json!({"t":"ping"})).await?;}
+                if ping_at.elapsed()>Duration::from_secs(10){ping_at=Instant::now();ctl(&mut conn.socket,control_down.is_some(),json!({"t":"ping"})).await?;}
                 let test_relay=path_test && peer.confirmed.is_some_and(|c|!c.1) && start.elapsed()>Duration::from_secs(8);
                 if !turn_started && (peer.confirmed.is_none() || test_relay) && start.elapsed()>Duration::from_secs(3) && (conn.computer.relay.is_some() || options.turn.is_some()){
                     turn_started=true;relay_for_test=peer.confirmed.is_some();let computer=conn.computer.clone();let guest_turn=options.turn.clone();let socket=peer.socket.clone();let slot=peer.turn.clone();let peers:Vec<_>=peer.targets.iter().filter_map(|a|if let SocketAddr::V4(a)=a{Some(*a)}else{None}).collect();let tx=turn_tx.clone();let live=peer.live.clone();
@@ -745,7 +795,7 @@ pub async fn run_with(
     if let Some(r) = receiver.as_mut() {
         let _ = emit(r, &peer, Type::Bye, &[]);
     }
-    let _ = control::send(&mut conn.socket, json!({"t":"stream.stop"})).await;
+    let _ = ctl(&mut conn.socket,control_down.is_some(), json!({"t":"stream.stop"})).await;
     let _ = conn.socket.close(None).await;
     result
 }

@@ -2143,6 +2143,9 @@ pub(crate) async fn stay_connected(
     events: tokio::sync::mpsc::Sender<Event>,
 ) -> Result<(), String> {
     let mut conn = first;
+    // Lets the stream bring its control connection back by itself under a running picture.
+    let mut options = options;
+    if options.device.is_empty() { options.device = device_name(); }
     loop {
         let computer = conn.computer.clone();
         let started = std::time::Instant::now();

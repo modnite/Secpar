@@ -55,8 +55,20 @@ impl Host {
                 if gate.is_some() { pad::MAX_PER_FRIEND } else { pad::MAX_CONTROLLERS },
             )
         });
-        let rect = input::Rect::default();
+        // The same device back within a few seconds of its control connection dropping (a relay
+        // or Wi-Fi blip) picks up the stream it left running, instead of starting a new one.
+        let parked = if gate.is_none() { Parked::take(device) } else { None };
+        let (rect, pads, stream, screen, notify) = match parked {
+            Some(p) => {
+                crate::log::line("stream: the device is back; its stream carries on");
+                *p.notify.lock().unwrap() = out.clone();
+                (p.rect, p.pads, Some(p.stream), p.screen, p.notify)
+            }
+            None => (input::Rect::default(), Arc::new(Mutex::new(pads)), None, None, Arc::new(Mutex::new(out.clone()))),
+        };
         Box::new(HostSession {
+            device: device.to_string(),
+            notify,
             input: input::Input::with_rect(input::SendInputEmitter, rect.clone()),
             rect,
             out,
@@ -67,11 +79,11 @@ impl Host {
             sending: Default::default(),
             clip: None,
             sid: u64::from_le_bytes(crate::store::random::<8>()),
-            pads: Arc::new(Mutex::new(pads)),
+            pads,
             thumb: None,
             net: self.net.clone(),
-            stream: None,
-            screen: None,
+            stream,
+            screen,
             gate,
             checked: None,
         })
@@ -122,6 +134,11 @@ impl Handlers for Host {
 }
 
 pub struct HostSession {
+    /// The paired device (or `guest:<id>`) this session belongs to.
+    device: String,
+    /// Where the stream's own messages (a new `stream.ready`, cursor shapes) go: this session's
+    /// outbox, or the next one's when the stream outlives a dropped control connection.
+    notify: Arc<Mutex<Outbox>>,
     input: input::Input<input::SendInputEmitter>,
     /// The display this session streams, shared by its agent input, stream input and stream.
     rect: input::Rect,
@@ -218,9 +235,52 @@ impl Drop for HostSession {
         toggle(&mut self.media, false, || unreachable!());
         toggle(&mut self.clip, false, || unreachable!());
         toggle(&mut self.thumb, false, || unreachable!());
+        // A stream outlives its control connection for a few seconds: the video and input travel on
+        // their own UDP path, and a relay blip ended the phone's stream while it was still flowing
+        // (owner, 2026-12-11). An explicit stream.stop has already cleared it. Friends' streams end.
+        if self.gate.is_none() {
+            if let Some(stream) = self.stream.take() {
+                Parked::park(&self.device, Parked { stream, screen: self.screen.take(), pads: self.pads.clone(), rect: self.rect.clone(), notify: self.notify.clone() });
+                return;
+            }
+        }
         if let Some(p) = self.pads.lock().unwrap().as_mut() {
             p.linger(std::time::Duration::from_secs(5));
         }
+    }
+}
+
+/// A running stream whose control connection dropped, kept by device (`secpar_host_core::parking`).
+struct Parked {
+    stream: StreamSession,
+    screen: Option<crate::win::vdd::Lease>,
+    pads: Arc<Mutex<Option<Pads>>>,
+    rect: input::Rect,
+    notify: Arc<Mutex<Outbox>>,
+}
+
+static PARKED: std::sync::LazyLock<secpar_host_core::parking::Parking<Parked>> = std::sync::LazyLock::new(Default::default);
+
+impl Parked {
+    fn park(device: &str, p: Parked) {
+        crate::log::line(&format!("stream: control connection dropped; keeping the stream for {} s", secpar_host_core::parking::PARK.as_secs()));
+        PARKED.park(device, p, secpar_host_core::parking::PARK, |p: Parked| {
+            crate::log::line("stream: the device did not come back; stream ended");
+            p.end();
+        });
+    }
+
+    fn take(device: &str) -> Option<Parked> {
+        PARKED.take(device)
+    }
+
+    /// Ends the stream (it says goodbye to the device) and lets its controllers go after a while.
+    fn end(self) {
+        if let Some(p) = self.pads.lock().unwrap().as_mut() {
+            p.linger(std::time::Duration::from_secs(5));
+        }
+        drop(self.stream);
+        drop(self.screen);
     }
 }
 
@@ -230,6 +290,20 @@ impl Session for HostSession {
     }
 
     fn on_msg(&mut self, m: ClientMsg) -> Option<ServerMsg> {
+        // The old connection may only have been noticed dead after this one opened: its stream is
+        // parked by now, and this session takes it on its first message.
+        if self.stream.is_none() && self.gate.is_none() {
+            if let Some(p) = Parked::take(&self.device) {
+                crate::log::line("stream: the device is back; its stream carries on");
+                *p.notify.lock().unwrap() = self.out.clone();
+                self.notify = p.notify;
+                self.rect = p.rect;
+                self.input = input::Input::with_rect(input::SendInputEmitter, self.rect.clone());
+                self.pads = p.pads;
+                self.stream = Some(p.stream);
+                self.screen = p.screen;
+            }
+        }
         let of = m.t();
         let err = |code: &str, msg: &str| Some(ServerMsg::error(code, msg, Some(of)));
         if let Some(g) = &self.gate {
@@ -322,8 +396,9 @@ impl Session for HostSession {
                 let display = if display.is_empty() { self.store.lock().unwrap().config().display.clone() } else { display };
                 let encoder=self.store.lock().unwrap().config().encoder.clone();
                 let p = Params { w, h, fps, codecs, max_kbps, encoder, audio, cands, public, display, gate: self.gate.clone(), rect: self.rect.clone(), chroma444: chroma == "444" };
-                let out = self.out.clone();
+                let to = self.notify.clone();
                 let notify: crate::engine::session::Notify = Arc::new(move |m| {
+                    let out = to.lock().unwrap().clone();
                     out.send(m);
                 });
                 let bind = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);

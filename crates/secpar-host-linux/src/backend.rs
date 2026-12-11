@@ -467,8 +467,20 @@ impl Backend {
             None
         };
         let incoming = crate::files::incoming(crate::files::files_dir(&self.store.lock().unwrap().config().files_dir));
+        // The same device back within a few seconds of its control connection dropping picks up
+        // the stream it left running (secpar_host_core::parking).
+        let parked = if gate.is_none() { PARKED.take(device) } else { None };
+        let (pads, state, mic, notify, cancel) = match parked {
+            Some(p) => {
+                eprintln!("secpar: stream: the device is back; its stream carries on");
+                *p.notify.lock().unwrap() = out.clone();
+                (p.pads, p.state, p.mic, p.notify, p.cancel)
+            }
+            None => (Arc::new(Mutex::new(pads)), Arc::new(Mutex::new(State::default())), Default::default(), Arc::new(Mutex::new(out.clone())), cancel),
+        };
         Box::new(OwnerSession {
-            pads: Arc::new(Mutex::new(pads)),
+            notify,
+            pads,
             incoming,
             outgoing: self.outgoing.clone(),
             sending: Default::default(),
@@ -478,7 +490,7 @@ impl Backend {
             thumb: None,
             store: self.store.clone(),
             active: self.active.clone(),
-            state: Arc::new(Mutex::new(State::default())),
+            state,
             out,
             cancel,
             clipboard: None,
@@ -488,7 +500,7 @@ impl Backend {
             }),
             gate,
             last_start: None,
-            mic: Default::default(),
+            mic,
             device: device.to_string(),
         })
     }
@@ -499,7 +511,35 @@ struct State {
     starting: bool,
     generation: u64,
 }
+/// A running stream whose control connection dropped, kept by device.
+struct Parked {
+    pads: SharedPads,
+    state: Arc<Mutex<State>>,
+    mic: stream::SharedMic,
+    notify: Arc<Mutex<Outbox>>,
+    cancel: watch::Sender<bool>,
+}
+static PARKED: std::sync::LazyLock<secpar_host_core::parking::Parking<Parked>> = std::sync::LazyLock::new(Default::default);
+impl Parked {
+    /// Ends the stream (it says goodbye to the device), the microphone and, after a while, the controllers.
+    fn end(self) {
+        if let Some(mic) = self.mic.lock().unwrap().take() {
+            std::thread::spawn(move || drop(mic));
+        }
+        if let Some(p) = self.pads.lock().unwrap().as_mut() {
+            p.linger(Duration::from_secs(5));
+        }
+        let _ = self.cancel.send(true);
+        let mut state = self.state.lock().unwrap();
+        state.generation += 1;
+        state.starting = false;
+        state.stream = None;
+    }
+}
 struct OwnerSession {
+    /// Where the stream's own messages go: this session's outbox, or the next one's when the
+    /// stream outlives a dropped control connection.
+    notify: Arc<Mutex<Outbox>>,
     /// None inside when /dev/uinput is not writable.
     pads: SharedPads,
     incoming: Incoming,
@@ -563,7 +603,7 @@ impl OwnerSession {
             return;
         };
         let state = self.state.clone();
-        let out = self.out.clone();
+        let out = Outbox::forwarding(self.notify.clone());
         let store = self.store.clone();
         let mut cancel = self.cancel.subscribe();
         let thumbs = self.thumbs.clone();
@@ -634,6 +674,17 @@ impl Session for OwnerSession {
                 | ClientMsg::Net | ClientMsg::MediaSub { .. } | ClientMsg::MediaCmd { .. } | ClientMsg::ThumbSub { .. })
         {
             return Some(ServerMsg::error("forbidden", "This is not allowed for a friend.", Some(msg.t())));
+        }
+        // The old connection may only have been noticed dead after this one opened: its stream
+        // is parked by now, and this session takes it on its first message.
+        if self.gate.is_none() && self.state.lock().unwrap().stream.is_none() {
+            if let Some(p) = PARKED.take(&self.device) {
+                eprintln!("secpar: stream: the device is back; its stream carries on");
+                *p.notify.lock().unwrap() = self.out.clone();
+                let old = std::mem::replace(&mut self.cancel, p.cancel);
+                let _ = old.send(true);
+                (self.pads, self.state, self.mic, self.notify) = (p.pads, p.state, p.mic, p.notify);
+            }
         }
         if matches!(msg, ClientMsg::StreamStart { .. }) {
             self.last_start = Some(msg.clone());
@@ -923,10 +974,28 @@ impl OwnerSession {
 }
 impl Drop for OwnerSession {
     fn drop(&mut self) {
-        self.mic_stop();
         if let Some(task) = self.media_task.take() {
             task.abort();
         }
+        // A running stream outlives its control connection for a while (a relay or Wi-Fi blip).
+        // Friends' streams end with their connection.
+        if self.gate.is_none() && self.state.lock().unwrap().stream.as_ref().is_some_and(Stream::alive) {
+            eprintln!("secpar: stream: control connection dropped; keeping the stream for {} s", secpar_host_core::parking::PARK.as_secs());
+            let (cancel, _) = watch::channel(false);
+            let parked = Parked {
+                pads: self.pads.clone(),
+                state: self.state.clone(),
+                mic: self.mic.clone(),
+                notify: self.notify.clone(),
+                cancel: std::mem::replace(&mut self.cancel, cancel),
+            };
+            PARKED.park(&self.device, parked, secpar_host_core::parking::PARK, |p: Parked| {
+                eprintln!("secpar: stream: the device did not come back; stream ended");
+                p.end();
+            });
+            return;
+        }
+        self.mic_stop();
         if let Some(p) = self.pads.lock().unwrap().as_mut() {
             p.linger(Duration::from_secs(5));
         }

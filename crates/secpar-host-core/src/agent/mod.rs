@@ -72,6 +72,29 @@ impl Outbox {
 
     /// An outbox with no socket behind it, and the end that reads what a session sent. For tests
     /// of `Session` implementations in other crates.
+    /// An outbox that hands everything to whichever outbox `to` holds at the time: a stream that
+    /// outlives its control connection keeps talking to the next one. Needs a Tokio runtime.
+    pub fn forwarding(to: std::sync::Arc<std::sync::Mutex<Outbox>>) -> Outbox {
+        let (ctl, mut ctl_rx) = mpsc::unbounded_channel::<Out>();
+        let (bin, mut bin_rx) = mpsc::channel::<Bin>(64);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    m = ctl_rx.recv() => {
+                        let Some(m) = m else { break };
+                        let o = to.lock().unwrap().clone();
+                        let _ = o.ctl.send(m);
+                    }
+                    b = bin_rx.recv() => {
+                        let Some(b) = b else { break };
+                        let o = to.lock().unwrap().clone();
+                        let _ = o.bin.send(b).await;
+                    }
+                }
+            }
+        });
+        Outbox { ctl, bin }
+    }
     pub fn pair() -> (Outbox, OutboxRx) {
         let (ctl, ctl_rx) = mpsc::unbounded_channel();
         let (bin, bin_rx) = mpsc::channel(64);

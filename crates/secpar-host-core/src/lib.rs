@@ -13,6 +13,7 @@ pub mod media;
 pub mod mic;
 pub mod pad;
 pub mod pairing_codes;
+pub mod parking;
 pub mod proto;
 pub mod relay;
 pub mod rendezvous;

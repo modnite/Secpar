@@ -171,8 +171,9 @@ pub async fn run(agent: AgentHandle, source: Arc<Mutex<dyn RelaySource>>, base: 
                 log("rendezvous: connected");
                 let revoked = source.lock().unwrap().revoked();
                 let (writer, reader) = ws.split();
-                relay::serve(agent.clone(), reader, writer, revoked).await;
-                log("rendezvous: disconnected");
+                let started = std::time::Instant::now();
+                let why = relay::serve(agent.clone(), reader, writer, revoked).await;
+                log(&format!("rendezvous: disconnected after {} s: {why}", started.elapsed().as_secs()));
             }
             Err(e) => log(&format!("rendezvous: {e}")),
         }

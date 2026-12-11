@@ -110,13 +110,13 @@ pub async fn serve<E>(
     mut incoming: impl Stream<Item = Result<Message, E>> + Unpin,
     mut writer: impl Sink<Message> + Unpin,
     revoked: Vec<String>,
-) {
+) -> &'static str {
     let (control, mut control_rx) = mpsc::channel(32);
     agent.set_relay(Some(control.clone()));
     let _registration = RelayRegistration(agent.clone());
     for device in revoked {
         if !write(&mut writer, revoke_envelope(&device)).await {
-            return;
+            return "a write failed or timed out";
         }
     }
     let (out, mut out_rx) = mpsc::channel::<Queued>(32);
@@ -130,17 +130,23 @@ pub async fn serve<E>(
         Duration::from_secs(60),
     );
     let mut last_rx = tokio::time::Instant::now();
-    loop {
+    // Why the Worker connection ended, for the host log (every phone on it goes with it).
+    let why: &'static str = loop {
         tokio::select! {
             message = incoming.next() => {
-                let Some(Ok(message)) = message else { break; };
-                if message.len() > MAX_FRAME+64 || matches!(message,Message::Close(_)) { break; }
+                let message = match message {
+                    Some(Ok(m)) => m,
+                    Some(Err(_)) => break "the connection failed",
+                    None => break "the Worker closed the connection",
+                };
+                if matches!(message,Message::Close(_)) { break "the Worker closed the connection"; }
+                if message.len() > MAX_FRAME+64 { break "an oversized frame arrived"; }
                 last_rx = tokio::time::Instant::now();
                 match parse(message) {
                     Some(Incoming::Open(cid)) => {
                         if peers.contains_key(&cid) || peers.len() >= MAX_PEERS {
                             peers.remove(&cid);
-                            if !write(&mut writer,close(cid)).await { break; }
+                            if !write(&mut writer,close(cid)).await { break "a write failed or timed out"; }
                             continue;
                         }
                         let (tx,mut rx) = mpsc::channel::<Queued>(8);
@@ -176,7 +182,7 @@ pub async fn serve<E>(
                         // The Worker closed this phone: end its session, then confirm.
                         if peers.remove(&cid).is_some() {
                             tokio::task::yield_now().await;
-                            if !write(&mut writer,close(cid)).await { break; }
+                            if !write(&mut writer,close(cid)).await { break "a write failed or timed out"; }
                         }
                     }
                     Some(Incoming::Data(cid,message)) => {
@@ -184,28 +190,30 @@ pub async fn serve<E>(
                         let accepted = queued(message,&input_budget).is_some_and(|q|peer.input.try_send(q).is_ok());
                         if !accepted {
                             peers.remove(&cid);
-                            if !write(&mut writer,close(cid)).await { break; }
+                            if !write(&mut writer,close(cid)).await { break "a write failed or timed out"; }
                         }
                     }
                     None => {} // Includes the Worker's plain "pong".
                 }
             }
-            Some(message) = control_rx.recv() => if !write(&mut writer,message).await { break; },
-            Some(value) = out_rx.recv() => if !write(&mut writer,value.message).await { break; },
+            Some(message) = control_rx.recv() => if !write(&mut writer,message).await { break "a write failed or timed out"; },
+            Some(value) = out_rx.recv() => if !write(&mut writer,value.message).await { break "a write failed or timed out"; },
             Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Ok((cid,current)) = done {
                     if peers.get(&cid).is_some_and(|p|p.generation==current) { peers.remove(&cid); }
                 }
             }
             _ = ping.tick() => {
-                if last_rx.elapsed()>Duration::from_secs(150) || !write(&mut writer,Message::text("ping")).await { break; }
+                if last_rx.elapsed()>Duration::from_secs(150) { break "nothing arrived for 150 s"; }
+                if !write(&mut writer,Message::text("ping")).await { break "a write failed or timed out"; }
             }
         }
-    }
+    };
     // JoinSet also aborts on cancellation, including while the socket writer stalls.
     peers.clear();
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    why
 }
 
 #[cfg(test)]
@@ -284,7 +292,7 @@ mod tests {
         agent: AgentHandle,
         input: mpsc::Sender<Message>,
         output: mpsc::Receiver<Message>,
-        task: tokio::task::JoinHandle<()>,
+        task: tokio::task::JoinHandle<&'static str>,
         dropped: Arc<AtomicUsize>,
     }
     fn fixture(output_capacity: usize) -> Fixture {
