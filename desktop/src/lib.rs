@@ -170,6 +170,20 @@ pub fn run() -> eframe::Result {
             .with_icon(Arc::new(icon)),
         ..Default::default()
     };
+    // macOS composites every window, so a stream frame never tears, but OpenGL's blocking vsync
+    // swap made a frame that arrived just after a refresh wait a whole one and dropped the next:
+    // an Apple Silicon Mac drew 43-47 of 53-59 decoded fps (owner, 2026-12-11, "stutter whatever the decoder").
+    // Presenting as soon as a frame is decoded lets the compositor show the newest one each refresh.
+    // The same on a Wayland desktop: the compositor syncs every window, so presenting at once cannot
+    // tear. X11 (perhaps without a compositor) keeps vsync.
+    #[cfg(target_os = "macos")]
+    {
+        options.vsync = false;
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty()) {
+        options.vsync = false;
+    }
     #[cfg(all(windows, feature = "windows-software-ui"))]
     let viewport = options.viewport.clone();
     let run_eframe = move || {
