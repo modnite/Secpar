@@ -1815,7 +1815,8 @@ impl App {
                         // Sections down the left on a wide window, a segmented strip on a narrow one.
                         let sections = settings_sections();
                         let key = egui::Id::new("settings-section");
-                        let first = if self.page == Page::Hosting || std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("host")) { SECTION_HOST } else { 0 };
+                        let first = if self.page == Page::Hosting || std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("host")) { SECTION_HOST }
+                            else if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("general")) { section_index("General") } else { 0 };
                         let mut section: usize = ctx.data(|d| d.get_temp(key)).unwrap_or(first).min(sections.len() - 1);
                         let wide = ui.available_width() >= 600.;
                         let mut body = |this: &mut Self, ui: &mut egui::Ui, section: usize| {
