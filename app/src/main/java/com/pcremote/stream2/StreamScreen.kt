@@ -196,7 +196,8 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
         StripStats(it.w, it.h, it.fps, route, 0, stats.kbps, stats.fps, pipe?.decoderName.orEmpty(),
             decoded, drawn, pipe?.fullColour == true)
     }
-    toolbar.perfText = strip?.let(::compactText).orEmpty()
+    // Until the first stats sample the bar says it is waiting, as the desktop does.
+    toolbar.perfText = strip?.takeIf { stats.kbps > 0 || stats.fps > 0 }?.let(::compactText).orEmpty()
     toolbar.perfDetails = strip?.let(::stripText).orEmpty()
 
     // latest controller: a retry builds a new one, and handlers created earlier must reach it

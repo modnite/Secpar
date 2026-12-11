@@ -47,12 +47,16 @@ object MenuTokens {
     const val MUTED = 0xFF94999E
     const val DANGER = 0xFFF2695E
     const val CHECK = 0xFF0AFFB6
-    /** rgba(25,27,29,246): the panel. */
-    const val FILL = 0xF6191B1D
-    /** rgba(25,27,29,135): the Secpar button. */
-    const val BUTTON_FILL = 0x87191B1D
-    /** rgba(15,17,19,215): the stats strip. */
-    const val STRIP_FILL = 0xD70F1113
+    /** rgba(15,20,27,248): the panel, as the desktop stream menu. */
+    const val FILL = 0xF80F141B
+    /** rgba(11,14,19,150): the Secpar button, as the desktop. */
+    const val BUTTON_FILL = 0x960B0E13
+    /** rgba(9,12,16,242): the stats strip, as the desktop bar. */
+    const val STRIP_FILL = 0xF2090C10
+    /** rgb(35,44,57): the thin outline of the bar and the panel (desktop LINE). */
+    const val LINE = 0xFF232C39
+    /** rgba(49,59,73,150): the button's outline. */
+    const val BUTTON_LINE = 0x96313B49
     /** White at alpha 12 / 255: pressed or hovered row. */
     const val ROW_PRESSED_ALPHA = 12
     /** White at alpha 23 / 255: dividers. */
@@ -64,12 +68,13 @@ object MenuTokens {
     const val PANEL_X = 60
     const val PANEL_Y = 12
     const val PANEL_Y_WITH_STRIP = 60
-    const val PANEL_WIDTH = 262
-    const val PANEL_PADDING = 6
-    const val PANEL_RADIUS = 5
+    // The desktop stream menu: 250 wide inside an 8 margin, corners of 16, hovered rows rounded 6.
+    const val PANEL_WIDTH = 266
+    const val PANEL_PADDING = 8
+    const val PANEL_RADIUS = 16
     const val BUTTON_RADIUS = 6
     const val ROW_HEIGHT = 34
-    const val ROW_RADIUS = 3
+    const val ROW_RADIUS = 6
     const val ICON = 20
     const val ICON_X = 9
     const val LABEL_X = 39
@@ -82,7 +87,7 @@ object MenuTokens {
     const val VALUE_END = 12
     const val DIVIDER_GAP = 5
     const val FOOTER_SIZE = 10
-    const val FOOTER_X = 15
+    const val FOOTER_X = 17
     const val FOOTER_TOP = 5
     const val STRIP_HEIGHT = 28
 }

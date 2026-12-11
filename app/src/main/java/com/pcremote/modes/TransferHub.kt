@@ -82,7 +82,15 @@ class Rate(private val now: () -> Long = System::nanoTime) {
  * (kept running in the background by [TransferService]). Uploads go one at a time and resume
  * with the same id; downloads land in Downloads/Secpar keeping their folders.
  */
-class TransferHub private constructor(private val ctx: Context, val pcId: String) {
+/** What Browse needs from a computer: its folders, the edits, and downloads. The layout review fixture fakes it. */
+interface FsSource {
+    val listProblem: String?
+    suspend fun list(path: String): List<FsEntry>?
+    suspend fun edit(m: Msg): String?
+    fun download(path: String): Any
+}
+
+class TransferHub private constructor(private val ctx: Context, val pcId: String) : FsSource {
     // A task that fails must never take the app down with it.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CoroutineExceptionHandler { _, e -> Log.w("TransferHub", "transfer task failed", e) })
     private val _transfers = MutableStateFlow<List<Transfer>>(emptyList())
@@ -95,7 +103,7 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
     private val offers = ConcurrentHashMap.newKeySet<String>()
     private var listing: CompletableDeferred<Msg.FsList>? = null
     /** What the PC said when it refused the last [list], for the Files screen. */
-    @Volatile var listProblem: String? = null
+    @Volatile override var listProblem: String? = null
     @Volatile private var editing: CompletableDeferred<String?>? = null
         private set
     private var current: Pair<String, Job>? = null
@@ -319,7 +327,7 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
     // ---- browsing the PC ----
 
     /** A folder on the PC ("" = its folders and drives); null if unreachable. */
-    suspend fun list(path: String): List<FsEntry>? {
+    override suspend fun list(path: String): List<FsEntry>? {
         val c = connection()
         withTimeoutOrNull(10_000) { c.state.first { it is AgentState.Online } } ?: return null
         val d = CompletableDeferred<Msg.FsList>()
@@ -334,7 +342,7 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
      * Makes, renames, moves or deletes on the computer (cap `fsedit`), as the desktop's Files does.
      * Null when it worked; otherwise what to tell the person.
      */
-    suspend fun edit(m: Msg): String? {
+    override suspend fun edit(m: Msg): String? {
         val c = connection()
         withTimeoutOrNull(10_000) { c.state.first { it is AgentState.Online } } ?: return ctx.getString(com.pcremote.R.string.pcr_files_offline)
         val d = CompletableDeferred<String?>()
@@ -344,7 +352,7 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
     }
 
     /** Downloads a file or a whole folder from the PC. */
-    fun download(path: String) = scope.launch {
+    override fun download(path: String) = scope.launch {
         val c = connection()
         c.state.first { it is AgentState.Online }
         c.send(Msg.FsGet(path))

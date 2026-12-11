@@ -151,7 +151,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
         Row(Modifier.widthIn(max = maxWidth).height(MenuTokens.BUTTON.dp).clip(RoundedCornerShape(50))
             .background(if (open) MenuColors.stripFill else MenuColors.buttonFill)
             // The same thin outline as the desktop bar and button (35,44,57; the button's at 60 %).
-            .border(1.dp, if (open) Color(0xFF232C39) else Color(0x99313B49), RoundedCornerShape(50))
+            .border(1.dp, Color(if (open) MenuTokens.LINE else MenuTokens.BUTTON_LINE), RoundedCornerShape(50))
             .animateContentSize(androidx.compose.animation.core.tween(200)),
             verticalAlignment = Alignment.CenterVertically) {
             if (showLogo) Box(Modifier.size(MenuTokens.BUTTON.dp).focusRequester(logoFocus).clip(RoundedCornerShape(50))
@@ -178,7 +178,8 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                     Text("${pings.last()} ms", style = com.pcremote.ui.theme.displayStyle(14), color = mint, maxLines = 1)
                     if (numbers) Spacer(Modifier.width(8.dp))
                 }
-                // On a phone (411 dp) the numbers do not fit beside the bars and ms; they show from 480 dp.
+                // On a phone (411 dp) the numbers do not fit beside the name, bars and ms (the desktop bar is never
+                // that narrow); they show from 480 dp, and the full line is always on the Stream stats page.
                 if (numbers) Text(text, color = if (pings.isNotEmpty()) MenuColors.muted else MenuColors.text, fontSize = 12.sp, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 if (!state.resizeNotice) Box(Modifier.size(34.dp).clip(RoundedCornerShape(50))
@@ -228,6 +229,7 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, modifier: Modifier
     Column(modifier.widthIn(max = MenuTokens.PANEL_WIDTH.dp).fillMaxWidth()
         .clip(RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
         .background(MenuColors.fill)
+        .border(1.dp, Color(MenuTokens.LINE), RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
         .verticalScroll(rememberScrollState()).padding(MenuTokens.PANEL_PADDING.dp)) {
         if (page == MenuPage.MAIN) {
             for (row in StreamMenuModel.mainRows(state.canPip, state.displays.size, state.audioOn)) when (row) {

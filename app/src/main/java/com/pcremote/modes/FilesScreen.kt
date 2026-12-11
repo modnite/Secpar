@@ -180,10 +180,10 @@ private sealed interface FileEdit {
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Browser(hub: TransferHub, canEdit: Boolean, onUpload: (dir: String, whole: Boolean) -> Unit) {
+internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", onUpload: (dir: String, whole: Boolean) -> Unit) {
     val c = LocalMidnight.current
     val scope = rememberCoroutineScope()
-    var path by rememberSaveable { mutableStateOf("") }
+    var path by rememberSaveable { mutableStateOf(start) }
     val stack = remember { mutableStateListOf<String>() }
     var entries by remember { mutableStateOf<List<FsEntry>?>(null) }
     var failed by remember { mutableStateOf(false) }

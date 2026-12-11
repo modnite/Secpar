@@ -1,6 +1,7 @@
 package com.pcremote.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -56,7 +57,9 @@ fun AnchoredMenu(label: String, items: List<MenuItem>, modifier: Modifier = Modi
         }
         if (open) Popup(BelowEnd(), { open = false }, PopupProperties(focusable = true)) {
             Column(Modifier.width(MenuTokens.PANEL_WIDTH.dp).clip(RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
-                .background(MenuColors.fill).padding(MenuTokens.PANEL_PADDING.dp)) {
+                .background(MenuColors.fill)
+                .border(1.dp, androidx.compose.ui.graphics.Color(MenuTokens.LINE), RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
+                .padding(MenuTokens.PANEL_PADDING.dp)) {
                 items.forEach { item ->
                     StreamMenuRow(item.icon, item.label, destructive = item.destructive) {
                         if (!item.keepOpen) open = false
@@ -85,7 +88,9 @@ fun AvatarMenu(handle: String, label: String, items: List<MenuItem>, modifier: M
         }
         if (open) Popup(BelowEnd(), { open = false }, PopupProperties(focusable = true)) {
             Column(Modifier.width(MenuTokens.PANEL_WIDTH.dp).clip(RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
-                .background(MenuColors.fill).padding(MenuTokens.PANEL_PADDING.dp)) {
+                .background(MenuColors.fill)
+                .border(1.dp, androidx.compose.ui.graphics.Color(MenuTokens.LINE), RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
+                .padding(MenuTokens.PANEL_PADDING.dp)) {
                 Text("@$handle", color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp))
                 items.forEach { item ->
