@@ -49,6 +49,8 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
     private var retryAfterNs = 0L
     private var healthySinceNs = 0L
     private var recoveryDrops = 0
+    /** Audio held before playback restarts after a run-dry; grows on a jittery path. */
+    private val reserve = AudioReserve()
     private var trimmedPackets = 0
     internal fun diagnostics() = "submitted=$submittedPackets decoded=$decodedFrames accepted=$acceptedFrames overflow=${overflowPackets.get()} firstOverflow=[$firstOverflow] stale=$staleFrames incomplete=$incompleteWrites timelineMisses=$timelineMisses recoveries=$recoveries audioFailures=$audioFailures recoveryDrops=$recoveryDrops pending=${pending.get()} codecTimestampOffsetUs=$codecTimestampOffsetUs"
     /** Output device and counters, for the stream menu's Audio page. */
@@ -206,7 +208,8 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
                 if (decision.discard) { staleFrames++; continue }
                 // A low-latency output reads at exactly the incoming rate, so a backlog from startup or a
                 // network burst would stay for good. Skip a packet instead; the next one is blended in.
-                if (playing && t.trims && queued > TRIM_ABOVE_FRAMES) { trimmedPackets++; gapCaptureUs = hostCaptureUs; continue }
+                if (playing) reserve.playing(nowUs)
+                if (playing && t.trims && queued > TRIM_ABOVE_FRAMES.coerceAtLeast(reserve.frames(RATE) + RATE / 100)) { trimmedPackets++; gapCaptureUs = hostCaptureUs; continue }
                 if (muted) java.util.Arrays.fill(pcm, 0, info.size, 0)
                 if (gapCaptureUs?.let { hostCaptureUs >= it } == true) {
                     PcmFade.bridge(pcm, info.size, previousLeft, previousRight)
@@ -227,7 +230,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
                     if (healthySinceNs == 0L) healthySinceNs = nowNs
                     if (nowNs - healthySinceNs >= 1_000_000_000L) failureStreak = 0
                 }
-                if (!dead && playing && t.behind()) { resetOutput(t, "output-behind", decodedAgeUs); continue }
+                if (!dead && playing && t.behind()) { reserve.ranDry(System.nanoTime() / 1000); resetOutput(t, "output-behind", decodedAgeUs); continue }
                 if (!dead && accepted * 4 < info.size) { incompleteWrites++; staleFrames++; resetOutput(t, "incomplete-write", decodedAgeUs); continue }
                 if (info.size >= 4) {
                     previousLeft = PcmFade.sample(pcm, info.size - 4)
@@ -235,7 +238,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
                 }
                 if (firstBufferedAtUs == null) firstBufferedAtUs = System.nanoTime() / 1000
                 lastQueuedAgeUs = captureUs?.let { (System.nanoTime() / 1000 - it).coerceAtLeast(0) } ?: 0
-                if (!playing && !dead && writer.writtenFrames >= PRIME_FRAMES) {
+                if (!playing && !dead && writer.writtenFrames >= maxOf(PRIME_FRAMES, reserve.frames(RATE))) {
                     t.play()
                     playing = true
                 }
@@ -248,7 +251,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
     // AudioTrack resumes when fresh PCM arrives. Flushing on its cumulative
     // underrun counter can itself starve playback and start another reset cycle.
     private fun resetOutput(t: PcmOut, reason: String, captureAgeUs: Long, queued: Long = queuedFrames(t)) {
-        Log.i(TAG, "output reset reason=$reason queuedMs=${queued * 1000 / RATE} captureAgeMs=${captureAgeUs / 1000} underruns=${t.underruns()} pendingPackets=${pending.get()} playing=$playing")
+        Log.i(TAG, "output reset reason=$reason queuedMs=${queued * 1000 / RATE} captureAgeMs=${captureAgeUs / 1000} underruns=${t.underruns()} pendingPackets=${pending.get()} playing=$playing reserveMs=${reserve.ms}")
         t.reset()
         writer = PcmWriter()
         playing = false
