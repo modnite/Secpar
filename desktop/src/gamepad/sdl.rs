@@ -1,4 +1,4 @@
-//! The Windows client reads SDL's mapped gamepads on the controller worker thread.
+//! The Windows and macOS clients read SDL's mapped gamepads on the controller worker thread.
 use super::{logic::*, Source};
 use sdl3_sys::{
     gamepad::*,

@@ -1,13 +1,13 @@
 //! Physical controller capture for the desktop client. A background thread polls the system's
-//! controllers (SDL on Windows, evdev on Linux) while a stream is open and sends changes directly
-//! to the session input channel. macOS has no source yet.
+//! controllers (SDL on Windows and macOS, evdev on Linux) while a stream is open and sends changes
+//! directly to the session input channel.
 
 pub mod logic;
 pub mod map;
 
 #[cfg(target_os = "linux")]
 pub mod evdev;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod sdl;
 #[cfg(windows)]
 pub mod xinput;
@@ -36,9 +36,11 @@ fn make_source() -> Option<Box<dyn Source>> {
     #[cfg(windows)]
     return sdl::Sdl::open().map(|source| Box::new(source) as Box<dyn Source>)
         .or_else(|| xinput::XInput::load().map(|source| Box::new(source) as Box<dyn Source>));
+    #[cfg(target_os = "macos")]
+    return sdl::Sdl::open().map(|source| Box::new(source) as Box<dyn Source>);
     #[cfg(target_os = "linux")]
     return Some(Box::new(evdev::Evdev::new()));
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     None
 }
 
@@ -159,8 +161,8 @@ impl Drop for FastTimer {
 
 fn run(shared: Arc<Shared>, wake: impl Fn(), make: impl FnOnce() -> Option<Box<dyn Source>>) {
     let Some(mut source) = make() else {
-        #[cfg(windows)]
-        secpar_client::connlog::note("gamepad", "client", "Windows controller capture unavailable", 0);
+        #[cfg(any(windows, target_os = "macos"))]
+        secpar_client::connlog::note("gamepad", "client", "Controller capture unavailable", 0);
         return;
     };
     let mut hub = Hub::default();

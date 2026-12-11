@@ -64,11 +64,14 @@ tauri-winres = "0.3.6"
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native"] }
 
+# Controllers on Windows and macOS come through SDL's gamepad mappings (Linux reads evdev).
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+sdl3-sys = { version = "=0.7.3", default-features = false, features = ["build-from-source-static", "no-sdl-libc", "no-sdl-audio", "no-sdl-video", "no-sdl-gpu", "no-sdl-render", "no-sdl-camera", "no-sdl-haptic", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
+
 [target.'cfg(windows)'.dependencies]
 # The hosting service and server run from this same executable (--service, --server).
 secpar-host = { path = "../host/src-tauri", default-features = false }
 raw-window-handle = "0.6.2"
-sdl3-sys = { version = "=0.7.3", default-features = false, features = ["build-from-source-static", "no-sdl-libc", "no-sdl-audio", "no-sdl-video", "no-sdl-gpu", "no-sdl-render", "no-sdl-camera", "no-sdl-haptic", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
 # Windows draws with Direct3D 12 through wgpu; Linux keeps OpenGL.
 eframe = { version = "0.33.3", default-features = false, features = ["wgpu"] }
 wgpu = { version = "27", default-features = false, features = ["dx12"] }
