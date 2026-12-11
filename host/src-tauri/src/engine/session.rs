@@ -200,6 +200,10 @@ impl Shared {
     /// Through a TURN relay, at most [`link::RELAY_PPS`] packets a second instead: relays drop bursts
     /// above their packet-rate limit (Cloudflare: 5–10 kpps per allocation), which keyframes hit.
     fn send_paced_at(&self, pkts: &[(Header, Vec<u8>)], frame_due: Instant) {
+        // Several viewers (a phone and a Mac at once, owner 2026-12-11) capture the same refresh, so
+        // their frames used to leave in the same few milliseconds and stack into one burst on the
+        // home uplink, which dropped packets on both. Each frame now takes the next free window.
+        let frame_due = uplink_window(frame_due, pkts.len());
         if self.peer().is_some_and(|p| self.link.is_relayed(&p)) {
             if let Some(wait)=frame_due.checked_duration_since(Instant::now()) {std::thread::sleep(wait);}
             link::send_relay_paced(pkts, |(h, p)| {
@@ -221,6 +225,21 @@ impl Shared {
             }
         }
     }
+}
+
+/// When the uplink is free for a frame that wants to finish by `due`: after any other viewer's
+/// frame still being sent. One viewer is never delayed: its last window has always passed.
+static UPLINK_BUSY: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+fn uplink_window(due: Instant, packets: usize) -> Instant {
+    // A frame's packets leave from 3 ms before its deadline to about 1 ms after
+    // (video_packet_schedule), so the next frame's deadline must be 3 ms past that.
+    next_window(&mut UPLINK_BUSY.lock().unwrap(), due, packets)
+}
+fn next_window(busy: &mut Option<Instant>, due: Instant, packets: usize) -> Instant {
+    const BEFORE: Duration = Duration::from_millis(3);
+    let start = match *busy { Some(b) if b + BEFORE > due => b + BEFORE, _ => due };
+    *busy = Some(start + Duration::from_millis(if packets <= 8 { 0 } else { 1 }));
+    start
 }
 
 /// Without loss, the last systematic shard completes the frame. Keep its batch
