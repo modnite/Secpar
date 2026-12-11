@@ -549,7 +549,7 @@ impl Video {
         let mut cost = (Instant::now(), Duration::ZERO, 0u32);
         // Size steps taken because encoding took too long for the frame rate, and since when it
         // has been fast enough again. Capture waits for encoding, so a slow encoder caps the frame
-        // rate (Bryan's busy Intel GPU: 23 ms a frame, 40 fps); a smaller picture keeps 60.
+        // rate (a friend's busy Intel GPU: 23 ms a frame, 40 fps); a smaller picture keeps 60.
         let (mut speed_notch, mut fast_since) = (0u8, None::<Instant>);
         // Since when the bitrate has been too low for full colour (see below).
         let mut thin_since: Option<Instant> = None;
@@ -668,7 +668,7 @@ impl Video {
                 }
             }
             // Gradual refresh that makes the encoder too slow for the frame rate (Quick Sync on
-            // Bryan's PC: 28 ms a frame at 1920x804, 12-18 ms without) is worse than a key frame
+            // a friend's PC: 28 ms a frame at 1920x804, 12-18 ms without) is worse than a key frame
             // after a loss: the rest of the stream recovers with key frames instead.
             if cost.0.elapsed() >= Duration::from_secs(3) {
                 let avg = if cost.2 == 0 { Duration::ZERO } else { cost.1 / cost.2 };
@@ -676,7 +676,7 @@ impl Video {
                 // costs frame rate, never resolution.
                 let max_notch = 0u8;
                 // Judged on a busy stream only, against the whole frame time: the first frames of a
-                // new encoder and a few frames of a still desktop ran 11-14 ms on NIGG10's NVENC
+                // new encoder and a few frames of a still desktop ran 11-14 ms on the main PC's NVENC
                 // (8 ms after), and losing gradual refresh there turned every loss into a key
                 // frame, which pulsed on a lossy link.
                 if !settings.no_refresh && self.enc.refreshing() && cost.2 >= 90 && avg * 100 > interval * 85 {

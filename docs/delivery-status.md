@@ -1214,7 +1214,7 @@ physical testing remains with the user. Android audio is unchanged.
 
 ## 2026-12-01 — Coral, Windows controllers and GPU allocation
 
-NIGG10, `D:\secpar-coral-win-review`, base `20b18cf204ca104ed51af6d450545a34ab620e18`.
+The main PC, `D:\secpar-coral-win-review`, base `20b18cf204ca104ed51af6d450545a34ab620e18`.
 The Windows client builds SDL 3.4.20 for gamepad input. The Windows host still
 used ViGEmBus then (replaced by VIIPER in 4.2.0-r40). The Direct3D renderer releases stream resources on disconnect
 and requests smaller allocator blocks. Cached host encoder choices bypass
@@ -1226,7 +1226,7 @@ support, VRAM savings and the source of frame doubling still need verification.
 
 ## 2026-12-02 — Coral, Windows host idle GPU load
 
-NIGG10, `D:\secpar-coral-win-review`, base `20b18cf204ca104ed51af6d450545a34ab620e18`.
+The main PC, `D:\secpar-coral-win-review`, base `20b18cf204ca104ed51af6d450545a34ab620e18`.
 The installed build logged 2–4 new captures and 58–59 sends per second with a
 viewer connected. Of the sends, 55–56 were repeats. Windows measured a 44.9%
 peak on the host's video-encode engine in a separate three-second sample.
@@ -1235,7 +1235,7 @@ The revised host sends ordinary repeats at most twice per second and lets
 joins and recovery requests bypass the limit. A still picture can recover
 with one keyframe. Additional capture subscribers reuse the existing device.
 The native GDI thumbnail test produced a 320×180, 230,400-byte bitmap on
-NIGG10. The full-resolution DXGI thumbnail path remains a fallback.
+The main PC. The full-resolution DXGI thumbnail path remains a fallback.
 
 Windows x64 installer built with `scripts/build-windows-release.ps1`. Host
 tests with `--no-default-features --features ffmpeg,gpu-isolation` passed 6
@@ -1249,7 +1249,7 @@ lower RAM usage. That observation has no matched before-and-after measurement.
 
 ## 2026-12-02 Controller reconnects and tray indicator
 
-Coral, NIGG10, D:/secpar-coral-win-review, base
+Coral, the main PC, D:/secpar-coral-win-review, base
 20b18cf204ca104ed51af6d450545a34ab620e18.
 
 Desktop and Android clear held controller input when Secpar loses focus.
@@ -1266,9 +1266,9 @@ tests passed. The tray artwork and tooltip test passed for icon sizes
 of 16, 22, 32, and 44 pixels. A four-player game, physical focus changes,
 Linux runtime behavior, and live tray transitions still need verification.
 
-## 2026-12-02 Linux and Android test builds, NIGG10 update
+## 2026-12-02 Linux and Android test builds, the main PC update
 
-Coral, NIGG10, base 20b18cf204ca104ed51af6d450545a34ab620e18.
+Coral, the main PC, base 20b18cf204ca104ed51af6d450545a34ab620e18.
 
 The optimized Linux executable built in Ubuntu 24.04 WSL using
 cargo build --release --locked --manifest-path desktop/Cargo.toml --bin secpar-desktop.
@@ -1280,13 +1280,13 @@ The Android debug APK built with :app:assembleNonRootDebug. All 394 unit tests
 passed, and the APK launched and responded in the existing Android emulator.
 Physical streaming and release signing still need verification.
 
-NIGG10 installed the authorized Windows test build. Its executable matched
+The main PC installed the authorized Windows test build. Its executable matched
 the built hash, the app window responded, and the Secpar service listened on
 TCP 48999. The X250 stream performance issue remains open.
 
 ## 2026-12-02 GPU allocation lifetime and Linux decoder recovery
 
-Coral, NIGG10 and Ubuntu 24.04 WSL, base
+Coral, the main PC and Ubuntu 24.04 WSL, base
 20b18cf204ca104ed51af6d450545a34ab620e18.
 
 Windows drops unused DXGI capture textures after 500 ms without a new
@@ -1319,7 +1319,7 @@ binary's SHA256. The package is on Samba. It was not installed.
 
 ## 2026-12-02 Windows process roles and idle GPU initialization
 
-Coral, NIGG10 (Windows 10 19045), D:/secpar-coral-win-review,
+Coral, the main PC (Windows 10 19045), D:/secpar-coral-win-review,
 base 20b18cf204ca104ed51af6d450545a34ab620e18.
 
 With the GPU-memory test build installed and one viewer connected,
@@ -1342,7 +1342,7 @@ grouping and before-and-after VRAM remain to be checked after installation.
 
 ## 2026-12-02 Windows connected VRAM measurements
 
-Coral, NIGG10, D:/secpar-coral-win-review, base
+Coral, the main PC, D:/secpar-coral-win-review, base
 20b18cf204ca104ed51af6d450545a34ab620e18.
 
 The owner reported that older whole-card readings ranged from 10 to
@@ -1367,7 +1367,7 @@ was left connected.
 
 ## 2026-12-02 Renderer-free Windows tray and installer ordering
 
-Coral, NIGG10 Windows 10 19045, Ubuntu WSL and X250, base
+Coral, the main PC Windows 10 19045, Ubuntu WSL and X250, base
 20b18cf204ca104ed51af6d450545a34ab620e18.
 
 Windows autostart uses the Win32 notification area without constructing
@@ -1381,7 +1381,7 @@ uses its existing graphics renderer. T480 runtime testing is pending.
 
 Decoder capability checks on Windows and Linux now wait until streaming.
 Windows thumbnails use GDI without a DXGI fallback. All six thumbnail
-tests, including real capture on NIGG10, passed. Linux desktop tests had
+tests, including real capture on the main PC, passed. Linux desktop tests had
 179 passes and eight ignores. X250 packaged the optimized binary for
 Arch and verified its dependency relocations and installed-file hash.
 
@@ -1400,7 +1400,7 @@ service, registry or updater. The new package has not been installed.
 
 ## 2026-12-02 Windows CPU-rendered idle window
 
-Coral measured the visible Secpar settings window on NIGG10. Dedicated
+Coral measured the visible Secpar settings window on the main PC. Dedicated
 GPU memory was 64.4 MiB with hardware Direct3D 12 and 16.1 MiB with WARP.
 The CPU/GDI review window used zero dedicated and shared GPU memory at
 idle. It kept the same window handle when it switched to Direct3D 12
@@ -1419,10 +1419,10 @@ under `Secpar-r38-Coral-CPU-Idle-Test-2026-12-02`. Its copied hash matched
 the local build, and its payload contains the desktop, service and
 host worker without the review executable.
 
-## 2026-12-03 NIGG10 hosting and relaunch follow-up
+## 2026-12-03 Main PC hosting and relaunch follow-up
 
 The owner confirmed zero GPU activity while Secpar was idle and reported
-about 14% GPU activity while hosting 1080p. A later NIGG10 sample put
+about 14% GPU activity while hosting 1080p. A later the main PC sample put
 whole-card dedicated use around 2.4–2.6 GiB on its 6 GiB RTX 2060.
 Windows attributed 3D activity of up to 33% to Client Server Runtime
 Process and Video Encode activity of up to 3% to the Secpar host worker
@@ -1445,7 +1445,7 @@ version-to-version update still needs validation.
 
 The owner reported that the last stream frame stayed on screen on
 disconnect and confirmed that GPU utilization and VRAM were acceptable.
-The DXGI swap chain now presents on a separate child window. On NIGG10,
+The DXGI swap chain now presents on a separate child window. On the main PC,
 a synthetic stream displayed colour bars, accepted a real mouse click
 on its menu and restored the Settings screen after disconnect. Windows
 kept the same parent handle. Dedicated GPU memory measured 0 MiB before
@@ -1471,4 +1471,4 @@ player slots, rumble and latency still need an attached test.
 The themed x64 test package is staged under
 `Secpar-r38-Coral-Redraw-Theme-Test-2026-12-03` in the Samba release share.
 The copied file and all three packaged executables matched their build
-outputs. The themed package has not been installed on NIGG10.
+outputs. The themed package has not been installed on the main PC.

@@ -68,7 +68,7 @@ binds them as Sony pads with rumble. Hosts that cannot create the chosen kind, a
 versions, use Xbox 360. Many Windows games read only Xbox controllers; PlayStation pads suit
 games and launchers that support them, such as Steam Input.
 
-Checked 2026-12-04: on NIGG10 each kind read back through SDL as sent (A, left stick right and
+Checked 2026-12-04: on the main PC each kind read back through SDL as sent (A, left stick right and
 up, left trigger); on a Linux 7.1 kernel both PlayStation pads bound to hid-playstation. A Switch
 2 Pro was tried and dropped: it sends no input until a USB setup handshake that Windows games do
 not perform.

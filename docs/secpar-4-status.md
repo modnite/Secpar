@@ -67,8 +67,8 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   after HDMI. Not released.
 - Ready but not committed or released (owner said not yet, 2026-11-24): sign in with username or
   email (account service change needs deploying to OMV first; apps say "Username or email");
-  dark look kept when Windows is in light mode (Bryan saw white fields and buttons); the desktop
-  loading screen named the link-paired computer (ULTISUS) when joining a friend's (bryan-bed-pc);
+  dark look kept when Windows is in light mode (a friend saw white fields and buttons); the desktop
+  loading screen named the link-paired computer when joining a friend's computer;
   friend connections now logged by computer id; KDE virtual keyboard typed only one character
   (egui drops input-method commits after the first; plain commits now count as typing; test build
   on the laptop, untried). "Busy" from a friend's PC means its owner is streaming to it.
@@ -96,16 +96,16 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   (`-Features 'ffmpeg,gpu-isolation'`, `SECPAR_FFMPEG_DIR`), so hosts offer Quick Sync and AMF and
   no longer Media Foundation. Unconfirmed by the owner.
 - Open from the owner's T480 (Windows 11 client) report, 2026-11-26: no keyboard reaches the host
-  and Win opens the local Start menu; choppy picture and sound with macroblock pulses to NIGG10
-  (NVENC host, so client or network side); about one second of delay to Bryan. Bryan's bed PC is
+  and Win opens the local Start menu; choppy picture and sound with macroblock pulses to the main PC
+  (NVENC host, so client or network side); about one second of delay to a friend's PC. The friend's second PC is
   unreachable on the LAN since r7; its ufw allows only KDE Connect and 22 (needs 48999/tcp).
 - 4.2.0-r9 (2026-11-27), untried: the Windows client's hook now takes keys injected by other
   software (only keys a Secpar host marks with dwExtraInfo 0x5EC9A400 pass), and the window path
   forwards keys the hook let through; hook trips log a `keys` line. Linux hosts follow the client's
   REPORTs with the Windows host's controller (now `secpar-host-core::bitrate`). The owner clarified:
-  the one-second delay was to Bryan's Windows desktop, Bryan's ufw is off, and bryan-bed-pc has not
+  the one-second delay was to the friend's Windows desktop, its ufw is off, and the friend's second PC has not
   connected at all since r7 (control connects, no stream packets, no `turn:` lines). Next: the T480's
-  stream stats (decoder, decoded/drawn fps, ping, loss, bitrate) to NIGG10.
+  stream stats (decoder, decoded/drawn fps, ping, loss, bitrate) to the main PC.
 - r9 on the T480 (owner, 2026-11-27): letters type, Shift and combinations did not, and Fn functions
   went to the host. So the hook was tripping, not meeting injected keys. 4.2.0-r10: the hook's focus
   check accepts any window of this process; the window path sends modifiers and copy/paste too;
@@ -115,22 +115,22 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   at 6-14 fps). Android's input is the standard for all clients (owner).
 - 4.2.0-r11: the Windows client draws D3D11-decoded frames from the GPU (video/dxgl.rs splits NV12
   into R8/RG8 textures; gpu.rs samples them through WGL_NV_DX_interop2; copy-back stays as fallback).
-  Seen working on NIGG10 (NVIDIA) streaming the T480 at 1080p 4:4:4: stats read "drawn from the
-  GPU". Not yet tried on the T480's Intel graphics. Found: NIGG10 streaming the T480 at work drops
+  Seen working on the main PC (NVIDIA) streaming the T480 at 1080p 4:4:4: stats read "drawn from the
+  GPU". Not yet tried on the T480's Intel graphics. Found: the main PC streaming the T480 at work drops
   after about 2 s of direct video; the client allocates a relay and sends stream.cand, but the
   T480's host never answers with its relayed address, so the stream ends after 15 s. r11's Windows
   host logs each relay step; read the T480's host log next. The Windows host has no TURN-over-TLS
   fallback (the client and Linux host only try UDP to the relay too on the host side).
 - 4.2.0-r12/r13: Settings has one General tab (Account, About, Logs). Save logs copies connect.log and
   the hosting log (Windows: service command `host_log`, newest 360 KB; Linux: Secpar lines from the
-  user journal) into "Secpar logs <time> UTC" in Downloads. Owner used it on NIGG10. Next: the same
-  from the T480 after a stream from NIGG10 dies.
+  user journal) into "Secpar logs <time> UTC" in Downloads. Owner used it on the main PC. Next: the same
+  from the T480 after a stream from the main PC dies.
 - T480 host log (owner, 2026-11-27): every relay attempt "turn: allocation failed" from 141.101.90.1:3478;
   the office blocks UDP to the relay. 4.2.0-r14: Windows and Linux hosts fall back to the same relay
   over TLS (turns: entry, port 443); the TLS link moved to secpar-network (feature "tls"), frames reach
   the stream socket through loopback. Checked against Cloudflare over TLS; not yet tried at the office.
 - r14 on the T480 at the office: "trying TLS" then "turn: allocation failed" within a second, no
-  request error, so no answer reached the request through the loopback hand-off (works on NIGG10).
+  request error, so no answer reached the request through the loopback hand-off (works on the main PC).
   4.2.0-r15: the relay's answers go straight to the waiting request (client's way); only relayed
   stream packets use loopback. Logs "TLS connected to", and "N frames came back over TLS" on failure.
 - r15 on the T480: "TLS connected", then 0 frames. A PowerShell probe on the T480 at the office got
@@ -140,7 +140,7 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   so the host's relay setup ran into the shutdown (and the stopped stream dropped the TLS link).
   4.2.0-r16: `Link::searching()` (a candidate inside the punch window, or a relay setup running) keeps
   the Windows and Linux receive loops open. Not yet tried at the office.
-- r16 on the T480, even on the home LAN: same pattern, and NIGG10's own host allocates its relay
+- r16 on the T480, even on the home LAN: same pattern, and the main PC's own host allocates its relay
   every time. Since r8, Intel hosts encode with FFmpeg Quick Sync (never confirmed working). QSV
   keeps each input surface until the next frame is sent, but the frame pool had one surface, so the
   next frame's buffer failed, and `encode(..) else { break }` ended the stream silently (which also
@@ -150,15 +150,15 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
 - r17 on the T480: "FFmpeg: Unknown error occurred (-1313558101)" at connect: QSV refuses a pool of 4.
   4.2.0-r18: pool of 1 again, and the one hardware frame is taken once and sent for every picture
   (Sunshine's way), so QSV's held reference no longer blocks the next frame. Loopback test passed on
-  NIGG10 with ffmpeg-nvenc (same bridge code). Owner rejects Media Foundation as an encoder, even as
-  a fallback. Owner confirmed r18 streams from the T480 (NIGG10 client, LAN).
+  the main PC with ffmpeg-nvenc (same bridge code). Owner rejects Media Foundation as an encoder, even as
+  a fallback. Owner confirmed r18 streams from the T480 (the main PC client, LAN).
 - r18 T480 stream: occasional black flicker; host log shows no encode failures, but the client
   reports 12-29% loss on the LAN (rtt 2-16 ms). Cause of the flicker not found yet.
 - 4.2.0-r19: stream menu on desktop and Android: Mute audio at the top (desktop: under the window
   toggle), Share clipboard only in Settings, Stream stats opens a page with Show stats bar and the
   audio details (the old Audio page). Desktop: closing the window during a stream disconnects it.
-- T480 is on Wi-Fi; NIGG10 and Android both receive about 30 fps from it, with 12-29% loss. NIGG10
-  shows a black flicker, Android does not (so the NIGG10 client's GPU draw path is the suspect).
+- T480 is on Wi-Fi; the main PC and Android both receive about 30 fps from it, with 12-29% loss. The main PC
+  shows a black flicker, Android does not (so the the main PC client's GPU draw path is the suspect).
 - 4.2.0-r20: Windows host and client hold Wi-Fi media streaming mode during a stream (no background
   scans; `secpar_network::wlan`), Android holds a low-latency Wi-Fi lock on the stream screen. Linux
   needs root to change Wi-Fi power save, so nothing there. Not yet measured on the T480.
@@ -183,9 +183,9 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
 - 4.2.0-r23 (item 3, first half): NAT-PMP (`secpar_network::natpmp`, RFC 6886) when no UPnP
   router answers: Windows host maps its agent and stream ports through it (renewed hourly, 2 h
   lifetime), per-stream hosts (Linux, `reach::gather`) map the stream port (4 h, removed at the
-  end). Gateway from GetBestRoute / /proc/net/route. NIGG10's router (192.168.100.1) does not speak
+  end). Gateway from GetBestRoute / /proc/net/route. The main PC's router (192.168.100.1) does not speak
   NAT-PMP, so only the fake-router test covers the mapping. Still to do: time direct vs relay and
-  keep the faster path (item 3b), Direct3D drawing (item 4), NIGG10 black flicker.
+  keep the faster path (item 3b), Direct3D drawing (item 4), the main PC black flicker.
 - T480 log, r23, Android client (Hevc 4:4:4 packed, encoder 1280x1440 QSV): resent 37 packets in
   10 s, media streaming mode on, no bitrate cuts; still 20-40 fps received and drawn, so the T480
   produces too few frames. 4.2.0-r24 logs every 10 s per stream: captured/sent/repeats per second
@@ -197,9 +197,9 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   samples each show the other path 30 % and 20 ms faster (`PathTimes`); after a switch it ignores
   the old path for 2 s and tests again after 10 s. Android has no path tests yet. Not tried live.
 - r24 Pace lines: T480 (UHD 620, QSV Hevc 4:4:4 packed 1280x1440): encode 30 ms avg, so ~30 fps;
-  at notch 1 (960x1080) 18 ms and ~48 fps. Convert <0.5 ms. NIGG10 (NVENC): encode ~6 ms, but
+  at notch 1 (960x1080) 18 ms and ~48 fps. Convert <0.5 ms. The main PC (NVENC): encode ~6 ms, but
   DXGI delivers only 0-35 new frames/s (repeats fill to 60) with 25-37 ms convert/encode spikes:
-  NIGG10 itself is loaded (OpenCode desktop since 2026-11-14, ~30 processes, ~56% CPU; old
+  the main PC itself is loaded (OpenCode desktop since 2026-11-14, ~30 processes, ~56% CPU; old
   esbuild watchers), outside Secpar. 4.2.0-r25: QSV reports whether it opened in low-power
   (VDENC) mode; a host skips a client codec the GPU can only run in its slow mode when a later
   one opens fast (HEVC on pre-Ice-Lake Intel), and logs "(no low-power mode on this GPU)".
@@ -223,16 +223,16 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   - The secpar-network relay test waits on the fake server's log instead of fixed sleeps.
 - Windows client draws with Direct3D 12 (wgpu) from r27; Linux keeps OpenGL. Decoded frames are
   shared from the D3D11 decoder through NT handles and a shared fence, and the last three shown
-  frames are held. Verified on NIGG10 with a release build (2026-11-28): T480 at 1920x1080,
+  frames are held. Verified on the main PC with a release build (2026-11-28): T480 at 1920x1080,
   60 decoded and 60 drawn fps, "drawn from the GPU". `SECPAR_RENDERER=opengl` brings back
-  OpenGL; a PC with no hardware Direct3D 12 adapter uses OpenGL. Whether NIGG10's black flicker
+  OpenGL; a PC with no hardware Direct3D 12 adapter uses OpenGL. Whether the main PC's black flicker
   is gone is for the owner to judge.
 - Friend card thumbnails made a new access request on every reconnect, and owners' apps
-  announced each as "Friend connected" (Bryan's CachyOS PC was flooded). Since 2026-11-28 the
+  announced each as "Friend connected" (a friend's CachyOS PC was flooded). Since 2026-11-28 the
   account service (migration 0014, deployed to OMV) marks requests sent with `preview: true`
   (view only); r27 apps send it for thumbnails and don't announce marked rows. Older apps still
   send unmarked thumbnail requests until updated.
-- Bryan's living-room-pc (CachyOS, KDE): Chromium never loaded http(s) pages while it could reach
+- A friend's CachyOS PC (KDE): Chromium never loaded http(s) pages while it could reach
   the session bus. Likely cause: Chromium waiting on KWallet for its cookie key, behind an unlock
   prompt. Secpar read the keyring once a second per owned computer, and each locked read asks
   KWallet to unlock. Next release, not yet on devices: secrets are read once per run (Windows
@@ -246,13 +246,13 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   An install under /usr updates from that package: it quits, `pkexec pacman -U`, and reopens.
   Not yet installed on a real Arch desktop. Released in r29 with an Arch Linux row on the site;
   the site's downloads come from `cloud/site/generate-downloads.mjs`, which now lists it.
-- Smearing that builds up and clears after a while (owner, 2026-11-28, T480 streaming NIGG10, on
+- Smearing that builds up and clears after a while (owner, 2026-11-28, T480 streaming the main PC, on
   every client): the clients only waited for frames they had seen a packet of. A frame that sent
   nothing (lost whole, or skipped by the shared encoder when a viewer's send queue was full) went
   unnoticed and the next frame decoded against it until a key frame. Next release: desktop and
   Android wait 30 ms for such a frame, then count it lost, hold later frames back and ask for a
   key frame. Unit-tested; not yet seen on devices.
-- Owner to Bryan's Windows host through the relay (r30, 2026-11-28): blocky picture, 6-12 fps.
+- Owner to a friend's Windows host through the relay (r30, 2026-11-28): blocky picture, 6-12 fps.
   Host log: within seconds 2000 kbps (the floor) and two notches down with loss 0 and the client's
   queueing 8-49 ms, at rtt 150-220 ms. The smoothed-RTT rule (min + 30..50%) read the relay's
   swing as congestion. Next release: once a client reports any queueing, congestion is judged by
@@ -264,17 +264,17 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   half second, period fps/2) so losses heal without key frames; key frames stay for a joining
   viewer. Byte 12 bit 1 of the frame header says a frame's encoder refreshes; desktop and
   Android then keep decoding through loss and ask for no key frame (older clients ignore the
-  bit). Direct NVENC: on when NV_ENC_CAPS_SUPPORT_INTRA_REFRESH says so; verified on NIGG10
+  bit). Direct NVENC: on when NV_ENC_CAPS_SUPPORT_INTRA_REFRESH says so; verified on the main PC
   (RTX 2060): a decode started 40 frames in, with no key frame, ends identical to the full
   stream. FFmpeg Quick Sync: vertical refresh band plus recovery point SEI, flagged only once
   those marks appear (an encoder that ignores the setting keeps key frames); not yet run on an
   Intel host. FFmpeg NVENC/AMF and Linux hosts: unchanged.
-- r31 on Bryan's Windows host (owner, 2026-11-29): QSV logged "encoder refreshes gradually", but
+- r31 on a friend's Windows host (owner, 2026-11-29): QSV logged "encoder refreshes gradually", but
   the stream still fell to 2000 kbps and two notches down with loss 0: the client's queueing
   (33-39 ms) includes the host's own encode time (20-30 ms, spikes to 300 ms, packed 4:4:4 at
   1920x1608). Next release: hosts measure their own capture-to-send delay above its recent
   minimum (HostDelay) and take it off the client's queueing before judging congestion.
-- Pulsing still on a LAN (T480 to NIGG10, r31, 2026-11-29). NIGG10's log: packed 4:4:4
+- Pulsing still on a LAN (T480 to the main PC, r31, 2026-11-29). The main PC's log: packed 4:4:4
   (1920x2160) at the T480's 10 Mbps cap, and one Wi-Fi hiccup (queue 187 ms at rtt 7 ms) cost six
   encoder restarts in 76 s (notch down 3, up 3), each a key frame. r33: full colour only when
   `full_colour_fits` (about 0.07 bits per packed pixel: 17 Mbps at 1080p60), at stream start
@@ -282,17 +282,17 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   after 6 s at the floor (was 3), up after 30 s clean (was 4); the Windows client keeps one frame
   in flight in its Direct3D 12 window (was two). Owner skipped publishing r32; its host-delay fix
   ships in r33.
-- r33 on Bryan's host (2026-11-29): 4:2:0 at 1920x804 as intended, but QSV with gradual refresh
+- r33 on the friend's host (2026-11-29): 4:2:0 at 1920x804 as intended, but QSV with gradual refresh
   took 27-29 ms a frame (30-33 fps sent); r30 without refresh did 1920x1608 in 12-18 ms. r34: a
   host whose encoder averages over 60% of the frame interval with refresh on reopens it without
-  refresh for the rest of the stream (Settings.no_refresh, logged); NIGG10's NVENC keeps it.
-- r34 on Bryan's host (2026-11-29): refresh dropped within 2 s, yet QSV still took 22-33 ms a
+  refresh for the rest of the stream (Settings.no_refresh, logged); the main PC's NVENC keeps it.
+- r34 on the friend's host (2026-11-29): refresh dropped within 2 s, yet QSV still took 22-33 ms a
   frame and "captured" stayed at 33-45/s: capture waits for encoding in the same loop, so encode
-  time caps the frame rate (his GPU looked busy; one 10 s window did 63 captured at 15 ms).
-  NIGG10 hosting the T480 at the same time: 60/60 at 3-4 ms. r35: the Windows host steps one size
+  time caps the frame rate (its GPU looked busy; one 10 s window did 63 captured at 15 ms).
+  the main PC hosting the T480 at the same time: 60/60 at 3-4 ms. r35: the Windows host steps one size
   down when encoding averages over 80% of the frame interval for 3 s, and back up after 30 s
   under 40% (logged).
-- r35 on Bryan's host (2026-11-29): stepping down made encoding slower, not faster (36 ms at
+- r35 on the friend's host (2026-11-29): stepping down made encoding slower, not faster (36 ms at
   1920x804, 57-65 ms at 1288x540): the time is waiting behind other GPU work. His Intel iGPU
   drives a 3440x1440 screen and a second display (owner). r36: the server raises its GPU
   scheduling class at start like Sunshine (SeIncreaseBasePriority, D3DKMTSetProcessScheduling-
@@ -304,18 +304,18 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   client writes a "stats" line every 10 s (fps received, Mbps, rtt, frames lost, key frame and
   resend requests). Android: its own logcat. The developer's fetch tool is local (see
   HANDOVER.local.md).
-- First Send logs (2026-11-29): T480 from NIGG10 over the LAN had 0 frames lost, 0 key frame and
+- First Send logs (2026-11-29): T480 from the main PC over the LAN had 0 frames lost, 0 key frame and
   resend requests, yet pulsed: the periodic refresh band (every half second) shows as a soft
   strip passing over a still desktop at 4-5 Mbps. r38: refresh on request. Direct NVENC (H.264)
   keeps refresh enabled with a huge period and starts one sweep via
   forceIntraRefreshWithFrameCnt when a client lost a frame. Clients ask with an IDR packet whose
   body is [1] (empty body = a real key frame, still sent for joins and decoder errors; older hosts
   ignore the body and send a key frame). FFmpeg encoders (QSV, AMF, FFmpeg NVENC) and HEVC no
-  longer refresh at all and recover with key frames. Verified on NIGG10: a decode started mid
+  longer refresh at all and recover with key frames. Verified on the main PC: a decode started mid
   stream heals to the identical picture after the requested sweep.
-- r38 confirmed by the owner (2026-11-29): no pulsing on the LAN (T480 from NIGG10). Send logs from
+- r38 confirmed by the owner (2026-11-29): no pulsing on the LAN (T480 from the main PC). Send logs from
   both: 0 frames lost, 0 key frame and resend requests; NVENC 3-6 ms a frame.
-- NIGG10's machine PATH holds `C:\Program Files\WSL"` (a stray quote): Gradle's unit-test JVM
+- The main PC's machine PATH holds `C:\Program Files\WSL"` (a stray quote): Gradle's unit-test JVM
   fails to start ("Could not find or load main class Files\MPV"). Run the tests with that entry
   removed from the process PATH.
 
@@ -344,7 +344,7 @@ On 2026-11-21 the Cloudflare account ran out of the free plan's 100,000 Worker r
   Apps whose live channel is connected poll only every 10 minutes. Old hosts and an old service
   still work with either side.
 
-## NIGG10 CPU idle window confirmation (2026-12-03)
+## The main PC CPU idle window confirmation (2026-12-03)
 
 The owner confirmed zero idle GPU activity with the staged Windows
 build and reported about 14% GPU activity while hosting 1080p.
@@ -353,7 +353,7 @@ See delivery-status.md for the system GPU sample and installer checks.
 - r39 (2026-12-03): owner confirms the in-app updater reopened Secpar after updating, and latency
   stays low on the desktop (a game not yet tested).
 - 4.2.0-r47 (2026-12-04): Win, Alt+Tab, Ctrl+Esc and Win+letter reach the host from Windows clients
-  again. Cause, measured on NIGG10 and in the T480's log: while the window in front is registered
+  again. Cause, measured on the main PC and in the T480's log: while the window in front is registered
   for raw keyboard input (winit registers Secpar's), Windows calls no low-level keyboard hook at all,
   Secpar's or any other program's, so the hook saw 0 events during streams. The hook now lifts the
   window's raw keyboard registration while it is up and restores it after. Test:
@@ -375,40 +375,40 @@ See delivery-status.md for the system GPU sample and installer checks.
   internal" in a loop). The host now makes a new bus when that happens; test viiper_bus_recovers.
 - 4.2.0-r50 (2026-12-05): Android went back to the computers list when the host ended a stream
   after its control connection dropped (the goodbye arrives before the phone notices the drop); it
-  now asks for the stream again. Checked live: NIGG10's service restarted for the update while the
+  now asks for the stream again. Checked live: The main PC's service restarted for the update while the
   S23 streamed, and the stream came back on its own after 8 s. The Windows host turned gradual
   refresh off after the first frames of a new encoder ran 11-14 ms on NVENC, so every loss became a
   key frame (the pulsing); it now judges only a busy stream against the whole frame time. Samsung
   phones get the Meta key through SemWindowManager.requestMetaKeyEvent (as Moonlight does); the
-  window manager lists Secpar as META_KEY while streaming. Measured with testufo on NIGG10: 60
+  window manager lists Secpar as META_KEY while streaming. Measured with testufo on the main PC: 60
   captured and sent a second for two viewers, encode up to 14 ms, the S23 presenting 59.5-59.9 fps.
 - 4.2.0-r51 (2026-12-05): Linux hosting settings offer Set up controllers when /dev/uinput or
   /dev/uhid can't be written; it installs the package's udev rule and module list through pkexec.
   The X250 got the rule by hand first and uhid_pads_bind passed there as the normal user. The button
   itself is untested on a real system: the X250's uhid is held by Bluetooth, so it couldn't be
   returned to the unset state.
-- 2026-12-05: the owner confirmed the Windows key reaches the host from the T480 and NIGG10 (r51).
+- 2026-12-05: the owner confirmed the Windows key reaches the host from the T480 and the main PC (r51).
 - 4.2.0-r52 (2026-12-05): a device or friend counts as connected only after its first message
   other than previews, network, controller kind or clipboard subscription (test
-  previews_and_settings_never_count_as_connected); checked on NIGG10 with the S23 on its list, then
+  previews_and_settings_never_count_as_connected); checked on the main PC with the S23 on its list, then
   streaming, then back. The desktop computer list waits up to 10 s for the saved sign-in.
 - 4.2.0-r53 (2026-12-05): desktop Computers has Requests at the top (connection and friend
   requests, Allow/Deny) and three folded lines at the bottom: Connected to this computer, Friends
   and Paired devices. The Friends tab is gone on desktop; Android keeps its own. One row per
-  connected person: the X250 hosting NIGG10 and the S23 showed "modnite  NIGG10, SM-S911B" with one
+  connected person: the X250 hosting the main PC and the S23 showed "modnite  the main PC, SM-S911B" with one
   Disconnect. Answered requests close their notification (Windows toast by tag, Linux by id).
 - 4.2.0-r54 (2026-12-05, Windows and Linux; Android stays r53): a toast's Allow/Deny never
   registered because answer mode skipped the rustls provider and aborted (0xC0000409) on its first
   request. A signed deny link for a made-up id now exits 0 after the account call. The Windows tray
   icon has a fixed id from the install path and removes a dead process's icon on start; after
-  taskkill /F and a restart NIGG10 showed one icon. Not yet seen: a real request answered from a
+  taskkill /F and a restart the main PC showed one icon. Not yet seen: a real request answered from a
   toast, and a toast closing when the request is answered in the window.
 - 4.2.0-r55 (2026-12-05, Windows and Linux): 12 px between the scrolling computer list and the
   Computers footer, so cut-off cards no longer run into the footer's edge (owner's report). Seen
   with the footer closed; the open-and-scrolled case is not yet checked on screen.
 - 4.2.0-r56 (2026-12-05, all): the desktop "…" menu on owned Windows/Linux computers has Lock,
   Sleep, Sign out, Restart and Shut down (all but Lock confirm first). Lock and Sleep were seen
-  working on the X250 from NIGG10. Stream shortcuts in client settings are listed one per row.
+  working on the X250 from the main PC. Stream shortcuts in client settings are listed one per row.
   Android's card menu sits on the name row.
 - 4.2.0-r57 (2026-12-05, all): Linux hosts report their network card MACs, Android refreshes
   saved MACs on connect, and the offline X250 card offered Wake. Linux Hosting settings gained
@@ -434,11 +434,11 @@ See delivery-status.md for the system GPU sample and installer checks.
   Android's trackpad moves its pointer at once and sends positions while the PC shows its
   pointer (relative moves stay for games that hide it), so the pointer no longer trails a round trip.
 - 4.2.0-r62 (2026-12-05, Windows; Linux and Android stay r61): Quick Sync without a low-power
-  mode (Bryan's PC: 20-28 ms a frame at 1920x804, about 35-50 fps) keeps two frames in flight so
+  mode (a friend's PC: 20-28 ms a frame at 1920x804, about 35-50 fps) keeps two frames in flight so
   the GPU starts the next while it finishes the last, for one frame more delay (owner's choice).
   A still screen pushes the held picture out at the next slot. Other encoders are unchanged.
 - 4.2.0-r63 (2026-12-10, Windows; Linux and Android stay r61): stream pulsing on a clean 6 GHz
-  Wi-Fi link (T480 to NIGG10). NIGG10's host log showed the client's loss figure swinging
+  Wi-Fi link (T480 to the main PC). The main PC's host log showed the client's loss figure swinging
   0-500‰ at 2-10 ms RTT and no queue, and the rate cut by a quarter (FEC to 50%) every few
   seconds: a still screen sends a few packets per 100 ms report, so one lost packet read as
   10-50% loss. Clients now send each report's packet count and the host judges loss over a
@@ -452,7 +452,7 @@ See delivery-status.md for the system GPU sample and installer checks.
   NACKs per frame, and the decode queue is given up for a key frame at 8 frames, not 3 (a repaired
   frame releases the ones behind it at once).
 - 4.2.0-r64 (2026-12-10, Windows; Linux and Android stay r61): video inside a window (a camera
-  feed on NIGG10 watched from the T480 on 6 GHz Wi-Fi) broke into blocky smears now and then
+  feed on the main PC watched from the T480 on 6 GHz Wi-Fi) broke into blocky smears now and then
   while the rest of the desktop stayed clean. The link lost 2-4% of packets at 8-20 Mbps and a few
   frames every 10 s for good. On a refreshing stream the client kept decoding after a lost frame,
   so moving areas stayed broken until the host's refresh sweep (30 frames, half a second) passed.
@@ -479,7 +479,7 @@ See delivery-status.md for the system GPU sample and installer checks.
   frames, and allows 4 resend asks per frame instead of 2. Linux is rebuilt from the same tree, so
   its client has the r63-r66 receiver changes too. The Android report test now checks the
   packet-count field added in r63.
-- 4.2.0-r67 (2026-12-10, Windows): NIGG10 is also the build PC. While builds ran on all cores the
+- 4.2.0-r67 (2026-12-10, Windows): The main PC is also the build PC. While builds ran on all cores the
   host's conversion stalled for up to 430 ms and the T480 saw resends jump to about 15%, which was
   most of the day's Wi-Fi hiccups. The host's packet sender and control thread (NACKs, reports,
   key requests) now get the video thread's MMCSS "Games" scheduling and the 1 ms timer.
@@ -489,6 +489,6 @@ See delivery-status.md for the system GPU sample and installer checks.
   ends it at once. Android already resumed by itself (its control connection reconnects with backoff).
 - 4.2.0-r69 (2026-12-10, every platform: Windows, Linux, Android, macOS Intel and Apple Silicon), the
   "Dankest release": the option H look on desktop and Android, the host process at high CPU priority
-  (two software-rendered emulators had starved NIGG10's capture for up to 425 ms), automatic reconnect
+  (two software-rendered emulators had starved the main PC's capture for up to 425 ms), automatic reconnect
   after a host restart, and every Wi-Fi hiccup fix since r63. The Mac client is built from main by
   .github/workflows/macos.yml (bundle version 69); hosting on a Mac is still PR 4. Next is 4.2.1.

@@ -256,10 +256,10 @@ describe("friend and guest boundaries", () => {
   });
   it("keeps logs a signed-in app sends, unread, and refuses junk", async () => {
     const log = "1795951000 stream: per second 60 captured\n".repeat(5000);
-    const sent = await call("/v1/diagnostics", "alice", "POST", { device: "NIGG10", platform: "windows", version: "4.2.0-r37", files: { "host.log": log, "connect.log": "x" } });
+    const sent = await call("/v1/diagnostics", "alice", "POST", { device: "DESKTOP-1", platform: "windows", version: "4.2.0-r37", files: { "host.log": log, "connect.log": "x" } });
     expect(sent.status).toBe(201);
     const row = db.db.prepare("SELECT account,device,read,files FROM diagnostics").get() as { account: string; device: string; read: number; files: string };
-    expect([row.account, row.device, row.read]).toEqual(["alice", "NIGG10", 0]);
+    expect([row.account, row.device, row.read]).toEqual(["alice", "DESKTOP-1", 0]);
     expect(JSON.parse(row.files)["host.log"]).toBe(log);
     expect((await call("/v1/diagnostics", "alice", "POST", { device: "x", platform: "windows", version: "1", files: { "../evil": "x" } })).status).toBe(400);
     expect((await call("/v1/diagnostics", "alice", "POST", { device: "x", platform: "windows", version: "1", files: { "a.log": "x".repeat(2_100_000) } })).status).toBe(413);
