@@ -5,7 +5,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -151,6 +150,8 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Row(Modifier.widthIn(max = maxWidth).height(MenuTokens.BUTTON.dp).clip(RoundedCornerShape(50))
             .background(if (open) MenuColors.stripFill else MenuColors.buttonFill)
+            // The same thin outline as the desktop bar and button (35,44,57; the button's at 60 %).
+            .border(1.dp, if (open) Color(0xFF232C39) else Color(0x99313B49), RoundedCornerShape(50))
             .animateContentSize(androidx.compose.animation.core.tween(200)),
             verticalAlignment = Alignment.CenterVertically) {
             if (showLogo) Box(Modifier.size(MenuTokens.BUTTON.dp).focusRequester(logoFocus).clip(RoundedCornerShape(50))
@@ -271,6 +272,12 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, modifier: Modifier
                 } }
                 MenuPage.STATS -> {
                     StreamMenuRow(R.drawable.lucide_chart_no_axes_column_increasing, StreamMenuModel.SHOW_STATS_BAR, checked = state.showPerf) { state.showPerf = !state.showPerf }
+                    if (state.perfDetails.isNotEmpty()) {
+                        Text(StreamMenuModel.VIDEO_HEADING, color = MenuColors.muted, fontSize = 12.sp,
+                            modifier = Modifier.fillMaxWidth().padding(start = MenuTokens.ICON_X.dp, end = MenuTokens.ICON_X.dp, top = 6.dp))
+                        Text(state.perfDetails.replace("   ·   ", "\n"), color = MenuColors.text, fontSize = 12.sp,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = MenuTokens.ICON_X.dp, vertical = 8.dp))
+                    }
                     Text(StreamMenuModel.AUDIO_HEADING, color = MenuColors.muted, fontSize = 12.sp,
                         modifier = Modifier.fillMaxWidth().padding(start = MenuTokens.ICON_X.dp, end = MenuTokens.ICON_X.dp, top = 6.dp))
                     val body = StreamMenuModel.audioBody(state.audioOn, audioDetails)

@@ -29,7 +29,8 @@ class LayoutReviewActivity : ComponentActivity() {
                             connected = true; canPip = true; pcName = "Studio computer"
                             // "stats": a live stream's numbers and ping bars, to check the open bar fits a phone.
                             if (intent.getBooleanExtra("stats", false)) {
-                                perfText = "1920 × 1080   ·   60 fps   ·   Direct   ·   18.4 Mbps   ·   59.8 received fps"
+                                perfText = "1080p60 · 18 Mb/s · Direct"
+                                perfDetails = "1920 × 1080   ·   60 fps   ·   Direct   ·   18.4 Mbps   ·   59.8 received fps"
                                 rttHistory = listOf(9, 11, 8, 12, 10, 9, 14, 11, 9, 8, 10, 12, 9, 11, 10, 9)
                             }
                         },object : com.pcremote.stream.ToolbarActions {

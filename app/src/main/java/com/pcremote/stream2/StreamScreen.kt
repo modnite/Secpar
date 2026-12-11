@@ -189,11 +189,15 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     // Each stats sample adds its round trip to the ping bars; the strip shows the ping there, not in its text.
     LaunchedEffect(stats) { if (stats.rttMs > 0) toolbar.rttHistory = (toolbar.rttHistory + stats.rttMs).takeLast(PING_HISTORY) }
     LaunchedEffect(pipe) { toolbar.rttHistory = emptyList() }
-    toolbar.perfText = streaming?.let {
+    // The bar shows the short form, as the desktop does; the full line is on the Stream stats page
+    // (the desktop's tooltip on the same numbers).
+    val strip = streaming?.let {
         val (decoded, drawn) = pipe?.frameRates() ?: (-1f to -1f)
-        stripText(StripStats(it.w, it.h, it.fps, route, 0, stats.kbps, stats.fps, pipe?.decoderName.orEmpty(),
-            decoded, drawn, pipe?.fullColour == true))
-    }.orEmpty()
+        StripStats(it.w, it.h, it.fps, route, 0, stats.kbps, stats.fps, pipe?.decoderName.orEmpty(),
+            decoded, drawn, pipe?.fullColour == true)
+    }
+    toolbar.perfText = strip?.let(::compactText).orEmpty()
+    toolbar.perfDetails = strip?.let(::stripText).orEmpty()
 
     // latest controller: a retry builds a new one, and handlers created earlier must reach it
     val currentController by rememberUpdatedState(controller)

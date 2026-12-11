@@ -10,6 +10,13 @@ fun sizeLabel(w: Int, h: Int) = if (w == 0) "Host native" else "$w × $h"
 
 const val RESIZE_UNSUPPORTED = "This computer's Secpar can't resize a live stream yet. Update it there, then pick the resolution again."
 
+/** The stream bar's short line, as on the desktop: "720p60 · 18 Mb/s · Direct". */
+fun compactText(s: StripStats): String {
+    val parts = mutableListOf("${s.h}p${s.fps}", String.format(Locale.ROOT, "%.0f Mb/s", s.kbps / 1000f))
+    if (s.status.isNotEmpty()) parts += s.status
+    return parts.joinToString(" · ")
+}
+
 /** What the top strip shows when stats are on; parts without a value are left out. */
 data class StripStats(
     val w: Int, val h: Int, val fps: Int, val status: String,
