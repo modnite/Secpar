@@ -42,7 +42,11 @@ export default {
 
     const isBlog = url.pathname === '/blog' || url.pathname.startsWith('/blog/');
     const isEditor = url.pathname.startsWith('/blog/admin/') && !url.pathname.startsWith('/blog/admin/comments') && !url.pathname.startsWith('/blog/admin/api/');
-    const original = isBlog ? await blog(request, env, url) : await env.ASSETS.fetch(request);
+    let original = isBlog ? await blog(request, env, url) : await env.ASSETS.fetch(request);
+    if (!isBlog && original.status === 404 && (request.method === 'GET' || request.method === 'HEAD')) {
+      const missing = await env.ASSETS.fetch(new Request(new URL('/404', url)));
+      original = new Response(request.method === 'HEAD' ? null : missing.body, { status: 404, headers: { 'content-type': 'text/html; charset=utf-8' } });
+    }
     if (original.headers.has('content-security-policy')) return original;
     const response = new Response(original.body, original);
     response.headers.set('X-Content-Type-Options', 'nosniff');

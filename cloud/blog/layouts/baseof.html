@@ -1,8 +1,14 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{ if .IsHome }}{{ site.Title }}{{ else }}{{ .Title }} | {{ site.Title }}{{ end }}</title>
-<meta name="description" content="{{ if .IsHome }}News and release notes from Secpar.{{ else }}{{ partial "summary.html" . | strings.TrimSpace }}{{ end }}">
-<link rel="canonical" href="{{ .Permalink }}">
+{{ $desc := cond .IsHome "News and release notes from Secpar." (partial "summary.html" . | strings.TrimSpace) }}{{ if eq .Kind "404" }}{{ $desc = "This page does not exist." }}{{ end }}
+<meta name="description" content="{{ $desc }}">
+{{ if eq .Kind "404" }}<meta name="robots" content="noindex">{{ else }}<link rel="canonical" href="{{ .Permalink }}">
+<meta property="og:type" content="{{ if .IsPage }}article{{ else }}website{{ end }}"><meta property="og:site_name" content="Secpar"><meta property="og:url" content="{{ .Permalink }}">
+<meta property="og:title" content="{{ if .IsHome }}{{ site.Title }}{{ else }}{{ .Title }}{{ end }}"><meta property="og:description" content="{{ $desc }}">
+<meta property="og:image" content="https://secpar.win/assets/og-image.png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta name="twitter:card" content="summary_large_image">
+{{ if .IsPage }}<meta property="article:published_time" content="{{ .Date.Format "2006-01-02T15:04:05Z07:00" }}">
+<script type="application/ld+json">{{ dict "@context" "https://schema.org" "@type" "BlogPosting" "headline" .Title "description" $desc "datePublished" (.Date.Format "2006-01-02T15:04:05Z07:00") "dateModified" (.Lastmod.Format "2006-01-02T15:04:05Z07:00") "url" .Permalink "image" "https://secpar.win/assets/og-image.png" "mainEntityOfPage" .Permalink "author" (dict "@type" "Organization" "name" "Secpar" "url" "https://secpar.win/") "publisher" (dict "@type" "Organization" "name" "Secpar" "url" "https://secpar.win/" "logo" (dict "@type" "ImageObject" "url" "https://secpar.win/assets/og-image.png")) | jsonify | safeJS }}</script>{{ end }}{{ end }}
 {{ with site.Home.OutputFormats.Get "rss" }}<link rel="alternate" type="application/rss+xml" title="{{ site.Title }}" href="{{ .Permalink }}">{{ end }}
 <link rel="icon" href="/assets/secpar-icon.svg" type="image/svg+xml"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/assets/blog.css">
 </head>

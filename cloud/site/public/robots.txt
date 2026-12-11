@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Disallow: /blog/admin/
+
+Sitemap: https://secpar.win/sitemap.xml
