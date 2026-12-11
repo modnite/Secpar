@@ -190,13 +190,17 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                         com.pcremote.ui.components.PingBars(pings, Modifier.width(62.dp).height(16.dp))
                         Spacer(Modifier.width(6.dp))
                     }
-                    Text("${pings.last()} ms", style = com.pcremote.ui.theme.displayStyle(14), color = mint, maxLines = 1)
+                    // Fixed slots with tabular digits (owner, 2026-12-11): a changing ping or bitrate
+                    // never resizes the bar, as on the desktop.
+                    Text("${pings.last()} ms", style = com.pcremote.ui.theme.displayStyle(14).copy(fontFeatureSettings = "tnum"),
+                        color = mint, maxLines = 1, modifier = Modifier.width(52.dp))
                     if (numbers) Spacer(Modifier.width(8.dp))
                 }
                 // On a phone (411 dp) the numbers do not fit beside the name, bars and ms (the desktop bar is never
                 // that narrow); they show from 480 dp, and the full line is always on the Stream stats page.
                 if (numbers) Text(text, color = if (pings.isNotEmpty()) MenuColors.muted else MenuColors.text, fontSize = 12.sp, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    overflow = TextOverflow.Ellipsis, style = androidx.compose.material3.LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                    modifier = Modifier.weight(1f, fill = false).then(if (state.resizeNotice) Modifier else Modifier.width(170.dp)))
                 if (!state.resizeNotice) Box(Modifier.size(34.dp).clip(RoundedCornerShape(50))
                     .semantics { contentDescription = "Send logs" }
                     .clickable(enabled = !sending) {

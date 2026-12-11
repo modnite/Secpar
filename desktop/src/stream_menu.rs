@@ -170,9 +170,14 @@ impl App {
                             // windows). Parts give way in the Android bar's order: the numbers below
                             // 480 points, then the ping bars below 360, and the computer's name shrinks
                             // to its chevron. The ms, Send logs, fullscreen and Disconnect always stay.
-                            let layout=BarLayout::fit(width-24.,!self.menu_button_hidden,ping.is_some(),waiting.is_none(),
+                            // Fixed slots (owner, 2026-12-11): the ms and the numbers get the room of their
+                            // widest values, so a changing ping or bitrate never resizes the bar. The ms
+                            // slot is held from the start, before the first round trip arrives.
+                            let ms_slot=ui.painter().layout_no_wrap("888 ms".into(),design::display(15.),design::ACCENT).size().x;
+                            let numbers_slot=ui.painter().layout_no_wrap("2160p120 · 888 Mb/s · Direct".into(),FontId::proportional(12.5),MUTED).size().x;
+                            let layout=BarLayout::fit(width-24.,!self.menu_button_hidden,waiting.is_none(),waiting.is_none(),
                                 ui.painter().layout_no_wrap(name.clone(),design::display(14.),TEXT).size().x,
-                                ping.map_or(0.,|ms|ui.painter().layout_no_wrap(format!("{ms} ms"),design::display(15.),design::ACCENT).size().x),
+                                ms_slot,
                                 ui.painter().layout_no_wrap("Disconnect".into(),design::display(13.),RED).size().x);
                             if !self.menu_button_hidden {
                                 // The logo the bar grew from: it folds the bar back into the button.
@@ -197,17 +202,23 @@ impl App {
                                 if hit.clicked() {clicks.0=true;}
                                 menu_at=egui::pos2(rect.left(),rect.bottom()+16.);
                             }
-                            if let Some(ms)=ping {
+                            if waiting.is_none() {
                                 if layout.bars {
                                     let samples:Vec<Option<u16>>=self.rtt_history.iter().copied().collect();
                                     let (bars,_)=ui.allocate_exact_size(Vec2::new(BARS_W,20.),Sense::hover());
                                     design::ping_bars(ui.painter(),bars,&samples,crate::previews::PING_HISTORY);
                                 }
-                                ui.label(egui::RichText::new(format!("{ms} ms")).font(design::display(15.)).color(design::ACCENT)).on_hover_text(full.clone());
+                                let (slot,hit)=ui.allocate_exact_size(Vec2::new(ms_slot,32.),Sense::hover());
+                                hit.on_hover_text(full.clone());
+                                let (text,colour)=match ping {Some(ms)=>(format!("{ms} ms"),design::ACCENT),None=>("– ms".into(),MUTED)};
+                                let galley=ui.painter().layout_no_wrap(text,design::display(15.),colour);
+                                ui.painter().galley(egui::pos2(slot.left(),slot.center().y-galley.size().y/2.),galley,colour);
                             }
                             if layout.numbers>0. {
                                 let galley=ui.painter().layout_no_wrap(short.clone(),FontId::proportional(12.5),MUTED);
-                                ui.allocate_ui_with_layout(Vec2::new(galley.size().x.min(layout.numbers),32.),egui::Layout::left_to_right(egui::Align::Center),|ui|{
+                                let slot=if waiting.is_none() {numbers_slot} else {galley.size().x};
+                                ui.allocate_ui_with_layout(Vec2::new(slot.min(layout.numbers),32.),egui::Layout::left_to_right(egui::Align::Center),|ui|{
+                                    ui.set_min_width(slot.min(layout.numbers));
                                     ui.add(egui::Label::new(egui::RichText::new(short.clone()).size(12.5).color(if waiting.is_some(){TEXT}else{MUTED})).truncate())
                                         .on_hover_text(full.clone());
                                 });
