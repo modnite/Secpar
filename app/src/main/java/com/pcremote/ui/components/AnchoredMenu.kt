@@ -52,7 +52,8 @@ fun AnchoredMenu(label: String, items: List<MenuItem>, modifier: Modifier = Modi
     /** Lets the row around it open the menu too, from a right click. */
     state: MutableState<Boolean>? = null) {
     val c = LocalMidnight.current
-    var open by state ?: remember { mutableStateOf(false) }
+    val openState = state ?: remember { mutableStateOf(false) }
+    var open by openState
     Box(modifier) {
         IconButton({ open = true }, Modifier.size(48.dp).focusRing(androidx.compose.foundation.shape.CircleShape)) {
             Icon(painterResource(R.drawable.lucide_ellipsis), label, tint = c.textDim, modifier = Modifier.size(20.dp))
