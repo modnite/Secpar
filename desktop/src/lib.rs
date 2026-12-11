@@ -1831,10 +1831,11 @@ impl App {
                             design::to_window_edge(ui, |ui| design::scroll(ui, settings_scroll.clone(), |ui| {
                                 ui.set_width(ui.available_width());
                                 match sections[section].1 {
-                                    "Client" => { if this.client.ui(ui) { this.options=this.client.options(); this.client.save(); } }
-                                    "Host" => this.hosting.inline_ui(ui, ctx, &mut this.account),
+                                    "Client" => { design::section_title(ui, "Client", "Applies when you connect from this PC"); if this.client.ui(ui) { this.options=this.client.options(); this.client.save(); } }
+                                    "Host" => { design::section_title(ui, "Host", "Sharing this PC with you and friends"); this.hosting.inline_ui(ui, ctx, &mut this.account) }
                                     // Account, About and Logs on one page (owner's choice, 2026-12-10).
                                     _ => {
+                                        design::section_title(ui, "General", "Account, updates and logs");
                                         this.account.account_ui(ui);
                                         ui.add_space(8.);
                                         this.updates.about_ui(ui);

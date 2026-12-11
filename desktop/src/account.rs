@@ -657,22 +657,33 @@ impl Panel {
     pub fn account_ui(&mut self, ui: &mut eframe::egui::Ui) {
         use crate::design;
         use eframe::egui;
-        design::group(ui, "Account", |ui| {
-            match self.user.clone() {
-                Some(user) => {
-                    design::row(ui, "Signed in as", |ui| { ui.label(egui::RichText::new(format!("@{}", user.handle)).color(design::MUTED)); });
+        match self.user.clone() {
+            Some(user) => {
+                // Who you are on one card, as in the mock: avatar, name, what the account holds, Sign out.
+                design::surface().inner_margin(egui::Margin { left: 16, right: 16, top: 14, bottom: 10 }).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        design::avatar(ui, &user.handle, 44., egui::Sense::hover());
+                        ui.add_space(4.);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.;
+                            ui.label(egui::RichText::new(format!("@{}", user.handle)).font(design::display(20.)));
+                            let friends = self.friends.iter().filter(|f| f.state == "accepted").count();
+                            let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+                            ui.label(egui::RichText::new(format!("Signed in · {} · {}", plural(self.computers.len(), "computer", "computers"), plural(friends, "friend", "friends"))).size(12.).color(design::MUTED));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled(!self.busy, design::pill("Sign out", false).min_size(egui::vec2(96., design::CONTROL))).clicked() { self.send(Command::SignOut); }
+                        });
+                    });
+                    ui.add_space(6.);
                     let mut visible = user.visible;
                     let changed = ui.add_enabled_ui(!self.busy, |ui| design::switch_row(ui, &mut visible, "Show me in search")).inner;
                     if changed { self.send(Command::SetVisible(visible)); }
-                    design::row(ui, "This device", |ui| {
-                        if ui.add_enabled(!self.busy, egui::Button::new("Sign out").min_size(egui::vec2(96., design::CONTROL))).clicked() {
-                            self.send(Command::SignOut);
-                        }
-                    });
-                }
-                None => { ui.label(egui::RichText::new("Not signed in. Sign in on Computers.").color(design::MUTED)); ui.add_space(6.); }
+                });
             }
-        });
+            None => design::group(ui, "Account", |ui| { ui.label(egui::RichText::new("Not signed in. Sign in on Computers.").color(design::MUTED)); ui.add_space(6.); }),
+        }
     }
     pub fn refresh(&mut self) { if self.user.is_some() { self.send(Command::Refresh); } }
     pub fn sign_out(&mut self) { self.send(Command::SignOut); }

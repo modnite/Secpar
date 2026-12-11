@@ -42,9 +42,9 @@ pub fn configure(ctx: &egui::Context) {
     style.visuals.selection.stroke = Stroke::new(1_f32, ACCENT);
     style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, LINE);
     style.visuals.widgets.noninteractive.fg_stroke.color = TEXT;
-    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(26, 33, 44);
+    style.visuals.widgets.inactive.weak_bg_fill = RAISED;
     style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(26, 33, 44);
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(55, 66, 82));
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(42, 51, 64));
     style.visuals.widgets.inactive.fg_stroke.color = TEXT;
     style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(36, 46, 60);
     style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 46, 60);
@@ -243,6 +243,27 @@ pub fn group<R>(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui:
             contents(ui)
         })
         .inner
+}
+
+/// A settings section's title as in the mocks: the name large in the display face, a muted line after it.
+pub fn section_title(ui: &mut egui::Ui, title: &str, line: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.;
+        ui.label(RichText::new(title).font(display(30.)).color(TEXT));
+        ui.add(egui::Label::new(RichText::new(line).size(13.).color(MUTED)).truncate());
+    });
+    ui.add_space(6.);
+}
+
+/// A dropdown as wide as its text needs, as in the mocks, never wider than the row allows.
+pub fn fit(ui: &egui::Ui, width: f32, text: &str) -> f32 {
+    let text_w = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(14.), TEXT)).size().x;
+    (text_w + 44.).clamp(110., width)
+}
+
+/// The dropdown's chevron, the Lucide one, instead of egui's filled triangle.
+pub fn chevron(ui: &egui::Ui, rect: egui::Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
+    crate::icons::paint(ui, crate::icons::Icon::ChevronDown, egui::Rect::from_center_size(rect.center(), egui::vec2(14., 14.)), visuals.fg_stroke.color);
 }
 
 /// How wide the value of a settings row is: about half the row, within limits.

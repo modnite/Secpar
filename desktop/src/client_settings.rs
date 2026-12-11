@@ -88,7 +88,7 @@ impl Settings {
             if let Some(i)=design::steps_row(ui,"Bitrate",&labels,near) {self.kbps=RATES_KBPS[i];}
             let hardware=video::hardware_available();
             design::row(ui,"Decoder",|ui| {
-                egui::ComboBox::from_id_salt("client-decoder").width(width).selected_text(self.decoder.label()).show_ui(ui,|ui| {
+                egui::ComboBox::from_id_salt("client-decoder").icon(design::chevron).width(design::fit(ui,width,&(self.decoder.label()).to_string())).selected_text(self.decoder.label()).show_ui(ui,|ui| {
                     ui.selectable_value(&mut self.decoder,video::Preference::Automatic,video::Preference::Automatic.label());
                     if hardware!=Some(false) {ui.selectable_value(&mut self.decoder,video::Preference::HARDWARE,video::Preference::HARDWARE.label());}
                     ui.selectable_value(&mut self.decoder,video::Preference::Software,video::Preference::Software.label());
@@ -110,7 +110,7 @@ impl Settings {
             design::switch_row(ui,&mut self.system_keys,"Send system shortcuts");
             let width=design::value_width(ui);
             design::row(ui,"Release keys",|ui| {
-                egui::ComboBox::from_id_salt("client-escape").width(width).selected_text(self.escape.label()).show_ui(ui,|ui| {
+                egui::ComboBox::from_id_salt("client-escape").icon(design::chevron).width(design::fit(ui,width,&(self.escape.label()).to_string())).selected_text(self.escape.label()).show_ui(ui,|ui| {
                     for keys in keys::EscapeKeys::ALL {ui.selectable_value(&mut self.escape,keys,keys.label());}
                 });
             });
@@ -132,7 +132,7 @@ impl Settings {
         design::group(ui,"Controllers",|ui| {
             let width=design::value_width(ui);
             design::row(ui,"Appears as",|ui| {
-                egui::ComboBox::from_id_salt("client-controller").width(width).selected_text(controller_label(&self.controller)).show_ui(ui,|ui| {
+                egui::ComboBox::from_id_salt("client-controller").icon(design::chevron).width(design::fit(ui,width,&(controller_label(&self.controller)).to_string())).selected_text(controller_label(&self.controller)).show_ui(ui,|ui| {
                     for (kind,label) in CONTROLLERS {
                         if ui.selectable_label(self.controller==kind,label).clicked(){self.controller=kind.into();}
                     }
