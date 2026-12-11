@@ -3,6 +3,7 @@
 use crate::keys::{Escape, EscapeKeys, Filter};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 use wayland_client::{backend::{Backend,ObjectId}, protocol::{wl_registry,wl_seat,wl_keyboard,wl_surface},
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
@@ -21,9 +22,33 @@ struct State {
     inhibitor_id:Option<ObjectId>,
     down:BTreeSet<u16>, filter:Option<Filter>, escape:EscapeKeys,
     out:Vec<Output>,
+    repeat:Repeat,
 }
+/// Wayland never sends repeat events: each client repeats held keys itself, at the rate the
+/// compositor gives in repeat_info. Without this a held arrow or Backspace reached a Windows host
+/// (which does not repeat injected keys) exactly once.
+struct Repeat { rate:u32, delay:Duration, key:Option<(u16,Instant)> }
+impl Default for Repeat {
+    // Used until the compositor sends repeat_info: the usual 25 per second after 600 ms.
+    fn default()->Self {Self{rate:25,delay:Duration::from_millis(600),key:None}}
+}
+impl Repeat {
+    fn interval(&self)->Duration {Duration::from_micros(1_000_000/u64::from(self.rate.max(1)))}
+    /// The repeats due by `now`, at most a few per frame so a stalled frame cannot flood the host.
+    fn due(&mut self,now:Instant)->Option<(u16,u32)> {
+        let (vk,mut next)=self.key?;
+        let mut count=0;
+        while now>=next && count<4 {count+=1;next+=self.interval();}
+        if now>=next {next=now+self.interval();}
+        self.key=Some((vk,next));
+        (count>0).then_some((vk,count))
+    }
+}
+/// Keys that xkb never repeats.
+fn repeats(vk:u16)->bool {!matches!(vk,0x10..=0x12|0x14|0x5B|0x5C|0x90|0x91|0xA0..=0xA5)}
 impl State {
     fn release(&mut self) {
+        self.repeat.key=None;
         if let Some(filter)=&mut self.filter {self.out.extend(filter.release_all().into_iter().map(|(vk,down)|Output::Key(vk,down)));}
         self.filter=None;
     }
@@ -55,6 +80,15 @@ impl Keyboard {
         // winit reads the shared display. Dispatch only objects on our own event queue.
         if self.queue.dispatch_pending(&mut self.state).is_err() {self.state.active=false;self.state.release();}
         if self.state.escape!=escape {self.state.release();self.state.escape=escape;}
+        if wanted && self.state.active && self.state.focused {
+            if let (Some((vk,count)),Some(filter))=(self.state.repeat.due(Instant::now()),&mut self.state.filter) {
+                for _ in 0..count {
+                    let verdict=filter.key(vk,true);
+                    if verdict.send.is_empty() {self.state.repeat.key=None;break;}
+                    self.state.out.extend(verdict.send.into_iter().map(|(vk,down)|Output::Key(vk,down)));
+                }
+            }
+        }
         #[cfg(feature="ui-review")]
         if self.state.wanted!=wanted && std::env::var_os("SECPAR_REVIEW_KEYS").is_some() {
             eprintln!("review_wayland wanted={wanted} seat={} manager={} focused={}",self.state.seat.is_some(),self.state.manager.is_some(),self.state.focused);
@@ -118,12 +152,22 @@ impl Dispatch<wl_keyboard::WlKeyboard,()> for State {
                 let Some(vk)=secpar_host_linux::input::virtual_key(key) else {return};
                 let down=key_state==wl_keyboard::KeyState::Pressed;
                 if down {state.down.insert(vk);}else{state.down.remove(&vk);}
+                // Only the last key pressed repeats, as in every Wayland and X11 client.
+                if down || state.repeat.key.is_some_and(|(held,_)|held==vk) {state.repeat.key=None;}
                 if state.wanted && state.active && state.focused {
                     let filter=state.filter.get_or_insert_with(||Filter::new(state.escape,true,[]));
                     let verdict=filter.key(vk,down);
+                    if down && state.repeat.rate>0 && repeats(vk) && verdict.send.contains(&(vk,true)) {
+                        state.repeat.key=Some((vk,Instant::now()+state.repeat.delay));
+                    }
                     state.out.extend(verdict.send.into_iter().map(|(vk,down)|Output::Key(vk,down)));
                     if let Some(action)=verdict.escape {state.out.push(Output::Escape(action));}
                 }
+            }
+            wl_keyboard::Event::RepeatInfo{rate,delay}=>{
+                state.repeat.rate=u32::try_from(rate).unwrap_or(0);
+                state.repeat.delay=Duration::from_millis(u64::try_from(delay).unwrap_or(600));
+                if state.repeat.rate==0 {state.repeat.key=None;}
             }
             _=>{}
         }
@@ -143,5 +187,31 @@ impl Dispatch<inhibitor::ZwpKeyboardShortcutsInhibitorV1,()> for State {
             inhibitor::Event::Inactive=>{state.active=false;state.release();}
             _=>{}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_held_key_repeats_at_the_compositor_rate() {
+        let start=Instant::now();
+        let mut repeat=Repeat{rate:25,delay:Duration::from_millis(600),key:Some((0x25,start+Duration::from_millis(600)))};
+        assert_eq!(repeat.due(start+Duration::from_millis(599)),None);
+        assert_eq!(repeat.due(start+Duration::from_millis(600)),Some((0x25,1)));
+        assert_eq!(repeat.due(start+Duration::from_millis(620)),None);
+        assert_eq!(repeat.due(start+Duration::from_millis(681)),Some((0x25,2)));
+    }
+    #[test]
+    fn a_stalled_frame_sends_a_few_repeats_not_a_flood() {
+        let start=Instant::now();
+        let mut repeat=Repeat{rate:25,delay:Duration::ZERO,key:Some((0x08,start))};
+        assert_eq!(repeat.due(start+Duration::from_secs(5)),Some((0x08,4)));
+        assert_eq!(repeat.due(start+Duration::from_secs(5)),None);
+    }
+    #[test]
+    fn modifiers_do_not_repeat() {
+        assert!(!repeats(0xA0) && !repeats(0x5B) && !repeats(0x14));
+        assert!(repeats(0x25) && repeats(0x08) && repeats(0x41));
     }
 }
