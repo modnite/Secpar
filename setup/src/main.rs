@@ -414,8 +414,9 @@ impl eframe::App for Setup {
                     ui.label(RichText::new("Install to").font(bold(13.)).color(MUTED));
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.;
-                        let width = ui.available_width() - 108.;
+                        let width = ui.available_width() - 104.;
                         field(ui, &mut self.folder, width, true);
+                        ui.add_space(12.);
                         if pill(ui, "Browse", false, true).clicked() {
                             if let Some(folder) = rfd::FileDialog::new().set_directory(&self.folder).pick_folder() {
                                 let mut chosen = folder.display().to_string();
