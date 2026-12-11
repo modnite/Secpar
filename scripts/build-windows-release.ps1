@@ -127,6 +127,14 @@ try {
     if ($LASTEXITCODE) { throw 'Unified release installer build failed' }
     $installer = Join-Path $HostTarget "release/bundle/nsis/Secpar_${version}_x64-setup.exe"
     if (!(Test-Path -LiteralPath $installer)) { throw 'Release installer is missing' }
+    # The published installer is the themed one (Secpar colours, sidebar and welcome text): rebuild
+    # it from Tauri's generated script and put it in place of the plain one, so no release goes out plain.
+    $themed = Join-Path $HostTarget 'release/bundle/nsis-themed'
+    Remove-Item -LiteralPath $themed -Recurse -Force -ErrorAction SilentlyContinue
+    $themedSetup = & (Join-Path $PSScriptRoot 'build-themed-windows-installer.ps1') -GeneratedScript (Join-Path $HostTarget 'release/nsis/x64/installer.nsi') -OutputDirectory $themed | Select-Object -Last 1
+    if (!(Test-Path -LiteralPath $themedSetup)) { throw 'Themed installer is missing' }
+    Copy-Item -LiteralPath $themedSetup -Destination $installer -Force
+    Remove-Item -LiteralPath $themed -Recurse -Force
     Write-Output $installer
 } finally {
     $env:CARGO_TARGET_DIR=$oldTarget; $env:RUSTFLAGS=$oldFlags; $env:SECPAR_RELEASE_TAG=$oldTag
