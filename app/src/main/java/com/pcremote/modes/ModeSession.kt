@@ -99,6 +99,8 @@ fun ModeScaffold(
     session: AgentSession?,
     onBack: () -> Unit,
     showPower: Boolean = true,
+    /** In a wide window (DeX, desktop windowing) lists keep a readable width in the middle; a touchpad uses it all. */
+    maxWidth: androidx.compose.ui.unit.Dp = androidx.compose.ui.unit.Dp.Infinity,
     content: @Composable ColumnScope.(AgentState) -> Unit,
 ) {
     val c = LocalMidnight.current
@@ -110,7 +112,7 @@ fun ModeScaffold(
     KeepScreenOn()
     Box(Modifier.fillMaxSize().background(c.bg)) {
         Aurora(intensity = 0.45f)
-        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+        Column(Modifier.fillMaxSize().safeDrawingPadding().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = maxWidth).fillMaxWidth()) {
             Row(Modifier.fillMaxWidth().padding(16.dp, 10.dp, 16.dp, 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 GlassIconButton(R.drawable.lucide_arrow_left, stringResource(R.string.pcr_back), onBack)
                 Spacer(Modifier.width(14.dp))

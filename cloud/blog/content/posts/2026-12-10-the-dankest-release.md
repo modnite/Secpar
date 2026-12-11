@@ -28,6 +28,8 @@ After this we go back to boring numbers: 4.2.1 and up. Enjoy it while it lasts.
 
 **A new look.** Desktop and Android got a fresh coat that matches across platforms. Jump back into the computer you used last, Friends has its own page again with permissions right there, and settings run down the side when the window is wide. The logo and icon stay exactly as they are, because those are already perfect.
 
+**Android on a big screen.** Plug a Samsung phone into a monitor for DeX, or open Secpar in an Android desktop window, and it now looks like the desktop app instead of a stretched phone: tabs along the top, your computers in a list next to the one you picked, Settings down the side. The mouse gets hover, right-click menus and Ctrl-click to pick files, and Ctrl+1, 2 and 3 switch tabs. (Yes, this is why r69 got re-released. Again.)
+
 **Files got serious.** Pick a bunch of files and download them in one go, sort by column, filter, and click through the path. Transfers show speed and time left. On your own computers you can now make folders, rename, move and delete. Delete asks first, and friends can't touch your files. You can also turn this off on the host with the new Change files switch.
 
 **Wi-Fi hiccups don't wreck the picture anymore.** I stream from my desktop to my laptop over Wi-Fi, and a hiccup used to turn the picture into blocky JPEG soup, sometimes leaving a chunk of garbage stuck on screen. Now:

@@ -548,7 +548,9 @@ private fun Immersive() {
     DisposableEffect(activity) {
         val prev = activity.requestedOrientation
         (activity as? com.pcremote.MainActivity)?.setStreamWindowActive(true)
-        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        // In a DeX or desktop window the window is shaped with the mouse; a fixed landscape would
+        // letterbox it or resize it under the pointer, so only a full-screen phone turns sideways.
+        if (!com.pcremote.ui.components.DesktopWindow.isFreeWindow(activity)) activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         val ctl = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
         ctl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         ctl.hide(WindowInsetsCompat.Type.systemBars())

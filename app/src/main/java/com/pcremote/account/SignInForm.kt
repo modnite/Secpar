@@ -76,10 +76,13 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
             else -> send("verify", mapOf("email" to mail, "code" to SignInRules.codeOf(code))) { signIn() }
         }
     }
-    val titles = mapOf(SignInStep.SIGN_IN to "Sign in", SignInStep.SIGN_UP to "Create an account", SignInStep.FORGOT to "Reset your password")
+    val titles = mapOf(SignInStep.SIGN_IN to "Sign in to Secpar", SignInStep.SIGN_UP to "Create an account", SignInStep.FORGOT to "Reset your password")
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // As on the desktop: the title in the display face, and on the first step what an account is for.
         Text(if (step == SignInStep.CODE) (if (reset) "Choose a new password" else "Enter the code") else titles.getValue(step),
-            color = c.text, style = MaterialTheme.typography.titleSmall)
+            color = c.text, style = com.pcremote.ui.theme.displayStyle(24))
+        if (step == SignInStep.SIGN_IN && info.isEmpty()) Text("Your computers and friends follow your account.", color = c.textDim,
+            style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 4.dp))
         if (info.isNotEmpty()) Text(info, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
         // Signing in takes the username too; signing up and resetting need the email for the code.
         if (step != SignInStep.CODE) FlatField(email, { email = it }, if (step == SignInStep.SIGN_IN) "Username or email" else "Email", Modifier.fillMaxWidth().semantics { contentType = ContentType.EmailAddress },
@@ -100,7 +103,7 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
             step == SignInStep.FORGOT -> "Send code"
             reset -> "Save password"
             else -> "Confirm"
-        }, ::submit, enabled = !busy)
+        }, ::submit, modifier = Modifier.fillMaxWidth(), enabled = !busy)
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             fun link(text: String, onClick: () -> Unit) = @Composable {
                 Text(text, color = c.accent, style = MaterialTheme.typography.bodyMedium,
