@@ -70,7 +70,7 @@ fun Mode.label(): Int = when (this) {
 enum class HomeTab(val label: Int, @androidx.annotation.DrawableRes val icon: Int) {
     COMPUTERS(R.string.pcr_tab_computers, R.drawable.lucide_monitor),
     FRIENDS(R.string.pcr_tab_friends, R.drawable.lucide_users),
-    SETTINGS(R.string.pcr_tab_settings, R.drawable.lucide_sliders_horizontal),
+    SETTINGS(R.string.pcr_tab_settings, R.drawable.lucide_settings),
 }
 
 class HomeActions(
