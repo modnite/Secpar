@@ -50,6 +50,7 @@ class StreamMenuModelTest {
 
     @Test fun `disconnect shows its shortcut`() {
         assertEquals("Ctrl+Alt+Q", StreamMenuModel.DISCONNECT_HINT)
+        assertEquals(StreamMenuModel.DISCONNECT_HINT, com.pcremote.stream2.EscapeKeys.CTRL_ALT.chord('Q'))
     }
 
     @Test fun `strip waits for stats and the notice wins`() {

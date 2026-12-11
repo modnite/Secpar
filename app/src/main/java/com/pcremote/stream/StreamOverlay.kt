@@ -253,7 +253,7 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, modifier: Modifier
                 MenuRow.STREAM_STATS -> StreamMenuRow(R.drawable.lucide_chart_no_axes_column_increasing, row.label, arrow = true) { page = MenuPage.STATS }
                 MenuRow.DISCONNECT -> {
                     MenuDivider()
-                    StreamMenuRow(R.drawable.lucide_log_out, row.label, value = StreamMenuModel.DISCONNECT_HINT, destructive = true) { a.disconnect() }
+                    StreamMenuRow(R.drawable.lucide_log_out, row.label, value = com.pcremote.settings.SettingsModel.get(context).escapeKeys.chord('Q'), destructive = true) { a.disconnect() }
                 }
             }
             Text("Secpar " + com.pcremote.BuildConfig.VERSION_NAME,

@@ -67,10 +67,18 @@ class ResizeWait {
 /** Hardware keyboard chords the stream screen keeps for itself (never sent to the PC). */
 enum class StreamChord { DISCONNECT, TOGGLE_BUTTON }
 
+/** The modifiers of the stream's own chords, the same three choices as the desktop's "Escape keys". */
+enum class EscapeKeys(val label: String, private val alt: Boolean, private val shift: Boolean) {
+    CTRL_ALT("Ctrl+Alt", true, false), CTRL_SHIFT("Ctrl+Shift", false, true), CTRL_ALT_SHIFT("Ctrl+Alt+Shift", true, true);
+    /** Exactly these modifiers must be down, as on the desktop. */
+    fun matches(ctrl: Boolean, alt: Boolean, shift: Boolean) = ctrl && alt == this.alt && shift == this.shift
+    fun chord(letter: Char) = "$label+$letter"
+}
+
 object StreamChords {
-    /** Ctrl+Alt+Q disconnects; Ctrl+Alt+S hides or shows the Secpar button. */
-    fun match(keyCode: Int, ctrl: Boolean, alt: Boolean): StreamChord? {
-        if (!ctrl || !alt) return null
+    /** Escape keys + Q disconnects; + S hides or shows the Secpar button. */
+    fun match(keyCode: Int, ctrl: Boolean, alt: Boolean, shift: Boolean = false, keys: EscapeKeys = EscapeKeys.CTRL_ALT): StreamChord? {
+        if (!keys.matches(ctrl, alt, shift)) return null
         return when (keyCode) {
             KeyEvent.KEYCODE_Q -> StreamChord.DISCONNECT
             KeyEvent.KEYCODE_S -> StreamChord.TOGGLE_BUTTON

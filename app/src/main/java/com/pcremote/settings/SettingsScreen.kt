@@ -65,6 +65,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     var bitrate by remember { mutableIntStateOf(model.bitrateMbps) }
     var fullColour by remember { mutableStateOf(model.fullColour) }
     var padKind by remember { mutableStateOf(model.padKind) }
+    var escapeKeys by remember { mutableStateOf(model.escapeKeys) }
     var audio by remember { mutableStateOf(model.playHostAudio) }
     var clipboard by remember { mutableStateOf(model.shareClipboard) }
     val ctx = LocalContext.current
@@ -115,6 +116,13 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         SwitchRow(stringResource(R.string.pcr_natural_scroll), natural) { natural = it; model.naturalScroll = it }
                         SliderRow(R.string.pcr_pointer_speed, pointer, 0.5f..3f) { pointer = it; model.pointerSpeed = it }
                         SliderRow(R.string.pcr_gyro_sensitivity, gyro, 0.25f..3f) { gyro = it; model.gyroSensitivity = it }
+                    }
+                    GroupText("Keyboard") {
+                        // A hardware keyboard's chords that stay on this device: + Q disconnects, + S hides the button.
+                        val all = com.pcremote.stream2.EscapeKeys.entries
+                        PillsRow("Escape keys", all.map { it.label }, all.indexOf(escapeKeys)) { i ->
+                            escapeKeys = all[i]; model.escapeKeys = escapeKeys
+                        }
                     }
                     GroupText("Controllers") {
                         PillsRow("Appears as", PadKinds.ALL.map { it.second }, PadKinds.ALL.indexOfFirst { it.first == padKind }) { i ->

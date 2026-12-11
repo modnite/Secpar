@@ -69,6 +69,12 @@ class SettingsModel(private val kv: KeyValue) {
             ?: com.pcremote.stream2.CaptureShortcut.CTRL_ALT_G
         set(value) = kv.put("secpar_capture_shortcut", value.name)
 
+    /** Modifiers of the stream's own chords (disconnect, hide the button), as the desktop's "Escape keys". */
+    var escapeKeys: com.pcremote.stream2.EscapeKeys
+        get() = kv.get("secpar_escape_keys")?.let { v -> com.pcremote.stream2.EscapeKeys.entries.firstOrNull { it.name == v } }
+            ?: com.pcremote.stream2.EscapeKeys.CTRL_ALT
+        set(value) = kv.put("secpar_escape_keys", value.name)
+
     var gyroSensitivity: Float
         get() = float(K_GYRO, 1f)
         set(v) = kv.put(K_GYRO, v.coerceIn(0.25f, 3f).toString())
