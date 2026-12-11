@@ -47,7 +47,7 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
     // In a wide window the page keeps a readable width in the middle; the wheel scrolls it anywhere.
     val wide = com.pcremote.home.LocalWide.current
     Box(modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.TopCenter) {
-    Column(Modifier.fillMaxWidth().widthIn(max = if (wide) 820.dp else androidx.compose.ui.unit.Dp.Infinity)
+    Column(Modifier.fillMaxWidth().widthIn(max = if (wide) 680.dp else androidx.compose.ui.unit.Dp.Infinity)
         .padding(horizontal = 20.dp, vertical = if (wide) 16.dp else 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (user == null) {
@@ -61,7 +61,8 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
             color = c.textDim, style = MaterialTheme.typography.bodyMedium)
         Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             PrimaryButton(if (findOpen) "Close search" else FriendsModel.FIND_PEOPLE, { findOpen = !findOpen },
-                modifier = Modifier.weight(1f), compact = true, icon = if (findOpen) null else R.drawable.lucide_user_plus)
+                // A wide window keeps the button its own size rather than a bar across the page.
+                modifier = if (wide) Modifier else Modifier.weight(1f), compact = true, icon = if (findOpen) null else R.drawable.lucide_user_plus)
             GhostButton("Settings", { preferencesOpen = true }, compact = true, icon = R.drawable.lucide_settings)
         }
         if (findOpen) FriendSection {

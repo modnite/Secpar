@@ -186,8 +186,9 @@ private fun SideNavRow(@androidx.annotation.DrawableRes icon: Int, title: String
         .background(if (on) c.surface else androidx.compose.ui.graphics.Color.Transparent)
         .hoverSurface(MidnightShapes.control, enabled = !on)
         .clickable(role = androidx.compose.ui.semantics.Role.Tab, onClick = onClick), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.width(3.dp).height(32.dp).clip(MidnightShapes.pill).background(if (on) c.accent else androidx.compose.ui.graphics.Color.Transparent))
-        Spacer(Modifier.width(11.dp))
+        Spacer(Modifier.width(5.dp))
+        Box(Modifier.width(3.dp).height(28.dp).clip(MidnightShapes.pill).background(if (on) c.accent else androidx.compose.ui.graphics.Color.Transparent))
+        Spacer(Modifier.width(10.dp))
         Icon(painterResource(icon), null, tint = if (on) c.accent else c.textDim, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(12.dp))
         Column {

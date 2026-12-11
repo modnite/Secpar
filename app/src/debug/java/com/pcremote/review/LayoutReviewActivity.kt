@@ -102,7 +102,8 @@ class LayoutReviewActivity : ComponentActivity() {
                         HomeActions(open = { _, _ -> }, primary = {}, addPc = {}, refresh = {}, rename = { _, _ -> }, remove = {}),
                         account = if (intent.getBooleanExtra("multi", false)) com.pcremote.account.AccountUi(ready = true,
                             user = com.pcremote.account.AccountUser("review", "Layout sample")) else com.pcremote.account.AccountUi())
-                    Text("Layout sample", color = LocalMidnight.current.textDim,
+                    // Only on phone-sized samples, where it sits under the tab bar's labels; never over a desk window.
+                    if (!desk) Text("Layout sample", color = LocalMidnight.current.textDim,
                         modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 8.dp).background(LocalMidnight.current.bg))
                 }
             }

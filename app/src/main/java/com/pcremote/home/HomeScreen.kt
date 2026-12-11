@@ -324,8 +324,9 @@ private fun WideComputersPage(
         // The chosen computer as big as the window allows while its Connect stays in view.
         BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
             val fit = ((maxHeight - 250.dp) * (16f / 9f)).coerceAtLeast(320.dp)
+            // Next to the list, as on the desktop, rather than centred with a gap between them.
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally) {
+                horizontalAlignment = Alignment.Start) {
                 Box(Modifier.widthIn(max = fit).fillMaxWidth()) {
                     CompositionLocalProvider(LocalHero provides true) { FullCard(hero, cards, thumbs, implemented, a, account, acts) }
                 }
@@ -371,8 +372,9 @@ private fun ListRow(row: ComputerRow, thumbs: Map<String, ImageBitmap>, chosen: 
         .hoverSurface(MidnightShapes.control, enabled = !chosen)
         .combinedClickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = name, onClick = choose, onDoubleClick = connect),
         verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.width(3.dp).height(36.dp).clip(MidnightShapes.pill).background(if (chosen) c.accent else Color.Transparent))
-        Spacer(Modifier.width(9.dp))
+        Spacer(Modifier.width(5.dp))
+        Box(Modifier.width(3.dp).height(28.dp).clip(MidnightShapes.pill).background(if (chosen) c.accent else Color.Transparent))
+        Spacer(Modifier.width(8.dp))
         Box(Modifier.width(64.dp).height(36.dp).clip(RoundedCornerShape(6.dp)).background(c.bg), contentAlignment = Alignment.Center) {
             val thumb = thumbs[id]?.takeIf { online }
             if (thumb != null) Image(thumb, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
