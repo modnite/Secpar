@@ -61,7 +61,7 @@ class StreamMenuModelTest {
     @Test fun `panel sits 60 across and 12 down or 34 with the strip`() {
         assertEquals(60, MenuTokens.PANEL_X)
         assertEquals(12, StreamMenuModel.panelTop(false))
-        assertEquals(34, StreamMenuModel.panelTop(true))
+        assertEquals(60, StreamMenuModel.panelTop(true))
     }
 
     @Test fun `geometry matches the desktop menu`() {

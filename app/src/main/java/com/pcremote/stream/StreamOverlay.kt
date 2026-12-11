@@ -101,17 +101,12 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, onLocalUi: (B
         LaunchedEffect(panel, keys, state.buttonHidden) {
             if (keys && !panel && !state.buttonHidden) { withFrameNanos { }; runCatching { button.requestFocus() } }
         }
-        if (!state.buttonHidden) Box(Modifier.align(Alignment.TopStart).zIndex(2f).padding(MenuTokens.BUTTON_MARGIN.dp).size(MenuTokens.BUTTON.dp)
-            .focusRequester(button)
-            .clip(RoundedCornerShape(MenuTokens.BUTTON_RADIUS.dp)).background(MenuColors.buttonFill)
-            .semantics { contentDescription = "Stream menu" }
-            .clickable(remember { MutableInteractionSource() }, null) { panel = !panel }, contentAlignment = Alignment.Center) {
-            Image(painterResource(R.drawable.secpar_mark), null, Modifier.size(MenuTokens.LOGO.dp))
-        }
         val strip = state.showPerf || state.resizeNotice
-        if (strip) StatsStrip(StreamMenuModel.stripText(state.resizeNotice, RESIZE_UNSUPPORTED, state.perfText),
-            if (state.buttonHidden) 12.dp else 60.dp, Modifier.align(Alignment.TopStart), canSendLogs = !state.resizeNotice,
-            pings = if (state.resizeNotice || state.perfText.isEmpty()) emptyList() else state.rttHistory)
+        // The floating logo button opens into the stream bar and the bar folds back into it, as on
+        // the desktop (owner, 2026-12-11). The bar's computer chip opens the menu.
+        StreamBar(state, a, open = strip, showLogo = !state.buttonHidden, maxWidth = maxWidth - 24.dp,
+            modifier = Modifier.align(Alignment.TopStart).zIndex(2f).padding(MenuTokens.BUTTON_MARGIN.dp),
+            logoFocus = button, menuOpen = panel, toggleMenu = { panel = !panel })
         AnimatedVisibility(state.keyboardOpen, Modifier.align(Alignment.TopCenter).padding(top = 56.dp),
             enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut()) {
             KeyboardBar(state, a)
@@ -132,9 +127,10 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, onLocalUi: (B
 }
 
 @Composable
-private fun StatsStrip(text: String, start: androidx.compose.ui.unit.Dp, modifier: Modifier, canSendLogs: Boolean, pings: List<Int> = emptyList()) {
+private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, showLogo: Boolean, maxWidth: androidx.compose.ui.unit.Dp,
+                      modifier: Modifier, logoFocus: FocusRequester, menuOpen: Boolean, toggleMenu: () -> Unit) {
     // Send logs without leaving the stream. The stats stay up; the answer shows on a small line
-    // under the strip that fades out within three seconds (owner, 2026-12-10).
+    // under the bar that fades out within three seconds (owner, 2026-12-10).
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var sending by remember { mutableStateOf(false) }
@@ -147,33 +143,62 @@ private fun StatsStrip(text: String, start: androidx.compose.ui.unit.Dp, modifie
             answer = null
         }
     }
-    Column(modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.fillMaxWidth().height(MenuTokens.STRIP_HEIGHT.dp).background(MenuColors.stripFill).padding(horizontal = start),
-            contentAlignment = Alignment.Center) {
-            Row(Modifier.padding(end = if (canSendLogs) 32.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
-                // The ping bars lead, as on the desktop: the last sixteen round trips, the latest large in mint.
-                if (pings.isNotEmpty()) {
-                    com.pcremote.ui.components.PingBars(pings, Modifier.width(78.dp).height(16.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("${pings.last()} ms", style = com.pcremote.ui.theme.displayStyle(15), color = Color(0xFF0AFFB6), maxLines = 1)
-                    Spacer(Modifier.width(10.dp))
-                }
-                Text(text, color = if (pings.isNotEmpty()) MenuColors.muted else MenuColors.text, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+    if (!showLogo && !open) return
+    val mint = Color(0xFF0AFFB6)
+    val pings = if (state.resizeNotice || state.perfText.isEmpty()) emptyList() else state.rttHistory
+    val text = StreamMenuModel.stripText(state.resizeNotice, RESIZE_UNSUPPORTED, state.perfText)
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(Modifier.widthIn(max = maxWidth).height(MenuTokens.BUTTON.dp).clip(RoundedCornerShape(50))
+            .background(if (open) MenuColors.stripFill else MenuColors.buttonFill)
+            .animateContentSize(androidx.compose.animation.core.tween(200)),
+            verticalAlignment = Alignment.CenterVertically) {
+            if (showLogo) Box(Modifier.size(MenuTokens.BUTTON.dp).focusRequester(logoFocus).clip(RoundedCornerShape(50))
+                .semantics { contentDescription = if (open) "Close the stream bar" else "Open the stream bar" }
+                .clickable { state.showPerf = !open; if (open && menuOpen) toggleMenu() }, contentAlignment = Alignment.Center) {
+                Image(painterResource(R.drawable.secpar_mark), null, Modifier.size(MenuTokens.LOGO.dp))
             }
-            if (canSendLogs) Box(Modifier.align(Alignment.CenterEnd).size(MenuTokens.STRIP_HEIGHT.dp).clip(RoundedCornerShape(50))
-                .semantics { contentDescription = "Send logs" }
-                .clickable(enabled = !sending) {
-                    sending = true
-                    scope.launch { answer = com.pcremote.account.Diagnostics.send(ctx); sending = false }
-                }, contentAlignment = Alignment.Center) {
-                Icon(painterResource(R.drawable.lucide_send), null, Modifier.size(14.dp), tint = if (sending) MenuColors.muted else MenuColors.text)
+            if (open) {
+                Spacer(Modifier.width(if (showLogo) 2.dp else 6.dp))
+                // The computer's name on a raised chip: the stream menu.
+                Row(Modifier.height(30.dp).clip(RoundedCornerShape(50)).background(Color(0xFF161D27))
+                    .semantics { contentDescription = "Stream menu" }.clickable { toggleMenu() }.padding(start = 12.dp, end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(state.pcName ?: "Secpar", style = com.pcremote.ui.theme.displayStyle(13), color = MenuColors.text, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 110.dp))
+                    Icon(painterResource(R.drawable.lucide_chevron_down), null, Modifier.padding(start = 4.dp).size(14.dp), tint = MenuColors.muted)
+                }
+                Spacer(Modifier.width(10.dp))
+                // The ping bars lead the numbers, as on the desktop: the last sixteen round trips, the latest large in mint.
+                if (pings.isNotEmpty()) {
+                    com.pcremote.ui.components.PingBars(pings, Modifier.width(62.dp).height(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("${pings.last()} ms", style = com.pcremote.ui.theme.displayStyle(14), color = mint, maxLines = 1)
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(text, color = if (pings.isNotEmpty()) MenuColors.muted else MenuColors.text, fontSize = 12.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                if (!state.resizeNotice) Box(Modifier.size(34.dp).clip(RoundedCornerShape(50))
+                    .semantics { contentDescription = "Send logs" }
+                    .clickable(enabled = !sending) {
+                        sending = true
+                        scope.launch { answer = com.pcremote.account.Diagnostics.send(ctx); sending = false }
+                    }, contentAlignment = Alignment.Center) {
+                    Icon(painterResource(R.drawable.lucide_send), null, Modifier.size(15.dp), tint = if (sending) MenuColors.muted else MenuColors.text)
+                }
+                // Disconnect: a quiet red pill, as in the mock.
+                Box(Modifier.padding(end = 5.dp).height(30.dp).clip(RoundedCornerShape(50)).background(Color(0xFF40181C))
+                    .clickable { a.disconnect() }.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                    Text("Disconnect", style = com.pcremote.ui.theme.displayStyle(12), color = Color(0xFFF2695E), maxLines = 1)
+                }
             }
         }
         answer?.let {
-            Text(it, color = MenuColors.text, fontSize = 12.sp, maxLines = 1,
-                modifier = Modifier.padding(top = 6.dp).graphicsLayer { alpha = fade.value }
-                    .clip(RoundedCornerShape(11.dp)).background(MenuColors.stripFill).padding(horizontal = 12.dp, vertical = 3.dp))
+            Row(Modifier.padding(top = 8.dp).graphicsLayer { alpha = fade.value }.clip(RoundedCornerShape(13.dp))
+                .background(MenuColors.stripFill).padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(painterResource(R.drawable.lucide_check), null, Modifier.size(13.dp), tint = mint)
+                Spacer(Modifier.width(6.dp))
+                Text(it, color = MenuColors.text, fontSize = 12.sp, maxLines = 1)
+            }
         }
     }
 }

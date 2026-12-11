@@ -63,7 +63,7 @@ object MenuTokens {
     const val BUTTON_MARGIN = 12
     const val PANEL_X = 60
     const val PANEL_Y = 12
-    const val PANEL_Y_WITH_STRIP = 34
+    const val PANEL_Y_WITH_STRIP = 60
     const val PANEL_WIDTH = 262
     const val PANEL_PADDING = 6
     const val PANEL_RADIUS = 5
