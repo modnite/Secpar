@@ -115,10 +115,10 @@ fun ModeScaffold(
                 GlassIconButton(R.drawable.lucide_arrow_left, stringResource(R.string.pcr_back), onBack)
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(stringResource(title), color = c.text, style = MaterialTheme.typography.titleLarge)
+                    Text(stringResource(title), color = c.text, style = com.pcremote.ui.theme.displayStyle(24))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val online = state is AgentState.Online
-                        StatusDot(if (locked && online) c.warn else if (online) c.ok else if (state is AgentState.Failed) c.bad else c.warn)
+                        StatusDot(if (locked && online) c.warn else if (online) c.accent else if (state is AgentState.Failed) c.bad else c.warn)
                         Spacer(Modifier.width(8.dp))
                         Text(session?.pc?.name ?: "", color = c.textDim, style = MaterialTheme.typography.bodySmall,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)

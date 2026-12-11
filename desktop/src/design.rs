@@ -519,6 +519,24 @@ pub fn to_window_edge<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R
 }
 
 /// A small pill button, for banners and rows.
+/// The quiet red pill for Disconnect, as on the stream bar: red text on a dark red fill.
+pub fn danger_pill(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).font(display(13.)).color(Color32::from_rgb(242, 105, 94)))
+        .fill(Color32::from_rgb(64, 24, 28)).stroke(Stroke::NONE).corner_radius(14).min_size(egui::vec2(72., 28.))
+}
+
+/// A transfer's progress: a 6 px mint bar on a dark track, with a soft glow under the filled part.
+pub fn progress(ui: &mut egui::Ui, fraction: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 3., Color32::from_rgb(33, 41, 53));
+    let mut fill = rect;
+    fill.set_width(rect.width() * fraction.clamp(0., 1.));
+    if fill.width() > 0. {
+        ui.painter().add(egui::Shadow { offset: [0, 0], blur: 10, spread: 0, color: Color32::from_rgba_unmultiplied(10, 255, 182, 60) }.as_shape(fill, 3.));
+        ui.painter().rect_filled(fill, 3., ACCENT);
+    }
+}
+
 pub fn pill(text: &str, primary: bool) -> egui::Button<'_> {
     let button = if primary { egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(0, 38, 28))).fill(ACCENT).stroke(Stroke::NONE) }
         else { egui::Button::new(text) };

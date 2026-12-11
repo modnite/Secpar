@@ -96,6 +96,7 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
     private var listing: CompletableDeferred<Msg.FsList>? = null
     /** What the PC said when it refused the last [list], for the Files screen. */
     @Volatile var listProblem: String? = null
+    @Volatile private var editing: CompletableDeferred<String?>? = null
         private set
     private var current: Pair<String, Job>? = null
     private var conn: AgentConnection? = null
@@ -140,21 +141,21 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
 
     // ---- uploads ----
 
-    /** Files picked in the system picker (or shared from another app). */
-    fun send(uris: List<Uri>) = scope.launch(Dispatchers.IO) {
+    /** Files picked in the system picker (or shared from another app). [dir]: the computer's folder to put them in. */
+    fun send(uris: List<Uri>, dir: String? = null) = scope.launch(Dispatchers.IO) {
         for (u in uris) {
             runCatching { ctx.contentResolver.takePersistableUriPermission(u, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             val (name, size) = meta(u)
-            queueUpload(u.toString(), name, size)
+            queueUpload(u.toString(), name, size, dir)
         }
     }
 
     /** A whole folder (from the folder picker), keeping its layout on the PC. */
-    fun sendTree(tree: Uri) = scope.launch(Dispatchers.IO) {
+    fun sendTree(tree: Uri, dir: String? = null) = scope.launch(Dispatchers.IO) {
         runCatching { ctx.contentResolver.takePersistableUriPermission(tree, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         val root = DocumentsContract.getTreeDocumentId(tree)
         val rootName = queryName(DocumentsContract.buildDocumentUriUsingTree(tree, root)) ?: "Folder"
-        walk(tree, root, rootName) { uri, rel, size -> queueUpload(uri.toString(), rel, size) }
+        walk(tree, root, rootName) { uri, rel, size -> queueUpload(uri.toString(), rel, size, dir) }
     }
 
     private fun walk(tree: Uri, docId: String, prefix: String, emit: (Uri, String, Long) -> Unit) {
@@ -170,10 +171,10 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
         }
     }
 
-    private fun queueUpload(uri: String, name: String, size: Long) {
+    private fun queueUpload(uri: String, name: String, size: Long, dir: String? = null) {
         val id = UUID.randomUUID().toString()
         if (size < 0) { add(Transfer(id, name, true, 0, status = Transfer.Status.FAILED)); return }
-        val p = PendingUpload(id, uri, name, size)
+        val p = PendingUpload(id, uri, name, size, dir)
         pending.add(p)
         add(Transfer(id, name, true, size))
         scope.launch { connection(); enqueue(p) }
@@ -198,7 +199,7 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
             try {
                 FileSender(UUID.fromString(p.id), p.name, p.size, { ctx.contentResolver.openInputStream(Uri.parse(p.uri))!! }, { c.send(it) }, c::sendBinary,
                     onProgress = { pr -> val bytes = (pr * p.size).toLong(); val s = rate.update(bytes); set(p.id) { it.copy(done = bytes, speed = s) } },
-                    backlog = c::backlog,
+                    backlog = c::backlog, dir = p.dir,
                 ).run {
                     when (val r = withTimeoutOrNull(15_000) { ready.await() }) {
                         is Msg.FileReady -> r.offset
@@ -306,10 +307,11 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
                 set(m.id) { it.copy(done = if (ok) it.size else it.done, status = if (ok) Transfer.Status.DONE else Transfer.Status.FAILED, speed = 0.0) }
             }
             is Msg.FsList -> listing?.complete(m)
+            is Msg.FsDone -> editing?.complete(null)
             is Msg.Error -> if (m.of == "fs.list") {
                 listProblem = m.msg.ifBlank { m.code }
                 listing?.complete(Msg.FsList("", emptyList()))
-            }
+            } else if (m.of in EDITS) editing?.complete(editProblem(m.of!!, m.code))
             else -> {}
         }
     }
@@ -326,6 +328,19 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
         c.send(Msg.FsList(path))
         val reply = withTimeoutOrNull(10_000) { d.await() } ?: return null
         return if (listProblem != null) null else reply.entries
+    }
+
+    /**
+     * Makes, renames, moves or deletes on the computer (cap `fsedit`), as the desktop's Files does.
+     * Null when it worked; otherwise what to tell the person.
+     */
+    suspend fun edit(m: Msg): String? {
+        val c = connection()
+        withTimeoutOrNull(10_000) { c.state.first { it is AgentState.Online } } ?: return ctx.getString(com.pcremote.R.string.pcr_files_offline)
+        val d = CompletableDeferred<String?>()
+        editing = d
+        c.send(m)
+        return withTimeoutOrNull(30_000) { d.await() } ?: ctx.getString(com.pcremote.R.string.pcr_files_offline)
     }
 
     /** Downloads a file or a whole folder from the PC. */
@@ -383,6 +398,28 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
         private val hubs = ConcurrentHashMap<String, TransferHub>()
         fun get(ctx: Context, pcId: String): TransferHub = hubs.getOrPut(pcId) { TransferHub(ctx.applicationContext, pcId) }
         fun all(): Collection<TransferHub> = hubs.values
+
+        val EDITS = setOf("fs.mkdir", "fs.rename", "fs.move", "fs.delete")
+
+        /** Plain words for a refused edit, the same as the desktop's Files. */
+        fun editProblem(of: String, code: String): String {
+            val what = when (of) {
+                "fs.mkdir" -> "The folder could not be made"
+                "fs.rename" -> "That could not be renamed"
+                "fs.move" -> "That could not be moved"
+                else -> "That could not be deleted"
+            }
+            return when (code) {
+                "unsupported" -> "Changing files is turned off on this computer."
+                "forbidden" -> "Friends cannot change files on this computer."
+                "protected" -> "$what. Secpar does not change system folders or drive roots."
+                "bad_name" -> "$what. Names cannot be empty or use \\ / : * ? \" < > |."
+                "exists" -> "$what. Something with that name is already there."
+                "missing" -> "$what. It is no longer there."
+                "into_itself" -> "A folder cannot be moved into itself."
+                else -> "$what. It may be in use, or this computer's account cannot change it."
+            }
+        }
 
         /** A PC-supplied relative path as safe folder/file names (no `..`, no empty parts). */
         fun safeParts(name: String): List<String> =

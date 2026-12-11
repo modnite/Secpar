@@ -55,7 +55,9 @@ sealed interface Msg {
     @Serializable @SerialName("clip.sub") data class ClipSub(val on: Boolean) : Msg
     @Serializable @SerialName("clip") data class Clip(val mime: String, val data: String) : Msg
 
-    @Serializable @SerialName("file.begin") data class FileBegin(val id: String, val name: String, val size: Long) : Msg
+    @Serializable @SerialName("file.begin") data class FileBegin(val id: String, val name: String, val size: Long,
+        /** The computer's folder to put it in (cap `fsedit`); null = its received-files folder. */
+        val dir: String? = null) : Msg
     @Serializable @SerialName("file.ready") data class FileReady(val id: String, val offset: Long) : Msg
     @Serializable @SerialName("file.end") data class FileEnd(val id: String, val sha256: String) : Msg
     @Serializable @SerialName("file.done") data class FileDone(val id: String, val path: String) : Msg
@@ -67,6 +69,13 @@ sealed interface Msg {
     /** Request (`entries` empty) and reply share the type. `path` "" = the PC's folders and drives. */
     @Serializable @SerialName("fs.list") data class FsList(val path: String, val entries: List<FsEntry> = emptyList()) : Msg
     @Serializable @SerialName("fs.get") data class FsGet(val path: String) : Msg
+    /** Folder edits (cap `fsedit`), answered with [FsDone] or an [Error] whose `of` names the request. */
+    @Serializable @SerialName("fs.mkdir") data class FsMkdir(val path: String, val name: String) : Msg
+    @Serializable @SerialName("fs.rename") data class FsRename(val path: String, val name: String) : Msg
+    @Serializable @SerialName("fs.move") data class FsMove(val paths: List<String>, val to: String) : Msg
+    @Serializable @SerialName("fs.delete") data class FsDelete(val paths: List<String>) : Msg
+    /** An edit worked; [path] is the folder to list again. */
+    @Serializable @SerialName("fs.done") data class FsDone(val of: String, val path: String = "") : Msg
 
     @Serializable @SerialName("unlock") data class Unlock(val secret: String) : Msg
     @Serializable @SerialName("unlock.result") data class UnlockResult(val ok: Boolean) : Msg
