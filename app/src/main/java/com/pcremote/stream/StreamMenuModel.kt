@@ -6,6 +6,7 @@ enum class MenuPage { MAIN, DISPLAYS, RESOLUTION, STATS }
 /** Rows of the main page, in the order they are shown. */
 enum class MenuRow(val label: String) {
     MUTE("Mute audio"),
+    MICROPHONE("Microphone"),
     KEYBOARD("Keyboard"),
     TRACKPAD("Trackpad"),
     PICTURE_IN_PICTURE("Picture in picture"),
@@ -24,12 +25,15 @@ object StreamMenuModel {
     const val AUDIO_COPY_DETAILS = "Copy details"
     const val AUDIO_REOPEN = "Reopen output"
     const val WAITING_FOR_STATS = "Waiting for stream stats"
+    const val MIC_STARTING = "Starting"
 
     /** The main page: Mute first (as on desktop, under its window toggle), Picture in picture only where the
      *  device has it, Switch display only with several displays. Clipboard sharing lives in Settings and the
      *  audio details on the Stream stats page. */
-    fun mainRows(canPip: Boolean, displayCount: Int, audioOn: Boolean = true): List<MenuRow> = buildList {
+    fun mainRows(canPip: Boolean, displayCount: Int, audioOn: Boolean = true, mic: Boolean = false): List<MenuRow> = buildList {
         if (audioOn) add(MenuRow.MUTE)
+        // As on the desktop: only when the computer offers this device a microphone.
+        if (mic) add(MenuRow.MICROPHONE)
         add(MenuRow.KEYBOARD)
         add(MenuRow.TRACKPAD)
         if (canPip) add(MenuRow.PICTURE_IN_PICTURE)

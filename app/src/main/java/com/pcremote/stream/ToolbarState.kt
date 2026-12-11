@@ -36,6 +36,13 @@ class ToolbarState {
     /** Stream audio muted on this device only; the host keeps playing. */
     var muted by mutableStateOf(false)
     var resizeNotice by mutableStateOf(false)
+    /** The computer offers this device a microphone (cap `mic`, and Android can encode Opus). */
+    var micOffered by mutableStateOf(false)
+    /** Asked for (on) and whether the computer made it ready (live). */
+    var micOn by mutableStateOf(false)
+    var micLive by mutableStateOf(false)
+    /** A short line under the stream bar that fades, like "Logs sent". */
+    var notice by mutableStateOf<String?>(null)
     /** Ctrl+Alt+S hides the Secpar button. */
     var buttonHidden by mutableStateOf(false)
     val bar = KeyboardBarModel()
@@ -58,4 +65,5 @@ interface ToolbarActions {
     fun copyText(text: String) {}
     fun reopenAudio() {}
     fun setMuted(on: Boolean) {}
+    fun setMic(on: Boolean) {}
 }

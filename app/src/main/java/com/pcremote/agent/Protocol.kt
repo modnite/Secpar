@@ -77,6 +77,12 @@ sealed interface Msg {
     /** An edit worked; [path] is the folder to list again. */
     @Serializable @SerialName("fs.done") data class FsDone(val of: String, val path: String = "") : Msg
 
+    /** This device's microphone on the host (cap `mic`; docs/stream-protocol.md, Microphone). */
+    @Serializable @SerialName("dev.start") data class DevStart(val kind: String) : Msg
+    @Serializable @SerialName("dev.ready") data class DevReady(val kind: String) : Msg
+    /** From the client: remove the device. From the host: it stopped or was refused, `msg` says why. */
+    @Serializable @SerialName("dev.stop") data class DevStop(val kind: String, val code: String? = null, val msg: String? = null) : Msg
+
     @Serializable @SerialName("unlock") data class Unlock(val secret: String) : Msg
     @Serializable @SerialName("unlock.result") data class UnlockResult(val ok: Boolean) : Msg
     @Serializable @SerialName("lock") data class Lock(val locked: Boolean) : Msg

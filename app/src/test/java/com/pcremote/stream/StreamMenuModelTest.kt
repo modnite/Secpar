@@ -29,6 +29,13 @@ class StreamMenuModelTest {
         assertFalse(MenuRow.MUTE in StreamMenuModel.mainRows(true, 3, audioOn = false))
     }
 
+    @Test fun `microphone follows mute only when the computer offers it`() {
+        assertFalse(MenuRow.MICROPHONE in StreamMenuModel.mainRows(true, 1))
+        val rows = StreamMenuModel.mainRows(true, 1, mic = true)
+        assertEquals(listOf(MenuRow.MUTE, MenuRow.MICROPHONE), rows.take(2))
+        assertEquals(MenuRow.MICROPHONE, StreamMenuModel.mainRows(true, 1, audioOn = false, mic = true).first())
+    }
+
     @Test fun `back row title is the label of the row that opened the page`() {
         assertEquals("Switch display", StreamMenuModel.backTitle(MenuPage.DISPLAYS))
         assertEquals("Resolution", StreamMenuModel.backTitle(MenuPage.RESOLUTION))

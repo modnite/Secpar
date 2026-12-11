@@ -135,6 +135,9 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
     var sending by remember { mutableStateOf(false) }
     var answer by remember { mutableStateOf<String?>(null) }
     val fade = remember { androidx.compose.animation.core.Animatable(0f) }
+    // Other short news from the stream (the microphone stopped) uses the same fading line.
+    var answerIcon by remember { mutableStateOf(R.drawable.lucide_check) }
+    LaunchedEffect(state.notice) { state.notice?.let { answerIcon = R.drawable.lucide_circle_alert; answer = it; state.notice = null } }
     LaunchedEffect(answer) {
         if (answer != null) {
             fade.snapTo(1f); delay(1000)
@@ -186,7 +189,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                     .semantics { contentDescription = "Send logs" }
                     .clickable(enabled = !sending) {
                         sending = true
-                        scope.launch { answer = com.pcremote.account.Diagnostics.send(ctx); sending = false }
+                        scope.launch { val sent = com.pcremote.account.Diagnostics.send(ctx); answerIcon = R.drawable.lucide_check; answer = sent; sending = false }
                     }, contentAlignment = Alignment.Center) {
                     Icon(painterResource(R.drawable.lucide_send), null, Modifier.size(15.dp), tint = if (sending) MenuColors.muted else MenuColors.text)
                 }
@@ -200,7 +203,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
         answer?.let {
             Row(Modifier.padding(top = 8.dp).graphicsLayer { alpha = fade.value }.clip(RoundedCornerShape(13.dp))
                 .background(MenuColors.stripFill).padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(painterResource(R.drawable.lucide_check), null, Modifier.size(13.dp), tint = mint)
+                Icon(painterResource(answerIcon), null, Modifier.size(13.dp), tint = if (answerIcon == R.drawable.lucide_check) mint else MenuColors.muted)
                 Spacer(Modifier.width(6.dp))
                 Text(it, color = MenuColors.text, fontSize = 12.sp, maxLines = 1)
             }
@@ -232,9 +235,13 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, modifier: Modifier
         .border(1.dp, Color(MenuTokens.LINE), RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
         .verticalScroll(rememberScrollState()).padding(MenuTokens.PANEL_PADDING.dp)) {
         if (page == MenuPage.MAIN) {
-            for (row in StreamMenuModel.mainRows(state.canPip, state.displays.size, state.audioOn)) when (row) {
+            for (row in StreamMenuModel.mainRows(state.canPip, state.displays.size, state.audioOn, state.micOffered)) when (row) {
                 MenuRow.MUTE -> StreamMenuRow(R.drawable.lucide_volume_x, row.label, checked = state.muted) {
                     state.muted = !state.muted; a.setMuted(state.muted)
+                }
+                MenuRow.MICROPHONE -> StreamMenuRow(R.drawable.lucide_mic, row.label,
+                    value = if (state.micOn && !state.micLive) StreamMenuModel.MIC_STARTING else null, checked = state.micOn) {
+                    state.micOn = !state.micOn; a.setMic(state.micOn)
                 }
                 MenuRow.KEYBOARD -> StreamMenuRow(R.drawable.lucide_keyboard, row.label, checked = state.keyboardOpen) { a.keyboard(); close() }
                 MenuRow.TRACKPAD -> StreamMenuRow(R.drawable.lucide_mouse, row.label, checked = state.trackpad) {
