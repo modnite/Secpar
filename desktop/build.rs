@@ -6,6 +6,9 @@ fn main() {
             .unwrap_or_else(|_| format!("v{}", env!("CARGO_PKG_VERSION")))
     );
     println!("cargo:rerun-if-changed=../host/src-tauri/icons/icon.ico");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        link_clang_runtime();
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
         let resources = |description: &str| {
@@ -31,5 +34,17 @@ fn main() {
             }
             std::env::set_var("OUT_DIR", &output);
         }
+    }
+}
+
+/// SDL's Objective-C code uses `@available`, which needs `__isPlatformVersionAtLeast` from clang's
+/// runtime library. Clang links it by itself; a Rust link does not, so name it here.
+fn link_clang_runtime() {
+    let Ok(out) = std::process::Command::new("xcrun").args(["clang", "--print-resource-dir"]).output() else { return };
+    let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let lib = std::path::Path::new(&dir).join("lib/darwin");
+    if lib.join("libclang_rt.osx.a").exists() {
+        println!("cargo:rustc-link-search=native={}", lib.display());
+        println!("cargo:rustc-link-lib=static=clang_rt.osx");
     }
 }
