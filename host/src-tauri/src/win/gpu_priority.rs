@@ -1,5 +1,5 @@
 //! GPU scheduling priority for the server process, as Sunshine raises it. On a busy integrated GPU
-//! (Bryan's Intel driving a 3440x1440 screen and a second display) capture and encoding queued
+//! (a friend's Intel driving a 3440x1440 screen and a second display) capture and encoding queued
 //! behind the desktop's own GPU work: 36 ms a frame at 1920x804 and 60 ms at 1288x540, so a smaller
 //! picture didn't help. With the process's GPU work scheduled first they take their few ms again.
 use windows::core::{s, w};
@@ -43,7 +43,7 @@ pub fn raise() -> String {
         let set: unsafe extern "system" fn(HANDLE, i32) -> i32 = std::mem::transmute(set);
         let status = set(GetCurrentProcess(), class);
         // The CPU side too: on 2026-12-10 two software-rendered Android emulators took about 70% of
-        // NIGG10's CPU, and capture, conversion and encoding stalled for up to 195 ms at normal
+        // the main PC's CPU, and capture, conversion and encoding stalled for up to 195 ms at normal
         // priority (frames sent fell to 24-48 a second). Sunshine runs its process high as well.
         let cpu = if SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS).is_ok() { ", CPU priority high" } else { ", CPU priority not raised" };
         let name = if nvidia { "high" } else { "realtime" };

@@ -141,7 +141,7 @@ struct Encoder {
             }
         } else if (qsv) {
             set("preset", quality == 2 ? "slow" : quality == 1 ? "medium" : "veryfast");
-            // Without low power (no fixed-function encoder) one frame took 20-28 ms on Bryan's
+            // Without low power (no fixed-function encoder) one frame took 20-28 ms on a friend's
             // GPU: about 35-50 fps. Two frames in flight let the GPU start the next while it
             // finishes the last, for one frame more delay (owner's choice, 2026-12-05). The
             // frame before the last is always finished when a picture is copied in (FFmpeg

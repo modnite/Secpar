@@ -30,7 +30,7 @@ After this we go back to boring numbers: 4.2.1 and up. Enjoy it while it lasts.
 
 **Files got serious.** Pick a bunch of files and download them in one go, sort by column, filter, and click through the path. Transfers show speed and time left. On your own computers you can now make folders, rename, move and delete. Delete asks first, and friends can't touch your files. You can also turn this off on the host with the new Change files switch.
 
-**Wi-Fi hiccups don't wreck the picture anymore.** I stream from my desktop to my T480 over Wi-Fi, and a hiccup used to turn the picture into blocky JPEG soup, sometimes leaving a chunk of garbage stuck on screen. Now:
+**Wi-Fi hiccups don't wreck the picture anymore.** I stream from my desktop to my laptop over Wi-Fi, and a hiccup used to turn the picture into blocky JPEG soup, sometimes leaving a chunk of garbage stuck on screen. Now:
 - A broken frame is held back until the picture heals, so a hiccup shows as a tiny freeze instead of blocks.
 - Frames that go missing entirely get asked for again.
 - The heal itself is shorter, and the client keeps asking for it until it actually happens.
@@ -47,7 +47,7 @@ Android got all of this too.
 
 ## Thanks
 
-To everyone who sent logs (mostly me, from my T480, lol), and to the robots who read them at all hours. Grab r69 from the [downloads](/#downloads).
+To everyone who sent logs (mostly me, from my laptop, lol), and to the robots who read them at all hours. Grab r69 from the [downloads](/#downloads).
 
 Stay dank. ✌️
 
