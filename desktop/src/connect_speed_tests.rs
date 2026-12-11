@@ -17,8 +17,11 @@ fn fp_hex(byte: u8) -> String {
 fn computer(id: &str, fp: Option<u8>, linked: u8, online: u8) -> OwnedComputer {
     OwnedComputer { id: id.into(), name: format!("PC {}", &id[9..13]), platform: "linux".into(), certificate_fp: fp.map(fp_hex), linked, online, viewers: vec![] }
 }
+/// A complete saved credential: one without the relay ticket goes to the account once per run
+/// to get it (account.rs, connect_owned), which these timing tests are not about.
 fn credential(fp: u8) -> Computer {
-    Computer { id: "22222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into(), name: "PC".into(), hosts: vec!["127.0.0.1".into()], port: 1, fingerprint: [fp; 32], token: "dG9rZW4".into(), relay: None }
+    let relay = secpar_client::control::Relay { url: "wss://relay.invalid".into(), dev: "dev".into(), ticket: "ticket".into() };
+    Computer { id: "22222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into(), name: "PC".into(), hosts: vec!["127.0.0.1".into()], port: 1, fingerprint: [fp; 32], token: "dG9rZW4".into(), relay: Some(relay) }
 }
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
