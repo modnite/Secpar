@@ -1,0 +1,89 @@
+name: Windows release installer
+# Builds Secpar-Windows-x64-setup.exe on a GitHub Windows runner with the same script used for
+# releases (scripts/build-windows-release.ps1), so the published installer comes from a
+# verifiable CI build of this repository. That is what code signing services such as SignPath
+# require before they sign anything. The signing steps are added once the signing service is set up.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Source commit to build
+        type: string
+        required: true
+        default: main
+  pull_request:
+    paths:
+      - .github/workflows/windows-release.yml
+      - scripts/build-windows-release.ps1
+      - scripts/build-themed-windows-installer.ps1
+      - scripts/build-windows-encoder-deps.ps1
+      - scripts/encoder-deps.lock.json
+      - scripts/fetch-windows-controller-deps.ps1
+      - scripts/windows-controllers/**
+      - setup/**
+permissions:
+  contents: read
+concurrency:
+  group: windows-release-${{ github.event.pull_request.number || inputs.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    name: Windows x64 installer
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: host/package-lock.json
+      - name: Install the Tauri bundler
+        run: npm ci --prefix host
+      - name: Fetch the virtual controller files
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/fetch-windows-controller-deps.ps1 -Destination C:\secpar-viiper
+      - name: Restore the encoder libraries
+        id: encoder-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\secpar-encoder
+          key: windows-encoder-${{ hashFiles('scripts/encoder-deps.lock.json', 'scripts/build-windows-encoder-deps.ps1') }}
+      - name: Install the FFmpeg build tools (MSYS2 make, nasm, pkgconf)
+        if: steps.encoder-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\bash.exe -lc 'pacman -S --noconfirm --needed make nasm diffutils pkgconf'
+          if ($LASTEXITCODE) { throw 'MSYS2 package install failed' }
+      - name: Build the encoder libraries (FFmpeg, oneVPL, NVENC/AMF headers)
+        if: steps.encoder-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./scripts/build-windows-encoder-deps.ps1 -CacheRoot C:\secpar-encoder -Jobs 4
+      - name: Save the encoder libraries
+        if: steps.encoder-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\secpar-encoder
+          key: ${{ steps.encoder-cache.outputs.cache-primary-key }}
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $env:SECPAR_FFMPEG_DIR = 'C:\secpar-encoder\ffmpeg-win-full'
+          $installer = ./scripts/build-windows-release.ps1 -EncoderDepsCacheRoot C:\secpar-encoder -ViiperDir C:\secpar-viiper | Select-Object -Last 1
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item -LiteralPath $installer -Destination out/Secpar-Windows-x64-setup.exe
+          Get-AuthenticodeSignature out/Secpar-Windows-x64-setup.exe | Format-List Status, SignerCertificate
+          (Get-FileHash out/Secpar-Windows-x64-setup.exe -Algorithm SHA256).Hash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Secpar-Windows-x64-setup
+          path: out/Secpar-Windows-x64-setup.exe
+          if-no-files-found: error

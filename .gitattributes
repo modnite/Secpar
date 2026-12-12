@@ -1,0 +1,2 @@
+# Third-party notices shipped byte for byte (their checksums are pinned in the release script).
+scripts/windows-controllers/** -text
