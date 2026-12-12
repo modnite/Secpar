@@ -23,6 +23,8 @@ pub struct Shape {
     id: u64,
     rgba: image::RgbaImage,
     hotspot: [u32; 2],
+    /// The standard cursor it is, by CSS name, when the host knows.
+    name: Option<String>,
     pub texture: egui::TextureHandle,
 }
 
@@ -34,10 +36,35 @@ impl Shape {
     pub fn hotspot(&self) -> egui::Vec2 {
         egui::vec2(self.hotspot[0] as f32, self.hotspot[1] as f32)
     }
+    /// This computer's own cursor of the same kind, for a standard host cursor.
+    pub fn icon(&self) -> Option<egui::CursorIcon> {
+        icon(self.name.as_deref()?)
+    }
+}
+
+/// A standard cursor's CSS name (`cursor.shape` `name`) as this computer's own cursor.
+pub fn icon(name: &str) -> Option<egui::CursorIcon> {
+    use egui::CursorIcon as C;
+    Some(match name {
+        "default" => C::Default,
+        "text" => C::Text,
+        "wait" => C::Wait,
+        "progress" => C::Progress,
+        "crosshair" => C::Crosshair,
+        "pointer" => C::PointingHand,
+        "help" => C::Help,
+        "not-allowed" => C::NotAllowed,
+        "move" => C::Move,
+        "ns-resize" => C::ResizeVertical,
+        "ew-resize" => C::ResizeHorizontal,
+        "nwse-resize" => C::ResizeNwSe,
+        "nesw-resize" => C::ResizeNeSw,
+        _ => return None,
+    })
 }
 
 /// Reads a `cursor.shape` PNG. None for anything that is not a sane small image.
-pub fn decode(ctx: &egui::Context, png: &[u8], hotspot: [i32; 2]) -> Option<Shape> {
+pub fn decode(ctx: &egui::Context, png: &[u8], hotspot: [i32; 2], name: Option<String>) -> Option<Shape> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut reader = image::ImageReader::new(std::io::Cursor::new(png)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
@@ -59,6 +86,7 @@ pub fn decode(ctx: &egui::Context, png: &[u8], hotspot: [i32; 2]) -> Option<Shap
         id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         hotspot: [hotspot[0].clamp(0, w as i32 - 1) as u32, hotspot[1].clamp(0, h as i32 - 1) as u32],
         rgba,
+        name,
         texture,
     })
 }
@@ -210,7 +238,7 @@ mod tests {
         let ctx = egui::Context::default();
         let rgba = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 255]));
         let texture = ctx.load_texture("t", egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw()), Default::default());
-        Shape { id: 1, rgba, hotspot, texture }
+        Shape { id: 1, rgba, hotspot, name: None, texture }
     }
 
     #[test]
@@ -238,8 +266,11 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         let ctx = egui::Context::default();
-        let s = decode(&ctx, &png, [9, -3]).unwrap();
+        let s = decode(&ctx, &png, [9, -3], Some("text".into())).unwrap();
         assert_eq!(s.hotspot, [3, 0]);
-        assert!(decode(&ctx, b"not a png", [0, 0]).is_none());
+        assert_eq!(s.icon(), Some(egui::CursorIcon::Text));
+        assert!(decode(&ctx, b"not a png", [0, 0], None).is_none());
+        assert_eq!(icon("ew-resize"), Some(egui::CursorIcon::ResizeHorizontal));
+        assert_eq!(icon("an-app-cursor"), None);
     }
 }

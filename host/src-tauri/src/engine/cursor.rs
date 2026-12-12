@@ -103,6 +103,35 @@ pub fn png(s: &Shape, scale: f32) -> Option<(Vec<u8>, i32, i32)> {
     Some((out, hx, hy))
 }
 
+/// The standard Windows cursor the pointer shows now, by its CSS name, so a client can show its own
+/// system's matching cursor. None for an app's own cursor.
+pub fn standard_name() -> Option<&'static str> {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let mut info = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+    // SAFETY: plain out-param call.
+    unsafe { GetCursorInfo(&mut info) }.ok()?;
+    if info.hCursor.is_invalid() {
+        return None;
+    }
+    let names = [
+        (IDC_ARROW, "default"),
+        (IDC_IBEAM, "text"),
+        (IDC_WAIT, "wait"),
+        (IDC_APPSTARTING, "progress"),
+        (IDC_CROSS, "crosshair"),
+        (IDC_HAND, "pointer"),
+        (IDC_HELP, "help"),
+        (IDC_NO, "not-allowed"),
+        (IDC_SIZEALL, "move"),
+        (IDC_SIZENS, "ns-resize"),
+        (IDC_SIZEWE, "ew-resize"),
+        (IDC_SIZENWSE, "nwse-resize"),
+        (IDC_SIZENESW, "nesw-resize"),
+    ];
+    // SAFETY: the system's shared cursors; nothing is freed.
+    names.into_iter().find(|(id, _)| unsafe { LoadCursorW(None, *id) }.is_ok_and(|c| c == info.hCursor)).map(|(_, name)| name)
+}
+
 use image::ImageEncoder as _;
 
 /// CURSOR plaintext: `x` i16 ‖ `y` i16 (stream pixels) ‖ `visible` u8.

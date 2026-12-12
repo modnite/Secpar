@@ -115,7 +115,7 @@ sealed interface Msg {
     @Serializable @SerialName("remote") data class Remote(val url: String, val dev: String, val ticket: String) : Msg
     @Serializable @SerialName("stream.stop") data object StreamStop : Msg
     @Serializable @SerialName("stream.error") data class StreamError(val code: String, val msg: String = "") : Msg
-    @Serializable @SerialName("cursor.shape") data class CursorShape(val png: String, val hx: Int, val hy: Int) : Msg
+    @Serializable @SerialName("cursor.shape") data class CursorShape(val png: String, val hx: Int, val hy: Int, val name: String? = null) : Msg
 
     /** Client request `{"t":"net"}`; shares its type name with the [Net] reply, so [Wire] handles it. */
     data object NetReq : Msg

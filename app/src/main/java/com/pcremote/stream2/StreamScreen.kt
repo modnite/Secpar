@@ -190,7 +190,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 val b = Base64.decode(m.png, Base64.DEFAULT)
                 val bitmap = BitmapFactory.decodeByteArray(b, 0, b.size)
                 if (bitmap != null && bitmap.width in 1..512 && bitmap.height in 1..512)
-                    cursorShape = HostPointer.Shape(++cursorShapes, bitmap, m.hx, m.hy)
+                    cursorShape = HostPointer.Shape(++cursorShapes, bitmap, m.hx, m.hy, m.name)
             }
         }
     }
@@ -430,6 +430,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             }
             DisposableEffect(capture) { onDispose { capture.setHostRelative(false) } }
             val hostPointer = remember { HostPointer() }
+            val deviceCursors = remember { settings.deviceCursors }
             val sxIcon = pic.w.toFloat() / streaming.w
             val iconStep by remember(sxIcon) { derivedStateOf { HostPointer.step(sxIcon * zoom.scale) } }
             val shapeNow = cursorShape
@@ -438,6 +439,10 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 !hostCur.visible && !cursorEverShown -> androidx.compose.ui.input.pointer.PointerIcon.Default
                 !hostCur.visible -> androidx.compose.ui.input.pointer.PointerIcon(
                     android.view.PointerIcon.getSystemIcon(ctx, android.view.PointerIcon.TYPE_NULL))
+                // "This device's look": the system's own pointer of the same kind.
+                shapeNow != null && deviceCursors && HostPointer.systemType(shapeNow.name) != null ->
+                    androidx.compose.ui.input.pointer.PointerIcon(
+                        android.view.PointerIcon.getSystemIcon(ctx, HostPointer.systemType(shapeNow.name)!!))
                 shapeNow != null -> androidx.compose.ui.input.pointer.PointerIcon(hostPointer.icon(shapeNow, iconStep / 8f))
                 else -> androidx.compose.ui.input.pointer.PointerIcon.Default
             }

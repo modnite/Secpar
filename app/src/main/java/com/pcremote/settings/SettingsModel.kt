@@ -58,6 +58,11 @@ class SettingsModel(private val kv: KeyValue) {
         get() = bool(K_NATURAL, false)
         set(v) = kv.put(K_NATURAL, v.toString())
 
+    /** Over the picture, a standard host cursor (text, hand, resize arrows) shows as this device's own. */
+    var deviceCursors: Boolean
+        get() = bool(K_DEVICE_CURSORS, false)
+        set(v) = kv.put(K_DEVICE_CURSORS, v.toString())
+
     var pointerSpeed: Float
         get() = float(K_POINTER, 1f)
         set(v) = kv.put(K_POINTER, v.coerceIn(0.5f, 3f).toString())
@@ -108,6 +113,7 @@ class SettingsModel(private val kv: KeyValue) {
         const val K_PAD_KIND = "pcremote_pad_kind"
         const val K_NATURAL = "pcremote_natural_scroll"
         const val K_POINTER = "pcremote_pointer_speed"
+        const val K_DEVICE_CURSORS = "pcremote_device_cursors"
         const val K_GYRO = "pcremote_gyro_sensitivity"
 
         fun get(ctx: Context) = SettingsModel(prefsKv(ctx))

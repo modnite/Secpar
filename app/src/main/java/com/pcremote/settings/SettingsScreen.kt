@@ -59,6 +59,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     var haptics by remember { mutableStateOf(model.haptics) }
     var natural by remember { mutableStateOf(model.naturalScroll) }
     var pointer by remember { mutableFloatStateOf(model.pointerSpeed) }
+    var deviceCursors by remember { mutableStateOf(model.deviceCursors) }
     var gyro by remember { mutableFloatStateOf(model.gyroSensitivity) }
     var resolution by remember { mutableStateOf(model.resolution) }
     var fps by remember { mutableIntStateOf(model.frameRate) }
@@ -122,6 +123,12 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         val all = com.pcremote.stream2.EscapeKeys.entries
                         PillsRow("Escape keys", all.map { it.label }, all.indexOf(escapeKeys)) { i ->
                             escapeKeys = all[i]; model.escapeKeys = escapeKeys
+                        }
+                    }
+                    GroupText("Mouse") {
+                        // Text, hand and resize cursors from the computer: its picture of them, or this device's own.
+                        PillsRow("Cursor look", listOf("Host's", "This device's"), if (deviceCursors) 1 else 0) { i ->
+                            deviceCursors = i == 1; model.deviceCursors = deviceCursors
                         }
                     }
                     GroupText("Controllers") {
