@@ -2,6 +2,7 @@ import { hostRoutes } from "./hosts";
 import { deviceKeyRoutes, deviceRoutes } from "./devices";
 import { EFFECTIVE, flags, friendSettings, saveSettings } from "./settings";
 import { passwordRoutes } from "./passwords";
+import { securityRoutes } from "./security";
 import { Events, connect, poke, related } from "./events";
 export { Events };
 import { SignJWT, importJWK, calculateJwkThumbprint, type JWK } from "jose";
@@ -253,6 +254,8 @@ export async function handle(
       touched.spread.add(me.id);
       for (const other of await related(env, me.id)) touched.direct.add(other);
     }
+    const securityResponse = await securityRoutes(request, env, me, hostApi);
+    if (securityResponse) return securityResponse;
     const ownerHostResponse=await hostRoutes(request,env,me,hostApi);
     if(ownerHostResponse)return ownerHostResponse;
     const deviceResponse = await deviceRoutes(request, env, me, { ...hostApi, signing: () => signing(env) });
@@ -649,6 +652,7 @@ export async function cleanup(env: Env) {
     q(env, "DELETE FROM host_challenges WHERE expires<=?", now),
     q(env, "DELETE FROM device_challenges WHERE expires<=?", now),
     q(env, "DELETE FROM email_tokens WHERE expires<=?", now),
+    q(env, "DELETE FROM sign_in_tickets WHERE expires<=?", now),
     q(env, "DELETE FROM oauth_states WHERE expires<=?", now),
     q(env, "DELETE FROM sessions WHERE expires<=?", now),
     q(env, "DELETE FROM device_auth WHERE expires<=?", now),

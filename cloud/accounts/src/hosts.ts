@@ -63,8 +63,10 @@ export async function hostRoutes(request: Request, env: Environment, me: Owner|n
       if(!before||(before.last_seen??0)<=now()-90||before.sharing!==(sharing?1:0)||before.pc!==(pc??"")||before.relay!==(relay??"")||before.viewers!==JSON.stringify(viewers)) api.changed?.(machine.owner);
       await q(env,"UPDATE host_keys SET last_seen=?,sharing=?,pc=NULLIF(?,''),relay=NULLIF(?,''),viewers=? WHERE computer=?",now(),sharing?1:0,pc??"",relay??"",JSON.stringify(viewers),machine.computer).run();
       // The owner's username, so the host can list the owner's own devices under it.
-      const owner=await q(env,"SELECT handle FROM accounts WHERE id=?",machine.owner).first<{handle:string|null}>();
-      return json({...publicMachine,sharing,owner_handle:owner?.handle??null});
+      // trust_epoch: devices paired through the account before this value are no longer trusted
+      // (raised by a password reset and by "Sign out everywhere").
+      const owner=await q(env,"SELECT handle,trust_epoch FROM accounts WHERE id=?",machine.owner).first<{handle:string|null;trust_epoch:number}>();
+      return json({...publicMachine,sharing,owner_handle:owner?.handle??null,trust_epoch:owner?.trust_epoch??0});
     }
     if(path==="/v1/host/link" && method==="DELETE") {
       await unlink(env,machine.computer);
