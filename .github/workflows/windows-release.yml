@@ -48,7 +48,7 @@ jobs:
         run: npm ci --prefix host
       - name: Restore the encoder libraries
         id: encoder-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: C:\secpar-encoder
           key: windows-encoder-${{ hashFiles('scripts/encoder-deps.lock.json', 'scripts/build-windows-encoder-deps.ps1') }}
@@ -62,6 +62,12 @@ jobs:
         if: steps.encoder-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: ./scripts/build-windows-encoder-deps.ps1 -CacheRoot C:\secpar-encoder -Jobs 4
+      - name: Save the encoder libraries
+        if: steps.encoder-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\secpar-encoder
+          key: ${{ steps.encoder-cache.outputs.cache-primary-key }}
       - name: Fetch the virtual controller files
         shell: pwsh
         env:

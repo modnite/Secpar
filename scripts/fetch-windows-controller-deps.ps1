@@ -3,7 +3,7 @@
 # the usbip-win2 0.9.8.1 UDE driver (Microsoft-signed) from its official x64 installer, and the
 # licence notices kept in scripts/windows-controllers. Everything is unmodified upstream output;
 # the release script checks every file against its pinned SHA-256. Needs gh (GH_TOKEN) and, for
-# the driver, innoextract (installed with Chocolatey when missing).
+# the driver, a throwaway machine (the usbip-win2 installer is run unattended to unpack it).
 param([Parameter(Mandatory)][string]$Destination)
 $ErrorActionPreference = 'Stop'
 $work = Join-Path ([IO.Path]::GetTempPath()) 'secpar-controller-deps'
@@ -40,19 +40,19 @@ $asset = $releases.assets | Where-Object { $_.name -eq 'USBip-0.9.8.1-x64.exe' }
 if (!$asset) { throw 'usbip-win2 0.9.8.1 x64 installer not found' }
 $setup = Join-Path $usbip $asset.name
 Invoke-WebRequest $asset.browser_download_url -OutFile $setup -UseBasicParsing
-if (!(Get-Command innoextract -ErrorAction SilentlyContinue)) {
-    choco install innoextract -y --no-progress | Out-Null
-    $env:PATH += ';C:\ProgramData\chocolatey\bin'
-}
-& innoextract -q -s -d (Join-Path $usbip 'x') $setup
-if ($LASTEXITCODE) { throw 'Could not unpack the usbip-win2 installer' }
+# innoextract cannot read newer Inno Setup installers, so run the installer itself unattended into
+# a scratch folder (a throwaway CI machine) and take the driver files from there.
+$installed = Join-Path $usbip 'x'
+$process = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=$installed", "/LOG=$usbip\setup.log" -Wait -PassThru
+Write-Host "usbip-win2 setup exit code $($process.ExitCode)"
+if (!(Test-Path -LiteralPath $installed)) { Get-Content "$usbip\setup.log" -ErrorAction SilentlyContinue | Select-Object -Last 40; throw 'Could not unpack the usbip-win2 installer' }
 $driver = [ordered]@{
     'usbip2_ude.inf' = '1AE9E8DC497929DE1A6BE1291AE1DCA6A19E7FD6C0351E8C266F65DD91F15073'
     'usbip2_ude.sys' = 'ABD4FC43DCE40E027E4ACC884CBFE92433E026206F6565C5EE5284A39441169A'
     'usbip2_ude.cat' = '84DD6CC5985857ADF1514A9EE202210FF3EE1384C9BE40FD49D6810E23E25F3A'
 }
 foreach ($name in $driver.Keys) {
-    Copy-Item -LiteralPath (Find-Pinned (Join-Path $usbip 'x') $name $driver[$name]) -Destination (Join-Path $Destination "driver/$name")
+    Copy-Item -LiteralPath (Find-Pinned $installed $name $driver[$name]) -Destination (Join-Path $Destination "driver/$name")
 }
 
 foreach ($notice in 'NOTICE.txt', 'GPL-3.0.txt', 'VIIPER-dependencies.txt') {
