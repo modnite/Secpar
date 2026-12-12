@@ -566,7 +566,8 @@ impl Video {
         // The host's encoder settings: the same in every viewer's parameters.
         let mut settings = members[0].p.encoder.clone();
         // Encode time while gradual refresh is on: on some Intel GPUs it costs half the frame rate.
-        let mut cost = (Instant::now(), Duration::ZERO, 0u32);
+        // (since, time spent on new pictures, new pictures encoded, all frames encoded)
+        let mut cost = (Instant::now(), Duration::ZERO, 0u32, 0u32);
         // Size steps taken because encoding took too long for the frame rate, and since when it
         // has been fast enough again. Capture waits for encoding, so a slow encoder caps the frame
         // rate (a friend's busy Intel GPU: 23 ms a frame, 40 fps); a smaller picture keeps 60.
@@ -699,7 +700,17 @@ impl Video {
                 // new encoder and a few frames of a still desktop ran 11-14 ms on the main PC's NVENC
                 // (8 ms after), and losing gradual refresh there turned every loss into a key
                 // frame, which pulsed on a lossy link.
-                if !settings.no_refresh && self.enc.refreshing() && cost.2 >= 90 && avg * 100 > interval * 85 {
+                // A busy stream: three in four frames are new pictures, at least 30 a second.
+                let busy = cost.2 >= 90 && cost.2 * 4 >= cost.3 * 3;
+                // Full colour doubles the encoder's work (a frame twice the height). When it uses
+                // more than 60% of the frame time, a few frames a second miss their slot and show
+                // as doubled ones (main PC's NVENC: 11 ms on average, 26-36 ms at worst every
+                // 10 s). 4:2:0 halves it and keeps gradual refresh.
+                if self.packed && busy && avg * 100 > interval * 60 {
+                    crate::log::line(&format!("stream: full colour takes {:.0} ms a frame, too slow for {} fps; switching to 4:2:0", avg.as_secs_f64() * 1000., self.fps));
+                    self.packed = false;
+                    applied.notch = u8::MAX; // reopens the encoder below
+                } else if !settings.no_refresh && self.enc.refreshing() && busy && avg * 100 > interval * 85 {
                     crate::log::line(&format!("stream: gradual refresh slows this encoder ({:.0} ms a frame); recovering with key frames instead", avg.as_secs_f64() * 1000.));
                     settings.no_refresh = true;
                     applied.notch = u8::MAX; // reopens the encoder below
@@ -716,7 +727,7 @@ impl Video {
                 } else {
                     fast_since = None;
                 }
-                cost = (Instant::now(), Duration::ZERO, 0);
+                cost = (Instant::now(), Duration::ZERO, 0, 0);
             }
             // Full colour needs about twice the bits. When the link stays too thin for it, the rest
             // of the stream is 4:2:0: one restart instead of a soupy picture.
@@ -849,6 +860,7 @@ impl Video {
                         let t0 = Instant::now();
                         let encoded = self.enc.encode(&nv12, cap_us, force);
                         { let took = t0.elapsed(); st.encode.add(took); cost.1 += took; cost.2 += 1; }
+                        cost.3 += 1;
                         match encoded {
                             Ok(outs) => {
                                 secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Encode, timing);
@@ -914,7 +926,12 @@ impl Video {
                 let stamp = if pending { cap_us } else { now_us() };
                 let t0 = Instant::now();
                 let encoded = self.enc.encode(&nv12, stamp, force);
-                { let took = t0.elapsed(); st.encode.add(took); cost.1 += took; cost.2 += 1; }
+                // Only new pictures count towards the encoder's speed: a still screen lets the GPU
+                // clock down, and its repeats took 13-14 ms on the main PC's NVENC (full colour)
+                // while busy frames took 11. Judged on those, gradual refresh went off for the
+                // rest of the stream and every loss after it was a key frame (pulsing).
+                { let took = t0.elapsed(); st.encode.add(took); if pending { cost.1 += took; cost.2 += 1; } }
+                cost.3 += 1;
                 let outs = match encoded {
                     Ok(outs) => {
                         fails = 0;
