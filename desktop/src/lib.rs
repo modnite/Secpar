@@ -587,6 +587,7 @@ impl App {
             }}
             let image=egui::ColorImage{size:[640,360],source_size:egui::vec2(640.,360.),pixels};
             app.texture=Some(ctx.load_texture("Stream sample",image,TextureOptions::LINEAR));
+            app.client.device_cursors=std::env::var_os("SECPAR_REVIEW_DEVICE_CURSORS").is_some();
             app.dimensions=[1280,720];app.stream_fps=60;app.status="Direct".into();
             app.client.active_decoder=Some("H.264 · software".into());app.stream_stats=Some((Some(6),18.4,60.));app.rtt_history=[6,7,6,8,7,6,31,7,8,7,6,7,8,7,6,6].map(Some).into_iter().collect();
             app.displays=vec![("1".into(),"Display 1".into()),("2".into(),"Display 2".into())];app.display="1".into();
@@ -621,7 +622,7 @@ impl App {
                         for y in 2..22 { for x in 6..10 { beam.put_pixel(x,y,image::Rgba(if x==7||x==8 {[0,0,0,255]} else {[255,255,255,255]})); } }
                         let mut png=Vec::new();
                         let _=beam.write_to(&mut std::io::Cursor::new(&mut png),image::ImageFormat::Png);
-                        let _=tx.blocking_send(Event::CursorShape{png,hotspot:[8,12]});
+                        let _=tx.blocking_send(Event::CursorShape{png,hotspot:[8,12],name:Some("text".into())});
                         let _=tx.blocking_send(Event::Cursor{x:640,y:360,visible:true});
                         if mode!="text" { let _=tx.blocking_send(Event::Cursor{x:640,y:360,visible:false}); }
                         if mode=="blink" {
@@ -948,6 +949,11 @@ impl App {
             match (&self.cursor_shape, self.cursor.2, self.video_rect) {
                 // A host that never showed a pointer (none plugged in) keeps the local arrow.
                 (_, false, _) if self.cursor_ever_shown => host_cursor::Want::Hidden,
+                // "This device's look": the system's own cursor of the same kind.
+                (Some(shape), true, _) if self.client.device_cursors && shape.icon().is_some() => {
+                    ctx.set_cursor_icon(shape.icon().unwrap_or_default());
+                    host_cursor::Want::Local
+                }
                 (Some(shape), true, Some(picture)) if self.dimensions[0] > 0 => {
                     let points_per_pixel = picture.width() / self.dimensions[0] as f32;
                     host_cursor::Want::Host(shape, host_cursor::scale(points_per_pixel, ctx.pixels_per_point()))
@@ -1245,8 +1251,8 @@ impl App {
                         })
                         .unwrap_or_default();
                 }
-                Event::CursorShape { png, hotspot } => {
-                    if let Some(shape) = host_cursor::decode(ctx, &png, hotspot) {
+                Event::CursorShape { png, hotspot, name } => {
+                    if let Some(shape) = host_cursor::decode(ctx, &png, hotspot, name) {
                         self.cursor_shape = Some(shape);
                     }
                 }

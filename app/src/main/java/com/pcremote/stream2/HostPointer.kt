@@ -13,7 +13,7 @@ import kotlin.math.roundToInt
  */
 class HostPointer {
     /** A shape from the host: its picture, with the hot spot in its pixels. */
-    class Shape(val id: Int, val bitmap: Bitmap, val hx: Int, val hy: Int) {
+    class Shape(val id: Int, val bitmap: Bitmap, val hx: Int, val hy: Int, val name: String? = null) {
         val image: ImageBitmap = bitmap.asImageBitmap()
     }
 
@@ -48,6 +48,23 @@ class HostPointer {
             val x = (hx.coerceIn(0, maxOf(0, w - 1)) * sw / maxOf(1, w)).coerceIn(0, sw - 1)
             val y = (hy.coerceIn(0, maxOf(0, h - 1)) * sh / maxOf(1, h)).coerceIn(0, sh - 1)
             return intArrayOf(sw, sh, x, y)
+        }
+
+        /** A standard cursor's CSS name (`cursor.shape` `name`) as this device's own pointer type. */
+        fun systemType(name: String?): Int? = when (name) {
+            "default" -> PointerIcon.TYPE_ARROW
+            "text" -> PointerIcon.TYPE_TEXT
+            "wait", "progress" -> PointerIcon.TYPE_WAIT
+            "crosshair" -> PointerIcon.TYPE_CROSSHAIR
+            "pointer" -> PointerIcon.TYPE_HAND
+            "help" -> PointerIcon.TYPE_HELP
+            "not-allowed" -> PointerIcon.TYPE_NO_DROP
+            "move" -> PointerIcon.TYPE_ALL_SCROLL
+            "ns-resize" -> PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW
+            "ew-resize" -> PointerIcon.TYPE_HORIZONTAL_DOUBLE_ARROW
+            "nwse-resize" -> PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW
+            "nesw-resize" -> PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW
+            else -> null
         }
 
         /** Lock the mouse once the host has hidden its pointer this long (a pointer hidden while typing blinks back). */

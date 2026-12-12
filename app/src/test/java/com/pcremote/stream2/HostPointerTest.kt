@@ -15,6 +15,12 @@ class HostPointerTest {
         val bad = HostPointer.size(4, 4, 99, -5, 1f)
         assertArrayEquals(intArrayOf(4, 4, 3, 0), bad)
     }
+    @Test fun standardNamesMapToThisDevicesPointers() {
+        assertEquals(android.view.PointerIcon.TYPE_TEXT, HostPointer.systemType("text"))
+        assertEquals(android.view.PointerIcon.TYPE_HORIZONTAL_DOUBLE_ARROW, HostPointer.systemType("ew-resize"))
+        assertNull(HostPointer.systemType("an-app-cursor"))
+        assertNull(HostPointer.systemType(null))
+    }
     @Test fun stepsAreCoarseEnoughToCache() {
         assertEquals(HostPointer.step(1.01f), HostPointer.step(1.04f))
         assertEquals(8, HostPointer.step(1f))

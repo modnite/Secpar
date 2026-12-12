@@ -544,7 +544,7 @@ impl Stream {
         // When the frames carry no pointer, clients draw this one at the position we send. When they do,
         // the video already shows the real pointer and a second one would be a fake.
         if portal.cursor == CursorMode::Hidden {
-            out.send(ServerMsg::CursorShape { png: STANDARD.encode(include_bytes!("arrow.png")), hx: 1, hy: 1 });
+            out.send(ServerMsg::CursorShape { png: STANDARD.encode(include_bytes!("arrow.png")), hx: 1, hy: 1, name: Some("default".into()) });
         }
         out.send(ServerMsg::StreamDisplays { list: displays, current: current_display });
         let ready = ready_template;

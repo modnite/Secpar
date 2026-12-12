@@ -318,8 +318,16 @@ pub enum ServerMsg {
         list: Vec<crate::Display>,
         current: String,
     },
+    /// `name`: the CSS name of the standard cursor it is (`text`, `pointer`, `ew-resize`…), so a
+    /// client can show its own system's cursor instead; absent for an app's own cursor.
     #[serde(rename = "cursor.shape")]
-    CursorShape { png: String, hx: i32, hy: i32 },
+    CursorShape {
+        png: String,
+        hx: i32,
+        hy: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// The host's TURN relayed address, once it relays too (docs/remote-protocol.md).
     #[serde(rename = "stream.cand")]
     StreamCand { c: String },
@@ -805,9 +813,19 @@ mod tests {
             s(&ServerMsg::CursorShape {
                 png: "p".into(),
                 hx: 1,
-                hy: 2
+                hy: 2,
+                name: None
             }),
             serde_json::json!({"t":"cursor.shape","png":"p","hx":1,"hy":2})
+        );
+        assert_eq!(
+            s(&ServerMsg::CursorShape {
+                png: "p".into(),
+                hx: 1,
+                hy: 2,
+                name: Some("text".into())
+            }),
+            serde_json::json!({"t":"cursor.shape","png":"p","hx":1,"hy":2,"name":"text"})
         );
     }
 

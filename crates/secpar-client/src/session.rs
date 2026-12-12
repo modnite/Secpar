@@ -39,7 +39,8 @@ pub enum Event {
     Status(String),
     Video(VideoFrame),
     Audio {packet:Vec<u8>,received_at:Instant},
-    CursorShape { png: Vec<u8>, hotspot: [i32; 2] },
+    /// `name`: the standard cursor it is, by CSS name (`text`, `pointer`…), when the host knows.
+    CursorShape { png: Vec<u8>, hotspot: [i32; 2], name: Option<String> },
     Displays(Value),
     Cursor { x: i16, y: i16, visible: bool },
     Ended(String),
@@ -653,7 +654,8 @@ pub async fn run_with(
                     },
                     "cursor.shape"=>{
                         if let(Some(encoded),Some(hx),Some(hy))=(v["png"].as_str().filter(|s|s.len()<=350_000),v["hx"].as_i64().and_then(|n|i32::try_from(n).ok()),v["hy"].as_i64().and_then(|n|i32::try_from(n).ok())) {
-                            if let Ok(png)=base64::engine::general_purpose::STANDARD.decode(encoded){events.emit(Event::CursorShape{png,hotspot:[hx,hy]})?;}
+                            let name=v["name"].as_str().filter(|n|n.len()<=32&&n.bytes().all(|b|b.is_ascii_lowercase()||b==b'-')).map(str::to_owned);
+                            if let Ok(png)=base64::engine::general_purpose::STANDARD.decode(encoded){events.emit(Event::CursorShape{png,hotspot:[hx,hy],name})?;}
                         }
                     },
                     "clip"=>if clipboard_enabled && v["mime"]=="text/plain" {
