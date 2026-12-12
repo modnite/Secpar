@@ -36,6 +36,8 @@ class ToolbarState {
     /** Stream audio muted on this device only; the host keeps playing. */
     var muted by mutableStateOf(false)
     var resizeNotice by mutableStateOf(false)
+    /** Full colour (4:4:4) asked for: the setting, switched from the stream bar. */
+    var fullColour by mutableStateOf(false)
     /** The computer offers this device a microphone (cap `mic`, and Android can encode Opus). */
     var micOffered by mutableStateOf(false)
     /** Asked for (on) and whether the computer made it ready (live). */
@@ -66,4 +68,6 @@ interface ToolbarActions {
     fun reopenAudio() {}
     fun setMuted(on: Boolean) {}
     fun setMic(on: Boolean) {}
+    /** Full colour (4:4:4) on or off for the running stream; it is asked for again. */
+    fun setFullColour(on: Boolean) {}
 }

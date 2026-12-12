@@ -123,6 +123,19 @@ class StreamController(
         send(Msg.StreamDisplay(id))
     }
 
+    /**
+     * Asks for the same stream again in full colour (4:4:4) or normal colour, from the stream bar. The
+     * host has no switch for a running stream, so it is stopped and asked for again, as [dropFullColour] does.
+     */
+    fun setFullColour(on: Boolean): Boolean {
+        val r = request ?: return false
+        if (r.fullColour == on) return false
+        request = r.copy(fullColour = on)
+        timeout?.cancel(); teardown(); send(Msg.StreamStop)
+        ask()
+        return true
+    }
+
     /** Asks the host to resize the running stream; it answers with a new `stream.ready`, no reconnect. */
     fun selectSize(w: Int, h: Int) { send(Msg.StreamSize(w, h)) }
 

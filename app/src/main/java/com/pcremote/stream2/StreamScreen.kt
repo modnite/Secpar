@@ -92,6 +92,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             pcName = session.pc.name; connecting = session.pc.name
             sizeW = settings.resolution.first; sizeH = settings.resolution.second
             this.shareClipboard = settings.shareClipboard; audioOn = settings.playHostAudio
+            fullColour = settings.fullColour
         }
     }
 
@@ -341,6 +342,13 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 // The old stream says goodbye at once; Windows keeps its stream, so the guard lapses by itself.
                 moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
                 currentController.selectDisplay(id); if (!com.pcremote.guest.GuestSessions.isGuest(pcId)) saveDisplay(ctx, pcId, id); zoom.reset()
+            }
+            override fun setFullColour(on: Boolean) {
+                // Saved as the setting too. The old stream ends as the new one is asked for, so the
+                // reconnect guard holds for a moment, as for a display switch.
+                settings.fullColour = on
+                moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
+                currentController.setFullColour(on)
             }
             override fun selectSize(w: Int, h: Int) {
                 settings.resolution = w to h

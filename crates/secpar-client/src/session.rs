@@ -25,6 +25,10 @@ pub enum Command {
     Display(String),
     /// Resize the running stream (0×0 = the host's native size).
     Size(u32,u32),
+    /// Ask for the same stream again in full colour (4:4:4) or normal colour: the host has no
+    /// switch for a running stream, so this stops it and starts it again on the same route, as the
+    /// Android client does when full colour is too slow.
+    FullColour(bool),
     Clipboard(String),
     ClipboardSharing(bool),
     /// Start or stop sending this device's microphone (hosts that list `mic`).
@@ -510,7 +514,10 @@ pub async fn run_with(
     .map_err(|_| "Stream socket setup failed")??;
     let (peer, mut packets) = Peer::new(socket);
     let mut peer = peer;
-    control::send(&mut conn.socket,json!({"t":"stream.start","w":options.width,"h":options.height,"fps":options.fps,"maxKbps":options.max_kbps,"codecs":["h264"],"audio":options.audio,"cands":cands,"display":options.display,"chroma":if options.chroma444 {"444"} else {""}})).await?;
+    let start_message=|w:u32,h:u32,display:&str,chroma444:bool|json!({"t":"stream.start","w":w,"h":h,"fps":options.fps,"maxKbps":options.max_kbps,"codecs":["h264"],"audio":options.audio,"cands":cands,"display":display,"chroma":if chroma444 {"444"} else {""}});
+    control::send(&mut conn.socket,start_message(options.width,options.height,&options.display,options.chroma444)).await?;
+    // What the stream is now, so a restart for full colour keeps the size and display picked since.
+    let (mut now_size,mut now_display)=((options.width,options.height),options.display.clone());
     if let Some(kind)=pad_kind_message(&options.pad_kind,&conn.caps) {control::send(&mut conn.socket,kind).await?;}
     let mut clipboard_enabled=options.clipboard;
     if clipboard_enabled {control::send(&mut conn.socket,json!({"t":"clip.sub","on":true})).await?;}
@@ -562,8 +569,13 @@ pub async fn run_with(
         tokio::select!{
             command=commands.recv()=>match command{
                 None|Some(Command::Stop)=>break Ok(()),
-                Some(Command::Display(id))=>ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.display","id":id})).await?,
-                Some(Command::Size(w,h))=>ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.size","w":w,"h":h})).await?,
+                Some(Command::Display(id))=>{now_display=id.clone();ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.display","id":id})).await?},
+                Some(Command::Size(w,h))=>{now_size=(w,h);ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.size","w":w,"h":h})).await?},
+                Some(Command::FullColour(on))=>if control_down.is_none() {
+                    // The new stream.ready carries a new session, which resets the receiver.
+                    ctl(&mut conn.socket,false,json!({"t":"stream.stop"})).await?;
+                    ctl(&mut conn.socket,false,start_message(now_size.0,now_size.1,&now_display,on)).await?;
+                },
                 Some(Command::Keyframe)=>if let Some(r)=receiver.as_mut(){emit(r,&peer,Type::Idr,&[])?;},
                 Some(Command::Clipboard(text))=>if clipboard_enabled && text.len()<=1_000_000 {
                     ctl(&mut conn.socket,control_down.is_some(),json!({"t":"clip","mime":"text/plain","data":text})).await?;
