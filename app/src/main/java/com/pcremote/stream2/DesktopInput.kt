@@ -58,6 +58,9 @@ class DesktopInput(private val send: (Msg) -> Unit) {
         buttons = state
     }
 
+    /** A mouse button is still down: the host's pointer mode must not change under a drag. */
+    val buttonsHeld get() = buttons != 0
+
     fun release() {
         keys.toList().forEach { send(Msg.Key(it, false)) }; keys.clear()
         releaseMouse()

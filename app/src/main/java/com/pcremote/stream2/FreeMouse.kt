@@ -22,12 +22,15 @@ internal fun Modifier.freeMouse(
                 val event=awaitPointerEvent()
                 val mouse=event.changes.firstOrNull {it.type==PointerType.Mouse} ?: continue
                 val point=Offset(zoom.toStreamX(mouse.position.x),zoom.toStreamY(mouse.position.y))
-                if (event.type==PointerEventType.Exit || !enabled() || bounds.isEmpty || !bounds.contains(point)) {
+                val b=event.buttons
+                val pressed=b.isPrimaryPressed||b.isSecondaryPressed||b.isTertiaryPressed||b.isBackPressed||b.isForwardPressed
+                // A drag that leaves the picture keeps hold (pinned to its edge) until the button is let go.
+                val dragging=input.buttonsHeld && pressed
+                if (!enabled() || bounds.isEmpty || (!dragging && (event.type==PointerEventType.Exit || !bounds.contains(point)))) {
                     inside(false);input.releaseMouse()
                     continue
                 }
                 inside(true)
-                val b=event.buttons
                 val buttons=(if(b.isPrimaryPressed)MotionEvent.BUTTON_PRIMARY else 0) or
                     (if(b.isSecondaryPressed)MotionEvent.BUTTON_SECONDARY else 0) or
                     (if(b.isTertiaryPressed)MotionEvent.BUTTON_TERTIARY else 0) or

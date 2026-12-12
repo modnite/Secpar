@@ -434,7 +434,13 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             LaunchedEffect(hostCur.visible) { if (hostCur.visible) cursorEverShown = true }
             LaunchedEffect(hostCur.visible, cursorKnown, cursorEverShown, hardwarePointerInView) {
                 if (hostCur.visible || !cursorKnown || !cursorEverShown) capture.setHostRelative(false)
-                else if (hardwarePointerInView) { delay(HostPointer.HIDDEN_MS); capture.setHostRelative(true) }
+                else if (hardwarePointerInView) {
+                    delay(HostPointer.HIDDEN_MS)
+                    // Not in the middle of a drag: capturing lets go of the held button. Windows
+                    // can hide its pointer while something is dragged.
+                    while (desktop.buttonsHeld) delay(50)
+                    capture.setHostRelative(true)
+                }
             }
             DisposableEffect(capture) { onDispose { capture.setHostRelative(false) } }
             val hostPointer = remember { HostPointer() }
