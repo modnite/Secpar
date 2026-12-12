@@ -20,7 +20,7 @@ private val HEX64 = Regex("[a-f0-9]{64}")
 private val DIRECTORY_QUERY = Regex("q=[a-z0-9_]{1,30}")
 private val UUID = Regex("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
 private const val UUID_PATTERN = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"
-private val PERMISSIONS = setOf("view", "audio", "gamepad", "keyboard", "mouse", "clipboard", "files", "browse")
+private val PERMISSIONS = setOf("view", "audio", "gamepad", "keyboard", "mouse", "clipboard", "files", "browse", "mic")
 private val REQUEST_STATE = Regex("[a-z_]{1,20}")
 private val GRANT_TEXT = Regex("[A-Za-z0-9_.-]{1,4096}")
 /** Every path this client calls. The account session is never sent anywhere else on the service. */
@@ -115,7 +115,9 @@ data class Friend(val id: String, val handle: String, val state: String, val req
     /** Keyboard and mouse are set apart. An older service sends only [input], which then decides both. */
     val keyboard: Boolean = input == "full", val mouse: Boolean = input == "full",
     /** Whether this friend may browse your files. An older service leaves it out. */
-    val browse: Boolean = false) {
+    val browse: Boolean = false,
+    /** Whether this friend may send their microphone to your computers. Null: an older service, so no switch. */
+    val mic: Boolean? = null) {
     val accepted get() = state == "accepted"
     val pending get() = state == "pending"
 }
@@ -133,7 +135,9 @@ data class FriendComputer(val id: String, val name: String, val platform: String
     /** What the owner lets this account do there. An older service leaves these out. */
     val connect: String = "ask", val keyboard: Boolean = false, val mouse: Boolean = false,
     /** Whether the owner lets you browse this computer's files. */
-    val browse: Boolean = false)
+    val browse: Boolean = false,
+    /** Whether the owner lets you send your microphone there. */
+    val mic: Boolean = false)
 /** A request to use a friend's computer. [expires] is a Unix second. [permissions] is what the Worker kept. */
 data class AccessRequest(val id: String, val state: String, val expires: Long, val permissions: List<String>) {
     val approved get() = state == "approved"
@@ -180,6 +184,7 @@ interface AccountService {
     suspend fun friendSetting(id: String, input: String?, connect: String?) {}
     suspend fun friendInput(id: String, keyboard: Boolean?, mouse: Boolean?) {}
     suspend fun friendBrowse(id: String, browse: Boolean) {}
+    suspend fun friendMic(id: String, mic: Boolean) {}
     suspend fun requests(): List<ConnectionRequest> = emptyList()
     suspend fun answer(answer: Answer, id: String) {}
     suspend fun friendComputers(): List<FriendComputer> = emptyList()
@@ -256,7 +261,8 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
             Friend(o.text("id").also { valid(UUID.matches(it)) }, o.text("handle").also { valid(safeText(it, 80)) },
                 state, o.text("requester").also { valid(UUID.matches(it)) },
                 input, o.optionalChoice("connect", "ask", "always"), flag("keyboard"), flag("mouse"),
-                (o["browse"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false)
+                (o["browse"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
+                (o["mic"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull)
         }
     }
 
@@ -290,6 +296,11 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
     override suspend fun friendBrowse(id: String, browse: Boolean) {
         pathId(id)
         call("PUT", "/v1/friends/$id/settings", buildJsonObject { put("browse", browse) })
+    }
+
+    override suspend fun friendMic(id: String, mic: Boolean) {
+        pathId(id)
+        call("PUT", "/v1/friends/$id/settings", buildJsonObject { put("mic", mic) })
     }
 
     override suspend fun friendInput(id: String, keyboard: Boolean?, mouse: Boolean?) {
@@ -341,7 +352,8 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
                 o.optionalChoice("connect", "ask", "always"),
                 (o["keyboard"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
                 (o["mouse"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
-                (o["browse"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false)
+                (o["browse"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
+                (o["mic"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false)
         }.getOrNull() }
     }
 

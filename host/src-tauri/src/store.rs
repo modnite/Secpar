@@ -32,6 +32,9 @@ pub struct Config {
     /// Your own devices may make folders, rename, move and delete here (never friends).
     pub allow_file_edits: bool,
     pub allow_clip: bool,
+    /// Connected devices may send their microphone here (a virtual "Secpar Microphone").
+    /// Friends also need the owner's per-friend permission.
+    pub allow_mic: bool,
     /// Friends may connect (they still need your approval or an "any time" setting).
     pub friends: bool,
     pub anywhere: bool,
@@ -54,6 +57,7 @@ impl Default for Config {
             allow_files: true,
             allow_file_edits: true,
             allow_clip: true,
+            allow_mic: false,
             friends: true,
             anywhere: false,
             // empty: the signed-in user's Downloads\Secpar (see Store::files_dir)

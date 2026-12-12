@@ -5,7 +5,7 @@ pub use secpar_host_core::pad::*;
 use std::sync::Arc;
 
 mod viiper;
-pub use viiper::Viiper;
+pub use viiper::{mic_available, VirtualMic, Viiper};
 
 /// The bus for this PC. None when VIIPER or its driver is missing (then `pad` isn't advertised).
 pub fn connect() -> Option<Arc<dyn Bus>> {

@@ -238,6 +238,7 @@ private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: Acc
                 PermissionToggle(R.drawable.lucide_keyboard, "Keyboard", friend.keyboard, Modifier) { acts.friendInput(friend.id, !friend.keyboard, null) }
                 PermissionToggle(R.drawable.lucide_mouse, "Mouse", friend.mouse, Modifier) { acts.friendInput(friend.id, null, !friend.mouse) }
                 PermissionToggle(R.drawable.lucide_folder, "Files", friend.browse, Modifier) { acts.friendBrowse(friend.id, !friend.browse) }
+                friend.mic?.let { mic -> PermissionToggle(R.drawable.lucide_mic, "Microphone", mic, Modifier) { acts.friendMic(friend.id, !mic) } }
             }
         }
     }

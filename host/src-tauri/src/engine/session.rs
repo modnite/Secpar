@@ -54,6 +54,8 @@ pub struct Params {
     pub rect: crate::input::Rect,
     /// The client can show 4:4:4 packed into a double-height 4:2:0 frame (convert_ps).
     pub chroma444: bool,
+    /// The session's microphone on this PC: MIC packets go to it once `dev.start` made it.
+    pub mic: crate::mic::Slot,
 }
 
 /// Packed 4:4:4 doubles the frame height; encoders handle up to 4096 in each direction.
@@ -92,6 +94,8 @@ pub struct Shared {
     history: Mutex<secpar_stream::nack::History>,
     /// This host's own encode-and-send delay, taken off the client's queueing reports.
     host_delay: Mutex<secpar_host_core::bitrate::HostDelay>,
+    /// Where MIC packets go, and the friend's gate that may take the microphone away.
+    mic: Option<(crate::mic::Slot, Option<secpar_host_core::guest_policy::Gate>)>,
 }
 
 fn hdr(typ: Type, frame_id: u32) -> Header {
@@ -117,6 +121,7 @@ impl Shared {
             resize: Mutex::default(),
             history: Mutex::default(),
             host_delay: Mutex::default(),
+            mic: None,
         }
     }
 
@@ -408,6 +413,18 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                     if resent_log.elapsed() >= Duration::from_secs(10) && resent > 0 {
                         crate::log::line(&format!("stream: resent {resent} lost packets in the last 10 s"));
                         (resent, resent_log) = (0, Instant::now());
+                    }
+                }
+            }
+            Type::Mic => {
+                if let Some((slot, gate)) = &sh.mic {
+                    // The same permission as the control connection: the owner can take it away mid-stream.
+                    if gate.as_ref().is_some_and(|g| !g.has("mic")) {
+                        if let Some(mic) = slot.lock().unwrap().take() {
+                            std::thread::spawn(move || drop(mic));
+                        }
+                    } else if let Some(mic) = slot.lock().unwrap().as_ref() {
+                        mic.push(h.frame_id, &p);
                     }
                 }
             }
@@ -1280,6 +1297,7 @@ impl StreamSession {
         let session = u32::from_be_bytes(crate::store::random());
         let mut shared = Shared::new(sock, &key, session, Bitrate::new(p.max_kbps, 0).target());
         shared._stream_slot = Some(permit);
+        shared.mic = Some((p.mic.clone(), p.gate.clone()));
         let sh = Arc::new(shared);
 
         // A display already streaming to another viewer: join its pipeline. Otherwise a video

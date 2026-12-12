@@ -58,13 +58,13 @@ impl Host {
         // The same device back within a few seconds of its control connection dropping (a relay
         // or Wi-Fi blip) picks up the stream it left running, instead of starting a new one.
         let parked = if gate.is_none() { Parked::take(device) } else { None };
-        let (rect, pads, stream, screen, notify) = match parked {
+        let (rect, pads, stream, screen, notify, mic) = match parked {
             Some(p) => {
                 crate::log::line("stream: the device is back; its stream carries on");
                 *p.notify.lock().unwrap() = out.clone();
-                (p.rect, p.pads, Some(p.stream), p.screen, p.notify)
+                (p.rect, p.pads, Some(p.stream), p.screen, p.notify, p.mic)
             }
-            None => (input::Rect::default(), Arc::new(Mutex::new(pads)), None, None, Arc::new(Mutex::new(out.clone()))),
+            None => (input::Rect::default(), Arc::new(Mutex::new(pads)), None, None, Arc::new(Mutex::new(out.clone())), crate::mic::Slot::default()),
         };
         Box::new(HostSession {
             device: device.to_string(),
@@ -86,6 +86,7 @@ impl Host {
             screen,
             gate,
             checked: None,
+            mic,
         })
     }
 }
@@ -107,6 +108,10 @@ impl Handlers for Host {
         if let Some(bus) = self.bus() {
             c.push("pad".into());
             c.extend(bus.kinds().iter().map(|k| format!("pad.{}", k.name())));
+        }
+        // Checked on every connection, so turning it on needs no restart.
+        if self.store.lock().unwrap().config().allow_mic && crate::pad::mic_available() {
+            c.push("mic".into());
         }
         c
     }
@@ -161,6 +166,8 @@ pub struct HostSession {
     /// Set for a friend's session. Everything that reaches the PC asks it first.
     gate: Option<Gate>,
     checked: Option<std::time::Instant>,
+    /// The device's microphone on this PC, once `dev.start` made it; the stream feeds it.
+    mic: crate::mic::Slot,
 }
 
 /// True once a friend's gate is closed. Reads the lock state at most every 20 ms, and an
@@ -176,6 +183,55 @@ fn gate_blocked(gate: &Gate, last: &mut Option<std::time::Instant>) -> bool {
 }
 
 impl HostSession {
+    /// `dev.start` for the microphone: checks this PC's setting and the friend's permission, then
+    /// adds the device on a thread of its own (Windows takes a moment to set it up).
+    fn mic_start(&mut self, kind: &str) -> Option<ServerMsg> {
+        let stop = |code: &str, msg: &str| Some(ServerMsg::DevStop { kind: kind.into(), code: code.into(), msg: msg.into() });
+        if kind != "mic" {
+            return stop("no_device", "This computer cannot use that device.");
+        }
+        if !self.store.lock().unwrap().config().allow_mic {
+            return stop("off_on_host", "Microphones from devices are off in this computer's Hosting settings.");
+        }
+        if self.gate.as_ref().is_some_and(|g| !g.has("mic")) {
+            return stop("not_allowed", "The owner has not allowed your microphone on this computer.");
+        }
+        if self.mic.lock().unwrap().is_some() {
+            return Some(ServerMsg::DevReady { kind: kind.into() });
+        }
+        let (ok, why) = crate::mic::status();
+        if !ok {
+            return stop("no_device", why);
+        }
+        let name = match &self.gate {
+            Some(gate) => gate.handle(),
+            None => self.store.lock().unwrap().device_name(&self.device).unwrap_or_default(),
+        };
+        let (slot, out) = (self.mic.clone(), self.notify.clone());
+        std::thread::spawn(move || {
+            let made = crate::mic::Mic::start(&name);
+            let out = out.lock().unwrap().clone();
+            match made {
+                Ok(mic) => {
+                    *slot.lock().unwrap() = Some(mic);
+                    out.send(ServerMsg::DevReady { kind: "mic".into() });
+                }
+                Err(error) => {
+                    crate::log::line(&format!("mic: {error}"));
+                    out.send(ServerMsg::DevStop { kind: "mic".into(), code: "no_device".into(), msg: error });
+                }
+            }
+        });
+        None
+    }
+
+    /// Removes the microphone, off the control connection's thread.
+    fn mic_stop(&self) {
+        if let Some(mic) = self.mic.lock().unwrap().take() {
+            std::thread::spawn(move || drop(mic));
+        }
+    }
+
     fn allow_clip(&self) -> bool {
         self.store.lock().unwrap().config().allow_clip
     }
@@ -240,10 +296,11 @@ impl Drop for HostSession {
         // (owner, 2026-12-11). An explicit stream.stop has already cleared it. Friends' streams end.
         if self.gate.is_none() {
             if let Some(stream) = self.stream.take() {
-                Parked::park(&self.device, Parked { stream, screen: self.screen.take(), pads: self.pads.clone(), rect: self.rect.clone(), notify: self.notify.clone() });
+                Parked::park(&self.device, Parked { stream, screen: self.screen.take(), pads: self.pads.clone(), rect: self.rect.clone(), notify: self.notify.clone(), mic: self.mic.clone() });
                 return;
             }
         }
+        self.mic_stop();
         if let Some(p) = self.pads.lock().unwrap().as_mut() {
             p.linger(std::time::Duration::from_secs(5));
         }
@@ -257,6 +314,7 @@ struct Parked {
     pads: Arc<Mutex<Option<Pads>>>,
     rect: input::Rect,
     notify: Arc<Mutex<Outbox>>,
+    mic: crate::mic::Slot,
 }
 
 static PARKED: std::sync::LazyLock<secpar_host_core::parking::Parking<Parked>> = std::sync::LazyLock::new(Default::default);
@@ -281,6 +339,9 @@ impl Parked {
         }
         drop(self.stream);
         drop(self.screen);
+        if let Some(mic) = self.mic.lock().unwrap().take() {
+            std::thread::spawn(move || drop(mic));
+        }
     }
 }
 
@@ -302,6 +363,7 @@ impl Session for HostSession {
                 self.pads = p.pads;
                 self.stream = Some(p.stream);
                 self.screen = p.screen;
+                self.mic = p.mic;
             }
         }
         let of = m.t();
@@ -395,7 +457,7 @@ impl Session for HostSession {
                 let (w,h,fps)=crate::engine::session::quality_limit(&self.store.lock().unwrap().config().max_quality,w,h,fps);
                 let display = if display.is_empty() { self.store.lock().unwrap().config().display.clone() } else { display };
                 let encoder=self.store.lock().unwrap().config().encoder.clone();
-                let p = Params { w, h, fps, codecs, max_kbps, encoder, audio, cands, public, display, gate: self.gate.clone(), rect: self.rect.clone(), chroma444: chroma == "444" };
+                let p = Params { w, h, fps, codecs, max_kbps, encoder, audio, cands, public, display, gate: self.gate.clone(), rect: self.rect.clone(), chroma444: chroma == "444", mic: self.mic.clone() };
                 let to = self.notify.clone();
                 let notify: crate::engine::session::Notify = Arc::new(move |m| {
                     let out = to.lock().unwrap().clone();
@@ -576,10 +638,13 @@ impl Session for HostSession {
                 });
                 None
             }
-            // No virtual microphone on Windows yet (docs/stream-protocol.md, Microphone), so `mic` is
-            // never in caps; a client that asks anyway is told plainly.
-            ClientMsg::DevStart { kind } => Some(ServerMsg::DevStop { kind, code: "no_device".into(), msg: "This computer cannot use a microphone from a device yet.".into() }),
-            ClientMsg::DevStop { .. } => None,
+            ClientMsg::DevStart { kind } => self.mic_start(&kind),
+            ClientMsg::DevStop { kind } => {
+                if kind == "mic" {
+                    self.mic_stop();
+                }
+                None
+            }
             _ => err("unsupported", "not supported by this PC yet"),
         }
     }

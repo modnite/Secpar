@@ -118,6 +118,7 @@ A client can send its microphone to the host, which shows it to apps as a microp
 - `dev.stop` from the client removes the virtual microphone. Ending the stream or the connection does too.
 - MIC packets carry Opus at 48 kHz, one channel, 20 ms per packet, with in-band FEC. The host keeps a short jitter buffer (about 40 ms), recovers a single lost packet from the next one's FEC and conceals longer gaps. The host drops MIC packets for a device it has not made ready, and for a friend whose gate no longer allows `mic`.
 - `kind` is `mic` only for now. Other kinds are refused with `dev.stop` code `no_device`.
+- The virtual microphone: on Linux a PipeWire source made with `pw-loopback`; on Windows a USB Audio Class microphone made with VIIPER over the usbip-win2 driver (host/viiper), which Windows' own `usbaudio.sys` drives. Both are named "Secpar Microphone (device name)".
 
 ### Input (phone→host)
 ```json

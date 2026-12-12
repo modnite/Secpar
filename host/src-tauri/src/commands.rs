@@ -146,6 +146,8 @@ pub struct ConfigView {
     config: Config,
     displays: Vec<crate::engine::capture::Display>,
     pad: PadView,
+    /// Whether a device's microphone can be shown here (Hosting, "Microphones from devices").
+    mic: PadView,
     encoders: Vec<crate::engine::encode::Choice>,
     /// This installation carries the virtual display driver.
     vdd: bool,
@@ -163,7 +165,8 @@ fn get_config(app: &App) -> ConfigView {
     config.files_dir = store.files_dir().to_string_lossy().into_owned();
     let (ok, text) = crate::pad::status();
     let encoders=crate::engine::encode::choices(&config.display);
-    ConfigView { config, encoders, displays: crate::engine::capture::displays(), pad: PadView { ok, text }, vdd: crate::win::vdd::available() }
+    let (mic_ok, mic_text) = crate::mic::status();
+    ConfigView { config, encoders, displays: crate::engine::capture::displays(), pad: PadView { ok, text }, mic: PadView { ok: mic_ok, text: mic_text }, vdd: crate::win::vdd::available() }
 }
 
 async fn set_config(app: &App, config: Config) -> Result<(), String> {
