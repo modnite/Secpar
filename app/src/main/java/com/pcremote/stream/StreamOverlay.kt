@@ -129,8 +129,9 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, onLocalUi: (B
         val width = if (page == MenuPage.STATS) 300.dp else 230.dp
         val start = (MenuTokens.BUTTON_MARGIN.dp + pageX).coerceAtMost(maxWidth - width - 12.dp).coerceAtLeast(12.dp)
         val shown = page
+        val listMax = (maxHeight - top - 12.dp).coerceAtLeast(120.dp)
         if (shown != null) Box(Modifier.align(Alignment.TopStart).padding(start = start, top = top, bottom = 12.dp).width(width)) {
-            EdgePanel(state, a, shown, Modifier.heightIn(max = (maxHeight - top - 12.dp).coerceAtLeast(120.dp))) { page = null }
+            EdgePanel(state, a, shown, Modifier.heightIn(max = listMax)) { page = null }
         }
 
     }
