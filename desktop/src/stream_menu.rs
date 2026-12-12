@@ -27,22 +27,6 @@ fn row(ui:&mut egui::Ui,kind:Icon,label:&str,value:&str,arrow:bool,checked:bool,
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A row that does two things: a click on it flips `checked`, and its chevron at the right opens
-/// a page with more. Returns (flipped, opened).
-fn toggle_more_row(ui:&mut egui::Ui,kind:Icon,label:&str,checked:bool,more:&str)->(bool,bool) {
-    let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),34.),Sense::click());
-    let chevron=Rect::from_min_max(egui::pos2(rect.right()-34.,rect.top()),rect.max);
-    let open=ui.interact(chevron,response.id.with("more"),Sense::click()).on_hover_text(more);
-    if response.hovered() || open.hovered() || response.has_focus(){ui.painter().rect_filled(rect,6.,Color32::from_rgb(28,35,47));}
-    if open.hovered(){ui.painter().rect_filled(chevron.shrink(3.),5.,Color32::from_rgb(40,49,64));}
-    icon(ui,kind,Rect::from_min_size(rect.min+egui::vec2(9.,7.),egui::vec2(20.,20.)),TEXT);
-    ui.painter().text(egui::pos2(rect.left()+39.,rect.center().y),Align2::LEFT_CENTER,label,FontId::proportional(14.),TEXT);
-    if checked {icon(ui,Icon::Check,Rect::from_center_size(egui::pos2(chevron.left()-10.,rect.center().y),egui::vec2(18.,18.)),design::ACCENT);}
-    icon(ui,Icon::Chevron,Rect::from_center_size(chevron.center(),egui::vec2(18.,18.)),MUTED);
-    response.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::Checkbox,true,checked,label));
-    (response.clicked(),open.clicked())
-}
-
 pub(crate) const RESIZE_NOTICE_SHOW:std::time::Duration=std::time::Duration::from_millis(2500);
 pub(crate) const RESIZE_NOTICE_HIDE:std::time::Duration=std::time::Duration::from_millis(8500);
 pub(crate) const STRIP_HEIGHT:f32=28.;
@@ -85,34 +69,46 @@ fn divider(ui:&mut egui::Ui) {
 
 use crate::client_settings::{RESOLUTIONS,resolution_label};
 
-/// The chip's width without any of the name: its padding and the chevron.
-const CHIP_MIN: f32 = 44.;
+const CHIP_MIN: f32 = 60.;
 const CHIP_NAME_MAX: f32 = 140.;
 const BARS_W: f32 = 16. * 6. - 2.;
-/// Below these widths (points) the numbers, then the ping bars, leave the bar, as on Android.
-const NUMBERS_FROM: f32 = 480.;
-const BARS_FROM: f32 = 360.;
-/// What the stream bar shows in `avail` points, given the natural widths of the name, the ms and
-/// Disconnect's text. Widths include the 10-point gaps between parts.
+const GAP: f32 = 8.;
+const GLYPH: f32 = 32.;
+/// A dropdown with only its icon and chevron; its value adds its slot and a 6-point gap.
+const DROP_COMPACT: f32 = 12. + 16. + 6. + 10. + 10.;
+/// The bar's translucent fill: the stream shows through it (owner, 2026-12-12).
+const BAR_FILL: Color32 = Color32::from_rgba_premultiplied(6, 8, 11, 175);
+
+/// The one-row stream bar (owner, 2026-12-12): the old floating menu lives in the bar itself, so
+/// the bar never grows taller. Given `avail` points it keeps, in this order, the computer's name
+/// (at least [CHIP_MIN]), the dropdowns' values, the ping bars, then the rest of the name. Every
+/// width is a fixed slot, so a changing value never resizes the bar.
 #[derive(Debug, PartialEq)]
-pub(crate) struct BarLayout { pub chip: f32, pub bars: bool, pub numbers: f32 }
+pub(crate) struct BarLayout { pub chip: f32, pub bars: bool, pub values: bool }
 impl BarLayout {
-    pub(crate) fn fit(avail: f32, logo: bool, ping: bool, controls: bool, name_w: f32, ms_w: f32, disconnect_w: f32) -> Self {
-        // Frame margins, then the parts that always stay.
+    pub(crate) fn fit(avail: f32, logo: bool, ping: bool, controls: bool, name_w: f32, ms_w: f32, disconnect_w: f32, slots: &[f32], glyphs: usize) -> Self {
         let mut room = avail - 12.;
-        if logo { room -= 32. + 10.; }
-        if ping { room -= ms_w + 10.; }
-        // Send logs, the divider, fullscreen, Disconnect.
-        if controls { room -= 32. + 10. + 1. + 10. + 32. + 10. + disconnect_w + 28.; }
-        let chip_natural = if logo { name_w.min(CHIP_NAME_MAX) + 8. + CHIP_MIN } else { 0. };
-        let chip_gap = if logo { 10. } else { 0. };
-        let bars = ping && avail >= BARS_FROM && room - (CHIP_MIN + chip_gap) >= BARS_W + 10.;
-        if bars { room -= BARS_W + 10.; }
-        let chip = if logo { (room - chip_gap).clamp(CHIP_MIN, chip_natural) } else { 0. };
-        room -= chip + chip_gap;
-        let numbers = if (!ping || avail >= NUMBERS_FROM) && room >= 50. { room - 10. } else if !controls { room.max(40.) } else { 0. };
-        Self { chip, bars, numbers }
+        if logo { room -= GLYPH + GAP; }
+        if ping { room -= ms_w + GAP; }
+        if controls {
+            room -= slots.len() as f32 * (DROP_COMPACT + GAP) + 1. + GAP + glyphs as f32 * (GLYPH + GAP) + disconnect_w + 28.;
+        }
+        let natural = name_w.min(CHIP_NAME_MAX) + 28.;
+        let mut chip = 0.;
+        if logo && room >= CHIP_MIN.min(natural) + GAP { chip = CHIP_MIN.min(natural); room -= chip + GAP; }
+        let extra: f32 = slots.iter().map(|s| s + 6.).sum();
+        let values = controls && room >= extra;
+        if values { room -= extra; }
+        let bars = ping && room >= BARS_W + GAP;
+        if bars { room -= BARS_W + GAP; }
+        if chip > 0. { chip = (chip + room.max(0.)).min(natural); }
+        Self { chip, bars, values }
     }
+}
+
+/// The decoder choice as the bar shows it: short, as the list says it in full.
+fn decoder_short(p: video::Preference) -> &'static str {
+    match p { video::Preference::Automatic => "Auto", video::Preference::Software => "Software", video::Preference::Vaapi => "VA-API", _ => "Hardware" }
 }
 
 impl App {
@@ -133,12 +129,14 @@ impl App {
             }));
         // hidden (escape keys + S): no button, and nothing on screen counts as hovering it
         self.stream_menu_button_bounds=Some(button.map_or(Rect::NOTHING,|b|b.response.rect));
-        let mut menu_at=egui::pos2(60.,12.);
+        // Where the open dropdown hangs: under its own control, below the bar.
+        let mut menu_at=egui::pos2(60.,64.);
         if t>0. {
-            // The slim bar from the Signal mock: the computer (opens the menu), the ping bars and the
-            // latest round trip, the compact numbers, Send logs, then fullscreen and Disconnect.
+            // One row (owner, 2026-12-12): the logo, the computer, the ping bars and the latest round
+            // trip, then Resolution, Display and Decoder as dropdowns, then glyph buttons for mute,
+            // the microphone, stream details, full colour, Send logs and fullscreen, and Disconnect.
             // What Send logs answered shows on a small line under the bar, fading out over three
-            // seconds, beside the system banner; the stats themselves stay up (owner, 2026-12-10).
+            // seconds, beside the system banner (owner, 2026-12-10).
             let (sending,answer)={let l=self.strip_logs.lock().unwrap();(l.0,l.1.clone().filter(|(_,at)|at.elapsed()<std::time::Duration::from_secs(3)))};
             if answer.is_some() {ctx.request_repaint();}
             let width=ctx.content_rect().width();
@@ -148,59 +146,55 @@ impl App {
             });
             let full=strip_text(self.dimensions,self.stream_fps,&self.status,self.stream_stats,decoder.as_deref());
             let ping=self.rtt_history.iter().rev().flatten().next().copied().filter(|_|waiting.is_none());
-            let short=if waiting.is_some() {
-                "This computer's Secpar can't resize a live stream yet. Update it there, then pick the resolution again.".to_string()
-            } else {
-                compact_text(self.dimensions,self.stream_fps,self.stream_stats.map(|s|s.1),&self.status)
-            };
             let name=self.computer.as_ref().map(|c|c.name.clone()).unwrap_or_else(||"Secpar".into());
+            let muted=crate::audio::MUTED.load(std::sync::atomic::Ordering::Relaxed);
+            let mic_offered=self.host_caps.iter().any(|c|c=="mic");
+            let display_name=self.displays.iter().find(|(id,_)|*id==self.display).map(|(_,n)|n.clone()).unwrap_or_else(||"Display".into());
+            // (page, icon, tooltip, value, widest value): the dropdowns, each a fixed slot.
+            let mut drops:Vec<(u8,Icon,&str,String,&str)>=vec![(4,Icon::Ratio,"Resolution",resolution_label(self.options.width,self.options.height),"2560 × 1440")];
+            if self.displays.len()>1 {drops.push((2,Icon::Display,"Display",display_name,"Display 88"));}
+            drops.push((1,Icon::Decoder,"Decoder",decoder_short(self.client.decoder).into(),"Hardware"));
+            let glyphs=usize::from(self.client.audio)+usize::from(mic_offered)+4;
             let mut clicks=(false,false,false,false);
+            let mut picked:Option<u8>=None;
+            let (mut mute_click,mut mic_click,mut colour_click)=(false,false,false);
             // How wide the bar was last frame, so the reveal knows where it ends.
             let full_w:f32=ctx.data(|d|d.get_temp(egui::Id::new("stream-bar-width"))).unwrap_or(600.);
             let mut collapse=false;
+            let open_page=self.stream_menu_open.then_some(self.menu_page);
             let bar=egui::Area::new(egui::Id::new("stream-stats")).order(egui::Order::Foreground).interactable(strip)
                 .fixed_pos(egui::pos2(12.,12.)).show(ctx,|ui|{
                     let shown=40.+(full_w-40.).max(0.)*egui::emath::easing::cubic_out(t);
                     ui.set_clip_rect(Rect::from_min_size(egui::pos2(11.,11.),Vec2::new(shown+2.,48.)).intersect(ui.clip_rect()));
-                    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9,12,16,242)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57)))
+                    egui::Frame::new().fill(BAR_FILL).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57)))
                         .corner_radius(22).inner_margin(egui::Margin::symmetric(6,6)).show(ui,|ui|{
                         ui.horizontal(|ui|{
-                            ui.spacing_mut().item_spacing.x=10.;
-                            // The bar fits the window (owner, 2026-12-11: it ran off small and windowed
-                            // windows). Parts give way in the Android bar's order: the numbers below
-                            // 480 points, then the ping bars below 360, and the computer's name shrinks
-                            // to its chevron. The ms, Send logs, fullscreen and Disconnect always stay.
-                            // Fixed slots (owner, 2026-12-11): the ms and the numbers get the room of their
-                            // widest values, so a changing ping or bitrate never resizes the bar. The ms
-                            // slot is held from the start, before the first round trip arrives.
+                            ui.spacing_mut().item_spacing.x=GAP;
+                            let value_font=FontId::proportional(13.);
+                            let slots:Vec<f32>=drops.iter().map(|d|ui.painter().layout_no_wrap(d.4.into(),value_font.clone(),TEXT).size().x).collect();
                             let ms_slot=ui.painter().layout_no_wrap("888 ms".into(),design::display(15.),design::ACCENT).size().x;
-                            let numbers_slot=ui.painter().layout_no_wrap("2160p120 · 888 Mb/s · Direct".into(),FontId::proportional(12.5),MUTED).size().x;
                             let layout=BarLayout::fit(width-24.,!self.menu_button_hidden,waiting.is_none(),waiting.is_none(),
                                 ui.painter().layout_no_wrap(name.clone(),design::display(14.),TEXT).size().x,
                                 ms_slot,
-                                ui.painter().layout_no_wrap("Disconnect".into(),design::display(13.),RED).size().x);
+                                ui.painter().layout_no_wrap("Disconnect".into(),design::display(13.),RED).size().x,
+                                &slots,glyphs);
                             if !self.menu_button_hidden {
                                 // The logo the bar grew from: it folds the bar back into the button.
-                                let (logo,hit)=ui.allocate_exact_size(Vec2::new(32.,32.),Sense::click());
+                                let (logo,hit)=ui.allocate_exact_size(Vec2::new(GLYPH,GLYPH),Sense::click());
                                 let hit=hit.on_hover_text("Close the stream bar");
                                 if hit.hovered() {ui.painter().circle_filled(logo.center(),16.,Color32::from_rgb(22,29,39));}
                                 egui::Image::new((self.mark.id(),egui::vec2(20.,20.))).paint_at(ui,Rect::from_center_size(logo.center(),egui::vec2(20.,20.)));
                                 if hit.clicked() {collapse=true;}
-                                // The computer's name on a raised chip: the stream menu. One line, cut
-                                // with an ellipsis when the window is narrow.
-                                let (rect,hit)=ui.allocate_exact_size(Vec2::new(layout.chip,32.),Sense::click());
-                                let hit=hit.on_hover_text(format!("Stream menu · {name}"));
-                                ui.painter().rect_filled(rect,16.,if hit.hovered()||self.stream_menu_open {Color32::from_rgb(30,38,50)} else {Color32::from_rgb(22,29,39)});
-                                if layout.chip>CHIP_MIN {
+                                // The computer's name on a raised chip, cut with an ellipsis when the window is narrow.
+                                if layout.chip>0. {
+                                    let (rect,hit)=ui.allocate_exact_size(Vec2::new(layout.chip,GLYPH),Sense::hover());
+                                    hit.on_hover_text(name.clone());
+                                    ui.painter().rect_filled(rect,16.,Color32::from_rgb(22,29,39));
                                     let mut job=egui::text::LayoutJob::simple_singleline(name.clone(),design::display(14.),TEXT);
-                                    job.wrap=egui::text::TextWrapping::truncate_at_width(layout.chip-CHIP_MIN);
+                                    job.wrap=egui::text::TextWrapping::truncate_at_width(layout.chip-28.);
                                     let galley=ui.painter().layout_job(job);
                                     ui.painter().galley(egui::pos2(rect.left()+14.,rect.center().y-galley.size().y/2.),galley,TEXT);
                                 }
-                                let chevron=if layout.chip>CHIP_MIN {egui::pos2(rect.right()-17.,rect.center().y)} else {rect.center()};
-                                icon(ui,Icon::ChevronDown,Rect::from_center_size(chevron,egui::vec2(14.,14.)),MUTED);
-                                if hit.clicked() {clicks.0=true;}
-                                menu_at=egui::pos2(rect.left(),rect.bottom()+16.);
                             }
                             if waiting.is_none() {
                                 if layout.bars {
@@ -208,36 +202,56 @@ impl App {
                                     let (bars,_)=ui.allocate_exact_size(Vec2::new(BARS_W,20.),Sense::hover());
                                     design::ping_bars(ui.painter(),bars,&samples,crate::previews::PING_HISTORY);
                                 }
-                                let (slot,hit)=ui.allocate_exact_size(Vec2::new(ms_slot,32.),Sense::hover());
+                                let (slot,hit)=ui.allocate_exact_size(Vec2::new(ms_slot,GLYPH),Sense::hover());
                                 hit.on_hover_text(full.clone());
                                 let (text,colour)=match ping {Some(ms)=>(format!("{ms} ms"),design::ACCENT),None=>("– ms".into(),MUTED)};
                                 let galley=ui.painter().layout_no_wrap(text,design::display(15.),colour);
                                 ui.painter().galley(egui::pos2(slot.left(),slot.center().y-galley.size().y/2.),galley,colour);
-                            }
-                            if layout.numbers>0. {
-                                let galley=ui.painter().layout_no_wrap(short.clone(),FontId::proportional(12.5),MUTED);
-                                let slot=if waiting.is_none() {numbers_slot} else {galley.size().x};
-                                ui.allocate_ui_with_layout(Vec2::new(slot.min(layout.numbers),32.),egui::Layout::left_to_right(egui::Align::Center),|ui|{
-                                    ui.set_min_width(slot.min(layout.numbers));
-                                    ui.add(egui::Label::new(egui::RichText::new(short.clone()).size(12.5).color(if waiting.is_some(){TEXT}else{MUTED})).truncate())
-                                        .on_hover_text(full.clone());
-                                });
+                            } else {
+                                let text="This computer's Secpar can't resize a live stream yet. Update it there, then pick the resolution again.";
+                                ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(TEXT)).truncate());
                             }
                             if waiting.is_none() {
-                                let glyph=|ui:&mut egui::Ui,kind:Icon,tip:&str,enabled:bool|{
-                                    let (rect,hit)=ui.allocate_exact_size(Vec2::new(32.,32.),if enabled {Sense::click()} else {Sense::hover()});
-                                    let hit=hit.on_hover_text(tip);
-                                    if hit.hovered() {ui.painter().circle_filled(rect.center(),16.,Color32::from_rgb(22,29,39));}
-                                    icon(ui,kind,Rect::from_center_size(rect.center(),egui::vec2(16.,16.)),if !enabled {MUTED} else if hit.hovered() {design::ACCENT} else {TEXT});
-                                    hit.clicked()
-                                };
-                                if glyph(ui,Icon::Send,if sending {"Sending logs…"} else {"Send logs to the Secpar developer"},!sending) {clicks.1=true;}
+                                for ((page,kind,tip,value,_),slot) in drops.iter().zip(&slots) {
+                                    let open=open_page==Some(*page);
+                                    let w=DROP_COMPACT+if layout.values {slot+6.} else {0.};
+                                    let (rect,hit)=ui.allocate_exact_size(Vec2::new(w,GLYPH),Sense::click());
+                                    let hit=hit.on_hover_text(format!("{tip}: {value}"));
+                                    let fill=if hit.hovered()||open {Color32::from_rgb(30,38,50)} else {Color32::from_rgb(22,29,39)};
+                                    ui.painter().rect(rect,16.,fill,Stroke::new(1.,if open {design::ACCENT} else {Color32::from_rgb(42,51,64)}),egui::StrokeKind::Inside);
+                                    icon(ui,*kind,Rect::from_center_size(egui::pos2(rect.left()+20.,rect.center().y),egui::vec2(16.,16.)),MUTED);
+                                    if layout.values {
+                                        let mut job=egui::text::LayoutJob::simple_singleline(value.clone(),value_font.clone(),TEXT);
+                                        job.wrap=egui::text::TextWrapping::truncate_at_width(*slot);
+                                        let galley=ui.painter().layout_job(job);
+                                        ui.painter().galley(egui::pos2(rect.left()+34.,rect.center().y-galley.size().y/2.),galley,TEXT);
+                                    }
+                                    icon(ui,if open {Icon::ChevronUp} else {Icon::ChevronDown},Rect::from_center_size(egui::pos2(rect.right()-15.,rect.center().y),egui::vec2(12.,12.)),MUTED);
+                                    if hit.clicked() {picked=Some(*page);}
+                                    if open {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
+                                }
                                 let (line,_)=ui.allocate_exact_size(Vec2::new(1.,20.),Sense::hover());
                                 ui.painter().rect_filled(line,0.,Color32::from_rgb(42,51,64));
-                                if glyph(ui,if self.fs.on {Icon::Windowed} else {Icon::Window},if self.fs.on {"Window"} else {"Fullscreen"},true) {clicks.2=true;}
+                                // A glyph button: on (mint ring and tint) when its thing is on.
+                                let glyph=|ui:&mut egui::Ui,kind:Icon,tip:&str,enabled:bool,on:bool|{
+                                    let (rect,hit)=ui.allocate_exact_size(Vec2::new(GLYPH,GLYPH),if enabled {Sense::click()} else {Sense::hover()});
+                                    let hit=hit.on_hover_text(tip);
+                                    if on {ui.painter().circle_filled(rect.center(),16.,Color32::from_rgb(18,46,38));}
+                                    else if hit.hovered() {ui.painter().circle_filled(rect.center(),16.,Color32::from_rgb(22,29,39));}
+                                    icon(ui,kind,Rect::from_center_size(rect.center(),egui::vec2(16.,16.)),if !enabled {MUTED} else if on||hit.hovered() {design::ACCENT} else {TEXT});
+                                    (hit.clicked(),rect)
+                                };
+                                if self.client.audio && glyph(ui,if muted {Icon::Mute} else {Icon::Audio},if muted {"Unmute audio"} else {"Mute audio"},true,muted).0 {mute_click=true;}
+                                if mic_offered && glyph(ui,Icon::Mic,if self.mic_asked && self.mic.is_none() {"Microphone: starting"} else if self.mic.is_some() {"Stop sending your microphone"} else {"Send your microphone"},true,self.mic.is_some()).0 {mic_click=true;}
+                                let (details,rect)=glyph(ui,Icon::Stats,"Stream details",true,open_page==Some(3));
+                                if details {picked=Some(3);}
+                                if open_page==Some(3) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
+                                if glyph(ui,Icon::Palette,if self.client.full_colour {"Full colour (4:4:4) on"} else {"Full colour (4:4:4) off"},true,self.client.full_colour).0 {colour_click=true;}
+                                if glyph(ui,Icon::FileUp,if sending {"Sending logs…"} else {"Send logs to the Secpar developer"},!sending,false).0 {clicks.1=true;}
+                                if glyph(ui,if self.fs.on {Icon::Windowed} else {Icon::Window},&format!("{} ({})",if self.fs.on {"Window"} else {"Fullscreen"},self.client.escape.chord(keys::Escape::Fullscreen)),true,false).0 {clicks.2=true;}
                                 // Disconnect: a quiet red pill, red text on a dark red fill.
                                 let text=ui.painter().layout_no_wrap("Disconnect".into(),design::display(13.),RED);
-                                let (rect,hit)=ui.allocate_exact_size(Vec2::new(text.size().x+28.,32.),Sense::click());
+                                let (rect,hit)=ui.allocate_exact_size(Vec2::new(text.size().x+28.,GLYPH),Sense::click());
                                 let hit=hit.on_hover_text(self.client.escape.chord(keys::Escape::Disconnect));
                                 ui.painter().rect_filled(rect,16.,if hit.hovered() {Color32::from_rgb(92,32,36)} else {Color32::from_rgb(64,24,28)});
                                 ui.painter().galley(rect.center()-text.size()/2.,text,RED);
@@ -253,7 +267,16 @@ impl App {
             self.strip_send_bounds=Some(bar);
             if !self.menu_button_hidden {self.stream_menu_button_bounds=Some(bar);}
             if collapse && strip {self.show_stream_stats=false;self.stream_menu_open=false;}
-            if clicks.0 {self.stream_menu_open=!self.stream_menu_open;self.menu_page=0;}
+            if let Some(page)=picked {
+                if open_page==Some(page) {self.stream_menu_open=false;} else {self.stream_menu_open=true;self.menu_page=page;}
+            }
+            if mute_click {crate::audio::MUTED.store(!muted,std::sync::atomic::Ordering::Relaxed);}
+            if mic_click {self.toggle_mic();}
+            if colour_click {
+                // Saved as the setting too, and the stream is asked for again in the new colour.
+                self.client.full_colour=!self.client.full_colour;self.client.save();
+                self.send(Command::FullColour(self.client.full_colour));
+            }
             if clicks.2 {self.set_fullscreen(ctx,!self.fs.on);}
             if clicks.3 {secpar_client::connlog::note("stream","ended","Disconnect in the stream bar",0);self.capture(ctx,false);self.send(Command::Stop);self.stream_menu_open=false;}
             if let Some((text,at))=&answer {
@@ -283,93 +306,87 @@ impl App {
                     ctx.request_repaint();
                 });
             }
-        } else { self.strip_send_bounds=None; }
+            self.stream_menu_page(ctx,menu_at,&full);
+        } else {
+            self.strip_send_bounds=None;
+            self.stream_menu_open=false;
+            self.stream_menu_bounds=None;
+        }
+    }
+
+    /// The open dropdown's list, hung under its control in the bar.
+    fn stream_menu_page(&mut self,ctx:&egui::Context,at:Pos2,full:&str) {
         if !self.stream_menu_open {
             self.stream_menu_bounds=None;
             return;
         }
+        let page=self.menu_page;
+        let w=if page==3 {300.} else {220.};
+        let at=egui::pos2(at.x.min(ctx.content_rect().width()-w-28.).max(12.),at.y);
         let panel=egui::Area::new(egui::Id::new("stream-menu-panel")).order(egui::Order::Foreground)
-            .fixed_pos(menu_at).show(ctx,|ui|{
+            .fixed_pos(at).show(ctx,|ui|{
                 egui::Frame::new().fill(Color32::from_rgba_unmultiplied(15,20,27,248)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57))).corner_radius(16).inner_margin(8).show(ui,|ui|{
-                    ui.set_width(250.);ui.spacing_mut().item_spacing.y=0.;
+                    ui.set_width(w);ui.spacing_mut().item_spacing.y=0.;
                     // Scroll bars beside the rows, not over them.
                     ui.spacing_mut().scroll=egui::style::ScrollStyle::solid();
-                    if self.menu_page==0 {
-                        if row(ui,if self.fs.on {Icon::Windowed}else{Icon::Window},if self.fs.on {"Window"}else{"Fullscreen"},&self.client.escape.chord(keys::Escape::Fullscreen),false,false,false).clicked(){self.set_fullscreen(ctx,!self.fs.on);}
-                        if self.client.audio {
-                            let muted=crate::audio::MUTED.load(std::sync::atomic::Ordering::Relaxed);
-                            if row(ui,Icon::Mute,"Mute audio","",false,muted,false).clicked(){crate::audio::MUTED.store(!muted,std::sync::atomic::Ordering::Relaxed);}
+                    if page==1 {
+                        for preference in [video::Preference::Automatic,video::Preference::Software,video::Preference::HARDWARE] {
+                            if preference==video::Preference::HARDWARE && video::hardware_available()==Some(false){continue;}
+                            if row(ui,Icon::Decoder,preference.label(),"",false,self.client.decoder==preference,false).clicked(){
+                                if self.client.decoder!=preference {self.client.decoder=preference;self.client.save();self.decoder=None;self.ensure_video_decoder(ctx);self.client.active_decoder=None;self.send(Command::Keyframe);}
+                                self.stream_menu_open=false;
+                            }
                         }
-                        // Only when the host lets this connection send it (Hosting settings, and the owner for a friend).
-                        if self.host_caps.iter().any(|c|c=="mic") && row(ui,Icon::Mic,"Microphone",if self.mic_asked && self.mic.is_none() {"Starting"} else {""},false,self.mic.is_some(),false).clicked(){self.toggle_mic();}
-                        if row(ui,Icon::Decoder,"Decoder","",true,false,false).clicked(){self.menu_page=1;}
-                        if row(ui,Icon::Display,"Resolution",&resolution_label(self.options.width,self.options.height),true,false,false).clicked(){self.menu_page=4;}
-                        if self.displays.len()>1 && row(ui,Icon::Display,"Switch display","",true,false,false).clicked(){self.menu_page=2;}
-                        // The stats bar toggles right here (owner: no separate step). Audio is not an
-                        // item of its own (owner, 2026-12-10): its details sit behind the chevron, with
-                        // the rest of the stream's numbers. Clipboard sharing lives in Settings.
-                        let (flip,open)=toggle_more_row(ui,Icon::Stats,"Stream stats",self.show_stream_stats,"Audio details");
-                        if flip {self.show_stream_stats=!self.show_stream_stats;}
-                        if open {self.menu_page=3;}
+                        if let Some(active)=&self.client.active_decoder {ui.add_space(8.);ui.horizontal(|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(active).size(11.).color(MUTED));});}
+                    } else if page==4 {
+                        for (w,h) in RESOLUTIONS {
+                            let current=self.options.width==w && self.options.height==h;
+                            if row(ui,Icon::Ratio,&resolution_label(w,h),"",false,current,false).clicked(){
+                                if !current {self.options.width=w;self.options.height=h;self.send(Command::Size(w,h));self.resize_wait=Some((std::time::Instant::now(),(w,h)));}
+                                self.stream_menu_open=false;
+                            }
+                        }
+                    } else if page==2 {
+                        let mut selected=None;
+                        design::scroll(ui, egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-90.).max(80.)),|ui|{
+                            for (id,name) in &self.displays {if row(ui,Icon::Display,name,"",false,self.display==*id,false).clicked(){selected=Some(id.clone());}}
+                            // The others can also open beside this one, each in its own window.
+                            if let Some(computer)=self.computer.clone().filter(|_| !self.guest_session && self.displays.len()>1) {
+                                divider(ui);
+                                ui.horizontal(|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new("Open in a new window").size(12.).color(MUTED));});
+                                ui.add_space(4.);
+                                for (id,name) in self.displays.iter().filter(|(id,_)| *id!=self.display) {
+                                    if row(ui,Icon::Display,name,"",false,false,false).clicked(){
+                                        if let Err(e)=crate::viewer::open(&computer,id,name,&self.options){self.status=format!("Could not open another window: {e}");}
+                                        self.stream_menu_open=false;
+                                    }
+                                }
+                            }
+                        });
+                        if let Some(id)=selected {self.display=id.clone();self.send(Command::Display(id));self.stream_menu_open=false;}
+                    } else {
+                        // Stream details: the full numbers, then the audio, as the old Stream stats page.
+                        design::scroll(ui, egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-110.).max(80.)),|ui|{
+                            let details=self.audio.as_ref().map(|a|a.details());
+                            egui::Frame::new().inner_margin(egui::Margin{left:FOOTER_LEFT as i8,right:FOOTER_LEFT as i8,top:4,bottom:4}).show(ui,|ui|{
+                                ui.spacing_mut().item_spacing.y=4.;
+                                ui.label(egui::RichText::new("Video").size(11.).color(MUTED));
+                                ui.label(egui::RichText::new(full.replace("   ·   ","\n")).size(12.).color(TEXT));
+                                ui.add_space(6.);
+                                ui.label(egui::RichText::new("Audio").size(11.).color(MUTED));
+                                if let Some(note)=&self.notice {ui.label(egui::RichText::new(note).size(12.).color(RED));}
+                                if let Some(error)=&self.audio_error {ui.label(error);}
+                                if self.audio.is_none() && self.audio_error.is_none() {ui.label(egui::RichText::new(AUDIO_OFF).size(12.).color(MUTED));}
+                                if let Some(details)=&details {ui.label(egui::RichText::new(details).size(12.).color(TEXT));}
+                            });
+                            if let Some(details)=details {if row(ui,Icon::Clipboard,"Copy details","",false,false,false).clicked(){ui.ctx().copy_text(details);}}
+                            if self.client.audio && row(ui,Icon::Audio,"Reopen output","",false,false,false).clicked(){self.open_audio();}
+                        });
                         divider(ui);
-                        if row(ui,Icon::Exit,"Disconnect",&self.client.escape.chord(keys::Escape::Disconnect),false,false,true).clicked(){self.capture(ctx,false);self.send(Command::Stop);self.stream_menu_open=false;}
-                        ui.add_space(5.);ui.horizontal(|ui|{
+                        ui.horizontal(|ui|{
                             ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(concat!("Secpar ",env!("CARGO_PKG_VERSION"))).size(10.).color(MUTED));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(format!("Escape keys {}",self.client.escape.label())).size(10.).color(MUTED));});
                         });
-                    } else {
-                        let page=self.menu_page;
-                        let title=match page {1=>"Decoder",2=>"Displays",4=>"Resolution",_=>"Stream stats"};
-                        if row(ui,Icon::Back,title,"",false,false,false).clicked(){self.menu_page=0;}
-                        divider(ui);
-                        if page==1 {
-                            for preference in [video::Preference::Automatic,video::Preference::Software,video::Preference::HARDWARE] {
-                                if preference==video::Preference::HARDWARE && video::hardware_available()==Some(false){continue;}
-                                if row(ui,Icon::Decoder,preference.label(),"",false,self.client.decoder==preference,false).clicked(){
-                                    if self.client.decoder!=preference {self.client.decoder=preference;self.client.save();self.decoder=None;self.ensure_video_decoder(ctx);self.client.active_decoder=None;self.send(Command::Keyframe);}
-                                    self.menu_page=0;
-                                }
-                            }
-                            if let Some(active)=&self.client.active_decoder {ui.add_space(8.);ui.label(egui::RichText::new(active).size(11.).color(MUTED));}
-                        } else if page==4 {
-                            for (w,h) in RESOLUTIONS {
-                                let current=self.options.width==w && self.options.height==h;
-                                if row(ui,Icon::Display,&resolution_label(w,h),"",false,current,false).clicked(){
-                                    if !current {self.options.width=w;self.options.height=h;self.send(Command::Size(w,h));self.resize_wait=Some((std::time::Instant::now(),(w,h)));}
-                                    self.menu_page=0;
-                                }
-                            }
-                        } else if page==2 {
-                            let mut selected=None;
-                            design::scroll(ui, egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-90.).max(80.)),|ui|{
-                                for (id,name) in &self.displays {if row(ui,Icon::Display,name,"",false,self.display==*id,false).clicked(){selected=Some(id.clone());}}
-                                // The others can also open beside this one, each in its own window.
-                                if let Some(computer)=self.computer.clone().filter(|_| !self.guest_session && self.displays.len()>1) {
-                                    ui.add_space(6.);
-                                    ui.label(egui::RichText::new("Open in a new window").size(12.).color(MUTED));
-                                    for (id,name) in self.displays.iter().filter(|(id,_)| *id!=self.display) {
-                                        if row(ui,Icon::Display,name,"",false,false,false).clicked(){
-                                            if let Err(e)=crate::viewer::open(&computer,id,name,&self.options){self.status=format!("Could not open another window: {e}");}
-                                            self.menu_page=0;
-                                        }
-                                    }
-                                }
-                            });
-                            if let Some(id)=selected {self.display=id.clone();self.send(Command::Display(id));self.menu_page=0;}
-                        } else {
-                            design::scroll(ui, egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-170.).max(80.)),|ui|{
-                                ui.add_space(4.);
-                                let details=self.audio.as_ref().map(|a|a.details());
-                                egui::Frame::new().inner_margin(egui::Margin{left:FOOTER_LEFT as i8,..Default::default()}).show(ui,|ui|{
-                                    if let Some(note)=&self.notice {ui.label(egui::RichText::new(note).size(12.).color(RED));}
-                                    if let Some(error)=&self.audio_error {ui.label(error);}
-                                    if self.audio.is_none() && self.audio_error.is_none() {ui.label(egui::RichText::new(AUDIO_OFF).size(12.).color(MUTED));}
-                                    if let Some(details)=&details {ui.label(egui::RichText::new(details).size(12.).color(TEXT));}
-                                });
-                                if let Some(details)=details {if row(ui,Icon::Clipboard,"Copy details","",false,false,false).clicked(){ui.ctx().copy_text(details);}}
-                                if self.client.audio && row(ui,Icon::Audio,"Reopen output","",false,false,false).clicked(){self.open_audio();}
-                            });
-                        }
                     }
                 });
             });
@@ -401,20 +418,20 @@ mod tests {
     }
     #[test]
     fn bar_fits_every_window_width() {
-        // 1280-wide window: everything, name at full width.
-        let wide = BarLayout::fit(1256., true, true, true, 90., 40., 70.);
-        assert!(wide.bars && wide.numbers > 100. && wide.chip == 90. + 8. + CHIP_MIN);
-        // 640 (the smallest supported): numbers still fit beside a full name.
-        let small = BarLayout::fit(616., true, true, true, 90., 40., 70.);
-        assert!(small.bars && small.chip == 90. + 8. + CHIP_MIN);
-        // Narrower: the numbers go first, then the bars, then the name shrinks; the total never overflows.
-        for avail in [460., 400., 340., 300., 260.] {
-            let l = BarLayout::fit(avail, true, true, true, 200., 40., 70.);
-            assert_eq!(l.numbers, 0., "numbers at {avail}");
-            let used = 12. + 42. + l.chip + 10. + if l.bars { BARS_W + 10. } else { 0. } + 50. + 32. + 10. + 1. + 10. + 32. + 10. + 98.;
-            assert!(used <= avail || l.chip == CHIP_MIN, "{avail}: {used} {l:?}");
+        let slots = [70., 60., 55.];
+        let need = |l: &BarLayout| 12. + 40. + if l.chip > 0. { l.chip + GAP } else { 0. } + if l.bars { BARS_W + GAP } else { 0. } + 40. + GAP
+            + slots.iter().map(|s| DROP_COMPACT + GAP + if l.values { s + 6. } else { 0. }).sum::<f32>() + 1. + GAP + 6. * (GLYPH + GAP) + 98.;
+        // Wide: everything, the name at full width.
+        let wide = BarLayout::fit(1400., true, true, true, 90., 40., 70., &slots, 6);
+        assert!(wide.bars && wide.values && wide.chip == 90. + 28.);
+        // Narrower: the bars go first, then the values, then the name shrinks to its minimum.
+        let mid = BarLayout::fit(need(&BarLayout { chip: CHIP_MIN, bars: false, values: true }), true, true, true, 90., 40., 70., &slots, 6);
+        assert!(!mid.bars && mid.values && mid.chip >= CHIP_MIN);
+        for avail in [1000., 900., 800., 700.] {
+            let l = BarLayout::fit(avail, true, true, true, 200., 40., 70., &slots, 6);
+            assert!(need(&l) <= avail + 0.5 || (!l.values && !l.bars), "{avail}: {l:?}");
         }
-        assert!(!BarLayout::fit(340., true, true, true, 90., 40., 70.).bars);
+        assert!(!BarLayout::fit(700., true, true, true, 90., 40., 70., &slots, 6).values);
     }
     #[test]
     fn menu_strings() {
