@@ -1,17 +1,21 @@
-//! Secpar Setup: the window people see when they install or update Secpar on Windows, drawn in
-//! the app's own look (custom title bar, Signal buttons, fields and progress). The NSIS installer
-//! Tauri builds rides inside this exe and does the actual work, silently.
+//! Secpar Setup: the window people see when they install, update or remove Secpar on Windows,
+//! drawn in the app's own look (custom title bar, Signal buttons, fields and progress).
 //!
-//! Command-line installs (`/S`, `/P`, `/UPDATE`, `/NS`, `/D=…`; the service's silent updates
-//! use `/S /UPDATE`) skip the window and run that installer with the same arguments.
+//! The app's files ride at the end of this exe (payload.rs) and Setup puts them in place itself
+//! (install.rs). Installed, the same program without the files is `uninstall.exe`.
+//!
+//! Command-line installs keep the NSIS switches the updater and scripts use: `/S` (silent),
+//! `/UPDATE` (keep shortcuts as they are), `/NS` (no desktop shortcut), `/D=folder`, `/P`.
 #![windows_subsystem = "windows"]
 
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
+mod install;
+mod payload;
+mod window;
+
+use egui::{Color32, CornerRadius, RichText, Stroke};
 use std::sync::{Arc, Mutex};
 
-const PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.bin"));
 const VERSION: &str = env!("SECPAR_SETUP_VERSION");
-const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Secpar";
 
 const ACCENT: Color32 = Color32::from_rgb(10, 255, 182);
 const BG: Color32 = Color32::from_rgb(6, 8, 11);
@@ -27,29 +31,120 @@ const DISPLAY: &str = "display";
 const BOLD: &str = "bold";
 const CONTROL: f32 = 36.;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Install,
+    Uninstall,
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| is_installer_switch(a)) {
-        std::process::exit(passthrough(&args));
-    }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Secpar Setup")
-            .with_inner_size([560., 400.])
-            .with_resizable(false)
-            .with_maximize_button(false)
-            .with_decorations(false)
-            .with_transparent(false)
-            .with_icon(icon()),
-        centered: true,
-        ..Default::default()
+    let exe = std::env::current_exe().unwrap_or_default();
+    let payload = payload::read(&exe).ok().flatten();
+    let review = std::env::var("SECPAR_SETUP_PAGE").ok();
+    let mode = match (&payload, review.as_deref()) {
+        (_, Some(page)) if page.starts_with("uninstall") => Mode::Uninstall,
+        (Some(p), _) if !p.has_files() => Mode::Uninstall,
+        _ => Mode::Install,
     };
-    let _ = eframe::run_native("Secpar Setup", options, Box::new(|cc| Ok(Box::new(Setup::new(cc)))));
+    // The elevated half of a window install or removal: do the work and report by exit code.
+    if args.first().is_some_and(|a| a == "--apply") {
+        std::process::exit(apply(&exe, payload.as_ref(), mode, &args[1..], |_| {}));
+    }
+    if args.iter().any(|a| is_installer_switch(a)) {
+        std::process::exit(silent(&exe, payload.as_ref(), mode, &args));
+    }
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(if mode == Mode::Install { "Secpar Setup" } else { "Uninstall Secpar" })
+        .with_inner_size([560., 400.])
+        .with_resizable(false)
+        .with_maximize_button(false)
+        .with_decorations(false)
+        .with_transparent(false)
+        .with_visible(false)
+        .with_icon(icon());
+    let has_files = payload.as_ref().is_some_and(|p| p.has_files());
+    let make = Box::new(move |ctx: &egui::Context, window: &winit::window::Window| -> Box<dyn window::Page> {
+        Box::new(Setup::new(ctx, window, mode, has_files, review))
+    });
+    if let Err(err) = window::run(viewport, make) {
+        log(&format!("window: {err}"));
+    }
 }
 
 fn is_installer_switch(arg: &str) -> bool {
     let upper = arg.to_ascii_uppercase();
     matches!(upper.as_str(), "/S" | "/P" | "/UPDATE" | "/NS" | "/R") || upper.starts_with("/D=") || upper.starts_with("/ARGS")
+}
+
+/// Silent runs leave a line here, since nobody sees them (the updater runs Setup as SYSTEM).
+fn log(line: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("secpar-setup.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{} {VERSION}: {line}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+    }
+}
+
+/// `/S` and friends: no window. Asks for administrator rights the usual way when not elevated.
+fn silent(exe: &std::path::Path, payload: Option<&payload::Payload>, mode: Mode, args: &[String]) -> i32 {
+    let upper: Vec<String> = args.iter().map(|a| a.to_ascii_uppercase()).collect();
+    let mut apply_args = vec![];
+    if upper.iter().any(|a| a == "/NS") {
+        apply_args.push("--no-shortcut".to_string());
+    }
+    if upper.iter().any(|a| a == "/UPDATE") {
+        apply_args.push("--update".to_string());
+    }
+    // NSIS reads /D= raw to the end of the line, unquoted, so a folder with spaces arrives split.
+    if let Some(at) = upper.iter().position(|a| a.starts_with("/D=")) {
+        apply_args.push(format!("--folder={}", args[at..].join(" ")[3..].trim()));
+    }
+    if install::elevated() {
+        return apply(exe, payload, mode, &apply_args, |_| {});
+    }
+    let params = std::iter::once("--apply".to_string()).chain(apply_args.iter().map(|a| quote(a))).collect::<Vec<_>>().join(" ");
+    match install::run_elevated(&params) {
+        Ok(code) => code as i32,
+        Err(err) => {
+            log(&err);
+            1223
+        }
+    }
+}
+
+fn quote(arg: &str) -> String {
+    if arg.contains(' ') { format!("\"{}\"", arg.trim_end_matches('\\')) } else { arg.to_string() }
+}
+
+/// Installs or removes Secpar in this (elevated) process. 0 is success.
+fn apply(exe: &std::path::Path, payload: Option<&payload::Payload>, mode: Mode, args: &[String], progress: impl FnMut(f32)) -> i32 {
+    let Some(payload) = payload else {
+        log("no files appended to this copy of Setup");
+        return 2;
+    };
+    let result = match mode {
+        Mode::Install if payload.has_files() => {
+            let options = install::Options {
+                folder: args.iter().find_map(|a| a.strip_prefix("--folder=")).map(str::to_string),
+                desktop_shortcut: !args.iter().any(|a| a == "--no-shortcut"),
+                update: args.iter().any(|a| a == "--update"),
+            };
+            install::install(exe, payload, &options, progress)
+        }
+        Mode::Install => Err("This copy of Secpar Setup has no installer inside it.".into()),
+        Mode::Uninstall => install::uninstall(exe, payload),
+    };
+    match result {
+        Ok(()) => {
+            log(if mode == Mode::Install { "installed" } else { "removed" });
+            0
+        }
+        Err(err) => {
+            log(&err);
+            1
+        }
+    }
 }
 
 fn icon() -> egui::IconData {
@@ -61,165 +156,108 @@ fn icon() -> egui::IconData {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Running the NSIS installer
-
-/// Writes the NSIS installer to a fresh folder in %TEMP% and returns its path.
-fn unpack() -> Result<std::path::PathBuf, String> {
-    if PAYLOAD.is_empty() {
-        return Err("This copy of Secpar Setup has no installer inside it.".into());
-    }
-    let dir = std::env::temp_dir().join(format!("secpar-setup-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not prepare the installer: {e}"))?;
-    let path = dir.join("Secpar-installer.exe");
-    std::fs::write(&path, PAYLOAD).map_err(|e| format!("Could not prepare the installer: {e}"))?;
-    Ok(path)
-}
-
-fn clean(path: &std::path::Path) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
-/// Silent and scripted installs: the same arguments straight to the NSIS installer.
-fn passthrough(args: &[String]) -> i32 {
-    let Ok(path) = unpack() else { return 2 };
-    let code = match std::process::Command::new(&path).args(args).status() {
-        Ok(status) => status.code().unwrap_or(1),
-        // Not elevated: the installer needs admin, so ask Windows the usual way.
-        Err(e) if e.raw_os_error() == Some(740) => run_elevated(&path, &args.join(" ")).unwrap_or(1) as i32,
-        Err(_) => 1,
-    };
-    clean(&path);
-    code
-}
-
-fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() }
-
-/// Runs `path` as administrator (Windows asks first) and waits. Returns its exit code.
-fn run_elevated(path: &std::path::Path, params: &str) -> Result<u32, String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
-    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-    let verb = wide("runas");
-    let file = wide(&path.to_string_lossy());
-    let params = wide(params);
-    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = SEE_MASK_NOCLOSEPROCESS;
-    info.lpVerb = verb.as_ptr();
-    info.lpFile = file.as_ptr();
-    info.lpParameters = params.as_ptr();
-    info.nShow = 0;
-    unsafe {
-        if ShellExecuteExW(&mut info) == 0 {
-            return Err(if GetLastError() == 1223 {
-                "Windows didn't get permission to install. Select Try again to ask again.".into()
-            } else {
-                "Windows could not start the installer.".into()
-            });
-        }
-        if info.hProcess.is_null() {
-            return Err("Windows could not start the installer.".into());
-        }
-        WaitForSingleObject(info.hProcess, INFINITE);
-        let mut code = 1u32;
-        GetExitCodeProcess(info.hProcess, &mut code);
-        CloseHandle(info.hProcess);
-        Ok(code)
-    }
-}
-
-fn registry(name: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
-    let key = wide(UNINSTALL_KEY);
-    let value = wide(name);
-    let mut buffer = vec![0u16; 1024];
-    let mut size = (buffer.len() * 2) as u32;
-    let status = unsafe {
-        RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buffer.as_mut_ptr().cast(), &mut size)
-    };
-    if status != 0 {
-        return None;
-    }
-    let text = String::from_utf16_lossy(&buffer[..(size as usize / 2).saturating_sub(1)]);
-    let text = text.trim().trim_matches('"').to_string();
-    (!text.is_empty()).then_some(text)
-}
-
-fn default_folder() -> String {
-    let base = std::env::var("ProgramW6432").or_else(|_| std::env::var("ProgramFiles")).unwrap_or_else(|_| r"C:\Program Files".into());
-    format!(r"{base}\Secpar")
-}
-
-// ---------------------------------------------------------------------------------------------
 // The window
 
 #[derive(Clone, PartialEq)]
 enum Step {
     Ready,
-    Installing,
+    Working,
     Done,
     Failed(String),
 }
 
 struct Setup {
+    mode: Mode,
     step: Arc<Mutex<Step>>,
+    /// How far the files are, when this process does the work itself (0 to 1).
+    done: Arc<Mutex<Option<f32>>>,
     /// The installed version and folder, when Secpar is already here.
     existing: Option<(String, String)>,
+    /// This copy carries the app's files (false only for an empty build under review).
+    has_files: bool,
     folder: String,
     shortcut: bool,
     started: f64,
+    review: bool,
     wordmark: egui::TextureHandle,
 }
 
 impl Setup {
-    fn new(cc: &eframe::CreationContext) -> Self {
-        configure(&cc.egui_ctx);
-        round_corners(cc);
+    fn new(ctx: &egui::Context, window: &winit::window::Window, mode: Mode, has_files: bool, review: Option<String>) -> Self {
+        configure(ctx);
+        round_corners(window);
         let wordmark = {
             let image = image::load_from_memory(include_bytes!("../../assets/branding/secpar-wordmark-light.png")).expect("wordmark").to_rgba8();
             let size = [image.width() as usize, image.height() as usize];
-            cc.egui_ctx.load_texture("wordmark", egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()), egui::TextureOptions::LINEAR)
+            ctx.load_texture("wordmark", egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()), egui::TextureOptions::LINEAR)
         };
-        let review = std::env::var("SECPAR_SETUP_PAGE").ok();
         let existing = match review.as_deref() {
-            Some(page) if page.starts_with("update") => Some(("4.2.0-r68".to_string(), r"C:\Program Files\Secpar".to_string())),
+            Some(page) if page.starts_with("update") || page.starts_with("uninstall") => Some(("4.2.0-r68".to_string(), install::default_folder())),
             Some(_) => None,
-            None => registry("DisplayVersion").zip(registry("InstallLocation")),
+            None => install::existing(),
         };
         let step = match review.as_deref() {
-            Some(p) if p.ends_with("installing") => Step::Installing,
+            Some(p) if p.ends_with("installing") || p.ends_with("removing") => Step::Working,
             Some(p) if p.ends_with("done") => Step::Done,
-            Some(p) if p.ends_with("failed") => Step::Failed("Windows didn't get permission to install. Select Try again to ask again.".into()),
+            Some(p) if p.ends_with("failed") => Step::Failed("Windows didn't get permission. Select Try again to ask again.".into()),
             _ => Step::Ready,
         };
-        Self { step: Arc::new(Mutex::new(step)), existing, folder: default_folder(), shortcut: true, started: 0., wordmark }
+        let folder = match mode {
+            // The uninstaller lives in the folder it removes.
+            Mode::Uninstall if !review.is_some() => std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.display().to_string())).unwrap_or_default(),
+            _ => existing.as_ref().map(|e| e.1.clone()).unwrap_or_else(install::default_folder),
+        };
+        Self {
+            mode,
+            step: Arc::new(Mutex::new(step)),
+            done: Arc::default(),
+            existing,
+            has_files,
+            folder,
+            shortcut: true,
+            started: 0.,
+            review: review.is_some(),
+            wordmark,
+        }
     }
 
-    fn install(&mut self, ctx: &egui::Context) {
-        *self.step.lock().unwrap() = Step::Installing;
+    fn start(&mut self, ctx: &egui::Context) {
+        *self.step.lock().unwrap() = Step::Working;
+        *self.done.lock().unwrap() = None;
         self.started = ctx.input(|i| i.time);
-        let mut params = String::from("/S");
-        if !self.shortcut {
-            params.push_str(" /NS");
+        let mut args = Vec::new();
+        if self.mode == Mode::Install {
+            if !self.shortcut {
+                args.push("--no-shortcut".to_string());
+            }
+            if self.existing.is_some() {
+                args.push("--update".to_string());
+            } else {
+                args.push(format!("--folder={}", self.folder.trim()));
+            }
         }
-        // NSIS reads /D= raw to the end of the line, unquoted, and only for a fresh install.
-        if self.existing.is_none() && self.folder.trim() != default_folder() {
-            params.push_str(&format!(" /D={}", self.folder.trim()));
-        }
-        let step = self.step.clone();
-        let ctx = ctx.clone();
+        let (step, done, mode, ctx) = (self.step.clone(), self.done.clone(), self.mode, ctx.clone());
         std::thread::spawn(move || {
-            let result = unpack().and_then(|path| {
-                let code = run_elevated(&path, &params);
-                clean(&path);
-                code
-            });
+            let result = if install::elevated() {
+                // Already administrator: do it here, with a real progress bar.
+                let exe = std::env::current_exe().unwrap_or_default();
+                let payload = payload::read(&exe).ok().flatten();
+                let progress_ctx = ctx.clone();
+                Ok(apply(&exe, payload.as_ref(), mode, &args, move |f| {
+                    *done.lock().unwrap() = Some(f);
+                    progress_ctx.request_repaint();
+                }) as u32)
+            } else {
+                let params = std::iter::once("--apply".to_string()).chain(args.iter().map(|a| quote(a))).collect::<Vec<_>>().join(" ");
+                install::run_elevated(&params)
+            };
             *step.lock().unwrap() = match result {
                 Ok(0) => Step::Done,
-                Ok(code) => Step::Failed(format!("The installer stopped with code {code}. Nothing else was changed.")),
+                Ok(2) => Step::Failed("This copy of Setup is damaged. Download it again from secpar.win.".into()),
+                Ok(_) => Step::Failed(format!(
+                    "Setup stopped before it finished. Try again, or restart the PC first. Details are in {}.",
+                    std::env::temp_dir().join("secpar-setup.log").display()
+                )),
                 Err(message) => Step::Failed(message),
             };
             ctx.request_repaint();
@@ -227,24 +265,21 @@ impl Setup {
     }
 
     fn open_secpar(&self) {
-        let folder = registry("InstallLocation").unwrap_or_else(|| self.folder.clone());
+        let folder = install::existing().map(|e| e.1).unwrap_or_else(|| self.folder.clone());
         let _ = std::process::Command::new(std::path::Path::new(&folder).join("secpar-desktop.exe")).spawn();
     }
 }
 
 fn configure(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
+    // Only the app's own faces: egui's built-in fonts would add a megabyte Setup never shows.
+    let mut fonts = egui::FontDefinitions::empty();
     fonts.font_data.insert(DISPLAY.into(), Arc::new(egui::FontData::from_static(include_bytes!("../../assets/fonts/SpaceGrotesk-Bold.ttf"))));
     fonts.font_data.insert("inter".into(), Arc::new(egui::FontData::from_static(include_bytes!("../../assets/fonts/Inter-Medium.ttf"))));
     fonts.font_data.insert(BOLD.into(), Arc::new(egui::FontData::from_static(include_bytes!("../../assets/fonts/Inter-Bold.ttf"))));
-    if let Some(body) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        body.insert(0, "inter".into());
-    }
-    let body = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    fonts.families.insert(egui::FontFamily::Proportional, vec!["inter".into()]);
+    fonts.families.insert(egui::FontFamily::Monospace, vec!["inter".into()]);
     for name in [DISPLAY, BOLD] {
-        let mut family = vec![name.to_string()];
-        family.extend(body.clone());
-        fonts.families.insert(egui::FontFamily::Name(name.into()), family);
+        fonts.families.insert(egui::FontFamily::Name(name.into()), vec![name.to_string(), "inter".into()]);
     }
     ctx.set_fonts(fonts);
     let mut style = (*ctx.style()).clone();
@@ -262,15 +297,13 @@ fn configure(ctx: &egui::Context) {
 }
 
 /// Windows 11 rounds the corners of a borderless window when asked.
-fn round_corners(cc: &eframe::CreationContext) {
+fn round_corners(window: &winit::window::Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    if let Ok(handle) = cc.window_handle() {
+    if let Ok(handle) = window.window_handle() {
         if let RawWindowHandle::Win32(win) = handle.as_raw() {
             let preference: u32 = 2; // DWMWCP_ROUND
             unsafe {
-                windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-                    win.hwnd.get() as _, 33, (&preference as *const u32).cast(), 4,
-                );
+                windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(win.hwnd.get() as _, 33, (&preference as *const u32).cast(), 4);
             }
         }
     }
@@ -333,27 +366,32 @@ fn field(ui: &mut egui::Ui, text: &mut String, width: f32, enabled: bool) -> egu
     response
 }
 
-/// Indeterminate progress: a mint run sliding along a dark track.
-fn progress(ui: &mut egui::Ui, time: f64) {
+/// Progress: a mint bar filling a dark track when Setup knows how far it is, otherwise a mint
+/// run sliding along it.
+fn progress(ui: &mut egui::Ui, time: f64, done: Option<f32>) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.), egui::Sense::hover());
     ui.painter().rect_filled(rect, 3, RAISED);
-    let run = rect.width() * 0.32;
-    let phase = ((time * 0.7) % 1.) as f32;
-    let left = rect.left() - run + (rect.width() + run) * phase;
-    let bar = egui::Rect::from_min_max(egui::pos2(left.max(rect.left()), rect.top()), egui::pos2((left + run).min(rect.right()), rect.bottom()));
+    let bar = match done {
+        Some(f) => egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * f.clamp(0., 1.), rect.height())),
+        None => {
+            let run = rect.width() * 0.32;
+            let phase = ((time * 0.7) % 1.) as f32;
+            let left = rect.left() - run + (rect.width() + run) * phase;
+            egui::Rect::from_min_max(egui::pos2(left.max(rect.left()), rect.top()), egui::pos2((left + run).min(rect.right()), rect.bottom()))
+        }
+    };
     if bar.width() > 0. {
         ui.painter().rect_filled(bar, 3, ACCENT);
     }
     ui.ctx().request_repaint();
 }
 
-impl eframe::App for Setup {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] { BG.to_normalized_gamma_f32() }
-
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl window::Page for Setup {
+    fn update(&mut self, ctx: &egui::Context) {
         let step = self.step.lock().unwrap().clone();
-        let busy = step == Step::Installing;
+        let busy = step == Step::Working;
         let updating = self.existing.is_some();
+        let removing = self.mode == Mode::Uninstall;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).stroke(Stroke::new(1.0_f32, LINE))).show(ctx, |ui| {
             // Title bar: the wordmark, then minimise and close, and the brand line under it.
             let bar = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(ui.max_rect().width(), 44.));
@@ -365,7 +403,7 @@ impl eframe::App for Setup {
             let mark_width = mark_height * self.wordmark.size()[0] as f32 / self.wordmark.size()[1] as f32;
             let mark = egui::Rect::from_min_size(egui::pos2(bar.left() + 20., bar.center().y - mark_height / 2.), egui::vec2(mark_width, mark_height));
             ui.painter().image(self.wordmark.id(), mark, egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)), Color32::WHITE);
-            ui.painter().text(egui::pos2(mark.right() + 10., bar.center().y), egui::Align2::LEFT_CENTER, "Setup", egui::FontId::proportional(13.), MUTED);
+            ui.painter().text(egui::pos2(mark.right() + 10., bar.center().y), egui::Align2::LEFT_CENTER, if removing { "Uninstall" } else { "Setup" }, egui::FontId::proportional(13.), MUTED);
             for (index, glyph) in ["close", "minimise"].iter().enumerate() {
                 let button = egui::Rect::from_min_size(egui::pos2(bar.right() - 46. * (index as f32 + 1.), bar.top()), egui::vec2(46., 44.));
                 let enabled = !(busy && *glyph == "close");
@@ -395,24 +433,29 @@ impl eframe::App for Setup {
             let body = egui::Rect::from_min_max(egui::pos2(bar.left() + 36., line.bottom() + 30.), ui.max_rect().max - egui::vec2(36., 28.));
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
             ui.spacing_mut().item_spacing = egui::vec2(10., 10.);
+            let installed = self.existing.as_ref().map(|e| e.0.clone()).unwrap_or_else(|| VERSION.to_string());
             let (title, text): (&str, String) = match (&step, updating) {
+                (Step::Ready, _) if removing => ("Uninstall Secpar", format!(
+                    "This removes Secpar {installed} from this PC. Your settings, pairings and friends stay, in case you install it again.")),
+                (Step::Working, _) if removing => ("Removing Secpar", "This takes a few seconds. Windows asks for permission first.".into()),
+                (Step::Done, _) if removing => ("Secpar is removed", "Secpar is no longer on this PC. A restart clears the last of its folder.".into()),
+                (Step::Ready, false) if !self.has_files => ("Install Secpar", "This copy of Setup has no installer inside it. Download it again from secpar.win.".into()),
                 (Step::Ready, false) => ("Install Secpar", "Connect to your computers, or let your paired devices connect to this PC.".into()),
                 (Step::Ready, true) if self.existing.as_ref().is_some_and(|e| e.0 == VERSION) => ("Reinstall Secpar", format!(
                     "Secpar {VERSION} is already on this PC. This installs it again. Your settings, pairings and friends stay as they are.")),
                 (Step::Ready, true) => ("Update Secpar", format!(
-                    "Secpar {} is on this PC. This updates it to {VERSION}. Your settings, pairings and friends stay as they are.",
-                    self.existing.as_ref().map(|e| e.0.as_str()).unwrap_or(""))),
-                (Step::Installing, false) => ("Installing Secpar", "This takes a few seconds. Windows asks for permission first.".into()),
-                (Step::Installing, true) => ("Updating Secpar", "This takes a few seconds. Windows asks for permission first.".into()),
+                    "Secpar {installed} is on this PC. This updates it to {VERSION}. Your settings, pairings and friends stay as they are.")),
+                (Step::Working, false) => ("Installing Secpar", "This takes a few seconds. Windows asks for permission first.".into()),
+                (Step::Working, true) => ("Updating Secpar", "This takes a few seconds. Windows asks for permission first.".into()),
                 (Step::Done, _) => ("Secpar is ready", format!("Secpar {VERSION} is installed. Open it to connect to your computers or set up hosting.")),
-                (Step::Failed(message), _) => ("Setup didn't finish", message.clone()),
+                (Step::Failed(message), _) => (if removing { "Secpar wasn't removed" } else { "Setup didn't finish" }, message.clone()),
             };
             ui.label(RichText::new(title).font(display(30.)).color(TEXT));
             ui.add_space(2.);
             ui.add(egui::Label::new(RichText::new(text).size(14.).color(if matches!(step, Step::Failed(_)) { BAD } else { MUTED })).wrap());
             ui.add_space(18.);
             match &step {
-                Step::Ready if !updating => {
+                Step::Ready if !updating && !removing => {
                     ui.label(RichText::new("Install to").font(bold(13.)).color(MUTED));
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.;
@@ -433,13 +476,13 @@ impl eframe::App for Setup {
                     switch(&mut ui, &mut self.shortcut, "Desktop shortcut");
                 }
                 Step::Ready => {
-                    let folder = self.existing.as_ref().map(|e| e.1.clone()).unwrap_or_default();
+                    let folder = if removing { self.folder.clone() } else { self.existing.as_ref().map(|e| e.1.clone()).unwrap_or_default() };
                     ui.label(RichText::new("Installed in").font(bold(13.)).color(MUTED));
                     let mut shown = folder;
                     let width = ui.available_width();
                     field(&mut ui, &mut shown, width, false);
                 }
-                Step::Installing => progress(&mut ui, ctx.input(|i| i.time) - self.started),
+                Step::Working => progress(&mut ui, ctx.input(|i| i.time) - self.started, *self.done.lock().unwrap()),
                 _ => {}
             }
             // The actions, bottom right.
@@ -449,17 +492,24 @@ impl eframe::App for Setup {
             match &step {
                 Step::Ready | Step::Failed(_) => {
                     let same = self.existing.as_ref().is_some_and(|e| e.0 == VERSION);
-                    let label = if same { "Reinstall" } else if updating { "Update" } else { "Install" };
+                    let label = if removing { "Uninstall" } else if same { "Reinstall" } else if updating { "Update" } else { "Install" };
                     let label = if matches!(step, Step::Failed(_)) { "Try again" } else { label };
-                    if pill(&mut row, label, true, !self.folder.trim().is_empty()).clicked() && std::env::var_os("SECPAR_SETUP_PAGE").is_none() {
-                        self.install(ctx);
+                    let ready = !self.folder.trim().is_empty() && (removing || self.has_files);
+                    if pill(&mut row, label, true, ready).clicked() && !self.review {
+                        self.start(ctx);
                     }
                     if pill(&mut row, "Cancel", false, true).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
-                Step::Installing => {
-                    pill(&mut row, if updating { "Updating…" } else { "Installing…" }, true, false);
+                Step::Working => {
+                    let label = if removing { "Removing…" } else if updating { "Updating…" } else { "Installing…" };
+                    pill(&mut row, label, true, false);
+                }
+                Step::Done if removing => {
+                    if pill(&mut row, "Close", true, true).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
                 Step::Done => {
                     if pill(&mut row, "Open Secpar", true, true).clicked() {

@@ -3,16 +3,32 @@ name = "secpar-setup"
 version = "4.2.0-r69"
 edition = "2021"
 license = "GPL-3.0"
-description = "Secpar Setup: the Windows installer window, in the app's look, around the NSIS installer"
+description = "Secpar Setup: installs, updates and removes Secpar on Windows, in the app's look"
 publish = false
 
+[[bin]]
+name = "secpar-setup"
+path = "src/main.rs"
+
+# Build tool, not shipped: appends the app's files, compressed, to a built secpar-setup.exe.
+[[bin]]
+name = "secpar-pack"
+path = "src/pack.rs"
+
 [dependencies]
-eframe = { version = "0.33.3", default-features = false, features = ["wgpu", "default_fonts"] }
-wgpu = { version = "27", default-features = false, features = ["dx12"] }
+# The window is drawn on the CPU (no GPU driver needed, and no renderer to ship).
+egui = { version = "0.33.3", default-features = false }
+egui-winit = { version = "0.33.3", default-features = false }
+egui_software_backend = { version = "=0.0.2", default-features = false, features = ["std"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+softbuffer = { version = "0.4.8", default-features = false }
+bytemuck = "1"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 rfd = { version = "0.15", default-features = false }
 raw-window-handle = "0.6.2"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_Graphics_Dwm", "Win32_Security"] }
+lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz", "encoder", "optimization"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_Storage_EnhancedStorage"] }
 
 [build-dependencies]
 tauri-winres = "0.3.6"
@@ -23,3 +39,7 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# The packer compresses ~30 MB at the highest setting; keep it fast where it is built.
+[profile.release.package.lzma-rust2]
+opt-level = 3

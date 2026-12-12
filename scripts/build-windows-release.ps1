@@ -2,7 +2,6 @@ param(
     [string]$DesktopTarget = "",
     [string]$HostTarget = "",
     [string]$Features = "ffmpeg,gpu-isolation",
-    [string]$TauriCli = "",
     [string]$EncoderDepsCacheRoot = "",
     [string]$BundleConfig = "",
     [string]$ViiperDir = "D:/Secpar-CI/s4/viiper"
@@ -28,7 +27,6 @@ try {
     $unified=Get-Content -LiteralPath $bundleConfig -Raw | ConvertFrom-Json
     $resources=@{}
     foreach($property in $unified.bundle.resources.PSObject.Properties){$resources[$property.Name]=$property.Value}
-    $changed=$false
     # The virtual display: the signed Virtual Display Driver (MIT), pinned by release and checksum.
     $vdd=Join-Path $repo 'host/src-tauri/vdd'
     $vddZip=Join-Path ([IO.Path]::GetTempPath()) 'secpar-vdd-25.7.23.zip'
@@ -47,7 +45,6 @@ try {
     Invoke-WebRequest 'https://raw.githubusercontent.com/VirtualDrivers/Virtual-Display-Driver/25.7.23/LICENSE' -OutFile $vddLicense -UseBasicParsing
     if ((Get-FileHash $vddLicense -Algorithm SHA256).Hash -ne 'C2285C867DDC9B88F43B4F8FA2C77A9EEC66207166C1217B37353A2CCD62AC03') { throw 'Virtual display licence differs' }
     $resources['vdd/']='vdd/'
-    $changed=$true
     # Virtual controllers: VIIPER 0.9.0 (GPL-3.0) and the usbip-win2 0.9.8.1 UDE driver (GPL-3.0,
     # Microsoft-signed), unmodified and pinned by checksum. Sources are listed in NOTICE.txt.
     $viiperFiles=[ordered]@{
@@ -70,7 +67,6 @@ try {
     $resources['viiper/libVIIPER.dll']='libVIIPER.dll'
     foreach($f in 'VIIPER-dependencies.txt','GPL-3.0.txt','NOTICE.txt'){$resources["viiper/$f"]="licenses/controllers/$f"}
     $resources['viiper/driver/']='viiper/'
-    $changed=$true
     if ($Features.Split(',') -contains 'ffmpeg') {
         if (!$env:SECPAR_FFMPEG_DIR -or !(Test-Path (Join-Path $env:SECPAR_FFMPEG_DIR 'share/licenses/encoders/sources.json'))) {
             & (Join-Path $PSScriptRoot 'build-windows-encoder-deps.ps1') -CacheRoot $EncoderDepsCacheRoot
@@ -81,20 +77,12 @@ try {
         New-Item -ItemType Directory -Force $stagedLicenses | Out-Null
         foreach($notice in Get-ChildItem -LiteralPath $licenseDirectory -File){Copy-Item -LiteralPath $notice.FullName -Destination $stagedLicenses -Force}
         $resources['encoder-licenses/']='licenses/encoders/'
-        $changed=$true
     }
     $helpers = @('secpar-host-service','secpar-host-worker')
-    # Staged beside the config like vdd/ and referenced relatively: the bundler drops the drive
-    # letter of an absolute resource path, which breaks when the build folder is on another drive.
+    # Staged beside the config like vdd/, and listed with the other resources.
     $stagedHelpers = Join-Path $repo 'host/src-tauri/helpers'
     foreach ($helper in $helpers) {
         $resources["helpers/$helper.exe"] = "$helper.exe"
-    }
-    $changed = $true
-    if ($changed) {
-        $unified.bundle.resources=$resources
-        $bundleConfig=Join-Path $repo 'host/src-tauri/tauri.encoder-build.conf.json'
-        [IO.File]::WriteAllText($bundleConfig,($unified | ConvertTo-Json -Depth 20))
     }
     $env:SECPAR_RELEASE_TAG = "v$version"
     $env:RUSTFLAGS = '-C target-feature=+crt-static'
@@ -115,35 +103,38 @@ try {
         Copy-Item -LiteralPath (Join-Path $DesktopTarget "release/$helper.exe") -Destination (Join-Path $HostTarget "release/$helper.exe") -Force
         Copy-Item -LiteralPath (Join-Path $DesktopTarget "release/$helper.exe") -Destination (Join-Path $stagedHelpers "$helper.exe") -Force
     }
-    New-Item -ItemType Directory -Path (Join-Path $repo 'host/dist') -Force | Out-Null
-    $env:CARGO_TARGET_DIR = $HostTarget
-    if ($TauriCli) {
-        Push-Location (Join-Path $repo 'host')
-        try { & node $TauriCli bundle --config $bundleConfig --bundles nsis }
-        finally { Pop-Location }
-    } else {
-        & npm --prefix (Join-Path $repo 'host') run tauri bundle -- --config $bundleConfig --bundles nsis
+    # The install folder exactly as Setup will lay it out: the app, its helpers and resources
+    # (keys are paths under host/src-tauri; a key ending in / copies that folder's contents).
+    $stage = Join-Path $HostTarget 'release/secpar-stage'
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $stage -Force | Out-Null
+    Copy-Item -LiteralPath $desktop -Destination (Join-Path $stage 'secpar-desktop.exe') -Force
+    $tauriDir = Join-Path $repo 'host/src-tauri'
+    foreach ($source in $resources.Keys) {
+        $from = Join-Path $tauriDir $source
+        $to = Join-Path $stage $resources[$source]
+        if ($source.EndsWith('/')) {
+            New-Item -ItemType Directory -Path $to -Force | Out-Null
+            Copy-Item -Path (Join-Path $from '*') -Destination $to -Recurse -Force
+        } else {
+            New-Item -ItemType Directory -Path (Split-Path $to -Parent) -Force | Out-Null
+            Copy-Item -LiteralPath $from -Destination $to -Force
+        }
     }
-    if ($LASTEXITCODE) { throw 'Unified release installer build failed' }
-    $installer = Join-Path $HostTarget "release/bundle/nsis/Secpar_${version}_x64-setup.exe"
-    if (!(Test-Path -LiteralPath $installer)) { throw 'Release installer is missing' }
-    # The published installer is the themed one (Secpar colours, sidebar and welcome text): rebuild
-    # it from Tauri's generated script and put it in place of the plain one, so no release goes out plain.
-    $themed = Join-Path $HostTarget 'release/bundle/nsis-themed'
-    Remove-Item -LiteralPath $themed -Recurse -Force -ErrorAction SilentlyContinue
-    $themedSetup = & (Join-Path $PSScriptRoot 'build-themed-windows-installer.ps1') -GeneratedScript (Join-Path $HostTarget 'release/nsis/x64/installer.nsi') -OutputDirectory $themed | Select-Object -Last 1
-    if (!(Test-Path -LiteralPath $themedSetup)) { throw 'Themed installer is missing' }
-    Copy-Item -LiteralPath $themedSetup -Destination $installer -Force
-    Remove-Item -LiteralPath $themed -Recurse -Force
-    # Secpar Setup (setup/): the window people see, in the app's Signal look, with this NSIS
-    # installer inside doing the work. Silent switches (/S /UPDATE from the updater) pass through.
-    $env:SECPAR_SETUP_PAYLOAD = (Resolve-Path -LiteralPath $installer).Path
+    # Secpar Setup (setup/): the window people see, in the app's Signal look. It installs the
+    # staged files itself; secpar-pack appends them, compressed, to its exe. Silent switches
+    # (/S /UPDATE from the updater) keep working.
     $env:SECPAR_SETUP_VERSION = $version
     $env:CARGO_TARGET_DIR = Join-Path (Split-Path $HostTarget -Parent) 'target-setup'
-    & cargo build --release --locked --manifest-path (Join-Path $repo 'setup/Cargo.toml')
+    & cargo build --release --locked --manifest-path (Join-Path $repo 'setup/Cargo.toml') --bins
     if ($LASTEXITCODE) { throw 'Secpar Setup build failed' }
-    Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release/secpar-setup.exe') -Destination $installer -Force
-    Remove-Item Env:SECPAR_SETUP_PAYLOAD, Env:SECPAR_SETUP_VERSION
+    $setupBin = Join-Path $env:CARGO_TARGET_DIR 'release'
+    $installer = Join-Path $HostTarget 'release/Secpar-Windows-x64-setup.exe'
+    Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+    & (Join-Path $setupBin 'secpar-pack.exe') (Join-Path $setupBin 'secpar-setup.exe') $stage $installer
+    if ($LASTEXITCODE -or !(Test-Path -LiteralPath $installer)) { throw 'Packing the installer failed' }
+    Remove-Item -LiteralPath $stage -Recurse -Force
+    Remove-Item Env:SECPAR_SETUP_VERSION
     Write-Output $installer
 } finally {
     $env:CARGO_TARGET_DIR=$oldTarget; $env:RUSTFLAGS=$oldFlags; $env:SECPAR_RELEASE_TAG=$oldTag

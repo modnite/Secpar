@@ -14,7 +14,6 @@ on:
     paths:
       - .github/workflows/windows-release.yml
       - scripts/build-windows-release.ps1
-      - scripts/build-themed-windows-installer.ps1
       - scripts/build-windows-encoder-deps.ps1
       - scripts/encoder-deps.lock.json
       - scripts/fetch-windows-controller-deps.ps1
@@ -38,13 +37,6 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: host/package-lock.json
-      - name: Install the Tauri bundler
-        run: npm ci --prefix host
       - name: Fetch the virtual controller files
         shell: pwsh
         env:
@@ -86,3 +78,75 @@ jobs:
           name: Secpar-Windows-x64-setup
           path: out/Secpar-Windows-x64-setup.exe
           if-no-files-found: error
+      # The runner is a throwaway Windows machine with administrator rights: install, update over
+      # the running install, and remove, the way the updater and Settings > Apps run Setup.
+      - name: Install, update and remove silently
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path out/Secpar-Windows-x64-setup.exe).Path
+          "Installer: $((Get-Item $setup).Length) bytes"
+          $key = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Secpar'
+          function Run($file, $arguments) {
+            $p = Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru
+            if ($p.ExitCode) { Get-Content (Join-Path $env:TEMP 'secpar-setup.log') -ErrorAction SilentlyContinue; throw "$file $arguments exited with $($p.ExitCode)" }
+          }
+          function Check-Installed {
+            $listing = Get-ItemProperty $key
+            $version = (Get-Content desktop/Cargo.toml | Select-String '^version = "(.+)"').Matches[0].Groups[1].Value
+            if ($listing.DisplayVersion -ne $version) { throw "Apps listing shows version '$($listing.DisplayVersion)', expected $version" }
+            $dir = $listing.InstallLocation.Trim('"')
+            foreach ($f in 'secpar-desktop.exe','secpar-host-service.exe','secpar-host-worker.exe','libVIIPER.dll','uninstall.exe','vdd\MttVDD.inf','viiper\usbip2_ude.sys','licenses\Secpar-GPL-3.0.txt','secpar-icon-d55a811c41e4.ico') {
+              if (!(Test-Path (Join-Path $dir $f))) { throw "missing $f" }
+            }
+            $service = Get-CimInstance Win32_Service -Filter "Name='Secpar'"
+            if (!$service -or $service.PathName -notlike '*secpar-host-service.exe*' -or $service.StartMode -ne 'Auto') { throw "service not registered: $($service.PathName) $($service.StartMode)" }
+            if (!(Get-NetFirewallRule -DisplayName 'Secpar Host' -ErrorAction SilentlyContinue)) { throw 'firewall rule missing' }
+            if (!(Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Secpar.lnk")) { throw 'Start menu shortcut missing' }
+            Write-Host "Installed $($listing.DisplayVersion) in $dir, $([math]::Round($listing.EstimatedSize / 1024)) MB, service $($service.State)"
+            return $dir
+          }
+          Run $setup '/S'
+          $dir = Check-Installed
+          Get-ChildItem -Recurse $dir | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 200
+          Run $setup '/S','/UPDATE'
+          Check-Installed | Out-Null
+          Run (Join-Path $dir 'uninstall.exe') '/S'
+          if (Test-Path $key) { throw 'Apps listing left behind' }
+          if (Get-CimInstance Win32_Service -Filter "Name='Secpar'") { throw 'service left behind' }
+          if (Get-NetFirewallRule -DisplayName 'Secpar Host' -ErrorAction SilentlyContinue) { throw 'firewall rule left behind' }
+          $left = Get-ChildItem -Recurse $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'uninstall.exe' }
+          if ($left) { $left | Format-Table FullName; throw 'files left behind' }
+          'Removed cleanly (uninstall.exe and the folder go at the next restart)'
+      - name: Screenshot the Setup pages
+        if: always()
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          New-Item -ItemType Directory -Force shots | Out-Null
+          foreach ($page in 'install','update','installing','done','failed','uninstall','uninstall-removing','uninstall-done') {
+            $env:SECPAR_SETUP_PAGE = $page
+            $p = Start-Process out/Secpar-Windows-x64-setup.exe -PassThru
+            Start-Sleep 3
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $w = 640; $h = 480
+            $x = [int](($b.Width - $w) / 2); $y = [int](($b.Height - $h) / 2)
+            $bmp = New-Object System.Drawing.Bitmap $w, $h
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($x, $y, 0, 0, $bmp.Size)
+            $bmp.Save((Join-Path (Resolve-Path shots) "setup-$page.png"))
+            $g.Dispose(); $bmp.Dispose()
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          }
+          # In the log too, for reviewers who can't download artifacts.
+          foreach ($shot in Get-ChildItem shots/*.png) {
+            "SHOT-BEGIN $($shot.Name)"
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($shot.FullName))
+            "SHOT-END"
+          }
+          Remove-Item Env:SECPAR_SETUP_PAGE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Secpar-Setup-screens
+          path: shots/
+          if-no-files-found: ignore
