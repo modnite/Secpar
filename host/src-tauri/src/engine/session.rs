@@ -56,6 +56,8 @@ pub struct Params {
     pub chroma444: bool,
     /// The session's microphone on this PC: MIC packets go to it once `dev.start` made it.
     pub mic: crate::mic::Slot,
+    /// The session's camera on this PC: CAM packets go to it once `dev.start` made it.
+    pub cam: crate::cam::Slot,
 }
 
 /// Packed 4:4:4 doubles the frame height; encoders handle up to 4096 in each direction.
@@ -96,6 +98,7 @@ pub struct Shared {
     host_delay: Mutex<secpar_host_core::bitrate::HostDelay>,
     /// Where MIC packets go, and the friend's gate that may take the microphone away.
     mic: Option<(crate::mic::Slot, Option<secpar_host_core::guest_policy::Gate>)>,
+    cam: Option<crate::cam::Slot>,
 }
 
 fn hdr(typ: Type, frame_id: u32) -> Header {
@@ -122,6 +125,7 @@ impl Shared {
             history: Mutex::default(),
             host_delay: Mutex::default(),
             mic: None,
+            cam: None,
         }
     }
 
@@ -426,6 +430,11 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                     } else if let Some(mic) = slot.lock().unwrap().as_ref() {
                         mic.push(h.frame_id, &p);
                     }
+                }
+            }
+            Type::Cam => {
+                if let Some(cam) = sh.cam.as_ref().and_then(|slot| slot.lock().ok()).as_mut().and_then(|g| g.as_mut()) {
+                    cam.push(h.frame_id, h.frag, h.count, &p);
                 }
             }
             Type::Bye => break,
@@ -1298,6 +1307,8 @@ impl StreamSession {
         let mut shared = Shared::new(sock, &key, session, Bitrate::new(p.max_kbps, 0).target());
         shared._stream_slot = Some(permit);
         shared.mic = Some((p.mic.clone(), p.gate.clone()));
+        // A friend's camera never gets this far: no grant carries `cam` yet (dev.start refuses it).
+        shared.cam = p.gate.is_none().then(|| p.cam.clone());
         let sh = Arc::new(shared);
 
         // A display already streaming to another viewer: join its pipeline. Otherwise a video

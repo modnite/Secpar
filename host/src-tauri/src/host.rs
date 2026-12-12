@@ -58,13 +58,13 @@ impl Host {
         // The same device back within a few seconds of its control connection dropping (a relay
         // or Wi-Fi blip) picks up the stream it left running, instead of starting a new one.
         let parked = if gate.is_none() { Parked::take(device) } else { None };
-        let (rect, pads, stream, screen, notify, mic) = match parked {
+        let (rect, pads, stream, screen, notify, (mic, cam)) = match parked {
             Some(p) => {
                 crate::log::line("stream: the device is back; its stream carries on");
                 *p.notify.lock().unwrap() = out.clone();
-                (p.rect, p.pads, Some(p.stream), p.screen, p.notify, p.mic)
+                (p.rect, p.pads, Some(p.stream), p.screen, p.notify, (p.mic, p.cam))
             }
-            None => (input::Rect::default(), Arc::new(Mutex::new(pads)), None, None, Arc::new(Mutex::new(out.clone())), crate::mic::Slot::default()),
+            None => (input::Rect::default(), Arc::new(Mutex::new(pads)), None, None, Arc::new(Mutex::new(out.clone())), Default::default()),
         };
         Box::new(HostSession {
             device: device.to_string(),
@@ -87,6 +87,7 @@ impl Host {
             gate,
             checked: None,
             mic,
+            cam,
         })
     }
 }
@@ -110,8 +111,12 @@ impl Handlers for Host {
             c.extend(bus.kinds().iter().map(|k| format!("pad.{}", k.name())));
         }
         // Checked on every connection, so turning it on needs no restart.
-        if self.store.lock().unwrap().config().allow_mic && crate::pad::mic_available() {
+        let (mic, cam) = { let st = self.store.lock().unwrap(); (st.config().allow_mic, st.config().allow_cam) };
+        if mic && crate::pad::mic_available() {
             c.push("mic".into());
+        }
+        if cam && crate::pad::cam_available() {
+            c.push("cam".into());
         }
         c
     }
@@ -166,8 +171,9 @@ pub struct HostSession {
     /// Set for a friend's session. Everything that reaches the PC asks it first.
     gate: Option<Gate>,
     checked: Option<std::time::Instant>,
-    /// The device's microphone on this PC, once `dev.start` made it; the stream feeds it.
+    /// The device's microphone and camera on this PC, once `dev.start` made them; the stream feeds them.
     mic: crate::mic::Slot,
+    cam: crate::cam::Slot,
 }
 
 /// True once a friend's gate is closed. Reads the lock state at most every 20 ms, and an
@@ -183,23 +189,29 @@ fn gate_blocked(gate: &Gate, last: &mut Option<std::time::Instant>) -> bool {
 }
 
 impl HostSession {
-    /// `dev.start` for the microphone: checks this PC's setting and the friend's permission, then
-    /// adds the device on a thread of its own (Windows takes a moment to set it up).
-    fn mic_start(&mut self, kind: &str) -> Option<ServerMsg> {
+    /// `dev.start` for the microphone or the camera: checks this PC's setting and the friend's
+    /// permission, then adds the device on a thread of its own (Windows takes a moment to set it up).
+    fn dev_start(&mut self, kind: &str) -> Option<ServerMsg> {
         let stop = |code: &str, msg: &str| Some(ServerMsg::DevStop { kind: kind.into(), code: code.into(), msg: msg.into() });
-        if kind != "mic" {
-            return stop("no_device", "This computer cannot use that device.");
+        let (allowed, what) = {
+            let st = self.store.lock().unwrap();
+            match kind {
+                "mic" => (st.config().allow_mic, "Microphones"),
+                "cam" => (st.config().allow_cam, "Cameras"),
+                _ => return stop("no_device", "This computer cannot use that device."),
+            }
+        };
+        if !allowed {
+            return stop("off_on_host", &format!("{what} from devices are off in this computer's Hosting settings."));
         }
-        if !self.store.lock().unwrap().config().allow_mic {
-            return stop("off_on_host", "Microphones from devices are off in this computer's Hosting settings.");
+        if self.gate.as_ref().is_some_and(|g| !g.has(kind)) {
+            return stop("not_allowed", if kind == "cam" { "The owner has not allowed your camera on this computer." } else { "The owner has not allowed your microphone on this computer." });
         }
-        if self.gate.as_ref().is_some_and(|g| !g.has("mic")) {
-            return stop("not_allowed", "The owner has not allowed your microphone on this computer.");
-        }
-        if self.mic.lock().unwrap().is_some() {
+        let ready = if kind == "cam" { self.cam.lock().unwrap().is_some() } else { self.mic.lock().unwrap().is_some() };
+        if ready {
             return Some(ServerMsg::DevReady { kind: kind.into() });
         }
-        let (ok, why) = crate::mic::status();
+        let (ok, why) = if kind == "cam" { crate::cam::status() } else { crate::mic::status() };
         if !ok {
             return stop("no_device", why);
         }
@@ -207,28 +219,35 @@ impl HostSession {
             Some(gate) => gate.handle(),
             None => self.store.lock().unwrap().device_name(&self.device).unwrap_or_default(),
         };
-        let (slot, out) = (self.mic.clone(), self.notify.clone());
+        let (mic, cam, out, kind) = (self.mic.clone(), self.cam.clone(), self.notify.clone(), kind.to_string());
         std::thread::spawn(move || {
-            let made = crate::mic::Mic::start(&name);
+            let made = if kind == "cam" {
+                crate::cam::Cam::start(&name).map(|c| *cam.lock().unwrap() = Some(c))
+            } else {
+                crate::mic::Mic::start(&name).map(|m| *mic.lock().unwrap() = Some(m))
+            };
             let out = out.lock().unwrap().clone();
             match made {
-                Ok(mic) => {
-                    *slot.lock().unwrap() = Some(mic);
-                    out.send(ServerMsg::DevReady { kind: "mic".into() });
+                Ok(()) => {
+                    out.send(ServerMsg::DevReady { kind });
                 }
                 Err(error) => {
-                    crate::log::line(&format!("mic: {error}"));
-                    out.send(ServerMsg::DevStop { kind: "mic".into(), code: "no_device".into(), msg: error });
+                    crate::log::line(&format!("{kind}: {error}"));
+                    out.send(ServerMsg::DevStop { kind, code: "no_device".into(), msg: error });
                 }
             }
         });
         None
     }
 
-    /// Removes the microphone, off the control connection's thread.
-    fn mic_stop(&self) {
-        if let Some(mic) = self.mic.lock().unwrap().take() {
-            std::thread::spawn(move || drop(mic));
+    /// Removes the device, off the control connection's thread.
+    fn dev_stop(&self, kind: &str) {
+        if kind == "mic" {
+            if let Some(mic) = self.mic.lock().unwrap().take() {
+                std::thread::spawn(move || drop(mic));
+            }
+        } else if let Some(cam) = self.cam.lock().unwrap().take() {
+            std::thread::spawn(move || drop(cam));
         }
     }
 
@@ -296,11 +315,12 @@ impl Drop for HostSession {
         // (owner, 2026-12-11). An explicit stream.stop has already cleared it. Friends' streams end.
         if self.gate.is_none() {
             if let Some(stream) = self.stream.take() {
-                Parked::park(&self.device, Parked { stream, screen: self.screen.take(), pads: self.pads.clone(), rect: self.rect.clone(), notify: self.notify.clone(), mic: self.mic.clone() });
+                Parked::park(&self.device, Parked { stream, screen: self.screen.take(), pads: self.pads.clone(), rect: self.rect.clone(), notify: self.notify.clone(), mic: self.mic.clone(), cam: self.cam.clone() });
                 return;
             }
         }
-        self.mic_stop();
+        self.dev_stop("mic");
+        self.dev_stop("cam");
         if let Some(p) = self.pads.lock().unwrap().as_mut() {
             p.linger(std::time::Duration::from_secs(5));
         }
@@ -315,6 +335,7 @@ struct Parked {
     rect: input::Rect,
     notify: Arc<Mutex<Outbox>>,
     mic: crate::mic::Slot,
+    cam: crate::cam::Slot,
 }
 
 static PARKED: std::sync::LazyLock<secpar_host_core::parking::Parking<Parked>> = std::sync::LazyLock::new(Default::default);
@@ -342,6 +363,9 @@ impl Parked {
         if let Some(mic) = self.mic.lock().unwrap().take() {
             std::thread::spawn(move || drop(mic));
         }
+        if let Some(cam) = self.cam.lock().unwrap().take() {
+            std::thread::spawn(move || drop(cam));
+        }
     }
 }
 
@@ -364,6 +388,7 @@ impl Session for HostSession {
                 self.stream = Some(p.stream);
                 self.screen = p.screen;
                 self.mic = p.mic;
+                self.cam = p.cam;
             }
         }
         let of = m.t();
@@ -457,7 +482,7 @@ impl Session for HostSession {
                 let (w,h,fps)=crate::engine::session::quality_limit(&self.store.lock().unwrap().config().max_quality,w,h,fps);
                 let display = if display.is_empty() { self.store.lock().unwrap().config().display.clone() } else { display };
                 let encoder=self.store.lock().unwrap().config().encoder.clone();
-                let p = Params { w, h, fps, codecs, max_kbps, encoder, audio, cands, public, display, gate: self.gate.clone(), rect: self.rect.clone(), chroma444: chroma == "444", mic: self.mic.clone() };
+                let p = Params { w, h, fps, codecs, max_kbps, encoder, audio, cands, public, display, gate: self.gate.clone(), rect: self.rect.clone(), chroma444: chroma == "444", mic: self.mic.clone(), cam: self.cam.clone() };
                 let to = self.notify.clone();
                 let notify: crate::engine::session::Notify = Arc::new(move |m| {
                     let out = to.lock().unwrap().clone();
@@ -638,11 +663,9 @@ impl Session for HostSession {
                 });
                 None
             }
-            ClientMsg::DevStart { kind } => self.mic_start(&kind),
+            ClientMsg::DevStart { kind } => self.dev_start(&kind),
             ClientMsg::DevStop { kind } => {
-                if kind == "mic" {
-                    self.mic_stop();
-                }
+                self.dev_stop(&kind);
                 None
             }
             _ => err("unsupported", "not supported by this PC yet"),

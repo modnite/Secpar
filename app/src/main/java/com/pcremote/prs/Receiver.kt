@@ -149,6 +149,18 @@ class Receiver(
     /** One microphone packet ([Prs.MIC]): `payload` is captureUs then 20 ms of Opus. */
     fun sendMic(number: Int, payload: ByteArray) = later { send(Header(Prs.MIC, frameId = number), payload) }
 
+    /** One camera frame ([Prs.CAM]): `payload` is captureUs then a JPEG, sent in pieces of one shard each. */
+    fun sendCam(number: Int, payload: ByteArray) {
+        val count = (payload.size + Prs.SHARD - 1) / Prs.SHARD
+        if (count == 0 || count > 2048) return
+        later {
+            for (i in 0 until count) {
+                val piece = payload.copyOfRange(i * Prs.SHARD, minOf(payload.size, (i + 1) * Prs.SHARD))
+                send(Header(Prs.CAM, frameId = number, frag = i, count = count), piece)
+            }
+        }
+    }
+
     /** Converts a host capture timestamp to our clock (PROBE-estimated offset). */
     fun hostToLocalUs(hostUs: Long) = hostUs - offsetUs
     fun audioCaptureToLocalUs(hostUs: Long): Long? = if (clockReady) hostToLocalUs(hostUs) else null

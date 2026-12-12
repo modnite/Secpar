@@ -43,6 +43,11 @@ class ToolbarState {
     /** Asked for (on) and whether the computer made it ready (live). */
     var micOn by mutableStateOf(false)
     var micLive by mutableStateOf(false)
+    /** The computer offers this device a camera (cap `cam`, and the device has one). */
+    var camOffered by mutableStateOf(false)
+    /** Asked for (on) and whether the computer made it ready (live). */
+    var camOn by mutableStateOf(false)
+    var camLive by mutableStateOf(false)
     /** A short line under the stream bar that fades, like "Logs sent". */
     var notice by mutableStateOf<String?>(null)
     /** Ctrl+Alt+S hides the Secpar button. */
@@ -68,6 +73,7 @@ interface ToolbarActions {
     fun reopenAudio() {}
     fun setMuted(on: Boolean) {}
     fun setMic(on: Boolean) {}
+    fun setCam(on: Boolean) {}
     /** Full colour (4:4:4) on or off for the running stream; it is asked for again. */
     fun setFullColour(on: Boolean) {}
 }

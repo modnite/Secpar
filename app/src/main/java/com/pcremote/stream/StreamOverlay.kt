@@ -165,7 +165,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
     // One row of fixed width (owner, 2026-12-12): Resolution and Display are dropdowns, the rest
     // glyph buttons. On a narrow window the dropdowns drop their values, then the ping bars go.
     val drops = 1 + if (state.displays.size > 1) 1 else 0
-    val glyphs = (if (state.audioOn) 1 else 0) + (if (state.micOffered) 1 else 0) + 5 + (if (state.canPip) 1 else 0)
+    val glyphs = (if (state.audioOn) 1 else 0) + (if (state.micOffered) 1 else 0) + (if (state.camOffered) 1 else 0) + 5 + (if (state.canPip) 1 else 0)
     val fixed = 40 + 70 + 52 + drops * 54 + 9 + glyphs * 38 + 100 + 24
     val values = maxWidth.value >= fixed + 62 + drops * 80
     val barsFit = maxWidth.value >= fixed + 62 + (if (values) drops * 80 else 0) + 68
@@ -244,6 +244,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                 if (state.audioOn) Glyph(if (state.muted) R.drawable.lucide_volume_x else R.drawable.lucide_volume_2,
                     if (state.muted) "Unmute audio" else "Mute audio", on = state.muted) { state.muted = !state.muted; a.setMuted(state.muted) }
                 if (state.micOffered) Glyph(R.drawable.lucide_mic, "Microphone", on = state.micOn) { state.micOn = !state.micOn; a.setMic(state.micOn) }
+                if (state.camOffered) Glyph(R.drawable.lucide_video, "Camera", on = state.camOn) { state.camOn = !state.camOn; a.setCam(state.camOn) }
                 var statsX by remember { mutableStateOf(0f) }
                 Box(Modifier.onGloballyPositioned { statsX = it.positionInRoot().x }) {
                     Glyph(R.drawable.lucide_chart_no_axes_column_increasing, "Stream details", on = openPage == MenuPage.STATS) {

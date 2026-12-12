@@ -253,7 +253,7 @@ pub fn verdict(m: &ClientMsg, gate: &Gate) -> Verdict {
         // Browsing this computer's files: only when the owner lets this friend.
         FsList { .. } | FsGet { .. } => if gate.has("browse") && gate.has("files") { Allow } else { Deny },
         // Sending a microphone to this computer: only when the owner lets this friend.
-        DevStart { .. } => need("mic"),
+        DevStart { kind } => need(device_permission(kind)),
         // Stopping always passes, so taking the permission away never leaves a device running.
         DevStop { .. } => Allow,
         // Changing files on the host: owner devices only. No friend grant carries it yet.
@@ -264,6 +264,12 @@ pub fn verdict(m: &ClientMsg, gate: &Gate) -> Verdict {
     }
 }
 
+/// The grant permission a `dev.start` kind needs. No friend grant carries `cam` yet, so a
+/// friend's camera is refused until the account service offers it.
+fn device_permission(kind: &str) -> &'static str {
+    if kind == "cam" { "cam" } else { "mic" }
+}
+
 /// Whether a message from the host may go to a friend.
 pub fn out_allowed(m: &ServerMsg, gate: &Gate) -> bool {
     use ServerMsg::*;
@@ -272,7 +278,7 @@ pub fn out_allowed(m: &ServerMsg, gate: &Gate) -> bool {
         Clip { .. } => gate.has("clipboard"),
         FileReady { .. } | FileDone { .. } | FileError { .. } | FileOffer { .. } | FileEnd { .. } => gate.has("files"),
         Rumble { .. } => gate.has("gamepad"),
-        DevReady { .. } => gate.has("mic"),
+        DevReady { kind } => gate.has(device_permission(kind)),
         ServerMsg::DevStop { .. } => true,
         StreamReady { .. } | StreamError { .. } | StreamDisplays { .. } | CursorShape { .. } | StreamCand { .. } => {
             gate.view()
@@ -295,6 +301,7 @@ pub(crate) fn caps(all: &[String], gate: &Gate) -> Vec<String> {
             "fsbrowse" => gate.has("browse") && gate.has("files"),
             "pad" => gate.has("gamepad"),
             "mic" => gate.has("mic"),
+            "cam" => gate.has("cam"),
             c if c.starts_with("pad.") => gate.has("gamepad"),
             "thumb" => gate.view(),
             // Path-test probes: part of streaming, so with view.

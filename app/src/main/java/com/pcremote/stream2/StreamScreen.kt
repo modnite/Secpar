@@ -284,6 +284,19 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
         if (granted && toolbar.micOn) session.send(Msg.DevStart("mic"))
         else micStopped("allow Secpar to use the microphone in Android's settings")
     }
+    // The camera the same way (cap `cam`): the stream bar's Camera glyph asks, dev.ready starts it.
+    val camSupported = remember { CamCapture.supported(ctx) }
+    toolbar.camOffered = (agent as? AgentState.Online)?.caps?.contains("cam") == true && camSupported
+    val cam = remember { java.util.concurrent.atomic.AtomicReference<CamCapture?>() }
+    val camStopped: (String?) -> Unit = { reason ->
+        cam.getAndSet(null)?.stop()
+        toolbar.camLive = false
+        if (toolbar.camOn) { toolbar.camOn = false; reason?.let { toolbar.notice = "Camera: $it" } }
+    }
+    val askCam = rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted && toolbar.camOn) session.send(Msg.DevStart("cam"))
+        else camStopped("allow Secpar to use the camera in Android's settings")
+    }
     LaunchedEffect(session) {
         session.conn.incoming.collect { m ->
             when {
@@ -294,8 +307,15 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                     })
                 }
                 m is Msg.DevStop && m.kind == "mic" -> micStopped(m.msg)
-                // A computer that predates the microphone: never end the stream over it.
-                m is Msg.Error && (m.of == "dev.start" || m.of == "dev.stop") -> micStopped(m.msg.ifEmpty { null })
+                m is Msg.DevReady && m.kind == "cam" -> if (toolbar.camOn && cam.get() == null) {
+                    toolbar.camLive = true
+                    cam.set(CamCapture(ctx, { n, p -> currentPipe?.sendCam(n, p) }) { reason ->
+                        scope.launch { session.send(Msg.DevStop("cam")); camStopped(reason) }
+                    })
+                }
+                m is Msg.DevStop && m.kind == "cam" -> camStopped(m.msg)
+                // A computer that predates the microphone or camera: never end the stream over it.
+                m is Msg.Error && (m.of == "dev.start" || m.of == "dev.stop") -> { micStopped(m.msg.ifEmpty { null }); camStopped(m.msg.ifEmpty { null }) }
             }
         }
     }
@@ -305,9 +325,14 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     LaunchedEffect(pipe, online) {
         mic.getAndSet(null)?.stop(); toolbar.micLive = false
         if (pipe != null && online && toolbar.micOn) session.send(Msg.DevStart("mic"))
+        cam.getAndSet(null)?.stop(); toolbar.camLive = false
+        if (pipe != null && online && toolbar.camOn) session.send(Msg.DevStart("cam"))
     }
     DisposableEffect(Unit) {
-        onDispose { mic.getAndSet(null)?.stop(); if (toolbar.micOn) session.send(Msg.DevStop("mic")); toolbar.micOn = false; toolbar.micLive = false }
+        onDispose {
+            mic.getAndSet(null)?.stop(); if (toolbar.micOn) session.send(Msg.DevStop("mic")); toolbar.micOn = false; toolbar.micLive = false
+            cam.getAndSet(null)?.stop(); if (toolbar.camOn) session.send(Msg.DevStop("cam")); toolbar.camOn = false; toolbar.camLive = false
+        }
     }
     val trackpad = remember { TrackpadModel(settings.pointerSpeed, settings.naturalScroll) }
     val pointer = remember(pipe) { LocalPointer() }
@@ -337,6 +362,12 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO)
                     == android.content.pm.PackageManager.PERMISSION_GRANTED) session.send(Msg.DevStart("mic"))
                 else askMic.launch(android.Manifest.permission.RECORD_AUDIO)
+            }
+            override fun setCam(on: Boolean) {
+                if (!on) { session.send(Msg.DevStop("cam")); camStopped(null); return }
+                if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.CAMERA)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED) session.send(Msg.DevStart("cam"))
+                else askCam.launch(android.Manifest.permission.CAMERA)
             }
             override fun selectDisplay(id: String) {
                 // The old stream says goodbye at once; Windows keeps its stream, so the guard lapses by itself.

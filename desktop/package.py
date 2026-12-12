@@ -70,6 +70,7 @@ with tempfile.TemporaryDirectory(prefix="secpar-package-") as temporary:
             "CFBundleIconFile": icon_name, "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "10.15",
             "NSMicrophoneUsageDescription": "Secpar sends your microphone to the computer you are streaming from, only when you turn on Microphone in the stream menu.",
+            "NSCameraUsageDescription": "Secpar sends your camera to the computer you are streaming from, only when you turn on Camera in the stream bar.",
             "LSApplicationCategoryType": "public.app-category.productivity",
         }
         with (app / "Info.plist").open("wb") as file:

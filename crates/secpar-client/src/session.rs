@@ -37,7 +37,14 @@ pub enum Command {
     /// ([Event::Mic] on): (packet number, `captureUs` u64 then 20 ms of Opus). A channel of its
     /// own, so a busy microphone never crowds out input. Dropping the sender ends the feed.
     MicFeed(mpsc::Receiver<(u32, Vec<u8>)>),
+    /// Start or stop sending this device's camera (hosts that list `cam`).
+    Cam(bool),
+    /// Where the camera's frames come from once the host made its camera ready ([Event::Cam] on):
+    /// (frame number, `captureUs` u64 then one 1280x720 JPEG). Dropping the sender ends the feed.
+    CamFeed(mpsc::Receiver<(u32, Vec<u8>)>),
 }
+/// Plaintext bytes in one CAM packet: the same as a video shard (docs/stream-protocol.md, Camera).
+pub const CAM_PIECE: usize = 1152;
 pub enum Event {
     Paired(Computer),
     Status(String),
@@ -66,6 +73,8 @@ pub enum Event {
     /// The host's microphone for this device is ready (`on`), or it stopped or was refused, with
     /// the host's reason when it gave one.
     Mic { on: bool, reason: Option<String> },
+    /// The same for the camera.
+    Cam { on: bool, reason: Option<String> },
     /// The stream runs in the bundled component on the managed engine, so this
     /// window keeps its normal page instead of showing a picture of its own.
     Managed(bool),
@@ -553,6 +562,7 @@ pub async fn run_with(
     let (turn_tx, mut turn_rx) = mpsc::channel::<Option<SocketAddrV4>>(1);
     let mut inputs = std::collections::VecDeque::new();
     let mut mic_feed: Option<mpsc::Receiver<(u32, Vec<u8>)>> = None;
+    let mut cam_feed: Option<mpsc::Receiver<(u32, Vec<u8>)>> = None;
     let mut rumble=[(0u8,0u8);4];
     let mut input_id = 0u64;
     let (mut stats_at,mut stats_bytes,mut stats_frames,mut rtt_known)=(Instant::now(),0u64,0u32,false);
@@ -582,6 +592,8 @@ pub async fn run_with(
                 },
                 Some(Command::Mic(on))=>ctl(&mut conn.socket,control_down.is_some(),json!({"t":if on {"dev.start"} else {"dev.stop"},"kind":"mic"})).await?,
                 Some(Command::MicFeed(feed))=>mic_feed=Some(feed),
+                Some(Command::Cam(on))=>ctl(&mut conn.socket,control_down.is_some(),json!({"t":if on {"dev.start"} else {"dev.stop"},"kind":"cam"})).await?,
+                Some(Command::CamFeed(feed))=>cam_feed=Some(feed),
                 Some(Command::ClipboardSharing(on))=>{
                     clipboard_enabled=on;
                     ctl(&mut conn.socket,control_down.is_some(),json!({"t":"clip.sub","on":on})).await?;
@@ -606,6 +618,19 @@ pub async fn run_with(
                     }
                 },
                 None=>mic_feed=None,
+            },
+            frame=async{match cam_feed.as_mut(){Some(feed)=>feed.recv().await,None=>std::future::pending().await}}=>match frame{
+                Some((number,frame))=>if let Some(r)=receiver.as_mut(){
+                    // A frame in pieces of one video shard each; the host drops a frame missing one.
+                    let pieces:Vec<&[u8]>=frame.chunks(CAM_PIECE).collect();
+                    if pieces.len()<=2048 {
+                        for (i,piece) in pieces.iter().enumerate(){
+                            let packet=r.seal_piece(Type::Cam,number,i as u16,pieces.len() as u16,piece).ok_or("Stream packet sequence exhausted; reconnect to rekey")?;
+                            peer.send(&packet);
+                        }
+                    }
+                },
+                None=>cam_feed=None,
             },
             back=async{redial.as_mut().unwrap().await}, if redial.is_some()=>{
                 redial=None;
@@ -675,8 +700,14 @@ pub async fn run_with(
                     },
                     "dev.ready" if v["kind"]=="mic"=>events.emit(Event::Mic{on:true,reason:None})?,
                     "dev.stop" if v["kind"]=="mic"=>events.emit(Event::Mic{on:false,reason:v["msg"].as_str().map(str::to_string)})?,
+                    "dev.ready" if v["kind"]=="cam"=>events.emit(Event::Cam{on:true,reason:None})?,
+                    "dev.stop" if v["kind"]=="cam"=>events.emit(Event::Cam{on:false,reason:v["msg"].as_str().map(str::to_string)})?,
                     // A host that predates the microphone: never end the stream over it.
-                    "error" if matches!(v["of"].as_str(),Some("dev.start"|"dev.stop"))=>events.emit(Event::Mic{on:false,reason:v["msg"].as_str().map(str::to_string)})?,
+                    // The error does not say which device: both stop, and only one that was asked for says why.
+                    "error" if matches!(v["of"].as_str(),Some("dev.start"|"dev.stop"))=>{
+                        events.emit(Event::Mic{on:false,reason:v["msg"].as_str().map(str::to_string)})?;
+                        events.emit(Event::Cam{on:false,reason:v["msg"].as_str().map(str::to_string)})?;
+                    },
                     "error" if soft_error(&v).is_some()=>events.emit(Event::Notice(soft_error(&v).unwrap_or_default().into()))?,
                     "error" if v["code"]=="audio_unavailable"=>events.emit(Event::AudioUnavailable(v["msg"].as_str().unwrap_or("Host audio is unavailable").into()))?,
                     "error" if matches!(v["of"].as_str(),Some("clip"|"clip.sub"))=>{

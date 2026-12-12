@@ -139,6 +139,9 @@ pub struct Config {
     /// Connected devices may send their microphone here, where apps see it as "Secpar Microphone".
     /// Off until the owner turns it on; friends also need the owner's per-friend permission.
     pub allow_mic: bool,
+    /// Your own devices may send their camera here, through a v4l2loopback device. Off until the
+    /// owner turns it on. Friends never can (the account service has no camera permission yet).
+    pub allow_cam: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -156,6 +159,7 @@ impl Default for Config {
             previews: true,
             pointer_in_picture: true,
             allow_mic: false,
+            allow_cam: false,
         }
     }
 }

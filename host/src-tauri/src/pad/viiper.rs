@@ -427,6 +427,77 @@ impl Drop for VirtualMic {
     }
 }
 
+struct CamApi {
+    create: unsafe extern "C" fn(Handle, *mut Handle, u32, u8, *const u8) -> u8,
+    frame: unsafe extern "C" fn(Handle, *const u8, u32) -> u8,
+    remove: unsafe extern "C" fn(Handle) -> u8,
+}
+
+fn cam_api() -> Option<&'static CamApi> {
+    static API: OnceLock<Option<CamApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        api()?;
+        let path = std::env::current_exe().ok()?.with_file_name("libVIIPER.dll");
+        let lib = LoadLibraryExW(&HSTRING::from(path.as_os_str()), None, LOAD_WITH_ALTERED_SEARCH_PATH).ok()?;
+        macro_rules! sym {
+            ($name:literal) => {
+                std::mem::transmute(GetProcAddress(lib, PCSTR(concat!($name, "\0").as_ptr()))?)
+            };
+        }
+        Some(CamApi { create: sym!("CreateSecparCam"), frame: sym!("SecparCamFrame"), remove: sym!("RemoveSecparCam") })
+    })
+    .as_ref()
+}
+
+/// Whether this installation can add a virtual camera (Secpar's libVIIPER and the driver).
+pub fn cam_available() -> bool {
+    cam_api().is_some() && available()
+}
+
+/// A USB webcam on this PC that Windows' own video driver picks up as "Secpar Camera".
+pub struct VirtualCam {
+    api: &'static CamApi,
+    handle: Handle,
+}
+
+impl VirtualCam {
+    /// Adds and attaches the camera (about two seconds). `name` goes after "Secpar Camera".
+    pub fn create(name: &str) -> Result<VirtualCam, String> {
+        let api = cam_api().ok_or("This Secpar installation has no virtual camera. Update Secpar.")?;
+        if SHARED.get().is_none() {
+            Viiper::connect().ok_or("The virtual device driver is not ready. Reinstall Secpar.")?;
+        }
+        let server = SHARED.get().ok_or("The virtual device driver is not ready. Reinstall Secpar.")?;
+        let name: Vec<u8> = name.bytes().filter(|b| *b != 0).chain([0]).collect();
+        let mut bus = server.1.lock().unwrap();
+        let mut handle = 0;
+        // SAFETY: as for VirtualMic::create.
+        if unsafe { (api.create)(server.0, &mut handle, *bus, 1, name.as_ptr()) } == 0 {
+            let mut fresh = 0;
+            if unsafe { (api_or_none().create_bus)(server.0, &mut fresh) } == 0
+                || unsafe { (api.create)(server.0, &mut handle, fresh, 1, name.as_ptr()) } == 0
+            {
+                return Err("Windows did not accept the virtual camera".into());
+            }
+            *bus = fresh;
+        }
+        Ok(VirtualCam { api, handle })
+    }
+
+    /// One 1280x720 JPEG picture.
+    pub fn frame(&self, jpeg: &[u8]) {
+        // SAFETY: the handle is live until drop; the slice is valid for the call (the DLL copies it).
+        unsafe { (self.api.frame)(self.handle, jpeg.as_ptr(), jpeg.len() as u32) };
+    }
+}
+
+impl Drop for VirtualCam {
+    fn drop(&mut self) {
+        // SAFETY: removed once, here.
+        unsafe { (self.api.remove)(self.handle) };
+    }
+}
+
 /// [api] once [mic_api] has checked it loads.
 fn api_or_none() -> &'static Api {
     api().expect("libVIIPER loaded")

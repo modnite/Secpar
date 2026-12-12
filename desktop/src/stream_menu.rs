@@ -134,7 +134,7 @@ impl App {
         if t>0. {
             // One row (owner, 2026-12-12): the logo, the computer, the ping bars and the latest round
             // trip, then Resolution, Display and Decoder as dropdowns, then glyph buttons for mute,
-            // the microphone, stream details, full colour, Send logs and fullscreen, and Disconnect.
+            // the microphone, the camera, stream details, full colour, Send logs and fullscreen, and Disconnect.
             // What Send logs answered shows on a small line under the bar, fading out over three
             // seconds, beside the system banner (owner, 2026-12-10).
             let (sending,answer)={let l=self.strip_logs.lock().unwrap();(l.0,l.1.clone().filter(|(_,at)|at.elapsed()<std::time::Duration::from_secs(3)))};
@@ -149,15 +149,16 @@ impl App {
             let name=self.computer.as_ref().map(|c|c.name.clone()).unwrap_or_else(||"Secpar".into());
             let muted=crate::audio::MUTED.load(std::sync::atomic::Ordering::Relaxed);
             let mic_offered=self.host_caps.iter().any(|c|c=="mic");
+            let cam_offered=self.host_caps.iter().any(|c|c=="cam");
             let display_name=self.displays.iter().find(|(id,_)|*id==self.display).map(|(_,n)|n.clone()).unwrap_or_else(||"Display".into());
             // (page, icon, tooltip, value, widest value): the dropdowns, each a fixed slot.
             let mut drops:Vec<(u8,Icon,&str,String,&str)>=vec![(4,Icon::Ratio,"Resolution",resolution_label(self.options.width,self.options.height),"2560 × 1440")];
             if self.displays.len()>1 {drops.push((2,Icon::Display,"Display",display_name,"Display 88"));}
             drops.push((1,Icon::Decoder,"Decoder",decoder_short(self.client.decoder).into(),"Hardware"));
-            let glyphs=usize::from(self.client.audio)+usize::from(mic_offered)+4;
+            let glyphs=usize::from(self.client.audio)+usize::from(mic_offered)+usize::from(cam_offered)+4;
             let mut clicks=(false,false,false,false);
             let mut picked:Option<u8>=None;
-            let (mut mute_click,mut mic_click,mut colour_click)=(false,false,false);
+            let (mut mute_click,mut mic_click,mut cam_click,mut colour_click)=(false,false,false,false);
             // How wide the bar was last frame, so the reveal knows where it ends.
             let full_w:f32=ctx.data(|d|d.get_temp(egui::Id::new("stream-bar-width"))).unwrap_or(600.);
             let mut collapse=false;
@@ -243,6 +244,7 @@ impl App {
                                 };
                                 if self.client.audio && glyph(ui,if muted {Icon::Mute} else {Icon::Audio},if muted {"Unmute audio"} else {"Mute audio"},true,muted).0 {mute_click=true;}
                                 if mic_offered && glyph(ui,Icon::Mic,if self.mic_asked && self.mic.is_none() {"Microphone: starting"} else if self.mic.is_some() {"Stop sending your microphone"} else {"Send your microphone"},true,self.mic.is_some()).0 {mic_click=true;}
+                                if cam_offered && glyph(ui,Icon::Video,if self.cam_asked && self.cam.is_none() {"Camera: starting"} else if self.cam.is_some() {"Stop sending your camera"} else {"Send your camera"},true,self.cam.is_some()).0 {cam_click=true;}
                                 let (details,rect)=glyph(ui,Icon::Stats,"Stream details",true,open_page==Some(3));
                                 if details {picked=Some(3);}
                                 if open_page==Some(3) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
@@ -272,6 +274,7 @@ impl App {
             }
             if mute_click {crate::audio::MUTED.store(!muted,std::sync::atomic::Ordering::Relaxed);}
             if mic_click {self.toggle_mic();}
+            if cam_click {self.toggle_cam();}
             if colour_click {
                 // Saved as the setting too, and the stream is asked for again in the new colour.
                 self.client.full_colour=!self.client.full_colour;self.client.save();

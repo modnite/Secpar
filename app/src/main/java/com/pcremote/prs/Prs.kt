@@ -18,6 +18,8 @@ object Prs {
     const val NACK = 10
     /** Client's microphone: frame id = packet number, then captureUs (u64) and 20 ms of Opus. */
     const val MIC = 11
+    /** Client's camera: frame id = frame number, frag/count = this piece of [SHARD] bytes of (captureUs u64, JPEG). */
+    const val CAM = 12
     /** PROBE flag: a timing probe on the other path; hosts listing `pathprobe` answer it without moving the stream. */
     const val PATH_TEST = 1
 
