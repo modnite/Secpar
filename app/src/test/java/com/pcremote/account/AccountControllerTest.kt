@@ -42,6 +42,19 @@ class AccountControllerTest {
         val actions = mutableListOf<Pair<FriendAction, String>>()
         var actionFails: AccountError? = null
         override suspend fun passwordSignIn(email: String, password: String) = signPoll
+        var twoStepTicket: String? = null
+        var device: String? = null
+        var signedOutEverywhere = false
+        override suspend fun passwordSignIn(email: String, password: String, device: String): SignInPoll.Authorized {
+            this.device = device
+            twoStepTicket?.let { throw TwoStepRequired(it) }
+            return signPoll
+        }
+        override suspend fun twoStepSignIn(ticket: String, code: String): SignInPoll.Authorized {
+            if (ticket != twoStepTicket || code != "123456") throw AccountException(AccountError.REQUEST_FAILED, "That code is wrong.")
+            return signPoll
+        }
+        override suspend fun signOutEverywhere() { signedOutEverywhere = true }
         override suspend fun appAuth(route: String, body: Map<String, String>) {}
         override suspend fun me(): AccountUser {
             meGate?.let { withContext(NonCancellable) { it.await() } }
@@ -276,5 +289,41 @@ class AccountControllerTest {
         login(c)
         c.signOut(); runCurrent()
         assertTrue(c.state.value.friends.isEmpty())
+    }
+
+    @Test fun `an account with two step sign in asks for the code before keeping the session`() = runTest {
+        val store = store()
+        val ticket = "c".repeat(64)
+        val fake = Fake().apply { twoStepTicket = ticket }
+        val c = controller(store, { fake })
+        runCurrent()
+        var answer: String? = "unset"
+        c.signIn("me@example.com", "correct horse") { answer = it }; runCurrent()
+        assertEquals(AccountText.TWO_STEP + ticket, answer)
+        assertEquals("Review Android", fake.device)
+        assertNull(c.state.value.user)
+        assertNull(store.session())
+        c.twoStep(ticket, "000000") { answer = it }; runCurrent()
+        assertEquals("That code is wrong.", answer)
+        assertNull(store.session())
+        c.twoStep(ticket, " 123 456 ") { answer = it }; runCurrent()
+        assertNull(answer)
+        assertEquals(user, c.state.value.user)
+        assertEquals(token, store.session()!!.token)
+    }
+
+    @Test fun `sign out everywhere signs out here without a second logout and says why`() = runTest {
+        val store = store()
+        val fake = Fake()
+        val c = controller(store, { fake })
+        login(c)
+        var answer: String? = "unset"
+        c.signOutEverywhere { answer = it }; runCurrent()
+        assertNull(answer)
+        assertTrue(fake.signedOutEverywhere)
+        assertFalse(fake.loggedOut)
+        assertNull(c.state.value.user)
+        assertNull(store.session())
+        assertEquals(AccountText.SIGNED_OUT_EVERYWHERE, c.state.value.error)
     }
 }

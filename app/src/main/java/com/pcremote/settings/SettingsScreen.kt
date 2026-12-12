@@ -53,7 +53,9 @@ object SettingsOptions {
  */
 @Composable
 fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Modifier = Modifier,
-                 computers: List<Pair<String, String>> = emptyList(), forget: (String) -> Unit = {}, updates: () -> Unit = {}) {
+                 computers: List<Pair<String, String>> = emptyList(), forget: (String) -> Unit = {}, updates: () -> Unit = {},
+                 /** Two-step sign-in and Sign out everywhere, while signed in. */
+                 security: (@Composable ColumnScope.() -> Unit)? = null) {
     var section by rememberSaveable { mutableIntStateOf(0) }
     var theme by remember { mutableStateOf(model.theme) }
     var haptics by remember { mutableStateOf(model.haptics) }
@@ -73,7 +75,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     val c = LocalMidnight.current
 
     // Client is how this phone streams, Controls is touch and pads, General is the app itself.
-    val sections = listOf("Client" to "Streams on this device", "Controls" to "Touch, mouse and pads", "General" to "Appearance, updates, logs")
+    val sections = listOf("Client" to "Streams on this device", "Controls" to "Touch, mouse and pads", "General" to "Appearance, security, updates, logs")
     val icons = listOf(R.drawable.lucide_monitor, R.drawable.lucide_gamepad_2, R.drawable.lucide_settings)
     val body: @Composable () -> Unit = {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
@@ -145,6 +147,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                             theme = themes[i].first; model.theme = theme; onThemeChanged()
                         }
                     }
+                    security?.let { GroupText("Security", it) }
                     Group(R.string.pcr_set_about) {
                         SettingRow("Version") { Text(com.pcremote.BuildConfig.VERSION_NAME, color = c.accent, style = com.pcremote.ui.theme.displayStyle(15)) }
                         SettingRow("Updates") { GhostButton("Check for updates", updates, compact = true) }

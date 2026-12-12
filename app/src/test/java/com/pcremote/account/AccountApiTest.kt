@@ -50,6 +50,46 @@ class AccountApiTest {
         rejects(AccountError.SIGN_IN_REQUIRED) { api.me() }
     }
 
+    @Test fun `two step sign in hands back the ticket, then the code gets the session`() = runBlocking {
+        val ticket = "e".repeat(64)
+        val f = Fake().apply {
+            reply("""{"error":"two_step_required","message":"This account uses two-step sign-in. Update Secpar to sign in.","ticket":"$ticket","expires_in":300}""", 401)
+            reply("""{"error":"wrong_code","message":"That code is wrong."}""", 401)
+            reply("""{"token":"$token","expires_at":${System.currentTimeMillis() / 1000 + 2592000}}""")
+        }
+        val api = AccountApi(transport = f)
+        val needed = try { api.passwordSignIn("me@example.com", "correct horse", "Pixel"); null } catch (e: TwoStepRequired) { e }
+        assertEquals(ticket, needed!!.ticket)
+        assertFalse(needed.toString().contains(ticket))
+        assertTrue(f.requests[0].body!!.contains("\"device\":\"Pixel\""))
+        rejects(AccountError.SIGN_IN_REQUIRED) { api.me() }
+        try { api.twoStepSignIn(ticket, "123456"); fail() } catch (e: AccountException) { assertTrue(e.message!!.startsWith("That code is wrong")) }
+        assertEquals(token, api.twoStepSignIn(ticket, "654321").token)
+        assertEquals("https://accounts.secpar.win/v1/app/two-step", f.requests.last().url)
+        assertNull(f.requests.last().bearer)
+        rejects(AccountError.INVALID_ARGUMENT) { api.twoStepSignIn("not-a-ticket", "654321") }
+    }
+
+    @Test fun `security settings read status, the key and backup codes`() = runBlocking {
+        val f = Fake().apply {
+            reply("""{"two_step":false,"backup_codes":0}""")
+            reply("""{"secret":"JBSWY3DPEHPK3PXP","uri":"otpauth://totp/Secpar%3Ame?secret=JBSWY3DPEHPK3PXP&issuer=Secpar"}""")
+            reply("""{"backup_codes":["abcde-fghjk","mnpqr-stuvw"]}""")
+            reply("""{"secret":"JBSWY3DPEHPK3PXP","uri":"https://example.com/"}""")
+            reply("", 204)
+        }
+        val api = AccountApi(token, transport = f)
+        assertEquals(SecurityStatus(false, 0), api.security())
+        assertEquals("JBSWY3DPEHPK3PXP", api.twoStepSetup().secret)
+        assertEquals(listOf("abcde-fghjk", "mnpqr-stuvw"), api.twoStepEnable("123456"))
+        assertEquals("https://accounts.secpar.win/v1/me/two-step/enable", f.requests.last().url)
+        assertEquals(token, f.requests.last().bearer)
+        rejects(AccountError.INVALID_RESPONSE) { api.twoStepSetup() }
+        api.signOutEverywhere()
+        assertEquals("https://accounts.secpar.win/v1/me/sign-out-everywhere", f.requests.last().url)
+        rejects(AccountError.SIGN_IN_REQUIRED) { api.me() }
+    }
+
     @Test fun `a sign in answer with a bad token or no expiry is refused`() = runBlocking {
         for (body in listOf("""{"token":"zz","expires_at":9999999999}""", """{"token":"$token"}""", """{"token":"$token","expires_at":"soon"}""")) {
             val f = Fake().apply { reply(body) }
@@ -75,6 +115,11 @@ class AccountApiTest {
         assertTrue(SignInRules.emailOk("a@b.co") && !SignInRules.emailOk("a@b") && !SignInRules.emailOk("a b@c.de") && !SignInRules.emailOk("@b.co"))
         assertTrue(SignInRules.handleOk("Mia_1") && !SignInRules.handleOk("ab") && !SignInRules.handleOk("a-b") && !SignInRules.handleOk("a".repeat(31)))
         assertTrue(SignInRules.passwordOk("12345678") && !SignInRules.passwordOk("1234567"))
+        assertTrue(SignInRules.twoStepOk("123 456") && SignInRules.twoStepOk("abcde-fghjk") && !SignInRules.twoStepOk("12345") && !SignInRules.twoStepOk("abcde-fghj!"))
+        assertEquals("123456", SecurityRules.code(" 123 456", authenticatorOnly = true))
+        assertNull(SecurityRules.code("abcde-fghjk", authenticatorOnly = true))
+        assertEquals("abcde-fghjk", SecurityRules.code("ABCDE-FGHJK", authenticatorOnly = false))
+        assertEquals("JBSW Y3DP EHPK 3PXP", SecurityRules.grouped("JBSWY3DPEHPK3PXP"))
         assertEquals("Enter your password.", SignInRules.problem(SignInStep.SIGN_IN, false, "a@b.co", "", "", ""))
         assertEquals("Enter the six digit code from the email.", SignInRules.problem(SignInStep.CODE, false, "a@b.co", "", "", "12a456"))
         assertNull(SignInRules.problem(SignInStep.CODE, false, "a@b.co", "", "", "123 456"))

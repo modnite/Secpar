@@ -38,6 +38,9 @@ object AccountText {
     const val SIGNED_OUT_OFFLINE = "Signed out here. Could not revoke the remote session while offline."
     const val UNREACHABLE = "Secpar can't reach its account service right now. Your computers on this network still connect."
     const val REQUEST_SENT = "Friend request sent"
+    /** [AccountController.signIn] answers with this and a ticket when the account asks for a code. */
+    const val TWO_STEP = "two-step:"
+    const val SIGNED_OUT_EVERYWHERE = "Signed out everywhere. Your computers forget the devices that were paired through your account."
     const val NO_BROWSER = "No browser is available. Open accounts.secpar.win/activate and enter the code."
     val UUID_ID = Regex("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
     private val USERNAME = Regex("[a-z0-9_]{3,30}")
@@ -97,9 +100,17 @@ class AccountController(
     }
 
     /**
-     * Signs in with an email and password. [done] gets null on success, or the words to show.
+     * Signs in with an email and password. [done] gets null on success, or the words to show. When the
+     * account uses two-step sign-in, [done] gets [AccountText.TWO_STEP] followed by the ticket for [twoStep].
      */
-    fun signIn(email: String, password: String, done: (String?) -> Unit = {}) {
+    fun signIn(email: String, password: String, done: (String?) -> Unit = {}) =
+        adopt(done) { it.passwordSignIn(email.trim(), password, deviceName) }
+
+    /** The second step of a sign-in: the ticket [signIn] gave and an authenticator or backup code. */
+    fun twoStep(ticket: String, code: String, done: (String?) -> Unit = {}) =
+        adopt(done) { it.twoStepSignIn(ticket, code.filterNot { c -> c.isWhitespace() }.lowercase()) }
+
+    private fun adopt(done: (String?) -> Unit, attempt: suspend (AccountService) -> SignInPoll.Authorized) {
         if (!state.value.ready || state.value.busy || session != null) return
         val epoch = ++generation
         mutable.value = state.value.copy(busy = true, error = null)
@@ -108,7 +119,7 @@ class AccountController(
             var authorized = false
             var adopted = false
             try {
-                val result = service.passwordSignIn(email.trim(), password)
+                val result = attempt(service)
                 if (epoch != generation) return@launch
                 authorized = true
                 val user = service.me()
@@ -130,6 +141,12 @@ class AccountController(
                 }
                 if (adopted) { done(null); refresh() }
             } catch (e: CancellationException) { throw e }
+            catch (e: TwoStepRequired) {
+                if (epoch == generation) {
+                    mutable.value = state.value.copy(busy = false, error = null)
+                    done(AccountText.TWO_STEP + e.ticket)
+                }
+            }
             catch (e: Exception) {
                 if (epoch == generation) {
                     mutable.value = state.value.copy(busy = false, error = null)
@@ -138,6 +155,32 @@ class AccountController(
             } finally {
                 if (authorized && !adopted) withContext(NonCancellable) { runCatching { service.logout() } }
             }
+        }
+    }
+
+    /**
+     * Runs one Security settings call with the signed-in session. [done] gets the answer, or the words to show.
+     * Sign out everywhere also ends this session, so the phone signs out here afterwards.
+     */
+    fun <T> security(call: suspend (AccountService) -> T, done: (Result<T>) -> Unit) {
+        val service = api ?: return done(Result.failure(AccountException(AccountError.SIGN_IN_REQUIRED)))
+        val epoch = generation
+        scope.launch {
+            val result = try { Result.success(call(service)) }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { Result.failure(AccountException(AccountError.REQUEST_FAILED, message(e))) }
+            if (epoch == generation) done(result)
+        }
+    }
+
+    /** Ends every session of the account. This phone signs out too, with a note saying what happened. */
+    fun signOutEverywhere(done: (String?) -> Unit) {
+        security({ it.signOutEverywhere() }) { result ->
+            result.fold(onSuccess = {
+                // The service already ended this session with the others.
+                endSession(AccountText.SIGNED_OUT_EVERYWHERE, revoke = false)
+                done(null)
+            }, onFailure = { done(it.message) })
         }
     }
 
@@ -164,9 +207,12 @@ class AccountController(
         mutable.value = state.value.copy(busy = false, error = null)
     }
 
-    fun signOut() {
+    fun signOut() = endSession(null, revoke = true)
+
+    /** Signs out here. [note] shows in the banner afterwards; [revoke] also ends the session at the service. */
+    private fun endSession(note: String?, revoke: Boolean) {
         if (!state.value.ready) return
-        val service = api
+        val service = api.takeIf { revoke }
         val epoch = ++generation
         loginJob?.cancel(); refreshJob?.cancel(); pairJob?.cancel(); expiryJob?.cancel()
         guestGeneration++; guestJob?.cancel()
@@ -180,7 +226,7 @@ class AccountController(
             }.isSuccess
             changes.value++ // Readers must also invalidate after durable credential removal.
             if (epoch == generation) mutable.value = AccountUi(ready = true,
-                error = if (cleared) null else "Could not erase saved access. Please try signing out again.")
+                error = if (cleared) note else "Could not erase saved access. Please try signing out again.")
             // This API is detached from any future login. Local sign-out does not depend on network.
             if (service != null) {
                 val revoked = runCatching { service.logout() }.isSuccess

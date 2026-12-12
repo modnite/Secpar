@@ -27,7 +27,9 @@ private val GRANT_TEXT = Regex("[A-Za-z0-9_.-]{1,4096}")
 private val ALLOWED_PATHS = listOf(
     Regex("/auth/(device|device/token|logout)"),
     // The app's own sign-in, sign-up and recovery forms.
-    Regex("/v1/app/(sign-in|register|verify|resend|forgot|reset|code|email|handle|password)"),
+    Regex("/v1/app/(sign-in|two-step|register|verify|resend|forgot|reset|code|email|handle|password)"),
+    // Two-step sign-in and Sign out everywhere, from Settings.
+    Regex("/v1/me/(security|sign-out-everywhere|two-step/(setup|enable|disable|backup-codes))"),
     Regex("/v1/(me|me/visibility|computers|friends|blocks|directory|requests|friend-computers|owner-pairings)"),
     Regex("/v1/friends/by-username/[a-z0-9_]{3,30}"),
     Regex("/v1/friends/$UUID_PATTERN(/accept|/settings)?"),
@@ -50,7 +52,7 @@ internal fun transportAllows(url: String): Boolean {
 enum class AccountError { NETWORK, INVALID_RESPONSE, INVALID_ARGUMENT, SIGN_IN_REQUIRED, EXPIRED, PENDING, SLOW_DOWN, UNAVAILABLE, RATE_LIMITED, REQUEST_FAILED,
     FRIEND_UNAVAILABLE, REQUEST_GONE, BAD_NAME, INPUT_NOT_ALLOWED, REQUEST_ANSWERED,
     HOST_NOT_SHARING, GRANT_NOT_AVAILABLE, ACCESS_ENDED }
-class AccountException(val kind: AccountError, detail: String? = null) : Exception(detail ?: when (kind) {
+open class AccountException(val kind: AccountError, detail: String? = null) : Exception(detail ?: when (kind) {
     AccountError.NETWORK -> "Could not reach Secpar. Check your connection and try again."
     AccountError.INVALID_RESPONSE -> "Unexpected account response."
     AccountError.INVALID_ARGUMENT -> "Invalid account request."
@@ -70,6 +72,16 @@ class AccountException(val kind: AccountError, detail: String? = null) : Excepti
     AccountError.UNAVAILABLE -> "Computer pairing is no longer available."
     AccountError.REQUEST_FAILED -> "The account request failed. Please try again."
 })
+
+/** The password was right and the account asks for a code from an authenticator app. */
+class TwoStepRequired(val ticket: String) : AccountException(AccountError.REQUEST_FAILED, "Enter the code from your authenticator app.") {
+    override fun toString() = "TwoStepRequired(redacted)"
+}
+
+/** Two-step sign-in, as Settings shows it. */
+data class SecurityStatus(val twoStep: Boolean, val backupCodes: Int)
+/** The authenticator key, as text and as an otpauth link for the QR code. */
+class TwoStepSetup(val secret: String, val uri: String) { override fun toString() = "TwoStepSetup(redacted)" }
 
 /** Transport seam for JVM tests. Request/response string representations never include payloads. */
 class AccountRequest(val method: String, val url: String, val bearer: String?, val body: String?) {
@@ -166,6 +178,18 @@ sealed interface OwnerPairPoll {
 interface AccountService {
     /** Signs in with an email and password. The service answers with the session token. */
     suspend fun passwordSignIn(email: String, password: String): SignInPoll.Authorized
+    /** The same, naming this device in the "New sign-in" email the owner gets. May throw [TwoStepRequired]. */
+    suspend fun passwordSignIn(email: String, password: String, device: String): SignInPoll.Authorized = passwordSignIn(email, password)
+    /** The second step: the ticket the password gave and an authenticator or backup code. */
+    suspend fun twoStepSignIn(ticket: String, code: String): SignInPoll.Authorized = throw AccountException(AccountError.UNAVAILABLE)
+    suspend fun security(): SecurityStatus = throw AccountException(AccountError.UNAVAILABLE)
+    suspend fun twoStepSetup(): TwoStepSetup = throw AccountException(AccountError.UNAVAILABLE)
+    /** Turns two-step sign-in on with the first authenticator code. Returns the backup codes. */
+    suspend fun twoStepEnable(code: String): List<String> = throw AccountException(AccountError.UNAVAILABLE)
+    suspend fun twoStepDisable(code: String) { throw AccountException(AccountError.UNAVAILABLE) }
+    suspend fun newBackupCodes(code: String): List<String> = throw AccountException(AccountError.UNAVAILABLE)
+    /** Ends every session of the account, this one too, and makes its computers forget devices paired through it. */
+    suspend fun signOutEverywhere() { throw AccountException(AccountError.UNAVAILABLE) }
     /** The other forms: register, resend, verify, forgot and reset. Throws with a plain message on a refusal. */
     suspend fun appAuth(route: String, body: Map<String, String>)
     suspend fun me(): AccountUser
@@ -212,9 +236,45 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
         bearer = token
     }
 
-    override suspend fun passwordSignIn(email: String, password: String): SignInPoll.Authorized {
+    override suspend fun passwordSignIn(email: String, password: String) = passwordSignIn(email, password, "an Android device")
+
+    override suspend fun passwordSignIn(email: String, password: String, device: String): SignInPoll.Authorized {
         argument(email.length in 3..254 && password.length in 1..256)
-        val o = call("POST", "/v1/app/sign-in", obj("email" to email, "password" to password), authenticated = false, plain = true).objectValue()
+        val name = device.filterNot { it.isISOControl() }.take(60).ifBlank { "an Android device" }
+        return session(call("POST", "/v1/app/sign-in", obj("email" to email, "password" to password, "device" to name), authenticated = false, plain = true).objectValue())
+    }
+
+    override suspend fun twoStepSignIn(ticket: String, code: String): SignInPoll.Authorized {
+        argument(HEX64.matches(ticket) && code.length in 6..20)
+        return session(call("POST", "/v1/app/two-step", obj("ticket" to ticket, "code" to code), authenticated = false, plain = true).objectValue())
+    }
+
+    override suspend fun security(): SecurityStatus {
+        val o = call("GET", "/v1/me/security").objectValue()
+        val on = (o["two_step"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: invalid()
+        return SecurityStatus(on, ((o["backup_codes"] as? JsonPrimitive)?.intOrNull ?: 0).coerceIn(0, 99))
+    }
+
+    override suspend fun twoStepSetup(): TwoStepSetup {
+        val o = call("POST", "/v1/me/two-step/setup", obj()).objectValue()
+        val secret = o.text("secret").also { valid(Regex("[A-Z2-7]{16,64}").matches(it)) }
+        val uri = o.text("uri").also { valid(it.startsWith("otpauth://totp/") && it.length <= 400) }
+        return TwoStepSetup(secret, uri)
+    }
+
+    private fun backupCodes(o: JsonObject): List<String> {
+        val codes = (o["backup_codes"] as? JsonArray ?: invalid()).map { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content ?: invalid() }
+        valid(codes.size in 1..20 && codes.all { it.length <= 16 && safeText(it, 16) })
+        return codes
+    }
+    override suspend fun twoStepEnable(code: String) = backupCodes(call("POST", "/v1/me/two-step/enable", obj("code" to code)).objectValue())
+    override suspend fun newBackupCodes(code: String) = backupCodes(call("POST", "/v1/me/two-step/backup-codes", obj("code" to code)).objectValue())
+    override suspend fun twoStepDisable(code: String) { call("POST", "/v1/me/two-step/disable", obj("code" to code)) }
+    override suspend fun signOutEverywhere() {
+        try { call("POST", "/v1/me/sign-out-everywhere", obj()) } finally { bearer = null }
+    }
+
+    private fun session(o: JsonObject): SignInPoll.Authorized {
         val token = o.text("token").also { valid(HEX64.matches(it)) }
         val expires = (o["expires_at"] as? JsonPrimitive)?.content?.toLongOrNull() ?: invalid()
         setSession(token)
@@ -460,6 +520,16 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
             val data = if (response.body.isEmpty()) JsonNull else Json.parseToJsonElement(response.body.decodeToString(throwOnInvalidSequence = true))
             if (response.status !in 200..299) {
                 val code = (data as? JsonObject)?.get("error")?.let { it as? JsonPrimitive }?.content
+                if (code == "two_step_required") {
+                    val ticket = (data as? JsonObject)?.get("ticket")?.let { it as? JsonPrimitive }?.takeIf { it.isString }?.content
+                    throw TwoStepRequired(ticket?.takeIf { HEX64.matches(it) } ?: invalid())
+                }
+                when (code) {
+                    "wrong_code" -> throw AccountException(AccountError.REQUEST_FAILED, "That code is wrong. Use the newest code from your authenticator app, or a backup code.")
+                    "two_step_already_on" -> throw AccountException(AccountError.REQUEST_FAILED, "Two-step sign-in is already on.")
+                    "two_step_off" -> throw AccountException(AccountError.REQUEST_FAILED, "Two-step sign-in is off.")
+                    "two_step_not_set_up" -> throw AccountException(AccountError.REQUEST_FAILED, "Start again with Turn on.")
+                }
                 // The sign-in forms get the service's own plain words when they are short and safe to show.
                 val words = (data as? JsonObject)?.get("message")?.let { it as? JsonPrimitive }?.takeIf { it.isString }?.content
                 if (plain && code != null && words != null && words.length <= 200 && words.none { it.isISOControl() })
