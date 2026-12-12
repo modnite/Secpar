@@ -197,6 +197,11 @@ impl Backend {
                     Event::GuestDisconnected { guest } => {
                         host.friends.lock().unwrap().remove(&guest);
                     }
+                    Event::Paired { device } => {
+                        let name = host.store.lock().unwrap().devices().into_iter().find(|d| d.id == device).map(|d| d.name).unwrap_or_default();
+                        let (title, body) = secpar_host_core::account::paired_notice(&name);
+                        crate::files::notice(&title, &body);
+                    }
                     _ => {}
                 }
             }
@@ -233,6 +238,12 @@ impl Backend {
                 };
                 account.set_presence(presence).await;
                 host.sync_account_owner(owner.clone());
+                if let Some(epoch) = account_state.trust_epoch {
+                    let revoked = host.store.lock().unwrap().set_trust_epoch(epoch);
+                    if let Some(agent) = host.agent.lock().unwrap().as_ref() {
+                        for device in &revoked { agent.revoke(device); }
+                    }
+                }
             }
         });
         Ok(host)

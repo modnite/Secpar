@@ -81,6 +81,9 @@ pub struct Device {
     revoked: bool,
     #[serde(default)]
     account_owner: Option<String>,
+    /// The account trust epoch this device was paired under; see `set_trust_epoch`.
+    #[serde(default)]
+    trust_epoch: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -103,6 +106,7 @@ pub struct Store {
     data: Data,
     codes: secpar_host_core::pairing_codes::PairingCodes,
     account_owner: Option<String>,
+    trust_epoch: Option<u64>,
 }
 
 fn uuid4() -> String {
@@ -132,7 +136,7 @@ impl Store {
             }
             Err(e) => return Err(e),
         };
-        let mut s = Store { path, data, codes: Default::default(), account_owner: None };
+        let mut s = Store { path, data, codes: Default::default(), account_owner: None, trust_epoch: None };
         if s.data.relay_key.is_empty() {
             s.data.relay_key = b64url(&random::<32>());
         }
@@ -184,6 +188,22 @@ impl Store {
         if self.account_owner.as_deref() != Some(owner) { return Err("Host account changed".into()); }
         self.codes.owner(request, owner, Instant::now()).map_err(str::to_owned)
     }
+    /// The account's trust epoch, from each heartbeat. A password reset or "Sign out everywhere"
+    /// raises it: devices paired through the account before then are revoked for good. Devices
+    /// that predate this check take the current value. Returns the devices it revoked.
+    pub fn set_trust_epoch(&mut self, epoch: u64) -> Vec<String> {
+        self.trust_epoch = Some(epoch);
+        let (mut gone, mut changed) = (Vec::new(), false);
+        for d in self.data.devices.iter_mut().filter(|d| !d.revoked && d.account_owner.is_some()) {
+            match d.trust_epoch {
+                None => { d.trust_epoch = Some(epoch); changed = true; }
+                Some(e) if e < epoch => { d.revoked = true; gone.push(d.id.clone()); changed = true; }
+                _ => {}
+            }
+        }
+        if changed { let _ = self.save(); }
+        gone
+    }
     pub fn set_account_owner(&mut self, owner: Option<String>) -> Vec<String> {
         if self.account_owner != owner { self.codes.clear_owner(); }
         self.account_owner = owner;
@@ -204,7 +224,7 @@ impl Store {
     fn add_device_owned(&mut self, name: &str, owner: Option<String>) -> std::io::Result<(DeviceId, String)> {
         let token = b64url(&random::<32>());
         let id = hex(&random::<8>());
-        self.data.devices.push(Device { id: id.clone(), name: name.into(), token_sha256: token_hash(&token), revoked: false, account_owner: owner });
+        self.data.devices.push(Device { id: id.clone(), name: name.into(), token_sha256: token_hash(&token), revoked: false, trust_epoch: if owner.is_some() { self.trust_epoch } else { None }, account_owner: owner });
         self.fold_duplicates();
         self.save()?;
         Ok((id, token))

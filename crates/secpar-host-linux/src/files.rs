@@ -34,6 +34,18 @@ fn plain(text: &str) -> String {
 }
 
 /// A desktop notice through `notify-send`, when it is installed. A missing tool is not an error.
+pub(crate) fn notice(title: &str, body: &str) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["--app-name=Secpar", title])
+        .arg(plain(body))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|mut child| std::thread::spawn(move || child.wait()));
+}
+
+/// A desktop notice through `notify-send`, when it is installed. A missing tool is not an error.
 fn received(path: &Path) {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let folder = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
