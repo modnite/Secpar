@@ -51,8 +51,11 @@ $driver = [ordered]@{
     'usbip2_ude.sys' = 'ABD4FC43DCE40E027E4ACC884CBFE92433E026206F6565C5EE5284A39441169A'
     'usbip2_ude.cat' = '84DD6CC5985857ADF1514A9EE202210FF3EE1384C9BE40FD49D6810E23E25F3A'
 }
+# The installer puts the driver package into the Windows driver store rather than its own folder.
+$store = Get-ChildItem -LiteralPath "$env:SystemRoot\System32\DriverStore\FileRepository" -Directory -Filter 'usbip2_ude.inf_*' | Select-Object -First 1
+if (!$store) { throw 'The usbip-win2 UDE driver package is not in the driver store' }
 foreach ($name in $driver.Keys) {
-    Copy-Item -LiteralPath (Find-Pinned $installed $name $driver[$name]) -Destination (Join-Path $Destination "driver/$name")
+    Copy-Item -LiteralPath (Find-Pinned $store.FullName $name $driver[$name]) -Destination (Join-Path $Destination "driver/$name")
 }
 
 foreach ($notice in 'NOTICE.txt', 'GPL-3.0.txt', 'VIIPER-dependencies.txt') {
