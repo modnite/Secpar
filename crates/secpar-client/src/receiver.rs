@@ -499,7 +499,14 @@ impl Receiver {
     pub fn seal_numbered(&mut self, typ: Type, frame_id: u32, plain: &[u8]) -> Option<Vec<u8>> {
         self.seal_full(typ, 0, frame_id, plain)
     }
+    /// One piece of a larger frame (CAM: frame number, piece index, piece count).
+    pub fn seal_piece(&mut self, typ: Type, frame_id: u32, frag: u16, count: u16, plain: &[u8]) -> Option<Vec<u8>> {
+        self.seal_header(typ, 0, frame_id, frag, count, plain)
+    }
     fn seal_full(&mut self, typ: Type, flags: u8, frame_id: u32, plain: &[u8]) -> Option<Vec<u8>> {
+        self.seal_header(typ, flags, frame_id, 0, 0, plain)
+    }
+    fn seal_header(&mut self, typ: Type, flags: u8, frame_id: u32, frag: u16, count: u16, plain: &[u8]) -> Option<Vec<u8>> {
         if self.exhausted || plain.len() > secpar_stream::MAX_PLAIN {
             return None;
         }
@@ -517,8 +524,8 @@ impl Receiver {
                 k: 0,
                 seq,
                 frame_id,
-                frag: 0,
-                count: 0,
+                frag,
+                count,
             },
             plain,
         ))

@@ -180,6 +180,50 @@ jobs:
           Get-PnpDevice -PresentOnly -Class AudioEndpoint, MEDIA -ErrorAction SilentlyContinue | Format-Table Status, Class, FriendlyName -AutoSize | Out-String -Width 250
           if (!($found | Where-Object { $_.Class -eq 'MEDIA' -and $_.Status -eq 'OK' })) { throw 'Windows did not bind its USB audio driver to the Secpar Microphone' }
           'Windows lists the Secpar Microphone with its own USB audio driver'
+      - name: Windows sees the Secpar Camera
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          # The installer ran in the step before; reuse what it installed.
+          $dir = (Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Secpar').InstallLocation.Trim('"')
+          Add-Type -AssemblyName System.Drawing
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class C {
+            [StructLayout(LayoutKind.Sequential)] public struct Config { public IntPtr Addr; public ulong Conn; public ulong Dev; public uint Flush; }
+            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool NewUSBServer(ref Config c, out UIntPtr server, IntPtr log);
+            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool CreateUSBBus(UIntPtr server, out uint bus);
+            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool CreateSecparCam(UIntPtr server, out UIntPtr cam, uint bus, [MarshalAs(UnmanagedType.I1)] bool attach, [MarshalAs(UnmanagedType.LPStr)] string name);
+            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SecparCamFrame(UIntPtr cam, byte[] jpeg, uint size);
+          }
+          "@
+          # A 1280x720 test picture as JPEG, the size and format clients send.
+          $bmp = New-Object System.Drawing.Bitmap 1280, 720
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.Clear([System.Drawing.Color]::FromArgb(18, 46, 38))
+          $g.FillEllipse([System.Drawing.Brushes]::White, 440, 160, 400, 400)
+          $ms = New-Object IO.MemoryStream
+          $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+          $jpeg = $ms.ToArray(); $g.Dispose(); $bmp.Dispose()
+          $config = New-Object C+Config
+          $config.Addr = [Runtime.InteropServices.Marshal]::StringToHGlobalAnsi('127.0.0.1:0')
+          $server = [UIntPtr]::Zero; $bus = 0; $cam = [UIntPtr]::Zero
+          if (![C]::NewUSBServer([ref]$config, [ref]$server, [IntPtr]::Zero)) { throw 'NewUSBServer failed' }
+          if (![C]::CreateUSBBus($server, [ref]$bus)) { throw 'CreateUSBBus failed' }
+          if (![C]::CreateSecparCam($server, [ref]$cam, $bus, $true, 'CI runner')) { throw 'CreateSecparCam failed (attach)' }
+          for ($i = 0; $i -lt 60; $i++) { [C]::SecparCamFrame($cam, $jpeg, $jpeg.Length) | Out-Null; Start-Sleep -Milliseconds 50 }
+          $found = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_2E8A&PID_5EC2' -or $_.FriendlyName -like '*Secpar Camera*' }
+          $found | Format-Table Status, Class, FriendlyName, InstanceId -AutoSize | Out-String -Width 250
+          if (!($found | Where-Object { ($_.Class -eq 'Camera' -or $_.Class -eq 'Image') -and $_.Status -eq 'OK' })) { throw 'Windows did not bind its USB video driver to the Secpar Camera' }
+          'Windows lists the Secpar Camera with its own USB video driver'
+          # Where ffmpeg is on the runner, read one picture back through DirectShow too (the camera
+          # repeats the last picture it was given).
+          if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
+            $name = ($found | Where-Object { $_.Class -eq 'Camera' -or $_.Class -eq 'Image' } | Select-Object -First 1).FriendlyName
+            ffmpeg -hide_banner -loglevel warning -f dshow -i "video=$name" -frames:v 1 -y cam.png
+            if (Test-Path cam.png) { 'DirectShow read a picture from the Secpar Camera' } else { 'ffmpeg could not read a picture (not a failure)' }
+          }
       - name: Screenshot the Setup pages
         if: always()
         shell: pwsh

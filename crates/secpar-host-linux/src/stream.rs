@@ -147,9 +147,13 @@ pub struct Options {
     pub displays: Vec<Display>,
     /// The client's microphone on this computer, once `dev.start` made it: MIC packets go here.
     pub mic: SharedMic,
+    /// The client's camera on this computer, once `dev.start` made it: CAM packets go here.
+    pub cam: SharedCam,
 }
 /// Shared between the control connection (which makes and removes it) and the media channel.
 pub type SharedMic = Arc<Mutex<Option<crate::mic::Mic>>>;
+/// The same, for the camera.
+pub type SharedCam = Arc<Mutex<Option<crate::cam::Cam>>>;
 /// Shared between the control connection and the media channel (both carry `pad`).
 pub type SharedPads = Arc<Mutex<Option<secpar_host_core::pad::Pads>>>;
 /// The most addresses a pairing link carries. The client refuses a link with more.
@@ -376,7 +380,7 @@ impl Stream {
         });
         let rx_shared = shared.clone();
         let rx_input = input.clone();
-        let (rx_mic, rx_gate, rx_out) = (options.mic.clone(), options.gate.clone(), out.clone());
+        let (rx_mic, rx_cam, rx_gate, rx_out) = (options.mic.clone(), options.cam.clone(), options.gate.clone(), out.clone());
         let mut bitrate = bitrate;
         std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
@@ -464,6 +468,14 @@ impl Stream {
                             }
                         } else if let Some(mic) = rx_mic.lock().unwrap().as_ref() {
                             mic.push(h.frame_id, &p);
+                        }
+                    }
+                    Type::Cam => {
+                        // Only the owner's own devices: a friend's session never gets a camera.
+                        if rx_gate.is_none() {
+                            if let Some(cam) = rx_cam.lock().unwrap().as_mut() {
+                                cam.push(h.frame_id, h.frag, h.count, &p);
+                            }
                         }
                     }
                     Type::Bye => break,

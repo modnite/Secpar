@@ -22,6 +22,8 @@ pub enum Type {
     Nack = 10,
     /// The client's microphone: `captureUs` u64, then one Opus packet (48 kHz mono, 20 ms).
     Mic = 11,
+    /// The client's camera: one piece of a frame (`captureUs` u64 ‖ JPEG), see `docs/stream-protocol.md`.
+    Cam = 12,
 }
 
 impl Type {
@@ -38,6 +40,7 @@ impl Type {
             9 => Type::Bye,
             10 => Type::Nack,
             11 => Type::Mic,
+            12 => Type::Cam,
             _ => return None,
         })
     }
@@ -96,7 +99,10 @@ mod tests {
         assert_eq!(b[0], 0x1B);
         assert_eq!(Header::decode(&b), Some(h));
         let mut unknown = b;
-        unknown[0] = 0x1C;
-        assert_eq!(Header::decode(&unknown), None, "types past MIC stay unknown");
+        unknown[0] = 0x1D;
+        assert_eq!(Header::decode(&unknown), None, "types past CAM stay unknown");
+        let cam = Header { typ: Type::Cam, flags: 0, k: 0, seq: 8, frame_id: 3, frag: 2, count: 9 };
+        assert_eq!(cam.encode()[0], 0x1C);
+        assert_eq!(Header::decode(&cam.encode()), Some(cam));
     }
 }

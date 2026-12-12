@@ -16,6 +16,7 @@ mod previews;
 mod gpu;
 mod audio;
 mod audio_worker;
+mod cam;
 mod mic;
 mod design;
 mod dialogs;
@@ -304,6 +305,10 @@ struct App {
     mic_asked: bool,
     /// The microphone being captured and sent, once the host made its own ready.
     mic: Option<mic::Capture>,
+    /// The person turned this device's camera on for this stream (the host may still refuse).
+    cam_asked: bool,
+    /// The camera being captured and sent, once the host made its virtual camera ready.
+    cam: Option<cam::Capture>,
     /// The stream's frames carry 4:4:4 packed.
     full_colour: bool,
     events: Option<mpsc::Receiver<Event>>,
@@ -490,6 +495,8 @@ impl App {
             host_caps: Vec::new(),
             mic_asked: false,
             mic: None,
+            cam_asked: false,
+            cam: None,
             events: None,
             computer: None,
             computer_account: None,
@@ -864,6 +871,16 @@ impl App {
             self.send(Command::Mic(true));
         }
     }
+    /// The stream bar's Camera glyph: asks the host first; capture starts once it is ready.
+    fn toggle_cam(&mut self) {
+        if std::mem::take(&mut self.cam_asked) {
+            self.cam=None;
+            self.send(Command::Cam(false));
+        } else {
+            self.cam_asked=true;
+            self.send(Command::Cam(true));
+        }
+    }
     fn send(&mut self, command: Command) {
         if self
             .command
@@ -1158,6 +1175,9 @@ impl App {
         if let Some(problem)=self.mic.as_ref().and_then(|m|m.problem()) {
             self.mic=None;self.mic_asked=false;self.send(Command::Mic(false));self.notice=Some(format!("Microphone: {problem}"));
         }
+        if let Some(problem)=self.cam.as_ref().and_then(|c|c.problem()) {
+            self.cam=None;self.cam_asked=false;self.send(Command::Cam(false));self.notice=Some(format!("Camera: {problem}"));
+        }
         let mut messages = vec![];
         if let Some(rx) = self.events.as_mut() {
             for _ in 0..8 {
@@ -1196,6 +1216,15 @@ impl App {
                 Event::Mic{on:false,reason} => {
                     self.mic=None;
                     if std::mem::take(&mut self.mic_asked) {if let Some(reason)=reason {self.notice=Some(format!("Microphone: {reason}"));}}
+                },
+                Event::Cam{on:true,..} => if self.cam_asked && self.cam.is_none() {
+                    let (feed,frames)=mpsc::channel(2);
+                    self.send(Command::CamFeed(frames));
+                    self.cam=Some(cam::Capture::start(feed));
+                },
+                Event::Cam{on:false,reason} => {
+                    self.cam=None;
+                    if std::mem::take(&mut self.cam_asked) {if let Some(reason)=reason {self.notice=Some(format!("Camera: {reason}"));}}
                 },
                 Event::Managed(on) => { self.managed_stream=on; }
                 Event::Notice(text) => self.notice=Some(text),
@@ -1274,7 +1303,7 @@ impl App {
                 Event::Ended(s) => {
                     // Why it ended, for Send logs: "Disconnected" is this side's own Disconnect.
                     secpar_client::connlog::note("stream","ended",&s,0);
-                    self.mic=None;self.mic_asked=false;self.host_caps.clear();
+                    self.mic=None;self.mic_asked=false;self.cam=None;self.cam_asked=false;self.host_caps.clear();
                     self.guest_error=self.guest_session && s!="Disconnected";
                     self.guest_session=false;
                     self.managed_stream=false;

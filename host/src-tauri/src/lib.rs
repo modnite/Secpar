@@ -1,5 +1,6 @@
 pub mod account_link;
 pub mod agent;
+pub mod cam;
 pub mod clip;
 pub mod commands;
 pub mod engine;

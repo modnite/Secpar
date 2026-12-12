@@ -320,7 +320,8 @@ impl Backend {
                     (false, _) => json!({"ok":false,"setup":true,"text":"Controllers need setup on this computer."}),
                 };
                 let mic = if crate::mic::available() { json!({"ok":true}) } else { json!({"ok":false,"text":crate::mic::missing()}) };
-                Ok(json!({"config":self.store.lock().unwrap().config(),"displays":[],"encoders":encoders,"pad":pad,"mic":mic}))
+                let cam = if crate::cam::available() { json!({"ok":true}) } else { json!({"ok":false,"text":crate::cam::missing()}) };
+                Ok(json!({"config":self.store.lock().unwrap().config(),"displays":[],"encoders":encoders,"pad":pad,"mic":mic,"cam":cam}))
             }
             "set_config" => {
                 let config: Config = serde_json::from_value(args["config"].clone())
@@ -425,6 +426,9 @@ impl Handlers for Backend {
         if self.store.lock().unwrap().config().allow_mic && crate::mic::available() {
             caps.push("mic".into());
         }
+        if self.store.lock().unwrap().config().allow_cam && crate::cam::available() {
+            caps.push("cam".into());
+        }
         caps
     }
     fn session(&self, device: &str, out: Outbox) -> Box<dyn Session> {
@@ -470,13 +474,13 @@ impl Backend {
         // The same device back within a few seconds of its control connection dropping picks up
         // the stream it left running (secpar_host_core::parking).
         let parked = if gate.is_none() { PARKED.take(device) } else { None };
-        let (pads, state, mic, notify, cancel) = match parked {
+        let (pads, state, mic, cam, notify, cancel) = match parked {
             Some(p) => {
                 eprintln!("secpar: stream: the device is back; its stream carries on");
                 *p.notify.lock().unwrap() = out.clone();
-                (p.pads, p.state, p.mic, p.notify, p.cancel)
+                (p.pads, p.state, p.mic, p.cam, p.notify, p.cancel)
             }
-            None => (Arc::new(Mutex::new(pads)), Arc::new(Mutex::new(State::default())), Default::default(), Arc::new(Mutex::new(out.clone())), cancel),
+            None => (Arc::new(Mutex::new(pads)), Arc::new(Mutex::new(State::default())), Default::default(), Default::default(), Arc::new(Mutex::new(out.clone())), cancel),
         };
         Box::new(OwnerSession {
             notify,
@@ -501,6 +505,7 @@ impl Backend {
             gate,
             last_start: None,
             mic,
+            cam,
             device: device.to_string(),
         })
     }
@@ -516,6 +521,7 @@ struct Parked {
     pads: SharedPads,
     state: Arc<Mutex<State>>,
     mic: stream::SharedMic,
+    cam: stream::SharedCam,
     notify: Arc<Mutex<Outbox>>,
     cancel: watch::Sender<bool>,
 }
@@ -525,6 +531,9 @@ impl Parked {
     fn end(self) {
         if let Some(mic) = self.mic.lock().unwrap().take() {
             std::thread::spawn(move || drop(mic));
+        }
+        if let Some(cam) = self.cam.lock().unwrap().take() {
+            std::thread::spawn(move || drop(cam));
         }
         if let Some(p) = self.pads.lock().unwrap().as_mut() {
             p.linger(Duration::from_secs(5));
@@ -563,6 +572,8 @@ struct OwnerSession {
     last_start: Option<ClientMsg>,
     /// The client's microphone on this computer, while it sends one.
     mic: stream::SharedMic,
+    /// The client's camera on this computer, while it sends one.
+    cam: stream::SharedCam,
     /// The paired device's name (`guest:<id>` for a friend), for the microphone's name.
     device: String,
 }
@@ -683,7 +694,7 @@ impl Session for OwnerSession {
                 *p.notify.lock().unwrap() = self.out.clone();
                 let old = std::mem::replace(&mut self.cancel, p.cancel);
                 let _ = old.send(true);
-                (self.pads, self.state, self.mic, self.notify) = (p.pads, p.state, p.mic, p.notify);
+                (self.pads, self.state, self.mic, self.cam, self.notify) = (p.pads, p.state, p.mic, p.cam, p.notify);
             }
         }
         if matches!(msg, ClientMsg::StreamStart { .. }) {
@@ -878,18 +889,23 @@ impl Session for OwnerSession {
                     display,
                     displays: Vec::new(),
                     mic: self.mic.clone(),
+                    cam: self.cam.clone(),
                 });
                 None
             }
+            ClientMsg::DevStart { kind } if kind == "cam" => self.cam_start(),
             ClientMsg::DevStart { kind } => self.mic_start(&kind),
             ClientMsg::DevStop { kind } => {
                 if kind == "mic" {
                     self.mic_stop();
+                } else if kind == "cam" {
+                    self.cam_stop();
                 }
                 None
             }
             ClientMsg::StreamStop => {
                 self.mic_stop();
+                self.cam_stop();
                 self.stop();
                 Some(ServerMsg::Ok {
                     of: "stream.stop".into(),
@@ -965,6 +981,40 @@ impl OwnerSession {
         });
         None
     }
+    /// `dev.start` for the camera: the owner's own devices only, when Hosting allows it.
+    fn cam_start(&mut self) -> Option<ServerMsg> {
+        let stop = |code: &str, msg: &str| Some(ServerMsg::DevStop { kind: "cam".into(), code: code.into(), msg: msg.into() });
+        if self.gate.is_some() {
+            return stop("not_allowed", "Only the owner's own devices can send a camera to this computer.");
+        }
+        if !self.store.lock().unwrap().config().allow_cam {
+            return stop("off_on_host", "Cameras from devices are off in this computer's Hosting settings.");
+        }
+        if self.cam.lock().unwrap().is_some() {
+            return Some(ServerMsg::DevReady { kind: "cam".into() });
+        }
+        if !crate::cam::available() {
+            return stop("no_device", crate::cam::missing());
+        }
+        let (slot, out) = (self.cam.clone(), self.out.clone());
+        std::thread::spawn(move || match crate::cam::Cam::start() {
+            Ok(cam) => {
+                *slot.lock().unwrap() = Some(cam);
+                out.send(ServerMsg::DevReady { kind: "cam".into() });
+            }
+            Err(error) => {
+                eprintln!("secpar: cam: {error}");
+                out.send(ServerMsg::DevStop { kind: "cam".into(), code: "no_device".into(), msg: error });
+            }
+        });
+        None
+    }
+    /// Stops writing the camera, off the control connection's thread.
+    fn cam_stop(&self) {
+        if let Some(cam) = self.cam.lock().unwrap().take() {
+            std::thread::spawn(move || drop(cam));
+        }
+    }
     /// Removes the microphone, off the control connection's thread.
     fn mic_stop(&self) {
         if let Some(mic) = self.mic.lock().unwrap().take() {
@@ -986,6 +1036,7 @@ impl Drop for OwnerSession {
                 pads: self.pads.clone(),
                 state: self.state.clone(),
                 mic: self.mic.clone(),
+                cam: self.cam.clone(),
                 notify: self.notify.clone(),
                 cancel: std::mem::replace(&mut self.cancel, cancel),
             };
@@ -996,6 +1047,7 @@ impl Drop for OwnerSession {
             return;
         }
         self.mic_stop();
+        self.cam_stop();
         if let Some(p) = self.pads.lock().unwrap().as_mut() {
             p.linger(Duration::from_secs(5));
         }
@@ -1085,11 +1137,33 @@ mod tests {
         c.allow_mic = true;
         r.host.store.lock().unwrap().set_config(c).unwrap();
         assert_eq!(r.host.caps().iter().any(|c| c == "mic"), crate::mic::available());
-        let Some(ServerMsg::DevStop { code, .. }) = r.session.on_msg(ClientMsg::DevStart { kind: "cam".into() }) else { panic!("dev.stop") };
-        assert_eq!(code, "no_device", "only the microphone so far");
+        let Some(ServerMsg::DevStop { code, .. }) = r.session.on_msg(ClientMsg::DevStart { kind: "speaker".into() }) else { panic!("dev.stop") };
+        assert_eq!(code, "no_device", "only the microphone and the camera");
         assert_eq!(r.session.on_msg(ClientMsg::DevStop { kind: "mic".into() }), None, "stopping what never started is fine");
         let config = r.host.command("get_config", Value::Null).await.unwrap();
         assert_eq!(config["mic"]["ok"], json!(crate::mic::available()));
+    }
+
+    #[tokio::test]
+    async fn cameras_are_refused_until_the_owner_turns_them_on() {
+        let mut r = rig("cam", true);
+        assert!(!crate::store::Config::default().allow_cam, "off by default");
+        assert!(!r.host.caps().iter().any(|c| c == "cam"));
+        let Some(ServerMsg::DevStop { code, kind, .. }) = r.session.on_msg(ClientMsg::DevStart { kind: "cam".into() }) else { panic!("dev.stop") };
+        assert_eq!((code.as_str(), kind.as_str()), ("off_on_host", "cam"));
+        let mut c = r.host.store.lock().unwrap().config();
+        c.allow_cam = true;
+        r.host.store.lock().unwrap().set_config(c).unwrap();
+        assert_eq!(r.host.caps().iter().any(|c| c == "cam"), crate::cam::available());
+        if !crate::cam::available() {
+            let Some(ServerMsg::DevStop { code, msg, .. }) = r.session.on_msg(ClientMsg::DevStart { kind: "cam".into() }) else { panic!("dev.stop") };
+            assert_eq!(code, "no_device");
+            assert!(msg.contains("v4l2loopback"), "{msg}");
+        }
+        assert_eq!(r.session.on_msg(ClientMsg::DevStop { kind: "cam".into() }), None, "stopping what never started is fine");
+        let config = r.host.command("get_config", Value::Null).await.unwrap();
+        assert_eq!(config["cam"]["ok"], json!(crate::cam::available()));
+        assert_eq!(config["config"]["allow_cam"], json!(true));
     }
 
     #[tokio::test]
