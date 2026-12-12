@@ -46,6 +46,11 @@ jobs:
           cache-dependency-path: host/package-lock.json
       - name: Install the Tauri bundler
         run: npm ci --prefix host
+      - name: Fetch the virtual controller files
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/fetch-windows-controller-deps.ps1 -Destination C:\secpar-viiper
       - name: Restore the encoder libraries
         id: encoder-cache
         uses: actions/cache/restore@v4
@@ -68,11 +73,6 @@ jobs:
         with:
           path: C:\secpar-encoder
           key: ${{ steps.encoder-cache.outputs.cache-primary-key }}
-      - name: Fetch the virtual controller files
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ./scripts/fetch-windows-controller-deps.ps1 -Destination C:\secpar-viiper
       - name: Build the installer
         shell: pwsh
         run: |
