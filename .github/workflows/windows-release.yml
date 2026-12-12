@@ -1,8 +1,7 @@
 name: Windows release installer
 # Builds Secpar-Windows-x64-setup.exe on a GitHub Windows runner with the same script used for
 # releases (scripts/build-windows-release.ps1), so the published installer comes from a
-# verifiable CI build of this repository. That is what code signing services such as SignPath
-# require before they sign anything. The signing steps are added once the signing service is set up.
+# verifiable CI build of this repository.
 on:
   workflow_dispatch:
     inputs:
