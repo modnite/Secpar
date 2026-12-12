@@ -32,6 +32,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.onSizeChanged
@@ -100,7 +101,8 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
 
     var surface by remember { mutableStateOf<SurfaceHolder?>(null) }
-    var cursorShape by remember { mutableStateOf<Triple<ImageBitmap, Int, Int>?>(null) }
+    var cursorShape by remember { mutableStateOf<HostPointer.Shape?>(null) }
+    var cursorShapes by remember { mutableIntStateOf(0) }
     var pipe by remember { mutableStateOf<PrsPipeline?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
 
@@ -186,7 +188,9 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             }
             if (m is Msg.CursorShape) runCatching {
                 val b = Base64.decode(m.png, Base64.DEFAULT)
-                cursorShape = Triple(BitmapFactory.decodeByteArray(b, 0, b.size).asImageBitmap(), m.hx, m.hy)
+                val bitmap = BitmapFactory.decodeByteArray(b, 0, b.size)
+                if (bitmap != null && bitmap.width in 1..512 && bitmap.height in 1..512)
+                    cursorShape = HostPointer.Shape(++cursorShapes, bitmap, m.hx, m.hy)
             }
         }
     }
@@ -359,12 +363,12 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                     isFocusableInTouchMode = true
                     setOnCapturedPointerListener { _, event -> capture.forwarding && desktop.mouse(event) }
                     setOnGenericMotionListener { view, event ->
-                        if (!capture.freePointer && capture.forwarding && event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)) {
+                        if (capture.relative && capture.forwarding && event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)) {
                             capture.refresh(); true
                         } else false
                     }
                     setOnFocusChangeListener { view, focused ->
-                        if (focused && capture.forwarding && !capture.freePointer) view.requestPointerCapture() else if (!focused) desktop.release()
+                        if (focused && capture.forwarding && capture.relative) view.requestPointerCapture() else if (!focused) desktop.release()
                     }
                     post { capture.refresh() }
                     holder.addCallback(object : SurfaceHolder.Callback {
@@ -402,8 +406,8 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 if (!cur.visible || hardwarePointerInView) return@Canvas
                 withTransform({ translate(zoom.tx, zoom.ty); scale(zoom.scale, zoom.scale, Offset.Zero) }) {
                 if (shape != null) {
-                    val (img, hx, hy) = shape
-                    drawImage(img, dstOffset = IntOffset((pic.left + (cur.x - hx) * sx).toInt(), (pic.top + (cur.y - hy) * sy).toInt()),
+                    val img = shape.image
+                    drawImage(img, dstOffset = IntOffset((pic.left + (cur.x - shape.hx) * sx).toInt(), (pic.top + (cur.y - shape.hy) * sy).toInt()),
                         dstSize = IntSize(maxOf(1, (img.width * sx).toInt()), maxOf(1, (img.height * sy).toInt())))
                 } else {
                     drawCircle(Color.White, 6.dp.toPx() / zoom.scale, Offset(pic.left + cur.x * sx, pic.top + cur.y * sy))
@@ -413,7 +417,31 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
         }
         // touch input over the whole screen
         if (!inPip && streaming != null && pic != null) {
-            Box(Modifier.fillMaxSize().freeMouse(
+            // A mouse over the picture shows the host's pointer as this device's own (HostPointer), or
+            // none while the host hides it; after a moment hidden (a game) the mouse is captured and
+            // sends movements until the host shows its pointer again.
+            val hostCur by remember(pipe) { pipe?.cursor ?: MutableStateFlow(Cursor(0, 0, false)) }.collectAsState()
+            val cursorKnown by remember(pipe) { pipe?.cursorKnown ?: MutableStateFlow(false) }.collectAsState()
+            var cursorEverShown by remember(pipe) { mutableStateOf(false) }
+            LaunchedEffect(hostCur.visible) { if (hostCur.visible) cursorEverShown = true }
+            LaunchedEffect(hostCur.visible, cursorKnown, cursorEverShown, hardwarePointerInView) {
+                if (hostCur.visible || !cursorKnown || !cursorEverShown) capture.setHostRelative(false)
+                else if (hardwarePointerInView) { delay(HostPointer.HIDDEN_MS); capture.setHostRelative(true) }
+            }
+            DisposableEffect(capture) { onDispose { capture.setHostRelative(false) } }
+            val hostPointer = remember { HostPointer() }
+            val sxIcon = pic.w.toFloat() / streaming.w
+            val iconStep by remember(sxIcon) { derivedStateOf { HostPointer.step(sxIcon * zoom.scale) } }
+            val shapeNow = cursorShape
+            val hoverIcon = when {
+                !hardwarePointerInView || !cursorKnown -> androidx.compose.ui.input.pointer.PointerIcon.Default
+                !hostCur.visible && !cursorEverShown -> androidx.compose.ui.input.pointer.PointerIcon.Default
+                !hostCur.visible -> androidx.compose.ui.input.pointer.PointerIcon(
+                    android.view.PointerIcon.getSystemIcon(ctx, android.view.PointerIcon.TYPE_NULL))
+                shapeNow != null -> androidx.compose.ui.input.pointer.PointerIcon(hostPointer.icon(shapeNow, iconStep / 8f))
+                else -> androidx.compose.ui.input.pointer.PointerIcon.Default
+            }
+            Box(Modifier.fillMaxSize().pointerHoverIcon(hoverIcon).freeMouse(
                 androidx.compose.ui.geometry.Rect(pic.left.toFloat(),pic.top.toFloat(),(pic.left+pic.w).toFloat(),(pic.top+pic.h).toFloat()),
                 zoom,desktop,{capture.forwarding},{hardwarePointerInView=it}
             ).pointerInput(toolbar.trackpad, pic) {

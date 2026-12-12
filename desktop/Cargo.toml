@@ -12,6 +12,8 @@ secpar-stream = { path = "../crates/secpar-stream" }
 secpar-clipboard = { path = "../crates/secpar-clipboard" }
 base64 = "0.23.1"
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+# The host's pointer as the window's own cursor (vendor/egui-winit/SECPAR.md).
+egui-winit = { version = "0.33.3", default-features = false, features = ["clipboard", "links"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 openh264 = "0.9.8"
 cpal = "0.17"
@@ -57,6 +59,9 @@ opt-level = 3
 [profile.dev.package.openh264]
 opt-level = 3
 
+[patch.crates-io]
+egui-winit = { path = "vendor/egui-winit" }
+
 [build-dependencies]
 tauri-winres = "0.3.6"
 
@@ -77,7 +82,6 @@ raw-window-handle = "0.6.2"
 # Windows draws with Direct3D 12 through wgpu; Linux keeps OpenGL.
 eframe = { version = "0.33.3", default-features = false, features = ["wgpu"] }
 wgpu = { version = "27", default-features = false, features = ["dx12"] }
-egui-winit = { version = "0.33.3", default-features = false, features = ["clipboard", "links"], optional = true }
 egui_software_backend = { version = "=0.0.2", default-features = false, features = ["std"], optional = true }
 softbuffer = { version = "0.4.8", default-features = false, optional = true }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"], optional = true }
@@ -94,7 +98,7 @@ ffmpeg = ["secpar-host/ffmpeg"]
 tray-review = []
 windows-helpers = []
 ui-review = ["eframe/__screenshot"]
-windows-software-ui = ["dep:egui-winit", "dep:egui_software_backend", "dep:softbuffer", "dep:winit", "dep:bytemuck"]
+windows-software-ui = ["dep:egui_software_backend", "dep:softbuffer", "dep:winit", "dep:bytemuck"]
 windows-software-review = ["ui-review", "windows-software-ui"]
 
 [[bin]]

@@ -8,6 +8,25 @@ class DesktopCapture(private val releaseInput: () -> Unit, private val nativeCap
     var uiOpen = false; private set
     private var focused = true
     val forwarding get() = requested && !uiOpen && focused
+    /** The host hid its pointer (a game) while a mouse was over the picture: the mouse is captured
+     * and sends movements until the host shows its pointer again, or the capture shortcut lets it go. */
+    var hostRelative = false; private set
+    private var hostReleased = false
+    /** A mouse sends movements, captured: chosen by the person, or asked for by the host. */
+    val relative get() = !freePointer || (hostRelative && !hostReleased)
+
+    fun setHostRelative(on: Boolean) {
+        if (on == hostRelative) return
+        hostRelative = on
+        if (!on) hostReleased = false
+        refresh()
+    }
+    /** The capture shortcut while the host holds the mouse: back to a free pointer until the host shows its own again. */
+    fun releaseHost() {
+        if (!hostRelative || hostReleased) return
+        hostReleased = true
+        refresh()
+    }
 
     fun setRequested(on: Boolean) {
         requested = on
@@ -21,7 +40,7 @@ class DesktopCapture(private val releaseInput: () -> Unit, private val nativeCap
     }
     fun refresh() {
         if (!forwarding) releaseInput()
-        nativeCapture(forwarding && !freePointer)
+        nativeCapture(forwarding && relative)
     }
     fun lostFocus() {
         focused = false

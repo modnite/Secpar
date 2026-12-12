@@ -56,6 +56,9 @@ class Receiver(
 
     private val _cursor = MutableStateFlow(Cursor(0, 0, false))
     val cursor: StateFlow<Cursor> = _cursor
+    /** The host has reported its pointer this stream (a host that paints it into the video never does). */
+    private val _cursorKnown = MutableStateFlow(false)
+    val cursorKnown: StateFlow<Boolean> = _cursorKnown
     private val _stats = MutableStateFlow(Stats())
     val stats: StateFlow<Stats> = _stats
 
@@ -183,6 +186,7 @@ class Receiver(
             Prs.CURSOR -> if (plain.size >= 5) {
                 val b = ByteBuffer.wrap(plain)
                 _cursor.value = Cursor(b.getShort(0).toInt(), b.getShort(2).toInt(), plain[4].toInt() != 0)
+                _cursorKnown.value = true
             }
             Prs.PROBE -> if (plain.size >= 16) {
                 val b = ByteBuffer.wrap(plain)

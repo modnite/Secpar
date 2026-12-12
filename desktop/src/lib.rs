@@ -23,6 +23,7 @@ mod files;
 pub mod gamepad;
 mod hosting;
 mod input;
+mod host_cursor;
 mod keys;
 #[cfg(target_os="linux")]
 mod wayland_keys;
@@ -189,7 +190,7 @@ pub fn run() -> eframe::Result {
     let run_eframe = move || {
         #[cfg(windows)]
         gpu::choose_renderer(&mut options);
-        eframe::run_native("Secpar", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+        host_cursor::run("Secpar", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
     };
     #[cfg(all(windows, feature = "windows-software-ui"))]
     let result = if software_window::enabled() {
@@ -365,7 +366,18 @@ struct App {
     displays: Vec<(String, String)>,
     display: String,
     cursor: (i16, i16, bool),
-    cursor_shape: Option<(TextureHandle, [i32; 2])>,
+    cursor_shape: Option<host_cursor::Shape>,
+    /// The host has said where its pointer is this stream, and has shown it at least once: only
+    /// then does a hidden host pointer mean a game wants the mouse (host_cursor.rs).
+    cursor_known: bool,
+    cursor_ever_shown: bool,
+    /// Since when the host's pointer has been hidden, while it is.
+    cursor_hidden_since: Option<Instant>,
+    /// The mouse is locked to the window and sends movements, not positions: the host hid its
+    /// pointer (a game) while the pointer was over the picture.
+    relative: bool,
+    /// This computer's pointer is over the picture, showing the host's shape (or none).
+    over_picture: bool,
     fs: keys::Fullscreen,
     focused: bool,
     #[cfg(target_os="linux")]
@@ -528,6 +540,11 @@ impl App {
             display: String::new(),
             cursor: (0, 0, false),
             cursor_shape: None,
+            cursor_known: false,
+            cursor_ever_shown: false,
+            cursor_hidden_since: None,
+            relative: false,
+            over_picture: false,
             fs: Default::default(),
             focused: true,
             #[cfg(target_os="linux")]
@@ -597,6 +614,21 @@ impl App {
                     let mut id=0u32;
                     // Loops: a keyframe only comes again at the start of the file.
                     if bytes.is_empty() {return}
+                    // SECPAR_REVIEW_CURSOR=text|hidden: a host text cursor (16x24 I-beam, black with a
+                    // white edge as hosts send it) at the picture's middle, or a hidden host pointer.
+                    if let Ok(mode)=std::env::var("SECPAR_REVIEW_CURSOR") {
+                        let mut beam=image::RgbaImage::new(16,24);
+                        for y in 2..22 { for x in 6..10 { beam.put_pixel(x,y,image::Rgba(if x==7||x==8 {[0,0,0,255]} else {[255,255,255,255]})); } }
+                        let mut png=Vec::new();
+                        let _=beam.write_to(&mut std::io::Cursor::new(&mut png),image::ImageFormat::Png);
+                        let _=tx.blocking_send(Event::CursorShape{png,hotspot:[8,12]});
+                        let _=tx.blocking_send(Event::Cursor{x:640,y:360,visible:true});
+                        if mode!="text" { let _=tx.blocking_send(Event::Cursor{x:640,y:360,visible:false}); }
+                        if mode=="blink" {
+                            let (tx,ctx)=(tx.clone(),ctx.clone());
+                            std::thread::spawn(move||{std::thread::sleep(Duration::from_secs(9));let _=tx.blocking_send(Event::Cursor{x:320,y:180,visible:true});ctx.request_repaint();});
+                        }
+                    }
                     // Exact 60 Hz grid: a sleeping feeder's overshoot looks like client judder.
                     // SECPAR_REVIEW_JITTER replays the measured capture spread instead.
                     let jitter=std::env::var_os("SECPAR_REVIEW_JITTER").is_some();
@@ -776,6 +808,7 @@ impl App {
         self.texture = None;
         self.displays.clear();
         self.cursor_shape = None;
+        (self.cursor_known, self.cursor_ever_shown, self.cursor_hidden_since) = (false, false, None);
         std::thread::spawn(move || {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -854,15 +887,77 @@ impl App {
         self.auto_capture_pending = false;
         if on && self.fs.on && self.texture.is_some() && self.command.is_some() {
             self.input.capture();
+            host_cursor::set_grabbed(true);
             ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::Confined));
             ctx.send_viewport_cmd(ViewportCommand::CursorVisible(false));
         } else {
+            self.relative = false;
+            host_cursor::set_grabbed(false);
             for event in self.input.release() {
                 self.send(Command::Input(event));
             }
             ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
             ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
         }
+    }
+    /// Locks the mouse and sends its movements while the host hides its pointer over the picture
+    /// (a game), and gives it back, at the host pointer's place, once the host shows it again.
+    fn set_relative(&mut self, ctx: &egui::Context, on: bool) {
+        if on == self.relative { return; }
+        self.relative = on;
+        host_cursor::set_grabbed(on);
+        #[cfg(feature="ui-review")]
+        if std::env::var_os("SECPAR_REVIEW_KEYS").is_some() {eprintln!("review_relative {on}");}
+        if on {
+            for m in self.input.release_buttons() { self.send(Command::Input(m)); }
+            self.input.capture();
+            ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::Locked));
+            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(false));
+        } else {
+            self.input.free();
+            ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
+            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
+            if let (Some(picture), true) = (self.video_rect, self.dimensions[0] > 0 && self.dimensions[1] > 0) {
+                let at = picture.min + egui::vec2(
+                    self.cursor.0 as f32 / self.dimensions[0] as f32 * picture.width(),
+                    self.cursor.1 as f32 / self.dimensions[1] as f32 * picture.height());
+                if picture.contains(at) { ctx.send_viewport_cmd(ViewportCommand::CursorPosition(at)); }
+            }
+        }
+    }
+    /// The window's cursor and mouse mode for this frame (host_cursor.rs).
+    fn host_pointer(&mut self, ctx: &egui::Context) {
+        let ready = self.stream_active() && self.focused;
+        let over = ready && !self.stream_menu_open && self.video_rect.is_some_and(|picture| {
+            ctx.pointer_latest_pos().is_some_and(|p| picture.contains(p) && ctx.layer_id_at(p) == self.video_layer)
+        });
+        // A game hides the pointer: lock the mouse after a moment, so a pointer that only blinks
+        // out (hidden while typing) does not grab it.
+        let hidden_for = self.cursor_hidden_since.filter(|_| self.cursor_known && !self.cursor.2).map(|t| t.elapsed());
+        let relative = ready && !self.stream_menu_open && self.cursor_ever_shown
+            && hidden_for.is_some_and(|d| d >= Duration::from_millis(250))
+            && (self.relative || over);
+        if !relative && hidden_for.is_some_and(|d| d < Duration::from_millis(250)) {
+            ctx.request_repaint_after(Duration::from_millis(260));
+        }
+        self.set_relative(ctx, relative);
+        self.over_picture = over || self.relative;
+        let want = if self.relative || self.input.captured {
+            host_cursor::Want::Local // the grab hides it
+        } else if over && self.cursor_known {
+            match (&self.cursor_shape, self.cursor.2, self.video_rect) {
+                // A host that never showed a pointer (none plugged in) keeps the local arrow.
+                (_, false, _) if self.cursor_ever_shown => host_cursor::Want::Hidden,
+                (Some(shape), true, Some(picture)) if self.dimensions[0] > 0 => {
+                    let points_per_pixel = picture.width() / self.dimensions[0] as f32;
+                    host_cursor::Want::Host(shape, host_cursor::scale(points_per_pixel, ctx.pixels_per_point()))
+                }
+                _ => host_cursor::Want::Local,
+            }
+        } else {
+            host_cursor::Want::Local
+        };
+        host_cursor::apply(ctx, want);
     }
     /// A stream is on screen: connected and showing a picture.
     fn stream_active(&self) -> bool {
@@ -1151,33 +1246,17 @@ impl App {
                         .unwrap_or_default();
                 }
                 Event::CursorShape { png, hotspot } => {
-                    if let Ok(mut reader) =
-                        image::ImageReader::new(std::io::Cursor::new(png)).with_guessed_format()
-                    {
-                        let mut limits = image::Limits::default();
-                        limits.max_image_width = Some(512);
-                        limits.max_image_height = Some(512);
-                        limits.max_alloc = Some(4 * 1024 * 1024);
-                        reader.limits(limits);
-                        if let Ok(image) = reader.decode() {
-                            let rgba = image.to_rgba8();
-                            let (w, h) = (rgba.width(), rgba.height());
-                            let texture = ctx.load_texture(
-                                "Remote cursor",
-                                egui::ColorImage::from_rgba_unmultiplied(
-                                    [w as usize, h as usize],
-                                    rgba.as_raw(),
-                                ),
-                                TextureOptions::LINEAR,
-                            );
-                            self.cursor_shape = Some((
-                                texture,
-                                [hotspot[0].clamp(0, w as i32), hotspot[1].clamp(0, h as i32)],
-                            ));
-                        }
+                    if let Some(shape) = host_cursor::decode(ctx, &png, hotspot) {
+                        self.cursor_shape = Some(shape);
                     }
                 }
-                Event::Cursor { x, y, visible } => self.cursor = (x, y, visible),
+                Event::Cursor { x, y, visible } => {
+                    self.cursor = (x, y, visible);
+                    self.cursor_known = true;
+                    self.cursor_ever_shown |= visible;
+                    if visible { self.cursor_hidden_since = None; }
+                    else if self.cursor_hidden_since.is_none() { self.cursor_hidden_since = Some(Instant::now()); }
+                }
                 Event::PadSupport(ok) => {
                     self.pad_unsupported = !ok;
                     #[cfg(windows)]
@@ -1222,6 +1301,10 @@ impl App {
                     self.video_rect = None;self.pointer_in_video=false;self.remote_keyboard=false;
                     self.cursor = (0, 0, false);
                     self.cursor_shape = None;
+                    self.cursor_known = false;
+                    self.cursor_ever_shown = false;
+                    self.cursor_hidden_since = None;
+                    host_cursor::apply(ctx, host_cursor::Want::Local);
                 }
                 Event::Video(frame) => {
                     let preference = self.client.decoder;
@@ -1402,13 +1485,26 @@ impl eframe::App for App {
             if !self.input.enabled { self.input.free(); }
         }
         if !ready { return; }
-        if self.input.captured { self.capture(ctx, false); }
+        if self.input.captured && !self.relative { self.capture(ctx, false); }
         if self.remote_keyboard && !self.input.enabled { self.input.free(); }
         let mut local = Vec::new();
         for event in std::mem::take(&mut raw.events) {
             let hit = |pos:egui::Pos2| self.video_rect.is_some_and(|r| r.contains(pos)) &&
                 ctx.layer_id_at(pos)==self.video_layer;
             match &event {
+                // Locked to the window: movements, buttons and the wheel all go to the host.
+                UiEvent::PointerMoved(_)|UiEvent::PointerGone if self.relative => {}
+                UiEvent::MouseMoved(_) if self.relative => {
+                    for m in self.input.event(&event){self.send(Command::Input(m));}
+                }
+                UiEvent::PointerButton{pressed,..} if self.relative => {
+                    if *pressed {self.remote_keyboard=true;}
+                    for m in self.input.modifiers(raw.modifiers){self.send(Command::Input(m));}
+                    for m in self.input.event(&event){self.send(Command::Input(m));}
+                }
+                UiEvent::MouseWheel{..} if self.relative => {
+                    for m in self.input.event(&event){self.send(Command::Input(m));}
+                }
                 UiEvent::PointerMoved(pos) => {
                     self.pointer_in_video=hit(*pos);
                     if self.pointer_in_video {
@@ -1490,6 +1586,7 @@ impl App {
                 while let Ok(command)=rx.try_recv() {
                     if let Command::Input(message)=command {
                         if message["t"]=="key" {eprintln!("review_key vk={} down={}",message["vk"],message["down"]);}
+                        if message["t"]=="mouse.move"||message["t"]=="mouse.pos" {eprintln!("review_mouse {message}");}
                     }
                 }
             }
@@ -1822,6 +1919,7 @@ impl App {
             }
         }
 
+        self.host_pointer(ctx);
         if self.page != Page::Computers || self.command.is_some() {
             ctx.data_mut(|d| d.remove::<Footer>(egui::Id::new("computers-footer")));
         }
@@ -1856,32 +1954,24 @@ impl App {
                             );
                         }
                     }
-                    #[cfg(feature="ui-review")]
-                    if self.cursor.2 && (self.input.captured || !self.pointer_in_video) {
+                    // The host's pointer, painted where it is while this computer's own cursor is
+                    // somewhere else (another viewer moving it); over the picture the OS cursor
+                    // takes its shape instead (host_pointer).
+                    if self.cursor.2 && self.cursor_known && !self.over_picture {
                         let p = picture.min
                             + egui::vec2(self.cursor.0 as f32, self.cursor.1 as f32) * scale;
                         if picture.contains(p) {
-                            if let Some((texture, hotspot)) = &self.cursor_shape {
-                                let min =
-                                    p - egui::vec2(hotspot[0] as f32, hotspot[1] as f32) * scale;
-                                let rect =
-                                    egui::Rect::from_min_size(min, texture.size_vec2() * scale);
+                            if let Some(shape) = &self.cursor_shape {
+                                let rect = egui::Rect::from_min_size(p - shape.hotspot() * scale, shape.size() * scale);
                                 ui.painter().with_clip_rect(picture).image(
-                                    texture.id(),
+                                    shape.texture.id(),
                                     rect,
-                                    egui::Rect::from_min_max(
-                                        egui::pos2(0., 0.),
-                                        egui::pos2(1., 1.),
-                                    ),
+                                    egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
                                     Color32::WHITE,
                                 );
                             } else {
                                 ui.painter().circle_filled(p, 4., Color32::WHITE);
-                                ui.painter().circle_stroke(
-                                    p,
-                                    4.,
-                                    egui::Stroke::new(1_f32, Color32::BLACK),
-                                );
+                                ui.painter().circle_stroke(p, 4., egui::Stroke::new(1_f32, Color32::BLACK));
                             }
                         }
                     }

@@ -22,6 +22,31 @@ class DesktopCaptureTest {
         assertTrue(released>0)
         assertTrue(grabs.none {it})
     }
+    @Test fun hostHidingItsPointerCapturesTheMouseUntilItShowsItAgain() {
+        val grabs = mutableListOf<Boolean>()
+        val capture = DesktopCapture({}, { grabs += it }, freePointer = true)
+        capture.setRequested(true)
+        assertFalse(capture.relative)
+        capture.setHostRelative(true)
+        assertTrue(capture.relative)
+        assertTrue(grabs.last())
+        // focus comes and goes: the capture comes back with it
+        capture.lostFocus()
+        assertFalse(grabs.last())
+        capture.gainedFocus()
+        assertTrue(grabs.last())
+        // the shortcut lets the mouse go until the host shows its pointer
+        capture.releaseHost()
+        assertFalse(capture.relative)
+        assertFalse(grabs.last())
+        assertTrue(capture.forwarding)
+        capture.setHostRelative(false)
+        capture.setHostRelative(true)
+        assertTrue(grabs.last())
+        capture.setHostRelative(false)
+        assertFalse(grabs.last())
+        assertFalse(capture.relative)
+    }
     @Test fun releaseStaysLocalAcrossRefreshAndUiChanges() {
         val native = mutableListOf<Boolean>()
         var releases = 0

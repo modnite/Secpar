@@ -486,6 +486,7 @@ impl ApplicationHandler<Instant> for Review {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        crate::host_cursor::realize(event_loop);
         if self
             .repaint
             .is_some_and(|repaint| repaint <= Instant::now())
@@ -502,6 +503,7 @@ impl ApplicationHandler<Instant> for Review {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        crate::host_cursor::realize(event_loop);
         let Some(ui) = self.window.as_mut().filter(|ui| ui.window.id() == id) else {
             return;
         };
