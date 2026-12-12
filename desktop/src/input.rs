@@ -55,6 +55,14 @@ impl Input {
         std::mem::take(&mut self.buttons).into_iter()
             .map(|b| json!({"t":"mouse.button","b":b,"down":false})).collect()
     }
+    /// A mouse button pressed on the picture is still down.
+    pub fn buttons_held(&self) -> bool { !self.buttons.is_empty() }
+    /// Where the pointer is on the picture, pinned to its edge when it is outside: a drag that
+    /// strays past the picture or over the stream bar keeps hold, as a native window's does.
+    pub fn absolute_clamped(pos: eframe::egui::Pos2, picture: eframe::egui::Rect) -> Option<Value> {
+        if !picture.is_positive() { return None; }
+        Self::absolute(pos.clamp(picture.min, picture.max - eframe::egui::vec2(0.01, 0.01)), picture)
+    }
     pub fn absolute(pos: eframe::egui::Pos2, picture: eframe::egui::Rect) -> Option<Value> {
         if !picture.is_positive() || !picture.contains(pos) { return None; }
         Some(json!({"t":"mouse.pos","x":((pos.x-picture.min.x)/picture.width()).clamp(0.,1.),
@@ -350,6 +358,14 @@ mod tests {
         assert!(Input::absolute(pos2(0.,0.),Rect::NOTHING).is_none());
     }
 
+    #[test]
+    fn a_drag_past_the_picture_is_pinned_to_its_edge() {
+        let picture=eframe::egui::Rect::from_min_size(eframe::egui::pos2(10.,20.),eframe::egui::vec2(100.,50.));
+        let m=Input::absolute_clamped(eframe::egui::pos2(500.,0.),picture).unwrap();
+        assert!(m["x"].as_f64().unwrap()>0.99 && m["y"]==0.0);
+        let mut input=Input::default();assert!(!input.buttons_held());
+        input.buttons.insert("left");assert!(input.buttons_held());
+    }
     #[test]
     fn leaving_picture_releases_buttons_without_releasing_remote_keyboard() {
         let mut input=Input::default();input.free();input.held.insert(65);input.buttons.insert("left");

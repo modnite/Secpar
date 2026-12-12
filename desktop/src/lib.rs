@@ -935,9 +935,11 @@ impl App {
         // A game hides the pointer: lock the mouse after a moment, so a pointer that only blinks
         // out (hidden while typing) does not grab it.
         let hidden_for = self.cursor_hidden_since.filter(|_| self.cursor_known && !self.cursor.2).map(|t| t.elapsed());
+        // Never in the middle of a drag: switching lifts the held button, and Windows hides (or
+        // capture reports hidden) the pointer while some things are dragged, so the drag let go.
         let relative = ready && !self.stream_menu_open && self.cursor_ever_shown
             && hidden_for.is_some_and(|d| d >= Duration::from_millis(250))
-            && (self.relative || over);
+            && (self.relative || (over && !self.input.buttons_held()));
         if !relative && hidden_for.is_some_and(|d| d < Duration::from_millis(250)) {
             ctx.request_repaint_after(Duration::from_millis(260));
         }
@@ -1515,7 +1517,10 @@ impl eframe::App for App {
                     self.pointer_in_video=hit(*pos);
                     if self.pointer_in_video {
                         if let Some(message)=input::Input::absolute(*pos,self.video_rect.unwrap()) {self.send(Command::Input(message));}
-                    } else { for m in self.input.release_buttons() {self.send(Command::Input(m));} }
+                    } else if self.input.buttons_held() {
+                        // A drag that crosses the stream bar or leaves the picture keeps hold until the button is let go.
+                        if let Some(message)=self.video_rect.and_then(|r|input::Input::absolute_clamped(*pos,r)) {self.send(Command::Input(message));}
+                    }
                     local.push(event);
                 }
                 UiEvent::PointerGone => {
