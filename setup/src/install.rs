@@ -330,6 +330,7 @@ pub fn install(exe: &Path, payload: &Payload, options: &Options, mut progress: i
     reg::write(m, PRODUCT_KEY, "", &dir)?;
     reg::write(m, UNINSTALL_KEY, "MainBinaryName", MAIN)?;
     reg::write(m, UNINSTALL_KEY, "DisplayName", "Secpar")?;
+    reg::write(m, UNINSTALL_KEY, "DisplayVersion", crate::VERSION)?;
     reg::write(m, UNINSTALL_KEY, "DisplayIcon", &format!("\"{main}\""))?;
     reg::write(m, UNINSTALL_KEY, "Publisher", "modnite")?;
     reg::write(m, UNINSTALL_KEY, "InstallLocation", &format!("\"{dir}\""))?;

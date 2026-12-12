@@ -84,6 +84,7 @@ jobs:
         shell: pwsh
         run: |
           $setup = (Resolve-Path out/Secpar-Windows-x64-setup.exe).Path
+          "Installer: $((Get-Item $setup).Length) bytes"
           $key = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Secpar'
           function Run($file, $arguments) {
             $p = Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru
@@ -91,6 +92,8 @@ jobs:
           }
           function Check-Installed {
             $listing = Get-ItemProperty $key
+            $version = (Get-Content desktop/Cargo.toml | Select-String '^version = "(.+)"').Matches[0].Groups[1].Value
+            if ($listing.DisplayVersion -ne $version) { throw "Apps listing shows version '$($listing.DisplayVersion)', expected $version" }
             $dir = $listing.InstallLocation.Trim('"')
             foreach ($f in 'secpar-desktop.exe','secpar-host-service.exe','secpar-host-worker.exe','libVIIPER.dll','uninstall.exe','vdd\MttVDD.inf','viiper\usbip2_ude.sys','licenses\Secpar-GPL-3.0.txt','secpar-icon-d55a811c41e4.ico') {
               if (!(Test-Path (Join-Path $dir $f))) { throw "missing $f" }
@@ -133,6 +136,12 @@ jobs:
             $bmp.Save((Join-Path (Resolve-Path shots) "setup-$page.png"))
             $g.Dispose(); $bmp.Dispose()
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          }
+          # In the log too, for reviewers who can't download artifacts.
+          foreach ($shot in Get-ChildItem shots/*.png) {
+            "SHOT-BEGIN $($shot.Name)"
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($shot.FullName))
+            "SHOT-END"
           }
           Remove-Item Env:SECPAR_SETUP_PAGE
       - uses: actions/upload-artifact@v4
