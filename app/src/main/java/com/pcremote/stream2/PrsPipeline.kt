@@ -163,6 +163,7 @@ class PrsPipeline(
     fun setMuted(on: Boolean) = audio.setMuted(on)
     fun sendMic(number: Int, payload: ByteArray) { if (!closed) receiver.sendMic(number, payload) }
     val cursor: StateFlow<Cursor> get() = receiver.cursor
+    val cursorKnown: StateFlow<Boolean> get() = receiver.cursorKnown
 
     override fun sendInput(m: Msg) = receiver.sendInput(m)
 

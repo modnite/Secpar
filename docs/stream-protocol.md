@@ -28,7 +28,8 @@ All integers are big-endian.
   - luma rows 0 to h−1 hold Y, and rows h to 2h−1 hold Cb at full resolution;
   - the chroma plane (w/2 by h) holds Cr: its first channel is pixel 2x, its second pixel 2x+1.
   - All three use limited-range BT.709 values. A host packs only when its encoder accepts the taller frame (at most 4096 pixels tall); otherwise it sends normal colour and leaves `chroma` out. A Linux host packs by relabelling a Y444 frame, whose planes lie exactly this way when the width is a multiple of 4.
-- `cursor.shape` is sent whenever the pointer shape changes: a PNG with a premultiplied-alpha source. `hx`/`hy` is the hotspot in pixels.
+- `cursor.shape` is sent whenever the pointer shape changes: a straight-alpha RGBA PNG, already scaled to picture pixels (a desktop streamed smaller sends a smaller shape). `hx`/`hy` is the hotspot in the PNG's pixels. Pixels that invert the screen (a text cursor) arrive black with a 1 px white edge. Clients show it as their own OS cursor while a mouse is over the picture (scaled by the picture's on-screen scale), and paint it at the CURSOR position otherwise. A host that paints its pointer into the video sends neither.
+- CURSOR `visible` = 0 after the host has shown its pointer means an app hid it (a game): clients with a mouse lock it and send `mouse.move` deltas until it is visible again.
 - Displays:
   ```json
   ← {"t":"stream.displays","list":[{"id":"\\\\.\\DISPLAY1","name":"Display 1 (1920×1080)","primary":true}],"current":"\\\\.\\DISPLAY1"}

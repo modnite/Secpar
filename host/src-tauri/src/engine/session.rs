@@ -788,7 +788,9 @@ impl Video {
                 if let Some(s) = &f.shape {
                     hotspot = (s.hx, s.hy);
                 }
-                if let Some(png) = f.shape.as_ref().and_then(|s| cursor::png(s).map(|p| (p, s.hx, s.hy))) {
+                // At the picture's scale: a desktop streamed smaller gets a cursor as much smaller.
+                let scale = self.picture().0 as f32 / desk.0.max(1) as f32;
+                if let Some(png) = f.shape.as_ref().and_then(|s| cursor::png(s, scale)) {
                     let msg = ServerMsg::CursorShape { png: STANDARD.encode(&png.0), hx: png.1, hy: png.2 };
                     for m in &members {
                         (m.notify)(msg.clone());

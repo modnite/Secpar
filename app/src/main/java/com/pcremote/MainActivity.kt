@@ -160,10 +160,10 @@ class MainActivity : ComponentActivity() {
     var physicalPads: com.pcremote.modes.PhysicalPads? = null
     override fun dispatchGenericMotionEvent(event: android.view.MotionEvent): Boolean =
         (physicalPads?.let { com.pcremote.modes.PadInput.motion(it, event) } == true) ||
-        (desktopCapture?.let { it.forwarding && !it.freePointer } == true && desktopMotion?.invoke(event) == true) || super.dispatchGenericMotionEvent(event)
+        (desktopCapture?.let { it.forwarding && it.relative } == true && desktopMotion?.invoke(event) == true) || super.dispatchGenericMotionEvent(event)
 
     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
-        if (desktopCapture?.let { it.forwarding && !it.freePointer } == true && event.isFromSource(android.view.InputDevice.SOURCE_MOUSE) && desktopMotion?.invoke(event) == true) return true
+        if (desktopCapture?.let { it.forwarding && it.relative } == true && event.isFromSource(android.view.InputDevice.SOURCE_MOUSE) && desktopMotion?.invoke(event) == true) return true
         return super.dispatchTouchEvent(event)
     }
 
@@ -408,6 +408,13 @@ class MainActivity : ComponentActivity() {
         val chosen = com.pcremote.settings.SettingsModel.get(this).captureShortcut
         val isToggle = chosen.matches(event.keyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed, event.isMetaPressed) ||
             com.pcremote.stream2.CaptureShortcut.CTRL_ALT_SHIFT_Z.matches(event.keyCode, event.isCtrlPressed, event.isAltPressed, event.isShiftPressed, event.isMetaPressed)
+        if (capture != null && capture.freePointer && capture.relative && isToggle) {
+            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                captureShortcutKey = event.keyCode
+                capture.releaseHost()
+            }
+            return true
+        }
         if (capture != null && !capture.freePointer && isToggle) {
             if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 captureShortcutKey = event.keyCode
