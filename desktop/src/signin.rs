@@ -3,6 +3,9 @@
 use crate::design;
 use eframe::egui::{self, RichText};
 
+/// How a sign-in failure says the account wants a second step: this, then the sign-in ticket.
+pub const TWO_STEP: &str = "two-step:";
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
     SignIn,
@@ -10,11 +13,15 @@ pub enum Step {
     /// The six digit code from the email. `reset` is true when it sets a new password.
     Code { reset: bool },
     Forgot,
+    /// The password was right; the account asks for a code from the authenticator app.
+    TwoStep,
 }
 /// One call to the account service. Routes are `/v1/app/<name>`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Request {
     SignIn { email: String, password: String },
+    /// The second step of a sign-in: the ticket the password gave and a code.
+    TwoStep { ticket: String, code: String },
     Register { email: String, password: String, handle: String },
     Resend { email: String },
     Verify { email: String, code: String },
@@ -25,6 +32,7 @@ impl Request {
     pub fn route(&self) -> &'static str {
         match self {
             Request::SignIn { .. } => "sign-in",
+            Request::TwoStep { .. } => "two-step",
             Request::Register { .. } => "register",
             Request::Resend { .. } => "resend",
             Request::Verify { .. } => "verify",
@@ -35,7 +43,9 @@ impl Request {
     pub fn body(&self) -> serde_json::Value {
         use serde_json::json;
         match self {
-            Request::SignIn { email, password } => json!({"email": email, "password": password}),
+            // The device name goes into the "New sign-in" email the owner gets.
+            Request::SignIn { email, password } => json!({"email": email, "password": password, "device": crate::device_name()}),
+            Request::TwoStep { ticket, code } => json!({"ticket": ticket, "code": code}),
             Request::Register { email, password, handle } => json!({"email": email, "password": password, "handle": handle}),
             Request::Resend { email } | Request::Forgot { email } => json!({"email": email}),
             Request::Verify { email, code } => json!({"email": email, "code": code}),
@@ -49,6 +59,8 @@ pub struct Form {
     password: String,
     handle: String,
     code: String,
+    /// The sign-in ticket while the account waits for a second step.
+    ticket: String,
     /// What to fix, in plain words.
     error: String,
     /// What just happened, such as a code that was sent.
@@ -56,7 +68,7 @@ pub struct Form {
 }
 impl Default for Form {
     fn default() -> Self {
-        Self { step: Step::SignIn, email: String::new(), password: String::new(), handle: String::new(), code: String::new(), error: String::new(), info: String::new() }
+        Self { step: Step::SignIn, email: String::new(), password: String::new(), handle: String::new(), code: String::new(), ticket: String::new(), error: String::new(), info: String::new() }
     }
 }
 fn email_ok(email: &str) -> bool {
@@ -65,6 +77,11 @@ fn email_ok(email: &str) -> bool {
 }
 fn password_ok(password: &str) -> bool {
     (8..=256).contains(&password.chars().count()) && password.len() <= 256
+}
+/// Six digits from an authenticator app, or a ten character backup code with or without its dash.
+fn two_step_ok(code: &str) -> bool {
+    let plain: String = code.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    (plain.len() == 6 && plain.bytes().all(|b| b.is_ascii_digit())) || (plain.len() == 10 && plain.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 fn handle_ok(handle: &str) -> bool {
     (3..=30).contains(&handle.len()) && handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -83,6 +100,24 @@ impl Form {
         self.error.clear();
         match (route, result) {
             ("sign-in", Err(note)) => {
+                match note.strip_prefix(TWO_STEP) {
+                    Some(ticket) if !ticket.is_empty() => {
+                        self.ticket = ticket.to_string();
+                        self.code.clear();
+                        self.step = Step::TwoStep;
+                        self.info = "Enter the code from your authenticator app.".into();
+                    }
+                    Some(_) => self.error = "Update Secpar to sign in with two-step sign-in.".into(),
+                    None => self.error = note,
+                }
+                None
+            }
+            ("two-step", Err(note)) => {
+                // A spent or expired sign-in starts again from the password.
+                if note.contains("timed out") {
+                    self.step = Step::SignIn;
+                    self.ticket.clear();
+                }
                 self.error = note;
                 None
             }
@@ -135,6 +170,7 @@ impl Form {
             Step::Code { reset: false } => "Enter the code",
             Step::Code { reset: true } => "Choose a new password",
             Step::Forgot => "Reset your password",
+            Step::TwoStep => "Two-step sign-in",
         };
         ui.label(RichText::new(title).size(20.).strong());
         if !self.info.is_empty() {
@@ -156,6 +192,10 @@ impl Form {
                     enter |= Self::field(ui, &mut self.password, "Password", true).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 }
             }
+            Step::TwoStep => {
+                enter |= Self::field(ui, &mut self.code, "Code", false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.label(RichText::new("Lost your phone? Enter one of your backup codes instead.").size(12.).color(design::MUTED));
+            }
             Step::Code { reset } => {
                 enter |= Self::field(ui, &mut self.code, "Six digit code", false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if reset {
@@ -172,6 +212,7 @@ impl Form {
             Step::Code { reset: false } => "Confirm",
             Step::Code { reset: true } => "Save password",
             Step::Forgot => "Send code",
+            Step::TwoStep => "Sign in",
         };
         let width = ui.available_width().min(360.);
         let pressed = ui.add_enabled_ui(!busy, |ui| ui.add_sized([width, 40.], design::primary(label).corner_radius(20))).inner.clicked() || (enter && !busy);
@@ -188,6 +229,12 @@ impl Form {
                 }
                 if self.error.contains("not confirmed") && email_ok(&self.email) && Self::link(ui, "Send a new code") {
                     send = Some(Request::Resend { email: self.email.trim().to_string() });
+                }
+            }
+            Step::TwoStep => {
+                if Self::link(ui, "Back") {
+                    self.ticket.clear();
+                    self.go(Step::SignIn);
                 }
             }
             Step::SignUp | Step::Forgot => {
@@ -220,6 +267,7 @@ impl Form {
             Step::Forgot if !email_ok(&email) => Some("Enter a valid email address."),
             Step::Code { .. } if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) => Some("Enter the six digit code from the email."),
             Step::Code { reset: true } if !password_ok(&self.password) => Some("Use a password of 8 to 256 characters."),
+            Step::TwoStep if !two_step_ok(&self.code) => Some("Enter the six digit code from your authenticator app, or a backup code."),
             _ => None,
         };
         if let Some(note) = bad {
@@ -232,6 +280,7 @@ impl Form {
             Step::Forgot => Request::Forgot { email },
             Step::Code { reset: false } => Request::Verify { email, code },
             Step::Code { reset: true } => Request::Reset { email, code, password: self.password.clone() },
+            Step::TwoStep => Request::TwoStep { ticket: self.ticket.clone(), code },
         })
     }
 }
@@ -284,6 +333,23 @@ mod tests {
         assert_eq!(r.done("reset", Ok(())), None);
         assert_eq!(r.step, Step::SignIn);
         assert!(r.info.starts_with("Password changed"));
+    }
+    #[test]
+    fn a_second_step_follows_the_password_when_the_account_asks() {
+        let mut f = filled(Step::SignIn);
+        let ticket = "ab".repeat(32);
+        assert_eq!(f.done("sign-in", Err(format!("{TWO_STEP}{ticket}"))), None);
+        assert_eq!(f.step, Step::TwoStep);
+        assert_eq!(f.check(), None, "the typed email code is no authenticator code");
+        f.code = "654 321".into();
+        assert_eq!(f.check(), Some(Request::TwoStep { ticket: ticket.clone(), code: "654321".into() }));
+        f.code = "abcde-fghjk".into();
+        assert_eq!(f.check().map(|r| r.route()), Some("two-step"));
+        f.done("two-step", Err("The sign-in timed out. Sign in again.".into()));
+        assert_eq!(f.step, Step::SignIn);
+        let mut old = filled(Step::SignIn);
+        old.done("sign-in", Err(TWO_STEP.into()));
+        assert!(old.error.contains("Update Secpar"));
     }
     #[test]
     fn email_username_and_password_rules_match_the_service() {

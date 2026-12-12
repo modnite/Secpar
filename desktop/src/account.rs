@@ -387,6 +387,8 @@ pub enum Command {
     RequestGuest { computer: FriendComputer, permissions: Vec<String> },
     CancelGuest,
     ForgetOwned { owner: String, id: String },
+    /// Two-step sign-in and Sign out everywhere, from Settings.
+    Security(crate::security::Call),
 }
 pub enum Event {
     Host(Result<local_host::State, String>),
@@ -414,6 +416,7 @@ pub enum Event {
     /// A new picture for a friend computer card, or `None` when the preview ended.
     FriendPreview { id: String, image: Option<eframe::egui::ColorImage> },
     Guest(Guest),
+    Security(crate::security::Answer),
 }
 
 pub struct Panel {
@@ -447,6 +450,8 @@ pub struct Panel {
     friends: Vec<Friend>,
     blocked: Vec<User>,
     form: crate::signin::Form,
+    /// Settings > General > Security: two-step sign-in and Sign out everywhere.
+    security: crate::security::Panel,
     /// Pictures from friends' previews waiting to become textures.
     friend_frames: Vec<(String, Option<eframe::egui::ColorImage>)>,
     note: String,
@@ -581,7 +586,7 @@ impl Panel {
                         vec![]
                     },
                     blocked: vec![],
-                    form: Default::default(),
+                    form: Default::default(), security: crate::security::Panel::review(),
                     friend_frames: Vec::new(),
                     note: String::new(),
                     query: String::new(),
@@ -637,7 +642,7 @@ impl Panel {
             user: None,
             friends: vec![],
             blocked: vec![],
-            form: Default::default(),
+            form: Default::default(), security: Default::default(),
             friend_frames: Vec::new(),
             note: String::new(),
             query: String::new(),
@@ -685,6 +690,8 @@ impl Panel {
                     let changed = ui.add_enabled_ui(!self.busy, |ui| design::switch_row(ui, &mut visible, "Show me in search")).inner;
                     if changed { self.send(Command::SetVisible(visible)); }
                 });
+                ui.add_space(8.);
+                if let Some(call) = self.security.ui(ui, self.busy) { self.send(Command::Security(call)); }
             }
             None => design::group(ui, "Account", |ui| { ui.label(egui::RichText::new("Not signed in. Sign in on Computers.").color(design::MUTED)); ui.add_space(6.); }),
         }
@@ -1037,6 +1044,7 @@ impl Panel {
                     self.asked = None;
                     self.blocked.clear();
                     self.form.reset();
+                    self.security.reset();
                     self.note = note;
                 }
                 Event::Auth { route, result } => {
@@ -1057,6 +1065,7 @@ impl Panel {
                     self.friends = friends;
                     self.blocked = blocked;
                     self.form.reset();
+                    self.security.reset();
                     self.note = note;
                     self.asked = None;
                 }
@@ -1069,6 +1078,7 @@ impl Panel {
                 Event::Guest(Guest::Refused(note)) => { self.guest_waiting = None; self.note = note; }
                 Event::Guest(Guest::Grant(grant)) => { self.guest_waiting = None; self.note.clear(); self.guest_grant = Some(grant); }
                 Event::Message(note) => self.note = note,
+                Event::Security(answer) => self.security.answer(answer),
                 Event::Busy(busy) => self.busy = busy,
                 Event::Restored(computer) => self.restored_computer = Some(computer),
                 Event::ForgotComputer => self.forgot_computer = true,
@@ -1594,9 +1604,17 @@ impl Api {
                     "The host identity could not be verified. Update Secpar and try again."
                 }
                 "account_unavailable" => "No one with that username can be added.",
+                // The password was right and the account asks for a second step: the form reads the ticket.
+                "two_step_required" => {
+                    let ticket = data["ticket"].as_str().filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default();
+                    return Err((status, format!("{}{ticket}", crate::signin::TWO_STEP)));
+                }
+                "two_step_already_on" => "Two-step sign-in is already on.",
+                "two_step_off" => "Two-step sign-in is off.",
+                "two_step_not_set_up" => "Start again with Turn on.",
                 "rate_limited" => "Too many attempts. Please wait and try again.",
                 // The service words these for people. Take its text when it is short and plain.
-                "invalid_password" | "invalid_email" | "invalid_username" | "username_taken" | "bad_credentials" | "invalid_code"
+                "invalid_password" | "invalid_email" | "invalid_username" | "username_taken" | "bad_credentials" | "invalid_code" | "sign_in_expired"
                 | "mail_unavailable" | "mail_failed"
                     if data["message"].as_str().is_some_and(|m| m.len() <= 200 && !m.chars().any(char::is_control)) =>
                 {
@@ -1612,6 +1630,7 @@ impl Api {
                 "grant_not_available" => "This request was already used. Ask again.",
                 "intended_guest_required" => "This request belongs to someone else.",
                 "invalid_permissions" => "Choose what you want to do first.",
+                "wrong_code" => "That code is wrong. Use the newest code from your authenticator app, or a backup code.",
                 _ => "The account request failed. Please try again.",
             };
             return Err((status, message.into()));
@@ -2337,7 +2356,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                 if crate::alerts::take_answered() { next_alerts=Instant::now(); }
                 if let Some(command)=command {
                     let _=events.send(Event::Busy(true)).await;
-                    let skip_refresh=matches!(&command,Command::Remember(_)|Command::ForgetComputer|Command::HostRefresh|Command::LinkHost|Command::UnlinkHost|Command::ConnectOwned(_)|Command::RememberOwned{..});
+                    let skip_refresh=matches!(&command,Command::Remember(_)|Command::ForgetComputer|Command::HostRefresh|Command::LinkHost|Command::UnlinkHost|Command::ConnectOwned(_)|Command::RememberOwned{..}|Command::Security(_));
                     let result: Result<String,(StatusCode,String)>= match command {
                         Command::Changed=>Ok(String::new()),
                         Command::HostRefresh=>{let _=events.send(Event::Host(local_host::state().await)).await;let _=events.send(Event::Message(String::new())).await;Ok(String::new())},
@@ -2354,7 +2373,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                         Command::Auth(request)=>{
                             let route=request.route();
                             match api.call(Method::POST,&format!("/v1/app/{route}"),Some(request.body())).await {
-                                Ok(data) if route=="sign-in"=>{
+                                Ok(data) if route=="sign-in"||route=="two-step"=>{
                                     let token=data["token"].as_str().unwrap_or("");
                                     if token.len()!=64 || !token.bytes().all(|b|b.is_ascii_hexdigit()) {
                                         let _=events.send(Event::Auth{route,result:Err("The account service sent an invalid session.".into())}).await;
@@ -2368,6 +2387,23 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                                 }
                                 Ok(_)=>{let _=events.send(Event::Auth{route,result:Ok(())}).await;}
                                 Err((_,note))=>{let _=events.send(Event::Auth{route,result:Err(note)}).await;}
+                            }
+                            Ok(String::new())
+                        }
+                        Command::Security(call)=>{
+                            let (verb,path)=call.route();
+                            let method=if verb=="GET"{Method::GET}else{Method::POST};
+                            match api.call(method,path,call.body()).await {
+                                Ok(_) if call==crate::security::Call::SignOutEverywhere=>{
+                                    // Every session of the account is gone, this one too: sign out here as well.
+                                    pending_pair=None;signed_owner=None;api.token=None;
+                                    forget_known();me=None;known.clear();known_saved.clear();
+                                    let note=vault::forget(CREDENTIAL).err().unwrap_or_else(||"Signed out everywhere. Your computers forget the devices that were paired through your account.".into());
+                                    let _=events.send(Event::SignedOut(note)).await;
+                                }
+                                Ok(data)=>{let _=events.send(Event::Security(crate::security::Answer::read(&call,&data))).await;}
+                                Err((StatusCode::UNAUTHORIZED,note))=>{api.token=None;signed_owner=None;let _=vault::forget(CREDENTIAL);let _=events.send(Event::SignedOut(note)).await;}
+                                Err((_,note))=>{let _=events.send(Event::Security(crate::security::Answer::Failed(note))).await;}
                             }
                             Ok(String::new())
                         }
