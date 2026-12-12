@@ -52,6 +52,12 @@ jobs:
         with:
           path: C:\secpar-encoder
           key: windows-encoder-${{ hashFiles('scripts/encoder-deps.lock.json', 'scripts/build-windows-encoder-deps.ps1') }}
+      - name: Install the FFmpeg build tools (MSYS2 make, nasm, pkgconf)
+        if: steps.encoder-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\bash.exe -lc 'pacman -S --noconfirm --needed make nasm diffutils pkgconf'
+          if ($LASTEXITCODE) { throw 'MSYS2 package install failed' }
       - name: Build the encoder libraries (FFmpeg, oneVPL, NVENC/AMF headers)
         if: steps.encoder-cache.outputs.cache-hit != 'true'
         shell: pwsh
