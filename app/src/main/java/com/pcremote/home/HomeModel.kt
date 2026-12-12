@@ -117,8 +117,9 @@ object ComputerList {
      * What a tap on a friend's computer asks for. Keyboard and mouse are always asked for: the account
      * service keeps only what the owner allows now, and the host follows later changes live.
      */
-    @Suppress("UNUSED_PARAMETER")
-    fun connectPermissions(c: FriendComputer): List<String> = listOf("view", "audio", "gamepad", "clipboard", "keyboard", "mouse")
+    fun connectPermissions(c: FriendComputer): List<String> =
+        // The microphone only when the owner allows it: a service that predates it refuses the name.
+        listOf("view", "audio", "gamepad", "clipboard", "keyboard", "mouse") + listOfNotNull("mic".takeIf { c.mic })
 
     /** What the owner lets you do on a friend's computer, in the words of the Friends page. */
     fun access(c: FriendComputer): String {

@@ -343,9 +343,93 @@ impl Viiper {
             if (api.create_bus)(server, &mut bus) == 0 {
                 return None;
             }
-            Some(Viiper { api, server, bus: Arc::new(Mutex::new(bus)) })
+            let bus = Arc::new(Mutex::new(bus));
+            let _ = SHARED.set(Server(server, bus.clone()));
+            Some(Viiper { api, server, bus })
         }
     }
+}
+
+/// The process's server and bus, once [Viiper::connect] made them: virtual microphones join it.
+static SHARED: OnceLock<Server> = OnceLock::new();
+
+/// Secpar's own additions to libVIIPER (host/viiper): an older DLL has none of them.
+struct MicApi {
+    create: unsafe extern "C" fn(Handle, *mut Handle, u32, u8, *const u8) -> u8,
+    write: unsafe extern "C" fn(Handle, *const i16, u32) -> u8,
+    remove: unsafe extern "C" fn(Handle) -> u8,
+}
+
+fn mic_api() -> Option<&'static MicApi> {
+    static API: OnceLock<Option<MicApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        api()?;
+        let path = std::env::current_exe().ok()?.with_file_name("libVIIPER.dll");
+        let lib = LoadLibraryExW(&HSTRING::from(path.as_os_str()), None, LOAD_WITH_ALTERED_SEARCH_PATH).ok()?;
+        macro_rules! sym {
+            ($name:literal) => {
+                std::mem::transmute(GetProcAddress(lib, PCSTR(concat!($name, "\0").as_ptr()))?)
+            };
+        }
+        Some(MicApi { create: sym!("CreateSecparMic"), write: sym!("SecparMicWrite"), remove: sym!("RemoveSecparMic") })
+    })
+    .as_ref()
+}
+
+/// Whether this installation can add a virtual microphone (Secpar's libVIIPER and the driver).
+pub fn mic_available() -> bool {
+    mic_api().is_some() && available()
+}
+
+/// A USB microphone on this PC that Windows' own audio driver picks up as "Secpar Microphone".
+pub struct VirtualMic {
+    api: &'static MicApi,
+    handle: Handle,
+}
+
+impl VirtualMic {
+    /// Adds and attaches the microphone (about two seconds). `name` goes after "Secpar Microphone".
+    pub fn create(name: &str) -> Result<VirtualMic, String> {
+        let api = mic_api().ok_or("This Secpar installation has no virtual microphone. Update Secpar.")?;
+        if SHARED.get().is_none() {
+            // Normally made with the controllers; the first microphone makes it otherwise.
+            Viiper::connect().ok_or("The virtual device driver is not ready. Reinstall Secpar.")?;
+        }
+        let server = SHARED.get().ok_or("The virtual device driver is not ready. Reinstall Secpar.")?;
+        let name: Vec<u8> = name.bytes().filter(|b| *b != 0).chain([0]).collect();
+        let mut bus = server.1.lock().unwrap();
+        let mut handle = 0;
+        // SAFETY: the server handle lives for the process; `name` is NUL-terminated and outlives the call.
+        if unsafe { (api.create)(server.0, &mut handle, *bus, 1, name.as_ptr()) } == 0 {
+            // VIIPER drops a bus 5 s after its last device: make a new one and try once more.
+            let mut fresh = 0;
+            if unsafe { (api_or_none().create_bus)(server.0, &mut fresh) } == 0
+                || unsafe { (api.create)(server.0, &mut handle, fresh, 1, name.as_ptr()) } == 0
+            {
+                return Err("Windows did not accept the virtual microphone".into());
+            }
+            *bus = fresh;
+        }
+        Ok(VirtualMic { api, handle })
+    }
+
+    /// Mono 48 kHz samples.
+    pub fn write(&self, pcm: &[i16]) {
+        // SAFETY: the handle is live until drop; the slice is valid for the call.
+        unsafe { (self.api.write)(self.handle, pcm.as_ptr(), pcm.len() as u32) };
+    }
+}
+
+impl Drop for VirtualMic {
+    fn drop(&mut self) {
+        // SAFETY: removed once, here.
+        unsafe { (self.api.remove)(self.handle) };
+    }
+}
+
+/// [api] once [mic_api] has checked it loads.
+fn api_or_none() -> &'static Api {
+    api().expect("libVIIPER loaded")
 }
 
 impl Api {

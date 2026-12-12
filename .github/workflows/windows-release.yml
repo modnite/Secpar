@@ -18,6 +18,7 @@ on:
       - scripts/encoder-deps.lock.json
       - scripts/fetch-windows-controller-deps.ps1
       - scripts/windows-controllers/**
+      - host/viiper/**
       - setup/**
 permissions:
   contents: read
@@ -25,8 +26,26 @@ concurrency:
   group: windows-release-${{ github.event.pull_request.number || inputs.ref }}
   cancel-in-progress: true
 jobs:
+  libviiper:
+    name: libVIIPER with the Secpar microphone
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Install MinGW-w64
+        run: sudo apt-get update -q && sudo apt-get install -y -q gcc-mingw-w64-x86-64
+      - name: Build (VIIPER 0.9.0 + host/viiper) and test the microphone device
+        run: host/viiper/build.sh out --test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libVIIPER
+          path: out/libVIIPER.dll
+          if-no-files-found: error
   windows:
     name: Windows x64 installer
+    needs: libviiper
     runs-on: windows-2022
     timeout-minutes: 180
     env:
@@ -42,6 +61,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/fetch-windows-controller-deps.ps1 -Destination C:\secpar-viiper
+      - uses: actions/download-artifact@v4
+        with:
+          name: libVIIPER
+          path: C:\secpar-viiper-secpar
+      - name: Use Secpar's libVIIPER (virtual microphone)
+        shell: pwsh
+        run: Copy-Item -Force C:\secpar-viiper-secpar\libVIIPER.dll C:\secpar-viiper\libVIIPER.dll
       - name: Restore the encoder libraries
         id: encoder-cache
         uses: actions/cache/restore@v4
@@ -117,6 +143,43 @@ jobs:
           $left = Get-ChildItem -Recurse $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'uninstall.exe' }
           if ($left) { $left | Format-Table FullName; throw 'files left behind' }
           'Removed cleanly (uninstall.exe and the folder go at the next restart)'
+      # Proves on a real Windows machine that the virtual microphone attaches and Windows' own USB
+      # audio driver takes it: installs again (the driver comes with Secpar), adds a microphone
+      # through the installed libVIIPER.dll and looks for it among the PnP devices.
+      - name: Windows sees the Secpar Microphone
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path out/Secpar-Windows-x64-setup.exe).Path
+          $p = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode) { throw "setup exited with $($p.ExitCode)" }
+          $dir = (Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Secpar').InstallLocation.Trim('"')
+          for ($i = 0; $i -lt 30 -and !(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains 'ROOT\USBIP_WIN2\UDE' -and $_.Status -eq 'OK' }); $i++) { Start-Sleep 1 }
+          Get-PnpDevice | Where-Object { $_.HardwareID -contains 'ROOT\USBIP_WIN2\UDE' } | Format-Table Status, FriendlyName, InstanceId -AutoSize
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class V {
+            [StructLayout(LayoutKind.Sequential)] public struct Config { public IntPtr Addr; public ulong Conn; public ulong Dev; public uint Flush; }
+            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool NewUSBServer(ref Config c, out UIntPtr server, IntPtr log);
+            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool CreateUSBBus(UIntPtr server, out uint bus);
+            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool CreateSecparMic(UIntPtr server, out UIntPtr mic, uint bus, [MarshalAs(UnmanagedType.I1)] bool attach, [MarshalAs(UnmanagedType.LPStr)] string name);
+            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SecparMicWrite(UIntPtr mic, short[] pcm, uint samples);
+          }
+          "@
+          $config = New-Object V+Config
+          $config.Addr = [Runtime.InteropServices.Marshal]::StringToHGlobalAnsi('127.0.0.1:0')
+          $server = [UIntPtr]::Zero; $bus = 0; $mic = [UIntPtr]::Zero
+          if (![V]::NewUSBServer([ref]$config, [ref]$server, [IntPtr]::Zero)) { throw 'NewUSBServer failed' }
+          if (![V]::CreateUSBBus($server, [ref]$bus)) { throw 'CreateUSBBus failed' }
+          if (![V]::CreateSecparMic($server, [ref]$mic, $bus, $true, 'CI runner')) { throw 'CreateSecparMic failed (attach)' }
+          $tone = [short[]](0..959 | ForEach-Object { [short](8000 * [math]::Sin(2 * [math]::PI * 440 * $_ / 48000)) })
+          for ($i = 0; $i -lt 100; $i++) { [V]::SecparMicWrite($mic, $tone, 960) | Out-Null; Start-Sleep -Milliseconds 20 }
+          $found = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_2E8A&PID_5EC1' -or $_.FriendlyName -like '*Secpar Microphone*' }
+          $found | Format-Table Status, Class, FriendlyName, InstanceId -AutoSize | Out-String -Width 250
+          Get-PnpDevice -PresentOnly -Class AudioEndpoint, MEDIA -ErrorAction SilentlyContinue | Format-Table Status, Class, FriendlyName -AutoSize | Out-String -Width 250
+          if (!($found | Where-Object { $_.Class -eq 'MEDIA' -and $_.Status -eq 'OK' })) { throw 'Windows did not bind its USB audio driver to the Secpar Microphone' }
+          'Windows lists the Secpar Microphone with its own USB audio driver'
       - name: Screenshot the Setup pages
         if: always()
         shell: pwsh

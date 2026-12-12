@@ -166,7 +166,7 @@ impl Panel {
             } else {
                 Vec::new()
             },
-            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080"},"vdd":true,"displays":[],"encoders":[{"id":"nvenc","name":"NVIDIA NVENC","available":true},{"id":"ffmpeg-nvenc","name":"NVIDIA NVENC (FFmpeg)","available":true},{"id":"ffmpeg-amf","name":"AMD AMF","available":false,"reason":"Not available on this GPU"},{"id":"ffmpeg-qsv","name":"Intel Quick Sync","available":false,"reason":"Not available on this GPU"}],"pad":{"ok":true,"text":"Gamepad ready"}}),
+            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"allow_mic":false,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080"},"vdd":true,"displays":[],"encoders":[{"id":"nvenc","name":"NVIDIA NVENC","available":true},{"id":"ffmpeg-nvenc","name":"NVIDIA NVENC (FFmpeg)","available":true},{"id":"ffmpeg-amf","name":"AMD AMF","available":false,"reason":"Not available on this GPU"},{"id":"ffmpeg-qsv","name":"Intel Quick Sync","available":false,"reason":"Not available on this GPU"}],"pad":{"ok":true,"text":"Gamepad ready"},"mic":{"ok":true,"text":"Apps see it as Secpar Microphone"}}),
             error: String::new(),
             busy: false,
             refreshing: false,
@@ -772,6 +772,13 @@ impl Panel {
                 }
                 self.setting_toggle(ui,&config,"allow_clip","Share clipboard","Allow clipboard exchange with paired devices.");
                 self.setting_toggle(ui,&config,"previews","Show desktop preview thumbnail","Your other devices and your friends see a small still of this screen. Off keeps it private.");
+                // An older host service has no such setting: the row stays hidden.
+                if config.get("allow_mic").is_some() {
+                    self.setting_toggle(ui,&config,"allow_mic","Microphones from devices","Connected devices can send their microphone here. Apps see it as Secpar Microphone. Friends also need your permission.");
+                    if config["allow_mic"].as_bool() == Some(true) && self.settings["mic"]["ok"].as_bool() == Some(false) {
+                        ui.label(egui::RichText::new(self.settings["mic"]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
+                    }
+                }
                 if let Some(ok @ false) = self.settings["pad"]["ok"].as_bool() {
                     let setup = self.settings["pad"]["setup"].as_bool() == Some(true);
                     ui.horizontal(|ui| {

@@ -1,8 +1,11 @@
-Virtual controllers in Secpar use these components, unmodified:
+Virtual controllers and the virtual microphone in Secpar use these components:
 
 VIIPER 0.9.0 (libVIIPER.dll), GPL-3.0, https://github.com/Alia5/VIIPER
+  Built by Secpar from the v0.9.0 source with two later upstream changes (isochronous transfers,
+  audio endpoint descriptors) and Secpar's virtual microphone added. The changes and the build
+  script are in host/viiper of https://github.com/modnite/Secpar (GPL-3.0).
   Dependency licences: VIIPER-dependencies.txt
 usbip-win2 0.9.8.1 UDE driver (driver/usbip2_ude.*), GPL-3.0, Copyright (c) 2022-2026 Vadym Hrynchyshyn,
-  https://github.com/vadimgrn/usbip-win2 (from USBip-0.9.8.1-x64.exe, Microsoft-signed catalog)
+  https://github.com/vadimgrn/usbip-win2 (from USBip-0.9.8.1-x64.exe, Microsoft-signed catalog), unmodified
 
 Licence text: GPL-3.0.txt. Source code is available at the links above.
