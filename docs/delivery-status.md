@@ -1472,3 +1472,18 @@ The themed x64 test package is staged under
 `Secpar-r38-Coral-Redraw-Theme-Test-2026-12-03` in the Samba release share.
 The copied file and all three packaged executables matched their build
 outputs. The themed package has not been installed on the main PC.
+
+## 2026-12-12: Setup installs directly; smaller installer and fonts
+
+Secpar Setup (setup/) no longer carries a second NSIS installer that it unpacked to %TEMP% and
+ran elevated. `secpar-pack` appends the staged install folder (xz, x86 filter) to the Setup exe,
+and Setup installs, updates and removes Secpar itself: same folder, Apps listing, shortcuts (with
+the com.secpar.host app id), service, firewall rules and legacy cleanup as hooks.nsh did. The
+installed `uninstall.exe` is Setup with only the file list, so removal gets the same window.
+`/S`, `/UPDATE`, `/NS`, `/D=` keep working for the updater and scripts; silent runs log to
+%TEMP%\secpar-setup.log. The window is drawn on the CPU (egui software renderer + GDI) with only
+the app's fonts. The Windows release workflow installs, updates and removes the build on the
+runner and screenshots each Setup page.
+
+Inter and Space Grotesk are subset (scripts/fonts/subset.py) on every platform: 954 KB to 346 KB.
+Measured on r69's files: payload 9.3 MB (NSIS) to 7.7 MB, Setup window 6.5 MB to about 2.1 MB.
