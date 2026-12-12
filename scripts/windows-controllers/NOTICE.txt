@@ -1,0 +1,8 @@
+Virtual controllers in Secpar use these components, unmodified:
+
+VIIPER 0.9.0 (libVIIPER.dll), GPL-3.0, https://github.com/Alia5/VIIPER
+  Dependency licences: VIIPER-dependencies.txt
+usbip-win2 0.9.8.1 UDE driver (driver/usbip2_ude.*), GPL-3.0, Copyright (c) 2022-2026 Vadym Hrynchyshyn,
+  https://github.com/vadimgrn/usbip-win2 (from USBip-0.9.8.1-x64.exe, Microsoft-signed catalog)
+
+Licence text: GPL-3.0.txt. Source code is available at the links above.
