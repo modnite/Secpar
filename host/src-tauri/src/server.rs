@@ -69,10 +69,15 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         let _ = tx.send(json!({"ev": "toast", "title": title, "body": body}));
     }));
     let friends: Arc<Mutex<std::collections::HashMap<String, String>>> = Arc::default();
-    let (mut events, tx, names) = (agent.events(), ui.clone(), friends.clone());
+    let (mut events, tx, names, devices) = (agent.events(), ui.clone(), friends.clone(), store.clone());
     tokio::spawn(async move {
         while let Ok(e) = events.recv().await {
             match &e {
+                Event::Paired { device } => {
+                    let name = devices.lock().unwrap().devices().into_iter().find(|d| &d.id == device).map(|d| d.name).unwrap_or_default();
+                    let (title, body) = secpar_host_core::account::paired_notice(&name);
+                    crate::notify::show(&title, &body);
+                }
                 Event::GuestConnected { guest, handle } => {
                     let who = if handle.is_empty() { "A friend".to_string() } else { format!("@{handle}") };
                     names.lock().unwrap().insert(guest.clone(), who.clone());
@@ -126,7 +131,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                     .with_viewers(viewers)
             };
             account.set_presence(presence).await;
-            let revoked = app.store.lock().unwrap().set_account_owner(owner.clone());
+            let mut revoked = app.store.lock().unwrap().set_account_owner(owner.clone());
+            if let Some(epoch) = account_state.trust_epoch {
+                revoked.extend(app.store.lock().unwrap().set_trust_epoch(epoch));
+            }
             for device in revoked { app.revoke(&device); }
         }
     });

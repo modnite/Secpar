@@ -15,6 +15,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.*
+import com.pcremote.account.SecurityGroup
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.compose.NavHost
@@ -293,7 +294,7 @@ class MainActivity : ComponentActivity() {
                         val update by com.pcremote.update.Updater.state.collectAsState()
                         val accountActions = remember(account) {
                             com.pcremote.account.AccountActions(
-                                signIn = account::signIn, cancelSignIn = account::cancelSignIn, signOut = account::signOut,
+                                signIn = account::signIn, twoStep = account::twoStep, cancelSignIn = account::cancelSignIn, signOut = account::signOut,
                                 refresh = account::refresh, auth = account::auth,
                                 connect = { computer ->
                                     account.connect(computer) { id ->
@@ -323,6 +324,7 @@ class MainActivity : ComponentActivity() {
                                 cancelFriendConnect = account::cancelFriendConnection,
                                 setAlerts = com.pcremote.account.AccountRuntime.get(this@MainActivity)::setAlerts)
                         }
+                        val securityActions = remember(account) { com.pcremote.account.SecurityActions.of(account) }
                         val alertsOn by com.pcremote.account.AccountRuntime.get(this@MainActivity).alerts.collectAsState()
                         val signedIn = accountState.user != null
                         LaunchedEffect(alertsOn, signedIn) { com.pcremote.account.AlertService.sync(this@MainActivity, alertsOn && signedIn) }
@@ -356,7 +358,9 @@ class MainActivity : ComponentActivity() {
                                 onThemeChanged = { themeTick++; if (settings.theme == com.pcremote.settings.ThemeChoice.LIGHT) recreate() },
                                 computers = cards.map { it.id to it.name },
                                 forget = { id -> cards.firstOrNull { it.id == id }?.let { home.remove(it) } },
-                                updates = { startActivity(Intent(this@MainActivity, com.pcremote.update.UpdatesActivity::class.java)) }) })
+                                updates = { startActivity(Intent(this@MainActivity, com.pcremote.update.UpdatesActivity::class.java)) },
+                                // Keyed to the user, so a new sign-in asks the service afresh.
+                                security = if (!signedIn) null else ({ key(accountState.user?.id) { SecurityGroup(securityActions) } })) })
                         PairingOverlay(pairState,
                             onRetry = pairing::reset,
                             onDismiss = pairing::reset)

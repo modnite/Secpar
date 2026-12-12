@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { generateKeyPair, exportJWK, importJWK, jwtVerify, SignJWT, importPKCS8, importX509, compactVerify } from "jose";
 import { handle, hash, type Env } from "../src/index";
+import { totp } from "../src/security";
 
 class Statement {
   constructor(
@@ -53,6 +54,7 @@ class Database {
     this.db.exec(readFileSync(new URL("../migrations/0014_preview_requests.sql", import.meta.url), "utf8"));
     this.db.exec(readFileSync(new URL("../migrations/0015_diagnostics.sql", import.meta.url), "utf8"));
     this.db.exec(readFileSync(new URL("../migrations/0016_friend_mic.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0017_two_step.sql", import.meta.url), "utf8"));
   }
   prepare(sql: string) {
     return new Statement(this.db, sql);
@@ -1054,6 +1056,128 @@ describe("in-app accounts", () => {
     expect((await handle(new Request(`${base}/v1/app/sign-in`), mailEnv, send)).status).toBe(405);
     const text = await handle(new Request(`${base}/v1/app/sign-in`, { method: "POST", body: "email=a" }), mailEnv, send);
     expect(text.status).toBe(400);
+  });
+  it("tells the owner about each new sign-in, naming the device", async () => {
+    await signUp();
+    const r = await app("sign-in", { email: user.email, password: user.password, device: "Living room PC" });
+    expect(r.status).toBe(200);
+    expect(mail.at(-1)).toContain("Living room PC");
+    expect(mail.at(-1)).toContain("reset your password");
+  });
+  it("ends an emailed code after five wrong tries, even across addresses", async () => {
+    await app("register", user);
+    const real = lastCode();
+    const wrong = real === "000000" ? "111111" : "000000";
+    for (let i = 0; i < 5; i++) expect((await app("verify", { email: user.email, code: wrong }, `6.6.6.${i}`)).status).toBe(400);
+    db.db.exec("DELETE FROM rate_limits");
+    expect((await app("verify", { email: user.email, code: real }, "6.6.7.1")).status).toBe(400);
+  });
+
+  describe("two-step sign-in", () => {
+    const fromBase32 = (s: string) => {
+      const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+      let bits = 0, value = 0;
+      const out: number[] = [];
+      for (const c of s) { value = (value << 5) | A.indexOf(c); bits += 5; if (bits >= 8) { out.push((value >>> (bits - 8)) & 255); bits -= 8; } }
+      return new Uint8Array(out);
+    };
+    const step = () => Math.floor(Date.now() / 30000);
+    const signedIn = async (ip = "7.7.7.1") => (await (await app("sign-in", { email: user.email, password: user.password }, ip)).json()).token as string;
+    const as = (token: string, path: string, data?: unknown, method = "POST") =>
+      handle(new Request(base + path, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: data === undefined ? undefined : JSON.stringify(data) }), mailEnv, send);
+    async function turnOn() {
+      await signUp();
+      const token = await signedIn();
+      const setup = await (await as(token, "/v1/me/two-step/setup")).json();
+      expect(setup.uri).toMatch(/^otpauth:\/\/totp\/Secpar%3AFriend_One\?secret=[A-Z2-7]+&issuer=Secpar/);
+      const secret = fromBase32(setup.secret);
+      expect((await as(token, "/v1/me/two-step/enable", { code: "000000" === (await totp(secret, step())) ? "111111" : "000000" })).status).toBe(400);
+      const on = await as(token, "/v1/me/two-step/enable", { code: await totp(secret, step()) });
+      expect(on.status).toBe(200);
+      const { backup_codes } = await on.json();
+      expect(backup_codes).toHaveLength(10);
+      expect(backup_codes[0]).toMatch(/^[a-z2-9]{5}-[a-z2-9]{5}$/);
+      return { token, secret, backup: backup_codes as string[] };
+    }
+    it("is off by default and shows as on once the authenticator code works", async () => {
+      await signUp();
+      const token = await signedIn();
+      expect(await (await as(token, "/v1/me/security", undefined, "GET")).json()).toEqual({ two_step: false, backup_codes: 0 });
+      expect((await as(token, "/v1/me/two-step/enable", { code: "123456" })).status).toBe(409);
+    });
+    it("asks for a code after the password, and takes an authenticator code once", async () => {
+      const { secret } = await turnOn();
+      const first = await app("sign-in", { email: user.email, password: user.password, device: "Laptop" }, "7.7.7.2");
+      expect(first.status).toBe(401);
+      const waiting = await first.json();
+      expect(waiting.error).toBe("two_step_required");
+      expect(waiting.token).toBeUndefined();
+      // The code that turned it on was used up, so wait for the next step's code.
+      db.db.exec("UPDATE two_step SET last_step=last_step-2");
+      const code = await totp(secret, step());
+      const done = await app("two-step", { ticket: waiting.ticket, code }, "7.7.7.2");
+      expect(done.status).toBe(200);
+      expect((await done.json()).token).toMatch(/^[a-f0-9]{64}$/);
+      expect(mail.at(-1)).toContain("Laptop");
+      // The ticket and the code are both spent.
+      expect((await app("two-step", { ticket: waiting.ticket, code }, "7.7.7.3")).status).toBe(401);
+      const second = await (await app("sign-in", { email: user.email, password: user.password }, "7.7.7.4")).json();
+      expect((await app("two-step", { ticket: second.ticket, code }, "7.7.7.4")).status).toBe(400);
+    });
+    it("takes each backup code once and ends a sign-in after five wrong codes", async () => {
+      const { backup } = await turnOn();
+      const ticket = async (ip: string) => (await (await app("sign-in", { email: user.email, password: user.password }, ip)).json()).ticket;
+      const t1 = await ticket("8.8.8.1");
+      expect((await app("two-step", { ticket: t1, code: backup[0].toUpperCase().replace("-", " ") }, "8.8.8.1")).status).toBe(200);
+      const t2 = await ticket("8.8.8.2");
+      expect((await app("two-step", { ticket: t2, code: backup[0] }, "8.8.8.2")).status).toBe(400);
+      for (let i = 0; i < 4; i++) await app("two-step", { ticket: t2, code: "zzzzz-zzzzz" }, `8.8.9.${i}`);
+      db.db.exec("DELETE FROM rate_limits");
+      expect((await app("two-step", { ticket: t2, code: backup[1] }, "8.8.8.3")).status).toBe(401);
+    });
+    it("turns off or renews backup codes only with a current code", async () => {
+      const { token, backup } = await turnOn();
+      expect(await (await as(token, "/v1/me/security", undefined, "GET")).json()).toEqual({ two_step: true, backup_codes: 10 });
+      expect((await as(token, "/v1/me/two-step/setup")).status).toBe(409);
+      expect((await as(token, "/v1/me/two-step/disable", { code: "aaaaa-aaaaa" })).status).toBe(400);
+      const renewed = await (await as(token, "/v1/me/two-step/backup-codes", { code: backup[0] })).json();
+      expect(renewed.backup_codes).toHaveLength(10);
+      expect((await as(token, "/v1/me/two-step/disable", { code: backup[1] })).status).toBe(400);
+      expect((await as(token, "/v1/me/two-step/disable", { code: renewed.backup_codes[0] })).status).toBe(200);
+      expect((await app("sign-in", { email: user.email, password: user.password }, "9.9.9.1")).status).toBe(200);
+    });
+    it("survives a password reset, which still needs the second step afterwards", async () => {
+      await turnOn();
+      await app("forgot", { email: user.email }, "9.9.9.2");
+      expect((await app("reset", { email: user.email, code: lastCode(), password: "a brand new password" }, "9.9.9.2")).status).toBe(200);
+      const r = await app("sign-in", { email: user.email, password: "a brand new password" }, "9.9.9.3");
+      expect((await r.json()).error).toBe("two_step_required");
+    });
+  });
+});
+
+describe("account trust epoch", () => {
+  it("rises with sign out everywhere and reaches the account's computers", async () => {
+    const host = await enrolledHost();
+    const epoch = async () => (await (await machine("/v1/host/heartbeat", host.credential, "POST")).json()).trust_epoch;
+    expect(await epoch()).toBe(0);
+    const out = await call("/v1/me/sign-out-everywhere", "alice", "POST");
+    expect(out.status).toBe(200);
+    expect((await call("/v1/me", "alice")).status).toBe(401);
+    expect((await call("/v1/me", "bob")).status).toBe(200);
+    expect(await epoch()).toBe(1);
+  });
+  it("rises with a password reset", async () => {
+    const mail: string[] = [];
+    const send = (async (_u: unknown, init: { body: string }) => { mail.push(JSON.parse(init.body).text); return new Response("{}"); }) as unknown as typeof fetch;
+    const mailEnv = { ...env, RESEND_API_KEY: "key", EMAIL_FROM: "Secpar <a@example.test>" };
+    const app = (route: string, body: unknown) => handle(new Request(`${base}/v1/app/${route}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), mailEnv, send);
+    db.db.exec("INSERT INTO password_accounts(user_id,email,password_hash,verified,created) VALUES('alice','alice@example.test','x',1,0)");
+    const host = await enrolledHost();
+    await app("forgot", { email: "alice@example.test" });
+    const code = /\b(\d{6})\b/.exec(mail.at(-1)!)![1];
+    expect((await app("reset", { email: "alice@example.test", code, password: "a brand new password" })).status).toBe(200);
+    expect((await (await machine("/v1/host/heartbeat", host.credential, "POST")).json()).trust_epoch).toBe(1);
   });
 });
 

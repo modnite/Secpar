@@ -831,7 +831,7 @@ impl Panel {
         let _ = help;
     }
 }
-fn paint_qr(ui: &mut egui::Ui, qr: &qrcode::QrCode) {
+pub(crate) fn paint_qr(ui: &mut egui::Ui, qr: &qrcode::QrCode) {
     // Integer-sized modules and a four-module quiet zone; never interpolate a QR.
     let modules = qr.width() + 8;
     let scale = (ui.available_width() / modules as f32).floor().max(1.);

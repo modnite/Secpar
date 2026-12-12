@@ -1,12 +1,14 @@
 // Sign up, sign in and password recovery for the apps. Every route takes and returns JSON and needs no
 // browser. Email carries a six digit code. A session is a bearer token of 64 hex characters, stored hashed.
 import { scrypt, timingSafeEqual, randomBytes } from "node:crypto";
+import { secondStepMatches, twoStepOn } from "./security";
 
 export interface PasswordEnv {
   DB: D1Database;
   PUBLIC_ORIGIN: string;
   RESEND_API_KEY?: string;
   EMAIL_FROM?: string;
+  GRANT_PRIVATE_JWK: string;
 }
 const now = () => Math.floor(Date.now() / 1000);
 const random = () => randomBytes(32).toString("hex");
@@ -191,6 +193,50 @@ async function issue(env: PasswordEnv, to: string, user: string, purpose: "verif
     throw error;
   }
 }
+/** Tells the owner about a new sign-in. Best effort: a mail failure never blocks signing in. */
+async function signInNotice(env: PasswordEnv, user: string, device: string, sendFetch: typeof fetch) {
+  if (!env.RESEND_API_KEY || !env.EMAIL_FROM) return;
+  const row = await q(env, "SELECT p.email,a.handle FROM password_accounts p JOIN accounts a ON a.id=p.user_id WHERE p.user_id=?", user).first<{ email: string; handle: string }>();
+  if (!row) return;
+  try {
+    await sendFetch("https://api.resend.com/emails", {
+      method: "POST",
+      signal: AbortSignal.timeout(10000),
+      headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        from: env.EMAIL_FROM,
+        to: [row.email],
+        subject: "New sign-in to your Secpar account",
+        text: `Your Secpar account ${row.handle} was just signed in on ${device}.\n\nIf this was you, there is nothing to do.\n\nIf it was not you, reset your password in the Secpar app now. That signs out every device and makes your computers forget the devices that were paired through your account. Turning on two-step sign-in in Settings stops a stolen password from being enough.`,
+      }),
+    });
+  } catch {
+    // The sign-in itself already succeeded.
+  }
+}
+/** A device name the app sent, as plain short text. */
+function deviceOf(value: unknown): string {
+  const name = typeof value === "string" ? value.replaceAll(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 60) : "";
+  return name || "a device";
+}
+/** Starts a session if the password has not changed since it was checked. */
+async function startSession(env: PasswordEnv, user: string, passwordHash: string, device: string, sendFetch: typeof fetch): Promise<Response> {
+  const token = random(),
+    expires = now() + 30 * 86400;
+  const created = await q(
+    env,
+    "INSERT INTO sessions(hash,user_id,expires) SELECT ?,user_id,? FROM password_accounts WHERE user_id=? AND password_hash=? AND verified=1",
+    await digest(token),
+    expires,
+    user,
+    passwordHash,
+  ).run();
+  if (!created.meta.changes)
+    fail(401, "Your password changed while you signed in. Sign in again.", "bad_credentials");
+  const me = await q(env, "SELECT id,handle FROM accounts WHERE id=?", user).first<{ id: string; handle: string }>();
+  await signInNotice(env, user, device, sendFetch);
+  return json({ token, expires_at: expires, user: me });
+}
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), {
     status,
@@ -205,7 +251,7 @@ export async function passwordRoutes(
   sendFetch: typeof fetch = fetch,
 ): Promise<Response | null> {
   const path = new URL(request.url).pathname;
-  if (!["register", "resend", "verify", "sign-in", "forgot", "reset"].some((r) => path === `/v1/app/${r}`))
+  if (!["register", "resend", "verify", "sign-in", "two-step", "forgot", "reset"].some((r) => path === `/v1/app/${r}`))
     return null;
   try {
     if (request.method !== "POST") fail(405, "Method not allowed.", "method_not_allowed");
@@ -274,20 +320,39 @@ export async function passwordRoutes(
       const match = await passwordMatches(pass, account?.password_hash ?? dummy);
       if (!account || !match || !account.verified)
         fail(401, "The username, email or password is wrong, or the email is not confirmed yet.", "bad_credentials");
-      const token = random(),
-        expires = now() + 30 * 86400;
-      const created = await q(
-        env,
-        "INSERT INTO sessions(hash,user_id,expires) SELECT ?,user_id,? FROM password_accounts WHERE user_id=? AND password_hash=? AND verified=1",
-        await digest(token),
-        expires,
-        account.user_id,
-        account.password_hash,
-      ).run();
-      if (!created.meta.changes)
-        fail(401, "Your password changed while you signed in. Sign in again.", "bad_credentials");
-      const me = await q(env, "SELECT id,handle FROM accounts WHERE id=?", account.user_id).first<{ id: string; handle: string }>();
-      return json({ token, expires_at: expires, user: me });
+      const device = deviceOf(b.device);
+      if (await twoStepOn(env, account.user_id)) {
+        // The password was right. The session waits for a code from the authenticator app. Apps
+        // from before two-step sign-in show this message as it is.
+        const ticket = random();
+        await q(
+          env,
+          "INSERT INTO sign_in_tickets(hash,user_id,password_hash,device,expires) VALUES(?,?,?,?,?)",
+          await digest(ticket),
+          account.user_id,
+          account.password_hash,
+          device,
+          now() + 300,
+        ).run();
+        return json({ error: "two_step_required", message: "This account uses two-step sign-in. Update Secpar to sign in.", ticket, expires_in: 300 }, 401);
+      }
+      return startSession(env, account.user_id, account.password_hash, device, sendFetch);
+    }
+    if (route === "two-step") {
+      const ticket = typeof b.ticket === "string" && /^[a-f0-9]{64}$/.test(b.ticket) ? b.ticket : "";
+      const expired = () => fail(401, "The sign-in timed out. Sign in again.", "sign_in_expired");
+      if (!ticket) return expired();
+      const ticketHash = await digest(ticket);
+      await rate(env, request, "two_step", ticketHash);
+      const waiting = await q(env, "SELECT user_id,password_hash,device,tries FROM sign_in_tickets WHERE hash=? AND expires>?", ticketHash, now()).first<{ user_id: string; password_hash: string; device: string; tries: number }>();
+      if (!waiting || waiting.tries >= 5) return expired();
+      if (!(await secondStepMatches(env, waiting.user_id, b.code))) {
+        await q(env, "UPDATE sign_in_tickets SET tries=tries+1 WHERE hash=?", ticketHash).run();
+        fail(400, "That code is wrong. Use the newest code from your authenticator app, or a backup code.", "wrong_code");
+      }
+      const used = await q(env, "DELETE FROM sign_in_tickets WHERE hash=? AND expires>? RETURNING hash", ticketHash, now()).first();
+      if (!used) return expired();
+      return startSession(env, waiting.user_id, waiting.password_hash, waiting.device, sendFetch);
     }
     // verify and reset: an email, the code from it, and for reset the new password.
     const address = email(b.email);
@@ -300,14 +365,32 @@ export async function passwordRoutes(
     const bad = () => fail(400, "That code is wrong or has expired. Ask for a new one.", "invalid_code");
     if (!account) return bad();
     const hash = await codeHash(account.user_id, purpose, code);
+    const live = await q(env, "SELECT tries FROM email_tokens WHERE hash=? AND purpose=? AND expires>?", hash, purpose, now()).first<{ tries: number }>();
+    if (!live || live.tries >= 5) {
+      // Each wrong guess counts against the code that is out there, and the fifth one ends it.
+      await env.DB.batch([
+        q(env, "UPDATE email_tokens SET tries=tries+1 WHERE user_id=? AND purpose=?", account.user_id, purpose),
+        q(env, "DELETE FROM email_tokens WHERE user_id=? AND purpose=? AND tries>=5", account.user_id, purpose),
+      ]);
+      return bad();
+    }
     // D1 batches are transactions. Every update is bound to the still-live code and deletion is last,
     // so a competing replay cannot change credentials or sessions.
-    const select = "SELECT user_id FROM email_tokens WHERE hash=? AND purpose=? AND expires>?";
+    const select = "SELECT user_id FROM email_tokens WHERE hash=? AND purpose=? AND expires>? AND tries<5";
     const results = await env.DB.batch([
       encoded
         ? q(env, `UPDATE password_accounts SET password_hash=?,verified=1 WHERE user_id IN (${select})`, encoded, hash, purpose, now())
         : q(env, `UPDATE password_accounts SET verified=1 WHERE user_id IN (${select})`, hash, purpose, now()),
-      ...(encoded ? [q(env, `DELETE FROM sessions WHERE user_id IN (${select})`, hash, purpose, now())] : []),
+      // A reset also ends sign-ins waiting for a second step, and raises the trust epoch so the
+      // account's computers forget devices paired through it before now.
+      ...(encoded
+        ? [
+            q(env, `DELETE FROM sessions WHERE user_id IN (${select})`, hash, purpose, now()),
+            q(env, `DELETE FROM sign_in_tickets WHERE user_id IN (${select})`, hash, purpose, now()),
+            q(env, `DELETE FROM owner_pairings WHERE owner IN (${select})`, hash, purpose, now()),
+            q(env, `UPDATE accounts SET trust_epoch=trust_epoch+1 WHERE id IN (${select})`, hash, purpose, now()),
+          ]
+        : []),
       q(env, "DELETE FROM email_tokens WHERE hash=? AND purpose=? AND expires>?", hash, purpose, now()),
     ]);
     if (!results[0].meta.changes) return bad();

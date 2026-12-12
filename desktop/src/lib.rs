@@ -1,6 +1,7 @@
 mod account;
 mod account_events;
 mod signin;
+mod security;
 mod friend_previews;
 mod alerts;
 pub use account::answer_link;

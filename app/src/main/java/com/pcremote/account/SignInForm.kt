@@ -15,7 +15,7 @@ import androidx.compose.ui.unit.dp
 import com.pcremote.ui.components.*
 import com.pcremote.ui.theme.LocalMidnight
 
-enum class SignInStep { SIGN_IN, SIGN_UP, CODE, FORGOT }
+enum class SignInStep { SIGN_IN, SIGN_UP, CODE, FORGOT, TWO_STEP }
 
 /** One request the form wants sent, and what to check before sending it. Pure, so tests can run it. */
 object SignInRules {
@@ -27,6 +27,11 @@ object SignInRules {
     fun passwordOk(p: String) = p.codePointCount(0, p.length) in 8..256 && p.length <= 256
     fun handleOk(h: String) = h.length in 3..30 && h.all { it.isLetterOrDigit() && it.code < 128 || it == '_' }
     fun codeOf(raw: String) = raw.filterNot { it.isWhitespace() }
+    /** Six digits from an authenticator app, or a ten character backup code with or without its dash. */
+    fun twoStepOk(raw: String): Boolean {
+        val plain = raw.filterNot { it.isWhitespace() || it == '-' }
+        return (plain.length == 6 && plain.all { it in '0'..'9' }) || (plain.length == 10 && plain.all { it.isLetterOrDigit() && it.code < 128 })
+    }
 
     /** Plain words for a problem the app can see before asking the service. Null means fine. */
     fun problem(step: SignInStep, reset: Boolean, email: String, password: String, handle: String, code: String): String? = when {
@@ -38,6 +43,7 @@ object SignInRules {
         step == SignInStep.FORGOT && !emailOk(email) -> "Enter a valid email address."
         step == SignInStep.CODE && !(codeOf(code).length == 6 && codeOf(code).all { it in '0'..'9' }) -> "Enter the six digit code from the email."
         step == SignInStep.CODE && reset && !passwordOk(password) -> "Use a password of 8 to 256 characters."
+        step == SignInStep.TWO_STEP && !twoStepOk(code) -> "Enter the six digit code from your authenticator app, or a backup code."
         else -> null
     }
 }
@@ -54,8 +60,25 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
     var code by rememberSaveable { mutableStateOf("") }
     var error by rememberSaveable { mutableStateOf("") }
     var info by rememberSaveable { mutableStateOf("") }
+    var ticket by rememberSaveable { mutableStateOf("") }
     fun go(next: SignInStep, forReset: Boolean = false) { step = next; reset = forReset; error = ""; info = "" }
-    fun signIn() = acts.signIn(email.trim(), password) { note -> if (note != null) error = note }
+    fun signIn() = acts.signIn(email.trim(), password) { note ->
+        when {
+            note == null -> Unit
+            note.startsWith(AccountText.TWO_STEP) -> {
+                ticket = note.removePrefix(AccountText.TWO_STEP); code = ""; error = ""
+                step = SignInStep.TWO_STEP; info = "Enter the code from your authenticator app."
+            }
+            else -> { error = note }
+        }
+    }
+    fun twoStep() = acts.twoStep(ticket, code) { note ->
+        if (note != null) {
+            // A spent or expired sign-in starts again from the password.
+            if (note.contains("timed out")) { step = SignInStep.SIGN_IN; ticket = ""; info = "" }
+            error = note
+        }
+    }
     fun send(route: String, body: Map<String, String>, then: (() -> Unit)? = null) =
         acts.auth(route, body) { note ->
             if (note != null) error = note else then?.invoke()
@@ -68,6 +91,7 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
         val mail = email.trim()
         when {
             step == SignInStep.SIGN_IN -> signIn()
+            step == SignInStep.TWO_STEP -> twoStep()
             step == SignInStep.SIGN_UP -> send("register", mapOf("email" to mail, "password" to password, "handle" to handle.trim())) { sent(false) }
             step == SignInStep.FORGOT -> send("forgot", mapOf("email" to mail)) { sent(true) }
             reset -> send("reset", mapOf("email" to mail, "code" to SignInRules.codeOf(code), "password" to password)) {
@@ -76,7 +100,8 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
             else -> send("verify", mapOf("email" to mail, "code" to SignInRules.codeOf(code))) { signIn() }
         }
     }
-    val titles = mapOf(SignInStep.SIGN_IN to "Sign in to Secpar", SignInStep.SIGN_UP to "Create an account", SignInStep.FORGOT to "Reset your password")
+    val titles = mapOf(SignInStep.SIGN_IN to "Sign in to Secpar", SignInStep.SIGN_UP to "Create an account", SignInStep.FORGOT to "Reset your password",
+        SignInStep.TWO_STEP to "Two-step sign-in")
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // As on the desktop: the title in the display face, and on the first step what an account is for.
         Text(if (step == SignInStep.CODE) (if (reset) "Choose a new password" else "Enter the code") else titles.getValue(step),
@@ -85,11 +110,16 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
             style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 4.dp))
         if (info.isNotEmpty()) Text(info, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
         // Signing in takes the username too; signing up and resetting need the email for the code.
-        if (step != SignInStep.CODE) FlatField(email, { email = it }, if (step == SignInStep.SIGN_IN) "Username or email" else "Email", Modifier.fillMaxWidth().semantics { contentType = ContentType.EmailAddress },
+        if (step != SignInStep.CODE && step != SignInStep.TWO_STEP) FlatField(email, { email = it }, if (step == SignInStep.SIGN_IN) "Username or email" else "Email", Modifier.fillMaxWidth().semantics { contentType = ContentType.EmailAddress },
             keyboardType = KeyboardType.Email)
         if (step == SignInStep.SIGN_UP) FlatField(handle, { handle = it }, "Username", Modifier.fillMaxWidth().semantics { contentType = ContentType.NewUsername })
         if (step == SignInStep.CODE) FlatField(code, { code = it }, "Six digit code", Modifier.fillMaxWidth().semantics { contentType = ContentType.SmsOtpCode },
             keyboardType = KeyboardType.NumberPassword, mono = true)
+        if (step == SignInStep.TWO_STEP) {
+            FlatField(code, { code = it }, "Code", Modifier.fillMaxWidth().semantics { contentType = ContentType.SmsOtpCode },
+                keyboardType = KeyboardType.Ascii, mono = true)
+            Text("Lost your phone? Enter one of your backup codes instead.", color = c.textDim, style = MaterialTheme.typography.bodySmall)
+        }
         if (step == SignInStep.SIGN_IN || step == SignInStep.SIGN_UP || (step == SignInStep.CODE && reset)) {
             val newPassword = step != SignInStep.SIGN_IN
             FlatField(password, { password = it }, if (step == SignInStep.CODE) "New password" else "Password",
@@ -98,7 +128,7 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
         }
         if (error.isNotEmpty()) Text(error, color = c.bad, style = MaterialTheme.typography.bodyMedium)
         PrimaryButton(when {
-            step == SignInStep.SIGN_IN -> "Sign in"
+            step == SignInStep.SIGN_IN || step == SignInStep.TWO_STEP -> "Sign in"
             step == SignInStep.SIGN_UP -> "Create account"
             step == SignInStep.FORGOT -> "Send code"
             reset -> "Save password"
@@ -117,6 +147,7 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
                         link("Send a new code") { send("resend", mapOf("email" to email.trim())) { sent(false) } }()
                 }
                 SignInStep.SIGN_UP, SignInStep.FORGOT -> link("I have an account") { go(SignInStep.SIGN_IN) }()
+                SignInStep.TWO_STEP -> link("Back") { ticket = ""; code = ""; go(SignInStep.SIGN_IN) }()
                 SignInStep.CODE -> {
                     if (SignInRules.emailOk(email)) link("Send a new code") {
                         if (reset) send("forgot", mapOf("email" to email.trim())) { sent(true) } else send("resend", mapOf("email" to email.trim())) { sent(false) }

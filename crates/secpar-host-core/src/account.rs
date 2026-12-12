@@ -58,6 +58,9 @@ pub struct State {
     pub owner: Option<String>,
     /// The owner's username, from the last heartbeat: who the owner's own devices are.
     pub owner_handle: Option<String>,
+    /// The account's trust epoch from the last heartbeat. Devices paired through the account under
+    /// an older value are revoked (a password reset or "Sign out everywhere" raised it).
+    pub trust_epoch: Option<u64>,
     pub online: bool,
     pub note: String,
 }
@@ -277,8 +280,10 @@ impl Account {
             {
                 Ok(answer) => {
                     let handle = answer.get("owner_handle").and_then(|h| h.as_str()).filter(|h| !h.is_empty() && h.len() <= 64).map(str::to_owned);
+                    let epoch = answer.get("trust_epoch").and_then(|e| e.as_u64());
                     inner.state = view(Some(registration), true, "");
                     inner.state.owner_handle = handle;
+                    inner.state.trust_epoch = epoch;
                 }
                 Err((StatusCode::UNAUTHORIZED, _)) => {
                     let note = self.storage.remove()
@@ -292,8 +297,10 @@ impl Account {
                 }
                 Err((_, note)) => {
                     let handle = inner.state.owner_handle.take();
+                    let epoch = inner.state.trust_epoch.take();
                     inner.state = view(Some(registration), false, &note);
                     inner.state.owner_handle = handle;
+                    inner.state.trust_epoch = epoch;
                 }
             }
         }
@@ -438,11 +445,21 @@ impl Account {
         }
     }
 }
+/// The notice a host shows when a device pairs with it: the owner hears about every new device,
+/// so a device paired with a stolen password does not go unseen.
+pub fn paired_notice(device: &str) -> (String, String) {
+    let name = if device.trim().is_empty() { "A device" } else { device.trim() };
+    (
+        "New device paired".into(),
+        format!("{name} can now use this computer. If you don't know it, remove it under Devices with access in Secpar and reset your Secpar password."),
+    )
+}
 fn view(registration: Option<&Registration>, online: bool, note: &str) -> State {
     State {
         computer: registration.map(|r| r.computer.clone()),
         owner: registration.map(|r| r.owner.clone()),
         owner_handle: None,
+        trust_epoch: None,
         online,
         note: note.into(),
     }

@@ -172,6 +172,9 @@ pub struct Device {
     revoked: bool,
     #[serde(default)]
     account_owner: Option<String>,
+    /// The account trust epoch this device was paired under; see `set_trust_epoch`.
+    #[serde(default)]
+    trust_epoch: Option<u64>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Data {
@@ -202,6 +205,7 @@ pub struct Store {
     data: Data,
     codes: secpar_host_core::pairing_codes::PairingCodes,
     account_owner: Option<String>,
+    trust_epoch: Option<u64>,
 }
 impl Store {
     pub fn open(dir: &Path) -> io::Result<Self> {
@@ -227,7 +231,7 @@ impl Store {
         let mut s = Self {
             path,
             data,
-            codes: Default::default(), account_owner: None,
+            codes: Default::default(), account_owner: None, trust_epoch: None,
         };
         // Repeated pairings from before this version fold into one record.
         s.fold_duplicates();
@@ -305,6 +309,22 @@ impl Store {
         if self.account_owner.as_deref() != Some(owner) { return Err("Host account changed".into()); }
         self.codes.owner(request, owner, Instant::now()).map_err(str::to_owned)
     }
+    /// The account's trust epoch, from each heartbeat. A password reset or "Sign out everywhere"
+    /// raises it: devices paired through the account before then are revoked for good. Devices
+    /// that predate this check take the current value. Returns the devices it revoked.
+    pub fn set_trust_epoch(&mut self, epoch: u64) -> Vec<String> {
+        self.trust_epoch = Some(epoch);
+        let (mut gone, mut changed) = (Vec::new(), false);
+        for d in self.data.devices.iter_mut().filter(|d| !d.revoked && d.account_owner.is_some()) {
+            match d.trust_epoch {
+                None => { d.trust_epoch = Some(epoch); changed = true; }
+                Some(e) if e < epoch => { d.revoked = true; gone.push(d.id.clone()); changed = true; }
+                _ => {}
+            }
+        }
+        if changed { let _ = self.save(); }
+        gone
+    }
     pub fn set_account_owner(&mut self, owner: Option<String>) -> Vec<String> {
         if self.account_owner != owner { self.codes.clear_owner(); }
         self.account_owner = owner;
@@ -328,7 +348,7 @@ impl Store {
         if self.data.devices.len() >= 128 { return Err(io::Error::other("Device limit reached")); }
         let id = hex(&random::<8>());
         let token = URL_SAFE_NO_PAD.encode(random::<32>());
-        self.data.devices.push(Device { id:id.clone(), name:name.chars().take(40).collect(), token_sha256:hash(&token), revoked:false, account_owner:owner });
+        self.data.devices.push(Device { id:id.clone(), name:name.chars().take(40).collect(), token_sha256:hash(&token), revoked:false, trust_epoch: if owner.is_some() { self.trust_epoch } else { None }, account_owner:owner });
         self.fold_duplicates();
         if let Err(e) = self.save() { self.data.devices.pop(); return Err(e); }
         Ok((id,token))
@@ -468,6 +488,31 @@ mod tests {
         store.revoke(&id).unwrap(); drop(store);
         let mut restored=Store::open(dir.path()).unwrap(); restored.set_account_owner(Some("alice".into()));
         assert_eq!(restored.auth(&token),Err("revoked")); assert!(restored.auth(&manual_token).is_ok());
+    }
+    #[test]
+    fn a_raised_trust_epoch_revokes_account_devices_paired_before_it() {
+        let dir=tempfile::tempdir().unwrap(); let mut store=Store::open(dir.path()).unwrap();
+        store.set_account_owner(Some("alice".into()));
+        // Paired before this host heard any epoch: it takes the first one it hears.
+        let code=store.owner_otp("00000000-0000-4000-8000-000000000001","alice").unwrap();
+        let (old,old_token)=store.pair_device(&code,"Old laptop").unwrap();
+        let manual=store.new_otp();
+        let (_,manual_token)=store.pair_device(&manual,"Manual").unwrap();
+        assert!(store.set_trust_epoch(3).is_empty());
+        let code=store.owner_otp("00000000-0000-4000-8000-000000000002","alice").unwrap();
+        let (_,same_token)=store.pair_device(&code,"Phone").unwrap();
+        assert!(store.set_trust_epoch(3).is_empty());
+        // A password reset raised it: every device paired through the account before now goes.
+        let gone=store.set_trust_epoch(4);
+        assert_eq!(gone.len(),2); assert!(gone.contains(&old));
+        assert_eq!(store.auth(&old_token),Err("revoked")); assert_eq!(store.auth(&same_token),Err("revoked"));
+        assert!(store.auth(&manual_token).is_ok());
+        let code=store.owner_otp("00000000-0000-4000-8000-000000000003","alice").unwrap();
+        let (_,fresh)=store.pair_device(&code,"Phone").unwrap();
+        assert!(store.set_trust_epoch(4).is_empty()); assert!(store.auth(&fresh).is_ok());
+        drop(store);
+        let mut restored=Store::open(dir.path()).unwrap(); restored.set_account_owner(Some("alice".into()));
+        assert_eq!(restored.auth(&old_token),Err("revoked")); assert!(restored.auth(&fresh).is_ok());
     }
     #[test]
     fn owner_credentials_survive_restart_without_plaintext_tokens() {

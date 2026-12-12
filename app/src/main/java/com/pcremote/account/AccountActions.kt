@@ -4,6 +4,8 @@ package com.pcremote.account
 class AccountActions(
     /** Email, password, and a callback that gets null on success or the words to show. */
     val signIn: (String, String, (String?) -> Unit) -> Unit = { _, _, _ -> },
+    /** The second step of a sign-in: the ticket the password gave, the code, and the same kind of callback. */
+    val twoStep: (String, String, (String?) -> Unit) -> Unit = { _, _, _ -> },
     /** register, resend, verify, forgot or reset, with its fields. */
     val auth: (String, Map<String, String>, (String?) -> Unit) -> Unit = { _, _, _ -> },
     val cancelSignIn: () -> Unit = {},
