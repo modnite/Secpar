@@ -39,17 +39,15 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-          cache: false
-      - name: Check for MinGW-w64
-        run: |
-          if ! command -v x86_64-w64-mingw32-gcc >/dev/null; then
-            sudo -n apt-get install -y -q gcc-mingw-w64-x86-64 || { echo "Install gcc-mingw-w64-x86-64 on this runner" >&2; exit 1; }
-          fi
+      # Go and MinGW-w64 come in a container, so the runner needs neither (and no root).
       - name: Build (VIIPER 0.9.0 + host/viiper) and test the microphone and camera devices
-        run: host/viiper/build.sh out --test
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e HOME=/tmp -e GOTOOLCHAIN=auto golang:1.24-bookworm bash -c '
+            set -e
+            apt-get update -q >/dev/null && apt-get install -y -q gcc-mingw-w64-x86-64 >/dev/null
+            git config --global --add safe.directory "*"
+            host/viiper/build.sh out --test
+            chown -R '"$(id -u):$(id -g)"' out'
       - uses: actions/upload-artifact@v4
         with:
           name: libVIIPER
