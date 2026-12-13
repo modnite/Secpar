@@ -1,7 +1,10 @@
 name: Windows release installer
-# Builds Secpar-Windows-x64-setup.exe on a GitHub Windows runner with the same script used for
-# releases (scripts/build-windows-release.ps1), so the published installer comes from a
-# verifiable CI build of this repository.
+# Builds Secpar-Windows-x64-setup.exe on the project's own runners with the same script used for
+# releases (scripts/build-windows-release.ps1), so the published installer comes from a CI build
+# of this repository. Only the macOS client builds on GitHub-hosted runners.
+#
+# The Windows runner is a real PC that also hosts streams: the build runs at below-normal
+# priority, and nothing here installs Secpar, drivers or virtual devices on it.
 on:
   workflow_dispatch:
     inputs:
@@ -27,16 +30,25 @@ concurrency:
   cancel-in-progress: true
 jobs:
   libviiper:
-    name: libVIIPER with the Secpar microphone
-    runs-on: ubuntu-24.04
+    name: libVIIPER with the Secpar microphone and camera
+    # Fork code is never scheduled on the project's own machines.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, secpar]
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
-      - name: Install MinGW-w64
-        run: sudo apt-get update -q && sudo apt-get install -y -q gcc-mingw-w64-x86-64
-      - name: Build (VIIPER 0.9.0 + host/viiper) and test the microphone device
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+      - name: Check for MinGW-w64
+        run: |
+          if ! command -v x86_64-w64-mingw32-gcc >/dev/null; then
+            sudo -n apt-get install -y -q gcc-mingw-w64-x86-64 || { echo "Install gcc-mingw-w64-x86-64 on this runner" >&2; exit 1; }
+          fi
+      - name: Build (VIIPER 0.9.0 + host/viiper) and test the microphone and camera devices
         run: host/viiper/build.sh out --test
       - uses: actions/upload-artifact@v4
         with:
@@ -46,10 +58,15 @@ jobs:
   windows:
     name: Windows x64 installer
     needs: libviiper
-    runs-on: windows-2022
+    runs-on: [self-hosted, Windows, X64, secpar]
     timeout-minutes: 180
     env:
       CARGO_TERM_COLOR: never
+      RUSTUP_HOME: C:/actions-runner-secpar/_tool/rustup
+      CARGO_HOME: C:/actions-runner-secpar/_tool/cargo
+    defaults:
+      run:
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,44 +74,43 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Fetch the virtual controller files
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: ./scripts/fetch-windows-controller-deps.ps1 -Destination C:\secpar-viiper
+        run: ./scripts/fetch-windows-controller-deps.ps1 -Destination D:\Secpar-CI\release\viiper
       - uses: actions/download-artifact@v4
         with:
           name: libVIIPER
-          path: C:\secpar-viiper-secpar
-      - name: Use Secpar's libVIIPER (virtual microphone)
-        shell: pwsh
-        run: Copy-Item -Force C:\secpar-viiper-secpar\libVIIPER.dll C:\secpar-viiper\libVIIPER.dll
+          path: D:\Secpar-CI\release\viiper-secpar
+      - name: Use Secpar's libVIIPER (virtual microphone and camera)
+        run: Copy-Item -Force D:\Secpar-CI\release\viiper-secpar\libVIIPER.dll D:\Secpar-CI\release\viiper\libVIIPER.dll
       - name: Restore the encoder libraries
         id: encoder-cache
         uses: actions/cache/restore@v4
         with:
-          path: C:\secpar-encoder
+          path: D:\Secpar-CI\release\encoder
           key: windows-encoder-${{ hashFiles('scripts/encoder-deps.lock.json', 'scripts/build-windows-encoder-deps.ps1') }}
       - name: Install the FFmpeg build tools (MSYS2 make, nasm, pkgconf)
         if: steps.encoder-cache.outputs.cache-hit != 'true'
-        shell: pwsh
         run: |
           C:\msys64\usr\bin\bash.exe -lc 'pacman -S --noconfirm --needed make nasm diffutils pkgconf'
           if ($LASTEXITCODE) { throw 'MSYS2 package install failed' }
       - name: Build the encoder libraries (FFmpeg, oneVPL, NVENC/AMF headers)
         if: steps.encoder-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: ./scripts/build-windows-encoder-deps.ps1 -CacheRoot C:\secpar-encoder -Jobs 4
+        run: |
+          (Get-Process -Id $PID).PriorityClass = 'BelowNormal'
+          ./scripts/build-windows-encoder-deps.ps1 -CacheRoot D:\Secpar-CI\release\encoder -Jobs 4
       - name: Save the encoder libraries
         if: steps.encoder-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: C:\secpar-encoder
+          path: D:\Secpar-CI\release\encoder
           key: ${{ steps.encoder-cache.outputs.cache-primary-key }}
       - name: Build the installer
-        shell: pwsh
         run: |
-          $env:SECPAR_FFMPEG_DIR = 'C:\secpar-encoder\ffmpeg-win-full'
-          $installer = ./scripts/build-windows-release.ps1 -EncoderDepsCacheRoot C:\secpar-encoder -ViiperDir C:\secpar-viiper | Select-Object -Last 1
+          # The PC may be streaming: the build and everything it starts yields to it.
+          (Get-Process -Id $PID).PriorityClass = 'BelowNormal'
+          $env:SECPAR_FFMPEG_DIR = 'D:\Secpar-CI\release\encoder\ffmpeg-win-full'
+          $installer = ./scripts/build-windows-release.ps1 -EncoderDepsCacheRoot D:\Secpar-CI\release\encoder -ViiperDir D:\Secpar-CI\release\viiper | Select-Object -Last 1
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item -LiteralPath $installer -Destination out/Secpar-Windows-x64-setup.exe
           Get-AuthenticodeSignature out/Secpar-Windows-x64-setup.exe | Format-List Status, SignerCertificate
@@ -104,156 +120,3 @@ jobs:
           name: Secpar-Windows-x64-setup
           path: out/Secpar-Windows-x64-setup.exe
           if-no-files-found: error
-      # The runner is a throwaway Windows machine with administrator rights: install, update over
-      # the running install, and remove, the way the updater and Settings > Apps run Setup.
-      - name: Install, update and remove silently
-        shell: pwsh
-        run: |
-          $setup = (Resolve-Path out/Secpar-Windows-x64-setup.exe).Path
-          "Installer: $((Get-Item $setup).Length) bytes"
-          $key = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Secpar'
-          function Run($file, $arguments) {
-            $p = Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru
-            if ($p.ExitCode) { Get-Content (Join-Path $env:TEMP 'secpar-setup.log') -ErrorAction SilentlyContinue; throw "$file $arguments exited with $($p.ExitCode)" }
-          }
-          function Check-Installed {
-            $listing = Get-ItemProperty $key
-            $version = (Get-Content desktop/Cargo.toml | Select-String '^version = "(.+)"').Matches[0].Groups[1].Value
-            if ($listing.DisplayVersion -ne $version) { throw "Apps listing shows version '$($listing.DisplayVersion)', expected $version" }
-            $dir = $listing.InstallLocation.Trim('"')
-            foreach ($f in 'secpar-desktop.exe','secpar-host-service.exe','secpar-host-worker.exe','libVIIPER.dll','uninstall.exe','vdd\MttVDD.inf','viiper\usbip2_ude.sys','licenses\Secpar-GPL-3.0.txt','secpar-icon-d55a811c41e4.ico') {
-              if (!(Test-Path (Join-Path $dir $f))) { throw "missing $f" }
-            }
-            $service = Get-CimInstance Win32_Service -Filter "Name='Secpar'"
-            if (!$service -or $service.PathName -notlike '*secpar-host-service.exe*' -or $service.StartMode -ne 'Auto') { throw "service not registered: $($service.PathName) $($service.StartMode)" }
-            if (!(Get-NetFirewallRule -DisplayName 'Secpar Host' -ErrorAction SilentlyContinue)) { throw 'firewall rule missing' }
-            if (!(Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Secpar.lnk")) { throw 'Start menu shortcut missing' }
-            Write-Host "Installed $($listing.DisplayVersion) in $dir, $([math]::Round($listing.EstimatedSize / 1024)) MB, service $($service.State)"
-            return $dir
-          }
-          Run $setup '/S'
-          $dir = Check-Installed
-          Get-ChildItem -Recurse $dir | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 200
-          Run $setup '/S','/UPDATE'
-          Check-Installed | Out-Null
-          Run (Join-Path $dir 'uninstall.exe') '/S'
-          if (Test-Path $key) { throw 'Apps listing left behind' }
-          if (Get-CimInstance Win32_Service -Filter "Name='Secpar'") { throw 'service left behind' }
-          if (Get-NetFirewallRule -DisplayName 'Secpar Host' -ErrorAction SilentlyContinue) { throw 'firewall rule left behind' }
-          $left = Get-ChildItem -Recurse $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'uninstall.exe' }
-          if ($left) { $left | Format-Table FullName; throw 'files left behind' }
-          'Removed cleanly (uninstall.exe and the folder go at the next restart)'
-      # Proves on a real Windows machine that the virtual microphone attaches and Windows' own USB
-      # audio driver takes it: installs again (the driver comes with Secpar), adds a microphone
-      # through the installed libVIIPER.dll and looks for it among the PnP devices.
-      - name: Windows sees the Secpar Microphone
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $setup = (Resolve-Path out/Secpar-Windows-x64-setup.exe).Path
-          $p = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
-          if ($p.ExitCode) { throw "setup exited with $($p.ExitCode)" }
-          $dir = (Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Secpar').InstallLocation.Trim('"')
-          for ($i = 0; $i -lt 30 -and !(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains 'ROOT\USBIP_WIN2\UDE' -and $_.Status -eq 'OK' }); $i++) { Start-Sleep 1 }
-          Get-PnpDevice | Where-Object { $_.HardwareID -contains 'ROOT\USBIP_WIN2\UDE' } | Format-Table Status, FriendlyName, InstanceId -AutoSize
-          Add-Type -TypeDefinition @"
-          using System;
-          using System.Runtime.InteropServices;
-          public static class V {
-            [StructLayout(LayoutKind.Sequential)] public struct Config { public IntPtr Addr; public ulong Conn; public ulong Dev; public uint Flush; }
-            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool NewUSBServer(ref Config c, out UIntPtr server, IntPtr log);
-            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool CreateUSBBus(UIntPtr server, out uint bus);
-            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool CreateSecparMic(UIntPtr server, out UIntPtr mic, uint bus, [MarshalAs(UnmanagedType.I1)] bool attach, [MarshalAs(UnmanagedType.LPStr)] string name);
-            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SecparMicWrite(UIntPtr mic, short[] pcm, uint samples);
-          }
-          "@
-          $config = New-Object V+Config
-          $config.Addr = [Runtime.InteropServices.Marshal]::StringToHGlobalAnsi('127.0.0.1:0')
-          $server = [UIntPtr]::Zero; $bus = 0; $mic = [UIntPtr]::Zero
-          if (![V]::NewUSBServer([ref]$config, [ref]$server, [IntPtr]::Zero)) { throw 'NewUSBServer failed' }
-          if (![V]::CreateUSBBus($server, [ref]$bus)) { throw 'CreateUSBBus failed' }
-          if (![V]::CreateSecparMic($server, [ref]$mic, $bus, $true, 'CI runner')) { throw 'CreateSecparMic failed (attach)' }
-          $tone = [short[]](0..959 | ForEach-Object { [short](8000 * [math]::Sin(2 * [math]::PI * 440 * $_ / 48000)) })
-          for ($i = 0; $i -lt 100; $i++) { [V]::SecparMicWrite($mic, $tone, 960) | Out-Null; Start-Sleep -Milliseconds 20 }
-          $found = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_2E8A&PID_5EC1' -or $_.FriendlyName -like '*Secpar Microphone*' }
-          $found | Format-Table Status, Class, FriendlyName, InstanceId -AutoSize | Out-String -Width 250
-          Get-PnpDevice -PresentOnly -Class AudioEndpoint, MEDIA -ErrorAction SilentlyContinue | Format-Table Status, Class, FriendlyName -AutoSize | Out-String -Width 250
-          if (!($found | Where-Object { $_.Class -eq 'MEDIA' -and $_.Status -eq 'OK' })) { throw 'Windows did not bind its USB audio driver to the Secpar Microphone' }
-          'Windows lists the Secpar Microphone with its own USB audio driver'
-      - name: Windows sees the Secpar Camera
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          # The installer ran in the step before; reuse what it installed.
-          $dir = (Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Secpar').InstallLocation.Trim('"')
-          Add-Type -AssemblyName System.Drawing
-          Add-Type -TypeDefinition @"
-          using System;
-          using System.Runtime.InteropServices;
-          public static class C {
-            [StructLayout(LayoutKind.Sequential)] public struct Config { public IntPtr Addr; public ulong Conn; public ulong Dev; public uint Flush; }
-            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool NewUSBServer(ref Config c, out UIntPtr server, IntPtr log);
-            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool CreateUSBBus(UIntPtr server, out uint bus);
-            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool CreateSecparCam(UIntPtr server, out UIntPtr cam, uint bus, [MarshalAs(UnmanagedType.I1)] bool attach, [MarshalAs(UnmanagedType.LPStr)] string name);
-            [DllImport(@"$dir\libVIIPER.dll")] [return: MarshalAs(UnmanagedType.I1)] public static extern bool SecparCamFrame(UIntPtr cam, byte[] jpeg, uint size);
-          }
-          "@
-          # A 1280x720 test picture as JPEG, the size and format clients send.
-          $bmp = New-Object System.Drawing.Bitmap 1280, 720
-          $g = [System.Drawing.Graphics]::FromImage($bmp)
-          $g.Clear([System.Drawing.Color]::FromArgb(18, 46, 38))
-          $g.FillEllipse([System.Drawing.Brushes]::White, 440, 160, 400, 400)
-          $ms = New-Object IO.MemoryStream
-          $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Jpeg)
-          $jpeg = $ms.ToArray(); $g.Dispose(); $bmp.Dispose()
-          $config = New-Object C+Config
-          $config.Addr = [Runtime.InteropServices.Marshal]::StringToHGlobalAnsi('127.0.0.1:0')
-          $server = [UIntPtr]::Zero; $bus = 0; $cam = [UIntPtr]::Zero
-          if (![C]::NewUSBServer([ref]$config, [ref]$server, [IntPtr]::Zero)) { throw 'NewUSBServer failed' }
-          if (![C]::CreateUSBBus($server, [ref]$bus)) { throw 'CreateUSBBus failed' }
-          if (![C]::CreateSecparCam($server, [ref]$cam, $bus, $true, 'CI runner')) { throw 'CreateSecparCam failed (attach)' }
-          for ($i = 0; $i -lt 60; $i++) { [C]::SecparCamFrame($cam, $jpeg, $jpeg.Length) | Out-Null; Start-Sleep -Milliseconds 50 }
-          $found = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_2E8A&PID_5EC2' -or $_.FriendlyName -like '*Secpar Camera*' }
-          $found | Format-Table Status, Class, FriendlyName, InstanceId -AutoSize | Out-String -Width 250
-          if (!($found | Where-Object { ($_.Class -eq 'Camera' -or $_.Class -eq 'Image') -and $_.Status -eq 'OK' })) { throw 'Windows did not bind its USB video driver to the Secpar Camera' }
-          'Windows lists the Secpar Camera with its own USB video driver'
-          # Where ffmpeg is on the runner, read one picture back through DirectShow too (the camera
-          # repeats the last picture it was given).
-          if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
-            $name = ($found | Where-Object { $_.Class -eq 'Camera' -or $_.Class -eq 'Image' } | Select-Object -First 1).FriendlyName
-            ffmpeg -hide_banner -loglevel warning -f dshow -i "video=$name" -frames:v 1 -y cam.png
-            if (Test-Path cam.png) { 'DirectShow read a picture from the Secpar Camera' } else { 'ffmpeg could not read a picture (not a failure)' }
-          }
-      - name: Screenshot the Setup pages
-        if: always()
-        shell: pwsh
-        run: |
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          New-Item -ItemType Directory -Force shots | Out-Null
-          foreach ($page in 'install','update','installing','done','failed','uninstall','uninstall-removing','uninstall-done') {
-            $env:SECPAR_SETUP_PAGE = $page
-            $p = Start-Process out/Secpar-Windows-x64-setup.exe -PassThru
-            Start-Sleep 3
-            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $w = 640; $h = 480
-            $x = [int](($b.Width - $w) / 2); $y = [int](($b.Height - $h) / 2)
-            $bmp = New-Object System.Drawing.Bitmap $w, $h
-            $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $g.CopyFromScreen($x, $y, 0, 0, $bmp.Size)
-            $bmp.Save((Join-Path (Resolve-Path shots) "setup-$page.png"))
-            $g.Dispose(); $bmp.Dispose()
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-          }
-          # In the log too, for reviewers who can't download artifacts.
-          foreach ($shot in Get-ChildItem shots/*.png) {
-            "SHOT-BEGIN $($shot.Name)"
-            [Convert]::ToBase64String([IO.File]::ReadAllBytes($shot.FullName))
-            "SHOT-END"
-          }
-          Remove-Item Env:SECPAR_SETUP_PAGE
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: Secpar-Setup-screens
-          path: shots/
-          if-no-files-found: ignore
