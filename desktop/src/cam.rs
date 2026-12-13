@@ -3,7 +3,7 @@
 //! GStreamer's V4L2 source on Linux), cropped to 16:9, scaled to 1280x720 and sent as JPEG, up to
 //! 30 a second. The host's virtual camera takes MJPEG as it is, so it never re-encodes.
 #[cfg(not(target_os = "linux"))]
-use sdl3_sys::{camera::*, init::*, pixels::*, rect::SDL_Rect, surface::*};
+use sdl3_sys::{camera::*, init::*, pixels::*, surface::*};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -142,14 +142,20 @@ fn run(feed: &mpsc::Sender<(u32, Vec<u8>)>, stop: &AtomicBool) -> Result<(), Str
             Camera(opened)
         }
     };
-    // The picture sent: always 1280x720 RGB, whatever the camera gives.
-    let out = Surface(unsafe { SDL_CreateSurface(WIDTH as i32, HEIGHT as i32, SDL_PIXELFORMAT_RGB24) });
-    if out.0.is_null() {
-        return Err("Out of memory for the camera picture".into());
+    {
+        // What the camera gives, so a log shows how far the camera got.
+        let mut spec: SDL_CameraSpec = unsafe { std::mem::zeroed() };
+        let name = unsafe { SDL_GetCameraName(SDL_GetCameraID(camera.0)) };
+        let name = if name.is_null() { "camera".into() } else { unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned() };
+        let text = if unsafe { SDL_GetCameraFormat(camera.0, &mut spec) } {
+            format!("opened {name}: {}x{} format 0x{:08x} at {}/{} fps", spec.width, spec.height, spec.format.0 as u32, spec.framerate_numerator, spec.framerate_denominator.max(1))
+        } else {
+            format!("opened {name}")
+        };
+        secpar_client::connlog::note("cam", "client", &text, 0);
     }
     let started = Instant::now();
     let (mut number, mut last) = (0u32, None::<Instant>);
-    let mut rgb = vec![0u8; (WIDTH * HEIGHT * 3) as usize];
     while !stop.load(Ordering::Relaxed) {
         match unsafe { SDL_GetCameraPermissionState(camera.0) } {
             SDL_CAMERA_PERMISSION_STATE_DENIED => {
@@ -169,29 +175,15 @@ fn run(feed: &mpsc::Sender<(u32, Vec<u8>)>, stop: &AtomicBool) -> Result<(), Str
             continue;
         }
         let due = last.is_none_or(|t| t.elapsed() >= MIN_GAP);
-        if due {
-            // SAFETY: the frame stays valid until it is released below.
-            let (x, y, w, h) = unsafe { crop((*frame).w, (*frame).h) };
-            let src = SDL_Rect { x, y, w, h };
-            let blitted = unsafe { SDL_BlitSurfaceScaled(frame, &src, out.0, std::ptr::null(), SDL_SCALEMODE_LINEAR) };
-            if blitted {
-                // SAFETY: `out` is ours; rows are `pitch` apart, 3 bytes a pixel.
-                unsafe {
-                    let pitch = (*out.0).pitch as usize;
-                    let pixels = (*out.0).pixels as *const u8;
-                    for row in 0..HEIGHT as usize {
-                        let line = std::slice::from_raw_parts(pixels.add(row * pitch), WIDTH as usize * 3);
-                        rgb[row * WIDTH as usize * 3..(row + 1) * WIDTH as usize * 3].copy_from_slice(line);
-                    }
-                }
-            }
-        }
+        // SAFETY: the frame stays valid until it is released just after.
+        let rgb = if due { unsafe { picture(frame) } } else { None };
         unsafe { SDL_ReleaseCameraFrame(camera.0, frame) };
-        if !due {
-            continue;
+        let Some(rgb) = rgb else { continue };
+        if last.is_none() {
+            secpar_client::connlog::note("cam", "client", "first picture", 0);
         }
         last = Some(Instant::now());
-        let packet = encode(started.elapsed().as_micros() as u64, &rgb)?;
+        let packet = encode(started.elapsed().as_micros() as u64, rgb.as_raw())?;
         match feed.try_send((number, packet)) {
             Ok(()) => number = number.wrapping_add(1),
             // The network is behind: this frame is skipped, the next one goes.
@@ -200,6 +192,43 @@ fn run(feed: &mpsc::Sender<(u32, Vec<u8>)>, stop: &AtomicBool) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+/// One camera frame as the 1280x720 RGB picture that is sent, whatever the camera gives: NV12,
+/// YUY2 or MJPG are first turned into plain RGB by SDL, then cropped and scaled here. SDL's own
+/// blitters must never see a camera frame: they take YUV only partly, and an NV12 frame that is
+/// already 1280x720 divides by zero inside SDL (the client closed the moment the camera came on).
+#[cfg(not(target_os = "linux"))]
+unsafe fn picture(frame: *mut SDL_Surface) -> Option<image::RgbImage> {
+    let rgb = Surface(SDL_ConvertSurface(frame, SDL_PIXELFORMAT_RGB24));
+    if rgb.0.is_null() {
+        return None;
+    }
+    let (w, h, pitch) = ((*rgb.0).w, (*rgb.0).h, (*rgb.0).pitch as usize);
+    if w < 1 || h < 1 || (*rgb.0).pixels.is_null() {
+        return None;
+    }
+    let data = std::slice::from_raw_parts((*rgb.0).pixels as *const u8, pitch * h as usize);
+    fit(w, h, pitch, data)
+}
+
+/// The middle 16:9 of a `w` x `h` RGB picture whose rows are `stride` bytes apart, as 1280x720.
+fn fit(w: i32, h: i32, stride: usize, data: &[u8]) -> Option<image::RgbImage> {
+    let (x, y, cw, ch) = crop(w, h);
+    if cw < 1 || ch < 1 {
+        return None;
+    }
+    let mut picture = image::RgbImage::new(cw as u32, ch as u32);
+    for row in 0..ch as usize {
+        let start = (y as usize + row) * stride + x as usize * 3;
+        let line = data.get(start..start + cw as usize * 3)?;
+        picture.as_mut()[row * cw as usize * 3..(row + 1) * cw as usize * 3].copy_from_slice(line);
+    }
+    Some(if (cw as u32, ch as u32) == (WIDTH, HEIGHT) {
+        picture
+    } else {
+        image::imageops::resize(&picture, WIDTH, HEIGHT, image::imageops::FilterType::Triangle)
+    })
 }
 
 /// JPEG of one 1280x720 RGB picture, after the 8-byte `captureUs`.
@@ -274,19 +303,9 @@ fn run_from(source: &str, feed: &mpsc::Sender<(u32, Vec<u8>)>, stop: &AtomicBool
         let Ok(info) = gstreamer_video::VideoInfo::from_caps(caps) else { continue };
         let Ok(map) = buffer.map_readable() else { continue };
         let (w, h, stride) = (info.width() as i32, info.height() as i32, info.stride()[0] as usize);
-        let (x, y, cw, ch) = crop(w, h);
-        let mut picture = image::RgbImage::new(cw as u32, ch as u32);
-        for row in 0..ch as usize {
-            let start = (y as usize + row) * stride + x as usize * 3;
-            let Some(line) = map.get(start..start + cw as usize * 3) else { break };
-            picture.as_mut()[row * cw as usize * 3..(row + 1) * cw as usize * 3].copy_from_slice(line);
-        }
+        let picture = fit(w, h, stride, &map);
         drop(map);
-        let picture = if (cw as u32, ch as u32) == (WIDTH, HEIGHT) {
-            picture
-        } else {
-            image::imageops::resize(&picture, WIDTH, HEIGHT, image::imageops::FilterType::Triangle)
-        };
+        let Some(picture) = picture else { continue };
         last = Some(Instant::now());
         let packet = encode(started.elapsed().as_micros() as u64, picture.as_raw())?;
         match feed.try_send((number, packet)) {
@@ -312,6 +331,42 @@ mod tests {
         assert!(!driver.is_null());
         let name = unsafe { std::ffi::CStr::from_ptr(driver) }.to_string_lossy().into_owned();
         assert_ne!(name, "dummy", "only SDL's dummy camera driver was built");
+    }
+
+    /// Every frame shape a camera gives turns into a 1280x720 picture without touching SDL's
+    /// blitters: an NV12 frame of exactly 1280x720 once divided by zero inside SDL and closed the app.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn camera_frames_of_any_format_become_1280x720() {
+        use sdl3_sys::{pixels::*, surface::*};
+        let jpeg = {
+            let mut out = Vec::new();
+            let grey = vec![128u8; 1280 * 720 * 3];
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 70)
+                .encode(&grey, 1280, 720, image::ExtendedColorType::Rgb8)
+                .unwrap();
+            out
+        };
+        for format in [SDL_PIXELFORMAT_NV12, SDL_PIXELFORMAT_YUY2, SDL_PIXELFORMAT_MJPG] {
+            for (w, h) in [(1280, 720), (640, 480), (1920, 1080)] {
+                let mut jpeg = jpeg.clone();
+                let frame = unsafe {
+                    if format == SDL_PIXELFORMAT_MJPG {
+                        if (w, h) != (1280, 720) {
+                            continue;
+                        }
+                        SDL_CreateSurfaceFrom(w, h, format, jpeg.as_mut_ptr().cast(), jpeg.len() as i32)
+                    } else {
+                        SDL_CreateSurface(w, h, format)
+                    }
+                };
+                assert!(!frame.is_null(), "{} {w}x{h}", format.0);
+                let picture = unsafe { super::picture(frame) };
+                unsafe { SDL_DestroySurface(frame) };
+                let picture = picture.unwrap_or_else(|| panic!("{} {w}x{h} gave no picture", format.0));
+                assert_eq!(picture.dimensions(), (super::WIDTH, super::HEIGHT));
+            }
+        }
     }
 
     /// A 4:3 picture goes out as 16:9 JPEGs of 1280x720, numbered from 0.

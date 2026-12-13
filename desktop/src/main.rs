@@ -47,6 +47,8 @@ fn main() -> eframe::Result {
     #[cfg(windows)]
     {
         let _ = pc_remote_host::win::sys::register_send_verb();
+        // Crash reports for this app (not the hosting service or server above).
+        secpar_desktop::crash::install();
     }
     #[cfg(windows)]
     if std::env::args().any(|arg| arg == "--hidden") {
@@ -63,6 +65,8 @@ fn main() -> eframe::Result {
     if !secpar_desktop::instance_linux::acquire() {
         return Ok(());
     }
+    #[cfg(not(windows))]
+    secpar_desktop::crash::install();
     // Connection timing log, so a slow connection can be read off a file.
     secpar_client::connlog::init_default();
     secpar_desktop::run()
