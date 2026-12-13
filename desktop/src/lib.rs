@@ -599,6 +599,8 @@ impl App {
             app.dimensions=[1280,720];app.stream_fps=60;app.status="Direct".into();
             app.client.active_decoder=Some("H.264 · software".into());app.stream_stats=Some((Some(6),18.4,60.));app.rtt_history=[6,7,6,8,7,6,31,7,8,7,6,7,8,7,6,6].map(Some).into_iter().collect();
             app.displays=vec![("1".into(),"Display 1".into()),("2".into(),"Display 2".into())];app.display="1".into();
+            // A host that offers microphones and cameras, so the bar shows those buttons.
+            app.host_caps=vec!["mic".into(),"cam".into()];
             app.computer=Some(secpar_client::control::Computer{id:"review".into(),name:"Studio PC".into(),hosts:vec![],port:0,fingerprint:[0;32],token:String::new(),relay:None});
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("logs")) {*app.strip_logs.lock().unwrap()=(false,Some(("Logs sent".into(),std::time::Instant::now())));}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("bars")) {

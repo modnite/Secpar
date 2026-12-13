@@ -26,9 +26,11 @@ After this we go back to boring numbers: 4.2.1 and up. Enjoy it while it lasts.
 
 ## What's actually new in r69
 
+*Updated December 12: r69 kept growing after launch, so this post did too. Mic on Windows hosts, camera passthrough, two-step sign-in, the native cursor, the one-row stream bar and a smaller installer all landed in r69 respins. If you grabbed r69 early, download it again.*
+
 **A new look.** Desktop and Android got a fresh coat that matches across platforms. Jump back into the computer you used last, Friends has its own page again with permissions right there, and settings run down the side when the window is wide. The logo and icon stay exactly as they are, because those are already perfect.
 
-**Android on a big screen.** Plug a Samsung phone into a monitor for DeX, or open Secpar in an Android desktop window, and it now looks like the desktop app instead of a stretched phone: tabs along the top, your computers in a list next to the one you picked, Settings down the side. The mouse gets hover, right-click menus and Ctrl-click to pick files, and Ctrl+1, 2 and 3 switch tabs. (Yes, this is why r69 got re-released. Again.)
+**Android on a big screen.** Plug a Samsung phone into a monitor for DeX, or open Secpar in an Android desktop window, and it now looks like the desktop app instead of a stretched phone: tabs along the top, your computers in a list next to the one you picked, Settings down the side. The mouse gets hover, right-click menus and Ctrl-click to pick files, and Ctrl+1, 2 and 3 switch tabs. (Yes, this is why r69 got re-released. Then I kept adding stuff and it got re-released a few more times. Still r69. That's the rule.)
 
 **Files got serious.** Pick a bunch of files and download them in one go, sort by column, filter, and click through the path. Transfers show speed and time left. On your own computers you can now make folders, rename, move and delete. Delete asks first, and friends can't touch your files. You can also turn this off on the host with the new Change files switch.
 
@@ -41,11 +43,29 @@ Android got all of this too.
 
 **The host fights for its CPU.** It turns out a busy PC (big builds, or a couple of Android emulators chewing through the processor) was starving the stream. The host now runs its video, network and loss-recovery work at high priority, so the stream comes first.
 
-**Your mic, on the other computer.** Connecting to a Linux host? Turn on Microphone in the stream menu and apps on that computer see a "Secpar Microphone" with your voice. The host owner switches it on under Hosting first, and friends only get it if you let them.
+**Your mic and your camera, on the other computer.** Hit the mic button in the stream bar and apps on the host see a "Secpar Microphone" with your voice. That works on Windows and Linux hosts, from desktop and Android. The camera button does the same with your webcam or phone camera, and apps see a "Secpar Camera". The host owner switches each one on under Host first (Microphones from devices, Cameras from devices). Friends only get the mic if you let them, and the camera only goes to your own computers. On a Linux host, load v4l2loopback once for the camera.
+
+**Your account got locks.** Turn on two-step sign-in in Settings > General and every sign-in asks for a code from an authenticator app after your password, so a leaked password alone gets nobody into your computers. You get backup codes in case your phone takes a swim. There's also Sign out everywhere, and an email whenever a new device signs in to your account.
+
+**The cursor is your cursor now.** The host's pointer shows up as your device's own cursor, so it moves with zero lag and has the right shape: text beam, hand, resize arrows, all of it. Pick Host's or This device's look under Client > Mouse > Cursor look.
+
+**One slim stream bar.** The stream menu and the stats bar merged into one row. Click the Secpar logo in the corner and it unfolds: name, ping bars, the numbers, Resolution, Display and Decoder dropdowns, then buttons for mute, mic, camera, stream details, full colour, send logs, fullscreen and Disconnect. It stays one row no matter what, and on a small window the numbers step aside so the buttons always fit. It's a little see-through, so you can still see what's behind it.
+
+**Mouse drags stick.** Holding a button and dragging used to let go partway through sometimes. Now a drag stays held until you let go, on every client.
+
+**Two people on one PC.** I use my phone and my Mac on the same host at the same time a lot. The host now splits the upload between everyone connected and spaces out each viewer's frames, so one stream doesn't trip up the other.
+
+**A smoother Windows picture.** No more doubled frames, and the quality doesn't pulse up and down anymore.
+
+**Smaller downloads.** The Windows installer went from about 16 MB to about 10 MB, and Setup installs Secpar itself now. Every other download got a bit smaller too, thanks to trimmed fonts.
+
+**The Mac is a real client.** It decodes video in hardware now and shows every frame the moment it arrives, so it's way smoother. Controllers work, and system shortcuts go to the host once you allow Secpar under Accessibility.
 
 **Host restarts don't kick you out.** When the computer you're connected to restarts Secpar (say, for an update), your client waits, reconnects by itself and carries on. No more clicking Retry.
 
-**Stream stats is one click.** Turn on Stream stats in the stream menu and the stats bar shows everything right away. You can send logs from there mid-stream too, which is great for people like me who send logs every five minutes.
+**Relay hiccups don't end the stream.** If the connection to the host drops for a moment, the stream waits up to 20 seconds for it to come back instead of giving up.
+
+**Send logs is one click.** It's a button right in the stream bar, which is great for people like me who send logs every five minutes. A little "Logs sent" line tells you it worked.
 
 ## Thanks
 
