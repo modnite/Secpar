@@ -517,6 +517,7 @@ impl Backend {
             last_start: None,
             mic,
             cam,
+            devices: Default::default(),
             device: device.to_string(),
         })
     }
@@ -585,6 +586,9 @@ struct OwnerSession {
     mic: stream::SharedMic,
     /// The client's camera on this computer, while it sends one.
     cam: stream::SharedCam,
+    /// Per kind (`[mic, cam]`): (the device last asked for it, one is being made). A `dev.start`
+    /// while one is made waits for it; a `dev.stop` meanwhile removes it as soon as it exists.
+    devices: Arc<Mutex<[(bool, bool); 2]>>,
     /// The paired device's name (`guest:<id>` for a friend), for the microphone's name.
     device: String,
 }
@@ -969,23 +973,41 @@ impl OwnerSession {
         if self.gate.as_ref().is_some_and(|g| !g.has("mic")) {
             return stop("not_allowed", "The owner has not allowed your microphone on this computer.");
         }
-        if self.mic.lock().unwrap().is_some() {
-            return Some(ServerMsg::DevReady { kind: kind.into() });
-        }
-        if !crate::mic::available() {
-            return stop("no_device", crate::mic::missing());
+        let available = crate::mic::available();
+        {
+            let mut devices = self.devices.lock().unwrap();
+            if self.mic.lock().unwrap().is_some() {
+                devices[0].0 = true;
+                return Some(ServerMsg::DevReady { kind: kind.into() });
+            }
+            if !available {
+                return stop("no_device", crate::mic::missing());
+            }
+            devices[0].0 = true;
+            if std::mem::replace(&mut devices[0].1, true) {
+                return None; // the one under way answers
+            }
         }
         let name = match &self.gate {
             Some(gate) => gate.handle(),
             None => self.device.clone(),
         };
-        let (slot, out) = (self.mic.clone(), self.out.clone());
+        let (slot, out, devices) = (self.mic.clone(), self.out.clone(), self.devices.clone());
         std::thread::spawn(move || match crate::mic::Mic::start(&name) {
             Ok(mic) => {
+                let mut d = devices.lock().unwrap();
+                d[0].1 = false;
+                if !d[0].0 {
+                    drop(d);
+                    drop(mic); // turned off while it was being made
+                    return;
+                }
                 *slot.lock().unwrap() = Some(mic);
+                drop(d);
                 out.send(ServerMsg::DevReady { kind: "mic".into() });
             }
             Err(error) => {
+                devices.lock().unwrap()[0] = (false, false);
                 eprintln!("secpar: mic: {error}");
                 out.send(ServerMsg::DevStop { kind: "mic".into(), code: "no_device".into(), msg: error });
             }
@@ -1001,19 +1023,37 @@ impl OwnerSession {
         if !self.store.lock().unwrap().config().allow_cam {
             return stop("off_on_host", "Cameras from devices are off in this computer's Hosting settings.");
         }
-        if self.cam.lock().unwrap().is_some() {
-            return Some(ServerMsg::DevReady { kind: "cam".into() });
+        let available = crate::cam::available();
+        {
+            let mut devices = self.devices.lock().unwrap();
+            if self.cam.lock().unwrap().is_some() {
+                devices[1].0 = true;
+                return Some(ServerMsg::DevReady { kind: "cam".into() });
+            }
+            if !available {
+                return stop("no_device", crate::cam::missing());
+            }
+            devices[1].0 = true;
+            if std::mem::replace(&mut devices[1].1, true) {
+                return None; // the one under way answers
+            }
         }
-        if !crate::cam::available() {
-            return stop("no_device", crate::cam::missing());
-        }
-        let (slot, out) = (self.cam.clone(), self.out.clone());
+        let (slot, out, devices) = (self.cam.clone(), self.out.clone(), self.devices.clone());
         std::thread::spawn(move || match crate::cam::Cam::start() {
             Ok(cam) => {
+                let mut d = devices.lock().unwrap();
+                d[1].1 = false;
+                if !d[1].0 {
+                    drop(d);
+                    drop(cam); // turned off while it was being made
+                    return;
+                }
                 *slot.lock().unwrap() = Some(cam);
+                drop(d);
                 out.send(ServerMsg::DevReady { kind: "cam".into() });
             }
             Err(error) => {
+                devices.lock().unwrap()[1] = (false, false);
                 eprintln!("secpar: cam: {error}");
                 out.send(ServerMsg::DevStop { kind: "cam".into(), code: "no_device".into(), msg: error });
             }
@@ -1022,12 +1062,14 @@ impl OwnerSession {
     }
     /// Stops writing the camera, off the control connection's thread.
     fn cam_stop(&self) {
+        self.devices.lock().unwrap()[1].0 = false;
         if let Some(cam) = self.cam.lock().unwrap().take() {
             std::thread::spawn(move || drop(cam));
         }
     }
     /// Removes the microphone, off the control connection's thread.
     fn mic_stop(&self) {
+        self.devices.lock().unwrap()[0].0 = false;
         if let Some(mic) = self.mic.lock().unwrap().take() {
             std::thread::spawn(move || drop(mic));
         }

@@ -1,7 +1,8 @@
 //! This device's camera, sent to the host while the stream runs (docs/stream-protocol.md, Camera):
-//! the first camera SDL finds (Media Foundation on Windows, AVFoundation on macOS, V4L2 or
-//! PipeWire on Linux), cropped to 16:9, scaled to 1280x720 and sent as JPEG, up to 30 a second.
-//! The host's virtual camera takes MJPEG as it is, so it never re-encodes.
+//! the first camera found (through SDL: Media Foundation on Windows, AVFoundation on macOS; through
+//! GStreamer's V4L2 source on Linux), cropped to 16:9, scaled to 1280x720 and sent as JPEG, up to
+//! 30 a second. The host's virtual camera takes MJPEG as it is, so it never re-encodes.
+#[cfg(not(target_os = "linux"))]
 use sdl3_sys::{camera::*, init::*, pixels::*, rect::SDL_Rect, surface::*};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,7 +69,9 @@ pub(crate) fn crop(w: i32, h: i32) -> (i32, i32, i32, i32) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 struct Sdl;
+#[cfg(not(target_os = "linux"))]
 impl Sdl {
     fn init() -> Result<Sdl, String> {
         // SAFETY: SDL counts subsystem users, so the gamepad thread's own use is unaffected.
@@ -79,26 +82,32 @@ impl Sdl {
         }
     }
 }
+#[cfg(not(target_os = "linux"))]
 impl Drop for Sdl {
     fn drop(&mut self) {
         unsafe { SDL_QuitSubSystem(SDL_INIT_CAMERA) };
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 struct Camera(*mut SDL_Camera);
+#[cfg(not(target_os = "linux"))]
 impl Drop for Camera {
     fn drop(&mut self) {
         unsafe { SDL_CloseCamera(self.0) };
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 struct Surface(*mut SDL_Surface);
+#[cfg(not(target_os = "linux"))]
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe { SDL_DestroySurface(self.0) };
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn run(feed: &mpsc::Sender<(u32, Vec<u8>)>, stop: &AtomicBool) -> Result<(), String> {
     let _sdl = Sdl::init()?;
     // SAFETY: every pointer SDL hands out is checked and released by its guard.
@@ -182,11 +191,7 @@ fn run(feed: &mpsc::Sender<(u32, Vec<u8>)>, stop: &AtomicBool) -> Result<(), Str
             continue;
         }
         last = Some(Instant::now());
-        let capture_us = started.elapsed().as_micros() as u64;
-        let mut packet = capture_us.to_be_bytes().to_vec();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut packet, QUALITY)
-            .encode(&rgb, WIDTH, HEIGHT, image::ExtendedColorType::Rgb8)
-            .map_err(|_| "The camera picture could not be encoded".to_string())?;
+        let packet = encode(started.elapsed().as_micros() as u64, &rgb)?;
         match feed.try_send((number, packet)) {
             Ok(()) => number = number.wrapping_add(1),
             // The network is behind: this frame is skipped, the next one goes.
@@ -197,9 +202,141 @@ fn run(feed: &mpsc::Sender<(u32, Vec<u8>)>, stop: &AtomicBool) -> Result<(), Str
     Ok(())
 }
 
+/// JPEG of one 1280x720 RGB picture, after the 8-byte `captureUs`.
+fn encode(capture_us: u64, rgb: &[u8]) -> Result<Vec<u8>, String> {
+    let mut packet = capture_us.to_be_bytes().to_vec();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut packet, QUALITY)
+        .encode(rgb, WIDTH, HEIGHT, image::ExtendedColorType::Rgb8)
+        .map_err(|_| "The camera picture could not be encoded".to_string())?;
+    Ok(packet)
+}
+
+/// Linux: the first V4L2 camera through GStreamer (already the Linux client's media stack), decoded
+/// to RGB at up to 1280x720, then cropped to 16:9 and scaled here.
+#[cfg(target_os = "linux")]
+fn run(feed: &mpsc::Sender<(u32, Vec<u8>)>, stop: &AtomicBool) -> Result<(), String> {
+    use gstreamer::prelude::*;
+    gstreamer::init().map_err(|_| "The camera system could not start".to_string())?;
+    let has_camera = std::fs::read_dir("/sys/class/video4linux").map(|d| d.count() > 0).unwrap_or(false);
+    if !has_camera {
+        return Err("No camera found on this device".into());
+    }
+    run_from("v4l2src", feed, stop)
+}
+
+/// [run] from any GStreamer source description (tests use a test picture).
+#[cfg(target_os = "linux")]
+fn run_from(source: &str, feed: &mpsc::Sender<(u32, Vec<u8>)>, stop: &AtomicBool) -> Result<(), String> {
+    use gstreamer::prelude::*;
+    let pipeline = gstreamer::parse::launch(&format!(
+        "{source} ! decodebin ! videoconvert ! videoscale ! videorate drop-only=true \
+         ! video/x-raw,format=RGB,width=[1,1280],height=[1,720],pixel-aspect-ratio=1/1,framerate=[1/1,30/1] \
+         ! appsink name=sink max-buffers=1 drop=true sync=false"
+    ))
+    .map_err(|_| "The camera system could not start (GStreamer's V4L2 or video plugins are missing)".to_string())?
+    .downcast::<gstreamer::Pipeline>()
+    .map_err(|_| "The camera system could not start".to_string())?;
+    let sink = pipeline
+        .by_name("sink")
+        .and_then(|e| e.downcast::<gstreamer_app::AppSink>().ok())
+        .ok_or("The camera system could not start")?;
+    struct Running(gstreamer::Pipeline);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.set_state(gstreamer::State::Null);
+        }
+    }
+    let running = Running(pipeline);
+    running.0.set_state(gstreamer::State::Playing).map_err(|_| "The camera could not be opened".to_string())?;
+    let started = Instant::now();
+    let (mut number, mut last) = (0u32, None::<Instant>);
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(message) = running.0.bus().and_then(|b| b.pop_filtered(&[gstreamer::MessageType::Error])) {
+            if let gstreamer::MessageView::Error(e) = message.view() {
+                let text = e.error().to_string();
+                return Err(if text.to_lowercase().contains("permission") {
+                    "This app may not use the camera. Check the camera's permissions.".into()
+                } else {
+                    format!("The camera stopped ({text})")
+                });
+            }
+        }
+        let Some(sample) = sink.try_pull_sample(gstreamer::ClockTime::from_mseconds(100)) else {
+            if sink.is_eos() {
+                return Err("The camera stopped".into());
+            }
+            continue;
+        };
+        if last.is_some_and(|t| t.elapsed() < MIN_GAP) {
+            continue;
+        }
+        let (Some(buffer), Some(caps)) = (sample.buffer(), sample.caps()) else { continue };
+        let Ok(info) = gstreamer_video::VideoInfo::from_caps(caps) else { continue };
+        let Ok(map) = buffer.map_readable() else { continue };
+        let (w, h, stride) = (info.width() as i32, info.height() as i32, info.stride()[0] as usize);
+        let (x, y, cw, ch) = crop(w, h);
+        let mut picture = image::RgbImage::new(cw as u32, ch as u32);
+        for row in 0..ch as usize {
+            let start = (y as usize + row) * stride + x as usize * 3;
+            let Some(line) = map.get(start..start + cw as usize * 3) else { break };
+            picture.as_mut()[row * cw as usize * 3..(row + 1) * cw as usize * 3].copy_from_slice(line);
+        }
+        drop(map);
+        let picture = if (cw as u32, ch as u32) == (WIDTH, HEIGHT) {
+            picture
+        } else {
+            image::imageops::resize(&picture, WIDTH, HEIGHT, image::imageops::FilterType::Triangle)
+        };
+        last = Some(Instant::now());
+        let packet = encode(started.elapsed().as_micros() as u64, picture.as_raw())?;
+        match feed.try_send((number, packet)) {
+            Ok(()) => number = number.wrapping_add(1),
+            Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::crop;
+
+    /// SDL leaves its camera out of the build when video is off; then nothing can be sent.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn the_camera_system_is_built_in_and_starts() {
+        let sdl = super::Sdl::init();
+        assert!(sdl.is_ok(), "SDL was built without its camera: keep SDL's video subsystem on in Cargo.toml");
+        let driver = unsafe { sdl3_sys::camera::SDL_GetCurrentCameraDriver() };
+        assert!(!driver.is_null());
+        let name = unsafe { std::ffi::CStr::from_ptr(driver) }.to_string_lossy().into_owned();
+        assert_ne!(name, "dummy", "only SDL's dummy camera driver was built");
+    }
+
+    /// A 4:3 picture goes out as 16:9 JPEGs of 1280x720, numbered from 0.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_four_by_three_camera_is_sent_as_1280x720_jpeg() {
+        gstreamer::init().unwrap();
+        if gstreamer::ElementFactory::find("videotestsrc").is_none() {
+            eprintln!("GStreamer's base plugins are not installed: skipped");
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| super::run_from("videotestsrc is-live=true num-buffers=60 ! video/x-raw,width=640,height=480,framerate=30/1", &tx, &stop));
+            let first = rx.blocking_recv().expect("a frame");
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            worker.join().unwrap().unwrap();
+            assert_eq!(first.0, 0);
+            let jpeg = &first.1[8..];
+            assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+            let picture = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).unwrap();
+            assert_eq!((picture.width(), picture.height()), (super::WIDTH, super::HEIGHT));
+        });
+    }
 
     #[test]
     fn crops_to_the_middle_sixteen_by_nine() {
