@@ -1,5 +1,5 @@
 name: Windows release installer
-# Builds Secpar-Windows-x64-setup.exe on the project's own runners with the same script used for
+# Builds Secpar-Windows-x64-setup.exe and the portable zip on the project's own runners with the same script used for
 # releases (scripts/build-windows-release.ps1), so the published installer comes from a CI build
 # of this repository. Only the macOS client builds on GitHub-hosted runners.
 #
@@ -123,10 +123,17 @@ jobs:
           $installer = ./scripts/build-windows-release.ps1 -EncoderDepsCacheRoot D:\Secpar-CI\release\encoder -ViiperDir D:\Secpar-CI\release\viiper | Select-Object -Last 1
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item -LiteralPath $installer -Destination out/Secpar-Windows-x64-setup.exe
+          # The portable zip is written beside the installer.
+          Copy-Item -LiteralPath (Join-Path (Split-Path $installer -Parent) 'Secpar-Windows-x64-portable.zip') -Destination out/Secpar-Windows-x64-portable.zip
           Get-AuthenticodeSignature out/Secpar-Windows-x64-setup.exe | Format-List Status, SignerCertificate
           (Get-FileHash out/Secpar-Windows-x64-setup.exe -Algorithm SHA256).Hash
       - uses: actions/upload-artifact@v4
         with:
           name: Secpar-Windows-x64-setup
           path: out/Secpar-Windows-x64-setup.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Secpar-Windows-x64-portable
+          path: out/Secpar-Windows-x64-portable.zip
           if-no-files-found: error

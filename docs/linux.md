@@ -9,6 +9,8 @@ chmod +x Secpar-Linux-x64.AppImage
 ./Secpar-Linux-x64.AppImage --install
 ```
 
+Without FUSE, or to keep Secpar in one folder, use Secpar-Linux-x64-portable.tar.gz instead: unpack it anywhere and run `./secpar` inside the `Secpar` folder. It is the same app; the `secpar-portable` file in the folder tells it to update by unpacking the next portable archive over that folder.
+
 The installer uses your user data directory and does not need administrator access. It installs the transparent triangle icon. Updates are checked in Secpar; the verified download is installed when you click Install update, then Secpar restarts. The installer waits for the old process before replacing the application.
 
 In Hosting, pair the connecting device. On the first stream, KDE asks you to choose a monitor and allow keyboard/pointer control. PipeWire and xdg-desktop-portal-kde must be running. Bundled GStreamer libraries provide hardware encoder candidates and an H264 software fallback; GPU drivers come from your distribution. System audio requires pipewire-pulse and pactl (libpulse on CachyOS). No microphone fallback is used. Your firewall must allow TCP 48999 and the negotiated UDP media port on your trusted LAN.

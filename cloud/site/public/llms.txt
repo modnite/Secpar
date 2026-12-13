@@ -13,7 +13,7 @@
 
 ## Pages
 
-- [Downloads](https://secpar.win/#downloads): installers for Windows, macOS, Linux and Android
+- [Downloads](https://secpar.win/#downloads): installers for Windows, macOS, Linux and Android, plus portable copies for Windows and Linux; the button picks the right one for your system
 - [Help](https://secpar.win/help/): connecting, friends, the stream bar, files, microphone and camera, Linux hosting, the Mac, account security and fixes for common problems
 - [Blog](https://secpar.win/blog/): release notes and news
 - [Source code](https://github.com/modnite/Secpar)
