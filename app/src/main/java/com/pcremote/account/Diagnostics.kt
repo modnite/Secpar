@@ -26,8 +26,13 @@ object Diagnostics {
     /** A short result for the settings row. */
     suspend fun send(ctx: Context): String = withContext(Dispatchers.IO) {
         val token = AccountRuntime.get(ctx).controller.liveToken() ?: return@withContext "Sign in to Secpar to send logs"
+        val crash = CrashReports.pending(ctx)
         val log = runCatching {
-            val process = ProcessBuilder("logcat", "-d", "-v", "time", "--pid", android.os.Process.myPid().toString()).redirectErrorStream(true).start()
+            // After a crash the last run's lines matter too: an app can read all of its own lines,
+            // so the process filter is left off then.
+            val args = if (crash != null) listOf("logcat", "-d", "-v", "time")
+            else listOf("logcat", "-d", "-v", "time", "--pid", android.os.Process.myPid().toString())
+            val process = ProcessBuilder(args).redirectErrorStream(true).start()
             // Compose's frame-rate hints and the input pipeline's per-event lines filled most of the
             // log (2,864 + 936 lines in 2.5 minutes), so the cap kept only minutes of the stream.
             process.inputStream.bufferedReader().useLines { lines ->
@@ -38,7 +43,10 @@ object Diagnostics {
             put("device", "${Build.MANUFACTURER} ${Build.MODEL}".trim().take(80))
             put("platform", "android")
             put("version", com.pcremote.BuildConfig.VERSION_NAME.take(40))
-            putJsonObject("files") { put("android.log", log) }
+            putJsonObject("files") {
+                put("android.log", log)
+                if (crash != null) put("crash.log", crash.takeLast(400_000))
+            }
         }.toString()
         val client = OkHttpClient.Builder().followRedirects(false).connectTimeout(10, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
@@ -48,7 +56,7 @@ object Diagnostics {
         runCatching { client.newCall(request).execute().use { it.code } }.fold(
             onSuccess = { code ->
                 when (code) {
-                    201 -> "Logs sent."
+                    201 -> { if (crash != null) CrashReports.sent(ctx); "Logs sent." }
                     401 -> "Sign in to Secpar again to send logs"
                     429 -> "Logs were sent a moment ago; try again in a minute"
                     else -> "The account service refused the logs ($code)"

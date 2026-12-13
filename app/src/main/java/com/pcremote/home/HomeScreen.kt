@@ -106,6 +106,7 @@ fun HomeScreen(
     updateAvailable: Boolean = false, initialTab: HomeTab = HomeTab.COMPUTERS,
     friends: @Composable () -> Unit = {}, settings: @Composable () -> Unit = {},
     pings: Map<String, List<Int>> = emptyMap(),
+    notice: String? = null, dismissNotice: () -> Unit = {},
 ) {
     val c = LocalMidnight.current
     var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
@@ -126,6 +127,7 @@ fun HomeScreen(
         Header(updateAvailable, a.updates, account, acts, tabs = if (wide) ({ HeaderTabs(tab) { tab = it } }) else null)
         BrandLine()
         if (tab != HomeTab.SETTINGS) account.error?.let { ErrorBar(it, acts.dismissError) }
+        notice?.let { NoticeBar(it, dismissNotice) }
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter) {
             Box(Modifier.widthIn(max = if (wide) 1280.dp else 760.dp).fillMaxSize()) {
                 CompositionLocalProvider(LocalWide provides wide) {
@@ -235,6 +237,18 @@ private fun TabBar(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
 }
 
 /** The error text, Copy error and Dismiss. */
+/** A notice under the header, paired with its system notice (crash reports): OK clears both. */
+@Composable
+private fun NoticeBar(message: String, dismiss: () -> Unit) {
+    val c = LocalMidnight.current
+    Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Icon(painterResource(R.drawable.lucide_check), null, tint = c.accent, modifier = Modifier.size(16.dp))
+        Text(message, color = c.text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f).padding(vertical = 8.dp))
+        GhostButton("OK", dismiss, compact = true)
+    }
+}
+
 @Composable
 private fun ErrorBar(message: String, dismiss: () -> Unit) {
     val c = LocalMidnight.current

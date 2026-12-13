@@ -67,6 +67,9 @@ fn collect() -> Vec<(&'static str, String)> {
         Err(e) => format!("The hosting log could not be read: {e}\n"),
     };
     files.push(("host.log", host));
+    if let Some((_, crash)) = crate::crash::pending() {
+        files.push(("crash.log", crash));
+    }
     files
 }
 
@@ -80,7 +83,10 @@ pub(crate) fn send() -> Result<String, String> {
         let client = reqwest::Client::builder().https_only(true).timeout(std::time::Duration::from_secs(60)).build().map_err(|_| "Could not start secure networking".to_string())?;
         let reply = client.post("https://accounts.secpar.win/v1/diagnostics").bearer_auth(token).json(&body).send().await.map_err(|_| "Could not reach the Secpar account service".to_string())?;
         match reply.status().as_u16() {
-            201 => Ok("Logs sent.".to_string()),
+            201 => {
+                crate::crash::sent();
+                Ok("Logs sent.".to_string())
+            }
             401 => Err("Sign in to Secpar again to send logs".to_string()),
             413 => Err("The logs are too large to send; use Save logs instead".to_string()),
             429 => Err("Logs were sent a moment ago; try again in a minute".to_string()),
@@ -98,6 +104,7 @@ fn save() -> Result<PathBuf, String> {
     if let Some(dir) = secpar_client::connlog::state_dir().map(|d| d.join("logs")) {
         copy_if_there(&dir.join("connect.log.1"), &folder.join("connect.old.log"));
         copy_if_there(&dir.join("connect.log"), &folder.join("connect.log"));
+        copy_if_there(&dir.join("crash.last.log"), &folder.join("crash.log"));
     }
     let host = match host_log() {
         Ok(text) if !text.is_empty() => text,

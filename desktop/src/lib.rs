@@ -55,6 +55,7 @@ mod tray;
 mod tray;
 mod updates;
 mod logs;
+pub mod crash;
 mod viewer;
 #[cfg(target_os = "linux")]
 pub mod instance_linux;
@@ -331,6 +332,8 @@ struct App {
     audio_error: Option<String>,
     clipboard: Option<secpar_clipboard::Bridge>,
     notice: Option<String>,
+    /// "Secpar closed unexpectedly last time…", once its crash report has gone out.
+    crash_note: Option<String>,
     connection_error: Option<String>,
     texture: Option<TextureHandle>,
     gpu: Option<gpu::Handle>,
@@ -426,6 +429,7 @@ struct App {
 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crash::report_previous(cc.egui_ctx.clone());
         Self::with_window(
             &cc.egui_ctx,
             #[cfg(any(windows, target_os = "linux"))]
@@ -514,6 +518,7 @@ impl App {
             audio_error: None,
             clipboard: None,
             notice: None,
+            crash_note: None,
             // A review run can show the connection notice with a sample message.
             connection_error: if cfg!(feature = "ui-review") { std::env::var("SECPAR_REVIEW_ERROR").ok() } else { None },
             texture: None,
@@ -2092,6 +2097,14 @@ impl App {
                         let shown = design::to_window_edge(ui, |ui| design::scroll(ui, egui::ScrollArea::vertical().id_salt("computers-page").auto_shrink([false, false]), |ui| {
                             self.account.manual = self.computer.as_ref().filter(|_| self.computer_account.is_none()).map(|c| (c.id.clone(), c.name.clone()));
                             // Someone waiting for an answer comes first.
+                            if let Some(note) = crash::take_note() { self.crash_note = Some(note); }
+                            if let Some(note) = self.crash_note.clone() {
+                                // The same banner and system notice pair as "Logs sent".
+                                design::banner(ui, icons::Icon::Check, egui::RichText::new(note).size(13.), |ui| {
+                                    if ui.add(design::pill("OK", false)).clicked() { self.crash_note = None; }
+                                });
+                                ui.add_space(8.);
+                            }
                             if !self.account.restoring { self.account.requests_ui(ui); }
                             let client = &mut self.client;
                             let options = &mut self.options;

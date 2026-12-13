@@ -80,6 +80,8 @@ keyring = { version = "3.6.3", features = ["apple-native", "windows-native"] }
 # macOS builds SDL with the C library: its I/O code needs errno there.
 [target.'cfg(target_os = "macos")'.dependencies]
 sdl3-sys = { version = "=0.7.3", default-features = false, features = ["build-from-source-static", "no-sdl-audio", "no-sdl-gpu", "no-sdl-render", "no-sdl-haptic", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
+# Crash reports (crash.rs) catch native faults with a signal handler.
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 sdl3-sys = { version = "=0.7.3", default-features = false, features = ["build-from-source-static", "no-sdl-libc", "no-sdl-audio", "no-sdl-gpu", "no-sdl-render", "no-sdl-haptic", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
@@ -97,7 +99,7 @@ bytemuck = { version = "1", optional = true }
 windows-d3d12 = { package = "windows", version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12"] }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_OpenGL", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_System_Com", "Win32_System_Variant"] }
 tray-icon = { version = "0.25.1", default-features = false }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_Power", "Win32_System_Com", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_LibraryLoader", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse","Win32_Media"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_Power", "Win32_System_Com", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_LibraryLoader", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse","Win32_Media", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 [features]
 gpu-isolation = ["secpar-host/gpu-isolation"]

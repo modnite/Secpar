@@ -195,7 +195,12 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handlePairLink(intent)
+        // The crash notice was tapped: its banner goes with it.
+        if (intent.getBooleanExtra(com.pcremote.account.CrashReports.EXTRA_SEEN, false)) crashNote = null
     }
+
+    /** "Secpar closed unexpectedly last time…", once that crash report has gone out. */
+    private var crashNote by mutableStateOf<String?>(null)
 
     @Suppress("DEPRECATION")
     private val prefs by lazy { PreferenceManager.getDefaultSharedPreferences(this) }
@@ -210,7 +215,13 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = if (darkBars) androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
             else androidx.activity.SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
         )
+        com.pcremote.account.CrashReports.install(applicationContext)
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) lifecycleScope.launch {
+            // Let the app settle first; the report goes with the logs, the way Send logs sends them.
+            kotlinx.coroutines.delay(3000)
+            com.pcremote.account.CrashReports.reportPrevious(applicationContext)?.let { crashNote = it }
+        }
         home = HomeController(applicationContext, lifecycleScope)
         pairing = PairingModel(PairingDeps(
             agentPair = { uri, device, pin -> agentPair(lifecycleScope, uri, device, pin) },
@@ -352,6 +363,8 @@ class MainActivity : ComponentActivity() {
                             connection = { card -> home.connection(card.id) },
                             updates = { startActivity(Intent(this@MainActivity, com.pcremote.update.UpdatesActivity::class.java)) },
                         ), shown, accountActions, updateAvailable = update.release != null,
+                            notice = crashNote,
+                            dismissNotice = { crashNote = null; com.pcremote.account.CrashReports.clearNotice(applicationContext) },
                             pings = pings,
                             friends = { com.pcremote.account.FriendsPage(shown, accountActions, alertsOn = alertsOn) },
                             settings = { com.pcremote.settings.SettingsPage(settings,
