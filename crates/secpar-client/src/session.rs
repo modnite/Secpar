@@ -574,17 +574,22 @@ pub async fn run_with(
     // control connection comes back underneath it instead of the stream restarting (owner,
     // 2026-12-11). Control messages meanwhile are dropped; a host that gave up says goodbye.
     let mut control_down: Option<Instant> = None;
+    // When this device last asked the host to restart the stream (full colour, another screen).
+    let mut restart_at: Option<Instant> = None;
     let mut redial: Option<std::pin::Pin<Box<dyn std::future::Future<Output=Result<Connected,String>>+Send>>> = None;
     let result:Result<(),String>=async {loop{
         tokio::select!{
             command=commands.recv()=>match command{
                 None|Some(Command::Stop)=>break Ok(()),
-                Some(Command::Display(id))=>{now_display=id.clone();ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.display","id":id})).await?},
+                Some(Command::Display(id))=>{now_display=id.clone();restart_at=Some(Instant::now());ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.display","id":id})).await?},
                 Some(Command::Size(w,h))=>{now_size=(w,h);ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.size","w":w,"h":h})).await?},
                 Some(Command::FullColour(on))=>if control_down.is_none() {
                     // The new stream.ready carries a new session, which resets the receiver.
                     ctl(&mut conn.socket,false,json!({"t":"stream.stop"})).await?;
                     ctl(&mut conn.socket,false,start_message(now_size.0,now_size.1,&now_display,on)).await?;
+                    // The old session is over from here: its goodbye, which can beat the new
+                    // stream.ready here, must not end the stream (owner, 2026-12-13).
+                    receiver=None;session_id=None;high_seq=None;restart_at=Some(Instant::now());
                 },
                 Some(Command::Keyframe)=>if let Some(r)=receiver.as_mut(){emit(r,&peer,Type::Idr,&[])?;},
                 Some(Command::Clipboard(text))=>if clipboard_enabled && text.len()<=1_000_000 {
@@ -745,6 +750,9 @@ pub async fn run_with(
                     Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{paths.other(((now-echo)/1000).min(u16::MAX as u64) as u16);}},
                     Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
                     Type::Cursor if plain.len()>=5=>events.emit(Event::Cursor{x:i16::from_be_bytes(plain[..2].try_into().unwrap()),y:i16::from_be_bytes(plain[2..4].try_into().unwrap()),visible:plain[4]!=0})?,
+                    // A stream this device just asked to restart (full colour, another screen) says goodbye
+                    // on its way out; the new one follows on the control connection.
+                    Type::Bye if restart_at.is_some_and(|t|t.elapsed()<Duration::from_secs(5))=>{},
                     Type::Bye=>return Err("Host ended the stream".into()),
                     _=>{},
                 }
