@@ -259,20 +259,11 @@ exec setsid -f \"$3/secpar\" --restarted </dev/null >/dev/null 2>&1";
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const SCRIPT: &str = "$ErrorActionPreference='Stop'; \
-            Wait-Process -Id ([int]$env:SECPAR_PID) -Timeout 30 -ErrorAction SilentlyContinue; \
-            $t=Join-Path ([IO.Path]::GetTempPath()) ('secpar-portable-'+[guid]::NewGuid()); \
-            Expand-Archive -LiteralPath $env:SECPAR_ARCHIVE -DestinationPath $t; \
-            Copy-Item -Path (Join-Path $t 'Secpar\\*') -Destination $env:SECPAR_ROOT -Recurse -Force; \
-            Remove-Item -Recurse -Force $t; Remove-Item -Force $env:SECPAR_ARCHIVE; \
-            Start-Process -FilePath (Join-Path $env:SECPAR_ROOT 'secpar-desktop.exe') -ArgumentList '--restarted'";
-        std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SCRIPT])
-            .env("SECPAR_PID", std::process::id().to_string())
-            .env("SECPAR_ARCHIVE", path)
-            .env("SECPAR_ROOT", root)
-            .creation_flags(0x0800_0000 | 0x0000_0200) // no window, own process group
+        apply_portable_update(path, root)?;
+        let _ = std::fs::remove_file(path);
+        // The new copy waits for this one to close (it is started with --restarted).
+        std::process::Command::new(root.join("secpar-desktop.exe"))
+            .arg("--restarted")
             .spawn()
             .map_err(|_| "Could not start the update")?;
         Ok(())
@@ -281,6 +272,53 @@ exec setsid -f \"$3/secpar\" --restarted </dev/null >/dev/null 2>&1";
     {
         let _ = (path, root);
         Err("Portable copies are made for Windows and Linux".into())
+    }
+}
+/// Unpacks the portable zip over `root` from this process. Windows lets a running program's file
+/// be renamed but not replaced, so each file that is there already is first moved aside to
+/// `*.old`; the new copy removes those when it starts ([remove_old_portable_files]).
+#[cfg(windows)]
+fn apply_portable_update(archive: &std::path::Path, root: &std::path::Path) -> Result<(), String> {
+    let zip = std::fs::read(archive).map_err(|_| "Could not read the update")?;
+    let files = crate::unzip::files(&zip).ok_or("The update archive is damaged. Nothing was changed.")?;
+    let mut placed = Vec::new();
+    for entry in &files {
+        let target = crate::unzip::target(root, &entry.name).ok_or("The update archive is damaged. Nothing was changed.")?;
+        placed.push((target, &entry.data));
+    }
+    if !placed.iter().any(|(t, _)| t.file_name().is_some_and(|n| n == "secpar-desktop.exe")) {
+        return Err("The update archive has no Secpar in it. Nothing was changed.".into());
+    }
+    for (target, data) in placed {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|_| "Could not write the update")?;
+        }
+        if target.exists() {
+            // A name of its own: an older aside may still be held by a program that is closing.
+            let mut aside = target.clone().into_os_string();
+            aside.push(format!(".{}.old", std::process::id()));
+            std::fs::rename(&target, &aside).map_err(|_| "Could not replace Secpar's files")?;
+        }
+        std::fs::write(&target, data).map_err(|_| "Could not write the update")?;
+    }
+    Ok(())
+}
+/// Removes the `*.old` files a portable update left beside the running copy.
+#[cfg(windows)]
+pub fn remove_old_portable_files() {
+    fn sweep(dir: &std::path::Path, depth: u32) {
+        let Ok(items) = std::fs::read_dir(dir) else { return };
+        for item in items.flatten() {
+            let path = item.path();
+            if path.is_dir() && depth < 3 {
+                sweep(&path, depth + 1);
+            } else if path.extension().is_some_and(|e| e == "old") {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    if let Some(root) = portable_root() {
+        sweep(&root, 0);
     }
 }
 fn launch_installer(path: &std::path::Path) -> Result<(), String> {
@@ -310,27 +348,6 @@ exec /usr/bin/secpar-desktop --restarted";
     }
     #[cfg(not(target_os = "linux"))]
     open::that(path).map_err(|_| "Could not start the installer".into())
-}
-/// Windows: after the silent installer replaces the files and starts the service, open the
-/// window again. It waits for the new version to show in the installed-programs list, so a failed
-/// install leaves nothing behind but a process that gives up after five minutes.
-#[cfg(windows)]
-fn reopen_after(tag: &str) -> Option<std::process::Child> {
-    use std::os::windows::process::CommandExt;
-    const SCRIPT: &str = "$u='HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Secpar'; \
-        $end=(Get-Date).AddMinutes(5); \
-        do { Start-Sleep 1; $v=(Get-ItemProperty $u -ErrorAction SilentlyContinue).DisplayVersion } until ($v -eq $env:SECPAR_NEW -or (Get-Date) -gt $end); \
-        if ($v -ne $env:SECPAR_NEW) { exit }; \
-        for ($i=0; $i -lt 60; $i++) { if ((Get-Service Secpar -ErrorAction SilentlyContinue).Status -eq 'Running') { break }; Start-Sleep 1 }; \
-        Start-Sleep 2; Start-Process -FilePath $env:SECPAR_EXE";
-    let exe = std::env::current_exe().ok()?;
-    std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SCRIPT])
-        .env("SECPAR_NEW", tag.trim_start_matches('v'))
-        .env("SECPAR_EXE", exe)
-        .creation_flags(0x0800_0000 | 0x0000_0200) // no window, own process group
-        .spawn()
-        .ok()
 }
 enum ResultEvent {
     Checked(Result<Option<Release>, String>),
@@ -433,25 +450,19 @@ impl Panel {
         });
     }
     /// Windows: the hosting service runs as SYSTEM, so it downloads, checks and installs the
-    /// release itself without a prompt, and a helper opens this window again afterwards.
+    /// release itself without a prompt, and the new server opens this window again afterwards.
     #[cfg(windows)]
     fn start_silent_install(&mut self, ctx: &egui::Context) {
         let Some(release) = self.release.clone() else { return };
         self.busy = true;
         self.message = "Installing update…".into();
-        let helper = reopen_after(&release.tag);
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
                 .map_err(|_| "Could not start updater".to_string())
-                .and_then(|rt| rt.block_on(crate::local_host::call_for("install_update", json!({"tag": release.tag}), 240)))
+                .and_then(|rt| rt.block_on(crate::local_host::call_for("install_update", json!({"tag": release.tag, "reopen": true}), 240)))
                 .map(|v| v.as_str().unwrap_or_default().to_string());
-            if result.is_err() {
-                if let Some(mut helper) = helper {
-                    let _ = helper.kill();
-                }
-            }
             let _ = tx.send(ResultEvent::Installed(result));
             ctx.request_repaint();
         });

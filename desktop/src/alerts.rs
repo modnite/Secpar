@@ -115,33 +115,23 @@ pub fn toast_xml(alert: &Alert, key: &hmac::Key) -> String {
 
 #[cfg(windows)]
 pub fn show(alert: Alert, _answers: tokio::sync::mpsc::Sender<crate::account::Command>) {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
+    use crate::win_native::{register_app_id, set_user_string, show_toast};
     use std::sync::OnceLock;
     static REGISTERED: OnceLock<()> = OnceLock::new();
     let Some(key) = key() else { return };
-    let reg = |args: &[&str]| {
-        let _ = Command::new("reg").args(["add"]).args(args).arg("/f").creation_flags(0x0800_0000).output();
-    };
     REGISTERED.get_or_init(|| {
         let Ok(exe) = std::env::current_exe() else { return };
-        let exe = exe.display().to_string();
-        let root = format!("HKCU\\Software\\Classes\\{SCHEME}");
-        reg(&[&root, "/ve", "/d", "URL:Secpar answer"]);
-        reg(&[&root, "/v", "URL Protocol", "/d", ""]);
-        reg(&[&format!("{root}\\shell\\open\\command"), "/ve", "/d", &format!("\"{exe}\" \"%1\"")]);
-        reg(&["HKCU\\Software\\Classes\\AppUserModelId\\com.secpar.host", "/v", "DisplayName", "/d", "Secpar"]);
+        // The toast's buttons open secpar-alert: links, which start this program to answer.
+        let root = format!("Software\\Classes\\{SCHEME}");
+        set_user_string(&root, None, "URL:Secpar answer");
+        set_user_string(&root, Some("URL Protocol"), "");
+        set_user_string(&format!("{root}\\shell\\open\\command"), None, &format!("\"{}\" \"%1\"", exe.display()));
+        register_app_id();
     });
-    let script = TOAST_SCRIPT;
     let xml = toast_xml(&alert, &key);
     let tag = toast_tag(&alert.id);
     std::thread::spawn(move || {
-        let _ = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
-            .env("SECPAR_TOAST", xml)
-            .env("SECPAR_TOAST_TAG", tag)
-            .creation_flags(0x0800_0000)
-            .output();
+        let _ = show_toast(&xml, Some(&tag));
     });
 }
 
@@ -212,14 +202,9 @@ pub fn clear(id: &str) {
 }
 #[cfg(windows)]
 pub fn clear(id: &str) {
-    use std::os::windows::process::CommandExt;
     let tag = toast_tag(id);
     std::thread::spawn(move || {
-        let _ = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", CLEAR_SCRIPT])
-            .env("SECPAR_TOAST_TAG", tag)
-            .creation_flags(0x0800_0000)
-            .output();
+        let _ = crate::win_native::clear_toast(&tag);
     });
 }
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -229,9 +214,6 @@ pub fn clear(_id: &str) {}
 fn toast_tag(id: &str) -> String {
     hex(&ring::digest::digest(&ring::digest::SHA256, id.as_bytes()).as_ref()[..8])
 }
-#[cfg(windows)]
-const CLEAR_SCRIPT: &str = "[void][Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];\
-    [Windows.UI.Notifications.ToastNotificationManager]::History.Remove($env:SECPAR_TOAST_TAG,'requests','com.secpar.host')";
 #[cfg(windows)]
 fn answered_event() -> Vec<u16> { "Local\\SecparAnswered".encode_utf16().chain([0]).collect() }
 /// The process a toast button started tells the open window that a request was answered.
@@ -276,15 +258,6 @@ pub fn info(title: &str, body: &str) {
             .status();
     });
 }
-#[cfg(windows)]
-const TOAST_SCRIPT:&str = "$ErrorActionPreference='Stop';\
-        [void][Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];\
-        [void][Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime];\
-        $d=New-Object Windows.Data.Xml.Dom.XmlDocument;$d.LoadXml($env:SECPAR_TOAST);\
-        $t=New-Object Windows.UI.Notifications.ToastNotification $d;\
-        $t.ExpirationTime=[DateTimeOffset]::Now.AddMinutes(5);\
-        if($env:SECPAR_TOAST_TAG){$t.Tag=$env:SECPAR_TOAST_TAG;$t.Group='requests'};\
-        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('com.secpar.host').Show($t)";
 
 #[cfg(any(windows,test))]
 fn notice_xml(title:&str,body:&str)->String {
@@ -292,15 +265,10 @@ fn notice_xml(title:&str,body:&str)->String {
 }
 #[cfg(windows)]
 pub fn update_notice(title:&str,body:&str) {
-    use std::os::windows::process::CommandExt;
     let xml=notice_xml(title,body);
     std::thread::spawn(move|| {
-        let _=std::process::Command::new("reg")
-            .args(["add","HKCU\\Software\\Classes\\AppUserModelId\\com.secpar.host","/v","DisplayName","/d","Secpar","/f"])
-            .creation_flags(0x0800_0000).output();
-        let _=std::process::Command::new("powershell.exe")
-            .args(["-NoProfile","-NonInteractive","-WindowStyle","Hidden","-Command",TOAST_SCRIPT])
-            .env("SECPAR_TOAST",xml).creation_flags(0x0800_0000).output();
+        crate::win_native::register_app_id();
+        let _=crate::win_native::show_toast(&xml,None);
     });
 }
 #[cfg(not(target_os="linux"))]
@@ -308,10 +276,8 @@ pub fn info(_title:&str,_body:&str) {}
 /// A notice that is on screen before this returns, for a process that exits straight after.
 #[cfg(windows)]
 pub fn notice_now(title:&str,body:&str) {
-    use std::os::windows::process::CommandExt;
-    let _=std::process::Command::new("powershell.exe")
-        .args(["-NoProfile","-NonInteractive","-WindowStyle","Hidden","-Command",TOAST_SCRIPT])
-        .env("SECPAR_TOAST",notice_xml(title,body)).creation_flags(0x0800_0000).output();
+    crate::win_native::register_app_id();
+    let _=crate::win_native::show_toast(&notice_xml(title,body),None);
 }
 #[cfg(not(windows))]
 pub fn notice_now(title:&str,body:&str) {

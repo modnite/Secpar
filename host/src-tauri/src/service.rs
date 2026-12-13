@@ -62,16 +62,49 @@ pub fn run() {
     }
 }
 
+/// The argument that starts this program as [stop_later]'s helper.
+pub const CONTROL_ARG: &str = "--service-control";
+
 /// Stops the service (and with it the server) a second from now, then starts it again if `restart`.
-/// The helper is not in the server's job, so it outlives the service it is stopping.
+/// The helper is this program again ([control_from_args]): the server's job lets it break away,
+/// so it outlives the service it is stopping. It used to be cmd.exe with `ping` and `net`, a
+/// pattern antivirus heuristics expect from malware.
 pub fn stop_later(restart: bool) {
     use std::os::windows::process::CommandExt;
-    let script = if restart {
-        "ping -n 2 127.0.0.1 >nul & net stop Secpar & net start Secpar"
-    } else {
-        "ping -n 2 127.0.0.1 >nul & net stop Secpar"
-    };
-    let _ = std::process::Command::new("cmd.exe").args(["/c", script]).creation_flags(0x0800_0000).spawn();
+    let Ok(exe) = std::env::current_exe() else { return };
+    let action = if restart { "restart" } else { "stop" };
+    let _ = std::process::Command::new(exe).args([CONTROL_ARG, action]).creation_flags(0x0800_0000).spawn(); // no console window
+}
+
+/// `--service-control stop|restart`, from [stop_later]: does it and returns true. False (nothing
+/// done) when this program was started for something else.
+pub fn control_from_args() -> bool {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some(CONTROL_ARG) {
+        return false;
+    }
+    let restart = args.next().as_deref() == Some("restart");
+    // A second for the window's reply to get out first.
+    std::thread::sleep(Duration::from_secs(1));
+    use windows::core::PCWSTR;
+    // SAFETY: handles are opened, used and closed in this block.
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else { return true };
+        if let Ok(svc) = OpenServiceW(scm, NAME, SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS) {
+            let mut st = SERVICE_STATUS::default();
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
+            if restart {
+                let until = Instant::now() + Duration::from_secs(60);
+                while Instant::now() < until && QueryServiceStatus(svc, &mut st).is_ok() && st.dwCurrentState != SERVICE_STOPPED {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                let _ = StartServiceW(svc, None);
+            }
+            let _ = CloseServiceHandle(svc);
+        }
+        let _ = CloseServiceHandle(scm);
+    }
+    true
 }
 
 /// Starts the service when it is stopped (the installer lets signed-in users start and stop it).

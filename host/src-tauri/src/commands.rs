@@ -334,7 +334,18 @@ pub async fn dispatch(app: Arc<App>, cmd: String, args: Value) -> Result<Value, 
             }
             to_value(&text[start..])
         }
-        "install_update" => to_value(crate::update::install_tag(&crate::data_dir(), &arg::<String>(&args, "tag")?, args.get("respin").and_then(Value::as_bool).unwrap_or(false)).await?),
+        "install_update" => {
+            // The window asks to be opened again by the server the new version starts.
+            let reopen = args.get("reopen").and_then(Value::as_bool).unwrap_or(false);
+            if reopen {
+                crate::update::mark_reopen(&crate::data_dir());
+            }
+            let result = crate::update::install_tag(&crate::data_dir(), &arg::<String>(&args, "tag")?, args.get("respin").and_then(Value::as_bool).unwrap_or(false)).await;
+            if result.is_err() && reopen {
+                crate::update::take_reopen(&crate::data_dir());
+            }
+            to_value(result?)
+        }
         _ => Err(format!("unknown command {cmd}")),
     }
 }

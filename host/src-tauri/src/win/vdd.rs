@@ -230,14 +230,7 @@ fn add(size: (u32, u32)) -> Result<(), String> {
     if changed && present() {
         remove()?;
     }
-    let reg = std::process::Command::new("reg")
-        .args(["add", r"HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver", "/v", "VDDPATH", "/t", "REG_SZ", "/d"])
-        .arg(&dir)
-        .arg("/f")
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .status()
-        .map_err(|e| e.to_string())?;
-    if !reg.success() {
+    if !crate::win::sys::set_machine_string(r"SOFTWARE\MikeTheTech\VirtualDisplayDriver", "VDDPATH", &dir.to_string_lossy()) {
         return Err("Could not prepare the virtual display.".into());
     }
     if !present() {

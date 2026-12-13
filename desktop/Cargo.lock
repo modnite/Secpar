@@ -3830,6 +3830,7 @@ dependencies = [
  "keyring",
  "ksni",
  "libc",
+ "miniz_oxide 0.8.9",
  "open",
  "openh264",
  "opus",

@@ -160,6 +160,28 @@ static INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// Downloads release `tag`, checks it against the feed's digest and starts its installer silently.
 /// The installer stops this service and the app, replaces the files and starts the service again.
 /// Returns once the installer is running.
+/// A window that asked for the update ([mark_reopen]) is opened again once the new server runs.
+const REOPEN_MARK: &str = "reopen-window";
+/// Older marks are left over from an update that never finished, so they open nothing.
+const REOPEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+pub fn mark_reopen(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(REOPEN_MARK), b"1");
+}
+
+/// Whether a window asked to be reopened lately; the mark is removed either way.
+pub fn take_reopen(dir: &Path) -> bool {
+    let path = dir.join(REOPEN_MARK);
+    let fresh = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < REOPEN_WITHIN);
+    let _ = std::fs::remove_file(&path);
+    fresh
+}
+
 pub async fn install_tag(dir: &Path, tag: &str, respin: bool) -> Result<String, String> {
     use std::sync::atomic::Ordering;
     if INSTALLING.swap(true, Ordering::SeqCst) {
@@ -197,6 +219,16 @@ async fn install_inner(dir: &Path, tag: &str, respin: bool) -> Result<String, St
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_reopen_mark_is_taken_once() {
+        let dir = std::env::temp_dir().join(format!("secpar-reopen-{}", std::process::id()));
+        assert!(!take_reopen(&dir));
+        mark_reopen(&dir);
+        assert!(take_reopen(&dir));
+        assert!(!take_reopen(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn no_stable_release_is_not_a_network_failure() {
