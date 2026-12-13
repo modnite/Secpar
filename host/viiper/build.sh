@@ -18,7 +18,8 @@ for d in "$here"/device/*/; do
 done
 cp "$here"/lib/*.go lib/viiper/
 if [ "${2:-}" = --test ]; then go test ./device/secparmic/ ./device/secparcam/ ./internal/server/usb/; fi
-CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC=x86_64-w64-mingw32-gcc \
+# WINDOWS_CC picks another Windows C compiler, e.g. "zig cc -target x86_64-windows-gnu".
+CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC="${WINDOWS_CC:-x86_64-w64-mingw32-gcc}" \
   go build -buildmode=c-shared -trimpath -ldflags "-s -w" -o "$out/libVIIPER.dll" ./lib/viiper
 rm -f "$out/libVIIPER.h"
 sha256sum "$out/libVIIPER.dll"

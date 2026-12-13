@@ -39,15 +39,20 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
-      # Go and MinGW-w64 come in a container, so the runner needs neither (and no root).
+      # The runner has no root to install MinGW-w64: Zig's C compiler (with MinGW-w64's headers
+      # and libraries built in) is fetched instead, and Go fetches the toolchain VIIPER asks for.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
       - name: Build (VIIPER 0.9.0 + host/viiper) and test the microphone and camera devices
-        run: |
-          docker run --rm -v "$PWD:/src" -w /src -e HOME=/tmp -e GOTOOLCHAIN=auto golang:1.24-bookworm bash -c '
-            set -e
-            apt-get update -q >/dev/null && apt-get install -y -q gcc-mingw-w64-x86-64 >/dev/null
-            git config --global --add safe.directory "*"
-            host/viiper/build.sh out --test
-            chown -R '"$(id -u):$(id -g)"' out'
+        env:
+          GOTOOLCHAIN: auto
+          WINDOWS_CC: zig cc -target x86_64-windows-gnu
+        run: host/viiper/build.sh out --test
       - uses: actions/upload-artifact@v4
         with:
           name: libVIIPER
