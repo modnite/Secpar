@@ -297,21 +297,28 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
         if (granted && toolbar.camOn) session.send(Msg.DevStart("cam"))
         else camStopped("allow Secpar to use the camera in Android's settings")
     }
+    // Capture from the source chosen in Settings or the stream bar.
+    val startMic: () -> MicCapture = {
+        MicCapture(ctx, settings.micSource, { n, p -> currentPipe?.sendMic(n, p) }) { reason ->
+            scope.launch { session.send(Msg.DevStop("mic")); micStopped(reason) }
+        }
+    }
+    val startCam: () -> CamCapture = {
+        CamCapture(ctx, settings.camSource, { n, p -> currentPipe?.sendCam(n, p) }) { reason ->
+            scope.launch { session.send(Msg.DevStop("cam")); camStopped(reason) }
+        }
+    }
     LaunchedEffect(session) {
         session.conn.incoming.collect { m ->
             when {
                 m is Msg.DevReady && m.kind == "mic" -> if (toolbar.micOn && mic.get() == null) {
                     toolbar.micLive = true
-                    mic.set(MicCapture({ n, p -> currentPipe?.sendMic(n, p) }) { reason ->
-                        scope.launch { session.send(Msg.DevStop("mic")); micStopped(reason) }
-                    })
+                    mic.set(startMic())
                 }
                 m is Msg.DevStop && m.kind == "mic" -> micStopped(m.msg)
                 m is Msg.DevReady && m.kind == "cam" -> if (toolbar.camOn && cam.get() == null) {
                     toolbar.camLive = true
-                    cam.set(CamCapture(ctx, { n, p -> currentPipe?.sendCam(n, p) }) { reason ->
-                        scope.launch { session.send(Msg.DevStop("cam")); camStopped(reason) }
-                    })
+                    cam.set(startCam())
                 }
                 m is Msg.DevStop && m.kind == "cam" -> camStopped(m.msg)
                 // A computer that predates the microphone or camera: never end the stream over it.
@@ -362,6 +369,21 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO)
                     == android.content.pm.PackageManager.PERMISSION_GRANTED) session.send(Msg.DevStart("mic"))
                 else askMic.launch(android.Manifest.permission.RECORD_AUDIO)
+            }
+            override fun micSources() = MicSources.list(ctx)
+            override fun camSources() = CamSources.list(ctx)
+            override fun micSource() = settings.micSource
+            override fun camSource() = settings.camSource
+            // The host's device stays; only what feeds it changes.
+            override fun pickMic(id: String) {
+                if (id == settings.micSource) return
+                settings.micSource = id
+                mic.getAndSet(null)?.let { it.stop(); mic.set(startMic()) }
+            }
+            override fun pickCam(id: String) {
+                if (id == settings.camSource) return
+                settings.camSource = id
+                cam.getAndSet(null)?.let { it.stop(); cam.set(startCam()) }
             }
             override fun setCam(on: Boolean) {
                 if (!on) { session.send(Msg.DevStop("cam")); camStopped(null); return }

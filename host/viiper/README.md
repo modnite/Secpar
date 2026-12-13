@@ -12,13 +12,14 @@ The Windows host makes its virtual controllers, microphone and camera with
   Windows binds its in-box `usbaudio.sys`, so there is no driver of Secpar's own to sign.
 - `device/secparcam` and `lib/secpar_cam.go`: Secpar's camera. A USB Video Class 1.1 device that
   offers MJPEG 1280x720 at 30 fps over a bulk endpoint and shows the last JPEG it was given until
-  the next. Windows binds its in-box `usbvideo.sys`.
+  the next. Windows binds its in-box `usbvideo.sys`. Its serial number comes from the client's
+  name, so each client's camera is a device of its own to Windows and keeps its own name.
 
 These files are GPL-3.0 like VIIPER.
 
-Build (Linux, Go and MinGW-w64): `host/viiper/build.sh OUT_DIR [--test]`. The Windows release
-workflow builds it the same way and checks on a Windows runner that the microphone and camera attach and
-Windows' own drivers take them.
+Build (Linux, Go and a Windows C cross-compiler, MinGW-w64 by default or Zig through
+`WINDOWS_CC`): `host/viiper/build.sh OUT_DIR [--test]`. The Windows release workflow builds it the
+same way on the project's Linux runner.
 
 Exports added to the DLL:
 

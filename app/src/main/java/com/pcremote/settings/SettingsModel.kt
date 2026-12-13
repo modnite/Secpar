@@ -63,6 +63,15 @@ class SettingsModel(private val kv: KeyValue) {
         get() = bool(K_DEVICE_CURSORS, false)
         set(v) = kv.put(K_DEVICE_CURSORS, v.toString())
 
+    /** The microphone and camera sent to the host: ids from MicSources and CamSources; empty is automatic. */
+    var micSource: String
+        get() = kv.get("pcremote_mic_source").orEmpty()
+        set(v) = kv.put("pcremote_mic_source", v)
+
+    var camSource: String
+        get() = kv.get("pcremote_cam_source").orEmpty()
+        set(v) = kv.put("pcremote_cam_source", v)
+
     var pointerSpeed: Float
         get() = float(K_POINTER, 1f)
         set(v) = kv.put(K_POINTER, v.coerceIn(0.5f, 3f).toString())

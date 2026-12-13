@@ -81,3 +81,18 @@ func TestDescriptorLengthsAddUp(t *testing.T) {
 		t.Fatalf("VS total %d, descriptors add up to %d", got, sum(1))
 	}
 }
+
+// Each client's camera is its own USB device to Windows, so it keeps that client's name.
+func TestEachNameGetsItsOwnSerial(t *testing.T) {
+	a, b := New(nil, "Laptop"), New(nil, "Phone")
+	if a.descriptor.Device.ISerialNumber == 0 {
+		t.Fatal("no serial number string")
+	}
+	sa, sb := a.descriptor.Strings[a.descriptor.Device.ISerialNumber], b.descriptor.Strings[b.descriptor.Device.ISerialNumber]
+	if sa == "" || sa == sb {
+		t.Fatalf("serials %q and %q", sa, sb)
+	}
+	if SerialNumber(" laptop ") != sa {
+		t.Fatal("the same name must keep its serial")
+	}
+}

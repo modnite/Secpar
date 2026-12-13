@@ -22,7 +22,8 @@ import java.nio.ByteBuffer
 
 /**
  * This device's camera, sent to the host while the stream runs, as the desktop client does
- * (desktop/src/cam.rs; docs/stream-protocol.md, Camera): the front camera at 1280x720, each
+ * (desktop/src/cam.rs; docs/stream-protocol.md, Camera): the chosen camera (the front one by
+ * default) at 1280x720, each
  * picture a JPEG of quality 70, at most 30 a second. The host shows it as "Secpar Camera".
  *
  * [send] gets (frame number, captureUs u64 big-endian then the JPEG). [failed] gets a short reason
@@ -30,6 +31,8 @@ import java.nio.ByteBuffer
  */
 class CamCapture(
     private val context: Context,
+    /** A camera id from [CamSources], or automatic (the front camera). */
+    private val source: String,
     private val send: (Int, ByteArray) -> Unit,
     private val failed: (String) -> Unit,
 ) {
@@ -67,7 +70,7 @@ class CamCapture(
     @SuppressLint("MissingPermission") // asked for before a CamCapture exists
     private fun open() {
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val id = pick(manager) ?: return fail("This device has no camera Secpar can use")
+        val id = source.takeIf { it.isNotEmpty() && usable(manager, it) } ?: pick(manager) ?: return fail("This device has no camera Secpar can use")
         val info = manager.getCameraCharacteristics(id)
         // Landscape is what the host shows. A sensor mounted the other way round for how the device
         // is held comes out upside down, so that one case is turned; portrait is sent as it is.
@@ -133,12 +136,15 @@ class CamCapture(
         const val WIDTH = 1280
         const val HEIGHT = 720
 
+        /** Whether camera [id] is there and can give 1280x720. */
+        fun usable(manager: CameraManager, id: String): Boolean = runCatching {
+            val map = manager.getCameraCharacteristics(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            map?.getOutputSizes(ImageFormat.YUV_420_888)?.any { it.width == WIDTH && it.height == HEIGHT } == true
+        }.getOrDefault(false)
+
         /** The front camera if it can give 1280x720, else any that can. */
         fun pick(manager: CameraManager): String? = runCatching {
-            val usable = manager.cameraIdList.filter { id ->
-                val map = manager.getCameraCharacteristics(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                map?.getOutputSizes(ImageFormat.YUV_420_888)?.any { it.width == WIDTH && it.height == HEIGHT } == true
-            }
+            val usable = manager.cameraIdList.filter { id -> usable(manager, id) }
             usable.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT }
                 ?: usable.firstOrNull()
         }.getOrNull()

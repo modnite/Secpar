@@ -7,7 +7,7 @@
 - Sign in with the same account on each device and your computers appear under Computers.
 - Friends can connect to your computers with the permissions you choose for each friend.
 - Up to three devices can stream from one computer at the same time.
-- Devices can send their microphone and camera to the computer they stream from.
+- Devices can send their microphone and camera to the computer they stream from, and choose which microphone and camera (including a phone's speakerphone microphone) in Settings or the stream bar.
 - Accounts can use two-step sign-in with an authenticator app.
 - Secpar connects directly when it can and goes through Secpar's relay when a direct route is blocked.
 

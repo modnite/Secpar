@@ -4,6 +4,8 @@ package secparcam
 
 import (
 	"encoding/binary"
+	"fmt"
+	"hash/fnv"
 	"strings"
 
 	"github.com/Alia5/VIIPER/usb"
@@ -47,6 +49,15 @@ func ProductName(name string) string {
 	return "Secpar Camera (" + name + ")"
 }
 
+// SerialNumber gives each device name its own USB serial. Windows keeps a device's name from the
+// first time it saw it: without a serial every camera was the same device to it, and kept the
+// first client's name ever after. With one, each client's camera is its own device with its own name.
+func SerialNumber(name string) string {
+	h := fnv.New32a()
+	h.Write([]byte(strings.ToLower(strings.TrimSpace(name))))
+	return fmt.Sprintf("SPC%08X", h.Sum32())
+}
+
 func le16(v uint16) []byte { return binary.LittleEndian.AppendUint16(nil, v) }
 func le32(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
 
@@ -78,6 +89,7 @@ func descriptor(name string) usb.Descriptor {
 			BcdDevice:          0x0100,
 			IManufacturer:      0x01,
 			IProduct:           0x02,
+			ISerialNumber:      0x03,
 			BNumConfigurations: 0x01,
 			Speed:              3,
 		},
@@ -129,6 +141,7 @@ func descriptor(name string) usb.Descriptor {
 			0: "Љ",
 			1: "Secpar",
 			2: ProductName(name),
+			3: SerialNumber(name),
 		},
 	}
 }

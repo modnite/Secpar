@@ -27,11 +27,15 @@ pub struct Settings {
     /// Over the picture, a standard host cursor (text, hand, resize arrows) shows as this
     /// computer's own; false shows the host's own picture of it.
     pub device_cursors:bool,
+    /// The microphone and camera sent to the host, by name. Empty: the system's default microphone
+    /// and the first camera.
+    pub mic_source:String,
+    pub cam_source:String,
     #[serde(skip)] pub active_decoder:Option<String>,
     #[serde(skip)] note:String,
 }
 impl Default for Settings {
-    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:30000,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,active_decoder:None,note:String::new()}}
+    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:30000,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),active_decoder:None,note:String::new()}}
 }
 /// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
 pub(crate) const CONTROLLERS:[(&str,&str);3]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense")];
@@ -107,6 +111,24 @@ impl Settings {
         design::group(ui,"Sound and clipboard",|ui| {
             design::switch_row(ui,&mut self.audio,"Play sound here");
             design::switch_row(ui,&mut self.clipboard,"Share clipboard");
+        });
+        design::group(ui,"Microphone and camera",|ui| {
+            // What the stream bar's microphone and camera send. The bar can change them too.
+            let width=design::value_width(ui);
+            for (id,label,default,chosen,names) in [
+                ("client-mic","Microphone",crate::sources::DEFAULT_MIC,&mut self.mic_source,crate::sources::microphones(Some(ui.ctx()))),
+                ("client-cam","Camera",crate::sources::FIRST_CAMERA,&mut self.cam_source,crate::sources::cameras(Some(ui.ctx()))),
+            ] {
+                let shown=crate::sources::label(chosen,default);
+                design::row(ui,label,|ui| {
+                    egui::ComboBox::from_id_salt(id).icon(design::chevron).width(design::fit(ui,width,&shown)).selected_text(shown.clone()).show_ui(ui,|ui| {
+                        if ui.selectable_label(chosen.is_empty(),default).clicked(){chosen.clear();}
+                        for name in &names {
+                            if ui.selectable_label(chosen==name,name).clicked(){*chosen=name.clone();}
+                        }
+                    });
+                });
+            }
         });
         design::group(ui,"Keyboard",|ui| {
             #[cfg(any(windows,target_os="linux"))]

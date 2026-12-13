@@ -71,6 +71,8 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     var escapeKeys by remember { mutableStateOf(model.escapeKeys) }
     var audio by remember { mutableStateOf(model.playHostAudio) }
     var clipboard by remember { mutableStateOf(model.shareClipboard) }
+    var micSource by remember { mutableStateOf(model.micSource) }
+    var camSource by remember { mutableStateOf(model.camSource) }
     val ctx = LocalContext.current
     val c = LocalMidnight.current
 
@@ -100,6 +102,17 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                     GroupText("Sound and clipboard") {
                         SwitchRow("Play sound here", audio) { audio = it; model.playHostAudio = it }
                         SwitchRow("Share clipboard", clipboard) { clipboard = it; model.shareClipboard = it }
+                    }
+                    GroupText("Microphone and camera") {
+                        // What the stream bar's microphone and camera send. The bar can change them too.
+                        val mics = remember { com.pcremote.stream2.MicSources.list(ctx) }
+                        val cams = remember { com.pcremote.stream2.CamSources.list(ctx) }
+                        FlatDropdown("Microphone", mics.firstOrNull { it.id == micSource }?.label ?: mics.first().label, mics.map { it.label },
+                            { i -> micSource = mics[i].id; model.micSource = micSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp))
+                        if (cams.size > 1) FlatDropdown("Camera", cams.firstOrNull { it.id == camSource }?.label ?: cams.first().label, cams.map { it.label },
+                            { i -> camSource = cams[i].id; model.camSource = camSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp))
+                        Text("Speakerphone uses the microphone Android uses for speaker calls, so you can talk with the phone away from your ear.",
+                            color = c.textDim, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(end = 8.dp, bottom = 6.dp))
                     }
                     GroupText("Paired on this device") {
                         if (computers.isEmpty()) {

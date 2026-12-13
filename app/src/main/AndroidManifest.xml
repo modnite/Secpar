@@ -4,6 +4,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Only while the user turns on Microphone in the stream menu, for a computer that offers it. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- The speakerphone microphone: calls go to the loudspeaker while it is sent. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- The camera is optional: devices without one still install Secpar. -->
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
