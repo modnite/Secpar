@@ -1,5 +1,5 @@
 //! This device's microphone, sent to the host while the stream runs (docs/stream-protocol.md,
-//! Microphone): the default input device, mixed to one channel at 48 kHz, 20 ms Opus packets with
+//! Microphone): the one chosen in Settings or the stream bar (the system's default otherwise), mixed to one channel at 48 kHz, 20 ms Opus packets with
 //! in-band FEC so the host can recover a lost packet from the next one.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,7 +52,7 @@ pub struct Capture {
 impl Capture {
     /// Starts capturing into `feed`. Problems (no input device, permission denied) show up in
     /// [Capture::problem] and capture stops.
-    pub fn start(feed: mpsc::Sender<(u32, Vec<u8>)>) -> Capture {
+    pub fn start(feed: mpsc::Sender<(u32, Vec<u8>)>, source: String) -> Capture {
         let stop = Arc::new(AtomicBool::new(false));
         let problem = Arc::new(Mutex::new(None));
         let thread = {
@@ -60,7 +60,7 @@ impl Capture {
             std::thread::Builder::new()
                 .name("secpar-mic".into())
                 .spawn(move || {
-                    if let Err(error) = run(feed, &stop) {
+                    if let Err(error) = run(feed, &source, &stop) {
                         secpar_client::connlog::note("mic", "client", &error, 0);
                         *problem.lock().unwrap() = Some(error);
                     }
@@ -83,8 +83,33 @@ impl Drop for Capture {
     }
 }
 
-fn run(feed: mpsc::Sender<(u32, Vec<u8>)>, stop: &AtomicBool) -> Result<(), String> {
-    let device = cpal::default_host().default_input_device().ok_or("No microphone found on this device")?;
+/// The microphones here, by name. Secpar's own virtual microphone (on a computer that also hosts)
+/// is left out: sending it back would loop.
+pub fn inputs() -> Vec<String> {
+    let Ok(devices) = cpal::default_host().input_devices() else { return Vec::new() };
+    let mut names: Vec<String> = devices
+        .filter_map(|d| d.description().ok().map(|n| n.name().to_string()))
+        .filter(|n| !n.is_empty() && !n.contains("Secpar Microphone"))
+        .collect();
+    names.dedup();
+    names
+}
+
+/// The chosen microphone when it is there, else the system's default.
+fn open(source: &str) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    if !source.is_empty() {
+        let found = host.input_devices().ok().and_then(|mut d| d.find(|d| d.description().is_ok_and(|n| n.name() == source)));
+        if found.is_some() {
+            return found;
+        }
+        secpar_client::connlog::note("mic", "client", &format!("{source} is not here; using the default microphone"), 0);
+    }
+    host.default_input_device()
+}
+
+fn run(feed: mpsc::Sender<(u32, Vec<u8>)>, source: &str, stop: &AtomicBool) -> Result<(), String> {
+    let device = open(source).ok_or("No microphone found on this device")?;
     let config = device.default_input_config().map_err(|_| "The microphone could not be opened")?;
     let (rate, channels) = (config.sample_rate(), config.channels().max(1) as usize);
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(64);

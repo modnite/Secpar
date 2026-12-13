@@ -7,13 +7,13 @@
 - Sign in with the same account on each device and your computers appear under Computers.
 - Friends can connect to your computers with the permissions you choose for each friend.
 - Up to three devices can stream from one computer at the same time.
-- Devices can send their microphone and camera to the computer they stream from.
+- Devices can send their microphone and camera to the computer they stream from, and choose which microphone and camera (including a phone's speakerphone microphone) in Settings or the stream bar.
 - Accounts can use two-step sign-in with an authenticator app.
 - Secpar connects directly when it can and goes through Secpar's relay when a direct route is blocked.
 
 ## Pages
 
-- [Downloads](https://secpar.win/#downloads): installers for Windows, macOS, Linux and Android
+- [Downloads](https://secpar.win/#downloads): installers for Windows, macOS, Linux and Android, plus portable copies for Windows and Linux; the button picks the right one for your system
 - [Help](https://secpar.win/help/): connecting, friends, the stream bar, files, microphone and camera, Linux hosting, the Mac, account security and fixes for common problems
 - [Blog](https://secpar.win/blog/): release notes and news
 - [Source code](https://github.com/modnite/Secpar)

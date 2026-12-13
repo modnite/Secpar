@@ -50,11 +50,29 @@ fn version(tag: &str) -> Option<Version> {
 /// Installed from the Arch package (under /usr, not an AppImage): updates come as that package and
 /// pacman installs them.
 fn packaged() -> bool {
-    cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none() && std::env::current_exe().is_ok_and(|p| p.starts_with("/usr/"))
+    cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none() && !portable() && std::env::current_exe().is_ok_and(|p| p.starts_with("/usr/"))
+}
+/// The file at the top of a portable copy's folder (the Windows zip, the Linux tar.gz).
+const PORTABLE_MARK: &str = "secpar-portable";
+/// A portable copy runs from wherever it was unpacked, with nothing installed. Its folder holds
+/// [PORTABLE_MARK] beside the app (Windows) or two levels up from it (Linux, usr/bin). Updates
+/// come as the same archive and are unpacked over that folder.
+fn portable_root_of(exe: &std::path::Path) -> Option<PathBuf> {
+    exe.ancestors().skip(1).take(3).find(|d| d.join(PORTABLE_MARK).is_file()).map(std::path::Path::to_path_buf)
+}
+fn portable_root() -> Option<PathBuf> {
+    // The AppImage's own files are never a portable copy, even if one was unpacked beside it.
+    if std::env::var_os("APPIMAGE").is_some() { return None; }
+    portable_root_of(&std::env::current_exe().ok()?)
+}
+pub(crate) fn portable() -> bool {
+    portable_root().is_some()
 }
 fn asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") if portable() => Some("Secpar-Windows-x64-portable.zip"),
         ("windows", "x86_64") => Some("Secpar-Windows-x64-setup.exe"),
+        ("linux", "x86_64") if portable() => Some("Secpar-Linux-x64-portable.tar.gz"),
         ("linux", "x86_64") if packaged() => Some("Secpar-Linux-x64.pkg.tar.zst"),
         // Reserved for unified packages, never select the old client-only archives.
         ("linux", "x86_64") => Some("Secpar-Linux-x64.AppImage"),
@@ -178,7 +196,9 @@ async fn download(r: Release) -> Result<PathBuf, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let suffix = if cfg!(windows) {
+    let suffix = if portable() {
+        if cfg!(windows) { "zip" } else { "tar.gz" }
+    } else if cfg!(windows) {
         "exe"
     } else if cfg!(target_os = "macos") {
         "pkg"
@@ -220,7 +240,53 @@ async fn download(r: Release) -> Result<PathBuf, String> {
     }
     result
 }
+/// A portable copy: once this process has ended, the new archive is unpacked over the copy's
+/// folder (its own folder "Secpar" inside it is stripped) and the app opens again. Settings live
+/// in the user's profile, as for an installed copy, so nothing else changes.
+fn launch_portable_update(path: &std::path::Path, root: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        const SCRIPT: &str = "n=0; while kill -0 \"$1\" 2>/dev/null; do n=$((n+1)); [ \"$n\" -lt 200 ] || exit 1; sleep 0.1; done
+tar -xzf \"$2\" -C \"$3\" --strip-components=1 || exit 1
+rm -f \"$2\"
+exec setsid -f \"$3/secpar\" --restarted </dev/null >/dev/null 2>&1";
+        std::process::Command::new("/bin/sh")
+            .args(["-c", SCRIPT, "secpar-update", &std::process::id().to_string()])
+            .arg(path).arg(root)
+            .spawn()
+            .map_err(|_| "Could not start the update")?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const SCRIPT: &str = "$ErrorActionPreference='Stop'; \
+            Wait-Process -Id ([int]$env:SECPAR_PID) -Timeout 30 -ErrorAction SilentlyContinue; \
+            $t=Join-Path ([IO.Path]::GetTempPath()) ('secpar-portable-'+[guid]::NewGuid()); \
+            Expand-Archive -LiteralPath $env:SECPAR_ARCHIVE -DestinationPath $t; \
+            Copy-Item -Path (Join-Path $t 'Secpar\\*') -Destination $env:SECPAR_ROOT -Recurse -Force; \
+            Remove-Item -Recurse -Force $t; Remove-Item -Force $env:SECPAR_ARCHIVE; \
+            Start-Process -FilePath (Join-Path $env:SECPAR_ROOT 'secpar-desktop.exe') -ArgumentList '--restarted'";
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SCRIPT])
+            .env("SECPAR_PID", std::process::id().to_string())
+            .env("SECPAR_ARCHIVE", path)
+            .env("SECPAR_ROOT", root)
+            .creation_flags(0x0800_0000 | 0x0000_0200) // no window, own process group
+            .spawn()
+            .map_err(|_| "Could not start the update")?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (path, root);
+        Err("Portable copies are made for Windows and Linux".into())
+    }
+}
 fn launch_installer(path: &std::path::Path) -> Result<(), String> {
+    if let Some(root) = portable_root() {
+        return launch_portable_update(path, &root);
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -487,7 +553,15 @@ impl Panel {
                                     // would only hide it in the tray, so end the process.
                                     #[cfg(target_os = "linux")]
                                     crate::tray::quit(ctx);
-                                    if packaged() { "Installing update. Enter your password when asked; Secpar will reopen.".into() }
+                                    // Windows, portable: the files can only be replaced once this
+                                    // process has ended (an installer ends it itself).
+                                    #[cfg(windows)]
+                                    if portable() {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                        std::thread::spawn(|| { std::thread::sleep(Duration::from_millis(1500)); std::process::exit(0); });
+                                    }
+                                    if portable() { "Updating. Secpar will reopen.".into() }
+                                    else if packaged() { "Installing update. Enter your password when asked; Secpar will reopen.".into() }
                                     else if cfg!(target_os = "linux") { "Installing update. Secpar will reopen.".into() }
                                     else { "Installer opened. Approve its system prompt to continue.".into() }
                                 },
@@ -496,8 +570,10 @@ impl Panel {
                         }
                         return;
                     }
+                    // A portable copy has no hosting service to install for it: it downloads the
+                    // archive and unpacks it itself.
                     #[cfg(windows)]
-                    if !self.fallback {
+                    if !self.fallback && !portable() {
                         if ui.add_enabled(!self.busy && !streaming && self.release.is_some(), egui::Button::new("Install update").min_size(size)).clicked() {
                             self.start_silent_install(ctx);
                         }
@@ -526,6 +602,18 @@ impl Panel {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn a_portable_copy_is_found_by_its_mark() {
+        let dir = std::env::temp_dir().join(format!("secpar-portable-test-{}", std::process::id()));
+        let bin = dir.join("Secpar/usr/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let root = dir.join("Secpar");
+        assert_eq!(portable_root_of(&bin.join("secpar-desktop")), None);
+        std::fs::write(root.join(PORTABLE_MARK), "").unwrap();
+        assert_eq!(portable_root_of(&bin.join("secpar-desktop")), Some(root.clone()));
+        assert_eq!(portable_root_of(&root.join("secpar-desktop.exe")), Some(root.clone()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn messages_use_one_ellipsis_character() {
         assert_eq!(INSTALL_WARNING, "Installing restarts Secpar and ends any active stream.");

@@ -1,5 +1,5 @@
 //! This device's camera, sent to the host while the stream runs (docs/stream-protocol.md, Camera):
-//! the first camera found (through SDL: Media Foundation on Windows, AVFoundation on macOS; through
+//! the camera chosen in Settings or the stream bar, else the first found (through SDL: Media Foundation on Windows, AVFoundation on macOS; through
 //! GStreamer's V4L2 source on Linux), cropped to 16:9, scaled to 1280x720 and sent as JPEG, up to
 //! 30 a second. The host's virtual camera takes MJPEG as it is, so it never re-encodes.
 #[cfg(not(target_os = "linux"))]
@@ -25,7 +25,7 @@ pub struct Capture {
 impl Capture {
     /// Starts capturing into `feed`: (frame number, `captureUs` u64 then JPEG). Problems (no
     /// camera, permission denied) show up in [Capture::problem] and capture stops.
-    pub fn start(feed: mpsc::Sender<(u32, Vec<u8>)>) -> Capture {
+    pub fn start(feed: mpsc::Sender<(u32, Vec<u8>)>, source: String) -> Capture {
         let stop = Arc::new(AtomicBool::new(false));
         let problem = Arc::new(Mutex::new(None));
         let thread = {
@@ -33,7 +33,7 @@ impl Capture {
             std::thread::Builder::new()
                 .name("secpar-cam".into())
                 .spawn(move || {
-                    if let Err(error) = run(&feed, &stop) {
+                    if let Err(error) = run(&feed, &source, &stop) {
                         secpar_client::connlog::note("cam", "client", &error, 0);
                         *problem.lock().unwrap() = Some(error);
                     }
@@ -107,21 +107,52 @@ impl Drop for Surface {
     }
 }
 
+/// The cameras SDL sees, by id and name. Secpar's own virtual camera (on a computer that also
+/// hosts) is left out: sending it back would loop.
 #[cfg(not(target_os = "linux"))]
-fn run(feed: &mpsc::Sender<(u32, Vec<u8>)>, stop: &AtomicBool) -> Result<(), String> {
-    let _sdl = Sdl::init()?;
-    // SAFETY: every pointer SDL hands out is checked and released by its guard.
-    let camera = unsafe {
+fn listed() -> Vec<(SDL_CameraID, String)> {
+    let mut out = Vec::new();
+    // SAFETY: the id list is SDL's allocation, freed once read; names are SDL's own strings.
+    unsafe {
         let mut count = 0;
         let ids = SDL_GetCameras(&mut count);
-        if ids.is_null() || count < 1 {
-            if !ids.is_null() {
-                sdl3_sys::stdinc::SDL_free(ids.cast());
-            }
-            return Err("No camera found on this device".into());
+        if ids.is_null() {
+            return out;
         }
-        let first = *ids;
+        for &id in std::slice::from_raw_parts(ids, count.max(0) as usize) {
+            let name = SDL_GetCameraName(id);
+            let name = if name.is_null() { String::new() } else { std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned() };
+            if !name.contains("Secpar Camera") {
+                out.push((id, if name.is_empty() { "Camera".into() } else { name }));
+            }
+        }
         sdl3_sys::stdinc::SDL_free(ids.cast());
+    }
+    out
+}
+
+/// The cameras here, by name.
+#[cfg(not(target_os = "linux"))]
+pub fn cameras() -> Vec<String> {
+    let Ok(_sdl) = Sdl::init() else { return Vec::new() };
+    listed().into_iter().map(|(_, name)| name).collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run(feed: &mpsc::Sender<(u32, Vec<u8>)>, source: &str, stop: &AtomicBool) -> Result<(), String> {
+    let _sdl = Sdl::init()?;
+    let found = listed();
+    let first = match found.iter().find(|(_, name)| !source.is_empty() && name == source) {
+        Some((id, _)) => *id,
+        None => {
+            if !source.is_empty() {
+                secpar_client::connlog::note("cam", "client", &format!("{source} is not here; using the first camera"), 0);
+            }
+            found.first().map(|(id, _)| *id).ok_or("No camera found on this device")?
+        }
+    };
+    // SAFETY: every pointer SDL hands out is checked and released by its guard.
+    let camera = unsafe {
         // Ask for 720p at 30; SDL picks the nearest the camera has.
         let spec = SDL_CameraSpec {
             format: SDL_PIXELFORMAT_UNKNOWN,
@@ -242,15 +273,59 @@ fn encode(capture_us: u64, rgb: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Linux: the first V4L2 camera through GStreamer (already the Linux client's media stack), decoded
 /// to RGB at up to 1280x720, then cropped to 16:9 and scaled here.
+/// The V4L2 cameras here: (device node, name). A webcam's extra nodes (metadata) and Secpar's own
+/// loopback camera on a computer that also hosts are left out. Names that repeat get their node.
 #[cfg(target_os = "linux")]
-fn run(feed: &mpsc::Sender<(u32, Vec<u8>)>, stop: &AtomicBool) -> Result<(), String> {
-    use gstreamer::prelude::*;
+fn listed() -> Vec<(String, String)> {
+    let Ok(dir) = std::fs::read_dir("/sys/class/video4linux") else { return Vec::new() };
+    let mut found: Vec<(u32, String, String)> = dir
+        .flatten()
+        .filter_map(|e| {
+            let node = e.file_name().to_string_lossy().into_owned();
+            let number: u32 = node.strip_prefix("video")?.parse().ok()?;
+            let read = |f: &str| std::fs::read_to_string(e.path().join(f)).map(|s| s.trim().to_string()).unwrap_or_default();
+            if read("index").parse::<u32>().unwrap_or(0) != 0 {
+                return None;
+            }
+            let name = read("name");
+            if name.contains("Secpar Camera") {
+                return None;
+            }
+            Some((number, format!("/dev/{node}"), if name.is_empty() { "Camera".into() } else { name }))
+        })
+        .collect();
+    found.sort();
+    let names: Vec<String> = found.iter().map(|f| f.2.clone()).collect();
+    found
+        .into_iter()
+        .map(|(_, path, name)| {
+            let label = if names.iter().filter(|n| **n == name).count() > 1 { format!("{name} ({})", path.trim_start_matches("/dev/")) } else { name };
+            (path, label)
+        })
+        .collect()
+}
+
+/// The cameras here, by name.
+#[cfg(target_os = "linux")]
+pub fn cameras() -> Vec<String> {
+    listed().into_iter().map(|(_, name)| name).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn run(feed: &mpsc::Sender<(u32, Vec<u8>)>, source: &str, stop: &AtomicBool) -> Result<(), String> {
     gstreamer::init().map_err(|_| "The camera system could not start".to_string())?;
-    let has_camera = std::fs::read_dir("/sys/class/video4linux").map(|d| d.count() > 0).unwrap_or(false);
-    if !has_camera {
-        return Err("No camera found on this device".into());
-    }
-    run_from("v4l2src", feed, stop)
+    let found = listed();
+    let path = match found.iter().find(|(_, name)| !source.is_empty() && name == source) {
+        Some((path, _)) => path.clone(),
+        None => {
+            if !source.is_empty() {
+                secpar_client::connlog::note("cam", "client", &format!("{source} is not here; using the first camera"), 0);
+            }
+            found.first().map(|(path, _)| path.clone()).ok_or("No camera found on this device")?
+        }
+    };
+    secpar_client::connlog::note("cam", "client", &format!("opening {path}"), 0);
+    run_from(&format!("v4l2src device={path}"), feed, stop)
 }
 
 /// [run] from any GStreamer source description (tests use a test picture).

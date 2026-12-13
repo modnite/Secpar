@@ -119,13 +119,14 @@ A client can send its microphone to the host, which shows it to apps as a microp
 - `dev.stop` from the client removes the virtual microphone. Ending the stream or the connection does too.
 - MIC packets carry Opus at 48 kHz, one channel, 20 ms per packet, with in-band FEC. The host keeps a short jitter buffer (about 40 ms), recovers a single lost packet from the next one's FEC and conceals longer gaps. The host drops MIC packets for a device it has not made ready, and for a friend whose gate no longer allows `mic`.
 - `kind` is `mic` or `cam` (Camera below). Other kinds are refused with `dev.stop` code `no_device`.
+- Which microphone or camera feeds the stream is the client's own choice (Settings or the stream bar). Switching mid-stream changes only the client's capture; the host's device and the exchange above stay as they are.
 - The virtual microphone: on Linux a PipeWire source made with `pw-loopback`; on Windows a USB Audio Class microphone made with VIIPER over the usbip-win2 driver (host/viiper), which Windows' own `usbaudio.sys` drives. Both are named "Secpar Microphone (device name)".
 
 ### Camera (phone→host)
 The same `dev.start`/`dev.ready`/`dev.stop` exchange with `"kind":"cam"`. The host lists `cam` in `welcome.caps` only when its owner allows it (Hosting, "Cameras from devices"), and only for the owner's own devices: friends' grants have no camera permission yet, so a friend's `dev.start` gets `not_allowed`.
 
 - Each camera frame is a 1280x720 JPEG (clients crop to 16:9 and scale; quality about 70), at most 30 a second. The client sends `captureUs` u64 ‖ the JPEG in CAM packets of at most 1152 bytes each, all with the frame's number in `frameId` and `frag`/`count` set. There is no FEC and no resend: a frame missing a piece after 250 ms is dropped, and a frame older than the last one shown is ignored. A frame of more than 2048 pieces is refused.
-- The virtual camera: on Windows a USB Video Class camera made with VIIPER (host/viiper, device `secparcam`) that offers MJPEG 1280x720 at 30 fps, driven by Windows' own `usbvideo.sys` and named "Secpar Camera (device name)"; it shows the last frame again until a new one comes. On Linux the host writes the decoded frames to a v4l2loopback device the owner made (`sudo modprobe v4l2loopback card_label="Secpar Camera" exclusive_caps=1`).
+- The virtual camera: on Windows a USB Video Class camera made with VIIPER (host/viiper, device `secparcam`) that offers MJPEG 1280x720 at 30 fps, driven by Windows' own `usbvideo.sys` and named "Secpar Camera (device name)". Its USB serial number is derived from the device name, so Windows keeps a separate device, with its own name, for each client; it shows the last frame again until a new one comes. On Linux the host writes the decoded frames to a v4l2loopback device the owner made (`sudo modprobe v4l2loopback card_label="Secpar Camera" exclusive_caps=1`).
 
 ### Input (phone→host)
 ```json

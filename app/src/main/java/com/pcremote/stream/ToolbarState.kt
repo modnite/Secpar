@@ -74,6 +74,14 @@ interface ToolbarActions {
     fun setMuted(on: Boolean) {}
     fun setMic(on: Boolean) {}
     fun setCam(on: Boolean) {}
+    /** The microphones and cameras this device can send, and the one in use (see stream2/Sources.kt). */
+    fun micSources(): List<com.pcremote.stream2.Source> = emptyList()
+    fun camSources(): List<com.pcremote.stream2.Source> = emptyList()
+    fun micSource(): String = ""
+    fun camSource(): String = ""
+    /** A source picked in the stream bar: saved, and a running capture moves to it at once. */
+    fun pickMic(id: String) {}
+    fun pickCam(id: String) {}
     /** Full colour (4:4:4) on or off for the running stream; it is asked for again. */
     fun setFullColour(on: Boolean) {}
 }

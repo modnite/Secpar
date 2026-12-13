@@ -17,10 +17,20 @@ import java.nio.ByteBuffer
  * here) out of the microphone. Android encodes Opus from 10 (API 29); older devices are not offered
  * the microphone.
  *
+ * The speakerphone choice routes the call to the loudspeaker while the microphone runs, which is
+ * what makes Android use its speakerphone microphone and echo cancelling; it is undone on stop.
+ * A listed input is asked for as the preferred device.
+ *
  * [send] gets (packet number, captureUs u64 big-endian then the Opus packet). [failed] gets a short
  * reason once capture cannot go on; capture has stopped by then.
  */
-class MicCapture(private val send: (Int, ByteArray) -> Unit, private val failed: (String) -> Unit) {
+class MicCapture(
+    private val context: android.content.Context,
+    /** One of [MicSources]: automatic, the speakerphone, or a listed input. */
+    private val source: String,
+    private val send: (Int, ByteArray) -> Unit,
+    private val failed: (String) -> Unit,
+) {
     @Volatile private var running = true
     private val thread = Thread(::run, "pcr-mic").apply { priority = Thread.MAX_PRIORITY; start() }
 
@@ -38,6 +48,8 @@ class MicCapture(private val send: (Int, ByteArray) -> Unit, private val failed:
                 AudioFormat.ENCODING_PCM_16BIT, maxOf(min, FRAME_BYTES * 4))
         }.getOrNull()?.takeIf { it.state == AudioRecord.STATE_INITIALIZED }
         if (record == null) { failed("This device's microphone could not be opened"); return }
+        MicSources.device(context, source)?.let { record.setPreferredDevice(it) }
+        val speaker = if (source == MicSources.SPEAKERPHONE) Speakerphone(context).also { it.on() } else null
         val encoder = runCatching {
             MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS).apply {
                 configure(MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, RATE, 1).apply {
@@ -47,7 +59,7 @@ class MicCapture(private val send: (Int, ByteArray) -> Unit, private val failed:
                 start()
             }
         }.getOrNull()
-        if (encoder == null) { record.release(); failed("This device can't encode the microphone"); return }
+        if (encoder == null) { speaker?.off(); record.release(); failed("This device can't encode the microphone"); return }
         try {
             record.startRecording()
             val pcm = ByteArray(FRAME_BYTES)
@@ -86,7 +98,34 @@ class MicCapture(private val send: (Int, ByteArray) -> Unit, private val failed:
             if (running) failed("This device's microphone stopped")
         } finally {
             runCatching { record.stop() }; record.release()
+            speaker?.off()
             runCatching { encoder.stop() }; encoder.release()
+        }
+    }
+
+    /** Calls on the loudspeaker for as long as the microphone runs, then back as they were. */
+    private class Speakerphone(context: android.content.Context) {
+        private val am = context.getSystemService(android.media.AudioManager::class.java)
+        private var oldMode = android.media.AudioManager.MODE_NORMAL
+        @Suppress("DEPRECATION")
+        fun on() {
+            am ?: return
+            runCatching {
+                oldMode = am.mode
+                am.mode = android.media.AudioManager.MODE_IN_COMMUNICATION
+                if (Build.VERSION.SDK_INT >= 31) {
+                    am.availableCommunicationDevices.firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                        ?.let { am.setCommunicationDevice(it) }
+                } else am.isSpeakerphoneOn = true
+            }
+        }
+        @Suppress("DEPRECATION")
+        fun off() {
+            am ?: return
+            runCatching {
+                if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice() else am.isSpeakerphoneOn = false
+                am.mode = oldMode
+            }
         }
     }
 

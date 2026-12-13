@@ -55,6 +55,7 @@ mod tray;
 mod tray;
 mod updates;
 mod logs;
+mod sources;
 pub mod crash;
 mod viewer;
 #[cfg(target_os = "linux")]
@@ -612,6 +613,8 @@ impl App {
                 if let Some(handle)=&app.gpu {gpu::submit(handle,picture::Picture::bars(1280,720));app.gpu_live=true;}
             }
             app.stream_menu_open=std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("menu"));
+            // The microphone's source list open under its chevron.
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("mic-sources")) {app.stream_menu_open=true;app.menu_page=5;app.mic_asked=true;}
             app.show_stream_stats=std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("stats"));
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("resolution")) {app.menu_page=4;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("audio")) {app.menu_page=3;}
@@ -877,6 +880,29 @@ impl App {
         } else {
             self.mic_asked=true;
             self.send(Command::Mic(true));
+        }
+    }
+    /// A source picked in the stream bar: saved as the setting, and a running capture moves to it
+    /// at once (the host's device stays; only what feeds it changes).
+    fn pick_source(&mut self, camera: bool, name: String) {
+        if camera {
+            if self.client.cam_source == name { return; }
+            self.client.cam_source = name;
+            self.client.save();
+            if self.cam.take().is_some() {
+                let (feed,frames)=mpsc::channel(2);
+                self.send(Command::CamFeed(frames));
+                self.cam=Some(cam::Capture::start(feed,self.client.cam_source.clone()));
+            }
+        } else {
+            if self.client.mic_source == name { return; }
+            self.client.mic_source = name;
+            self.client.save();
+            if self.mic.take().is_some() {
+                let (feed,packets)=mpsc::channel(8);
+                self.send(Command::MicFeed(packets));
+                self.mic=Some(mic::Capture::start(feed,self.client.mic_source.clone()));
+            }
         }
     }
     /// The stream bar's Camera glyph: asks the host first; capture starts once it is ready.
@@ -1219,7 +1245,7 @@ impl App {
                 Event::Mic{on:true,..} => if self.mic_asked && self.mic.is_none() {
                     let (feed,packets)=mpsc::channel(8);
                     self.send(Command::MicFeed(packets));
-                    self.mic=Some(mic::Capture::start(feed));
+                    self.mic=Some(mic::Capture::start(feed,self.client.mic_source.clone()));
                 },
                 Event::Mic{on:false,reason} => {
                     self.mic=None;
@@ -1228,7 +1254,7 @@ impl App {
                 Event::Cam{on:true,..} => if self.cam_asked && self.cam.is_none() {
                     let (feed,frames)=mpsc::channel(2);
                     self.send(Command::CamFeed(frames));
-                    self.cam=Some(cam::Capture::start(feed));
+                    self.cam=Some(cam::Capture::start(feed,self.client.cam_source.clone()));
                 },
                 Event::Cam{on:false,reason} => {
                     self.cam=None;

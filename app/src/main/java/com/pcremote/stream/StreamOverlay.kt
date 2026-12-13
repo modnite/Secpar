@@ -126,7 +126,7 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, onLocalUi: (B
         }
         // The list hangs under the control that opened it, kept inside the screen.
         val top = StreamMenuModel.panelTop(strip).dp
-        val width = if (page == MenuPage.STATS) 300.dp else 230.dp
+        val width = if (page == MenuPage.STATS) 300.dp else if (page == MenuPage.MIC_SOURCE || page == MenuPage.CAM_SOURCE) 260.dp else 230.dp
         val start = (MenuTokens.BUTTON_MARGIN.dp + pageX).coerceAtMost(maxWidth - width - 12.dp).coerceAtLeast(12.dp)
         val shown = page
         val listMax = (maxHeight - top - 12.dp).coerceAtLeast(120.dp)
@@ -243,8 +243,28 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                 }
                 if (state.audioOn) Glyph(if (state.muted) R.drawable.lucide_volume_x else R.drawable.lucide_volume_2,
                     if (state.muted) "Unmute audio" else "Mute audio", on = state.muted) { state.muted = !state.muted; a.setMuted(state.muted) }
-                if (state.micOffered) Glyph(R.drawable.lucide_mic, "Microphone", on = state.micOn) { state.micOn = !state.micOn; a.setMic(state.micOn) }
-                if (state.camOffered) Glyph(R.drawable.lucide_video, "Camera", on = state.camOn) { state.camOn = !state.camOn; a.setCam(state.camOn) }
+                // Microphone and camera: the glyph turns it on and off; the chevron beside it picks
+                // which one is sent, on a page under it like the other dropdowns.
+                @Composable
+                fun Split(icon: Int, label: String, on: Boolean, page: MenuPage, click: () -> Unit) {
+                    var x by remember { mutableStateOf(0f) }
+                    val open = openPage == page
+                    Row(Modifier.padding(horizontal = 2.dp).height(34.dp).onGloballyPositioned { x = it.positionInRoot().x }
+                        .clip(RoundedCornerShape(50)).background(if (on) Color(0xFF122E26) else Color.Transparent)
+                        .border(1.dp, if (open) mint else Color.Transparent, RoundedCornerShape(50)),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(34.dp).semantics { contentDescription = label }.clickable(onClick = click), contentAlignment = Alignment.Center) {
+                            Icon(painterResource(icon), null, Modifier.size(17.dp), tint = if (on) mint else MenuColors.text)
+                        }
+                        Box(Modifier.width(20.dp).fillMaxHeight().semantics { contentDescription = "Choose the $label".lowercase().replaceFirstChar { it.uppercase() } }
+                            .clickable { toggle(page, with(density) { (x - barX).toDp() }) }, contentAlignment = Alignment.CenterStart) {
+                            Icon(painterResource(if (open) R.drawable.lucide_chevron_up else R.drawable.lucide_chevron_down), null,
+                                Modifier.size(12.dp), tint = if (open) mint else MenuColors.muted)
+                        }
+                    }
+                }
+                if (state.micOffered) Split(R.drawable.lucide_mic, "Microphone", state.micOn, MenuPage.MIC_SOURCE) { state.micOn = !state.micOn; a.setMic(state.micOn) }
+                if (state.camOffered) Split(R.drawable.lucide_video, "Camera", state.camOn, MenuPage.CAM_SOURCE) { state.camOn = !state.camOn; a.setCam(state.camOn) }
                 var statsX by remember { mutableStateOf(0f) }
                 Box(Modifier.onGloballyPositioned { statsX = it.positionInRoot().x }) {
                     Glyph(R.drawable.lucide_chart_no_axes_column_increasing, "Stream details", on = openPage == MenuPage.STATS) {
@@ -325,6 +345,19 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
                     if (state.audioOn) {
                         StreamMenuRow(R.drawable.lucide_clipboard, StreamMenuModel.AUDIO_COPY_DETAILS) { a.copyText(audioDetails) }
                         StreamMenuRow(R.drawable.lucide_volume_2, StreamMenuModel.AUDIO_REOPEN) { a.reopenAudio() }
+                    }
+                }
+                MenuPage.MIC_SOURCE, MenuPage.CAM_SOURCE -> {
+                    val camera = page == MenuPage.CAM_SOURCE
+                    val sources = remember(page) { if (camera) a.camSources() else a.micSources() }
+                    val chosen = remember(page) { if (camera) a.camSource() else a.micSource() }
+                    Text(StreamMenuModel.backTitle(page), color = MenuColors.muted, fontSize = 12.sp,
+                        modifier = Modifier.fillMaxWidth().padding(start = MenuTokens.ICON_X.dp, end = MenuTokens.ICON_X.dp, top = 6.dp, bottom = 4.dp))
+                    sources.forEach { source ->
+                        StreamMenuRow(if (camera) R.drawable.lucide_video else R.drawable.lucide_mic, source.label, checked = source.id == chosen) {
+                            if (camera) a.pickCam(source.id) else a.pickMic(source.id)
+                            close()
+                        }
                     }
                 }
                 MenuPage.MAIN -> Unit

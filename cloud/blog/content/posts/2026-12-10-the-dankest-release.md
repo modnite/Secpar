@@ -26,7 +26,7 @@ After this we go back to boring numbers: 4.2.1 and up. Enjoy it while it lasts.
 
 ## What's actually new in r69
 
-*Updated December 12: r69 kept growing after launch, so this post did too. Mic on Windows hosts, camera passthrough, two-step sign-in, the native cursor, the one-row stream bar and a smaller installer all landed in r69 respins. If you grabbed r69 early, download it again.*
+*Updated December 13: r69 kept growing after launch, so this post did too. Mic on Windows hosts, camera passthrough, picking your mic and camera, two-step sign-in, the native cursor, the one-row stream bar, crash reports, portable builds and a smaller installer all landed in r69 respins. If you grabbed r69 early, download it again.*
 
 **A new look.** Desktop and Android got a fresh coat that matches across platforms. Jump back into the computer you used last, Friends has its own page again with permissions right there, and settings run down the side when the window is wide. The logo and icon stay exactly as they are, because those are already perfect.
 
@@ -44,6 +44,12 @@ Android got all of this too.
 **The host fights for its CPU.** It turns out a busy PC (big builds, or a couple of Android emulators chewing through the processor) was starving the stream. The host now runs its video, network and loss-recovery work at high priority, so the stream comes first.
 
 **Your mic and your camera, on the other computer.** Hit the mic button in the stream bar and apps on the host see a "Secpar Microphone" with your voice. That works on Windows and Linux hosts, from desktop and Android. The camera button does the same with your webcam or phone camera, and apps see a "Secpar Camera". The host owner switches each one on under Host first (Microphones from devices, Cameras from devices). Friends only get the mic if you let them, and the camera only goes to your own computers. On a Linux host, load v4l2loopback once for the camera.
+
+**Pick your mic and camera.** There's a little arrow next to the mic and camera buttons in the stream bar now. Tap it and pick which one goes over, and it switches mid-stream without dropping anything. The same choice lives in Settings > Client. On a phone you can pick Speakerphone, so you're not stuck talking into the earpiece mic like it's 2004, plus any headset, USB or Bluetooth mic, and front or back camera. Each device's camera also shows up on the host with its own name now, instead of all of them borrowing the name of whichever laptop got there first.
+
+**Crash reports.** If Secpar ever falls over, it writes down where, and the next time you open it the report goes to me along with the logs. You get a little banner saying so. Speaking of which, the camera used to crash some Windows laptops the second you turned it on. Fixed.
+
+**Portable builds, and a smarter download button.** Windows and Linux now come as portable copies too: unzip, run, done. Nothing gets installed, and they still update themselves in place. The Windows portable one is for connecting to your stuff (hosting needs the installer, since that's where the service and drivers live), and the Linux one hosts as well. The download button on the site now figures out what you're on and hands you the right file, the way browser and chat app sites do. Everything else sits right under it, sorted by system.
 
 **Your account got locks.** Turn on two-step sign-in in Settings > General and every sign-in asks for a code from an authenticator app after your password, so a leaked password alone gets nobody into your computers. You get backup codes in case your phone takes a swim. There's also Sign out everywhere, and an email whenever a new device signs in to your account.
 

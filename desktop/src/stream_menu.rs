@@ -74,6 +74,8 @@ const CHIP_NAME_MAX: f32 = 140.;
 const BARS_W: f32 = 16. * 6. - 2.;
 const GAP: f32 = 8.;
 const GLYPH: f32 = 32.;
+/// The chevron beside the microphone and camera glyphs, which picks the device.
+const SPLIT: f32 = 16.;
 /// A dropdown with only its icon and chevron; its value adds its slot and a 6-point gap.
 const DROP_COMPACT: f32 = 12. + 16. + 6. + 10. + 10.;
 /// The bar's translucent fill: the stream shows through it (owner, 2026-12-12).
@@ -155,7 +157,8 @@ impl App {
             let mut drops:Vec<(u8,Icon,&str,String,&str)>=vec![(4,Icon::Ratio,"Resolution",resolution_label(self.options.width,self.options.height),"2560 × 1440")];
             if self.displays.len()>1 {drops.push((2,Icon::Display,"Display",display_name,"Display 88"));}
             drops.push((1,Icon::Decoder,"Decoder",decoder_short(self.client.decoder).into(),"Hardware"));
-            let glyphs=usize::from(self.client.audio)+usize::from(mic_offered)+usize::from(cam_offered)+4;
+            // The microphone and camera chevrons take about one more glyph between them.
+            let glyphs=usize::from(self.client.audio)+usize::from(mic_offered)+usize::from(cam_offered)+usize::from(mic_offered||cam_offered)+4;
             let mut clicks=(false,false,false,false);
             let mut picked:Option<u8>=None;
             let (mut mute_click,mut mic_click,mut cam_click,mut colour_click)=(false,false,false,false);
@@ -243,8 +246,34 @@ impl App {
                                     (hit.clicked(),rect)
                                 };
                                 if self.client.audio && glyph(ui,if muted {Icon::Mute} else {Icon::Audio},if muted {"Unmute audio"} else {"Mute audio"},true,muted).0 {mute_click=true;}
-                                if mic_offered && glyph(ui,Icon::Mic,if self.mic_asked && self.mic.is_none() {"Microphone: starting"} else if self.mic.is_some() {"Stop sending your microphone"} else {"Send your microphone"},true,self.mic.is_some()).0 {mic_click=true;}
-                                if cam_offered && glyph(ui,Icon::Video,if self.cam_asked && self.cam.is_none() {"Camera: starting"} else if self.cam.is_some() {"Stop sending your camera"} else {"Send your camera"},true,self.cam.is_some()).0 {cam_click=true;}
+                                // Microphone and camera: the glyph turns it on and off; the chevron beside it
+                                // picks which one is sent, on a page under it like the other dropdowns.
+                                let split=|ui:&mut egui::Ui,kind:Icon,tip:&str,sources:&str,on:bool,open:bool|{
+                                    let (rect,_)=ui.allocate_exact_size(Vec2::new(GLYPH+SPLIT,GLYPH),Sense::hover());
+                                    let toggle=ui.interact(Rect::from_min_size(rect.min,Vec2::new(GLYPH,GLYPH)),ui.id().with((tip,0)),Sense::click()).on_hover_text(tip);
+                                    let chevron=ui.interact(Rect::from_min_max(egui::pos2(rect.left()+GLYPH-4.,rect.top()),rect.max),ui.id().with((tip,1)),Sense::click()).on_hover_text(sources);
+                                    if on||open||toggle.hovered()||chevron.hovered() {
+                                        ui.painter().rect_filled(rect,16.,if on {Color32::from_rgb(18,46,38)} else {Color32::from_rgb(22,29,39)});
+                                    }
+                                    if open {ui.painter().rect_stroke(rect,16.,Stroke::new(1.,design::ACCENT),egui::StrokeKind::Inside);}
+                                    icon(ui,kind,Rect::from_center_size(egui::pos2(rect.left()+GLYPH/2.,rect.center().y),egui::vec2(16.,16.)),if on||toggle.hovered() {design::ACCENT} else {TEXT});
+                                    icon(ui,if open {Icon::ChevronUp} else {Icon::ChevronDown},Rect::from_center_size(egui::pos2(rect.right()-10.,rect.center().y),egui::vec2(11.,11.)),if chevron.hovered()||open {design::ACCENT} else {MUTED});
+                                    (toggle.clicked(),chevron.clicked(),rect)
+                                };
+                                if mic_offered {
+                                    let tip=if self.mic_asked && self.mic.is_none() {"Microphone: starting"} else if self.mic.is_some() {"Stop sending your microphone"} else {"Send your microphone"};
+                                    let (toggle,pick,rect)=split(ui,Icon::Mic,tip,"Choose the microphone",self.mic.is_some(),open_page==Some(5));
+                                    if toggle {mic_click=true;}
+                                    if pick {picked=Some(5);}
+                                    if open_page==Some(5) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
+                                }
+                                if cam_offered {
+                                    let tip=if self.cam_asked && self.cam.is_none() {"Camera: starting"} else if self.cam.is_some() {"Stop sending your camera"} else {"Send your camera"};
+                                    let (toggle,pick,rect)=split(ui,Icon::Video,tip,"Choose the camera",self.cam.is_some(),open_page==Some(6));
+                                    if toggle {cam_click=true;}
+                                    if pick {picked=Some(6);}
+                                    if open_page==Some(6) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
+                                }
                                 let (details,rect)=glyph(ui,Icon::Stats,"Stream details",true,open_page==Some(3));
                                 if details {picked=Some(3);}
                                 if open_page==Some(3) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
@@ -324,7 +353,7 @@ impl App {
             return;
         }
         let page=self.menu_page;
-        let w=if page==3 {300.} else {220.};
+        let w=if page==3 {300.} else if page>=5 {280.} else {220.};
         let at=egui::pos2(at.x.min(ctx.content_rect().width()-w-28.).max(12.),at.y);
         let panel=egui::Area::new(egui::Id::new("stream-menu-panel")).order(egui::Order::Foreground)
             .fixed_pos(at).show(ctx,|ui|{
@@ -349,6 +378,19 @@ impl App {
                                 self.stream_menu_open=false;
                             }
                         }
+                    } else if page==5 || page==6 {
+                        let camera=page==6;
+                        let (names,default,chosen)=if camera {(crate::sources::cameras(Some(ctx)),crate::sources::FIRST_CAMERA,self.client.cam_source.clone())} else {(crate::sources::microphones(Some(ctx)),crate::sources::DEFAULT_MIC,self.client.mic_source.clone())};
+                        let kind=if camera {Icon::Video} else {Icon::Mic};
+                        let mut pick=None;
+                        ui.horizontal(|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(if camera {"Camera to send"} else {"Microphone to send"}).size(11.).color(MUTED));});
+                        ui.add_space(4.);
+                        if row(ui,kind,default,"",false,chosen.is_empty(),false).clicked(){pick=Some(String::new());}
+                        let mut rows=|ui:&mut egui::Ui|{for name in &names {if row(ui,kind,name,"",false,chosen==*name,false).clicked(){pick=Some(name.clone());}}};
+                        // A long list scrolls; a short one shows as it is.
+                        if names.len()>8 {design::scroll(ui, egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-150.).max(80.)),|ui|rows(ui));} else {rows(ui);}
+                        if names.is_empty() {ui.horizontal(|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new("Looking…").size(12.).color(MUTED));});}
+                        if let Some(name)=pick {self.pick_source(camera,name);self.stream_menu_open=false;}
                     } else if page==2 {
                         let mut selected=None;
                         design::scroll(ui, egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-90.).max(80.)),|ui|{

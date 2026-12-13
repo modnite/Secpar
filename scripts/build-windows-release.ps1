@@ -143,6 +143,18 @@ try {
     Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
     & (Join-Path $setupBin 'secpar-pack.exe') (Join-Path $setupBin 'secpar-setup.exe') $stage $installer
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath $installer)) { throw 'Packing the installer failed' }
+    # The portable copy: the same files in a zip, to run from any folder without installing.
+    # The mark file tells the app to update by unpacking the next zip over its folder. Hosting
+    # needs the installed service, so a portable copy is for connecting to other PCs.
+    $portableDir = Join-Path $HostTarget 'release/secpar-portable'
+    Remove-Item -LiteralPath $portableDir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path (Join-Path $portableDir 'Secpar') -Force | Out-Null
+    Copy-Item -Path (Join-Path $stage '*') -Destination (Join-Path $portableDir 'Secpar') -Recurse -Force
+    Set-Content -LiteralPath (Join-Path $portableDir 'Secpar/secpar-portable') -Value 'This copy of Secpar runs without installing. Updates unpack over this folder.'
+    $portable = Join-Path $HostTarget 'release/Secpar-Windows-x64-portable.zip'
+    Remove-Item -LiteralPath $portable -Force -ErrorAction SilentlyContinue
+    Compress-Archive -Path (Join-Path $portableDir 'Secpar') -DestinationPath $portable -CompressionLevel Optimal
+    Remove-Item -LiteralPath $portableDir -Recurse -Force
     Remove-Item -LiteralPath $stage -Recurse -Force
     Remove-Item Env:SECPAR_SETUP_VERSION
     Write-Output $installer
