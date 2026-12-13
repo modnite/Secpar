@@ -266,11 +266,7 @@ fn install_driver() {
             return;
         }
         // Marks the driver as Secpar's, so the uninstaller removes it and nothing else.
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("reg")
-            .args(["add", r"HKLM\SOFTWARE\Secpar", "/v", "ControllerDriver", "/t", "REG_DWORD", "/d", "1", "/f"])
-            .creation_flags(0x0800_0000)
-            .status();
+        crate::win::sys::set_machine_dword(r"SOFTWARE\Secpar", "ControllerDriver", 1);
         let (id, path) = (wide(HARDWARE_ID), wide(&inf.to_string_lossy()));
         let _ = UpdateDriverForPlugAndPlayDevicesW(None, PCWSTR(id.as_ptr()), PCWSTR(path.as_ptr()), UPDATEDRIVERFORPLUGANDPLAYDEVICES_FLAGS(0), None);
     }

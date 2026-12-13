@@ -7,6 +7,10 @@ fn main() -> eframe::Result {
     match std::env::args().nth(1).as_deref() {
         Some("--service") => return Ok(pc_remote_host::service::run()),
         Some("--server") => return Ok(pc_remote_host::server::run()),
+        Some(pc_remote_host::service::CONTROL_ARG) => {
+            pc_remote_host::service::control_from_args();
+            return Ok(());
+        }
         _ => {}
     }
     // A notification button starts this program with a signed link. It answers and exits.
@@ -47,6 +51,7 @@ fn main() -> eframe::Result {
     #[cfg(windows)]
     {
         let _ = pc_remote_host::win::sys::register_send_verb();
+        secpar_desktop::remove_old_portable_files();
         // Crash reports for this app (not the hosting service or server above).
         secpar_desktop::crash::install();
     }

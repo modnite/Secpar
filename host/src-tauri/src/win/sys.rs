@@ -8,7 +8,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
-use windows::Win32::System::Registry::{RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::{RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD, REG_SZ, RRF_RT_REG_SZ};
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 
 pub fn pc_name() -> String {
@@ -108,6 +108,25 @@ pub fn pick(owner: Option<windows::Win32::Foundation::HWND>, folder: bool) -> Op
         CoTaskMemFree(Some(p.0 as _));
         s.map(Into::into)
     }
+}
+
+/// Sets a text value under HKEY_LOCAL_MACHINE (SYSTEM only), creating the key. Done through the
+/// API rather than reg.exe: unsigned programs that run registry tools look like malware.
+pub fn set_machine_string(key: &str, name: &str, value: &str) -> bool {
+    let value: Vec<u16> = value.encode_utf16().chain([0]).collect();
+    set_machine(key, name, REG_SZ.0, value.as_ptr().cast(), (value.len() * 2) as u32)
+}
+
+/// Sets a number value under HKEY_LOCAL_MACHINE (SYSTEM only), creating the key.
+pub fn set_machine_dword(key: &str, name: &str, value: u32) -> bool {
+    set_machine(key, name, REG_DWORD.0, (&raw const value).cast(), 4)
+}
+
+fn set_machine(key: &str, name: &str, kind: u32, data: *const std::ffi::c_void, size: u32) -> bool {
+    let key: Vec<u16> = key.encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: NUL-terminated wide strings, and `data` points at `size` readable bytes.
+    unsafe { RegSetKeyValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), kind, Some(data), size).is_ok() }
 }
 
 const SEND_VERB: PCWSTR = w!(r"Software\Classes\*\shell\Secpar.Send");

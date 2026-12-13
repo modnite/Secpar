@@ -7,6 +7,10 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("--service") => return pc_remote_host::service::run(),
         Some("--server") => return pc_remote_host::server::run(),
+        Some(pc_remote_host::service::CONTROL_ARG) => {
+            pc_remote_host::service::control_from_args();
+            return;
+        }
         _ => {}
     }
     // The combined package uses one desktop UI; service/server modes above retain

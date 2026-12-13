@@ -165,13 +165,25 @@ async fn watch_lock(agent: AgentHandle, ui: broadcast::Sender<Value>) {
 /// service too, so this never undoes a quit.
 async fn start_tray(store: Arc<Mutex<Store>>) {
     let mut last_try: Option<std::time::Instant> = None;
+    // The window that installed this version asked to be opened again (see update::mark_reopen).
+    let mut reopen = crate::update::take_reopen(&crate::data_dir());
+    let reopen_until = std::time::Instant::now() + Duration::from_secs(120);
     loop {
         if let Some(token) = win::session::user_token() {
+            if reopen {
+                // Opened as from its shortcut: a new window, or the tray's window when one runs.
+                reopen = false;
+                last_try = Some(std::time::Instant::now());
+                let _ = win::session::spawn(*token, "secpar-desktop.exe", "", true);
+            }
             let due = last_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
             if due && store.lock().unwrap().config().autostart && !tray_running() {
                 last_try = Some(std::time::Instant::now());
                 let _ = win::session::spawn(*token, "secpar-desktop.exe", "--hidden", true);
             }
+        }
+        if reopen && std::time::Instant::now() > reopen_until {
+            reopen = false; // nobody signed in to open it for
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
     }

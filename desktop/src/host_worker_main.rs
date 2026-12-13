@@ -2,5 +2,7 @@
 
 fn main() {
     #[cfg(windows)]
-    pc_remote_host::server::run();
+    if !pc_remote_host::service::control_from_args() {
+        pc_remote_host::server::run();
+    }
 }
