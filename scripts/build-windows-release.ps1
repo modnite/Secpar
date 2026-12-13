@@ -153,7 +153,10 @@ try {
     Set-Content -LiteralPath (Join-Path $portableDir 'Secpar/secpar-portable') -Value 'This copy of Secpar runs without installing. Updates unpack over this folder.'
     $portable = Join-Path $HostTarget 'release/Secpar-Windows-x64-portable.zip'
     Remove-Item -LiteralPath $portable -Force -ErrorAction SilentlyContinue
-    Compress-Archive -Path (Join-Path $portableDir 'Secpar') -DestinationPath $portable -CompressionLevel Optimal
+    # Windows' own tar (bsdtar) writes zip entries with forward slashes, as every unzip tool
+    # expects; Compress-Archive in Windows PowerShell writes backslashes.
+    & tar.exe -a -c -f $portable -C $portableDir Secpar
+    if ($LASTEXITCODE -or !(Test-Path -LiteralPath $portable)) { throw 'Packing the portable zip failed' }
     Remove-Item -LiteralPath $portableDir -Recurse -Force
     Remove-Item -LiteralPath $stage -Recurse -Force
     Remove-Item Env:SECPAR_SETUP_VERSION
