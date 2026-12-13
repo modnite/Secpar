@@ -88,6 +88,7 @@ impl Host {
             checked: None,
             mic,
             cam,
+            devices: Default::default(),
         })
     }
 }
@@ -174,6 +175,16 @@ pub struct HostSession {
     /// The device's microphone and camera on this PC, once `dev.start` made them; the stream feeds them.
     mic: crate::mic::Slot,
     cam: crate::cam::Slot,
+    /// What the device last asked for, per kind (`[mic, cam]`), and whether one is being made.
+    devices: Arc<Mutex<[DevWant; 2]>>,
+}
+
+/// One kind of device's requests. Making a device takes a moment; a `dev.start` meanwhile waits
+/// for the one under way, and a `dev.stop` meanwhile removes it as soon as it exists.
+#[derive(Default, Clone, Copy)]
+struct DevWant {
+    wanted: bool,
+    starting: bool,
 }
 
 /// True once a friend's gate is closed. Reads the lock state at most every 20 ms, and an
@@ -207,31 +218,52 @@ impl HostSession {
         if self.gate.as_ref().is_some_and(|g| !g.has(kind)) {
             return stop("not_allowed", if kind == "cam" { "The owner has not allowed your camera on this computer." } else { "The owner has not allowed your microphone on this computer." });
         }
-        let ready = if kind == "cam" { self.cam.lock().unwrap().is_some() } else { self.mic.lock().unwrap().is_some() };
-        if ready {
-            return Some(ServerMsg::DevReady { kind: kind.into() });
-        }
         let (ok, why) = if kind == "cam" { crate::cam::status() } else { crate::mic::status() };
-        if !ok {
-            return stop("no_device", why);
+        let index = usize::from(kind == "cam");
+        {
+            let mut devices = self.devices.lock().unwrap();
+            let ready = if kind == "cam" { self.cam.lock().unwrap().is_some() } else { self.mic.lock().unwrap().is_some() };
+            if ready {
+                devices[index].wanted = true;
+                return Some(ServerMsg::DevReady { kind: kind.into() });
+            }
+            if !ok {
+                return stop("no_device", why);
+            }
+            devices[index].wanted = true;
+            if devices[index].starting {
+                return None; // the one under way answers
+            }
+            devices[index].starting = true;
         }
         let name = match &self.gate {
             Some(gate) => gate.handle(),
             None => self.store.lock().unwrap().device_name(&self.device).unwrap_or_default(),
         };
-        let (mic, cam, out, kind) = (self.mic.clone(), self.cam.clone(), self.notify.clone(), kind.to_string());
+        let (mic, cam, out, kind, devices) = (self.mic.clone(), self.cam.clone(), self.notify.clone(), kind.to_string(), self.devices.clone());
         std::thread::spawn(move || {
-            let made = if kind == "cam" {
-                crate::cam::Cam::start(&name).map(|c| *cam.lock().unwrap() = Some(c))
+            let made: Result<Option<Box<dyn Send>>, String> = if kind == "cam" {
+                crate::cam::Cam::start(&name).map(|c| {
+                    let mut devices = devices.lock().unwrap();
+                    devices[index].starting = false;
+                    // Turned off while it was being made: it goes again at once.
+                    if devices[index].wanted { *cam.lock().unwrap() = Some(c); None } else { Some(Box::new(c) as Box<dyn Send>) }
+                })
             } else {
-                crate::mic::Mic::start(&name).map(|m| *mic.lock().unwrap() = Some(m))
+                crate::mic::Mic::start(&name).map(|m| {
+                    let mut devices = devices.lock().unwrap();
+                    devices[index].starting = false;
+                    if devices[index].wanted { *mic.lock().unwrap() = Some(m); None } else { Some(Box::new(m) as Box<dyn Send>) }
+                })
             };
             let out = out.lock().unwrap().clone();
             match made {
-                Ok(()) => {
+                Ok(None) => {
                     out.send(ServerMsg::DevReady { kind });
                 }
+                Ok(Some(unwanted)) => drop(unwanted),
                 Err(error) => {
+                    devices.lock().unwrap()[index] = DevWant::default();
                     crate::log::line(&format!("{kind}: {error}"));
                     out.send(ServerMsg::DevStop { kind, code: "no_device".into(), msg: error });
                 }
@@ -242,6 +274,11 @@ impl HostSession {
 
     /// Removes the device, off the control connection's thread.
     fn dev_stop(&self, kind: &str) {
+        if kind != "mic" && kind != "cam" {
+            return;
+        }
+        let mut devices = self.devices.lock().unwrap();
+        devices[usize::from(kind == "cam")].wanted = false;
         if kind == "mic" {
             if let Some(mic) = self.mic.lock().unwrap().take() {
                 std::thread::spawn(move || drop(mic));
