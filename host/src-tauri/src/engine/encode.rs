@@ -63,6 +63,13 @@ impl Encoder {
         { false }
     }
     pub fn codec(&self)->Codec {self.codec}
+    /// Native NVENC: the last encode's stages in µs (map, submit, GPU wait, lock, copy, unmap).
+    pub fn stages(&self)->Option<[u64;6]> {
+        match &self.backend {
+            Backend::Nvenc(e)=>Some(e.stages()),
+            #[allow(unreachable_patterns)] _=>None,
+        }
+    }
     /// Heals a client's loss without a key frame (a refresh sweep), when the encoder can.
     pub fn recover(&mut self)->bool {
         match &mut self.backend {

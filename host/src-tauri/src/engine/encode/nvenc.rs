@@ -14,7 +14,9 @@ fn checked(status:i32)->windows::core::Result<()> {
 }
 pub(super) struct Encoder {raw:NonNull<c_void>,kbps:Cell<u32>,refresh:bool,
     /// A client lost a frame: the next one starts a refresh sweep.
-    sweep:bool}
+    sweep:bool,
+    /// The last encode's stages in µs: map, submit, GPU wait, lock, copy, unmap.
+    stages:[u64;6]}
 impl Encoder {
     pub fn new(dev:&ID3D11Device,codec:Codec,(w,h):(u32,u32),fps:u32,kbps:u32)->windows::core::Result<Self> {
         Self::with_quality(dev,codec,(w,h),fps,kbps,1,true)
@@ -28,7 +30,7 @@ impl Encoder {
         let raw=NonNull::new(ptr).ok_or_else(||Error::from_hresult(HRESULT(0x80004005u32 as i32)))?;
         // SAFETY: the session just opened.
         let refresh=unsafe {secpar_nvenc_refresh(raw.as_ptr())};
-        Ok(Self {raw,kbps:Cell::new(kbps),refresh,sweep:false})
+        Ok(Self {raw,kbps:Cell::new(kbps),refresh,sweep:false,stages:[0;6]})
     }
     pub fn set_bitrate(&self,kbps:u32)->windows::core::Result<()> {
         if kbps==0||kbps>u32::MAX/1000 {return Err(Error::from_hresult(HRESULT(0x80070057u32 as i32)));}
@@ -37,6 +39,7 @@ impl Encoder {
         self.kbps.set(kbps);Ok(())
     }
     pub fn bitrate(&self)->u32 {self.kbps.get()}
+    pub fn stages(&self)->[u64;6] {self.stages}
     pub fn refreshing(&self)->bool {self.refresh}
     /// Heals a client's loss with one refresh sweep from the next frame. False without refresh.
     pub fn recover(&mut self)->bool {self.sweep|=self.refresh; self.refresh}
@@ -44,8 +47,11 @@ impl Encoder {
         let (mut data,mut len,mut key)=(std::ptr::null(),0,false);
         let mut timings=[0u64;6];
         let measure=secpar_stream::timing::enabled();
+        // Always timed (six clock reads): a frame slower than its slot is logged by stage.
         // SAFETY: texture and bridge are live; returned bytes remain valid until next encode/drop.
-        checked(unsafe {secpar_nvenc_encode(self.raw.as_ptr(),tex.as_raw(),capture_us,if idr {1} else if std::mem::take(&mut self.sweep) {2} else {0},&mut data,&mut len,&mut key,if measure {timings.as_mut_ptr()} else {std::ptr::null_mut()})})?;
+        let status=unsafe {secpar_nvenc_encode(self.raw.as_ptr(),tex.as_raw(),capture_us,if idr {1} else if std::mem::take(&mut self.sweep) {2} else {0},&mut data,&mut len,&mut key,timings.as_mut_ptr())};
+        self.stages=timings;
+        checked(status)?;
         if measure {
             use secpar_stream::timing::{self,Stage};
             let stages=[Stage::NvencMap,Stage::NvencSubmit,Stage::NvencWait,Stage::NvencLock,Stage::NvencCopy,Stage::NvencUnmap];

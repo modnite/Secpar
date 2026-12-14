@@ -897,7 +897,7 @@ impl Video {
                         if force && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_encode repeat=false");}
                         let t0 = Instant::now();
                         let encoded = self.enc.encode(&nv12, cap_us, force);
-                        { let took = t0.elapsed(); st.encode.add(took); st.late += (took > interval) as u32; cost.1 += took; cost.2 += 1; }
+                        { let took = t0.elapsed(); st.encode.add(took); st.late += (took > interval) as u32; st.slow(took, interval, self.enc.stages(), false, last_new); cost.1 += took; cost.2 += 1; }
                         cost.3 += 1;
                         match encoded {
                             Ok(outs) => {
@@ -968,7 +968,7 @@ impl Video {
                 // clock down, and its repeats took 13-14 ms on the main PC's NVENC (full colour)
                 // while busy frames took 11. Judged on those, gradual refresh went off for the
                 // rest of the stream and every loss after it was a key frame (pulsing).
-                { let took = t0.elapsed(); st.encode.add(took); st.late += (took > interval) as u32; if pending { cost.1 += took; cost.2 += 1; } }
+                { let took = t0.elapsed(); st.encode.add(took); st.late += (took > interval) as u32; st.slow(took, interval, self.enc.stages(), !pending, last_new); if pending { cost.1 += took; cost.2 += 1; } }
                 cost.3 += 1;
                 let outs = match encoded {
                     Ok(outs) => {
@@ -1222,6 +1222,9 @@ struct Pace {
     repeats: u32,
     /// Frames whose encoding took longer than a frame: each misses its slot (a doubled frame).
     late: u32,
+    /// The slowest of those: how long, its stages, a repeat or not, and how long the screen had
+    /// been still before it.
+    slowest: Option<(Duration, Option<[u64; 6]>, bool, Option<Duration>)>,
     convert: Spread,
     encode: Spread,
 }
@@ -1246,8 +1249,14 @@ impl Spread {
 }
 
 impl Pace {
+    /// Keeps the slowest encode that missed its slot.
+    fn slow(&mut self, took: Duration, interval: Duration, stages: Option<[u64; 6]>, repeat: bool, last_new: Option<Instant>) {
+        if took > interval && self.slowest.is_none_or(|(t, ..)| took > t) {
+            self.slowest = Some((took, stages, repeat, last_new.map(|at| at.elapsed())));
+        }
+    }
     fn new() -> Self {
-        Pace { since: Instant::now(), captured: 0, sent: 0, repeats: 0, late: 0, convert: Spread::default(), encode: Spread::default() }
+        Pace { since: Instant::now(), captured: 0, sent: 0, repeats: 0, late: 0, slowest: None, convert: Spread::default(), encode: Spread::default() }
     }
     fn maybe_log(&mut self) {
         let secs = self.since.elapsed().as_secs_f64();
@@ -1258,6 +1267,11 @@ impl Pace {
             "stream: per second {:.0} captured, {:.0} sent ({:.0} repeats); convert {}; encode {} ({} too slow for their slot)",
             self.captured as f64 / secs, self.sent as f64 / secs, self.repeats as f64 / secs, self.convert.text(), self.encode.text(), self.late
         ));
+        if let Some((took, stages, repeat, still)) = self.slowest {
+            let parts = stages.map_or(String::new(), |s| format!(": map {}, submit {}, GPU {}, lock {}, copy {}, unmap {} µs", s[0], s[1], s[2], s[3], s[4], s[5]));
+            let still = still.map_or("first picture".to_string(), |d| format!("{} ms after the last new picture", d.as_millis()));
+            crate::log::line(&format!("stream: slowest encode {:.1} ms ({}, {}){parts}", took.as_secs_f64() * 1000., if repeat { "repeat" } else { "new picture" }, still));
+        }
         *self = Pace::new();
     }
 }
