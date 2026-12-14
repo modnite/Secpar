@@ -76,8 +76,9 @@ fn asset_name() -> Option<&'static str> {
         ("linux", "x86_64") if packaged() => Some("Secpar-Linux-x64.pkg.tar.zst"),
         // Reserved for unified packages, never select the old client-only archives.
         ("linux", "x86_64") => Some("Secpar-Linux-x64.AppImage"),
-        ("macos", "x86_64") => Some("Secpar-macOS-x64.pkg"),
-        ("macos", "aarch64") => Some("Secpar-macOS-arm64.pkg"),
+        // The same archives the site offers; the update replaces the Secpar.app it runs from.
+        ("macos", "x86_64") => Some("Secpar-macOS-Intel.tar.gz"),
+        ("macos", "aarch64") => Some("Secpar-macOS-AppleSilicon.tar.gz"),
         _ => None,
     }
 }
@@ -201,7 +202,7 @@ async fn download(r: Release) -> Result<PathBuf, String> {
     } else if cfg!(windows) {
         "exe"
     } else if cfg!(target_os = "macos") {
-        "pkg"
+        "tar.gz"
     } else if packaged() {
         "pkg.tar.zst"
     } else {
@@ -346,8 +347,53 @@ exec /usr/bin/secpar-desktop --restarted";
             .spawn().map_err(|_| "Could not start the update")?;
         Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        launch_mac_update(path)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     open::that(path).map_err(|_| "Could not start the installer".into())
+}
+/// The Secpar.app this process runs from (…/Secpar.app/Contents/MacOS/SecparDesktop).
+#[cfg(target_os = "macos")]
+fn mac_bundle_of(exe: &std::path::Path) -> Option<PathBuf> {
+    let bundle = exe.parent()?.parent()?.parent()?;
+    (bundle.extension().is_some_and(|e| e == "app") && exe.parent()?.ends_with("Contents/MacOS")).then(|| bundle.to_path_buf())
+}
+/// macOS: once this process has ended, the new archive's Secpar.app takes the place of the one
+/// running now (under the same name, wherever it was put), and Secpar opens again. The archive
+/// was downloaded by Secpar itself, so it carries no quarantine flag and opens without Gatekeeper
+/// asking again. A folder the user may not write to (a standard account and /Applications) gets
+/// the archive opened in Finder instead.
+#[cfg(target_os = "macos")]
+fn launch_mac_update(path: &std::path::Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|_| "Could not find Secpar's app")?;
+    let bundle = mac_bundle_of(&exe).ok_or("Secpar is not running from Secpar.app. Download the update from secpar.win.")?;
+    let folder = bundle.parent().ok_or("Could not find Secpar's folder")?;
+    let probe = folder.join(format!(".secpar-update-check-{}", std::process::id()));
+    if std::fs::create_dir(&probe).is_err() {
+        open::that(path).map_err(|_| "Could not open the update")?;
+        return Err(format!("Secpar can't replace itself in {}. The update opened in Finder: move its Secpar to that folder.", folder.display()));
+    }
+    let _ = std::fs::remove_dir(&probe);
+    const SCRIPT: &str = "n=0; while kill -0 \"$1\" 2>/dev/null; do n=$((n+1)); [ \"$n\" -lt 200 ] || exit 1; sleep 0.1; done
+app=\"$3\"; tmp=$(mktemp -d \"$(dirname \"$app\")/.secpar-update.XXXXXX\") || exit 1
+if tar -xzf \"$2\" -C \"$tmp\" && [ -d \"$tmp/Secpar/Secpar.app\" ]; then
+  rm -rf \"$app.old\"
+  if mv \"$app\" \"$app.old\"; then
+    mv \"$tmp/Secpar/Secpar.app\" \"$app\" || mv \"$app.old\" \"$app\"
+  fi
+  rm -rf \"$app.old\"
+fi
+rm -rf \"$tmp\" \"$2\"
+exec /usr/bin/open \"$app\" --args --restarted";
+    std::process::Command::new("/bin/sh")
+        .args(["-c", SCRIPT, "secpar-update", &std::process::id().to_string()])
+        .arg(path).arg(&bundle)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| "Could not start the update")?;
+    Ok(())
 }
 enum ResultEvent {
     Checked(Result<Option<Release>, String>),
@@ -571,12 +617,18 @@ impl Panel {
                                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                         std::thread::spawn(|| { std::thread::sleep(Duration::from_millis(1500)); std::process::exit(0); });
                                     }
-                                    if portable() { "Updating. Secpar will reopen.".into() }
+                                    // macOS: the app is replaced once this process has ended.
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                        std::thread::spawn(|| { std::thread::sleep(Duration::from_millis(1500)); std::process::exit(0); });
+                                    }
+                                    if portable() || cfg!(target_os = "macos") { "Updating. Secpar will reopen.".into() }
                                     else if packaged() { "Installing update. Enter your password when asked; Secpar will reopen.".into() }
                                     else if cfg!(target_os = "linux") { "Installing update. Secpar will reopen.".into() }
                                     else { "Installer opened. Approve its system prompt to continue.".into() }
                                 },
-                                Err(_) => "Could not open installer. Try again.".into(),
+                                Err(e) => e,
                             };
                         }
                         return;
@@ -613,6 +665,20 @@ impl Panel {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_update_replaces_the_app_it_runs_from() {
+        let exe = std::path::Path::new("/Applications/Secpar.app/Contents/MacOS/SecparDesktop");
+        assert_eq!(mac_bundle_of(exe).as_deref(), Some(std::path::Path::new("/Applications/Secpar.app")));
+        assert!(mac_bundle_of(std::path::Path::new("/tmp/target/release/secpar-desktop")).is_none());
+        assert_eq!(asset_name().map(|n| n.starts_with("Secpar-macOS-") && n.ends_with(".tar.gz")), Some(true));
+    }
+    #[test]
+    fn a_respin_tag_reads_as_a_newer_revision() {
+        assert!(version("v4.2.0-r70") > version("v4.2.0-r69"));
+        // Mac builds before r69's respins carried a development tag; r69 itself is newer.
+        assert!(version("v4.2.0-r69") > version("v4.2.0-secpar-desktop-dev.69"));
+    }
     #[test]
     fn a_portable_copy_is_found_by_its_mark() {
         let dir = std::env::temp_dir().join(format!("secpar-portable-test-{}", std::process::id()));

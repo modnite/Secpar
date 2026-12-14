@@ -51,16 +51,17 @@ with tempfile.TemporaryDirectory(prefix="secpar-package-") as temporary:
         # icon changes rather than reusing a stale bundle/icon identity.
         release_tag = os.environ.get("SECPAR_RELEASE_TAG")
         if release_tag is None:
-            build_source = (ROOT / "desktop/build.rs").read_text(encoding="utf-8")
-            default_tag = re.search(r'"(v[0-9]+\.[0-9]+\.[0-9]+(?:-secpar-desktop-dev\.[0-9]+)?)"', build_source)
-            if default_tag is None:
-                raise RuntimeError("Desktop build has no release tag")
-            release_tag = default_tag.group(1)
-        release = re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+)(?:-secpar-desktop-dev\.([0-9]+))?", release_tag)
+            # The same default as desktop/build.rs: the crate's version, e.g. v4.2.0-r69.
+            cargo = (ROOT / "desktop/Cargo.toml").read_text(encoding="utf-8")
+            default_version = re.search(r'^version = "([^"]+)"', cargo, re.MULTILINE)
+            if default_version is None:
+                raise RuntimeError("Desktop build has no version")
+            release_tag = "v" + default_version.group(1)
+        release = re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+)(?:-secpar-desktop-dev\.([0-9]+)|-r([0-9]+))?", release_tag)
         if release is None:
             raise RuntimeError("Invalid Secpar desktop release tag")
-        version, development = release.groups()
-        build_version = development or str(sum(int(n)*factor for n,factor in zip(version.split("."),(1_000_000,1_000,1))))
+        version, development, revision = release.groups()
+        build_version = development or revision or str(sum(int(n)*factor for n,factor in zip(version.split("."),(1_000_000,1_000,1))))
         icon_name = "Secpar-" + release_tag.removeprefix("v") + ".icns"
         metadata = {
             "CFBundleIdentifier": "com.secpar.desktop",
