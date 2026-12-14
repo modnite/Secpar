@@ -242,7 +242,7 @@ mod connected_tests {
 
     #[test]
     fn previews_and_settings_never_count_as_connected() {
-        for m in [ClientMsg::ThumbSub { on: true }, ClientMsg::Net, ClientMsg::PadKind { kind: crate::pad::PadKind::Ds4 }, ClientMsg::ClipSub { on: true }] {
+        for m in [ClientMsg::ThumbSub { on: true, hd: false }, ClientMsg::Net, ClientMsg::PadKind { kind: crate::pad::PadKind::Ds4 }, ClientMsg::ClipSub { on: true }] {
             assert!(is_background(&m), "{m:?}");
         }
         assert!(!is_background(&ClientMsg::Key { vk: 0x41, down: true }));

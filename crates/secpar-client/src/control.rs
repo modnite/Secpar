@@ -353,10 +353,12 @@ pub async fn next_incoming(socket: &mut Socket) -> Result<Incoming, String> {
         }
     }
 }
-/// The JPEG inside a thumbnail frame (`[0x02][JPEG]`), or None for any other frame.
-pub fn thumb_jpeg(frame: &[u8]) -> Option<&[u8]> {
+/// The picture inside a thumbnail frame (`[0x02][JPEG or WebP]`), or None for any other frame.
+pub fn thumb_image(frame: &[u8]) -> Option<&[u8]> {
     match frame {
+        // JPEG from older hosts, WebP (RIFF....WEBP) from hosts that honour `thumb.sub` `hd`.
         [2, rest @ ..] if rest.starts_with(&[0xFF, 0xD8]) => Some(rest),
+        [2, rest @ ..] if rest.len() >= 12 && rest.starts_with(b"RIFF") && &rest[8..12] == b"WEBP" => Some(rest),
         _ => None,
     }
 }
@@ -901,11 +903,14 @@ mod tests {
     use tokio::net::TcpListener;
     #[test]
     fn thumbnail_frames_carry_a_jpeg_after_one_marker_byte() {
-        assert_eq!(thumb_jpeg(&[2, 0xFF, 0xD8, 1, 2]), Some(&[0xFF, 0xD8, 1, 2][..]));
-        assert_eq!(thumb_jpeg(&[2]), None);
-        assert_eq!(thumb_jpeg(&[2, 0x89, 0x50]), None);
-        assert_eq!(thumb_jpeg(&[1, 0xFF, 0xD8]), None);
-        assert_eq!(thumb_jpeg(&[]), None);
+        assert_eq!(thumb_image(&[2, 0xFF, 0xD8, 1, 2]), Some(&[0xFF, 0xD8, 1, 2][..]));
+        let webp = b"\x02RIFF\x10\0\0\0WEBPVP8 ";
+        assert_eq!(thumb_image(webp), Some(&webp[1..]));
+        assert_eq!(thumb_image(b"\x02RIFF\x10\0\0\0WAVE"), None);
+        assert_eq!(thumb_image(&[2]), None);
+        assert_eq!(thumb_image(&[2, 0x89, 0x50]), None);
+        assert_eq!(thumb_image(&[1, 0xFF, 0xD8]), None);
+        assert_eq!(thumb_image(&[]), None);
     }
     #[tokio::test]
     async fn a_name_is_resolved_and_connected_quickly_even_if_one_family_is_dead() {

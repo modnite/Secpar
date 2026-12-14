@@ -1,10 +1,8 @@
 package com.pcremote.home
 
 import android.content.Context
-import android.graphics.BitmapFactory
 import android.os.Build
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import com.pcremote.agent.AgentConnection
 import com.pcremote.agent.AgentState
 import com.pcremote.agent.Msg
@@ -112,9 +110,7 @@ class HomeController(private val ctx: Context, private val scope: CoroutineScope
         jobs += scope.launch { c.rtt.collect { if (it.isNotEmpty()) _pings.value = _pings.value + (pc.id to it) } }
         jobs += scope.launch {
             c.binary.collect { b ->
-                if (b.isNotEmpty() && b[0].toInt() == 2) {
-                    BitmapFactory.decodeByteArray(b, 1, b.size - 1)?.let { _thumbs.value = _thumbs.value + (pc.id to it.asImageBitmap()) }
-                }
+                Thumbs.decode(b)?.let { _thumbs.value = _thumbs.value + (pc.id to it) }
             }
         }
         scope.launch { c.hello(pc.token, Build.MODEL) }

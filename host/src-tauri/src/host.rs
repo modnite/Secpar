@@ -473,11 +473,11 @@ impl Session for HostSession {
                     upnp: st.upnp,
                 })
             }
-            ClientMsg::ThumbSub { on } => {
+            ClientMsg::ThumbSub { on, hd } => {
                 // The owner can keep this screen private: then no device or friend gets a still.
                 let on = on && self.store.lock().unwrap().config().previews;
                 let out = self.out.clone();
-                toggle(&mut self.thumb, on, || thumb::subscribe(out));
+                toggle(&mut self.thumb, on, || thumb::subscribe(out, secpar_thumb::Format::from_hd(hd)));
                 None
             }
             ClientMsg::Pad { id, btn, lt, rt, lx, ly, rx, ry } => {

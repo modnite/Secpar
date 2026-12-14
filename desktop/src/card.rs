@@ -19,7 +19,7 @@ pub struct Card<'a> {
     pub name: &'a str,
     pub status: Option<(&'a str, Color32)>,
     pub platform: &'a str,
-    pub preview: Option<&'a egui::TextureHandle>,
+    pub preview: Option<&'a previews::Pic>,
     /// `Some(enabled)` shows the Connect button.
     pub connect: Option<bool>,
     /// Show the Files action for owned and manually paired computers.
@@ -118,8 +118,8 @@ pub fn tile(ui: &mut egui::Ui, mut card: Card, width: f32) -> Action {
         let top = egui::CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 };
         ui.painter().rect_filled(rect, top, design::BG);
         match card.preview {
-            Some(texture) => {
-                ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)), Color32::WHITE);
+            Some(pic) => {
+                ui.painter().image(pic.fit(ui.ctx(), rect.width()).id(), rect, egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)), Color32::WHITE);
             }
             None => {
                 let tint = if can_connect { design::MUTED } else { design::LINE };
@@ -179,7 +179,7 @@ pub const ROW: f32 = 58.;
 
 /// One computer in the list beside the large preview: a small screen, the name and its state.
 /// Clicking selects it, a double click connects.
-pub fn row(ui: &mut egui::Ui, name: &str, status: &str, colour: Color32, preview: Option<&egui::TextureHandle>, selected: bool, enabled: bool, ping: Option<u16>) -> egui::Response {
+pub fn row(ui: &mut egui::Ui, name: &str, status: &str, colour: Color32, preview: Option<&previews::Pic>, selected: bool, enabled: bool, ping: Option<u16>) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::click());
     let painter = ui.painter();
     if selected {
@@ -191,7 +191,8 @@ pub fn row(ui: &mut egui::Ui, name: &str, status: &str, colour: Color32, preview
     let screen = egui::Rect::from_min_size(egui::pos2(rect.left() + 12., rect.center().y - 17.), egui::vec2(56., 34.));
     painter.rect_filled(screen, 7, Color32::from_rgb(5, 7, 10));
     match preview {
-        Some(texture) => {
+        Some(pic) => {
+            let texture = pic.fit(ui.ctx(), screen.width().max(screen.height() * 16. / 9.));
             let [w, h] = texture.size();
             let uv = crate::previews::cover_uv_for(w, h, screen.width() / screen.height());
             egui::Image::new(texture).uv(uv).corner_radius(7).paint_at(ui, screen);
@@ -289,10 +290,11 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     ui.painter().add(egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_rgba_unmultiplied(10, 255, 182, 26) }.as_shape(rect, R));
     ui.painter().rect_filled(rect, R, Color32::from_rgb(5, 7, 10));
     match card.preview {
-        Some(texture) => {
-            let [w, h] = texture.size();
+        Some(pic) => {
             // The screen fills the card above the band, as in the mock; the band sits below it, not over it.
             let shot = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.bottom() - 130.));
+            let texture = pic.fit(ui.ctx(), shot.width().max(shot.height() * 16. / 9.));
+            let [w, h] = texture.size();
             let uv = crate::previews::cover_uv_for(w, h, shot.width() / shot.height());
             egui::Image::new(texture).uv(uv).corner_radius(egui::CornerRadius { nw: R, ne: R, sw: 0, se: 0 }).paint_at(ui, shot);
         }
@@ -378,9 +380,9 @@ fn vertical(ui:&mut egui::Ui,mut card:Card)->Action {
             if !card.platform.is_empty(){ui.label(RichText::new(card.platform).size(SMALL).color(design::MUTED));}
             if let Some(menu)=card.menu.as_mut(){menu(ui);}
         });
-        if let Some(texture)=card.preview {
+        if let Some(pic)=card.preview {
             let width=ui.available_width().min(360.);
-            ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(width,width*9./16.)));
+            ui.add(egui::Image::new(pic.fit(ui.ctx(),width)).fit_to_exact_size(egui::vec2(width,width*9./16.)));
         }
         if let Some(enabled)=card.connect {
             ui.horizontal(|ui| {
@@ -403,7 +405,7 @@ mod tests {
     fn height(width: f32, name: &str, preview: bool) -> f32 {
         let ctx = egui::Context::default();
         design::configure(&ctx);
-        let texture = ctx.load_texture("t", egui::ColorImage::example(), Default::default());
+        let texture = previews::Pic::load(&ctx, "t", previews::Picture::single(egui::ColorImage::example()));
         let mut out = 0.;
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(width + 40., 600.))), ..Default::default() };
         for _ in 0..2 {

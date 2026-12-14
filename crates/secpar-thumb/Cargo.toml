@@ -1,0 +1,15 @@
+[package]
+name = "secpar-thumb"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+description = "Desktop preview thumbnails shared by the Windows and Linux hosts"
+publish = false
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+# Lossy WebP: libwebp built from source, no system library needed.
+webp = { version = "0.3.1", default-features = false }
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "webp"] }

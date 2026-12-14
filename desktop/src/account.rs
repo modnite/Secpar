@@ -414,7 +414,7 @@ pub enum Event {
     Live { friends: Vec<Friend>, requests: Vec<Incoming> },
     FriendComputers(Vec<FriendComputer>),
     /// A new picture for a friend computer card, or `None` when the preview ended.
-    FriendPreview { id: String, image: Option<eframe::egui::ColorImage> },
+    FriendPreview { id: String, image: Option<previews::Picture> },
     Guest(Guest),
     Security(crate::security::Answer),
 }
@@ -446,14 +446,14 @@ pub struct Panel {
     /// An unreachable account service holds the page at most this long before the form shows.
     restore_until: Instant,
     previews: previews::Previews,
-    textures: previews::Cache<eframe::egui::TextureHandle>,
+    textures: previews::Cache<previews::Pic>,
     friends: Vec<Friend>,
     blocked: Vec<User>,
     form: crate::signin::Form,
     /// Settings > General > Security: two-step sign-in and Sign out everywhere.
     security: crate::security::Panel,
     /// Pictures from friends' previews waiting to become textures.
-    friend_frames: Vec<(String, Option<eframe::egui::ColorImage>)>,
+    friend_frames: Vec<(String, Option<previews::Picture>)>,
     note: String,
     query: String,
     asked: Option<String>,
@@ -768,14 +768,14 @@ impl Panel {
         self.previews.set(previews::Wanted { targets });
         let mut updates = self.previews.take();
         updates.extend(std::mem::take(&mut self.friend_frames));
-        self.textures.apply(updates, |id, image| ctx.load_texture(format!("preview {id}"), image, eframe::egui::TextureOptions::LINEAR));
+        self.textures.apply(updates, |id, image| previews::Pic::load(ctx, &format!("preview {id}"), image));
         let computers = &self.computers;
         let manual_id = manual.map(|c| c.id.as_str());
         let friends = &self.friend_computers;
         self.textures.retain(|id| manual_id == Some(id) || computers.iter().any(|c| c.id == id && shown(c)) || friends.iter().any(|c| c.id == id));
     }
     /// The newest preview picture of a computer, if it gave one.
-    pub fn preview(&self, id: &str) -> Option<&eframe::egui::TextureHandle> {
+    pub fn preview(&self, id: &str) -> Option<&previews::Pic> {
         self.textures.get(id)
     }
     /// The computer this app hosts from, when the local host is linked to the account.
@@ -828,7 +828,7 @@ impl Panel {
             let shown = remote_computers(&self.computers,self.local_id());
             // Your computers first, then friends' computers you are paired with,
             // all as tiles with their screens.
-            struct Tile { name: String, status: String, color: egui::Color32, platform: &'static str, preview: Option<egui::TextureHandle>, connect: bool, files: bool, friend: Option<usize>, id: String, manual: bool, power: bool }
+            struct Tile { name: String, status: String, color: egui::Color32, platform: &'static str, preview: Option<previews::Pic>, connect: bool, files: bool, friend: Option<usize>, id: String, manual: bool, power: bool }
             let platform_name = |p: &str| match p { "windows" => "Windows", "linux" => "Linux", "macos" => "macOS", _ => "" };
             let mut tiles: Vec<Tile> = shown.iter().map(|computer| {
                 let presence = if computer.online == 1 { Presence::Online } else { Presence::Offline };
@@ -3053,8 +3053,8 @@ fn review_pings() -> previews::Previews {
     previews
 }
 #[cfg(feature = "ui-review")]
-fn review_textures(ctx: &eframe::egui::Context) -> previews::Cache<eframe::egui::TextureHandle> {
-    use eframe::egui::{Color32, ColorImage, TextureOptions};
+fn review_textures(ctx: &eframe::egui::Context) -> previews::Cache<previews::Pic> {
+    use eframe::egui::{Color32, ColorImage};
     let mut cache = previews::Cache::default();
     if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("preview")) {
         // A dusk skyline standing in for a desktop, the same scene as the mocks.
@@ -3076,7 +3076,7 @@ fn review_textures(ctx: &eframe::egui::Context) -> previews::Cache<eframe::egui:
             &["00000000-0000-4000-8000-000000000010", "00000000-0000-4000-8000-000000000011"]
         };
         for id in ids {
-            cache.insert(id, ctx.load_texture(format!("preview {id}"), image.clone(), TextureOptions::LINEAR));
+            cache.insert(id, previews::Pic::load(ctx, &format!("preview {id}"), previews::Picture::single(image.clone())));
         }
     }
     cache

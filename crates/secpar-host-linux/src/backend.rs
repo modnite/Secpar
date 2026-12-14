@@ -747,10 +747,10 @@ impl Session for OwnerSession {
                 }
                 Err(code) => Some(ServerMsg::error(code, "unknown media command", Some("media.cmd"))),
             },
-            ClientMsg::ThumbSub { on } => {
+            ClientMsg::ThumbSub { on, hd } => {
                 // The owner can keep this screen private: then no device or friend gets a still.
                 let on = on && self.store.lock().unwrap().config().previews;
-                self.thumb = on.then(|| self.thumbs.subscribe(self.out.clone()));
+                self.thumb = on.then(|| self.thumbs.subscribe(self.out.clone(), secpar_thumb::Format::from_hd(hd)));
                 None
             }
             ClientMsg::Pad { id, btn, lt, rt, lx, ly, rx, ry } => {
@@ -1369,10 +1369,10 @@ mod tests {
     #[tokio::test]
     async fn preview_without_a_saved_screen_permission_stays_silent() {
         let mut r = rig("thumb", false);
-        assert_eq!(r.session.on_msg(ClientMsg::ThumbSub { on: true }), None);
+        assert_eq!(r.session.on_msg(ClientMsg::ThumbSub { on: true, hd: false }), None);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(r.rx.bin().is_none(), "no stored portal token: nothing sent, nothing asked");
-        assert_eq!(r.session.on_msg(ClientMsg::ThumbSub { on: false }), None);
+        assert_eq!(r.session.on_msg(ClientMsg::ThumbSub { on: false, hd: false }), None);
     }
 
     #[tokio::test]
