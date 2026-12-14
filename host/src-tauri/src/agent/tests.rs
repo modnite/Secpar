@@ -509,7 +509,7 @@ mod relay {
         r.handle.revoke(&dev);
         let mut got = vec![env(&mut w).await, env(&mut w).await, env(&mut w).await];
         got.sort_by_key(|v| v.to_string());
-        assert_eq!(got[0], json!({"c":7,"m":{"code":"revoked","msg":"this phone was removed on the PC","t":"error"}}));
+        assert_eq!(got[0], json!({"c":7,"m":{"code":"revoked","msg":"This device was removed on the host PC","t":"error"}}));
         assert_eq!(got[1], json!({"c":7,"o":"close"}));
         assert_eq!(got[2], json!({"dev":dev,"o":"revoke"}));
         let _ = close_env; // (Worker → host close is covered by `envelopes`)

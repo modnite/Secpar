@@ -147,6 +147,7 @@ fun ModeScaffold(
                     null -> R.string.pcr_conn_connecting
                     FailReason.REVOKED, FailReason.UNAUTHORIZED -> R.string.pcr_conn_revoked
                     FailReason.CERT_MISMATCH -> R.string.pcr_cert_mismatch
+                    FailReason.DISCONNECTED -> R.string.pcr_conn_disconnected
                     else -> R.string.pcr_conn_unreachable
                 }
                 Row(

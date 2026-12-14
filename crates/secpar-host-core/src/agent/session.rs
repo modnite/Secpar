@@ -252,7 +252,13 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>) {
                     if gate.as_ref().is_some_and(|g| !guest::out_allowed(&m, g)) { continue }
                     if !send(&mut ws, &m).await { break }
                 }
-                Some(Out::Close(code)) => { fail(&mut ws, code, "this phone was removed on the PC").await; break }
+                Some(Out::Close(code)) => {
+                    // `disconnected`: the owner ended this device's session on the host on purpose.
+                    // Clients must not reconnect by themselves after it. `revoked`: it was removed.
+                    let msg = if code == "disconnected" { "Disconnected on the host PC" } else { "This device was removed on the host PC" };
+                    fail(&mut ws, code, msg).await;
+                    break
+                }
                 None => break,
             },
         }

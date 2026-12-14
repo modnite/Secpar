@@ -141,6 +141,25 @@ class AgentConnectionTest {
         assertEquals(AgentState.Closed, c.state.value)
     }
 
+    @Test fun aDisconnectFromTheHostDoesNotReconnectUntilOpenedAgain() = runTest {
+        val f = FakeWs(mapOf("h1" to "ok"), server)
+        val c = conn(f, listOf("h1")).also { it.endKey = "pc-ended" }
+        c.hello("good", "Pixel")
+        f.live!!.l.onText(Wire.encode(Msg.Error("disconnected", "Disconnected on the host PC")))
+        f.live!!.deliverClose()
+        runCurrent()
+        assertEquals(AgentState.Failed(FailReason.DISCONNECTED), c.state.value)
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals(1, f.opened.size)
+        assertEquals(AgentState.Online(pc, setOf("input")), AgentConnection.endedByHost("pc-ended"))
+        // Opening the computer again connects and forgets the ending.
+        c.hello("good", "Pixel")
+        assertTrue(c.state.value is AgentState.Online)
+        assertEquals(null, AgentConnection.endedByHost("pc-ended"))
+        c.close()
+    }
+
     @Test fun pingsWhileOnline() = runTest {
         val f = FakeWs(mapOf("h1" to "ok"), server)
         val c = conn(f, listOf("h1"))

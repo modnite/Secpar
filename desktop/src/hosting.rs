@@ -35,6 +35,8 @@ enum Command {
     Patch(Value),
     Revoke(String),
     Disconnect(String),
+    /// Several sessions at once, in one command, so none is lost to a full queue.
+    DisconnectAll(Vec<String>),
     Friend { id: String, keyboard: Option<bool>, mouse: Option<bool>, connect: Option<&'static str> },
     /// Linux: the udev rule and modules for virtual controllers, after the system password prompt.
     SetupControllers,
@@ -133,6 +135,16 @@ impl Panel {
                                     Err(e) => Event::Error(e),
                                 }
                             }
+                            Command::DisconnectAll(ids) => {
+                                let mut error = None;
+                                for id in ids {
+                                    if let Err(e) = local_host::call("disconnect_friend", json!({"id":id})).await { error = Some(e); }
+                                }
+                                match error {
+                                    None => Event::State(snapshot().await),
+                                    Some(e) => Event::Error(e),
+                                }
+                            }
                         };
                         if events.send(event).await.is_err() {
                             break;
@@ -153,7 +165,7 @@ impl Panel {
                 name: "Studio PC".into(),
                 devices: vec![
                     Device { id: "sample".into(), name: "Pixel 8".into(), connected: true },
-                    Device { id: "laptop".into(), name: "Laptop".into(), connected: false },
+                    Device { id: "laptop".into(), name: "Laptop".into(), connected: std::env::var_os("SECPAR_REVIEW_CONNECTED_OPEN").is_some() },
                 ],
                 friends: Vec::new(),
                 locked: false,
@@ -612,15 +624,16 @@ impl Panel {
     }
 
     /// Who is on this computer now, one row per person: the owner's devices are named together,
-    /// and a friend counts once however many of their devices are on.
-    fn connected_rows(&self, owner: Option<&str>) -> Vec<(String, String, Vec<String>)> {
+    /// and a friend counts once however many of their devices are on. Each row carries its
+    /// sessions as (id, device name), so each device can be ended on its own.
+    fn connected_rows(&self, owner: Option<&str>) -> Vec<(String, String, Vec<(String, String)>)> {
         let Some(state) = self.state.as_ref() else { return vec![] };
-        let mut rows: Vec<(String, String, Vec<String>)> = state.friends.iter()
-            .map(|f| (f.name.clone(), "Friend".into(), vec![f.id.clone()])).collect();
+        let mut rows: Vec<(String, String, Vec<(String, String)>)> = state.friends.iter()
+            .map(|f| (f.name.clone(), "Friend".into(), vec![(f.id.clone(), f.name.clone())])).collect();
         let own: Vec<&Device> = state.devices.iter().filter(|d| d.connected).collect();
         if !own.is_empty() {
             let names = own.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ");
-            let ids = own.iter().map(|d| d.id.clone()).collect();
+            let ids = own.iter().map(|d| (d.id.clone(), d.name.clone())).collect();
             rows.push(match owner {
                 Some(owner) => (owner.into(), names, ids),
                 None => (names, if own.len() > 1 { "Your devices".into() } else { "Your device".into() }, ids),
@@ -646,12 +659,37 @@ impl Panel {
         if rows.is_empty() {
             ui.label(egui::RichText::new("No one is connected").color(design::MUTED));
         }
-        for (who, detail, ids) in rows {
-            let mut disconnect = false;
-            Self::device_row(ui, &who, &detail, true, &mut |ui| {
-                disconnect = ui.add_enabled(!self.busy, egui::Button::new("Disconnect")).clicked();
-            });
-            if disconnect { for id in ids { self.send(Command::Disconnect(id)); } }
+        for (who, detail, devices) in rows {
+            let mut ends: Vec<String> = Vec::new();
+            if devices.len() > 1 {
+                // One person on several devices: the names stay one comma list, each name its own
+                // Disconnect (the owner's ask, 2026-12-14), and Disconnect all ends every one.
+                let mut all = false;
+                ui.horizontal(|ui| {
+                    ui.set_min_height(design::CONTROL);
+                    design::dot(ui, design::ACCENT);
+                    ui.add(egui::Label::new(&who).truncate());
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    let last = devices.len() - 1;
+                    for (i, (id, name)) in devices.iter().enumerate() {
+                        if design::close_chip(ui, name, &format!("Disconnect {name}"), !self.busy).clicked() {
+                            ends.push(id.clone());
+                        }
+                        if i < last { ui.label(egui::RichText::new(",").color(design::MUTED)); }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        all = ui.add_enabled(!self.busy, egui::Button::new("Disconnect all")).clicked();
+                    });
+                });
+                if all { ends = devices.iter().map(|(id, _)| id.clone()).collect(); }
+            } else {
+                let mut disconnect = false;
+                Self::device_row(ui, &who, &detail, true, &mut |ui| {
+                    disconnect = ui.add_enabled(!self.busy, egui::Button::new("Disconnect")).clicked();
+                });
+                if disconnect { ends = devices.iter().map(|(id, _)| id.clone()).collect(); }
+            }
+            if !ends.is_empty() { self.send(Command::DisconnectAll(ends)); }
         }
     }
 
@@ -681,6 +719,8 @@ impl Panel {
     }
     /// Layout review: start with the paired devices open.
     pub fn review_paired_open(&self) -> bool { self.paired_open }
+    /// Review only: open "Connected to this computer", with two of the owner's devices on.
+    pub fn review_connected_open(&self) -> bool { self.sample && std::env::var_os("SECPAR_REVIEW_CONNECTED_OPEN").is_some() }
     fn encoder_ui(&mut self, ui:&mut egui::Ui, config:&Value) {
         let choices=self.settings["encoders"].as_array().cloned().unwrap_or_default();
         if choices.is_empty() {return;}
