@@ -12,7 +12,7 @@ on:
         required: true
         default: main
       build:
-        description: Bundle build number (the release's rN, e.g. 69)
+        description: Unused, kept for older dispatches. The version comes from desktop/Cargo.toml (e.g. 4.2.0-r69), as on Windows and Linux
         type: string
         required: true
         default: '1'
@@ -44,7 +44,6 @@ jobs:
     env:
       CARGO_TARGET_DIR: /tmp/secpar-target
       MACOSX_DEPLOYMENT_TARGET: '10.15'
-      SECPAR_RELEASE_TAG: v4.2.0-secpar-desktop-dev.${{ inputs.build || github.run_number }}
     steps:
       - uses: actions/checkout@v4
         with:

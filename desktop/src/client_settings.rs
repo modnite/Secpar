@@ -131,7 +131,6 @@ impl Settings {
             }
         });
         design::group(ui,"Keyboard",|ui| {
-            #[cfg(any(windows,target_os="linux"))]
             design::switch_row(ui,&mut self.system_keys,"Send system shortcuts");
             let width=design::value_width(ui);
             design::row(ui,"Release keys",|ui| {
