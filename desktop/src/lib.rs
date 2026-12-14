@@ -697,7 +697,8 @@ impl App {
         let owner = self.account.user.as_ref().map(|u| u.handle.clone());
         let signed_in = self.account.user.is_some();
         let mut open: Option<Footer> = ui.ctx().data(|d| d.get_temp(key))
-            .or_else(|| self.hosting.review_paired_open().then_some(Footer::Paired));
+            .or_else(|| self.hosting.review_paired_open().then_some(Footer::Paired))
+            .or_else(|| self.hosting.review_connected_open().then_some(Footer::Connected));
         let connected = self.hosting.connected_count(ui.ctx(), owner.as_deref());
         let mut sections = vec![(Footer::Connected, "Connected to this computer", connected)];
         sections.push((Footer::Paired, "Devices with access", self.hosting.paired_count()));

@@ -55,7 +55,7 @@ class HomeController(private val ctx: Context, private val scope: CoroutineScope
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { store.upsert(updated) }
         paired.value = paired.value.map { if (it.id == pc.id) updated else it }
         // reconnect at the new address unless already connected
-        if (live.value[pc.id] !is AgentState.Online && jobs.isNotEmpty()) { conns.remove(pc.id)?.close(); open(updated) }
+        if (live.value[pc.id] !is AgentState.Online && jobs.isNotEmpty() && AgentConnection.endedByHost(pc.id) == null) { conns.remove(pc.id)?.close(); open(updated) }
     }
 
     fun start() {
@@ -68,7 +68,13 @@ class HomeController(private val ctx: Context, private val scope: CoroutineScope
             val pcs = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { store.all() }
             if (!active || generation != epoch) return@launch
             paired.value = pcs
-            for (pc in pcs) if (pc.id !in conns) open(pc)
+            for (pc in pcs) if (pc.id !in conns) {
+                // Disconnected on that computer by its owner: shown as before, but not connected
+                // again until the person opens it (owner's report, 2026-12-14).
+                val ended = AgentConnection.endedByHost(pc.id)
+                if (ended != null) { live.value = live.value + (pc.id to ended); streaming.value = streaming.value + (pc.id to false) }
+                else open(pc)
+            }
         }
     }
 
@@ -77,6 +83,12 @@ class HomeController(private val ctx: Context, private val scope: CoroutineScope
         conns[pc.id] = c
         jobs += scope.launch {
             c.state.collect { st ->
+                // Ended on purpose by the host: keep the card as it was, quietly, until it is opened.
+                if (st is AgentState.Failed && st.reason == com.pcremote.agent.FailReason.DISCONNECTED) {
+                    AgentConnection.endedByHost(pc.id)?.let { live.value = live.value + (pc.id to it) }
+                    streaming.value = streaming.value + (pc.id to false)
+                    return@collect
+                }
                 live.value = live.value + (pc.id to st)
                 if (st is AgentState.Online && "thumb" in st.caps) c.send(Msg.ThumbSub(true))
                 if (st is AgentState.Online && "net" in st.caps) c.send(Msg.NetReq)

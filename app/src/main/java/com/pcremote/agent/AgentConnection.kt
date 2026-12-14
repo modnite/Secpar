@@ -25,7 +25,8 @@ import okio.ByteString.Companion.toByteString
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-enum class FailReason { UNREACHABLE, UNAUTHORIZED, REVOKED, BAD_OTP, PIN_TIMEOUT, CERT_MISMATCH }
+/** [DISCONNECTED]: the computer's owner ended this device's session on purpose; no reconnecting by itself. */
+enum class FailReason { UNREACHABLE, UNAUTHORIZED, REVOKED, BAD_OTP, PIN_TIMEOUT, CERT_MISMATCH, DISCONNECTED }
 
 sealed interface AgentState {
     data object Connecting : AgentState
@@ -152,6 +153,16 @@ class AgentConnection(
     @Volatile private var rxSincePing = true
     /** A friend's connection: the grant works once, so a dropped socket ends it instead of reconnecting. */
     @Volatile private var guestMode = false
+    /**
+     * Set when the host ended a running session on purpose (`disconnected` or `revoked`): the
+     * drop that follows must not reconnect by itself, or the phone pops straight back onto the
+     * host's "Connected to this computer" list (owner's report, 2026-12-14). Only a new [hello]
+     * (the person opening the computer again, or Retry) clears it.
+     */
+    @Volatile private var endedByHost: String? = null
+    /** The paired computer's id, so an ending by its owner outlives this connection (see [endedByHost]). */
+    @Volatile var endKey: String? = null
+    @Volatile private var lastOnline: AgentState.Online? = null
     /** The code of the last `error` frame that refused a handshake. */
     @Volatile var lastError: String? = null
         private set
@@ -239,6 +250,7 @@ class AgentConnection(
             val m = Wire.decode(s) ?: return
             if (m is Msg.Remote) _remote.value = m
             if (m is Msg.Lock) _locked.value = m.locked
+            if (m is Msg.Error && handshake == null && m.code in HOST_ENDED) endedByHost = m.code
             // A probe's answer: the round trip for the ping bars.
             if (m is Msg.Pong) probeAt.getAndSet(0L).takeIf { it != 0L }?.let { at ->
                 _rtt.value = (_rtt.value + ((System.nanoTime() - at) / 1_000_000L).toInt().coerceAtLeast(1)).takeLast(com.pcremote.ui.components.PING_HISTORY)
@@ -269,6 +281,12 @@ class AgentConnection(
         pingJob?.cancel()
         ws = null
         if (guestMode) { _state.value = AgentState.Closed; return }
+        endedByHost?.let { code ->
+            reconnectJob?.cancel()
+            if (code == "disconnected") endKey?.let { key -> lastOnline?.let { hostEnded[key] = it } }
+            _state.value = AgentState.Failed(if (code == "revoked") FailReason.REVOKED else FailReason.DISCONNECTED)
+            return
+        }
         val wasOnline = _state.value is AgentState.Online
         _state.value = AgentState.Connecting
         if (wasOnline && token != null) startReconnect()
@@ -280,7 +298,7 @@ class AgentConnection(
         reconnectJob = scope.launch {
             for (d in BACKOFF_MS) {
                 delay(d)
-                if (closed) return@launch
+                if (closed || endedByHost != null) return@launch
                 doHello()
                 when (val s = _state.value) {
                     is AgentState.Online -> return@launch
@@ -288,8 +306,9 @@ class AgentConnection(
                     else -> {}
                 }
             }
-            while (!closed && isActive) { // keep trying every 10 s
+            while (!closed && isActive && endedByHost == null) { // keep trying every 10 s
                 delay(BACKOFF_MS.last())
+                if (endedByHost != null) return@launch
                 doHello()
                 if (_state.value !is AgentState.Failed || (_state.value as AgentState.Failed).reason != FailReason.UNREACHABLE) return@launch
             }
@@ -331,7 +350,7 @@ class AgentConnection(
 
     @Synchronized
     private fun online(pc: PcInfo, caps: Set<String>) {
-        _state.value = AgentState.Online(pc, caps)
+        _state.value = AgentState.Online(pc, caps).also { lastOnline = it }
         padKindFor(com.pcremote.settings.PadKinds.current, caps)?.let { ws?.send(Wire.encode(it)) }
         pingJob?.cancel()
         val id = session
@@ -350,6 +369,9 @@ class AgentConnection(
     /** Connects with a stored device token. Watch [state] for the result. */
     suspend fun hello(token: String, device: String) {
         closed = false
+        endedByHost = null
+        endKey?.let { hostEnded.remove(it) } // the person opened it again
+        reconnectJob?.cancel()
         this.token = token
         this.device = device
         doHello()
@@ -420,7 +442,19 @@ class AgentConnection(
     companion object {
         /** A connection to a paired PC: its LAN/public hosts, then the rendezvous relay. */
         fun forPc(pc: PairedPc, scope: CoroutineScope) = AgentConnection(pc.allHosts, pc.port, pc.fingerprint, scope, RoutingWs(pc.relay), continueAfterPinMismatch = pc.accountOwner != null)
+            .also { it.endKey = pc.id }
 
+        private val hostEnded = java.util.concurrent.ConcurrentHashMap<String, AgentState.Online>()
+
+        /**
+         * The computer's owner disconnected this device on that computer: what it looked like
+         * before, so Computers can still show it, without connecting again by itself. Cleared
+         * when the person opens that computer (any [hello] on a connection for it).
+         */
+        fun endedByHost(pcId: String): AgentState.Online? = hostEnded[pcId]
+
+        /** Error codes with which the host ends a running session on purpose. */
+        private val HOST_ENDED = setOf("disconnected", "revoked")
         private val BACKOFF_MS = longArrayOf(1_000, 2_000, 5_000, 10_000)
         private const val PING_MS = 10_000L
         private const val STAGGER_MS = 200L

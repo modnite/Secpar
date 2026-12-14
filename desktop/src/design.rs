@@ -215,6 +215,26 @@ pub fn icon_button(ui: &mut egui::Ui, icon: crate::icons::Icon, label: &str) -> 
     crate::icons::paint(ui, icon, egui::Rect::from_center_size(response.rect.center(), egui::vec2(16., 16.)), MUTED);
     response
 }
+/// A name with an × after it; the whole chip is one button that ends it (a device's session).
+/// Named `hover` on hover and to screen readers.
+pub fn close_chip(ui: &mut egui::Ui, text: &str, hover: &str, enabled: bool) -> egui::Response {
+    let font = egui::FontId::proportional(13.);
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, TEXT));
+    let size = egui::vec2(galley.size().x + 10. + 6. + 12. + 8., 26.);
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let response = response.on_hover_text(hover);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, hover));
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&response);
+        ui.painter().rect(rect, 13., visuals.weak_bg_fill, visuals.bg_stroke, egui::StrokeKind::Inside);
+        let text_color = if enabled { TEXT } else { MUTED };
+        ui.painter().galley(egui::pos2(rect.left() + 10., rect.center().y - galley.size().y / 2.), galley, text_color);
+        let x = egui::Rect::from_center_size(egui::pos2(rect.right() - 14., rect.center().y), egui::vec2(12., 12.));
+        crate::icons::paint(ui, crate::icons::Icon::Close, x, if response.hovered() && enabled { WARN } else { MUTED });
+    }
+    if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
+}
 pub fn dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(8., 8.), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 3., color);
