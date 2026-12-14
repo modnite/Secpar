@@ -615,6 +615,13 @@ impl Video {
         // sharpening the last, soft-from-motion picture; at the half-second idle cadence that took
         // seconds and the picture visibly sharpened in steps.
         let mut settle_left = 0u32;
+        // When the last new picture went out. A blinking caret or a ticking clock changes the
+        // screen twice a second; each change re-armed the whole settle run, so a still desktop
+        // went on encoding about 58 repeats a second for hours (an NVENC busy half the time,
+        // 1-2 Mbps for nothing), and the first moving frames after it often took 25-37 ms.
+        let mut last_new: Option<Instant> = None;
+        // When the loop last came round: a pass that takes far longer than a frame is logged.
+        let mut last_pass = Instant::now();
         // An encoder with two frames in flight (Quick Sync without low power) holds the newest
         // picture until the next one goes in: on a still screen a repeat pushes it out at the
         // next slot instead of the idle repeat half a second later.
@@ -640,6 +647,11 @@ impl Video {
         }
         loop {
             st.maybe_log();
+            let pass = last_pass.elapsed();
+            if pass >= Duration::from_millis(500) {
+                crate::log::line(&format!("stream: the video thread was held up for {} ms", pass.as_millis()));
+            }
+            last_pass = Instant::now();
             let joined = std::mem::take(&mut *group.joining.lock().unwrap());
             for mut m in joined {
                 self.announce(&mut m, false);
@@ -885,7 +897,7 @@ impl Video {
                         if force && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_encode repeat=false");}
                         let t0 = Instant::now();
                         let encoded = self.enc.encode(&nv12, cap_us, force);
-                        { let took = t0.elapsed(); st.encode.add(took); cost.1 += took; cost.2 += 1; }
+                        { let took = t0.elapsed(); st.encode.add(took); st.late += (took > interval) as u32; st.slow(took, interval, self.enc.stages(), false, last_new); cost.1 += took; cost.2 += 1; }
                         cost.3 += 1;
                         match encoded {
                             Ok(outs) => {
@@ -956,7 +968,7 @@ impl Video {
                 // clock down, and its repeats took 13-14 ms on the main PC's NVENC (full colour)
                 // while busy frames took 11. Judged on those, gradual refresh went off for the
                 // rest of the stream and every loss after it was a key frame (pulsing).
-                { let took = t0.elapsed(); st.encode.add(took); if pending { cost.1 += took; cost.2 += 1; } }
+                { let took = t0.elapsed(); st.encode.add(took); st.late += (took > interval) as u32; st.slow(took, interval, self.enc.stages(), !pending, last_new); if pending { cost.1 += took; cost.2 += 1; } }
                 cost.3 += 1;
                 let outs = match encoded {
                     Ok(outs) => {
@@ -987,7 +999,16 @@ impl Video {
             st.sent += 1;
             st.repeats += repeat as u32;
             sweep_remaining = sweep_remaining.saturating_sub(1);
-            settle_left = if repeat { settle_left.saturating_sub(1) } else { (self.fps / 2).max(10) };
+            settle_left = if repeat {
+                settle_left.saturating_sub(1)
+            } else {
+                // A full settle run after motion or a big change (a soft picture to sharpen); a
+                // lone small change (a caret, a clock) is sharp in its own frame and gets a few.
+                let moving = last_new.is_some_and(|at| at.elapsed() < interval * 4);
+                let budget = (t.kbps as usize * 1000 / 8 / self.fps.max(1) as usize).max(1);
+                last_new = Some(Instant::now());
+                if moving || e.key || e.data.len() * 4 >= budget { (self.fps / 2).max(10) } else { settle_left.max(3) }
+            };
             secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Send,timing);
             secpar_stream::timing::mark(secpar_stream::timing::Stage::Sent);
             last_send = Instant::now();
@@ -1199,6 +1220,11 @@ struct Pace {
     captured: u32,
     sent: u32,
     repeats: u32,
+    /// Frames whose encoding took longer than a frame: each misses its slot (a doubled frame).
+    late: u32,
+    /// The slowest of those: how long, its stages, a repeat or not, and how long the screen had
+    /// been still before it.
+    slowest: Option<(Duration, Option<[u64; 6]>, bool, Option<Duration>)>,
     convert: Spread,
     encode: Spread,
 }
@@ -1223,8 +1249,14 @@ impl Spread {
 }
 
 impl Pace {
+    /// Keeps the slowest encode that missed its slot.
+    fn slow(&mut self, took: Duration, interval: Duration, stages: Option<[u64; 6]>, repeat: bool, last_new: Option<Instant>) {
+        if took > interval && self.slowest.is_none_or(|(t, ..)| took > t) {
+            self.slowest = Some((took, stages, repeat, last_new.map(|at| at.elapsed())));
+        }
+    }
     fn new() -> Self {
-        Pace { since: Instant::now(), captured: 0, sent: 0, repeats: 0, convert: Spread::default(), encode: Spread::default() }
+        Pace { since: Instant::now(), captured: 0, sent: 0, repeats: 0, late: 0, slowest: None, convert: Spread::default(), encode: Spread::default() }
     }
     fn maybe_log(&mut self) {
         let secs = self.since.elapsed().as_secs_f64();
@@ -1232,9 +1264,14 @@ impl Pace {
             return;
         }
         crate::log::line(&format!(
-            "stream: per second {:.0} captured, {:.0} sent ({:.0} repeats); convert {}; encode {}",
-            self.captured as f64 / secs, self.sent as f64 / secs, self.repeats as f64 / secs, self.convert.text(), self.encode.text()
+            "stream: per second {:.0} captured, {:.0} sent ({:.0} repeats); convert {}; encode {} ({} too slow for their slot)",
+            self.captured as f64 / secs, self.sent as f64 / secs, self.repeats as f64 / secs, self.convert.text(), self.encode.text(), self.late
         ));
+        if let Some((took, stages, repeat, still)) = self.slowest {
+            let parts = stages.map_or(String::new(), |s| format!(": map {}, submit {}, GPU {}, lock {}, copy {}, unmap {} µs", s[0], s[1], s[2], s[3], s[4], s[5]));
+            let still = still.map_or("first picture".to_string(), |d| format!("{} ms after the last new picture", d.as_millis()));
+            crate::log::line(&format!("stream: slowest encode {:.1} ms ({}, {}){parts}", took.as_secs_f64() * 1000., if repeat { "repeat" } else { "new picture" }, still));
+        }
         *self = Pace::new();
     }
 }
@@ -1288,6 +1325,21 @@ pub struct StreamSession {
 }
 
 impl StreamSession {
+    /// Stops this stream from elsewhere: another session of the same device starting its own
+    /// stream. True when it was still running.
+    pub fn ender(&self) -> impl Fn() -> bool + Send + 'static {
+        let sh = Arc::downgrade(&self.sh);
+        move || {
+            sh.upgrade().is_some_and(|sh| {
+                let running = !sh.stop.swap(true, Ordering::Relaxed);
+                if running {
+                    sh.send(hdr(Type::Bye, 0), &[]);
+                }
+                running
+            })
+        }
+    }
+
     /// Opens capture and the encoder, binds the UDP socket on `bind` and starts streaming as
     /// soon as the phone's first PROBE arrives. Err is the `stream.error` to send.
     #[allow(clippy::result_large_err)] // once per stream start

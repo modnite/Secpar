@@ -376,6 +376,7 @@ struct Parked {
 }
 
 static PARKED: std::sync::LazyLock<secpar_host_core::parking::Parking<Parked>> = std::sync::LazyLock::new(Default::default);
+static RUNNING: std::sync::LazyLock<secpar_host_core::parking::Running> = std::sync::LazyLock::new(Default::default);
 
 impl Parked {
     fn park(device: &str, p: Parked) {
@@ -526,8 +527,13 @@ impl Session for HostSession {
                     out.send(m);
                 });
                 let bind = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+                // One stream per device: one it left running elsewhere ends first (see `Running`).
+                if RUNNING.end(&self.device) {
+                    crate::log::line("stream: this device started a new stream; its earlier one ended");
+                }
                 match StreamSession::start(p, bind, notify, self.stream_input()) {
                     Ok((ready, s)) => {
+                        RUNNING.started(&self.device, s.ender());
                         self.stream = Some(s);
                         Some(ready)
                     }

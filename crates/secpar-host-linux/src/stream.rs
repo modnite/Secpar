@@ -582,6 +582,20 @@ impl Stream {
     pub fn resize(&self, w: u32, h: u32) {
         *self.resize.lock().unwrap() = Some((w.min(7680), h.min(4320)));
     }
+    /// Stops this stream from elsewhere: another session of the same device starting its own
+    /// stream. True when it was still running.
+    pub fn ender(&self) -> impl Fn() -> bool + Send + 'static {
+        let shared = Arc::downgrade(&self.shared);
+        move || {
+            shared.upgrade().is_some_and(|shared| {
+                let running = !shared.stop.swap(true, Ordering::Relaxed);
+                if running {
+                    shared.send(header(Type::Bye, 0), &[]);
+                }
+                running
+            })
+        }
+    }
     pub fn alive(&self) -> bool {
         !self.shared.stop.load(Ordering::Relaxed)
     }

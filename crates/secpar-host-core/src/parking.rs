@@ -51,6 +51,33 @@ impl<T: Send + 'static> Parking<T> {
     }
 }
 
+/// The running streams of one host, by device: a device has one stream. A stream the device left
+/// behind (its control connection dropped, a later session of that device took it over without
+/// watching it, e.g. a preview) kept encoding and sending to a closed port for 18 minutes and shared
+/// the encoder with the device's next stream (2 watching). Starting a stream ends the earlier one.
+pub struct Running {
+    slots: Mutex<HashMap<String, Box<dyn Fn() -> bool + Send>>>,
+}
+
+impl Default for Running {
+    fn default() -> Self {
+        Running { slots: Mutex::new(HashMap::new()) }
+    }
+}
+
+impl Running {
+    /// Ends the device's earlier stream if it still runs; true when one was ended.
+    pub fn end(&self, device: &str) -> bool {
+        let old = self.slots.lock().unwrap().remove(device);
+        old.is_some_and(|end| end())
+    }
+
+    /// Records the device's new stream: `end` stops it and says whether it was still running.
+    pub fn started(&self, device: &str, end: impl Fn() -> bool + Send + 'static) {
+        self.slots.lock().unwrap().insert(device.to_string(), Box::new(end));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +99,23 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(EXPIRED.load(Ordering::SeqCst), 2);
         assert_eq!(p.take("b"), None);
+    }
+
+    #[test]
+    fn a_new_stream_ends_the_devices_earlier_one() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let r = Running::default();
+        let first = Arc::new(AtomicBool::new(true));
+        let f = first.clone();
+        r.started("phone", move || f.swap(false, Ordering::SeqCst));
+        assert!(!r.end("laptop"), "another device's stream is left alone");
+        assert!(r.end("phone"));
+        assert!(!first.load(Ordering::SeqCst));
+        assert!(!r.end("phone"), "ended once");
+        let gone = Arc::new(AtomicBool::new(false));
+        let g = gone.clone();
+        r.started("phone", move || g.swap(false, Ordering::SeqCst));
+        assert!(!r.end("phone"), "a stream that already ended is not counted");
     }
 }
