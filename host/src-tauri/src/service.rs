@@ -135,6 +135,8 @@ fn supervise() {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     lock_down(&crate::data_dir());
     crate::log::line("service: started");
+    // Before the worker starts: the NVIDIA driver reads profiles when it loads into a process.
+    crate::log::line(&crate::win::nvprefs::apply());
     let job = kill_on_close_job();
     let mut server: Option<(session::Child, u32)> = None;
     let mut next_update = Instant::now() + FIRST_UPDATE_AFTER;
