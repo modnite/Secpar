@@ -538,6 +538,7 @@ struct Parked {
     cancel: watch::Sender<bool>,
 }
 static PARKED: std::sync::LazyLock<secpar_host_core::parking::Parking<Parked>> = std::sync::LazyLock::new(Default::default);
+static RUNNING: std::sync::LazyLock<secpar_host_core::parking::Running> = std::sync::LazyLock::new(Default::default);
 impl Parked {
     /// Ends the stream (it says goodbye to the device), the microphone and, after a while, the controllers.
     fn end(self) {
@@ -621,6 +622,10 @@ impl OwnerSession {
                 return;
             }
         }
+        // One stream per device: one it left running elsewhere ends first (see `Running`).
+        if RUNNING.end(&self.device) {
+            eprintln!("secpar: stream: this device started a new stream; its earlier one ended");
+        }
         let Some(guard) = self.active.try_acquire() else {
             self.out.send(ServerMsg::StreamError {
                 code: "connection_limit".into(),
@@ -633,6 +638,7 @@ impl OwnerSession {
         let store = self.store.clone();
         let mut cancel = self.cancel.subscribe();
         let thumbs = self.thumbs.clone();
+        let device = self.device.clone();
         let generation = {
             let mut s = state.lock().unwrap();
             s.generation += 1;
@@ -675,6 +681,7 @@ impl OwnerSession {
             s.starting = false;
             match result {
                 Ok((stream, ready)) => {
+                    RUNNING.started(&device, stream.ender());
                     s.stream = Some(stream);
                     out.send(ready);
                 }
