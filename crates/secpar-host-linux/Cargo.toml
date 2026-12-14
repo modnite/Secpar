@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 secpar-host-core = { path = "../secpar-host-core" }
+secpar-thumb = { path = "../secpar-thumb" }
 secpar-stream = { path = "../secpar-stream" }
 secpar-network = { path = "../secpar-network", features = ["tls"] }
 secpar-clipboard = { path = "../secpar-clipboard" }

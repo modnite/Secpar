@@ -109,7 +109,7 @@ impl Session for FakeSession {
         match m {
             ClientMsg::Power { a } if a == "lock" => Some(ServerMsg::Ok { of: "power".into() }),
             ClientMsg::Power { .. } => Some(ServerMsg::error("bad_request", "x", Some("power"))),
-            ClientMsg::ThumbSub { on: true } => {
+            ClientMsg::ThumbSub { on: true, .. } => {
                 let out = self.out.clone();
                 tokio::spawn(async move { out.send_bin(vec![2, 0xFF, 0xD8]).await });
                 None

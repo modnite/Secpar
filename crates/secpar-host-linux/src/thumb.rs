@@ -1,5 +1,6 @@
-//! Desktop preview for the phone's home screen: the primary monitor as a 320 px wide JPEG
-//! (`[0x02][JPEG]`, quality 60) once on subscribe and then every 5 s, like the Windows host.
+//! Desktop preview for the clients' computer cards: the primary monitor once on subscribe and then
+//! every 5 s when it changed, like the Windows host. Clients that ask for `hd` get a sharp WebP up
+//! to 1280 px wide, older ones the 320 px JPEG they expect (`[0x02][image]`, secpar-thumb).
 //!
 //! Wayland offers no screenshot without the user's consent, so the preview reuses the screen
 //! sharing permission that the first stream saved (the portal restore token). With no saved
@@ -7,6 +8,7 @@
 //! the capture session is closed first so the stream has the screen to itself.
 use crate::push::Push;
 use secpar_host_core::agent::BoxFut;
+use secpar_thumb::{Format, Layout, Repeat, Shot, HD_WIDTH};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -16,21 +18,12 @@ use std::{
 };
 
 pub const INTERVAL: Duration = Duration::from_secs(5);
-pub const WIDTH: u32 = 320;
 /// A frame this young is handed to a phone that subscribes while another phone keeps the loop running.
 const FRESH: Duration = Duration::from_secs(10);
 
-/// The binary frame the phone expects.
-pub fn frame(jpeg: Vec<u8>) -> Vec<u8> {
-    let mut f = Vec::with_capacity(1 + jpeg.len());
-    f.push(2);
-    f.extend(jpeg);
-    f
-}
-
-/// An open capture session that can produce a JPEG of the screen. Blocking.
+/// An open capture session that can grab the screen at preview size. Blocking.
 pub trait Snapshot: Send {
-    fn jpeg(&mut self) -> Option<Vec<u8>>;
+    fn shot(&mut self) -> Option<Shot>;
 }
 
 pub enum Open {
@@ -45,10 +38,19 @@ pub trait Source: Send + Sync + 'static {
     fn open(&self) -> BoxFut<Open>;
 }
 
+struct Sub<P> {
+    id: u64,
+    out: P,
+    format: Format,
+    repeat: Repeat,
+}
+
 struct State<P> {
-    subs: Vec<(u64, P)>,
+    subs: Vec<Sub<P>>,
     running: bool,
-    last: Option<(Instant, Vec<u8>)>,
+    last: Option<(Instant, Arc<Shot>)>,
+    /// Fingerprint of `last`, worked out once per tick.
+    last_key: Option<(Instant, u64)>,
 }
 
 struct Inner<P: Push> {
@@ -75,7 +77,7 @@ pub struct Subscription<P: Push> {
 
 impl<P: Push> Drop for Subscription<P> {
     fn drop(&mut self) {
-        self.inner.state.lock().unwrap().subs.retain(|(id, _)| *id != self.id);
+        self.inner.state.lock().unwrap().subs.retain(|s| s.id != self.id);
         self.inner.wake.notify_one();
     }
 }
@@ -90,7 +92,7 @@ impl<P: Push> Thumbs<P> {
             source,
             busy: Box::new(busy),
             interval,
-            state: Mutex::new(State { subs: vec![], running: false, last: None }),
+            state: Mutex::new(State { subs: vec![], running: false, last: None, last_key: None }),
             capture: tokio::sync::Mutex::new(None),
             failed: AtomicBool::new(false),
             next: AtomicU64::new(1),
@@ -98,21 +100,28 @@ impl<P: Push> Thumbs<P> {
         }))
     }
 
-    /// Starts sending previews to `out` until the subscription is dropped.
-    pub fn subscribe(&self, out: P) -> Subscription<P> {
+    /// Starts sending previews in `format` to `out` until the subscription is dropped.
+    pub fn subscribe(&self, out: P, format: Format) -> Subscription<P> {
         let inner = self.0.clone();
         let id = inner.next.fetch_add(1, Ordering::Relaxed);
         let (fresh, start) = {
             let mut state = inner.state.lock().unwrap();
-            let fresh = state.last.as_ref().filter(|(at, _)| at.elapsed() < FRESH).map(|(_, f)| f.clone());
-            state.subs.push((id, out.clone()));
+            let fresh = state.last.as_ref().filter(|(at, _)| at.elapsed() < FRESH).map(|(_, shot)| shot.clone());
+            let mut repeat = Repeat::default();
+            // It gets the fresh frame below, so the loop need not send that same screen again.
+            if let (Some(_), Some((_, key))) = (&fresh, &state.last_key) {
+                repeat.due_key(*key);
+            }
+            state.subs.push(Sub { id, out: out.clone(), format, repeat });
             let start = !state.running;
             state.running = true;
             (fresh, start)
         };
-        if let Some(f) = fresh {
+        if let Some(shot) = fresh {
             tokio::spawn(async move {
-                out.bin(f).await;
+                if let Ok(Some(f)) = tokio::task::spawn_blocking(move || shot.frame(format)).await {
+                    out.bin(f).await;
+                }
             });
         }
         if start {
@@ -179,9 +188,9 @@ async fn tick<P: Push>(inner: &Arc<Inner<P>>) {
         }
     }
     let Some(mut capture) = slot.take() else { return };
-    let Ok((capture, jpeg)) = tokio::task::spawn_blocking(move || {
-        let jpeg = capture.jpeg();
-        (capture, jpeg)
+    let Ok((capture, shot)) = tokio::task::spawn_blocking(move || {
+        let shot = capture.shot();
+        (capture, shot)
     })
     .await
     else {
@@ -189,16 +198,31 @@ async fn tick<P: Push>(inner: &Arc<Inner<P>>) {
     };
     *slot = Some(capture);
     drop(slot);
-    let Some(jpeg) = jpeg else { return };
-    let frame = frame(jpeg);
-    let subs: Vec<(u64, P)> = {
-        let mut state = inner.state.lock().unwrap();
-        state.last = Some((Instant::now(), frame.clone()));
-        state.subs.clone()
+    let Some(shot) = shot else { return };
+    let shot = Arc::new(shot);
+    let key = {
+        let shot = shot.clone();
+        tokio::task::spawn_blocking(move || secpar_thumb::fingerprint(&shot)).await.unwrap_or_default()
     };
-    for (id, out) in subs {
+    // Who gets this one: viewers whose last preview differs or is getting old.
+    let due: Vec<(u64, P, Format)> = {
+        let mut state = inner.state.lock().unwrap();
+        state.last = Some((Instant::now(), shot.clone()));
+        state.last_key = Some((Instant::now(), key));
+        state.subs.iter_mut().filter_map(|s| s.repeat.due_key(key).then(|| (s.id, s.out.clone(), s.format))).collect()
+    };
+    if due.is_empty() {
+        return;
+    }
+    // Each format is encoded once per tick, however many viewers want it.
+    let formats: Vec<Format> = [Format::Jpeg, Format::Webp].into_iter().filter(|f| due.iter().any(|d| d.2 == *f)).collect();
+    let Ok(frames) = tokio::task::spawn_blocking(move || formats.into_iter().filter_map(|f| Some((f, shot.frame(f)?))).collect::<Vec<_>>()).await else {
+        return;
+    };
+    for (id, out, format) in due {
+        let Some((_, frame)) = frames.iter().find(|(f, _)| *f == format) else { continue };
         if !out.bin(frame.clone()).await {
-            inner.state.lock().unwrap().subs.retain(|(i, _)| *i != id);
+            inner.state.lock().unwrap().subs.retain(|s| s.id != id);
         }
     }
 }
@@ -209,30 +233,29 @@ use crate::{portal::Portal, store::Store};
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::AppSink;
 
-/// 320 px wide with the screen aspect ratio. A width alone would leave the height unscaled.
+/// At most 1280 px wide with the screen aspect ratio. A width alone would leave the height unscaled.
 pub fn scaled_size(w: u32, h: u32) -> (u32, u32) {
-    let h = if w == 0 { 1 } else { ((h as f64 * WIDTH as f64 / w as f64).round() as u32).max(1) };
-    (WIDTH, h)
+    secpar_thumb::scaled_size(w, h, HD_WIDTH)
 }
 
-/// PipeWire frames, one every two seconds, scaled to 320 px wide and JPEG encoded.
-/// The rate limit comes first so conversion and encoding run on a handful of frames only.
+/// PipeWire frames, one every two seconds, scaled to preview size as raw RGBx (encoded in
+/// secpar-thumb). The rate limit comes first so conversion and scaling run on a handful of frames.
 pub fn pipeline_text(source: &str, native: (u32, u32)) -> String {
     let (w, h) = scaled_size(native.0, native.1);
     format!(
         "{source} ! queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! \
-         videorate drop-only=true ! video/x-raw,framerate=1/2 ! videoconvert ! videoscale ! \
-         video/x-raw,width={w},height={h} ! jpegenc quality=60 ! \
+         videorate drop-only=true ! video/x-raw,framerate=1/2 ! videoconvert ! videoscale method=lanczos ! \
+         video/x-raw,format=RGBx,width={w},height={h},pixel-aspect-ratio=1/1 ! \
          appsink name=thumb sync=false max-buffers=1 drop=true enable-last-sample=false"
     )
 }
 
-/// The preview needs the PipeWire source and the JPEG encoder (gst-plugins-good).
+/// The preview needs the PipeWire source and GStreamer's base conversion elements.
 pub fn available() -> bool {
     // The first lookup loads the GStreamer plugin registry, so it is done once per process.
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        gst::init().is_ok() && ["pipewiresrc", "jpegenc", "videorate", "videoscale", "videoconvert"].iter().all(|f| gst::ElementFactory::find(f).is_some())
+        gst::init().is_ok() && ["pipewiresrc", "videorate", "videoscale", "videoconvert"].iter().all(|f| gst::ElementFactory::find(f).is_some())
     })
 }
 
@@ -243,7 +266,7 @@ pub struct PipelineSnapshot {
 }
 
 impl PipelineSnapshot {
-    /// Starts `source` (any GStreamer source description) and waits for the first JPEG.
+    /// Starts `source` (any GStreamer source description) and waits for the first frame.
     pub fn start(source: &str, native: (u32, u32), portal: Option<Arc<Portal>>) -> Result<Self, String> {
         gst::init().map_err(|_| "Could not initialize GStreamer.")?;
         let pipeline = gst::parse::launch(&pipeline_text(source, native))
@@ -263,21 +286,24 @@ impl PipelineSnapshot {
         }
     }
 
-    /// The newest JPEG: frames that piled up are skipped, else wait up to `wait` for the next.
-    fn pull(&self, wait: Duration) -> Option<Vec<u8>> {
+    /// The newest frame: frames that piled up are skipped, else wait up to `wait` for the next.
+    fn pull(&self, wait: Duration) -> Option<Shot> {
         let mut newest = None;
         while let Some(sample) = self.sink.try_pull_sample(gst::ClockTime::ZERO) {
             newest = Some(sample);
         }
         let sample = newest.or_else(|| self.sink.try_pull_sample(gst::ClockTime::from_nseconds(wait.as_nanos() as u64)))?;
-        let map = sample.buffer()?.map_readable().ok()?;
-        let bytes = map.as_slice();
-        (bytes.starts_with(&[0xff, 0xd8])).then(|| bytes.to_vec())
+        let info = gstreamer_video::VideoInfo::from_caps(sample.caps()?).ok()?;
+        let buffer = sample.buffer()?;
+        let pitch = usize::try_from(*info.stride().first()?).ok()?;
+        let offset = *info.offset().first()?;
+        let map = buffer.map_readable().ok()?;
+        Shot::from_pixels(map.as_slice().get(offset..)?, info.width(), info.height(), pitch, Layout::Rgbx, HD_WIDTH)
     }
 }
 
 impl Snapshot for PipelineSnapshot {
-    fn jpeg(&mut self) -> Option<Vec<u8>> {
+    fn shot(&mut self) -> Option<Shot> {
         self.pull(Duration::from_secs(3))
     }
 }
@@ -337,16 +363,18 @@ mod tests {
     use crate::push::fake::Fake;
     use std::sync::atomic::AtomicUsize;
 
-    struct Shot {
+    struct FakeShot {
         n: Arc<AtomicUsize>,
         alive: Arc<AtomicUsize>,
     }
-    impl Snapshot for Shot {
-        fn jpeg(&mut self) -> Option<Vec<u8>> {
-            Some(vec![0xff, 0xd8, self.n.fetch_add(1, Ordering::SeqCst) as u8, 0xff, 0xd9])
+    impl Snapshot for FakeShot {
+        fn shot(&mut self) -> Option<Shot> {
+            // A different picture every time, like a screen with a clock on it.
+            let n = self.n.fetch_add(1, Ordering::SeqCst) as u8;
+            Some(Shot { rgb: vec![n; 8 * 4 * 3], w: 8, h: 4 })
         }
     }
-    impl Drop for Shot {
+    impl Drop for FakeShot {
         fn drop(&mut self) {
             self.alive.fetch_sub(1, Ordering::SeqCst);
         }
@@ -371,7 +399,7 @@ mod tests {
                 match mode {
                     "ready" => {
                         alive.fetch_add(1, Ordering::SeqCst);
-                        Open::Ready(Box::new(Shot { n, alive }))
+                        Open::Ready(Box::new(FakeShot { n, alive }))
                     }
                     "none" => Open::Unavailable,
                     _ => Open::Failed,
@@ -393,40 +421,37 @@ mod tests {
     }
 
     #[test]
-    fn frames_carry_the_thumbnail_tag() {
-        assert_eq!(frame(vec![0xff, 0xd8, 0xff, 0xd9]), vec![2, 0xff, 0xd8, 0xff, 0xd9]);
-    }
-
-    #[test]
     fn scaling_keeps_the_aspect_ratio_like_the_windows_host() {
-        assert_eq!(scaled_size(2560, 1440), (320, 180));
-        assert_eq!(scaled_size(1920, 1200), (320, 200));
-        assert_eq!(scaled_size(1080, 1920), (320, 569));
-        assert_eq!(scaled_size(200, 100), (320, 160));
-        assert_eq!(scaled_size(1366, 768), (320, 180));
-        assert_eq!(scaled_size(0, 0), (320, 1));
+        assert_eq!(scaled_size(2560, 1440), (1280, 720));
+        assert_eq!(scaled_size(3840, 2160), (1280, 720));
+        assert_eq!(scaled_size(1920, 1200), (1280, 800));
+        assert_eq!(scaled_size(1366, 768), (1280, 720));
+        assert_eq!(scaled_size(1024, 768), (1024, 768));
     }
 
     #[test]
-    fn pipeline_is_rate_limited_before_conversion_and_scaled_to_320() {
-        let text = pipeline_text("pipewiresrc fd=3 path=7", (1920, 1080));
+    fn pipeline_is_rate_limited_before_conversion_and_scaled_to_preview_size() {
+        let text = pipeline_text("pipewiresrc fd=3 path=7", (2560, 1440));
         assert!(text.find("videorate").unwrap() < text.find("videoconvert").unwrap());
-        assert!(text.find("framerate=1/2").unwrap() < text.find("jpegenc").unwrap());
-        assert!(text.contains("width=320,height=180") && text.contains("jpegenc quality=60"));
+        assert!(text.find("framerate=1/2").unwrap() < text.find("videoscale").unwrap());
+        assert!(text.contains("format=RGBx,width=1280,height=720"));
         assert!(text.contains("max-buffers=1 drop=true"));
     }
 
     #[test]
-    fn synthetic_screen_becomes_a_320_wide_jpeg() {
-        let mut shot = PipelineSnapshot::start("videotestsrc is-live=true pattern=ball ! video/x-raw,width=1280,height=720,framerate=30/1", (1280, 720), None)
-            .expect("jpegenc from gst-plugins-good is needed for the preview");
-        let jpeg = shot.jpeg().expect("a frame");
-        assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
-        assert_eq!(&jpeg[jpeg.len() - 2..], &[0xff, 0xd9]);
+    fn synthetic_screen_becomes_a_sharp_webp_and_a_320_jpeg() {
+        let mut snap = PipelineSnapshot::start("videotestsrc is-live=true pattern=ball ! video/x-raw,width=1920,height=1080,framerate=30/1", (1920, 1080), None)
+            .expect("GStreamer base plugins are needed for the preview");
+        let shot = snap.shot().expect("a frame");
+        assert_eq!((shot.w, shot.h), (1280, 720), "16:9 stays 16:9");
+        let webp = shot.frame(Format::Webp).unwrap();
+        assert_eq!(&webp[1..5], b"RIFF");
+        let jpeg = shot.frame(Format::Jpeg).unwrap();
+        assert_eq!(&jpeg[..3], &[2, 0xff, 0xd8]);
         // the JPEG start-of-frame segment holds height then width
         let sof = jpeg.windows(2).position(|w| w == [0xff, 0xc0]).expect("baseline SOF");
         let (h, w) = (u16::from_be_bytes([jpeg[sof + 5], jpeg[sof + 6]]), u16::from_be_bytes([jpeg[sof + 7], jpeg[sof + 8]]));
-        assert_eq!((w, h), (320, 180), "16:9 stays 16:9");
+        assert_eq!((w, h), (320, 180));
     }
 
     #[tokio::test]
@@ -434,7 +459,7 @@ mod tests {
         let source = Fakesource::new(vec!["ready"]);
         let thumbs = Thumbs::with_interval(source.clone(), || false, TICK);
         let out = Fake::default();
-        let _sub = thumbs.subscribe(out.clone());
+        let _sub = thumbs.subscribe(out.clone(), Format::Jpeg);
         until("first frame", || !out.bins.lock().unwrap().is_empty()).await;
         assert_eq!(&out.bins.lock().unwrap()[0][..3], &[2, 0xff, 0xd8]);
         until("more frames", || out.bins.lock().unwrap().len() >= 3).await;
@@ -446,10 +471,10 @@ mod tests {
         let source = Fakesource::new(vec!["ready"]);
         let thumbs = Thumbs::with_interval(source.clone(), || false, Duration::from_secs(60));
         let first = Fake::default();
-        let _a = thumbs.subscribe(first.clone());
+        let _a = thumbs.subscribe(first.clone(), Format::Jpeg);
         until("first frame", || first.bins.lock().unwrap().len() == 1).await;
         let late = Fake::default();
-        let _b = thumbs.subscribe(late.clone());
+        let _b = thumbs.subscribe(late.clone(), Format::Jpeg);
         until("cached frame", || late.bins.lock().unwrap().len() == 1).await;
         assert_eq!(late.bins.lock().unwrap()[0], first.bins.lock().unwrap()[0]);
         assert_eq!(source.opens.load(Ordering::SeqCst), 1);
@@ -460,7 +485,7 @@ mod tests {
         let source = Fakesource::new(vec!["none", "none", "none", "ready"]);
         let thumbs = Thumbs::with_interval(source.clone(), || false, TICK);
         let out = Fake::default();
-        let _sub = thumbs.subscribe(out.clone());
+        let _sub = thumbs.subscribe(out.clone(), Format::Jpeg);
         until("three tries", || source.opens.load(Ordering::SeqCst) >= 3).await;
         assert!(out.bins.lock().unwrap().is_empty());
         until("frame once a permission exists", || !out.bins.lock().unwrap().is_empty()).await;
@@ -471,13 +496,13 @@ mod tests {
         let source = Fakesource::new(vec!["fail"]);
         let thumbs = Thumbs::with_interval(source.clone(), || false, TICK);
         let out = Fake::default();
-        let sub = thumbs.subscribe(out.clone());
+        let sub = thumbs.subscribe(out.clone(), Format::Jpeg);
         until("one try", || source.opens.load(Ordering::SeqCst) == 1).await;
         tokio::time::sleep(TICK * 6).await;
         assert_eq!(source.opens.load(Ordering::SeqCst), 1, "a failing session can prompt the user, so it is tried once");
         drop(sub);
         until("loop stopped", || !thumbs.0.state.lock().unwrap().running).await;
-        let _again = thumbs.subscribe(out.clone());
+        let _again = thumbs.subscribe(out.clone(), Format::Jpeg);
         until("second try", || source.opens.load(Ordering::SeqCst) == 2).await;
     }
 
@@ -488,7 +513,7 @@ mod tests {
         let flag = streaming.clone();
         let thumbs = Thumbs::with_interval(source.clone(), move || flag.load(Ordering::SeqCst), TICK);
         let out = Fake::default();
-        let _sub = thumbs.subscribe(out.clone());
+        let _sub = thumbs.subscribe(out.clone(), Format::Jpeg);
         until("frames", || out.bins.lock().unwrap().len() >= 2).await;
         assert_eq!(source.alive.load(Ordering::SeqCst), 1);
         streaming.store(true, Ordering::SeqCst);
@@ -505,7 +530,7 @@ mod tests {
         let source = Fakesource::new(vec!["ready"]);
         let thumbs = Thumbs::with_interval(source.clone(), || false, Duration::from_secs(60));
         let out = Fake::default();
-        let sub = thumbs.subscribe(out.clone());
+        let sub = thumbs.subscribe(out.clone(), Format::Jpeg);
         until("open", || source.alive.load(Ordering::SeqCst) == 1).await;
         thumbs.release().await;
         assert_eq!(source.alive.load(Ordering::SeqCst), 0);
@@ -519,8 +544,8 @@ mod tests {
         let source = Fakesource::new(vec!["ready"]);
         let thumbs = Thumbs::with_interval(source.clone(), || false, TICK);
         let (gone, stays) = (Fake::default(), Fake::default());
-        let _a = thumbs.subscribe(gone.clone());
-        let _b = thumbs.subscribe(stays.clone());
+        let _a = thumbs.subscribe(gone.clone(), Format::Jpeg);
+        let _b = thumbs.subscribe(stays.clone(), Format::Webp);
         until("frames", || stays.bins.lock().unwrap().len() >= 1).await;
         gone.close();
         until("dropped", || thumbs.0.state.lock().unwrap().subs.len() == 1).await;

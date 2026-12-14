@@ -25,8 +25,11 @@ const UNSUPPORTED_RETRY: Duration = Duration::from_secs(300);
 const AFTER_HANDOFF: Duration = Duration::from_secs(1);
 /// How long the Files page waits for a preview to hand over its connection before it connects itself.
 pub const HANDOFF_WAIT: Duration = Duration::from_millis(1500);
-/// Hosts send 320 px wide frames. Anything much larger is not a thumbnail.
-const MAX_SIDE: u32 = 1280;
+/// Hosts send up to 1280 px wide frames (a portrait screen can be taller). Anything larger is not a thumbnail.
+const MAX_SIDE: u32 = 2048;
+/// Smaller copies made next to the full picture, so small spots never shrink a big texture on the
+/// GPU (wgpu draws without mipmaps, which makes a shrunk picture grainy).
+const LEVELS: [u32; 2] = [320, 640];
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Target {
@@ -41,7 +44,35 @@ pub struct Wanted {
     pub targets: Vec<Target>,
 }
 
-type Pending = Arc<Mutex<HashMap<String, Option<ColorImage>>>>;
+type Pending = Arc<Mutex<HashMap<String, Option<Picture>>>>;
+
+/// A decoded preview at the sizes it is drawn at, smallest first; the full picture is last.
+pub struct Picture(pub Vec<ColorImage>);
+
+impl Picture {
+    /// Just one size, for pictures made in the app.
+    pub fn single(image: ColorImage) -> Self {
+        Picture(vec![image])
+    }
+}
+
+/// A preview as textures, one per size in its [`Picture`].
+#[derive(Clone)]
+pub struct Pic(Vec<egui::TextureHandle>);
+
+impl Pic {
+    pub fn load(ctx: &egui::Context, name: &str, picture: Picture) -> Self {
+        Pic(picture.0.into_iter().enumerate().map(|(i, image)| ctx.load_texture(format!("{name} {i}"), image, egui::TextureOptions::LINEAR)).collect())
+    }
+    /// The smallest size that covers `width` points on this screen, else the full picture.
+    pub fn fit(&self, ctx: &egui::Context, width: f32) -> &egui::TextureHandle {
+        let needed = (width * ctx.pixels_per_point()).ceil() as usize;
+        self.0.iter().find(|t| t.size()[0] >= needed).unwrap_or_else(|| self.full())
+    }
+    pub fn full(&self) -> &egui::TextureHandle {
+        self.0.last().expect("a preview has at least one size")
+    }
+}
 /// Recent control round trips per computer, oldest first. `None` is a probe that got no answer.
 pub type Pings = Arc<Mutex<HashMap<String, std::collections::VecDeque<Option<u16>>>>>;
 /// How many round trips are kept: the bars on the Computers page.
@@ -146,7 +177,7 @@ impl Previews {
         if let Ok(mut p) = self.pings.lock() { p.insert(id.into(), samples.iter().copied().collect()); }
     }
     /// Newest frame per computer since the last call. `None` means the preview is gone.
-    pub fn take(&self) -> Vec<(String, Option<ColorImage>)> {
+    pub fn take(&self) -> Vec<(String, Option<Picture>)> {
         self.pending.lock().map(|mut p| p.drain().collect()).unwrap_or_default()
     }
 }
@@ -166,22 +197,41 @@ pub fn cover_uv_for(width: usize, height: usize, frame: f32) -> egui::Rect {
 }
 
 /// The preview in a computer card: 80 x 45, rounded one step inside the card, thin border.
-pub fn show(ui: &mut egui::Ui, texture: &egui::TextureHandle) {
+pub fn show(ui: &mut egui::Ui, pic: &Pic) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(WIDTH, HEIGHT), egui::Sense::hover());
+    let texture = pic.fit(ui.ctx(), WIDTH);
     let [w, h] = texture.size();
     egui::Image::new(texture).uv(cover_uv(w, h)).corner_radius(RADIUS).paint_at(ui, rect);
     ui.painter().rect_stroke(rect, RADIUS, egui::Stroke::new(1_f32, crate::design::LINE), egui::StrokeKind::Inside);
 }
 
-/// Decodes a thumbnail JPEG. Rejects empty or oversized pictures before decoding them.
-pub fn decode(jpeg: &[u8]) -> Option<ColorImage> {
-    let reader = || image::ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg);
+/// Decodes a thumbnail (WebP from current hosts, JPEG from older ones) into its sizes.
+/// Rejects empty or oversized pictures before decoding them.
+pub fn decode(bytes: &[u8]) -> Option<Picture> {
+    let format = if bytes.starts_with(&[0xFF, 0xD8]) {
+        image::ImageFormat::Jpeg
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        image::ImageFormat::WebP
+    } else {
+        return None;
+    };
+    let reader = || image::ImageReader::with_format(Cursor::new(bytes), format);
     let (w, h) = reader().into_dimensions().ok()?;
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return None;
     }
     let rgba = reader().decode().ok()?.to_rgba8();
-    Some(ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw()))
+    let mut levels: Vec<ColorImage> = LEVELS
+        .iter()
+        .filter(|&&lw| lw < w)
+        .map(|&lw| {
+            let lh = ((h as u64 * lw as u64 + w as u64 / 2) / w as u64).max(1) as u32;
+            let small = image::imageops::resize(&rgba, lw, lh, image::imageops::FilterType::Triangle);
+            ColorImage::from_rgba_unmultiplied([lw as usize, lh as usize], small.as_raw())
+        })
+        .collect();
+    levels.push(ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw()));
+    Some(Picture(levels))
 }
 
 /// Which previews to start and which to stop. `running` pairs a key with "already stopping".
@@ -252,7 +302,7 @@ struct Task {
     stopping: bool,
 }
 
-fn publish(pending: &Pending, ctx: &egui::Context, id: &str, image: Option<ColorImage>) {
+fn publish(pending: &Pending, ctx: &egui::Context, id: &str, image: Option<Picture>) {
     if let Ok(mut p) = pending.lock() {
         p.insert(id.into(), image);
     }
@@ -339,7 +389,8 @@ async fn watch_one(target: Target, stop: Arc<Notify>, live: Arc<AtomicBool>, uns
         unsupported.store(true, Ordering::Release);
         return;
     }
-    if control::send(&mut conn.socket, json!({"t":"thumb.sub","on":true})).await.is_err() {
+    // `hd`: this app decodes the sharp WebP preview; older hosts ignore it and send the small JPEG.
+    if control::send(&mut conn.socket, json!({"t":"thumb.sub","on":true,"hd":true})).await.is_err() {
         return;
     }
     let mut offer = handoffs().offer(&target.key);
@@ -363,7 +414,7 @@ async fn watch_one(target: Target, stop: Arc<Notify>, live: Arc<AtomicBool>, uns
             }
             message = control::next_incoming(&mut conn.socket) => match message {
                 Ok(Incoming::Binary(frame)) => {
-                    if let Some(image) = control::thumb_jpeg(&frame).and_then(decode) {
+                    if let Some(image) = control::thumb_image(&frame).and_then(decode) {
                         if live.load(Ordering::Acquire) {
                             publish(&pending, &ctx, &target.id, Some(image));
                         }
@@ -425,16 +476,30 @@ mod tests {
     }
     #[test]
     fn decodes_a_host_sized_thumbnail() {
-        let image = decode(&jpeg(320, 180)).unwrap();
-        assert_eq!(image.size, [320, 180]);
-        assert_eq!(image.pixels.len(), 320 * 180);
+        let picture = decode(&jpeg(320, 180)).unwrap();
+        assert_eq!(picture.0.len(), 1, "an old host's 320 px JPEG needs no smaller copies");
+        assert_eq!(picture.0[0].size, [320, 180]);
+        assert_eq!(picture.0[0].pixels.len(), 320 * 180);
+    }
+    #[test]
+    fn decodes_a_sharp_webp_preview_with_smaller_copies() {
+        let rgb = image::RgbImage::from_fn(1280, 720, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 90]));
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp).encode(rgb.as_raw(), 1280, 720, image::ExtendedColorType::Rgb8).unwrap();
+        let picture = decode(&webp).unwrap();
+        let sizes: Vec<[usize; 2]> = picture.0.iter().map(|i| i.size).collect();
+        assert_eq!(sizes, vec![[320, 180], [640, 360], [1280, 720]]);
+    }
+    #[test]
+    fn a_portrait_screen_is_not_mistaken_for_garbage() {
+        assert_eq!(decode(&jpeg(1080, 1920)).unwrap().0.last().unwrap().size, [1080, 1920]);
     }
     #[test]
     fn rejects_garbage_and_oversized_pictures() {
         assert!(decode(&[]).is_none());
         assert!(decode(&[0xFF, 0xD8, 0xFF]).is_none());
         assert!(decode(b"not a picture").is_none());
-        assert!(decode(&jpeg(1300, 16)).is_none());
+        assert!(decode(&jpeg(2100, 16)).is_none());
     }
     #[test]
     fn starts_missing_and_stops_unwanted_previews() {
@@ -472,7 +537,7 @@ mod tests {
     fn newest_frame_wins_in_the_pending_slot() {
         let previews = Previews { wanted: None, pending: Pending::default(), pings: Pings::default() };
         let ctx = egui::Context::default();
-        publish(&previews.pending, &ctx, "a", Some(ColorImage::example()));
+        publish(&previews.pending, &ctx, "a", Some(Picture::single(ColorImage::example())));
         publish(&previews.pending, &ctx, "a", None);
         let taken = previews.take();
         assert_eq!(taken.len(), 1);

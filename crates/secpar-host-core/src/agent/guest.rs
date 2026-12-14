@@ -429,13 +429,13 @@ mod tests {
     #[test]
     fn a_card_preview_needs_view_and_is_marked_until_a_stream_starts() {
         let viewer = gate(&["view"], "view");
-        assert!(allowed(ClientMsg::ThumbSub { on: true }, &viewer));
+        assert!(allowed(ClientMsg::ThumbSub { on: true, hd: true }, &viewer));
         assert!(viewer.is_preview());
         assert_eq!(caps(&["thumb".to_string(), "stream".to_string()], &viewer), vec!["thumb", "stream"]);
         viewer.mark_streaming();
         assert!(!viewer.is_preview());
         let files_only = gate(&["files"], "view");
-        assert!(matches!(verdict(&ClientMsg::ThumbSub { on: true }, &files_only), Verdict::Deny));
+        assert!(matches!(verdict(&ClientMsg::ThumbSub { on: true, hd: true }, &files_only), Verdict::Deny));
         assert!(!caps(&["thumb".to_string()], &files_only).contains(&"thumb".to_string()));
         assert!(!gate(&["view", "audio"], "view").is_preview());
     }

@@ -1,6 +1,5 @@
 package com.pcremote.account
 
-import androidx.compose.ui.graphics.asImageBitmap
 import com.pcremote.agent.PairUri
 import com.pcremote.agent.PairedPc
 import kotlinx.coroutines.*
@@ -417,8 +416,7 @@ class AccountController(
                         coroutineScope {
                             val reader = launch {
                                 conn.binary.collect { b ->
-                                    if (b.isNotEmpty() && b[0].toInt() == 2)
-                                        android.graphics.BitmapFactory.decodeByteArray(b, 1, b.size - 1)?.let { thumbs.value = thumbs.value + (c.id to it.asImageBitmap()) }
+                                    com.pcremote.home.Thumbs.decode(b)?.let { thumbs.value = thumbs.value + (c.id to it) }
                                 }
                             }
                             conn.state.first { it !is com.pcremote.agent.AgentState.Online }

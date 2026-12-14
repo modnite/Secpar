@@ -88,7 +88,8 @@ sealed interface Msg {
     @Serializable @SerialName("lock") data class Lock(val locked: Boolean) : Msg
 
     @Serializable @SerialName("power") data class Power(val a: String) : Msg
-    @Serializable @SerialName("thumb.sub") data class ThumbSub(val on: Boolean) : Msg
+    /** [hd]: this app decodes the sharp WebP preview. Older hosts ignore it and send the 320 px JPEG. */
+    @Serializable @SerialName("thumb.sub") data class ThumbSub(val on: Boolean, val hd: Boolean = true) : Msg
     @Serializable @SerialName("status") data class Status(val streaming: Boolean, val to: String? = null) : Msg
 
     @Serializable @SerialName("mouse.pos") data class MousePos(val x: Float, val y: Float) : Msg

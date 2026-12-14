@@ -38,6 +38,10 @@ class ProtocolTest {
         assertEquals(Msg.FsDone("fs.delete", "/x"), Wire.decode("""{"t":"fs.done","of":"fs.delete","path":"/x"}"""))
     }
 
+    @Test fun `previews ask for the sharp picture`() {
+        assertEquals("""{"t":"thumb.sub","on":true,"hd":true}""", Wire.encode(Msg.ThumbSub(true)))
+    }
+
     @Test fun `type discriminator is t with dotted names`() {
         val s = Wire.encode(Msg.MouseMove(1, 2))
         assertTrue(s, s.contains("\"t\":\"mouse.move\""))

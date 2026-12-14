@@ -74,13 +74,13 @@ async fn session(api: &Api, computer: &FriendComputer, events: &mpsc::Sender<Eve
     if !conn.caps.iter().any(|cap| cap == "thumb") {
         return true;
     }
-    if control::send(&mut conn.socket, json!({"t": "thumb.sub", "on": true})).await.is_err() {
+    if control::send(&mut conn.socket, json!({"t": "thumb.sub", "on": true, "hd": true})).await.is_err() {
         return false;
     }
     loop {
         match control::next_incoming(&mut conn.socket).await {
             Ok(Incoming::Binary(frame)) => {
-                if let Some(image) = control::thumb_jpeg(&frame).and_then(crate::previews::decode) {
+                if let Some(image) = control::thumb_image(&frame).and_then(crate::previews::decode) {
                     if events.send(Event::FriendPreview { id: computer.id.clone(), image: Some(image) }).await.is_err() {
                         return true;
                     }

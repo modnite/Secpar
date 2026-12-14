@@ -85,7 +85,12 @@ pub enum ClientMsg {
     #[serde(rename = "power")]
     Power { a: String },
     #[serde(rename = "thumb.sub")]
-    ThumbSub { on: bool },
+    ThumbSub {
+        on: bool,
+        /// The client decodes WebP and wants the sharp preview (secpar-thumb). Absent: 320 px JPEG.
+        #[serde(default)]
+        hd: bool,
+    },
     #[serde(rename = "net")]
     Net,
     #[serde(rename = "mouse.pos")]
@@ -549,7 +554,11 @@ mod tests {
         );
         assert_eq!(
             c(r#"{"t":"thumb.sub","on":true}"#),
-            ClientMsg::ThumbSub { on: true }
+            ClientMsg::ThumbSub { on: true, hd: false }
+        );
+        assert_eq!(
+            c(r#"{"t":"thumb.sub","on":true,"hd":true}"#),
+            ClientMsg::ThumbSub { on: true, hd: true }
         );
         assert_eq!(c(r#"{"t":"net"}"#), ClientMsg::Net);
     }
