@@ -117,7 +117,10 @@ class FrameAssembler(
     var delivered = 0; private set
 
     /** How long a frame may wait for lost packets: two round trips and a margin. */
-    private fun windowUs() = (2 * rttUs + 40_000).coerceIn(80_000, 300_000)
+    private fun windowUs() = (2 * rttUs + 40_000).coerceIn(WINDOW_FLOOR_US, 300_000)
+
+    /** The wait before ask number [asked] + 1: from 1.5 round trips (at least 20 ms), doubling. */
+    private fun askAgainUs(asked: Int) = maxOf(rttUs * 3 / 2, 20_000) shl (asked - 1).coerceIn(0, 4)
 
     fun onShard(h: Header, data: ByteArray, nowUs: Long) {
         if (h.typ != Prs.VIDEO && h.typ != Prs.FEC || data.size != Prs.SHARD) return
@@ -160,11 +163,10 @@ class FrameAssembler(
     }
 
     private fun nack(nowUs: Long) {
-        val again = maxOf(rttUs * 3 / 2, 20_000)
         for ((id, f) in pending) {
             val age = nowUs - f.firstUs
             val gap = newest - id > 0 || age > 20_000
-            val due = if (f.nacks == 0) gap && age >= NACK_WAIT_US else f.nacks < MAX_NACKS && nowUs - f.nackedUs >= again
+            val due = if (f.nacks == 0) gap && age >= NACK_WAIT_US else f.nacks < MAX_NACKS && nowUs - f.nackedUs >= askAgainUs(f.nacks)
             if (!due) continue
             val missing = f.missing()
             if (missing.isEmpty()) continue
@@ -180,7 +182,7 @@ class FrameAssembler(
                 if (newest - id <= 0) return@repeat
                 if (id !in pending && held.none { it.id == id }) {
                     val g = gaps.getOrPut(id) { longArrayOf(nowUs, Long.MIN_VALUE, 0) }
-                    val due = if (g[2] == 0L) nowUs - g[0] >= NACK_WAIT_US else g[2] < 2 && nowUs - g[1] >= again
+                    val due = if (g[2] == 0L) nowUs - g[0] >= NACK_WAIT_US else g[2] < MAX_NACKS && nowUs - g[1] >= askAgainUs(g[2].toInt())
                     if (due) { g[1] = nowUs; g[2]++; onNack(id, IntArray(0)) }
                 }
                 id++
@@ -251,12 +253,18 @@ class FrameAssembler(
     }
 
     private companion object {
-        const val MAX_PENDING = 12
-        /** How long a frame waits for one before it that sent no packet at all. */
-        const val GAP_WAIT_US = 30_000L
+        /** About a third of a second at 60 fps, so a frame can wait out [WINDOW_FLOOR_US]. */
+        const val MAX_PENDING = 20
+        /** How long a frame waits for one before it that sent no packet at all (it is asked for
+         *  meanwhile). On a still screen a Wi-Fi burst loses whole frames: 30 ms gave up too soon. */
+        const val GAP_WAIT_US = 120_000L
+        /** The shortest a frame waits for lost packets: a Wi-Fi burst (a scan, interference) takes
+         *  the link away for 100-300 ms, far longer than two LAN round trips. */
+        const val WINDOW_FLOOR_US = 250_000L
         /** Waiting for a frame's shards before asking again: reordering on Wi-Fi. */
         const val NACK_WAIT_US = 3_000L
-        /** Two asks left most of the wait unused on a fast LAN; a resend lost again cost the frame. */
+        /** Asks per frame, spaced out by [askAgainUs] (about 3, 23, 63 and 143 ms on a LAN) so they
+         *  don't all fall inside one Wi-Fi burst. */
         const val MAX_NACKS = 4
         /** The longest the last picture stays up while a sweep heals a loss. */
         const val HEAL_LIMIT_US = 700_000L
