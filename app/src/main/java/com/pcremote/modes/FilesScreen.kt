@@ -183,7 +183,8 @@ private sealed interface FileEdit {
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", onUpload: (dir: String, whole: Boolean) -> Unit) {
+internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", uploadInHeader: Boolean = true, onPath: (String) -> Unit = {},
+                     onClose: (() -> Unit)? = null, onUpload: (dir: String, whole: Boolean) -> Unit) {
     val c = LocalMidnight.current
     val scope = rememberCoroutineScope()
     var path by rememberSaveable { mutableStateOf(start) }
@@ -196,6 +197,7 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", onUplo
     var editing by remember { mutableStateOf<FileEdit?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    LaunchedEffect(path) { onPath(path) }
     LaunchedEffect(path, reload) {
         if (reload == 0) entries = null
         failed = false
@@ -227,11 +229,12 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", onUplo
             }
             if (canEdit && path.isNotEmpty() && moving.isEmpty() && picked.isEmpty()) {
                 IconButton({ editing = FileEdit.Name(null, "") }) { Icon(painterResource(R.drawable.lucide_folder_plus), stringResource(R.string.pcr_files_new_folder), tint = c.text) }
-                AnchoredMenu(stringResource(R.string.pcr_files_upload_here), listOf(
+                if (uploadInHeader) AnchoredMenu(stringResource(R.string.pcr_files_upload_here), listOf(
                     MenuItem(R.drawable.lucide_upload, stringResource(R.string.pcr_files_upload_files_here)) { onUpload(path, false) },
                     MenuItem(R.drawable.lucide_folder_up, stringResource(R.string.pcr_files_upload_folder_here)) { onUpload(path, true) },
                 ))
             }
+            onClose?.let { IconButton(it) { Icon(painterResource(R.drawable.lucide_x), stringResource(R.string.pcr_files_close), tint = c.text) } }
         }
         problem?.let { Text(it, color = c.bad, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)) }
         // Picked rows: the count in mint, then what can be done with them (the desktop's selection bar).

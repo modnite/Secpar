@@ -157,6 +157,8 @@
     <string name="pcr_files_waiting">Waiting</string>
     <string name="pcr_files_paused">Paused</string>
     <string name="pcr_files_up">Up one folder</string>
+    <string name="pcr_files_close">Close Files</string>
+    <string name="pcr_files_upload">Upload</string>
     <string name="pcr_files_this_pc">This computer</string>
     <string name="pcr_files_browse_failed">Could not open this folder. It may be protected, or the computer went offline.</string>
     <string name="pcr_files_empty">This folder is empty.</string>

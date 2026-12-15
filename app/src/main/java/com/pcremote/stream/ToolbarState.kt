@@ -48,6 +48,10 @@ class ToolbarState {
     /** Asked for (on) and whether the computer made it ready (live). */
     var camOn by mutableStateOf(false)
     var camLive by mutableStateOf(false)
+    /** The computer lets this device browse its files (cap `fsbrowse`, not a friend's guest stream). */
+    var filesOffered by mutableStateOf(false)
+    /** The Files sheet is open over the stream (owner, 2026-12-15). */
+    var filesOpen by mutableStateOf(false)
     /** A short line under the stream bar that fades, like "Logs sent". */
     var notice by mutableStateOf<String?>(null)
     /** Ctrl+Alt+S hides the Secpar button. */
