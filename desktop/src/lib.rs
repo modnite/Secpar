@@ -252,6 +252,8 @@ fn new_files(ctx: egui::Context, dir: &str) -> files::Panel {
             }
             return files::Panel::sample(ctx, &page);
         }
+        // The Files panel over a stream shows the Files page's sample folder.
+        if page.starts_with("stream") && page.contains("files") { return files::Panel::sample(ctx, "files-sample"); }
     }
     files::Panel::new(ctx, Some(dir))
 }
@@ -372,6 +374,10 @@ struct App {
     brand: TextureHandle,
     mark: TextureHandle,
     stream_menu_open: bool,
+    /// The Files panel over the running stream (owner, 2026-12-15).
+    files_panel_open: bool,
+    /// Where it is on screen, so the pointer over it stays here.
+    files_panel_bounds: Option<egui::Rect>,
     /// The stream runs in the bundled component: this window keeps its page.
     managed_stream: bool,
     menu_page: u8,
@@ -558,6 +564,8 @@ impl App {
             brand,
             mark,
             stream_menu_open: false,
+            files_panel_open: false,
+            files_panel_bounds: None,
             managed_stream: false,
             menu_page: 0,
             show_stream_stats: false,
@@ -643,6 +651,7 @@ impl App {
                 if let Some(handle)=&app.gpu {gpu::submit(handle,picture::Picture::bars(1280,720));app.gpu_live=true;}
             }
             app.stream_menu_open=std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("menu"));
+            app.files_panel_open=std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("files"));
             // The microphone's source list open under its chevron.
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("mic-sources")) {app.stream_menu_open=true;app.menu_page=5;app.mic_asked=true;}
             app.show_stream_stats=std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("stats"));
@@ -1019,7 +1028,8 @@ impl App {
         let hidden_for = self.cursor_hidden_since.filter(|_| self.cursor_known && !self.cursor.2).map(|t| t.elapsed());
         // Never in the middle of a drag: switching lifts the held button, and Windows hides (or
         // capture reports hidden) the pointer while some things are dragged, so the drag let go.
-        let relative = ready && !self.stream_menu_open && self.cursor_ever_shown
+        // Never locked while the Files panel is open: the pointer has to reach it.
+        let relative = ready && !self.stream_menu_open && !self.files_panel_open && self.cursor_ever_shown
             && hidden_for.is_some_and(|d| d >= Duration::from_millis(250))
             && (self.relative || (over && !self.input.buttons_held()));
         if !relative && hidden_for.is_some_and(|d| d < Duration::from_millis(250)) {
@@ -1373,6 +1383,7 @@ impl App {
                     self.guest_session=false;
                     self.managed_stream=false;
                     self.files.end_background();
+                    self.files_panel_open=false;
                     self.connection_error=if s=="Disconnected" {None}else{Some(s.clone())};
                     self.clipboard=None;
                     self.session_account=None;
@@ -1570,7 +1581,9 @@ impl eframe::App for App {
             let pointer=raw.events.iter().rev().find_map(|e|match e {
                 UiEvent::PointerMoved(p)|UiEvent::PointerButton{pos:p,..}=>Some(*p),_=>None
             }).or_else(||ctx.pointer_latest_pos());
-            let local=self.stream_menu_open || pointer.is_some_and(|p|button.contains(p) || self.strip_send_bounds.is_some_and(|r|r.contains(p)));
+            // The Files panel keeps the pointer over it, and the keyboard while one of its fields is typed in.
+            let panel=self.files_panel_open && (ctx.wants_keyboard_input() || pointer.is_some_and(|p|self.files_panel_bounds.is_some_and(|r|r.contains(p))));
+            let local=self.stream_menu_open || panel || pointer.is_some_and(|p|button.contains(p) || self.strip_send_bounds.is_some_and(|r|r.contains(p)));
             if local {
                 if self.input.enabled {self.capture(ctx,false);}
                 self.remote_keyboard=false;
@@ -2247,6 +2260,7 @@ impl App {
             });
         if self.command.is_some() {
             self.stream_menu(ctx);
+            self.files_panel(ctx);
             ctx.request_repaint_after(Duration::from_millis(8));
         }
         // Drives the real window through the fullscreen rules and prints what the OS reports.

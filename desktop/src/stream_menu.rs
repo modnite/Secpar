@@ -69,8 +69,6 @@ fn divider(ui:&mut egui::Ui) {
 
 use crate::client_settings::{RESOLUTIONS,resolution_label};
 
-const CHIP_MIN: f32 = 60.;
-const CHIP_NAME_MAX: f32 = 140.;
 const BARS_W: f32 = 16. * 6. - 2.;
 const GAP: f32 = 8.;
 const GLYPH: f32 = 32.;
@@ -82,29 +80,24 @@ const DROP_COMPACT: f32 = 12. + 16. + 6. + 10. + 10.;
 const BAR_FILL: Color32 = Color32::from_rgba_premultiplied(6, 8, 11, 175);
 
 /// The one-row stream bar (owner, 2026-12-12): the old floating menu lives in the bar itself, so
-/// the bar never grows taller. Given `avail` points it keeps, in this order, the computer's name
-/// (at least [CHIP_MIN]), the dropdowns' values, the ping bars, then the rest of the name. Every
-/// width is a fixed slot, so a changing value never resizes the bar.
+/// the bar never grows taller. The computer's name is not in it (owner, 2026-12-15): its room went
+/// to the Files glyph. Given `avail` points it keeps the dropdowns' values, then the ping bars.
+/// Every width is a fixed slot, so a changing value never resizes the bar.
 #[derive(Debug, PartialEq)]
-pub(crate) struct BarLayout { pub chip: f32, pub bars: bool, pub values: bool }
+pub(crate) struct BarLayout { pub bars: bool, pub values: bool }
 impl BarLayout {
-    pub(crate) fn fit(avail: f32, logo: bool, ping: bool, controls: bool, name_w: f32, ms_w: f32, disconnect_w: f32, slots: &[f32], glyphs: usize) -> Self {
+    pub(crate) fn fit(avail: f32, logo: bool, ping: bool, controls: bool, ms_w: f32, disconnect_w: f32, slots: &[f32], glyphs: usize) -> Self {
         let mut room = avail - 12.;
         if logo { room -= GLYPH + GAP; }
         if ping { room -= ms_w + GAP; }
         if controls {
             room -= slots.len() as f32 * (DROP_COMPACT + GAP) + 1. + GAP + glyphs as f32 * (GLYPH + GAP) + disconnect_w + 28.;
         }
-        let natural = name_w.min(CHIP_NAME_MAX) + 28.;
-        let mut chip = 0.;
-        if logo && room >= CHIP_MIN.min(natural) + GAP { chip = CHIP_MIN.min(natural); room -= chip + GAP; }
         let extra: f32 = slots.iter().map(|s| s + 6.).sum();
         let values = controls && room >= extra;
         if values { room -= extra; }
         let bars = ping && room >= BARS_W + GAP;
-        if bars { room -= BARS_W + GAP; }
-        if chip > 0. { chip = (chip + room.max(0.)).min(natural); }
-        Self { chip, bars, values }
+        Self { bars, values }
     }
 }
 
@@ -134,8 +127,8 @@ impl App {
         // Where the open dropdown hangs: under its own control, below the bar.
         let mut menu_at=egui::pos2(60.,64.);
         if t>0. {
-            // One row (owner, 2026-12-12): the logo, the computer, the ping bars and the latest round
-            // trip, then Resolution, Display and Decoder as dropdowns, then glyph buttons for mute,
+            // One row (owner, 2026-12-12): the logo, the ping bars and the latest round trip, then
+            // Resolution, Display and Decoder as dropdowns, then glyph buttons for Files, mute,
             // the microphone, the camera, stream details, full colour, Send logs and fullscreen, and Disconnect.
             // What Send logs answered shows on a small line under the bar, fading out over three
             // seconds, beside the system banner (owner, 2026-12-10).
@@ -148,7 +141,6 @@ impl App {
             });
             let full=strip_text(self.dimensions,self.stream_fps,&self.status,self.stream_stats,decoder.as_deref());
             let ping=self.rtt_history.iter().rev().flatten().next().copied().filter(|_|waiting.is_none());
-            let name=self.computer.as_ref().map(|c|c.name.clone()).unwrap_or_else(||"Secpar".into());
             let muted=crate::audio::MUTED.load(std::sync::atomic::Ordering::Relaxed);
             let mic_offered=self.host_caps.iter().any(|c|c=="mic");
             let cam_offered=self.host_caps.iter().any(|c|c=="cam");
@@ -158,10 +150,12 @@ impl App {
             if self.displays.len()>1 {drops.push((2,Icon::Display,"Display",display_name,"Display 88"));}
             drops.push((1,Icon::Decoder,"Decoder",decoder_short(self.client.decoder).into(),"Hardware"));
             // The microphone and camera chevrons take about one more glyph between them.
-            let glyphs=usize::from(self.client.audio)+usize::from(mic_offered)+usize::from(cam_offered)+usize::from(mic_offered||cam_offered)+4;
+            // Files on the streamed computer (owner, 2026-12-15); a guest has no file access.
+            let files_offered=!self.guest_session && self.computer.is_some();
+            let glyphs=usize::from(files_offered)+usize::from(self.client.audio)+usize::from(mic_offered)+usize::from(cam_offered)+usize::from(mic_offered||cam_offered)+4;
             let mut clicks=(false,false,false,false);
             let mut picked:Option<u8>=None;
-            let (mut mute_click,mut mic_click,mut cam_click,mut colour_click)=(false,false,false,false);
+            let (mut mute_click,mut mic_click,mut cam_click,mut colour_click,mut files_click)=(false,false,false,false,false);
             // How wide the bar was last frame, so the reveal knows where it ends.
             let full_w:f32=ctx.data(|d|d.get_temp(egui::Id::new("stream-bar-width"))).unwrap_or(600.);
             let mut collapse=false;
@@ -178,7 +172,6 @@ impl App {
                             let slots:Vec<f32>=drops.iter().map(|d|ui.painter().layout_no_wrap(d.4.into(),value_font.clone(),TEXT).size().x).collect();
                             let ms_slot=ui.painter().layout_no_wrap("888 ms".into(),design::display(15.),design::ACCENT).size().x;
                             let layout=BarLayout::fit(width-24.,!self.menu_button_hidden,waiting.is_none(),waiting.is_none(),
-                                ui.painter().layout_no_wrap(name.clone(),design::display(14.),TEXT).size().x,
                                 ms_slot,
                                 ui.painter().layout_no_wrap("Disconnect".into(),design::display(13.),RED).size().x,
                                 &slots,glyphs);
@@ -189,16 +182,6 @@ impl App {
                                 if hit.hovered() {ui.painter().circle_filled(logo.center(),16.,Color32::from_rgb(22,29,39));}
                                 egui::Image::new((self.mark.id(),egui::vec2(20.,20.))).paint_at(ui,Rect::from_center_size(logo.center(),egui::vec2(20.,20.)));
                                 if hit.clicked() {collapse=true;}
-                                // The computer's name on a raised chip, cut with an ellipsis when the window is narrow.
-                                if layout.chip>0. {
-                                    let (rect,hit)=ui.allocate_exact_size(Vec2::new(layout.chip,GLYPH),Sense::hover());
-                                    hit.on_hover_text(name.clone());
-                                    ui.painter().rect_filled(rect,16.,Color32::from_rgb(22,29,39));
-                                    let mut job=egui::text::LayoutJob::simple_singleline(name.clone(),design::display(14.),TEXT);
-                                    job.wrap=egui::text::TextWrapping::truncate_at_width(layout.chip-28.);
-                                    let galley=ui.painter().layout_job(job);
-                                    ui.painter().galley(egui::pos2(rect.left()+14.,rect.center().y-galley.size().y/2.),galley,TEXT);
-                                }
                             }
                             if waiting.is_none() {
                                 if layout.bars {
@@ -245,6 +228,8 @@ impl App {
                                     icon(ui,kind,Rect::from_center_size(rect.center(),egui::vec2(16.,16.)),if !enabled {MUTED} else if on||hit.hovered() {design::ACCENT} else {TEXT});
                                     (hit.clicked(),rect)
                                 };
+                                // Files: a panel over the right of the stream, on this computer. Mint while open.
+                                if files_offered && glyph(ui,Icon::Folder,if self.files_panel_open {"Close Files"} else {"Files on this computer"},true,self.files_panel_open).0 {files_click=true;}
                                 if self.client.audio && glyph(ui,if muted {Icon::Mute} else {Icon::Audio},if muted {"Unmute audio"} else {"Mute audio"},true,muted).0 {mute_click=true;}
                                 // Microphone and camera: the glyph turns it on and off; the chevron beside it
                                 // picks which one is sent, on a page under it like the other dropdowns.
@@ -301,6 +286,7 @@ impl App {
             if let Some(page)=picked {
                 if open_page==Some(page) {self.stream_menu_open=false;} else {self.stream_menu_open=true;self.menu_page=page;}
             }
+            if files_click {self.toggle_files_panel();}
             if mute_click {crate::audio::MUTED.store(!muted,std::sync::atomic::Ordering::Relaxed);}
             if mic_click {self.toggle_mic();}
             if cam_click {self.toggle_cam();}
@@ -343,6 +329,71 @@ impl App {
             self.strip_send_bounds=None;
             self.stream_menu_open=false;
             self.stream_menu_bounds=None;
+        }
+    }
+
+    /// The Files glyph: opens the panel on the streamed computer, or closes it.
+    pub(super) fn toggle_files_panel(&mut self) {
+        self.files_panel_open=!self.files_panel_open;
+        self.stream_menu_open=false;
+        if self.files_panel_open {self.files_on_streamed_computer(false);}
+    }
+    /// Points the files connection at the computer being streamed, unless it already is.
+    fn files_on_streamed_computer(&mut self,again:bool) {
+        let Some(c)=self.computer.clone().filter(|_|!self.guest_session) else {return};
+        if !again && self.files.session_for()==Some(c.id.as_str()) {return;}
+        self.files.close();
+        self.files.background(&c.id,&c.name,self.session_account.clone(),files::Source::Saved(c.clone()));
+    }
+    /// The Files panel over the right of the running stream (owner, 2026-12-15), and files dropped
+    /// on the stream: sent to the folder open in Files, or the computer's received files folder.
+    pub(super) fn files_panel(&mut self,ctx:&egui::Context) {
+        let streamed=self.computer.as_ref().filter(|_|!self.guest_session && self.texture.is_some()).map(|c|c.id.clone());
+        let Some(id)=streamed else {self.files_panel_open=false;self.files_panel_bounds=None;return};
+        // Dragging files over the stream: say where they go before they are let go.
+        let (hovered,dropped)=ctx.input(|i|(i.raw.hovered_files.len(),i.raw.dropped_files.iter().filter_map(|f|f.path.clone()).collect::<Vec<_>>()));
+        #[cfg(feature="ui-review")]
+        let hovered=if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("drop")) {3} else {hovered};
+        if hovered>0 {
+            let screen=ctx.content_rect();
+            let painter=ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground,egui::Id::new("stream-drop")));
+            painter.rect_filled(screen,0.,Color32::from_rgba_unmultiplied(8,14,18,115));
+            painter.rect_stroke(screen.shrink(12.),22.,Stroke::new(2.,design::ACCENT),egui::StrokeKind::Inside);
+            let what=if hovered==1 {"Drop to send 1 file".to_string()} else {format!("Drop to send {hovered} files")};
+            let to=if self.files.online_with(&id) {format!("to {} on the host",self.files.drop_target())} else {"to the host".into()};
+            let big=painter.layout_no_wrap(what,design::display(22.),TEXT);
+            let small=painter.layout_no_wrap(to,FontId::proportional(14.),MUTED);
+            let card=Rect::from_center_size(screen.center(),Vec2::new(big.size().x.max(small.size().x)+68.,big.size().y+small.size().y+60.));
+            painter.rect(card,22.,Color32::from_rgba_unmultiplied(12,16,22,220),Stroke::new(1.,Color32::from_rgb(42,51,63)),egui::StrokeKind::Inside);
+            painter.galley(egui::pos2(card.center().x-big.size().x/2.,card.top()+26.),big.clone(),TEXT);
+            painter.galley(egui::pos2(card.center().x-small.size().x/2.,card.top()+34.+big.size().y),small,MUTED);
+            ctx.request_repaint();
+        }
+        // With the panel open its own listing takes the drop, as the Files page does.
+        if !dropped.is_empty() && !self.files_panel_open {
+            if self.files.online_with(&id) {self.files.drop_upload(dropped);}
+            else {self.files_panel_open=true;self.files_on_streamed_computer(false);self.notice=Some("Files is still connecting to this computer. Drop them again in a moment.".into());}
+        }
+        if !self.files_panel_open {self.files_panel_bounds=None;return;}
+        let screen=ctx.content_rect();
+        let width=(screen.width()*0.42).clamp(360.,520.).min(screen.width()-24.);
+        let top=if self.show_stream_stats {screen.top()+70.} else {screen.top()+12.};
+        let rect=Rect::from_min_max(egui::pos2(screen.right()-12.-width,top),egui::pos2(screen.right()-12.,screen.bottom()-12.));
+        let mut out=files::StreamPanel::Stay;
+        let shown=egui::Area::new(egui::Id::new("stream-files")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx,|ui|{
+            egui::Frame::new().fill(Color32::from_rgba_unmultiplied(11,15,20,242)).stroke(Stroke::new(1.,Color32::from_rgb(42,51,63)))
+                .corner_radius(22).inner_margin(egui::Margin::same(16)).shadow(egui::epaint::Shadow{offset:[0,18],blur:44,spread:0,color:Color32::from_black_alpha(140)})
+                .show(ui,|ui|{
+                    let inner=rect.size()-Vec2::splat(32.);
+                    ui.set_min_size(inner);ui.set_max_size(inner);
+                    out=self.files.stream_panel(ui);
+                });
+        });
+        self.files_panel_bounds=Some(shown.response.rect);
+        match out {
+            files::StreamPanel::Close=>{self.files_panel_open=false;self.files_panel_bounds=None;}
+            files::StreamPanel::Reopen=>self.files_on_streamed_computer(true),
+            files::StreamPanel::Stay=>{}
         }
     }
 
@@ -464,19 +515,19 @@ mod tests {
     #[test]
     fn bar_fits_every_window_width() {
         let slots = [70., 60., 55.];
-        let need = |l: &BarLayout| 12. + 40. + if l.chip > 0. { l.chip + GAP } else { 0. } + if l.bars { BARS_W + GAP } else { 0. } + 40. + GAP
-            + slots.iter().map(|s| DROP_COMPACT + GAP + if l.values { s + 6. } else { 0. }).sum::<f32>() + 1. + GAP + 6. * (GLYPH + GAP) + 98.;
-        // Wide: everything, the name at full width.
-        let wide = BarLayout::fit(1400., true, true, true, 90., 40., 70., &slots, 6);
-        assert!(wide.bars && wide.values && wide.chip == 90. + 28.);
-        // Narrower: the bars go first, then the values, then the name shrinks to its minimum.
-        let mid = BarLayout::fit(need(&BarLayout { chip: CHIP_MIN, bars: false, values: true }), true, true, true, 90., 40., 70., &slots, 6);
-        assert!(!mid.bars && mid.values && mid.chip >= CHIP_MIN);
+        let need = |l: &BarLayout| 12. + 40. + if l.bars { BARS_W + GAP } else { 0. } + 40. + GAP
+            + slots.iter().map(|s| DROP_COMPACT + GAP + if l.values { s + 6. } else { 0. }).sum::<f32>() + 1. + GAP + 7. * (GLYPH + GAP) + 98.;
+        // Wide: everything.
+        let wide = BarLayout::fit(1400., true, true, true, 40., 70., &slots, 7);
+        assert!(wide.bars && wide.values);
+        // Narrower: the bars go first, then the values.
+        let mid = BarLayout::fit(need(&BarLayout { bars: false, values: true }), true, true, true, 40., 70., &slots, 7);
+        assert!(!mid.bars && mid.values);
         for avail in [1000., 900., 800., 700.] {
-            let l = BarLayout::fit(avail, true, true, true, 200., 40., 70., &slots, 6);
+            let l = BarLayout::fit(avail, true, true, true, 40., 70., &slots, 7);
             assert!(need(&l) <= avail + 0.5 || (!l.values && !l.bars), "{avail}: {l:?}");
         }
-        assert!(!BarLayout::fit(700., true, true, true, 90., 40., 70., &slots, 6).values);
+        assert!(!BarLayout::fit(650., true, true, true, 40., 70., &slots, 7).values);
     }
     #[test]
     fn menu_strings() {
