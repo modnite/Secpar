@@ -88,8 +88,8 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, onLocalUi: (B
     var pageX by remember { mutableStateOf(0.dp) }
     val panel = page != null
     BackHandler(enabled = panel) { page = null }
-    DisposableEffect(panel, state.keyboardOpen) {
-        onLocalUi(panel || state.keyboardOpen)
+    DisposableEffect(panel, state.keyboardOpen, state.filesOpen) {
+        onLocalUi(panel || state.keyboardOpen || state.filesOpen)
         onDispose { }
     }
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -165,8 +165,9 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
     // One row of fixed width (owner, 2026-12-12): Resolution and Display are dropdowns, the rest
     // glyph buttons. On a narrow window the dropdowns drop their values, then the ping bars go.
     val drops = 1 + if (state.displays.size > 1) 1 else 0
-    val glyphs = (if (state.audioOn) 1 else 0) + (if (state.micOffered) 1 else 0) + (if (state.camOffered) 1 else 0) + 5 + (if (state.canPip) 1 else 0)
-    val fixed = 40 + 70 + 52 + drops * 54 + 9 + glyphs * 38 + 100 + 24
+    val glyphs = (if (state.filesOffered) 1 else 0) + (if (state.audioOn) 1 else 0) + (if (state.micOffered) 1 else 0) + (if (state.camOffered) 1 else 0) + 5 + (if (state.canPip) 1 else 0)
+    // No computer name in the bar (owner, 2026-12-15): its room went to the Files glyph.
+    val fixed = 40 + 52 + drops * 54 + 9 + glyphs * 38 + 100 + 24
     val values = maxWidth.value >= fixed + 62 + drops * 80
     val barsFit = maxWidth.value >= fixed + 62 + (if (values) drops * 80 else 0) + 68
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
@@ -188,14 +189,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                 Image(painterResource(R.drawable.secpar_mark), null, Modifier.size(MenuTokens.LOGO.dp))
             }
             if (open) {
-                Spacer(Modifier.width(if (showLogo) 2.dp else 6.dp))
-                // The computer's name on a raised chip. It gives way first on a narrow window.
-                Box(Modifier.weight(1f, fill = false).height(30.dp).clip(RoundedCornerShape(50)).background(Color(0xFF161D27))
-                    .padding(horizontal = 12.dp), contentAlignment = Alignment.CenterStart) {
-                    Text(state.pcName ?: "Secpar", style = com.pcremote.ui.theme.displayStyle(13), color = MenuColors.text, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 110.dp))
-                }
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(if (showLogo) 4.dp else 10.dp))
                 if (state.resizeNotice) {
                     Text(RESIZE_UNSUPPORTED, color = MenuColors.text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false).padding(end = 12.dp))
@@ -240,6 +234,10 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                         .semantics { contentDescription = label }.clickable(enabled = enabled, onClick = click), contentAlignment = Alignment.Center) {
                         Icon(painterResource(icon), null, Modifier.size(17.dp), tint = if (!enabled) MenuColors.muted else if (on) mint else MenuColors.text)
                     }
+                }
+                // Files on this computer, as a sheet over the stream. Mint while it is open.
+                if (state.filesOffered) Glyph(R.drawable.lucide_folder, if (state.filesOpen) "Close Files" else "Files on this computer", on = state.filesOpen) {
+                    closeMenu(); state.filesOpen = !state.filesOpen
                 }
                 if (state.audioOn) Glyph(if (state.muted) R.drawable.lucide_volume_x else R.drawable.lucide_volume_2,
                     if (state.muted) "Unmute audio" else "Mute audio", on = state.muted) { state.muted = !state.muted; a.setMuted(state.muted) }

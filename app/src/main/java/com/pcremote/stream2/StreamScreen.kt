@@ -590,6 +590,11 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             })
         }
         if (!inPip) StreamOverlay(toolbar, actions) { capture.setUiOpen(it) }
+        // Files on this computer, over the stream (owner, 2026-12-15). A friend's guest stream has none.
+        val online = agent as? AgentState.Online
+        toolbar.filesOffered = !com.pcremote.guest.GuestSessions.isGuest(pcId) && online?.caps?.contains("fsbrowse") == true
+        if (!toolbar.filesOffered) toolbar.filesOpen = false
+        if (!inPip && toolbar.filesOpen) com.pcremote.modes.StreamFilesSheet(pcId, online?.caps?.contains("fsedit") == true) { toolbar.filesOpen = false }
         // On the lock or sign-in screen: one tap and a fingerprint types the PIN
         val locked by session.conn.locked.collectAsState()
         val unlock = com.pcremote.modes.rememberUnlocker(pcId, session::send, session.conn.incoming)
