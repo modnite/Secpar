@@ -38,6 +38,10 @@ pub struct Pick {
     pub saved: Option<Computer>,
 }
 
+/// What the Files panel over a stream asked for.
+#[derive(Debug, PartialEq)]
+pub enum StreamPanel { Stay, Close, Reopen }
+
 pub enum Action {
     /// Open this account computer. The account worker hands over its credential.
     Owned(String),
@@ -457,6 +461,8 @@ pub struct Panel {
     pub editing: Option<Edit>,
     /// The connection was opened by a stream so files the computer sends meanwhile are received.
     auto: bool,
+    /// Drawing the panel over a stream, which is narrower than the page.
+    in_stream: bool,
     #[cfg(feature = "ui-review")]
     inert: bool,
     /// Screenshot review against a real host: steps to run, and when to wait until.
@@ -491,6 +497,7 @@ impl Panel {
             message: String::new(),
             editing: None,
             auto: false,
+            in_stream: false,
             #[cfg(feature = "ui-review")]
             inert: false,
             #[cfg(feature = "ui-review")]
@@ -893,6 +900,47 @@ impl Panel {
             ctx.request_repaint();
         });
         self.dialog = Some(rx);
+    }
+
+    /// The computer the files connection is open to, or waiting for.
+    pub fn session_for(&self) -> Option<&str> {
+        self.session.as_ref().map(|s| s.id.as_str()).or(self.pending.as_deref())
+    }
+    /// The open connection is to `id` and lists its folders.
+    pub fn online_with(&self, id: &str) -> bool {
+        self.view.conn == Conn::Online && self.session.as_ref().is_some_and(|s| s.id == id)
+    }
+    /// Where files dropped now would land, as the drop hint says it.
+    pub fn drop_target(&self) -> String {
+        if self.view.edit && !self.view.path.is_empty() { self.view.path.clone() } else { "its received files folder".into() }
+    }
+    /// Files dropped on the stream: sent as Upload files would send them.
+    pub fn drop_upload(&mut self, paths: Vec<PathBuf>) {
+        if !paths.is_empty() { self.upload(paths); }
+    }
+    /// The Files panel over a running stream (owner, 2026-12-15): the page without its own header,
+    /// already on the streamed computer, with a close glyph in place of Back.
+    pub fn stream_panel(&mut self, ui: &mut egui::Ui) -> StreamPanel {
+        self.poll();
+        let mut out = StreamPanel::Stay;
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.label(RichText::new("Files").font(design::display(22.)).color(design::TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if design::icon_button(ui, crate::icons::Icon::Close, "Close Files").clicked() { out = StreamPanel::Close; }
+            });
+        });
+        ui.add_space(6.);
+        match self.view.conn.clone() {
+            Conn::Online => { self.in_stream = true; self.online(ui); self.in_stream = false; }
+            Conn::Connecting => self.connection_row(ui, "Connecting", design::WARN),
+            Conn::Idle | Conn::Closed(_) => {
+                let why = match &self.view.conn { Conn::Closed(why) if !why.is_empty() => why.clone(), _ => "Files aren't open on this computer.".into() };
+                ui.label(RichText::new(why).color(design::MUTED));
+                ui.add_space(8.);
+                if ui.add(design::primary("Open files")).clicked() { out = StreamPanel::Reopen; }
+            }
+        }
+        out
     }
 
     /// Draws the page. `note` is what the account worker last said, shown while it pairs.
@@ -1303,7 +1351,8 @@ impl Panel {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Transfers").font(design::display(18.)).color(design::TEXT));
             let going = self.view.transfers.iter().filter(|t| !t.finished()).count();
-            if going > 0 { ui.label(RichText::new(format!("{going} going")).size(SMALL).color(design::MUTED)); }
+            // The narrow panel over a stream leaves the count out rather than crowd the buttons.
+            if going > 0 && !(self.in_stream && ui.available_width() < 330.) { ui.label(RichText::new(format!("{going} going")).size(SMALL).color(design::MUTED)); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(design::pill("Cancel downloads", false)).on_hover_text("Cancel all downloads, including pending folder contents. Uploads continue.").clicked() {
                     requests.push(Request::CancelDownloads);
@@ -1353,6 +1402,25 @@ impl Panel {
     }
 
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
+        if self.in_stream {
+            // Over a stream: send files, and say that dropping them on the stream works too. The
+            // download folder is chosen on the Files page.
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(self.view.upload && self.dialog.is_none(), design::primary("Upload files")).on_hover_text("Send files to this computer").clicked() {
+                        self.pick(false);
+                    }
+                    if ui.available_width() > 250. && ui.add_enabled(self.view.upload && self.dialog.is_none(), egui::Button::new("Upload folder")).on_hover_text("Send a whole folder, keeping what is inside it in place").clicked() {
+                        self.pick_as(2);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new("Or drop files on the stream").size(SMALL).color(design::MUTED)).truncate());
+                    });
+                });
+            });
+            if !self.message.is_empty() { ui.label(RichText::new(&self.message).color(design::BAD)); }
+            return;
+        }
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add_enabled(self.view.upload && self.dialog.is_none(), design::primary("Upload files")).on_hover_text(if self.view.edit && !self.view.path.is_empty() { "Send files into the folder that is open. Dropping files on this window works too." } else { "Send files to this computer. They land in its received files folder, Downloads\\Secpar unless its Hosting settings name another. Dropping files on this window works too." }).clicked() {
