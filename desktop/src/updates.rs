@@ -405,7 +405,6 @@ pub struct Panel {
     tx: mpsc::UnboundedSender<ResultEvent>,
     rx: mpsc::UnboundedReceiver<ResultEvent>,
     release: Option<Release>,
-    notified: Arc<Mutex<Option<String>>>,
     stop:Arc<(Mutex<bool>,Condvar)>,
     ready: Option<PathBuf>,
     busy: bool,
@@ -413,15 +412,6 @@ pub struct Panel {
     fallback: bool,
     message: String,
     pub open: bool,
-}
-fn notify_once(notified:&Arc<Mutex<Option<String>>>,release:&Option<Release>) {
-    if let Some(release)=release {
-        let mut previous=notified.lock().unwrap();
-        if previous.as_deref()!=Some(release.tag.as_str()) {
-            *previous=Some(release.tag.clone());
-            crate::alerts::update_notice("Secpar update available",&format!("{} is ready. Open Secpar Updates to download it.",release.tag));
-        }
-    }
 }
 impl Drop for Panel {
     fn drop(&mut self) {*self.stop.0.lock().unwrap()=true;self.stop.1.notify_all();}
@@ -433,7 +423,6 @@ impl Panel {
             tx,
             rx,
             release: None,
-            notified: Arc::default(),
             stop:Arc::default(),
             ready: None,
             busy: false,
@@ -458,14 +447,13 @@ impl Panel {
             }
         }
         if !cfg!(feature="ui-review") {
-            let tx=panel.tx.clone();let stop=panel.stop.clone();let notified=panel.notified.clone();
+            let tx=panel.tx.clone();let stop=panel.stop.clone();
             std::thread::spawn(move|| {
                 let Ok(runtime)=tokio::runtime::Builder::new_current_thread().enable_all().build() else {return};
                 loop {
                     if *stop.0.lock().unwrap(){break;}
                     let result=runtime.block_on(check());
                     if *stop.0.lock().unwrap(){break;}
-                    if let Ok(release)=&result {notify_once(&notified,release);}
                     if tx.send(ResultEvent::BackgroundChecked(result)).is_err(){break;}
                     ctx.request_repaint();
                     let (stopped,_)=stop.1.wait_timeout_while(stop.0.lock().unwrap(),Duration::from_secs(3600),|stopped|!*stopped).unwrap();
@@ -483,14 +471,14 @@ impl Panel {
         self.message = "Checking for updates…".into();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        let notified=self.notified.clone();let stop=self.stop.clone();
+        let stop=self.stop.clone();
         std::thread::spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|_| "Could not start updater".into())
                 .and_then(|rt| rt.block_on(check()));
-            if !*stop.0.lock().unwrap() {if let Ok(release)=&result {notify_once(&notified,release);}}
+            if *stop.0.lock().unwrap() {return;}
             let _ = tx.send(ResultEvent::Checked(result));
             ctx.request_repaint();
         });
@@ -573,7 +561,9 @@ impl Panel {
     }
     pub fn button(&mut self, ui: &mut egui::Ui) {
         // Opening the window checks again, so it never shows a result from before a release.
-        if crate::icons::button(ui,crate::icons::Icon::Download,if self.release.is_some(){"Update available"}else{"Check for updates"},true) {self.open=true;self.start_check(ui.ctx());}
+        // An update turns this button mint: the one sign of it, with no system notification.
+        let available=self.release.is_some();
+        if crate::icons::button_tinted(ui,crate::icons::Icon::Download,if available{"Update available"}else{"Check for updates"},true,available.then_some(crate::design::ACCENT)) {self.open=true;self.start_check(ui.ctx());}
     }
     pub fn window(&mut self, ctx: &egui::Context, streaming: bool) {
         if !self.open {

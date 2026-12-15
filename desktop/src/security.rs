@@ -94,7 +94,8 @@ fn read_devices(data: &serde_json::Value) -> Option<Answer> {
     }).collect();
     let history = data["history"].as_array().map(|h| h.iter().take(50).map(|e| Event {
         device: text(&e["device"], 60), event: text(&e["event"], 16), computer: text(&e["computer"], 60), at: e["at"].as_u64().unwrap_or(0),
-    }).collect()).unwrap_or_default();
+    }).filter(|e: &Event| !e.device.is_empty()).collect()).unwrap_or_default();
+    // A line with no device name says nothing ("Unnamed device signed out"), so it isn't shown.
     Some(Answer::Devices { devices, history })
 }
 fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }

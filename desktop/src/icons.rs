@@ -69,11 +69,13 @@ pub fn status(ui:&mut egui::Ui,kind:Icon,label:&str,allowed:bool) {
     paint(ui,kind,rect,if allowed{crate::design::ACCENT}else{crate::design::MUTED});
 }
 
-pub fn button(ui:&mut egui::Ui,kind:Icon,label:&str,enabled:bool)->bool {
+pub fn button(ui:&mut egui::Ui,kind:Icon,label:&str,enabled:bool)->bool {button_tinted(ui,kind,label,enabled,None)}
+/// An icon button drawn in `tint` instead of the text colour, such as mint for an update.
+pub fn button_tinted(ui:&mut egui::Ui,kind:Icon,label:&str,enabled:bool,tint:Option<egui::Color32>)->bool {
     let response=ui.add_enabled(enabled,egui::Button::new("").min_size(egui::vec2(32.,32.)))
         .on_hover_text(label).on_disabled_hover_text(label);
     response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,label));
     paint(ui,kind,egui::Rect::from_center_size(response.rect.center(),egui::vec2(18.,18.)),
-        if enabled {crate::design::TEXT}else{crate::design::MUTED});
+        if !enabled {crate::design::MUTED} else {tint.unwrap_or(crate::design::TEXT)});
     response.clicked()
 }

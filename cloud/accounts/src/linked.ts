@@ -30,7 +30,7 @@ export function platformOf(value: unknown): string {
 
 /** A history line for one session, by its token hash. */
 export function historyBySession(env: LinkedEnv, sessionHash: string, event: string, computer = "") {
-  return q(env, "INSERT INTO device_history(user_id,session,device,platform,event,computer,at) SELECT user_id,id,device,platform,?,?,? FROM sessions WHERE hash=? AND id IS NOT NULL", event, computer, now(), sessionHash);
+  return q(env, "INSERT INTO device_history(user_id,session,device,platform,event,computer,at) SELECT user_id,id,device,platform,?,?,? FROM sessions WHERE hash=? AND id IS NOT NULL AND device<>''", event, computer, now(), sessionHash);
 }
 
 /** Statements that end one session for good: history, its pairings revoked, then the session. */
@@ -45,7 +45,7 @@ export function endSession(env: LinkedEnv, sessionHash: string, event: "removed"
 
 /** History lines for every session of an account, before they all end (sign out everywhere, reset). */
 export function historyForAll(env: LinkedEnv, userClause: string, ...args: (string | number)[]) {
-  return q(env, `INSERT INTO device_history(user_id,session,device,platform,event,computer,at) SELECT user_id,id,device,platform,'signed_out','',${now()} FROM sessions WHERE id IS NOT NULL AND user_id IN (${userClause})`, ...args);
+  return q(env, `INSERT INTO device_history(user_id,session,device,platform,event,computer,at) SELECT user_id,id,device,platform,'signed_out','',${now()} FROM sessions WHERE id IS NOT NULL AND device<>'' AND user_id IN (${userClause})`, ...args);
 }
 
 /** Marks this session used now, at most every five minutes. Also gives an older session its id and name. */
@@ -105,7 +105,7 @@ export async function linkedRoutes(request: Request, env: LinkedEnv, me: Me, api
       .all<{ id: string; hash: string; device: string; platform: string; created: number; last_seen: number }>();
     const pairs = await q(env, "SELECT p.session,p.computer,COALESCE(c.name,'') AS name,MAX(p.created) AS at FROM session_pairings p LEFT JOIN computers c ON c.id=p.computer WHERE p.owner=? AND p.removed=0 GROUP BY p.session,p.computer ORDER BY at DESC", me.id)
       .all<{ session: string; computer: string; name: string; at: number }>();
-    const history = await q(env, "SELECT device,platform,event,computer,at FROM device_history WHERE user_id=? AND at>? ORDER BY at DESC,id DESC LIMIT 50", me.id, now() - HISTORY_SECONDS)
+    const history = await q(env, "SELECT device,platform,event,computer,at FROM device_history WHERE user_id=? AND device<>'' AND at>? ORDER BY at DESC,id DESC LIMIT 50", me.id, now() - HISTORY_SECONDS)
       .all<{ device: string; platform: string; event: string; computer: string; at: number }>();
     return json({
       devices: sessions.results.map((s) => ({

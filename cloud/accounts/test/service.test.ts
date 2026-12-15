@@ -1250,6 +1250,14 @@ describe("linked devices", () => {
     expect((await call("/v1/me", null, "GET", undefined, as)).status).toBe(401);
     expect((await call("/v1/me", "bob")).status).toBe(200);
   });
+  it("removing a device with no name leaves no nameless history line", async () => {
+    const older = "8".repeat(64), id = "a".repeat(32);
+    db.db.prepare("INSERT INTO sessions(hash,user_id,expires,id) VALUES(?,?,?,?)").run(await hash(older), "alice", Math.floor(Date.now() / 1000) + 3600, id);
+    expect((await call(`/v1/me/devices/${id}`, "alice", "DELETE")).status).toBe(200);
+    db.db.prepare("INSERT INTO device_history(user_id,session,device,platform,event,computer,at) VALUES(?,?,?,?,?,?,?)").run("alice", id, "", "", "removed", "", Math.floor(Date.now() / 1000));
+    const history = (await (await call("/v1/me/devices")).json()).history;
+    expect(history.filter((h: { device: string }) => !h.device)).toEqual([]);
+  });
   it("signing out unpairs that device too", async () => {
     const { host, pair, as } = await pairedLaptop();
     expect((await call("/auth/logout", null, "POST", undefined, as)).status).toBe(204);

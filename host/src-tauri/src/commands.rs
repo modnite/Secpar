@@ -267,10 +267,16 @@ pub async fn dispatch(app: Arc<App>, cmd: String, args: Value) -> Result<Value, 
             // One of the owner's own devices: sign it out of the account too, or it pairs again.
             let owned = app.store.lock().unwrap().account_device(&id);
             app.revoke(&id);
+            // The window says so when the account could not sign it out, as it may pair again.
+            let mut answer = serde_json::json!({"owned": owned.is_some()});
             if let (Some((pairing, name)), Ok(account)) = (owned, &app.account) {
-                if let Err(e) = account.remove_device(pairing, name).await { crate::log::line(&format!("remove device: account: {e}")); }
+                match account.remove_device(pairing, name).await {
+                    Ok(Some(n)) => { crate::log::line(&format!("remove device: account signed out {n}")); answer["signed_out"] = n.into(); }
+                    Ok(None) => {}
+                    Err(e) => { crate::log::line(&format!("remove device: account: {e}")); answer["account_error"] = e.into(); }
+                }
             }
-            Ok(Value::Null)
+            Ok(answer)
         }
         "host_friends" => to_value(app.account.as_ref().map_err(Clone::clone)?.friend_rows().await?),
         "host_friend_set" => {

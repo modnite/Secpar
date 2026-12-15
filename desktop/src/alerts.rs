@@ -263,14 +263,6 @@ pub fn info(title: &str, body: &str) {
 fn notice_xml(title:&str,body:&str)->String {
     format!("<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",xml_escape(title),xml_escape(body))
 }
-#[cfg(windows)]
-pub fn update_notice(title:&str,body:&str) {
-    let xml=notice_xml(title,body);
-    std::thread::spawn(move|| {
-        crate::win_native::register_app_id();
-        let _=crate::win_native::show_toast(&xml,None);
-    });
-}
 #[cfg(not(target_os="linux"))]
 pub fn info(_title:&str,_body:&str) {}
 /// A notice that is on screen before this returns, for a process that exits straight after.
@@ -284,10 +276,6 @@ pub fn notice_now(title:&str,body:&str) {
     // notify-send runs in the background on Linux, so this one is waited for.
     let _=std::process::Command::new("notify-send").args(["-a","Secpar","--",title,body]).status();
 }
-#[cfg(target_os="linux")]
-pub fn update_notice(title:&str,body:&str) {info(title,body);}
-#[cfg(not(any(windows,target_os="linux")))]
-pub fn update_notice(_title:&str,_body:&str) {}
 
 #[cfg(test)]
 mod tests {
