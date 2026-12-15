@@ -573,19 +573,14 @@ impl Panel {
     }
     pub fn button(&mut self, ui: &mut egui::Ui) {
         // Opening the window checks again, so it never shows a result from before a release.
-        // A found update turns the icon mint and puts a mint dot on its corner, so the header says
-        // an update is ready without opening anything (Android's header does the same).
+        // A found update turns the icon mint, so the header says an update is ready without opening
+        // anything (Android's header does the same). The mint icon is the only indicator.
         let ready = self.release.is_some();
         let label = match &self.release { Some(r) => format!("Update ready: {}", r.tag), None => "Check for updates".into() };
         let response = ui.add(egui::Button::new("").min_size(egui::vec2(32., 32.))).on_hover_text(&label);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
         let tint = if ready { crate::design::ACCENT } else { crate::design::TEXT };
         crate::icons::paint(ui, crate::icons::Icon::Download, egui::Rect::from_center_size(response.rect.center(), egui::vec2(18., 18.)), tint);
-        if ready {
-            let dot = response.rect.right_top() + egui::vec2(-6., 6.);
-            ui.painter().circle_filled(dot, 5., crate::design::BG);
-            ui.painter().circle_filled(dot, 3.5, crate::design::ACCENT);
-        }
         if response.clicked() { self.open = true; self.start_check(ui.ctx()); }
     }
     pub fn window(&mut self, ctx: &egui::Context, streaming: bool) {
