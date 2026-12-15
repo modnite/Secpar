@@ -197,7 +197,8 @@ private fun Header(updateAvailable: Boolean, onUpdates: () -> Unit, account: Acc
         SecparWordmark(Modifier.width(112.dp).height(27.dp))
         if (tabs != null) { Spacer(Modifier.width(20.dp)); tabs() }
         Spacer(Modifier.weight(1f))
-        HeaderAction(R.drawable.lucide_download, if (updateAvailable) "Update available" else "Check for updates", onUpdates, accent = updateAvailable)
+        HeaderAction(R.drawable.lucide_download, if (updateAvailable) "Update ready" else "Check for updates", onUpdates,
+            accent = updateAvailable, dot = updateAvailable)
         // Signed in, the account is one round initial whose menu holds Refresh and Sign out. Signed out,
         // the sign-in form is the Computers page, so the header needs nothing more.
         account.user?.let { user ->
@@ -699,7 +700,7 @@ private fun RenameDialog(current: String, onDismiss: () -> Unit, onSave: (String
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun HeaderAction(@androidx.annotation.DrawableRes icon: Int, label: String, action: () -> Unit,
-    enabled: Boolean = true, accent: Boolean = false) {
+    enabled: Boolean = true, accent: Boolean = false, dot: Boolean = false) {
     val c = LocalMidnight.current
     androidx.compose.material3.TooltipBox(
         positionProvider = androidx.compose.material3.TooltipDefaults.rememberPlainTooltipPositionProvider(),
@@ -707,8 +708,14 @@ private fun HeaderAction(@androidx.annotation.DrawableRes icon: Int, label: Stri
         state = androidx.compose.material3.rememberTooltipState()) {
         androidx.compose.material3.IconButton(onClick = action, enabled = enabled, modifier = Modifier.size(44.dp)
             .focusRing(androidx.compose.foundation.shape.CircleShape)) {
-            Icon(painterResource(icon), label, modifier = Modifier.size(20.dp),
-                tint = if (!enabled) c.textDim else if (accent) c.accent else c.text)
+            Box {
+                Icon(painterResource(icon), label, modifier = Modifier.size(20.dp),
+                    tint = if (!enabled) c.textDim else if (accent) c.accent else c.text)
+                // A mint dot on the icon's corner: an update is ready (the desktop header does the same).
+                if (dot) Box(Modifier.align(Alignment.TopEnd).offset(4.dp, (-4).dp).size(10.dp)
+                    .background(c.bg, androidx.compose.foundation.shape.CircleShape)
+                    .padding(2.dp).background(c.accent, androidx.compose.foundation.shape.CircleShape))
+            }
         }
     }
 }
