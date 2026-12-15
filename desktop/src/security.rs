@@ -1,5 +1,6 @@
 //! Settings > General > Security: optional two-step sign-in with an authenticator app, its backup
-//! codes, and Sign out everywhere. The network calls live in `account.rs`; this keeps what the
+//! codes, Sign out everywhere, and Linked devices (every app signed in to the account, what each
+//! paired with, a short history, and Remove). The network calls live in `account.rs`; this keeps what the
 //! person is doing and says what to fix in plain words.
 use crate::design;
 use eframe::egui::{self, RichText};
@@ -13,7 +14,13 @@ pub enum Call {
     Disable(String),
     NewCodes(String),
     SignOutEverywhere,
+    /// The account's linked devices and their history.
+    Devices,
+    /// Remove one linked device: it signs out and the account's computers forget it.
+    RemoveDevice(String),
 }
+/// This app's platform, as the account service names it.
+pub const PLATFORM: &str = if cfg!(target_os = "windows") { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
 impl Call {
     pub fn route(&self) -> (&'static str, &'static str) {
         match self {
@@ -23,12 +30,21 @@ impl Call {
             Call::Disable(_) => ("POST", "/v1/me/two-step/disable"),
             Call::NewCodes(_) => ("POST", "/v1/me/two-step/backup-codes"),
             Call::SignOutEverywhere => ("POST", "/v1/me/sign-out-everywhere"),
+            Call::Devices => ("GET", "/v1/me/devices"),
+            Call::RemoveDevice(_) => ("DELETE", ""),
+        }
+    }
+    /// The path to call: fixed for most, with the device's id for Remove.
+    pub fn path(&self) -> String {
+        match self {
+            Call::RemoveDevice(id) => format!("/v1/me/devices/{id}"),
+            other => other.route().1.to_string(),
         }
     }
     pub fn body(&self) -> Option<serde_json::Value> {
         match self {
             Call::Enable(code) | Call::Disable(code) | Call::NewCodes(code) => Some(serde_json::json!({ "code": code })),
-            Call::Status => None,
+            Call::Status | Call::Devices | Call::RemoveDevice(_) => None,
             _ => Some(serde_json::json!({})),
         }
     }
@@ -41,7 +57,77 @@ pub enum Answer {
     Setup { secret: String, uri: String },
     Codes(Vec<String>),
     Off,
+    Devices { devices: Vec<Linked>, history: Vec<Event> },
     Failed(String),
+}
+/// One app signed in to the account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Linked {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub created: u64,
+    pub last_seen: u64,
+    pub current: bool,
+    /// The computers it paired with, newest first.
+    pub computers: Vec<String>,
+}
+/// One line of the pairing history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub device: String,
+    pub event: String,
+    pub computer: String,
+    pub at: u64,
+}
+fn text(v: &serde_json::Value, max: usize) -> String {
+    v.as_str().map(|s| s.chars().filter(|c| !c.is_control()).take(max).collect()).unwrap_or_default()
+}
+fn read_devices(data: &serde_json::Value) -> Option<Answer> {
+    let devices = data["devices"].as_array()?.iter().take(60).filter_map(|d| {
+        let id = d["id"].as_str().filter(|i| i.len() == 32 && i.bytes().all(|b| b.is_ascii_hexdigit()))?.to_string();
+        Some(Linked {
+            id, name: text(&d["name"], 60), platform: text(&d["platform"], 10),
+            created: d["created"].as_u64().unwrap_or(0), last_seen: d["last_seen"].as_u64().unwrap_or(0), current: d["current"].as_bool().unwrap_or(false),
+            computers: d["computers"].as_array().map(|c| c.iter().take(20).map(|c| text(&c["name"], 60)).filter(|n| !n.is_empty()).collect()).unwrap_or_default(),
+        })
+    }).collect();
+    let history = data["history"].as_array().map(|h| h.iter().take(50).map(|e| Event {
+        device: text(&e["device"], 60), event: text(&e["event"], 16), computer: text(&e["computer"], 60), at: e["at"].as_u64().unwrap_or(0),
+    }).collect()).unwrap_or_default();
+    Some(Answer::Devices { devices, history })
+}
+fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+/// "Active now", "5 minutes ago", "Yesterday", "3 weeks ago": no clock or time zone to get wrong.
+pub fn ago(at: u64, now: u64) -> String {
+    let s = now.saturating_sub(at);
+    let plural = |n: u64, one: &str| if n == 1 { format!("1 {one} ago") } else { format!("{n} {one}s ago") };
+    match s {
+        _ if at == 0 => "a while ago".into(),
+        0..300 => "just now".into(),
+        300..3600 => plural(s / 60, "minute"),
+        3600..86400 => plural(s / 3600, "hour"),
+        86400..172800 => "yesterday".into(),
+        172800..1209600 => plural(s / 86400, "day"),
+        1209600..5184000 => plural(s / 604800, "week"),
+        _ => plural(s / 2592000, "month"),
+    }
+}
+fn platform_name(p: &str) -> &'static str {
+    match p { "windows" => "Windows", "macos" => "Mac", "linux" => "Linux", "android" => "Android", _ => "" }
+}
+fn device_label(name: &str) -> &str { if name.is_empty() { "Unnamed device" } else { name } }
+/// One history line in plain words.
+pub fn history_line(e: &Event) -> String {
+    let who = device_label(&e.device);
+    match e.event.as_str() {
+        "signed_in" => format!("{who} signed in"),
+        "paired" if !e.computer.is_empty() => format!("{who} paired with {}", e.computer),
+        "paired" => format!("{who} paired with a computer"),
+        "removed" => format!("{who} was removed"),
+        "signed_out" => format!("{who} signed out"),
+        _ => who.to_string(),
+    }
 }
 impl Answer {
     /// Reads the service's answer to `call`.
@@ -59,6 +145,7 @@ impl Answer {
             },
             Call::Disable(_) => Answer::Off,
             Call::SignOutEverywhere => Answer::Off,
+            Call::Devices | Call::RemoveDevice(_) => read_devices(data).unwrap_or_else(|| Answer::Failed("The account service sent an unexpected answer.".into())),
         }
     }
 }
@@ -80,6 +167,13 @@ enum Flow {
 pub struct Panel {
     status: Option<(bool, u32)>,
     asked: bool,
+    devices: Option<Vec<Linked>>,
+    history: Vec<Event>,
+    /// The device waiting for "Remove" to be confirmed: its id and name.
+    removing: Option<(String, String)>,
+    show_history: bool,
+    devices_error: String,
+    devices_asked: bool,
     flow: Flow,
     code: String,
     error: String,
@@ -91,6 +185,22 @@ impl Panel {
     pub fn review() -> Self {
         let page = std::env::var("SECPAR_REVIEW_PAGE").unwrap_or_default();
         let mut panel = Panel { status: Some((false, 0)), asked: true, ..Panel::default() };
+        let t = now();
+        let device = |id: &str, name: &str, platform: &str, seen: u64, current: bool, computers: &[&str]| Linked {
+            id: id.repeat(32), name: name.into(), platform: platform.into(), created: t - 40 * 86400, last_seen: t - seen, current,
+            computers: computers.iter().map(|c| c.to_string()).collect(),
+        };
+        panel.devices = Some(vec![
+            device("a", "Desk PC", "windows", 0, true, &[]),
+            device("b", "Pixel 8", "android", 1200, false, &["Desk PC", "Living room PC"]),
+            device("c", "Old laptop", "linux", 19 * 86400, false, &["Desk PC"]),
+        ]);
+        panel.history = vec![
+            Event { device: "Pixel 8".into(), event: "paired".into(), computer: "Living room PC".into(), at: t - 3 * 86400 },
+            Event { device: "Pixel 8".into(), event: "signed_in".into(), computer: String::new(), at: t - 3 * 86400 },
+            Event { device: "Work laptop".into(), event: "removed".into(), computer: String::new(), at: t - 9 * 86400 },
+        ];
+        panel.show_history = page.contains("history");
         if page.contains("two-step-setup") {
             // RFC 6238's well known example key, not anyone's secret.
             panel.answer(Answer::Setup { secret: "JBSWY3DPEHPK3PXP".into(), uri: "otpauth://totp/Secpar%3Asample?secret=JBSWY3DPEHPK3PXP&issuer=Secpar".into() });
@@ -125,7 +235,16 @@ impl Panel {
                 self.code.clear();
                 self.flow = Flow::Idle;
             }
-            Answer::Failed(note) => self.error = note,
+            Answer::Devices { devices, history } => {
+                self.devices = Some(devices);
+                self.history = history;
+                self.removing = None;
+                self.devices_error.clear();
+            }
+            Answer::Failed(note) => {
+                // A failed Remove or list shows under the devices, everything else under Security.
+                if self.removing.is_some() || self.devices.is_none() { self.devices_error = note; } else { self.error = note; }
+            }
         }
     }
     fn code_ok(&mut self, authenticator_only: bool) -> Option<String> {
@@ -151,6 +270,9 @@ impl Panel {
         if !self.asked {
             self.asked = true;
             call = Some(Call::Status);
+        } else if self.devices.is_none() && !busy && self.devices_error.is_empty() && !self.devices_asked {
+            self.devices_asked = true;
+            call = Some(Call::Devices);
         }
         design::group(ui, "Security", |ui| {
             let (on, left) = self.status.unwrap_or((false, 0));
@@ -273,6 +395,91 @@ impl Panel {
                 });
             }
         });
+        ui.add_space(8.);
+        if let Some(c) = self.linked_ui(ui, busy) { call = Some(c); }
+        call
+    }
+    /// Linked devices: every app signed in to the account, like a messaging app's list.
+    fn linked_ui(&mut self, ui: &mut egui::Ui, busy: bool) -> Option<Call> {
+        let mut call = None;
+        let t = now();
+        design::group(ui, "Linked devices", |ui| {
+            Self::muted(ui, "Apps signed in to your account. Removing one signs it out, and your computers forget it.");
+            ui.add_space(6.);
+            let Some(devices) = self.devices.clone() else {
+                ui.label(RichText::new(if self.devices_error.is_empty() { "Checking…" } else { "Could not load your devices." }).color(design::MUTED));
+                if !self.devices_error.is_empty() && ui.add_enabled(!busy, design::pill("Try again", false).min_size(egui::vec2(88., design::CONTROL))).clicked() {
+                    self.devices_error.clear();
+                    call = Some(Call::Devices);
+                }
+                return;
+            };
+            for d in &devices {
+                let name = device_label(&d.name).to_string();
+                ui.horizontal(|ui| {
+                    ui.set_min_height(design::CONTROL);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&name).strong());
+                            if d.current { ui.label(RichText::new("This device").size(12.).color(design::OK)); }
+                        });
+                        let mut parts: Vec<String> = Vec::new();
+                        let platform = platform_name(&d.platform);
+                        if !platform.is_empty() { parts.push(platform.into()); }
+                        parts.push(if d.current { "Active now".into() } else if d.last_seen == 0 { "Not seen since this list started".into() } else {
+                            let when = ago(d.last_seen, t);
+                            if when == "just now" { "Active now".into() } else { format!("Last active {when}") }
+                        });
+                        if !d.computers.is_empty() { parts.push(format!("Paired with {}", d.computers.join(", "))); }
+                        ui.add(egui::Label::new(RichText::new(parts.join(" · ")).size(12.).color(design::MUTED)).wrap());
+                    });
+                    if !d.current {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled(!busy && self.removing.is_none(), design::pill("Remove", false).min_size(egui::vec2(88., design::CONTROL))).clicked() {
+                                self.removing = Some((d.id.clone(), name.clone()));
+                                self.devices_error.clear();
+                            }
+                        });
+                    }
+                });
+                if self.removing.as_ref().is_some_and(|(id, _)| *id == d.id) {
+                    ui.add_space(2.);
+                    Self::muted(ui, &format!("Remove {name}? It signs out, and your computers forget it. Signing in on it again pairs it again."));
+                    ui.add_space(4.);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!busy, design::danger_pill("Remove").min_size(egui::vec2(88., design::CONTROL))).clicked() {
+                            call = Some(Call::RemoveDevice(d.id.clone()));
+                        }
+                        if ui.add_enabled(!busy, design::pill("Cancel", false).min_size(egui::vec2(88., design::CONTROL))).clicked() {
+                            self.removing = None;
+                            self.devices_error.clear();
+                        }
+                    });
+                }
+                ui.add_space(4.);
+            }
+            if !self.devices_error.is_empty() {
+                ui.label(RichText::new(&self.devices_error).color(design::BAD));
+            }
+            if !self.history.is_empty() {
+                ui.add_space(4.);
+                let label = if self.show_history { "Hide pairing history" } else { "Pairing history" };
+                if ui.add(design::pill(label, false).min_size(egui::vec2(140., design::CONTROL))).clicked() {
+                    self.show_history = !self.show_history;
+                }
+                if self.show_history {
+                    ui.add_space(4.);
+                    for e in &self.history {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(history_line(e)).size(12.5));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(ago(e.at, t)).size(12.).color(design::MUTED));
+                            });
+                        });
+                    }
+                }
+            }
+        });
         call
     }
 }
@@ -291,6 +498,30 @@ mod tests {
         assert_eq!(Answer::read(&Call::Enable("1".into()), &json!({"backup_codes": ["abcde-fghjk"]})), Answer::Codes(vec!["abcde-fghjk".into()]));
         assert_eq!(Call::Disable("123456".into()).body(), Some(json!({"code": "123456"})));
         assert_eq!(Call::Status.route(), ("GET", "/v1/me/security"));
+    }
+    #[test]
+    fn reads_linked_devices_and_their_history() {
+        let data = json!({"devices": [
+            {"id": "a".repeat(32), "name": "Desk PC", "platform": "windows", "created": 1, "last_seen": 2, "current": true, "computers": []},
+            {"id": "not-an-id", "name": "Bad"},
+            {"id": "b".repeat(32), "name": "Old laptop", "platform": "linux", "created": 1, "last_seen": 2, "current": false, "computers": [{"id": "x", "name": "Desk PC"}]}
+        ], "history": [{"device": "Old laptop", "event": "paired", "computer": "Desk PC", "at": 5}]});
+        let Answer::Devices { devices, history } = Answer::read(&Call::Devices, &data) else { panic!("devices") };
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[1].computers, vec!["Desk PC".to_string()]);
+        assert_eq!(history_line(&history[0]), "Old laptop paired with Desk PC");
+        assert_eq!(Call::RemoveDevice("b".repeat(32)).path(), format!("/v1/me/devices/{}", "b".repeat(32)));
+        assert_eq!(Call::RemoveDevice("b".into()).route().0, "DELETE");
+        assert!(matches!(Answer::read(&Call::Devices, &json!({})), Answer::Failed(_)));
+    }
+    #[test]
+    fn says_when_in_plain_words() {
+        assert_eq!(ago(1000, 1100), "just now");
+        assert_eq!(ago(1000, 1000 + 600), "10 minutes ago");
+        assert_eq!(ago(1000, 1000 + 3600), "1 hour ago");
+        assert_eq!(ago(1000, 1000 + 100_000), "yesterday");
+        assert_eq!(ago(1000, 1000 + 5 * 86400), "5 days ago");
+        assert_eq!(ago(1000, 1000 + 21 * 86400), "3 weeks ago");
     }
     #[test]
     fn codes_are_checked_before_they_are_sent() {

@@ -135,6 +135,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(epoch) = account_state.trust_epoch {
                 revoked.extend(app.store.lock().unwrap().set_trust_epoch(epoch));
             }
+            // Devices the owner removed in Settings, or that signed out, are forgotten here too.
+            revoked.extend(app.store.lock().unwrap().forget_removed(&account_state.removed_pairings, &account_state.removed_devices));
             for device in revoked { app.revoke(&device); }
         }
     });

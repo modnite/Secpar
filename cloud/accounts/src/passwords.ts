@@ -2,6 +2,7 @@
 // browser. Email carries a six digit code. A session is a bearer token of 64 hex characters, stored hashed.
 import { scrypt, timingSafeEqual, randomBytes } from "node:crypto";
 import { secondStepMatches, twoStepOn } from "./security";
+import { historyBySession, historyForAll, platformOf } from "./linked";
 
 export interface PasswordEnv {
   DB: D1Database;
@@ -220,19 +221,26 @@ function deviceOf(value: unknown): string {
   return name || "a device";
 }
 /** Starts a session if the password has not changed since it was checked. */
-async function startSession(env: PasswordEnv, user: string, passwordHash: string, device: string, sendFetch: typeof fetch): Promise<Response> {
+async function startSession(env: PasswordEnv, user: string, passwordHash: string, device: string, sendFetch: typeof fetch, platform = ""): Promise<Response> {
   const token = random(),
     expires = now() + 30 * 86400;
+  const tokenHash = await digest(token);
+  // The name and platform show in the account's linked devices.
   const created = await q(
     env,
-    "INSERT INTO sessions(hash,user_id,expires) SELECT ?,user_id,? FROM password_accounts WHERE user_id=? AND password_hash=? AND verified=1",
-    await digest(token),
+    "INSERT INTO sessions(hash,user_id,expires,device,platform,created,last_seen) SELECT ?,user_id,?,?,?,?,? FROM password_accounts WHERE user_id=? AND password_hash=? AND verified=1",
+    tokenHash,
     expires,
+    device === "a device" ? "" : device,
+    platform,
+    now(),
+    now(),
     user,
     passwordHash,
   ).run();
   if (!created.meta.changes)
     fail(401, "Your password changed while you signed in. Sign in again.", "bad_credentials");
+  await historyBySession(env, tokenHash, "signed_in").run();
   const me = await q(env, "SELECT id,handle FROM accounts WHERE id=?", user).first<{ id: string; handle: string }>();
   await signInNotice(env, user, device, sendFetch);
   return json({ token, expires_at: expires, user: me });
@@ -336,7 +344,7 @@ export async function passwordRoutes(
         ).run();
         return json({ error: "two_step_required", message: "This account uses two-step sign-in. Update Secpar to sign in.", ticket, expires_in: 300 }, 401);
       }
-      return startSession(env, account.user_id, account.password_hash, device, sendFetch);
+      return startSession(env, account.user_id, account.password_hash, device, sendFetch, platformOf(b.platform));
     }
     if (route === "two-step") {
       const ticket = typeof b.ticket === "string" && /^[a-f0-9]{64}$/.test(b.ticket) ? b.ticket : "";
@@ -352,7 +360,7 @@ export async function passwordRoutes(
       }
       const used = await q(env, "DELETE FROM sign_in_tickets WHERE hash=? AND expires>? RETURNING hash", ticketHash, now()).first();
       if (!used) return expired();
-      return startSession(env, waiting.user_id, waiting.password_hash, waiting.device, sendFetch);
+      return startSession(env, waiting.user_id, waiting.password_hash, waiting.device, sendFetch, platformOf(b.platform));
     }
     // verify and reset: an email, the code from it, and for reset the new password.
     const address = email(b.email);
@@ -385,6 +393,7 @@ export async function passwordRoutes(
       // account's computers forget devices paired through it before now.
       ...(encoded
         ? [
+            historyForAll(env, select, hash, purpose, now()),
             q(env, `DELETE FROM sessions WHERE user_id IN (${select})`, hash, purpose, now()),
             q(env, `DELETE FROM sign_in_tickets WHERE user_id IN (${select})`, hash, purpose, now()),
             q(env, `DELETE FROM owner_pairings WHERE owner IN (${select})`, hash, purpose, now()),

@@ -3,6 +3,7 @@
  * account session only. The host's current enrollment binds every request.
  */
 import { isIP } from "node:net";
+import { deviceName, rememberPairing, touch } from "./linked";
 
 export interface Environment {
   DB: D1Database;
@@ -116,6 +117,8 @@ export async function ownerRoutes(request: Request, env: Environment, owner: str
     await api.limit(request, env, "owner_pair_start", 20);
     const b = await api.body(request);
     if (typeof b.computer !== "string" || typeof b.device !== "string" || !b.device.trim() || b.device.length > 80 || /[\u0000-\u001f\u007f]/.test(b.device)) api.fail(400, "invalid_pairing_request");
+    // A session from before linked devices learns its device's name here.
+    await touch(env, requester, deviceName(b.device));
     const host = await q(env, "SELECT c.id,k.credential_hash,k.certificate_fp FROM computers c JOIN host_keys k ON k.computer=c.id WHERE c.id=? AND c.owner=?", b.computer, owner).first<{id:string;credential_hash:string;certificate_fp:string}>();
     if (!host) api.fail(404, "computer_not_found");
     await q(env, "DELETE FROM owner_pairings WHERE expires<=? OR NOT EXISTS(SELECT 1 FROM host_keys k WHERE k.computer=owner_pairings.computer AND k.credential_hash=owner_pairings.host_key_hash)", now()).run();
@@ -135,6 +138,8 @@ export async function ownerRoutes(request: Request, env: Environment, owner: str
     if (!row.sealed) return json({ id: row.id, state: "pending", expires: row.expires }, 202);
     const consumed = await q(env, "DELETE FROM owner_pairings WHERE id=? AND requester_hash=? AND expires>? AND sealed IS NOT NULL AND host_key_hash=(SELECT credential_hash FROM host_keys WHERE computer=?) RETURNING *", row.id, requester, now(), row.computer).first<Pair>();
     if (!consumed) api.fail(404, "pairing_request_unavailable");
+    // Remembered against the session, so removing that device later makes this computer forget it.
+    await rememberPairing(env, consumed.id, requester, owner, consumed.computer);
     try { return json({ id: row.id, link: await open(env, consumed), certificate_fp: row.certificate_fp, expires: row.expires }); }
     catch { return api.fail(409, "pairing_result_unavailable"); }
   }

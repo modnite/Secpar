@@ -2391,15 +2391,23 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                             Ok(String::new())
                         }
                         Command::Security(call)=>{
-                            let (verb,path)=call.route();
-                            let method=if verb=="GET"{Method::GET}else{Method::POST};
-                            match api.call(method,path,call.body()).await {
+                            let (verb,_)=call.route();
+                            let method=match verb{"GET"=>Method::GET,"DELETE"=>Method::DELETE,_=>Method::POST};
+                            match api.call(method,&call.path(),call.body()).await {
                                 Ok(_) if call==crate::security::Call::SignOutEverywhere=>{
                                     // Every session of the account is gone, this one too: sign out here as well.
                                     pending_pair=None;signed_owner=None;api.token=None;
                                     forget_known();me=None;known.clear();known_saved.clear();
                                     let note=vault::forget(CREDENTIAL).err().unwrap_or_else(||"Signed out everywhere. Your computers forget the devices that were paired through your account.".into());
                                     let _=events.send(Event::SignedOut(note)).await;
+                                }
+                                Ok(_) if matches!(call,crate::security::Call::RemoveDevice(_))=>{
+                                    // Removed: read the list again, with the history line it made.
+                                    let answer=match api.call(Method::GET,"/v1/me/devices",None).await {
+                                        Ok(data)=>crate::security::Answer::read(&crate::security::Call::Devices,&data),
+                                        Err((_,note))=>crate::security::Answer::Failed(note),
+                                    };
+                                    let _=events.send(Event::Security(answer)).await;
                                 }
                                 Ok(data)=>{let _=events.send(Event::Security(crate::security::Answer::read(&call,&data))).await;}
                                 Err((StatusCode::UNAUTHORIZED,note))=>{api.token=None;signed_owner=None;let _=vault::forget(CREDENTIAL);let _=events.send(Event::SignedOut(note)).await;}

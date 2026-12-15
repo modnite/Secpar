@@ -55,6 +55,7 @@ class Database {
     this.db.exec(readFileSync(new URL("../migrations/0015_diagnostics.sql", import.meta.url), "utf8"));
     this.db.exec(readFileSync(new URL("../migrations/0016_friend_mic.sql", import.meta.url), "utf8"));
     this.db.exec(readFileSync(new URL("../migrations/0017_two_step.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0018_linked_devices.sql", import.meta.url), "utf8"));
   }
   prepare(sql: string) {
     return new Statement(this.db, sql);
@@ -1178,6 +1179,63 @@ describe("account trust epoch", () => {
     const code = /\b(\d{6})\b/.exec(mail.at(-1)!)![1];
     expect((await app("reset", { email: "alice@example.test", code, password: "a brand new password" })).status).toBe(200);
     expect((await (await machine("/v1/host/heartbeat", host.credential, "POST")).json()).trust_epoch).toBe(1);
+  });
+});
+
+describe("linked devices", () => {
+  const laptop = "d".repeat(64);
+  async function pairedLaptop() {
+    db.db.prepare("INSERT INTO sessions(hash,user_id,expires) VALUES(?,?,?)").run(await hash(laptop), "alice", Math.floor(Date.now() / 1000) + 3600);
+    const host = await enrolledHost();
+    const as = { authorization: `Bearer ${laptop}` };
+    const r = await call("/v1/owner-pairings", null, "POST", { computer: host.computer, device: "Old laptop" }, as);
+    expect(r.status).toBe(201);
+    const pair = (await r.json()).id as string;
+    await machine("/v1/host/owner-pairings", host.credential);
+    const link = `secpar://pair?n=Fixture&h=192.168.1.2&p=48999&fp=${host.certificate_fp}&t=one-use`;
+    expect((await machine(`/v1/host/owner-pairings/${pair}`, host.credential, "POST", { link })).status).toBe(200);
+    expect((await call(`/v1/owner-pairings/${pair}`, null, "GET", undefined, as)).status).toBe(200);
+    return { host, pair, as };
+  }
+  it("lists this device first, the others with the computers they paired with", async () => {
+    const { host } = await pairedLaptop();
+    const list = await (await call("/v1/me/devices")).json();
+    expect(list.devices).toHaveLength(2);
+    expect(list.devices[0]).toMatchObject({ current: true, computers: [] });
+    expect(list.devices[1]).toMatchObject({ current: false, name: "Old laptop", computers: [{ id: host.computer }] });
+    expect(list.devices[1].id).toMatch(/^[a-f0-9]{32}$/);
+    expect(list.history.map((h: { event: string }) => h.event)).toContain("paired");
+    expect(JSON.stringify(list)).not.toContain(await hash(laptop));
+    expect((await (await call("/v1/me/devices", "bob")).json()).devices).toHaveLength(1);
+  });
+  it("removing a device signs it out and tells the computers it paired with", async () => {
+    const { host, pair, as } = await pairedLaptop();
+    const list = await (await call("/v1/me/devices")).json();
+    const old = list.devices.find((d: { current: boolean }) => !d.current).id;
+    const me = list.devices.find((d: { current: boolean }) => d.current).id;
+    expect((await call(`/v1/me/devices/${old}`, "bob", "DELETE")).status).toBe(404);
+    expect((await call(`/v1/me/devices/${me}`, "alice", "DELETE")).status).toBe(409);
+    const before = await (await machine("/v1/host/heartbeat", host.credential, "POST")).json();
+    expect(before.removed_pairings).toEqual([]);
+    expect((await call(`/v1/me/devices/${old}`, "alice", "DELETE")).status).toBe(200);
+    expect((await call("/v1/me", null, "GET", undefined, as)).status).toBe(401);
+    expect((await call("/v1/owner-pairings", null, "POST", { computer: host.computer, device: "Old laptop" }, as)).status).toBe(401);
+    const beat = await (await machine("/v1/host/heartbeat", host.credential, "POST")).json();
+    expect(beat.removed_pairings).toEqual([pair]);
+    expect(beat.removed_devices).toEqual(["Old laptop"]);
+    const after = await (await call("/v1/me/devices")).json();
+    expect(after.devices).toHaveLength(1);
+    expect(after.history[0]).toMatchObject({ device: "Old laptop", event: "removed" });
+    expect((await call("/v1/me")).status).toBe(200);
+  });
+  it("signing out unpairs that device too", async () => {
+    const { host, pair, as } = await pairedLaptop();
+    expect((await call("/auth/logout", null, "POST", undefined, as)).status).toBe(204);
+    const beat = await (await machine("/v1/host/heartbeat", host.credential, "POST")).json();
+    expect(beat.removed_pairings).toEqual([pair]);
+    expect(beat.removed_devices).toEqual([]);
+    const history = (await (await call("/v1/me/devices")).json()).history;
+    expect(history[0]).toMatchObject({ device: "Old laptop", event: "signed_out" });
   });
 });
 

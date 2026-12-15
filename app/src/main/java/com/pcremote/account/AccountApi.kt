@@ -30,6 +30,8 @@ private val ALLOWED_PATHS = listOf(
     Regex("/v1/app/(sign-in|two-step|register|verify|resend|forgot|reset|code|email|handle|password)"),
     // Two-step sign-in and Sign out everywhere, from Settings.
     Regex("/v1/me/(security|sign-out-everywhere|two-step/(setup|enable|disable|backup-codes))"),
+    // Linked devices: the list and removing one, from Settings.
+    Regex("/v1/me/devices(/[a-f0-9]{32})?"),
     Regex("/v1/(me|me/visibility|computers|friends|blocks|directory|requests|friend-computers|owner-pairings)"),
     Regex("/v1/friends/by-username/[a-z0-9_]{3,30}"),
     Regex("/v1/friends/$UUID_PATTERN(/accept|/settings)?"),
@@ -77,6 +79,13 @@ open class AccountException(val kind: AccountError, detail: String? = null) : Ex
 class TwoStepRequired(val ticket: String) : AccountException(AccountError.REQUEST_FAILED, "Enter the code from your authenticator app.") {
     override fun toString() = "TwoStepRequired(redacted)"
 }
+
+/** One app signed in to the account, as Settings > Linked devices shows it. */
+data class LinkedDevice(val id: String, val name: String, val platform: String, val created: Long, val lastSeen: Long,
+                        val current: Boolean, val computers: List<String>)
+/** One line of the pairing history: signed_in, paired (with [computer]), removed or signed_out. */
+data class DeviceEvent(val device: String, val event: String, val computer: String, val at: Long)
+class LinkedDevices(val devices: List<LinkedDevice>, val history: List<DeviceEvent>)
 
 /** Two-step sign-in, as Settings shows it. */
 data class SecurityStatus(val twoStep: Boolean, val backupCodes: Int)
@@ -190,6 +199,10 @@ interface AccountService {
     suspend fun newBackupCodes(code: String): List<String> = throw AccountException(AccountError.UNAVAILABLE)
     /** Ends every session of the account, this one too, and makes its computers forget devices paired through it. */
     suspend fun signOutEverywhere() { throw AccountException(AccountError.UNAVAILABLE) }
+    /** Every app signed in to the account, with what each paired with, and the pairing history. */
+    suspend fun linkedDevices(): LinkedDevices = throw AccountException(AccountError.UNAVAILABLE)
+    /** Signs one other device out; the account's computers forget it at their next check. */
+    suspend fun removeDevice(id: String) { throw AccountException(AccountError.UNAVAILABLE) }
     /** The other forms: register, resend, verify, forgot and reset. Throws with a plain message on a refusal. */
     suspend fun appAuth(route: String, body: Map<String, String>)
     suspend fun me(): AccountUser
@@ -241,12 +254,12 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
     override suspend fun passwordSignIn(email: String, password: String, device: String): SignInPoll.Authorized {
         argument(email.length in 3..254 && password.length in 1..256)
         val name = device.filterNot { it.isISOControl() }.take(60).ifBlank { "an Android device" }
-        return session(call("POST", "/v1/app/sign-in", obj("email" to email, "password" to password, "device" to name), authenticated = false, plain = true).objectValue())
+        return session(call("POST", "/v1/app/sign-in", obj("email" to email, "password" to password, "device" to name, "platform" to "android"), authenticated = false, plain = true).objectValue())
     }
 
     override suspend fun twoStepSignIn(ticket: String, code: String): SignInPoll.Authorized {
         argument(HEX64.matches(ticket) && code.length in 6..20)
-        return session(call("POST", "/v1/app/two-step", obj("ticket" to ticket, "code" to code), authenticated = false, plain = true).objectValue())
+        return session(call("POST", "/v1/app/two-step", obj("ticket" to ticket, "code" to code, "platform" to "android"), authenticated = false, plain = true).objectValue())
     }
 
     override suspend fun security(): SecurityStatus {
@@ -272,6 +285,29 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
     override suspend fun twoStepDisable(code: String) { call("POST", "/v1/me/two-step/disable", obj("code" to code)) }
     override suspend fun signOutEverywhere() {
         try { call("POST", "/v1/me/sign-out-everywhere", obj()) } finally { bearer = null }
+    }
+
+    override suspend fun linkedDevices(): LinkedDevices {
+        val o = call("GET", "/v1/me/devices").objectValue()
+        fun JsonObject.plain(key: String, max: Int) = ((get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content ?: "").filterNot { it.isISOControl() }.take(max)
+        fun JsonObject.number(key: String) = (get(key) as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull?.coerceAtLeast(0) ?: 0L
+        val devices = (o["devices"] as? JsonArray ?: invalid()).take(60).mapNotNull { row ->
+            val d = row as? JsonObject ?: return@mapNotNull null
+            val id = d.plain("id", 32).takeIf { HEX32.matches(it) } ?: return@mapNotNull null
+            LinkedDevice(id, d.plain("name", 60), d.plain("platform", 10), d.number("created"), d.number("last_seen"),
+                (d["current"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
+                (d["computers"] as? JsonArray)?.take(20)?.mapNotNull { (it as? JsonObject)?.plain("name", 60)?.takeIf { n -> n.isNotBlank() } } ?: emptyList())
+        }
+        val history = (o["history"] as? JsonArray)?.take(50)?.mapNotNull { row ->
+            val e = row as? JsonObject ?: return@mapNotNull null
+            DeviceEvent(e.plain("device", 60), e.plain("event", 16), e.plain("computer", 60), e.number("at"))
+        } ?: emptyList()
+        return LinkedDevices(devices, history)
+    }
+
+    override suspend fun removeDevice(id: String) {
+        argument(HEX32.matches(id))
+        call("DELETE", "/v1/me/devices/$id")
     }
 
     private fun session(o: JsonObject): SignInPoll.Authorized {
@@ -564,6 +600,7 @@ internal fun requestBody(method: String, body: String?): okhttp3.RequestBody? =
     if (body == null && method in setOf("POST", "PUT", "PATCH")) "".toRequestBody(null)
     else body?.toRequestBody("application/json".toMediaType())
 
+private val HEX32 = Regex("[a-f0-9]{32}")
 private fun invalid(): Nothing = throw AccountException(AccountError.INVALID_RESPONSE)
 private fun valid(value: Boolean) { if (!value) invalid() }
 private fun argument(value: Boolean) { if (!value) throw AccountException(AccountError.INVALID_ARGUMENT) }

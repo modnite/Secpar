@@ -90,6 +90,27 @@ class AccountApiTest {
         rejects(AccountError.SIGN_IN_REQUIRED) { api.me() }
     }
 
+    @Test fun `linked devices are read, and removing one sends only its id`() = runBlocking {
+        val a = "a".repeat(32); val b = "b".repeat(32)
+        val f = Fake().apply {
+            reply("""{"devices":[{"id":"$a","name":"Pixel","platform":"android","created":1,"last_seen":2,"current":true,"computers":[]},
+                {"id":"bad","name":"x"},{"id":"$b","name":"Old laptop","platform":"linux","created":1,"last_seen":2,"current":false,"computers":[{"id":"c","name":"Desk PC"}]}],
+                "history":[{"device":"Old laptop","event":"paired","computer":"Desk PC","at":5}]}""")
+            reply("""{"removed":true}""")
+        }
+        val api = AccountApi(token, transport = f)
+        val list = api.linkedDevices()
+        assertEquals(listOf(a, b), list.devices.map { it.id })
+        assertEquals(listOf("Desk PC"), list.devices[1].computers)
+        assertEquals("Old laptop paired with Desk PC", LinkedText.line(list.history[0]))
+        api.removeDevice(b)
+        assertEquals("DELETE", f.requests.last().method)
+        assertEquals("https://accounts.secpar.win/v1/me/devices/$b", f.requests.last().url)
+        rejects(AccountError.INVALID_ARGUMENT) { api.removeDevice("../../me") }
+        assertEquals("Linux · Last active 2 days ago · Paired with Desk PC", LinkedText.detail(list.devices[1].copy(lastSeen = 1000), 1000 + 2 * 86400 + 5))
+        assertEquals("yesterday", LinkedText.ago(0 + 1, 1 + 90000))
+    }
+
     @Test fun `a sign in answer with a bad token or no expiry is refused`() = runBlocking {
         for (body in listOf("""{"token":"zz","expires_at":9999999999}""", """{"token":"$token"}""", """{"token":"$token","expires_at":"soon"}""")) {
             val f = Fake().apply { reply(body) }

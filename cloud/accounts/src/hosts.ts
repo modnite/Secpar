@@ -1,3 +1,4 @@
+import { removedFor } from "./linked";
 import { importX509, exportJWK, calculateJwkThumbprint, jwtVerify, type JWTPayload } from "jose";
 import { ownerRoutes } from "./ownership";
 import { EFFECTIVE, flags, friendSettings, saveSettings } from "./settings";
@@ -66,7 +67,10 @@ export async function hostRoutes(request: Request, env: Environment, me: Owner|n
       // trust_epoch: devices paired through the account before this value are no longer trusted
       // (raised by a password reset and by "Sign out everywhere").
       const owner=await q(env,"SELECT handle,trust_epoch FROM accounts WHERE id=?",machine.owner).first<{handle:string|null;trust_epoch:number}>();
-      return json({...publicMachine,sharing,owner_handle:owner?.handle??null,trust_epoch:owner?.trust_epoch??0});
+      // Devices the owner removed or that signed out: the pairings this computer must forget, and
+      // the names of removed devices for pairings it made before pairings were tracked.
+      const removed=await removedFor(env,machine.computer,machine.owner);
+      return json({...publicMachine,sharing,owner_handle:owner?.handle??null,trust_epoch:owner?.trust_epoch??0,removed_pairings:removed.pairings,removed_devices:removed.names});
     }
     if(path==="/v1/host/link" && method==="DELETE") {
       await unlink(env,machine.computer);
