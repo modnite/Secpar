@@ -8,13 +8,6 @@ ALTER TABLE sessions ADD COLUMN created INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE sessions ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0;
 UPDATE sessions SET id=lower(hex(randomblob(16))) WHERE id IS NULL;
 CREATE UNIQUE INDEX sessions_id ON sessions(id);
--- Every way of starting a session gets an id without having to know about this column.
-CREATE TRIGGER sessions_new_id AFTER INSERT ON sessions WHEN NEW.id IS NULL
-BEGIN
-  UPDATE sessions SET id=lower(hex(randomblob(16))),
-    created=CASE WHEN NEW.created=0 THEN CAST(strftime('%s','now') AS INTEGER) ELSE NEW.created END
-  WHERE rowid=NEW.rowid;
-END;
 -- One row per owner pairing a session completed. `removed` is set when the session is removed or
 -- signs out; the computer is told at its next heartbeat and forgets the device for good.
 CREATE TABLE session_pairings(

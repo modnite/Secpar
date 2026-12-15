@@ -228,7 +228,7 @@ async function startSession(env: PasswordEnv, user: string, passwordHash: string
   // The name and platform show in the account's linked devices.
   const created = await q(
     env,
-    "INSERT INTO sessions(hash,user_id,expires,device,platform,created,last_seen) SELECT ?,user_id,?,?,?,?,? FROM password_accounts WHERE user_id=? AND password_hash=? AND verified=1",
+    "INSERT INTO sessions(hash,user_id,expires,id,device,platform,created,last_seen) SELECT ?,user_id,?,lower(hex(randomblob(16))),?,?,?,? FROM password_accounts WHERE user_id=? AND password_hash=? AND verified=1",
     tokenHash,
     expires,
     device === "a device" ? "" : device,

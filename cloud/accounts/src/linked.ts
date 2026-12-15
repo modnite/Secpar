@@ -48,8 +48,10 @@ export function historyForAll(env: LinkedEnv, userClause: string, ...args: (stri
   return q(env, `INSERT INTO device_history(user_id,session,device,platform,event,computer,at) SELECT user_id,id,device,platform,'signed_out','',${now()} FROM sessions WHERE id IS NOT NULL AND user_id IN (${userClause})`, ...args);
 }
 
-/** Marks this session used now, at most every five minutes. Also names a session from before names. */
+/** Marks this session used now, at most every five minutes. Also gives an older session its id and name. */
 export async function touch(env: LinkedEnv, sessionHash: string, device = ""): Promise<void> {
+  // A session started some other way gets its id here (one UPDATE, only while it has none).
+  await q(env, "UPDATE sessions SET id=lower(hex(randomblob(16))),created=CASE WHEN created=0 THEN ? ELSE created END WHERE hash=? AND id IS NULL", now(), sessionHash).run();
   if (device) await q(env, "UPDATE sessions SET device=? WHERE hash=? AND device=''", device, sessionHash).run();
   await q(env, "UPDATE sessions SET last_seen=? WHERE hash=? AND last_seen<?", now(), sessionHash, now() - 300).run();
 }
