@@ -496,15 +496,37 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
         valid(com.pcremote.guest.GuestRelay.socketUrl(relay, pc) != null)
         val fp = (host["fingerprint"] as? JsonPrimitive)?.takeIf { it.isString }?.content
         valid(fp == null || HEX64.matches(fp))
-        // Without a relay a friend behind a strict NAT gets no video; joining still works without one.
-        val turn = runCatching {
-            val t = call("POST", "/v1/devices/relay", obj()).objectValue()
-            val server = t.text("server"); val host = server.substringBeforeLast(':')
-            val port = server.substringAfterLast(':', "").toIntOrNull()?.takeIf { it in 1..65535 } ?: return@runCatching null
-            com.pcremote.remote.TurnServer(host, port, t.text("username"), t.text("credential"), host, 443)
-        }.getOrNull()
+        // Without a relay a friend behind a strict NAT gets no video at all, so a failed call here is
+        // tried again and logged rather than quietly joining without one.
+        val turn = guestTurn()
         return GuestGrant(o.text("grant").also { valid(GRANT_TEXT.matches(it)) }, o.positive("expires_at"), pc, relay, fp, turn)
     }
+
+    /** Relay (TURN) credentials for joining a friend's computer: three tries, each failure logged. */
+    private suspend fun guestTurn(): com.pcremote.remote.TurnServer? {
+        for (attempt in 1..3) {
+            try {
+                val t = call("POST", "/v1/devices/relay", obj()).objectValue()
+                val server = t.text("server"); val host = server.substringBeforeLast(':')
+                val port = server.substringAfterLast(':', "").toIntOrNull()?.takeIf { it in 1..65535 }
+                if (port != null) {
+                    if (attempt > 1) note("guest relay credentials on try $attempt")
+                    return com.pcremote.remote.TurnServer(host, port, t.text("username"), t.text("credential"), host, 443)
+                }
+                note("guest relay try $attempt: answer not understood")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                note("guest relay try $attempt: ${e.javaClass.simpleName} ${e.message.orEmpty().take(120)}")
+            }
+            if (attempt < 3) kotlinx.coroutines.delay(700L * attempt)
+        }
+        note("no relay credentials, joining without the relay")
+        return null
+    }
+
+    /** A line in the app log, which Send logs includes. Unit tests have no Android log. */
+    private fun note(line: String) { runCatching { android.util.Log.w("SecparAccount", line) } }
 
     override suspend fun cancelAccess(id: String) {
         pathId(id)
