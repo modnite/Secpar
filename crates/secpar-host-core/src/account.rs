@@ -61,6 +61,11 @@ pub struct State {
     /// The account's trust epoch from the last heartbeat. Devices paired through the account under
     /// an older value are revoked (a password reset or "Sign out everywhere" raised it).
     pub trust_epoch: Option<u64>,
+    /// Pairing requests of devices the owner removed or that signed out (last 30 days): the host
+    /// forgets the devices paired through them.
+    pub removed_pairings: Vec<String>,
+    /// Names of devices the owner removed, for devices paired before pairing ids were kept.
+    pub removed_devices: Vec<String>,
     pub online: bool,
     pub note: String,
 }
@@ -281,9 +286,12 @@ impl Account {
                 Ok(answer) => {
                     let handle = answer.get("owner_handle").and_then(|h| h.as_str()).filter(|h| !h.is_empty() && h.len() <= 64).map(str::to_owned);
                     let epoch = answer.get("trust_epoch").and_then(|e| e.as_u64());
+                    let (pairings, names) = removed(&answer);
                     inner.state = view(Some(registration), true, "");
                     inner.state.owner_handle = handle;
                     inner.state.trust_epoch = epoch;
+                    inner.state.removed_pairings = pairings;
+                    inner.state.removed_devices = names;
                 }
                 Err((StatusCode::UNAUTHORIZED, _)) => {
                     let note = self.storage.remove()
@@ -298,9 +306,13 @@ impl Account {
                 Err((_, note)) => {
                     let handle = inner.state.owner_handle.take();
                     let epoch = inner.state.trust_epoch.take();
+                    let pairings = std::mem::take(&mut inner.state.removed_pairings);
+                    let names = std::mem::take(&mut inner.state.removed_devices);
                     inner.state = view(Some(registration), false, &note);
                     inner.state.owner_handle = handle;
                     inner.state.trust_epoch = epoch;
+                    inner.state.removed_pairings = pairings;
+                    inner.state.removed_devices = names;
                 }
             }
         }
@@ -454,12 +466,22 @@ pub fn paired_notice(device: &str) -> (String, String) {
         format!("{name} can now use this computer. If you don't know it, remove it under Devices with access in Secpar and reset your Secpar password."),
     )
 }
+/// The heartbeat's removed pairing ids (UUIDs) and removed device names, bounded and checked.
+fn removed(answer: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let list = |key: &str, keep: &dyn Fn(&str) -> bool| -> Vec<String> {
+        answer.get(key).and_then(|v| v.as_array()).map(|items| items.iter().take(200)
+            .filter_map(|v| v.as_str()).filter(|v| keep(v)).map(str::to_owned).collect()).unwrap_or_default()
+    };
+    (list("removed_pairings", &|v| valid_id(v)), list("removed_devices", &|v| !v.is_empty() && v.len() <= 80))
+}
 fn view(registration: Option<&Registration>, online: bool, note: &str) -> State {
     State {
         computer: registration.map(|r| r.computer.clone()),
         owner: registration.map(|r| r.owner.clone()),
         owner_handle: None,
         trust_epoch: None,
+        removed_pairings: Vec::new(),
+        removed_devices: Vec::new(),
         online,
         note: note.into(),
     }

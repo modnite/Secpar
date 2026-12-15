@@ -2,6 +2,8 @@
 // or one of ten one-use backup codes. Also "Sign out everywhere", which raises the account's trust
 // epoch so its computers forget the devices that were paired through the account.
 
+import { historyForAll } from "./linked";
+
 export interface SecurityEnv {
   DB: D1Database;
   GRANT_PRIVATE_JWK: string;
@@ -149,6 +151,7 @@ export async function securityRoutes(request: Request, env: SecurityEnv, me: Me,
       q(env, "UPDATE accounts SET trust_epoch=trust_epoch+1 WHERE id=?", me.id),
       q(env, "DELETE FROM sign_in_tickets WHERE user_id=?", me.id),
       q(env, "DELETE FROM owner_pairings WHERE owner=?", me.id),
+      historyForAll(env, "?", me.id),
       q(env, "DELETE FROM sessions WHERE user_id=?", me.id),
     ]);
     return json({ signed_out: true });

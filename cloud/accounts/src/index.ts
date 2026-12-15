@@ -3,6 +3,7 @@ import { deviceKeyRoutes, deviceRoutes } from "./devices";
 import { EFFECTIVE, flags, friendSettings, saveSettings } from "./settings";
 import { passwordRoutes } from "./passwords";
 import { securityRoutes } from "./security";
+import { cleanupLinked, endSession, linkedRoutes, touch } from "./linked";
 import { Events, connect, poke, related } from "./events";
 export { Events };
 import { SignJWT, importJWK, calculateJwkThumbprint, type JWK } from "jose";
@@ -152,7 +153,9 @@ async function user(request: Request, env: Env): Promise<Account> {
     await hash(token),
     seconds(),
   ).first<Account>();
-  return row ?? deny(401, "session_expired");
+  if (!row) deny(401, "session_expired");
+  await touch(env, await hash(token));
+  return row;
 }
 async function blocked(env: Env, a: string, b: string): Promise<boolean> {
   return !!(await q(
@@ -256,6 +259,8 @@ export async function handle(
     }
     const securityResponse = await securityRoutes(request, env, me, hostApi);
     if (securityResponse) return securityResponse;
+    const linkedResponse = await linkedRoutes(request, env, me, hostApi);
+    if (linkedResponse) return linkedResponse;
     const ownerHostResponse=await hostRoutes(request,env,me,hostApi);
     if(ownerHostResponse)return ownerHostResponse;
     const deviceResponse = await deviceRoutes(request, env, me, { ...hostApi, signing: () => signing(env) });
@@ -299,7 +304,8 @@ export async function handle(
     }
     if (path === "/auth/logout" && method === "POST") {
       const token = request.headers.get("authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1] ?? "";
-      await q(env, "DELETE FROM sessions WHERE hash=?", await hash(token)).run();
+      // Signing out also unpairs this device from the account's computers.
+      await env.DB.batch(endSession(env, await hash(token), "signed_out"));
       return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
     }
     if (path === "/v1/friends" && method === "GET") {
@@ -660,6 +666,7 @@ export async function cleanup(env: Env) {
     q(env, "DELETE FROM connection_requests WHERE expires<?", now - 86400),
     q(env, "DELETE FROM diagnostics WHERE created<?", now - 30 * 86400),
   ]);
+  await cleanupLinked(env);
 }
 async function notify(env: Env, touched: Touched) {
   const accounts = new Set([...touched.direct, ...touched.spread]);

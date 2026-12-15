@@ -1,0 +1,118 @@
+// Linked devices: every app signed in to the account, with what it paired with and a short
+// history, like a messaging app's "Linked devices". Removing one signs it out and makes every
+// computer of the account forget the pairings it made (they hear it at their next heartbeat).
+
+export interface LinkedEnv { DB: D1Database }
+interface Helpers {
+  fail(status: number, code: string): never;
+  hash(value: string): Promise<string>;
+  limit(request: Request, env: unknown, operation: string, maximum: number): Promise<void>;
+}
+type Me = { id: string };
+
+const now = () => Math.floor(Date.now() / 1000);
+const q = (env: LinkedEnv, sql: string, ...args: (string | number)[]) => env.DB.prepare(sql).bind(...args);
+const json = (data: unknown, status = 200) =>
+  new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" } });
+
+/** How long a removed pairing is still sent to computers, and how long history is kept. */
+export const REMOVED_SECONDS = 30 * 86400;
+const HISTORY_SECONDS = 90 * 86400;
+const PLATFORMS = ["windows", "linux", "macos", "android"];
+
+/** A device name the app sent, as plain short text, or "". */
+export function deviceName(value: unknown): string {
+  return typeof value === "string" ? value.replaceAll(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 60) : "";
+}
+export function platformOf(value: unknown): string {
+  return typeof value === "string" && PLATFORMS.includes(value) ? value : "";
+}
+
+/** A history line for one session, by its token hash. */
+export function historyBySession(env: LinkedEnv, sessionHash: string, event: string, computer = "") {
+  return q(env, "INSERT INTO device_history(user_id,session,device,platform,event,computer,at) SELECT user_id,id,device,platform,?,?,? FROM sessions WHERE hash=? AND id IS NOT NULL", event, computer, now(), sessionHash);
+}
+
+/** Statements that end one session for good: history, its pairings revoked, then the session. */
+export function endSession(env: LinkedEnv, sessionHash: string, event: "removed" | "signed_out") {
+  return [
+    historyBySession(env, sessionHash, event),
+    q(env, "UPDATE session_pairings SET removed=? WHERE removed=0 AND session=(SELECT id FROM sessions WHERE hash=?)", now(), sessionHash),
+    q(env, "DELETE FROM owner_pairings WHERE requester_hash=?", sessionHash),
+    q(env, "DELETE FROM sessions WHERE hash=?", sessionHash),
+  ];
+}
+
+/** History lines for every session of an account, before they all end (sign out everywhere, reset). */
+export function historyForAll(env: LinkedEnv, userClause: string, ...args: (string | number)[]) {
+  return q(env, `INSERT INTO device_history(user_id,session,device,platform,event,computer,at) SELECT user_id,id,device,platform,'signed_out','',${now()} FROM sessions WHERE id IS NOT NULL AND user_id IN (${userClause})`, ...args);
+}
+
+/** Marks this session used now, at most every five minutes. Also gives an older session its id and name. */
+export async function touch(env: LinkedEnv, sessionHash: string, device = ""): Promise<void> {
+  // A session started some other way gets its id here (one UPDATE, only while it has none).
+  await q(env, "UPDATE sessions SET id=lower(hex(randomblob(16))),created=CASE WHEN created=0 THEN ? ELSE created END WHERE hash=? AND id IS NULL", now(), sessionHash).run();
+  if (device) await q(env, "UPDATE sessions SET device=? WHERE hash=? AND device=''", device, sessionHash).run();
+  await q(env, "UPDATE sessions SET last_seen=? WHERE hash=? AND last_seen<?", now(), sessionHash, now() - 300).run();
+}
+
+/** A finished owner pairing: remembered against the session, and a history line. */
+export async function rememberPairing(env: LinkedEnv, pairing: string, sessionHash: string, owner: string, computer: string): Promise<void> {
+  const name = (await q(env, "SELECT name FROM computers WHERE id=?", computer).first<{ name: string }>())?.name ?? "";
+  await env.DB.batch([
+    q(env, "INSERT OR IGNORE INTO session_pairings(pairing,session,owner,computer,created) SELECT ?,id,?,?,? FROM sessions WHERE hash=? AND id IS NOT NULL", pairing, owner, computer, now(), sessionHash),
+    historyBySession(env, sessionHash, "paired", name),
+  ]);
+}
+
+/** What one computer must forget: pairings removed in the last 30 days, and for devices it paired
+ * before pairings were tracked, the names of devices the owner removed. */
+export async function removedFor(env: LinkedEnv, computer: string, owner: string): Promise<{ pairings: string[]; names: string[] }> {
+  const since = now() - REMOVED_SECONDS;
+  const pairings = await q(env, "SELECT pairing FROM session_pairings WHERE computer=? AND removed>? ORDER BY removed DESC LIMIT 200", computer, since).all<{ pairing: string }>();
+  const names = await q(env, "SELECT DISTINCT device FROM device_history WHERE user_id=? AND event='removed' AND device<>'' AND at>? ORDER BY at DESC LIMIT 50", owner, since).all<{ device: string }>();
+  return { pairings: pairings.results.map((r) => r.pairing), names: names.results.map((r) => r.device) };
+}
+
+export async function linkedRoutes(request: Request, env: LinkedEnv, me: Me, api: Helpers): Promise<Response | null> {
+  const path = new URL(request.url).pathname, method = request.method;
+  if (!path.startsWith("/v1/me/devices")) return null;
+  const token = request.headers.get("authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
+  if (!token) api.fail(401, "sign_in_required");
+  const mine = await api.hash(token);
+
+  if (path === "/v1/me/devices" && method === "GET") {
+    const sessions = await q(env, "SELECT id,hash,device,platform,created,last_seen FROM sessions WHERE user_id=? AND expires>? AND id IS NOT NULL ORDER BY (hash=?) DESC,last_seen DESC,created DESC", me.id, now(), mine)
+      .all<{ id: string; hash: string; device: string; platform: string; created: number; last_seen: number }>();
+    const pairs = await q(env, "SELECT p.session,p.computer,COALESCE(c.name,'') AS name,MAX(p.created) AS at FROM session_pairings p LEFT JOIN computers c ON c.id=p.computer WHERE p.owner=? AND p.removed=0 GROUP BY p.session,p.computer ORDER BY at DESC", me.id)
+      .all<{ session: string; computer: string; name: string; at: number }>();
+    const history = await q(env, "SELECT device,platform,event,computer,at FROM device_history WHERE user_id=? AND at>? ORDER BY at DESC,id DESC LIMIT 50", me.id, now() - HISTORY_SECONDS)
+      .all<{ device: string; platform: string; event: string; computer: string; at: number }>();
+    return json({
+      devices: sessions.results.map((s) => ({
+        id: s.id, name: s.device, platform: s.platform, created: s.created, last_seen: s.hash === mine ? now() : s.last_seen, current: s.hash === mine,
+        computers: pairs.results.filter((p) => p.session === s.id).map((p) => ({ id: p.computer, name: p.name, paired_at: p.at })),
+      })),
+      history: history.results,
+    });
+  }
+
+  const one = path.match(/^\/v1\/me\/devices\/([a-f0-9]{32})$/);
+  if (one && method === "DELETE") {
+    await api.limit(request, env, "remove_device", 30);
+    const row = await q(env, "SELECT hash FROM sessions WHERE id=? AND user_id=?", one[1], me.id).first<{ hash: string }>();
+    if (!row) api.fail(404, "device_not_found");
+    // This device signs out with the normal sign out, which also unpairs it.
+    if (row.hash === mine) api.fail(409, "use_sign_out");
+    await env.DB.batch(endSession(env, row.hash, "removed"));
+    return json({ removed: true });
+  }
+  return null;
+}
+
+export async function cleanupLinked(env: LinkedEnv): Promise<void> {
+  await env.DB.batch([
+    q(env, "DELETE FROM device_history WHERE at<?", now() - HISTORY_SECONDS),
+    q(env, "DELETE FROM session_pairings WHERE removed>0 AND removed<?", now() - REMOVED_SECONDS),
+  ]);
+}

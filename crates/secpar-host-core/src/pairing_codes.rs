@@ -11,7 +11,12 @@ pub struct PairingCodes {
     owner: Vec<(String, String, String, Instant)>,
 }
 #[derive(Debug, PartialEq)]
-pub enum Origin { Manual, Account(String) }
+pub enum Origin {
+    Manual,
+    /// Paired through the account: the owner, and the account's pairing request id, which the
+    /// account names again if the owner later removes that device.
+    Account(String, String),
+}
 fn random_code() -> String {
     let mut bytes = [0; 16];
     SystemRandom::new().fill(&mut bytes).expect("OS random source");
@@ -48,7 +53,7 @@ impl PairingCodes {
             return Some(Origin::Manual);
         }
         self.owner.retain(|(_, _, _, at)| now.saturating_duration_since(*at) < TTL);
-        self.owner.iter().position(|(_, _, current, _)| current == code).map(|i| Origin::Account(self.owner.swap_remove(i).1))
+        self.owner.iter().position(|(_, _, current, _)| current == code).map(|i| { let (request, owner, _, _) = self.owner.swap_remove(i); Origin::Account(owner, request) })
     }
     pub fn clear_owner(&mut self) { self.owner.clear(); }
 }

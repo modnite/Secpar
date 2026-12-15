@@ -373,7 +373,8 @@ class MainActivity : ComponentActivity() {
                                 forget = { id -> cards.firstOrNull { it.id == id }?.let { home.remove(it) } },
                                 updates = { startActivity(Intent(this@MainActivity, com.pcremote.update.UpdatesActivity::class.java)) },
                                 // Keyed to the user, so a new sign-in asks the service afresh.
-                                security = if (!signedIn) null else ({ key(accountState.user?.id) { SecurityGroup(securityActions) } })) })
+                                security = if (!signedIn) null else ({ key(accountState.user?.id) { SecurityGroup(securityActions) } }),
+                                linked = if (!signedIn) null else ({ key(accountState.user?.id) { com.pcremote.account.LinkedDevicesGroup(securityActions) } })) })
                         PairingOverlay(pairState,
                             onRetry = pairing::reset,
                             onDismiss = pairing::reset)

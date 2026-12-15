@@ -175,6 +175,10 @@ pub struct Device {
     /// The account trust epoch this device was paired under; see `set_trust_epoch`.
     #[serde(default)]
     trust_epoch: Option<u64>,
+    /// The account pairing request this device paired through, so the account can name it again
+    /// when the owner removes the device. None for QR pairing and for older pairings.
+    #[serde(default)]
+    pairing: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Data {
@@ -325,6 +329,23 @@ impl Store {
         if changed { let _ = self.save(); }
         gone
     }
+    /// Devices the owner removed from the account, or that signed out: those paired through one of
+    /// `pairings`, and older account devices with no pairing id whose name the owner removed. A
+    /// device still signed in that was caught by name alone simply pairs again. Returns the devices
+    /// it revoked.
+    pub fn forget_removed(&mut self, pairings: &[String], names: &[String]) -> Vec<String> {
+        let names: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        let mut gone = Vec::new();
+        for d in self.data.devices.iter_mut().filter(|d| !d.revoked && d.account_owner.is_some()) {
+            let hit = match &d.pairing {
+                Some(p) => pairings.contains(p),
+                None => names.iter().any(|n| d.name.to_lowercase() == *n || n.chars().take(40).collect::<String>() == d.name.to_lowercase()),
+            };
+            if hit { d.revoked = true; gone.push(d.id.clone()); }
+        }
+        if !gone.is_empty() { let _ = self.save(); }
+        gone
+    }
     pub fn set_account_owner(&mut self, owner: Option<String>) -> Vec<String> {
         if self.account_owner != owner { self.codes.clear_owner(); }
         self.account_owner = owner;
@@ -344,11 +365,12 @@ impl Store {
             }
         }
     }
-    fn add_device_owned(&mut self, name: &str, owner: Option<String>) -> io::Result<(String,String)> {
+    fn add_device_owned(&mut self, name: &str, owner: Option<(String,String)>) -> io::Result<(String,String)> {
+        let (owner, pairing) = match owner { Some((o, p)) => (Some(o), Some(p)), None => (None, None) };
         if self.data.devices.len() >= 128 { return Err(io::Error::other("Device limit reached")); }
         let id = hex(&random::<8>());
         let token = URL_SAFE_NO_PAD.encode(random::<32>());
-        self.data.devices.push(Device { id:id.clone(), name:name.chars().take(40).collect(), token_sha256:hash(&token), revoked:false, trust_epoch: if owner.is_some() { self.trust_epoch } else { None }, account_owner:owner });
+        self.data.devices.push(Device { id:id.clone(), name:name.chars().take(40).collect(), token_sha256:hash(&token), revoked:false, trust_epoch: if owner.is_some() { self.trust_epoch } else { None }, account_owner:owner, pairing });
         self.fold_duplicates();
         if let Err(e) = self.save() { self.data.devices.pop(); return Err(e); }
         Ok((id,token))
@@ -364,7 +386,7 @@ impl PairingStore for Store {
         let origin = self.codes.consume(otp, Instant::now()).ok_or("bad_otp")?;
         let owner = match origin {
             secpar_host_core::pairing_codes::Origin::Manual => None,
-            secpar_host_core::pairing_codes::Origin::Account(owner) if self.account_owner.as_deref() == Some(&owner) => Some(owner),
+            secpar_host_core::pairing_codes::Origin::Account(owner, request) if self.account_owner.as_deref() == Some(&owner) => Some((owner, request)),
             _ => return Err("bad_otp"),
         };
         self.add_device_owned(name,owner).map_err(|_| "internal")
@@ -488,6 +510,28 @@ mod tests {
         store.revoke(&id).unwrap(); drop(store);
         let mut restored=Store::open(dir.path()).unwrap(); restored.set_account_owner(Some("alice".into()));
         assert_eq!(restored.auth(&token),Err("revoked")); assert!(restored.auth(&manual_token).is_ok());
+    }
+    #[test]
+    fn a_device_removed_from_the_account_is_forgotten_by_pairing_or_old_name() {
+        let dir=tempfile::tempdir().unwrap(); let mut store=Store::open(dir.path()).unwrap();
+        store.set_account_owner(Some("alice".into()));
+        let first="00000000-0000-4000-8000-00000000000a".to_string();
+        let code=store.owner_otp(&first,"alice").unwrap();
+        let (sold,sold_token)=store.pair_device(&code,"Sold laptop").unwrap();
+        let code=store.owner_otp("00000000-0000-4000-8000-00000000000b","alice").unwrap();
+        let (_,phone_token)=store.pair_device(&code,"Phone").unwrap();
+        let manual=store.new_otp();
+        let (_,manual_token)=store.pair_device(&manual,"Sold laptop").unwrap();
+        assert!(store.forget_removed(&[],&[]).is_empty());
+        assert_eq!(store.forget_removed(&[first.clone()],&[]),vec![sold.clone()]);
+        assert_eq!(store.auth(&sold_token),Err("revoked"));
+        assert!(store.auth(&phone_token).is_ok()); assert!(store.auth(&manual_token).is_ok());
+        assert!(store.forget_removed(&[first],&[]).is_empty());
+        // A name only reaches account devices paired before pairing ids were kept.
+        assert!(store.forget_removed(&[],&["phone".into()]).is_empty());
+        store.data.devices.iter_mut().filter(|d| d.name=="Phone").for_each(|d| d.pairing=None);
+        assert_eq!(store.forget_removed(&[],&["phone".into()]).len(),1);
+        assert_eq!(store.auth(&phone_token),Err("revoked")); assert!(store.auth(&manual_token).is_ok());
     }
     #[test]
     fn a_raised_trust_epoch_revokes_account_devices_paired_before_it() {

@@ -238,12 +238,15 @@ impl Backend {
                 };
                 account.set_presence(presence).await;
                 host.sync_account_owner(owner.clone());
+                let mut revoked = Vec::new();
                 if let Some(epoch) = account_state.trust_epoch {
-                    let revoked = host.store.lock().unwrap().set_trust_epoch(epoch);
-                    if let Some(agent) = host.agent.lock().unwrap().as_ref() {
-                        for device in &revoked { agent.revoke(device); }
-                    }
+                    revoked.extend(host.store.lock().unwrap().set_trust_epoch(epoch));
                 }
+                // Devices the owner removed in Settings, or that signed out, are forgotten here too.
+                revoked.extend(host.store.lock().unwrap().forget_removed(&account_state.removed_pairings, &account_state.removed_devices));
+                if let Some(agent) = host.agent.lock().unwrap().as_ref() {
+                    for device in &revoked { agent.revoke(device); }
+                };
             }
         });
         Ok(host)

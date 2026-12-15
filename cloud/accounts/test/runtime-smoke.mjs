@@ -45,10 +45,11 @@ assert.equal((await call(`/v1/host/owner-pairings/${pending.data.id}`,finish.dat
 const stored=await db.prepare('SELECT sealed FROM owner_pairings WHERE id=?').bind(pending.data.id).first();assert.ok(!stored.sealed.includes('runtime-one-use-fixture'));
 const result=await call(`/v1/owner-pairings/${pending.data.id}`);assert.equal(result.status,200);assert.equal(result.data.link,pairLink);
 assert.equal((await call(`/v1/owner-pairings/${pending.data.id}`)).status,404);
+const linked=await call('/v1/me/devices');assert.equal(linked.status,200);assert.equal(linked.data.devices.length,1);assert.equal(linked.data.devices[0].computers[0].id,finish.data.computer);
 assert.equal((await call('/v1/me',finish.data.credential)).status,401);
 assert.equal((await call('/v1/host-enrollment/finish',account,'POST',{certificate:cert,proof})).status,409);
 assert.equal((await call('/v1/host/link',finish.data.credential,'DELETE')).status,200);
 assert.equal((await call('/v1/host/status',finish.data.credential)).status,401);
-console.log('Cloudflare local runtime: certificate proof, D1 enrollment, heartbeat, scope, encrypted owner pairing, one-use consumption, replay and revocation PASS');
+console.log('Cloudflare local runtime: certificate proof, D1 enrollment, heartbeat, scope, encrypted owner pairing, one-use consumption, linked devices, replay and revocation PASS');
 
 } finally { await runtime.dispose(); }

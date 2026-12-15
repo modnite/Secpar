@@ -84,6 +84,10 @@ pub struct Device {
     /// The account trust epoch this device was paired under; see `set_trust_epoch`.
     #[serde(default)]
     trust_epoch: Option<u64>,
+    /// The account pairing request this device paired through, so the account can name it again
+    /// when the owner removes the device. None for QR pairing and for older pairings.
+    #[serde(default)]
+    pairing: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -204,6 +208,23 @@ impl Store {
         if changed { let _ = self.save(); }
         gone
     }
+    /// Devices the owner removed from the account, or that signed out: those paired through one of
+    /// `pairings`, and older account devices with no pairing id whose name the owner removed. A
+    /// device still signed in that was caught by name alone simply pairs again. Returns the devices
+    /// it revoked.
+    pub fn forget_removed(&mut self, pairings: &[String], names: &[String]) -> Vec<String> {
+        let names: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        let mut gone = Vec::new();
+        for d in self.data.devices.iter_mut().filter(|d| !d.revoked && d.account_owner.is_some()) {
+            let hit = match &d.pairing {
+                Some(p) => pairings.contains(p),
+                None => names.iter().any(|n| d.name.to_lowercase() == *n || n.chars().take(40).collect::<String>() == d.name.to_lowercase()),
+            };
+            if hit { d.revoked = true; gone.push(d.id.clone()); }
+        }
+        if !gone.is_empty() { let _ = self.save(); }
+        gone
+    }
     pub fn set_account_owner(&mut self, owner: Option<String>) -> Vec<String> {
         if self.account_owner != owner { self.codes.clear_owner(); }
         self.account_owner = owner;
@@ -213,7 +234,7 @@ impl Store {
         let origin = self.codes.consume(otp, Instant::now()).ok_or("bad_otp")?;
         let owner = match origin {
             secpar_host_core::pairing_codes::Origin::Manual => None,
-            secpar_host_core::pairing_codes::Origin::Account(owner) if self.account_owner.as_deref() == Some(&owner) => Some(owner),
+            secpar_host_core::pairing_codes::Origin::Account(owner, request) if self.account_owner.as_deref() == Some(&owner) => Some((owner, request)),
             _ => return Err("bad_otp"),
         };
         self.add_device_owned(name, owner).map_err(|_| "internal")
@@ -221,10 +242,11 @@ impl Store {
     pub fn add_device(&mut self, name: &str) -> std::io::Result<(DeviceId, String)> {
         self.add_device_owned(name, None)
     }
-    fn add_device_owned(&mut self, name: &str, owner: Option<String>) -> std::io::Result<(DeviceId, String)> {
+    fn add_device_owned(&mut self, name: &str, owner: Option<(String, String)>) -> std::io::Result<(DeviceId, String)> {
+        let (owner, pairing) = match owner { Some((o, p)) => (Some(o), Some(p)), None => (None, None) };
         let token = b64url(&random::<32>());
         let id = hex(&random::<8>());
-        self.data.devices.push(Device { id: id.clone(), name: name.into(), token_sha256: token_hash(&token), revoked: false, trust_epoch: if owner.is_some() { self.trust_epoch } else { None }, account_owner: owner });
+        self.data.devices.push(Device { id: id.clone(), name: name.into(), token_sha256: token_hash(&token), revoked: false, trust_epoch: if owner.is_some() { self.trust_epoch } else { None }, account_owner: owner, pairing });
         self.fold_duplicates();
         self.save()?;
         Ok((id, token))

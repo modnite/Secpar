@@ -29,6 +29,8 @@ class SecurityActions(
     val disable: (String, (Result<Unit>) -> Unit) -> Unit = { _, _ -> },
     val newCodes: (String, (Result<List<String>>) -> Unit) -> Unit = { _, _ -> },
     val signOutEverywhere: ((String?) -> Unit) -> Unit = { },
+    val devices: ((Result<LinkedDevices>) -> Unit) -> Unit = { },
+    val removeDevice: (String, (Result<Unit>) -> Unit) -> Unit = { _, _ -> },
 ) {
     companion object {
         fun of(account: AccountController) = SecurityActions(
@@ -38,6 +40,8 @@ class SecurityActions(
             disable = { code, done -> account.security({ it.twoStepDisable(code) }, done) },
             newCodes = { code, done -> account.security({ it.newBackupCodes(code) }, done) },
             signOutEverywhere = account::signOutEverywhere,
+            devices = { done -> account.security({ it.linkedDevices() }, done) },
+            removeDevice = { id, done -> account.security({ it.removeDevice(id) }, done) },
         )
     }
 }
@@ -183,6 +187,107 @@ fun ColumnScope.SecurityGroup(acts: SecurityActions) {
     } else SettingRow("Sign out of every device") {
         GhostButton("Sign out everywhere", { open(SecurityFlow.SignOutEverywhere) }, compact = true, enabled = !busy && flow == SecurityFlow.Idle)
     }
+}
+
+/** Words for Linked devices, the same as the desktop's. */
+object LinkedText {
+    /** "just now", "5 minutes ago", "yesterday", "3 weeks ago": no clock or time zone to get wrong. */
+    fun ago(at: Long, now: Long): String {
+        val s = (now - at).coerceAtLeast(0)
+        fun plural(n: Long, one: String) = if (n == 1L) "1 $one ago" else "$n ${one}s ago"
+        return when {
+            at == 0L -> "a while ago"
+            s < 300 -> "just now"
+            s < 3600 -> plural(s / 60, "minute")
+            s < 86400 -> plural(s / 3600, "hour")
+            s < 172800 -> "yesterday"
+            s < 1209600 -> plural(s / 86400, "day")
+            s < 5184000 -> plural(s / 604800, "week")
+            else -> plural(s / 2592000, "month")
+        }
+    }
+    fun label(name: String) = name.ifBlank { "Unnamed device" }
+    fun platform(p: String) = when (p) { "windows" -> "Windows"; "macos" -> "Mac"; "linux" -> "Linux"; "android" -> "Android"; else -> "" }
+    fun detail(d: LinkedDevice, now: Long): String {
+        val parts = mutableListOf<String>()
+        platform(d.platform).takeIf { it.isNotEmpty() }?.let(parts::add)
+        parts += when {
+            d.current -> "Active now"
+            d.lastSeen == 0L -> "Not seen since this list started"
+            else -> ago(d.lastSeen, now).let { if (it == "just now") "Active now" else "Last active $it" }
+        }
+        if (d.computers.isNotEmpty()) parts += "Paired with ${d.computers.joinToString(", ")}"
+        return parts.joinToString(" · ")
+    }
+    fun line(e: DeviceEvent): String {
+        val who = label(e.device)
+        return when (e.event) {
+            "signed_in" -> "$who signed in"
+            "paired" -> if (e.computer.isNotBlank()) "$who paired with ${e.computer}" else "$who paired with a computer"
+            "removed" -> "$who was removed"
+            "signed_out" -> "$who signed out"
+            else -> who
+        }
+    }
+}
+
+/**
+ * Linked devices, in Settings > General while signed in: every app signed in to the account, like a
+ * messaging app's list, with what each paired with and the pairing history. Same words as the desktop.
+ */
+@Composable
+fun ColumnScope.LinkedDevicesGroup(acts: SecurityActions) {
+    val c = LocalMidnight.current
+    var list by remember { mutableStateOf<LinkedDevices?>(null) }
+    var error by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var removing by remember { mutableStateOf<String?>(null) }
+    var history by remember { mutableStateOf(false) }
+    fun load() { busy = true; error = ""; acts.devices { r -> busy = false; r.onSuccess { list = it; removing = null }.onFailure { error = it.message.orEmpty() } } }
+    LaunchedEffect(Unit) { load() }
+    val now = System.currentTimeMillis() / 1000
+    Text("Apps signed in to your account. Removing one signs it out, and your computers forget it.", color = c.textDim,
+        style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp, end = 8.dp, bottom = 6.dp))
+    val l = list
+    if (l == null) {
+        if (error.isEmpty()) Text("Checking…", color = c.textDim, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 6.dp))
+        else GhostButton("Try again", { load() }, compact = true, enabled = !busy)
+    } else l.devices.forEach { d ->
+        val name = LinkedText.label(d.name)
+        Row(Modifier.fillMaxWidth().padding(end = 8.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Text(name, color = c.text, style = MaterialTheme.typography.bodyMedium)
+                    if (d.current) Text("This device", color = c.ok, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 8.dp))
+                }
+                Text(LinkedText.detail(d, now), color = c.textDim, style = MaterialTheme.typography.bodySmall)
+            }
+            if (!d.current) GhostButton("Remove", { removing = d.id; error = "" }, compact = true, enabled = !busy && removing == null)
+        }
+        if (removing == d.id) {
+            Text("Remove $name? It signs out, and your computers forget it. Signing in on it again pairs it again.", color = c.textDim,
+                style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(end = 8.dp, bottom = 6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 6.dp)) {
+                GhostButton("Remove", {
+                    busy = true; error = ""
+                    acts.removeDevice(d.id) { r -> busy = false; r.onSuccess { load() }.onFailure { error = it.message.orEmpty() } }
+                }, tint = c.bad, compact = true, enabled = !busy)
+                GhostButton("Cancel", { removing = null; error = "" }, compact = true, enabled = !busy)
+            }
+        }
+    }
+    if (error.isNotEmpty()) Text(error, color = c.bad, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp, end = 8.dp))
+    if (!l?.history.isNullOrEmpty()) {
+        Spacer(Modifier.height(4.dp))
+        GhostButton(if (history) "Hide pairing history" else "Pairing history", { history = !history }, compact = true)
+        if (history) l!!.history.forEach { e ->
+            Row(Modifier.fillMaxWidth().padding(end = 8.dp, top = 3.dp)) {
+                Text(LinkedText.line(e), color = c.text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                Text(LinkedText.ago(e.at, now), color = c.textDim, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+    Spacer(Modifier.height(6.dp))
 }
 
 /** Copies backup codes, marked sensitive so the keyboard's clipboard preview hides them. */

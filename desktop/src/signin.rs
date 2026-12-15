@@ -44,8 +44,9 @@ impl Request {
         use serde_json::json;
         match self {
             // The device name goes into the "New sign-in" email the owner gets.
-            Request::SignIn { email, password } => json!({"email": email, "password": password, "device": crate::device_name()}),
-            Request::TwoStep { ticket, code } => json!({"ticket": ticket, "code": code}),
+            // The name and platform also show in Settings > Linked devices.
+            Request::SignIn { email, password } => json!({"email": email, "password": password, "device": crate::device_name(), "platform": crate::security::PLATFORM}),
+            Request::TwoStep { ticket, code } => json!({"ticket": ticket, "code": code, "platform": crate::security::PLATFORM}),
             Request::Register { email, password, handle } => json!({"email": email, "password": password, "handle": handle}),
             Request::Resend { email } | Request::Forgot { email } => json!({"email": email}),
             Request::Verify { email, code } => json!({"email": email, "code": code}),
