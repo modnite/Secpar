@@ -7,14 +7,24 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 const MAX_SHARDS: usize = 4096;
-/// Incomplete frames waiting for their missing packets.
-const MAX_PENDING: usize = 12;
+/// Incomplete frames waiting for their missing packets: about a third of a second at 60 fps, so
+/// a frame can wait out [`WINDOW_FLOOR`] (the host keeps ~400 ms for resending).
+const MAX_PENDING: usize = 20;
 /// Waiting for a frame's packets before asking for them again: reordering on Wi-Fi.
 const NACK_WAIT: Duration = Duration::from_millis(3);
-/// Asks per frame: the first NACK, then again about every round trip while the frame can still
-/// wait. Two asks left most of the wait unused on a fast LAN (RTT 5 ms), so a resend lost again
-/// on Wi-Fi cost the frame.
+/// Asks per frame: the first NACK, then again with the wait doubling each time (from 1.5 round
+/// trips, at least 20 ms: about 3, 23, 63 and 143 ms after the gap on a LAN). Asks a round trip
+/// apart all fell inside one Wi-Fi burst (a background scan or interference takes the link away
+/// for 100-300 ms), so the frame was lost although the host still had it.
 const MAX_NACKS: u8 = 4;
+/// The shortest a frame waits for lost packets, whatever the round trip: a Wi-Fi burst outlasts
+/// two LAN round trips by far. Waiting costs a short freeze only while packets are missing; giving
+/// up costs a smear that is hidden for up to [`HEAL_LIMIT`] and then healed by a sweep.
+const WINDOW_FLOOR: Duration = Duration::from_millis(250);
+/// The wait before ask number `asked + 1`.
+fn ask_again(rtt: Duration, asked: u8) -> Duration {
+    (rtt + rtt / 2).max(Duration::from_millis(20)) * (1u32 << asked.saturating_sub(1).min(4))
+}
 
 pub struct VideoFrame {
     pub id: u32,
@@ -120,8 +130,10 @@ impl Default for Assembler {
         }
     }
 }
-/// How long a frame waits for one before it that sent no packet at all, in case it is only late.
-const GAP_WAIT: Duration = Duration::from_millis(30);
+/// How long a frame waits for one before it that sent no packet at all, in case it is only late
+/// or its resend is on the way (it is asked for like a broken frame). On a still screen frames
+/// are one or two packets, so a Wi-Fi burst loses them whole: 30 ms gave up before the second ask.
+const GAP_WAIT: Duration = Duration::from_millis(120);
 /// The longest the last picture stays up while a refresh sweep heals a loss: a host that never
 /// sweeps (or a sweep lost too) shows the picture again rather than freezing.
 const HEAL_LIMIT: Duration = Duration::from_millis(700);
@@ -134,7 +146,7 @@ fn newer(a: u32, b: u32) -> bool {
 impl Assembler {
     /// How long a frame may wait for lost packets: two round trips and a margin.
     fn window(&self) -> Duration {
-        (self.rtt * 2 + Duration::from_millis(40)).clamp(Duration::from_millis(80), Duration::from_millis(300))
+        (self.rtt * 2 + Duration::from_millis(40)).clamp(WINDOW_FLOOR, Duration::from_millis(300))
     }
     pub fn tick(&mut self, now: Instant) {
         let window = self.window();
@@ -181,7 +193,7 @@ impl Assembler {
     }
     /// Lost packets to ask for again now: (frame id, fragment indices).
     pub fn nacks(&mut self, now: Instant) -> Vec<(u32, Vec<u16>)> {
-        let again = (self.rtt + self.rtt / 2).max(Duration::from_millis(20));
+        let rtt = self.rtt;
         let newest = self.newest;
         let mut out = vec![];
         for (id, f) in self.pending.iter_mut() {
@@ -189,7 +201,7 @@ impl Assembler {
             let gap = newest.is_some_and(|n| newer(n, *id)) || age > Duration::from_millis(20);
             let due = match f.nacked_at {
                 None => gap && age >= NACK_WAIT,
-                Some(at) => f.nacks < MAX_NACKS && now.saturating_duration_since(at) >= again,
+                Some(at) => f.nacks < MAX_NACKS && now.saturating_duration_since(at) >= ask_again(rtt, f.nacks),
             };
             if !due {
                 continue;
@@ -215,7 +227,7 @@ impl Assembler {
                     let g = self.gaps.entry(id).or_insert((now, None, 0));
                     let due = match g.1 {
                         None => now.saturating_duration_since(g.0) >= NACK_WAIT,
-                        Some(at) => g.2 < 2 && now.saturating_duration_since(at) >= again,
+                        Some(at) => g.2 < MAX_NACKS && now.saturating_duration_since(at) >= ask_again(rtt, g.2),
                     };
                     if due {
                         g.1 = Some(now);
@@ -727,6 +739,50 @@ mod tests {
         }
         assert_eq!(got, vec![1, 2]);
         assert!(!a.needs_keyframe());
+    }
+    #[test]
+    fn a_frame_rides_out_a_wifi_burst_on_a_fast_lan() {
+        let mut a = Assembler::default();
+        a.rtt = Duration::from_millis(3);
+        let now = Instant::now();
+        for (h, b) in packets(0, true) {
+            a.push(h, b, now);
+        }
+        while a.pop().is_some() {}
+        let mut first = packets(1, false);
+        let lost: Vec<_> = first.iter().take_while(|(h, _)| h.typ == Type::Video).map(|(h, b)| (*h, b.clone())).collect();
+        first.retain(|(h, _)| !lost.iter().any(|(l, _)| l.frag == h.frag));
+        for (h, b) in first {
+            assert!(a.push(h, b, now).is_none());
+        }
+        for (h, b) in packets(2, false) {
+            assert!(a.push(h, b, now).is_none());
+        }
+        // The link is gone for 200 ms: every ask in it is lost. The asks spread out instead of
+        // all falling inside it, and the frame is still waiting when the link comes back.
+        let mut asks = vec![];
+        let mut t = now;
+        while t < now + Duration::from_millis(200) {
+            t += Duration::from_millis(1);
+            if !a.nacks(t).is_empty() {
+                asks.push(t.duration_since(now).as_millis());
+            }
+            a.tick(t);
+        }
+        assert_eq!(asks.len(), 4, "asks at {asks:?}");
+        assert!(asks[3] >= 120, "the last ask comes late in the burst: {asks:?}");
+        assert!(a.pop().is_none() && !a.recover, "frame 1 is still waiting, not given up");
+        let mut got = vec![];
+        for (h, b) in lost {
+            if let Some(f) = a.push(h, b, now + Duration::from_millis(210)) {
+                got.push(f.id);
+            }
+        }
+        while let Some(f) = a.pop() {
+            got.push(f.id);
+        }
+        assert_eq!(got, vec![1, 2]);
+        assert_eq!(a.dropped, 0);
     }
     #[test]
     fn rejects_malformed_counts_before_allocating() {

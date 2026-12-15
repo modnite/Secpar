@@ -42,17 +42,17 @@ class FrameAssemblerTest {
         f1.drop(2).forEach { (h, d) -> a.onShard(h, d, 0) } // two missing, one parity: not recoverable
         a.tick(100_000); assertEquals("still inside the repair window", 0, idrs)
         assertEquals("the missing shards were asked for", listOf(0, 1), nacks.first().second)
-        a.tick(141_000); assertEquals(1, idrs); assertEquals(1, a.dropped)
-        a.tick(300_000); assertEquals("one IDR per 250 ms", 1, idrs)
+        a.tick(251_000); assertEquals(1, idrs); assertEquals(1, a.dropped)
+        a.tick(400_000); assertEquals("one IDR per 250 ms", 1, idrs)
         // a P-frame after the loss would smear: held back
-        packetize(2, false, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 310_000) }
+        packetize(2, false, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 410_000) }
         assertTrue(frames.isEmpty())
-        a.tick(400_000); assertEquals("asks again while still waiting", 2, idrs)
-        packetize(3, true, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 410_000) }
+        a.tick(510_000); assertEquals("asks again while still waiting", 2, idrs)
+        packetize(3, true, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 520_000) }
         assertEquals(listOf(3), frames.map { it.id })
-        a.tick(800_000); assertEquals(2, idrs)
+        a.tick(900_000); assertEquals(2, idrs)
         // late shards of old frames are ignored
-        f1.take(2).forEach { (h, d) -> a.onShard(h, d, 810_000) }
+        f1.take(2).forEach { (h, d) -> a.onShard(h, d, 910_000) }
         assertEquals(1, frames.size)
     }
 
@@ -62,14 +62,14 @@ class FrameAssemblerTest {
         // Frame 2 sends nothing; frame 3 waits for it a moment, then is held back.
         whole(3, false, 1_000)
         assertEquals("frame 3 waits for frame 2", listOf(1), frames.map { it.id })
-        a.tick(35_000)
+        a.tick(125_000)
         assertEquals("frame 3 would decode into smears", listOf(1), frames.map { it.id })
         assertEquals(1, idrs); assertEquals(1, a.dropped)
-        whole(4, true, 40_000)
+        whole(4, true, 130_000)
         assertEquals(listOf(1, 4), frames.map { it.id })
         // A late frame that does arrive within the wait is handed out in order.
-        whole(6, false, 50_000)
-        whole(5, false, 60_000)
+        whole(6, false, 140_000)
+        whole(5, false, 150_000)
         assertEquals(listOf(1, 4, 5, 6), frames.map { it.id })
     }
 
@@ -78,11 +78,11 @@ class FrameAssemblerTest {
         whole(1, true, 0)
         // Frame 2 never arrives: frame 3 waits the usual moment, then decodes without a keyframe.
         whole(3, false, 1_000)
-        a.tick(35_000)
+        a.tick(125_000)
         assertEquals(listOf(1, 3), frames.map { it.id })
         // Frame 4 loses its packets for good: frame 5 follows once the repair window passes.
-        packetize(4, false, ByteArray(5000), refresh = true).take(1).forEach { (h, d) -> a.onShard(h, d, 40_000) }
-        whole(5, false, 41_000)
+        packetize(4, false, ByteArray(5000), refresh = true).take(1).forEach { (h, d) -> a.onShard(h, d, 130_000) }
+        whole(5, false, 131_000)
         a.tick(400_000)
         assertEquals(listOf(1, 3, 5), frames.map { it.id })
         // Each loss asks the host for a refresh sweep (here counted with key frame requests).
@@ -92,7 +92,7 @@ class FrameAssemblerTest {
     @Test fun framesBrokenByALossStayHiddenUntilTheSweepHeals() {
         // A P-slice, or with sweep a recovery point SEI of 3 frames (ue(3) = 00100).
         fun body(sweep: Boolean) = (if (sweep) byteArrayOf(0, 0, 1, 6, 6, 1, 0b0010_0000, 0x80.toByte()) else ByteArray(0)) + byteArrayOf(0, 0, 1, 0x41, 9, 9)
-        fun whole(id: Int, at: Long, sweep: Boolean = false) { packetize(id, id == 1, body(sweep), refresh = true).forEach { (h, d) -> a.onShard(h, d, at) }; a.tick(at + 31_000) }
+        fun whole(id: Int, at: Long, sweep: Boolean = false) { packetize(id, id == 1, body(sweep), refresh = true).forEach { (h, d) -> a.onShard(h, d, at) }; a.tick(at + 121_000) }
         whole(1, 0)
         whole(3, 1_000) // frame 2 lost
         whole(4, 40_000)
@@ -104,8 +104,8 @@ class FrameAssemblerTest {
         a.tick(2_000_000); assertEquals("healed: no more asks", 1, idrs)
         // Frame 9 lost and no sweep comes: asked again every 300 ms, shown again after 700 ms.
         whole(10, 2_000_000)
-        a.tick(2_400_000); assertEquals(3, idrs)
-        whole(11, 2_800_000)
+        a.tick(2_430_000); assertEquals(3, idrs)
+        whole(11, 2_900_000)
         assertTrue(frames.last().id == 11 && !frames.last().conceal)
     }
 
@@ -124,6 +124,21 @@ class FrameAssemblerTest {
         assertEquals(6, recoveryFrames(2, byteArrayOf(0, 0, 1, 0x4e, 1, 6, 1, 0b0001_1000, 0x80.toByte())))
     }
 
+    @Test fun aFrameRidesOutAWifiBurstOnAFastLan() {
+        a.rttUs = 3_000
+        packetize(1, true, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 0) }
+        val f2 = packetize(2, false, ByteArray(3000))
+        f2.take(1).forEach { (h, d) -> a.onShard(h, d, 1_000) }
+        packetize(3, false, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 2_000) }
+        // The link is gone for 200 ms: every ask in it is lost, and they spread out across it.
+        var t = 2_000L
+        while (t < 200_000) { t += 1_000; a.tick(t) }
+        assertEquals("asks spread out: ${nacks.size}", 4, nacks.count { it.first == 2 })
+        assertEquals(0, a.dropped); assertEquals(0, idrs)
+        f2.drop(1).forEach { (h, d) -> a.onShard(h, d, 210_000) }
+        assertEquals(listOf(1, 2, 3), frames.map { it.id })
+    }
+
     @Test fun laterFrameWaitsForResentShards() {
         packetize(1, true, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 0) }
         val f2 = packetize(2, false, ByteArray(3000))
@@ -140,7 +155,7 @@ class FrameAssemblerTest {
         packetize(1, true, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 0) }
         packetize(2, false, ByteArray(3000)).take(1).forEach { (h, d) -> a.onShard(h, d, 1000) }
         packetize(3, false, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 2000) }
-        a.tick(200_000)
+        a.tick(300_000)
         assertEquals(listOf(1), frames.map { it.id })
         assertEquals(1, a.dropped); assertEquals(1, idrs)
     }
