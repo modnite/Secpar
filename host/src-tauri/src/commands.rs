@@ -263,7 +263,13 @@ pub async fn dispatch(app: Arc<App>, cmd: String, args: Value) -> Result<Value, 
         }
         "new_qr" => to_value(new_qr(&app)),
         "revoke" => {
-            app.revoke(&arg::<String>(&args, "id")?);
+            let id = arg::<String>(&args, "id")?;
+            // One of the owner's own devices: sign it out of the account too, or it pairs again.
+            let owned = app.store.lock().unwrap().account_device(&id);
+            app.revoke(&id);
+            if let (Some((pairing, name)), Ok(account)) = (owned, &app.account) {
+                if let Err(e) = account.remove_device(pairing, name).await { crate::log::line(&format!("remove device: account: {e}")); }
+            }
             Ok(Value::Null)
         }
         "host_friends" => to_value(app.account.as_ref().map_err(Clone::clone)?.friend_rows().await?),

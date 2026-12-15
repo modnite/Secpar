@@ -1228,6 +1228,28 @@ describe("linked devices", () => {
     expect(after.history[0]).toMatchObject({ device: "Old laptop", event: "removed" });
     expect((await call("/v1/me")).status).toBe(200);
   });
+  it("Remove on a computer's own list signs that device out of the account too", async () => {
+    const { host, pair, as } = await pairedLaptop();
+    expect(await (await machine("/v1/host/devices/remove", host.credential, "POST", { pairing: pair, name: "whatever" })).json()).toEqual({ signed_out: 1 });
+    expect((await call("/v1/me", null, "GET", undefined, as)).status).toBe(401);
+    expect((await call("/v1/me")).status).toBe(200);
+    const beat = await (await machine("/v1/host/heartbeat", host.credential, "POST")).json();
+    expect([beat.removed_pairings, beat.removed_devices]).toEqual([[pair], ["Old laptop"]]);
+    expect((await machine("/v1/host/devices/remove", host.credential, "POST", { pairing: pair })).status).toBe(200);
+  });
+  it("finds an older device by name, and apps keep their session's name current", async () => {
+    const host = await enrolledHost();
+    const older = "9".repeat(64);
+    db.db.prepare("INSERT INTO sessions(hash,user_id,expires) VALUES(?,?,?)").run(await hash(older), "alice", Math.floor(Date.now() / 1000) + 3600);
+    const as = { authorization: `Bearer ${older}`, "x-secpar-device": encodeURIComponent("Mac mini é"), "x-secpar-platform": "macos" };
+    expect((await call("/v1/me", null, "GET", undefined, as)).status).toBe(200);
+    const listed = (await (await call("/v1/me/devices")).json()).devices.find((d: { current: boolean }) => !d.current);
+    expect(listed).toMatchObject({ name: "Mac mini é", platform: "macos" });
+    // Bob's device of the same name is not Alice's to remove.
+    expect(await (await machine("/v1/host/devices/remove", host.credential, "POST", { name: "mac MINI é" })).json()).toEqual({ signed_out: 1 });
+    expect((await call("/v1/me", null, "GET", undefined, as)).status).toBe(401);
+    expect((await call("/v1/me", "bob")).status).toBe(200);
+  });
   it("signing out unpairs that device too", async () => {
     const { host, pair, as } = await pairedLaptop();
     expect((await call("/auth/logout", null, "POST", undefined, as)).status).toBe(204);

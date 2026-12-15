@@ -83,12 +83,35 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
 pub(crate) fn device_name() -> String {
-    let name=std::env::var("COMPUTERNAME").or_else(|_|std::env::var("HOSTNAME")).ok();
-    #[cfg(unix)]
-    let name=name.or_else(||std::fs::read_to_string("/etc/hostname").ok());
-    let name=name.unwrap_or_else(||"Secpar Desktop".into());
-    let name:String=name.trim().chars().filter(|c|!c.is_control()).take(40).collect();
-    if name.is_empty() { "Secpar Desktop".into() } else { name }
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let clean = |n: String| -> Option<String> {
+            let n: String = n.trim().trim_end_matches(".local").chars().filter(|c| !c.is_control()).take(40).collect();
+            (!n.is_empty() && n != "localhost").then_some(n)
+        };
+        // A Mac's own name ("Che's Mac mini"); apps opened from Finder have no HOSTNAME.
+        #[cfg(target_os = "macos")]
+        let name = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output().ok()
+            .filter(|o| o.status.success()).and_then(|o| clean(String::from_utf8_lossy(&o.stdout).into_owned()));
+        #[cfg(not(target_os = "macos"))]
+        let name: Option<String> = None;
+        let name = name.or_else(|| std::env::var("COMPUTERNAME").ok().and_then(clean))
+            .or_else(|| std::env::var("HOSTNAME").ok().and_then(clean));
+        #[cfg(unix)]
+        let name = name.or_else(|| std::fs::read_to_string("/etc/hostname").ok().and_then(clean)).or_else(|| {
+            let mut buf = [0u8; 256];
+            // SAFETY: the buffer is valid for its length and the result is NUL-terminated or full.
+            (unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0).then(|| {
+                let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+                String::from_utf8_lossy(&buf[..end]).into_owned()
+            }).and_then(clean)
+        });
+        name.unwrap_or_else(|| "Secpar Desktop".into())
+    }).clone()
+}
+/// `device_name()` for an HTTP header: percent-encoded, since headers carry ASCII only.
+pub(crate) fn device_name_header() -> String {
+    device_name().bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 pub(crate) const START_FAILED_TITLE: &str = "Could not start the screen";

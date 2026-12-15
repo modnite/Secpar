@@ -49,10 +49,12 @@ export function historyForAll(env: LinkedEnv, userClause: string, ...args: (stri
 }
 
 /** Marks this session used now, at most every five minutes. Also gives an older session its id and name. */
-export async function touch(env: LinkedEnv, sessionHash: string, device = ""): Promise<void> {
+export async function touch(env: LinkedEnv, sessionHash: string, device = "", platform = ""): Promise<void> {
   // A session started some other way gets its id here (one UPDATE, only while it has none).
   await q(env, "UPDATE sessions SET id=lower(hex(randomblob(16))),created=CASE WHEN created=0 THEN ? ELSE created END WHERE hash=? AND id IS NULL", now(), sessionHash).run();
-  if (device) await q(env, "UPDATE sessions SET device=? WHERE hash=? AND device=''", device, sessionHash).run();
+  // Apps name themselves on every call, so sessions from before names, and renamed computers, catch up.
+  if (device) await q(env, "UPDATE sessions SET device=? WHERE hash=? AND device<>?", device, sessionHash, device).run();
+  if (platform) await q(env, "UPDATE sessions SET platform=? WHERE hash=? AND platform<>?", platform, sessionHash, platform).run();
   await q(env, "UPDATE sessions SET last_seen=? WHERE hash=? AND last_seen<?", now(), sessionHash, now() - 300).run();
 }
 
@@ -71,7 +73,24 @@ export async function removedFor(env: LinkedEnv, computer: string, owner: string
   const since = now() - REMOVED_SECONDS;
   const pairings = await q(env, "SELECT pairing FROM session_pairings WHERE computer=? AND removed>? ORDER BY removed DESC LIMIT 200", computer, since).all<{ pairing: string }>();
   const names = await q(env, "SELECT DISTINCT device FROM device_history WHERE user_id=? AND event='removed' AND device<>'' AND at>? ORDER BY at DESC LIMIT 50", owner, since).all<{ device: string }>();
-  return { pairings: pairings.results.map((r) => r.pairing), names: names.results.map((r) => r.device) };
+  // An Android app signs in as "Secpar Android (Pixel 8)" but pairs with a computer as "Pixel 8".
+  const all = names.results.flatMap((r) => { const m = /^Secpar Android \((.+)\)$/.exec(r.device); return m ? [r.device, m[1]] : [r.device]; });
+  return { pairings: pairings.results.map((r) => r.pairing), names: [...new Set(all)] };
+}
+
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+/** A computer's owner pressed Remove on one of the owner's devices in that computer's own list.
+ * The device is signed out of the account too, so it can't pair itself again, and every other
+ * computer forgets it. Found by the pairing it made, or for older pairings by its name. */
+export async function removeFromHost(env: LinkedEnv, owner: string, pairing: unknown, name: unknown): Promise<number> {
+  let hashes: { hash: string }[] = [];
+  if (typeof pairing === "string" && UUID.test(pairing))
+    hashes = (await q(env, "SELECT s.hash FROM session_pairings p JOIN sessions s ON s.id=p.session WHERE p.pairing=? AND p.owner=? AND s.user_id=?", pairing, owner, owner).all<{ hash: string }>()).results;
+  const device = deviceName(name);
+  if (!hashes.length && device)
+    hashes = (await q(env, "SELECT hash FROM sessions WHERE user_id=? AND device<>'' AND (lower(device)=lower(?) OR lower(device)=lower('Secpar Android ('||?||')'))", owner, device, device).all<{ hash: string }>()).results;
+  for (const { hash } of hashes.slice(0, 8)) await env.DB.batch(endSession(env, hash, "removed"));
+  return Math.min(hashes.length, 8);
 }
 
 export async function linkedRoutes(request: Request, env: LinkedEnv, me: Me, api: Helpers): Promise<Response | null> {

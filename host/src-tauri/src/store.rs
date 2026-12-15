@@ -225,6 +225,19 @@ impl Store {
         if !gone.is_empty() { let _ = self.save(); }
         gone
     }
+    /// For a device paired through the account: the pairing it came through (None for older
+    /// pairings) and its name, so Remove here can sign it out of the account as well.
+    pub fn account_device(&self, id: &str) -> Option<(Option<String>, String)> {
+        self.data.devices.iter().find(|d| d.id == id && d.account_owner.is_some()).map(|d| (d.pairing.clone(), d.name.clone()))
+    }
+    /// Replaces the generic "Secpar Desktop" name with the one the device now sends.
+    pub fn adopt_name(&mut self, id: &str, name: &str) {
+        let name: String = name.trim().chars().filter(|c| !c.is_control()).take(40).collect();
+        if name.is_empty() || name == secpar_host_core::GENERIC_DEVICE_NAME { return; }
+        let mut changed = false;
+        for d in self.data.devices.iter_mut().filter(|d| d.id == id && d.name == secpar_host_core::GENERIC_DEVICE_NAME) { d.name = name.clone(); changed = true; }
+        if changed { let _ = self.save(); }
+    }
     pub fn set_account_owner(&mut self, owner: Option<String>) -> Vec<String> {
         if self.account_owner != owner { self.codes.clear_owner(); }
         self.account_owner = owner;

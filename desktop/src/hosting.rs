@@ -522,6 +522,7 @@ impl Panel {
             egui::Modal::new(egui::Id::new("remove-host-device")).show(ctx, |ui| {
                 ui.heading("Remove paired device?");
                 ui.label(&device.name);
+                ui.label(egui::RichText::new("If it's one of your own devices, it's signed out of your account too, so it can't pair again.").size(12.).color(design::MUTED));
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
                         self.revoke = None;
