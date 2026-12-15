@@ -131,7 +131,7 @@ object Updater {
                 val r = select(body, BuildConfig.VERSION_NAME.contains("secpar"))
                 val newer = r?.takeIf { isNewer(it.version, BuildConfig.VERSION_NAME) }
                 mutableState.value = UpdateState(newer, if (newer == null) UP_TO_DATE else "Secpar ${newer.version} is available.")
-                if (newer != null) notify(ctx, "Secpar ${newer.version} is available. Tap to review.", Intent(ctx, UpdatesActivity::class.java))
+                // No notification: the Updates button turning mint is the one sign of an update.
             } catch (_: Exception) {
                 mutableState.value = mutableState.value.copy(message = CHECK_FAILED, busy = false)
             } finally {

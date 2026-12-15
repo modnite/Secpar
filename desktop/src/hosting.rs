@@ -33,7 +33,8 @@ enum Command {
     Refresh,
     Pair,
     Patch(Value),
-    Revoke(String),
+    /// Remove a paired device: its id and name.
+    Revoke(String, String),
     Disconnect(String),
     /// Several sessions at once, in one command, so none is lost to a full queue.
     DisconnectAll(Vec<String>),
@@ -49,6 +50,8 @@ enum Event {
     Friends(Result<Vec<FriendRow>, String>),
     Pair(Result<String, String>),
     Error(String),
+    /// A device was removed; a note when the account could not sign it out too.
+    Removed(Option<String>),
     /// Wake on LAN was set up (Linux); whether it is on now.
     Wake(bool),
 }
@@ -69,6 +72,8 @@ pub struct Panel {
     expires: Instant,
     qr: Option<qrcode::QrCode>,
     revoke: Option<Device>,
+    /// After a Remove the account could not complete: what that means, until dismissed.
+    removed_note: Option<String>,
     paired_open: bool,
     last_refresh: Instant,
     sample: bool,
@@ -110,9 +115,13 @@ impl Panel {
                                     Err(e) => Event::Error(e),
                                 }
                             }
-                            Command::Revoke(id) => {
+                            Command::Revoke(id, name) => {
                                 match local_host::call("revoke", json!({"id":id})).await {
-                                    Ok(_) => Event::State(snapshot().await),
+                                    Ok(answer) => {
+                                        // Show the note first, then the fresh list without the device.
+                                        if let Some(note) = removal_note(&name, &answer) { let _ = events.send(Event::Removed(Some(note))).await; }
+                                        Event::State(snapshot().await)
+                                    }
                                     Err(e) => Event::Error(e),
                                 }
                             }
@@ -191,6 +200,7 @@ impl Panel {
             expires: Instant::now(),
             qr: None,
             revoke: None,
+            removed_note: None,
             paired_open: sample && std::env::var_os("SECPAR_REVIEW_PAIRED_OPEN").is_some(),
             last_refresh: Instant::now() - Duration::from_secs(10),
             sample,
@@ -229,6 +239,7 @@ impl Panel {
                     }
                 }
                 Event::Pair(Err(e)) | Event::Error(e) => self.error = e,
+                Event::Removed(note) => self.removed_note = note,
                 Event::Wake(ready) => self.wake_ready = Some(ready),
             }
         }
@@ -262,6 +273,34 @@ impl Panel {
         if self.tx.try_send(command).is_ok() {
             if refresh {self.refreshing=true;} else {self.busy=true;}
         }
+    }
+    /// Remove, confirmed in the row itself: its button turns into Cancel and a red Remove, so
+    /// nothing opens anywhere else.
+    fn remove_buttons(&mut self, ui: &mut egui::Ui, device: &Device) {
+        if self.revoke.as_ref().is_some_and(|d| d.id == device.id) {
+            if ui.add_enabled(!self.busy, design::danger_pill("Remove")).clicked() {
+                self.revoke = None;
+                self.removed_note = None;
+                self.send(Command::Revoke(device.id.clone(), device.name.clone()));
+            }
+            if ui.button("Cancel").clicked() { self.revoke = None; }
+        } else if ui.add_enabled(!self.busy, egui::Button::new("Remove")).clicked() {
+            self.revoke = Some(device.clone());
+        }
+    }
+    /// Under the row being removed: what Remove does.
+    fn remove_hint(&self, ui: &mut egui::Ui, device: &Device) {
+        if self.revoke.as_ref().is_some_and(|d| d.id == device.id) {
+            ui.label(egui::RichText::new(format!("Remove {}? If it's one of your own devices, it's signed out of your account too, so it can't pair again.", device.name)).size(12.).color(design::MUTED));
+        }
+    }
+    /// At the top of the list it was removed from: when the account could not sign it out too.
+    fn removed_note_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(note) = self.removed_note.clone() else { return };
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(egui::RichText::new(note).size(12.).color(design::WARN)).wrap());
+            if ui.button("OK").clicked() { self.removed_note = None; }
+        });
     }
     /// Settings content shares the parent's scroll area and has no back navigation.
     pub fn inline_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, account: &mut crate::account::Panel) {
@@ -400,6 +439,7 @@ impl Panel {
                         });
                     });
                 }
+                self.removed_note_ui(ui);
                 for device in state.devices {
                     ui.horizontal(|ui| {
                         design::dot(
@@ -412,12 +452,7 @@ impl Panel {
                         );
                         ui.label(&device.name);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(!self.busy, egui::Button::new("Remove"))
-                                .clicked()
-                            {
-                                self.revoke = Some(device.clone());
-                            }
+                            self.remove_buttons(ui, &device);
                             ui.label(
                                 egui::RichText::new(if device.connected {
                                     "Connected"
@@ -429,6 +464,7 @@ impl Panel {
                             );
                         });
                     });
+                    self.remove_hint(ui, &device);
                 }
             } else { ui.label(egui::RichText::new("Hosting unavailable").color(design::MUTED)); }
             }
@@ -517,22 +553,6 @@ impl Panel {
             if !self.link.is_empty() && Instant::now() >= self.expires && !self.busy {
                 self.send(Command::Pair);
             }
-        }
-        if let Some(device) = self.revoke.clone() {
-            egui::Modal::new(egui::Id::new("remove-host-device")).show(ctx, |ui| {
-                ui.heading("Remove paired device?");
-                ui.label(&device.name);
-                ui.label(egui::RichText::new("If it's one of your own devices, it's signed out of your account too, so it can't pair again.").size(12.).color(design::MUTED));
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        self.revoke = None;
-                    }
-                    if ui.button("Remove").clicked() {
-                        self.revoke = None;
-                        self.send(Command::Revoke(device.id.clone()));
-                    }
-                });
-            });
         }
         back
     }
@@ -700,12 +720,12 @@ impl Panel {
                 if state.devices.is_empty() {
                     ui.label(egui::RichText::new("No paired devices").color(design::MUTED));
                 }
+                self.removed_note_ui(ui);
                 for device in state.devices {
-                    let mut remove = false;
                     Self::device_row(ui, &device.name, if device.connected { "Connected" } else { "Paired" }, device.connected, &mut |ui| {
-                        remove = ui.add_enabled(!self.busy, egui::Button::new("Remove")).clicked();
+                        self.remove_buttons(ui, &device);
                     });
-                    if remove { self.revoke = Some(device.clone()); }
+                    self.remove_hint(ui, &device);
                 }
             }
             None => { ui.label(egui::RichText::new("Hosting unavailable").color(design::MUTED)); }
@@ -1005,6 +1025,30 @@ fn wake_ready() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn wake_ready() -> bool { true }
 
+/// What to tell the owner after Remove, from the host's answer. Nothing when the account signed
+/// the device out, or for a device paired by code. Otherwise it is only gone from this computer: still
+/// signed in to the account, it may pair itself again.
+fn removal_note(name: &str, answer: &Value) -> Option<String> {
+    if answer["owned"].as_bool() != Some(true) { return None; }
+    if answer["signed_out"].as_u64().is_some_and(|n| n > 0) { return None; }
+    let why = if answer.get("account_error").is_some() { "Your account couldn't be reached" } else { "Your account couldn't tell which signed-in app it is" };
+    Some(format!("{why}, so {name} may still be signed in and pair again. To remove it for good, remove it under Settings > General > Linked devices, or sign out on {name}."))
+}
+#[cfg(test)]
+mod removal_tests {
+    use serde_json::json;
+    #[test]
+    fn remove_says_so_only_when_the_device_may_pair_again() {
+        assert_eq!(super::removal_note("Phone", &json!({"owned": false})), None);
+        assert_eq!(super::removal_note("Phone", &json!({"owned": true, "signed_out": 1})), None);
+        let unknown = super::removal_note("Phone", &json!({"owned": true, "signed_out": 0})).unwrap();
+        assert!(unknown.contains("couldn't tell") && unknown.contains("Linked devices"), "{unknown}");
+        let offline = super::removal_note("Phone", &json!({"owned": true, "account_error": "offline"})).unwrap();
+        assert!(offline.contains("couldn't be reached"), "{offline}");
+        // An older host answers null: nothing to add.
+        assert_eq!(super::removal_note("Phone", &serde_json::Value::Null), None);
+    }
+}
 #[cfg(test)]
 mod controller_setup_tests {
     #[test]

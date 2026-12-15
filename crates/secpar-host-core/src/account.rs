@@ -411,12 +411,15 @@ impl Account {
     }
     /// The owner removed one of their own devices in this computer's list. Signs it out of the account
     /// too, so it can't pair itself again, and the owner's other computers forget it. `pairing` is
-    /// the account pairing it came through; older pairings are found by `name`.
-    pub async fn remove_device(&self, pairing: Option<String>, name: String) -> Result<(), String> {
+    /// the account pairing it came through; older pairings are found by `name`. Returns how many
+    /// signed-in apps the account signed out (0: it could not tell which one this was), or None when
+    /// this computer is not linked to an account.
+    pub async fn remove_device(&self, pairing: Option<String>, name: String) -> Result<Option<u64>, String> {
         let registration = self.inner.lock().await.registration.clone();
-        let Some(registration) = registration else { return Ok(()); };
+        let Some(registration) = registration else { return Ok(None); };
         let body = serde_json::json!({"pairing": pairing.filter(|p| valid_id(p)), "name": name.chars().take(80).collect::<String>()});
-        self.request_json(&registration, Method::POST, "/v1/host/devices/remove", Some(body)).await.map(|_| ()).map_err(|(_, note)| note)
+        self.request_json(&registration, Method::POST, "/v1/host/devices/remove", Some(body)).await
+            .map(|v| Some(v["signed_out"].as_u64().unwrap_or(0))).map_err(|(_, note)| note)
     }
     pub async fn poll_pairings<F, Fut>(&self, make_link: F) -> Result<usize, String>
     where F: FnMut(String) -> Fut, Fut: std::future::Future<Output = Result<String, String>> {
@@ -604,7 +607,7 @@ mod tests {
     #[tokio::test]
     async fn remove_here_signs_the_device_out_of_the_account_with_the_machine_credential() {
         let server = MockServer::start().await; let account = account(&server, Arc::default());
-        account.remove_device(None, "Laptop".into()).await.unwrap();
+        assert_eq!(account.remove_device(None, "Laptop".into()).await.unwrap(), None);
         account.inner.lock().await.registration = Some(registration());
         let id = "00000000-0000-4000-8000-000000000003";
         Mock::given(method("POST")).and(path("/v1/host/devices/remove")).and(header("authorization",format!("Bearer {}",registration().credential)))
@@ -612,8 +615,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"signed_out":1}))).expect(1).mount(&server).await;
         Mock::given(method("POST")).and(path("/v1/host/devices/remove")).and(wiremock::matchers::body_json(serde_json::json!({"pairing":null,"name":"Old"})))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"signed_out":0}))).expect(1).mount(&server).await;
-        account.remove_device(Some(id.into()), "Laptop".into()).await.unwrap();
-        account.remove_device(Some("../x".into()), "Old".into()).await.unwrap();
+        assert_eq!(account.remove_device(Some(id.into()), "Laptop".into()).await.unwrap(), Some(1));
+        assert_eq!(account.remove_device(Some("../x".into()), "Old".into()).await.unwrap(), Some(0));
         server.verify().await;
     }
     #[tokio::test]

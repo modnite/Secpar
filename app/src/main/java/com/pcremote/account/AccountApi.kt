@@ -307,7 +307,8 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
         }
         val history = (o["history"] as? JsonArray)?.take(50)?.mapNotNull { row ->
             val e = row as? JsonObject ?: return@mapNotNull null
-            DeviceEvent(e.plain("device", 60), e.plain("event", 16), e.plain("computer", 60), e.number("at"))
+            // A line with no device name says nothing, so it isn't shown.
+            DeviceEvent(e.plain("device", 60), e.plain("event", 16), e.plain("computer", 60), e.number("at")).takeIf { it.device.isNotBlank() }
         } ?: emptyList()
         return LinkedDevices(devices, history)
     }

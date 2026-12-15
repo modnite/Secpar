@@ -373,10 +373,16 @@ impl Backend {
                     let agent = self.agent.lock().unwrap();
                     agent.as_ref().ok_or("Host is not running")?.revoke(id);
                 }
+                // The window says so when the account could not sign it out, as it may pair again.
+                let mut answer = json!({"owned": owned.is_some()});
                 if let (Some((pairing, name)), Ok(account)) = (owned, &self.account) {
-                    if let Err(e) = account.remove_device(pairing, name).await { eprintln!("secpar: remove device: account: {e}"); }
+                    match account.remove_device(pairing, name).await {
+                        Ok(Some(n)) => { answer["signed_out"] = n.into(); }
+                        Ok(None) => {}
+                        Err(e) => { eprintln!("secpar: remove device: account: {e}"); answer["account_error"] = e.into(); }
+                    }
                 }
-                Ok(Value::Null)
+                Ok(answer)
             }
             "host_friends" => Ok(json!(self.account.as_ref().map_err(Clone::clone)?.friend_rows().await?)),
             "host_friend_set" => {
