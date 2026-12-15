@@ -30,13 +30,22 @@ impl Bridge {
         let live=Arc::new(AtomicBool::new(true));let running=live.clone();
         std::thread::spawn(move||{
             let Ok(mut backend)=open()else{let _=events.try_send(Event::Unavailable);return};
-            let mut last=backend.read().filter(|s|valid(s));
-            let mut seeded=last.is_some();
+            // What was on the clipboard when sharing began is the baseline and is never sent.
+            // An empty or non-text clipboard is a baseline too: before, a failed first read left
+            // the bridge unseeded, so the first real copy was swallowed as the baseline and
+            // nothing went across until the other side copied something first.
+            // A read can also fail for a moment while another app holds the clipboard (Windows),
+            // so try a few times before settling on "empty".
+            let mut last=None;
+            for attempt in 0..3 {
+                if let Some(text)=backend.read() {last=valid(&text).then_some(text);break;}
+                if attempt<2 {std::thread::sleep(Duration::from_millis(40));}
+            }
             while running.load(Ordering::Acquire) {
                 match commands.recv_timeout(Duration::from_millis(150)) {
                     Ok(text)=>{
                         if !running.load(Ordering::Acquire){break;}
-                        if backend.write(&text){last=Some(text);seeded=true;}
+                        if backend.write(&text){last=Some(text);}
                         else{let _=events.try_send(Event::Unavailable);}
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected)=>break,
@@ -44,7 +53,6 @@ impl Bridge {
                 }
                 if !running.load(Ordering::Acquire){break;}
                 if let Some(text)=backend.read().filter(|s|valid(s)) {
-                    if !seeded {last=Some(text);seeded=true;continue;}
                     if last.as_ref()!=Some(&text) && events.try_send(Event::Text(text.clone())).is_ok(){last=Some(text);}
                 }
             }
@@ -79,5 +87,19 @@ mod tests {
         std::thread::sleep(Duration::from_millis(180));
         assert!(bridge.poll().is_none(),"Remote write must not echo back");
         assert!(!bridge.set("x".repeat(MAX_TEXT+1)));
+    }
+    /// An OS clipboard that starts empty (or holds a picture) gives no text on the first read.
+    struct Empty(Arc<Mutex<Option<String>>>);
+    impl Backend for Empty {
+        fn read(&mut self)->Option<String>{self.0.lock().unwrap().clone()}
+        fn write(&mut self,text:&str)->bool{*self.0.lock().unwrap()=Some(text.into());true}
+    }
+    #[test] fn first_copy_after_an_empty_clipboard_is_sent() {
+        let os=Arc::new(Mutex::new(None));let other=os.clone();
+        let bridge=Bridge::spawn(move||Ok(Empty(other)));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(bridge.poll().is_none());
+        *os.lock().unwrap()=Some("First copy".into());
+        wait(||matches!(bridge.poll(),Some(Event::Text(t)) if t=="First copy"));
     }
 }
