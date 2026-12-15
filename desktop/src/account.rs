@@ -1562,7 +1562,8 @@ impl Api {
     ) -> Result<Value, (StatusCode, String)> {
         let mut request = self.client.request(method, format!("{}{path}", self.base));
         if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
+            // Names this app in the account's Linked devices, kept current on every call.
+            request = request.bearer_auth(token).header("x-secpar-device", crate::device_name_header()).header("x-secpar-platform", crate::security::PLATFORM);
         }
         if let Some(value) = value {
             request = request.json(&value);

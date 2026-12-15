@@ -1,4 +1,4 @@
-import { removedFor } from "./linked";
+import { removedFor, removeFromHost } from "./linked";
 import { importX509, exportJWK, calculateJwkThumbprint, jwtVerify, type JWTPayload } from "jose";
 import { ownerRoutes } from "./ownership";
 import { EFFECTIVE, flags, friendSettings, saveSettings } from "./settings";
@@ -71,6 +71,12 @@ export async function hostRoutes(request: Request, env: Environment, me: Owner|n
       // the names of removed devices for pairings it made before pairings were tracked.
       const removed=await removedFor(env,machine.computer,machine.owner);
       return json({...publicMachine,sharing,owner_handle:owner?.handle??null,trust_epoch:owner?.trust_epoch??0,removed_pairings:removed.pairings,removed_devices:removed.names});
+    }
+    // The owner removed one of their own devices in this computer's list: sign it out of the account.
+    if(path==="/v1/host/devices/remove" && method==="POST") {
+      await api.limit(request,env,"host_remove_device",60);
+      const b=await api.body(request);
+      return json({signed_out:await removeFromHost(env,machine.owner,b.pairing,b.name)});
     }
     if(path==="/v1/host/link" && method==="DELETE") {
       await unlink(env,machine.computer);

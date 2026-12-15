@@ -346,6 +346,19 @@ impl Store {
         if !gone.is_empty() { let _ = self.save(); }
         gone
     }
+    /// For a device paired through the account: the pairing it came through (None for older
+    /// pairings) and its name, so Remove here can sign it out of the account as well.
+    pub fn account_device(&self, id: &str) -> Option<(Option<String>, String)> {
+        self.data.devices.iter().find(|d| d.id == id && d.account_owner.is_some()).map(|d| (d.pairing.clone(), d.name.clone()))
+    }
+    /// Replaces the generic "Secpar Desktop" name with the one the device now sends.
+    pub fn adopt_name(&mut self, id: &str, name: &str) {
+        let name: String = name.trim().chars().filter(|c| !c.is_control()).take(40).collect();
+        if name.is_empty() || name == secpar_host_core::GENERIC_DEVICE_NAME { return; }
+        let mut changed = false;
+        for d in self.data.devices.iter_mut().filter(|d| d.id == id && d.name == secpar_host_core::GENERIC_DEVICE_NAME) { d.name = name.clone(); changed = true; }
+        if changed { let _ = self.save(); }
+    }
     pub fn set_account_owner(&mut self, owner: Option<String>) -> Vec<String> {
         if self.account_owner != owner { self.codes.clear_owner(); }
         self.account_owner = owner;
@@ -419,6 +432,7 @@ impl PairingStore for Store {
         // `master` is the docs/remote-protocol.md relayKey.
         secpar_network::relay_auth::device_ticket(&key, self.id(), id)
     }
+    fn adopt_name(&mut self, device: &str, name: &str) { Store::adopt_name(self, device, name) }
 }
 impl secpar_host_core::rendezvous::RelaySource for Store {
     fn pc_id(&self) -> String {
@@ -510,6 +524,16 @@ mod tests {
         store.revoke(&id).unwrap(); drop(store);
         let mut restored=Store::open(dir.path()).unwrap(); restored.set_account_owner(Some("alice".into()));
         assert_eq!(restored.auth(&token),Err("revoked")); assert!(restored.auth(&manual_token).is_ok());
+    }
+    #[test]
+    fn the_generic_desktop_name_gives_way_to_the_real_one_but_an_owner_rename_stays() {
+        let dir=tempfile::tempdir().unwrap(); let mut store=Store::open(dir.path()).unwrap();
+        let otp=store.new_otp(); let (mac,_)=store.pair_device(&otp,"Secpar Desktop").unwrap();
+        let otp=store.new_otp(); let (pc,_)=store.pair_device(&otp,"Desk").unwrap();
+        PairingStore::adopt_name(&mut store,&mac,"Mac mini"); PairingStore::adopt_name(&mut store,&pc,"Other");
+        let names: Vec<String>=store.devices().into_iter().map(|d| d.name).collect();
+        assert_eq!(names,vec!["Mac mini".to_string(),"Desk".to_string()]);
+        assert_eq!(store.account_device(&mac),None);
     }
     #[test]
     fn a_device_removed_from_the_account_is_forgotten_by_pairing_or_old_name() {

@@ -90,6 +90,10 @@ class AccountApiTest {
         rejects(AccountError.SIGN_IN_REQUIRED) { api.me() }
     }
 
+    @Test fun `the device name header is plain ASCII the service decodes`() {
+        assertEquals("Secpar%20Android%20%28Pixel%208%20%C3%A9%29", deviceHeader("Secpar Android (Pixel 8 é)"))
+    }
+
     @Test fun `linked devices are read, and removing one sends only its id`() = runBlocking {
         val a = "a".repeat(32); val b = "b".repeat(32)
         val f = Fake().apply {

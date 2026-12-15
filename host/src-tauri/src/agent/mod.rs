@@ -37,6 +37,9 @@ impl secpar_host_core::PairingStore for crate::store::Store {
     fn ticket(&self, device: &str) -> [u8; 32] {
         self.ticket(device)
     }
+    fn adopt_name(&mut self, device: &str, name: &str) {
+        self.adopt_name(device, name)
+    }
 }
 pub struct Agent;
 impl Agent {

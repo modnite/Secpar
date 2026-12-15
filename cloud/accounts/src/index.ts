@@ -3,7 +3,7 @@ import { deviceKeyRoutes, deviceRoutes } from "./devices";
 import { EFFECTIVE, flags, friendSettings, saveSettings } from "./settings";
 import { passwordRoutes } from "./passwords";
 import { securityRoutes } from "./security";
-import { cleanupLinked, endSession, linkedRoutes, touch } from "./linked";
+import { cleanupLinked, deviceName, endSession, linkedRoutes, platformOf, touch } from "./linked";
 import { Events, connect, poke, related } from "./events";
 export { Events };
 import { SignJWT, importJWK, calculateJwkThumbprint, type JWK } from "jose";
@@ -142,6 +142,10 @@ function perms(value: unknown): string[] {
     deny(400, "invalid_permissions");
   return [...new Set(value as string[])].sort();
 }
+/** A percent-encoded header value as text, or "" (headers carry ASCII only). */
+function headerText(value: string | null): string {
+  try { return value ? decodeURIComponent(value) : ""; } catch { return ""; }
+}
 async function user(request: Request, env: Env): Promise<Account> {
   const token = request.headers
     .get("authorization")
@@ -154,7 +158,7 @@ async function user(request: Request, env: Env): Promise<Account> {
     seconds(),
   ).first<Account>();
   if (!row) deny(401, "session_expired");
-  await touch(env, await hash(token));
+  await touch(env, await hash(token), deviceName(headerText(request.headers.get("x-secpar-device"))), platformOf(request.headers.get("x-secpar-platform")));
   return row;
 }
 async function blocked(env: Env, a: string, b: string): Promise<boolean> {

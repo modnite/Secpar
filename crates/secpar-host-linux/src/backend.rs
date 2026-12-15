@@ -367,9 +367,14 @@ impl Backend {
             }
             "revoke" => {
                 let id = args["id"].as_str().ok_or("Missing device")?;
+                // One of the owner's own devices: sign it out of the account too, or it pairs again.
+                let owned = self.store.lock().unwrap().account_device(id);
                 {
                     let agent = self.agent.lock().unwrap();
                     agent.as_ref().ok_or("Host is not running")?.revoke(id);
+                }
+                if let (Some((pairing, name)), Ok(account)) = (owned, &self.account) {
+                    if let Err(e) = account.remove_device(pairing, name).await { eprintln!("secpar: remove device: account: {e}"); }
                 }
                 Ok(Value::Null)
             }

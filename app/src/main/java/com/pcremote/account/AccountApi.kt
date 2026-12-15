@@ -99,6 +99,10 @@ class AccountRequest(val method: String, val url: String, val bearer: String?, v
 class AccountResponse(val status: Int, val body: ByteArray) {
     override fun toString() = "AccountResponse($status, redacted)"
 }
+/** A device name for an HTTP header: percent-encoded, since headers carry ASCII only. */
+internal fun deviceHeader(name: String): String =
+    java.net.URLEncoder.encode(name.filterNot { it.isISOControl() }.take(60), "UTF-8").replace("+", "%20")
+
 fun interface AccountTransport { fun execute(request: AccountRequest): AccountResponse }
 
 class OkHttpAccountTransport : AccountTransport {
@@ -108,7 +112,10 @@ class OkHttpAccountTransport : AccountTransport {
     override fun execute(request: AccountRequest): AccountResponse {
         if (!transportAllows(request.url)) throw AccountException(AccountError.INVALID_ARGUMENT)
         val req = Request.Builder().url(request.url).header("Accept", "application/json")
-            .apply { request.bearer?.let { header("Authorization", "Bearer $it") } }
+            .apply { request.bearer?.let { header("Authorization", "Bearer $it")
+                // Names this phone in the account's Linked devices, kept current on every call.
+                header("X-Secpar-Device", deviceHeader("Secpar Android (${android.os.Build.MODEL})"))
+                header("X-Secpar-Platform", "android") } }
             .method(request.method, requestBody(request.method, request.body)).build()
         return client.newCall(req).execute().use { response ->
             val body = response.body ?: throw AccountException(AccountError.INVALID_RESPONSE)

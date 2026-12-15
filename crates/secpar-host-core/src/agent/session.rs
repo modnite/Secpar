@@ -132,10 +132,11 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>) {
             }
             id
         }
-        Some(ClientMsg::Hello { token, .. }) => {
+        Some(ClientMsg::Hello { token, device, .. }) => {
             let auth = ctx.store.lock().unwrap().auth(&token);
             match auth {
                 Ok(id) => {
+                    ctx.store.lock().unwrap().adopt_name(&id, &device);
                     let pc = ctx.handlers.pc_info().await;
                     if !send(
                         &mut ws,
