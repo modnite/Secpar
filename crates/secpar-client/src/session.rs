@@ -483,6 +483,11 @@ async fn ctl(socket: &mut control::Socket, down: bool, value: Value) -> Result<(
     control::send(socket, value).await
 }
 
+/// A Wi-Fi line for connect.log.
+fn wlan_note(line: &str) {
+    crate::connlog::note("wlan", "client", line.trim_start_matches("wlan: "), 0);
+}
+
 /// [`run`], keeping the command channel so a reconnect can carry on with it.
 pub async fn run_with(
     mut conn: Connected,
@@ -492,7 +497,8 @@ pub async fn run_with(
 ) -> Result<(), String> {
     let mut events=UiEvents::new(events);
     // Windows: keeps the Wi-Fi card on its channel for the whole session (no-op elsewhere).
-    let _wlan = secpar_network::wlan::hold(None);
+    // Its lines go in connect.log, so Send logs show when the card reset (sleep, a new network).
+    let _wlan = secpar_network::wlan::hold(Some(wlan_note));
     events.emit(Event::Paired(conn.computer.clone()))?;
     if !conn.caps.is_empty(){events.emit(Event::Caps(conn.caps.clone()))?;events.emit(Event::PadSupport(conn.caps.iter().any(|c|c=="pad")))?;}
     events.emit(Event::Status("Finding a stream route".into()))?;
