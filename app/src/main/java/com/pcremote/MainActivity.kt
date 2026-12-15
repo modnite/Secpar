@@ -15,6 +15,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.*
+import com.pcremote.account.LinkedDevicesGroup
 import com.pcremote.account.SecurityGroup
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.lifecycleScope
@@ -374,7 +375,7 @@ class MainActivity : ComponentActivity() {
                                 updates = { startActivity(Intent(this@MainActivity, com.pcremote.update.UpdatesActivity::class.java)) },
                                 // Keyed to the user, so a new sign-in asks the service afresh.
                                 security = if (!signedIn) null else ({ key(accountState.user?.id) { SecurityGroup(securityActions) } }),
-                                linked = if (!signedIn) null else ({ key(accountState.user?.id) { com.pcremote.account.LinkedDevicesGroup(securityActions) } })) })
+                                linked = if (!signedIn) null else ({ key(accountState.user?.id) { LinkedDevicesGroup(securityActions) } })) })
                         PairingOverlay(pairState,
                             onRetry = pairing::reset,
                             onDismiss = pairing::reset)
