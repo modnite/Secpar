@@ -20,6 +20,7 @@ use std::time::Instant;
 mod client_settings;
 mod video;
 mod picture;
+mod present;
 mod previews;
 mod gpu;
 mod audio;
@@ -205,20 +206,8 @@ pub fn run() -> eframe::Result {
             .with_icon(Arc::new(icon)),
         ..Default::default()
     };
-    // macOS composites every window, so a stream frame never tears, but OpenGL's blocking vsync
-    // swap made a frame that arrived just after a refresh wait a whole one and dropped the next:
-    // an Apple Silicon Mac drew 43-47 of 53-59 decoded fps (owner, 2026-12-11, "stutter whatever the decoder").
-    // Presenting as soon as a frame is decoded lets the compositor show the newest one each refresh.
-    // The same on a Wayland desktop: the compositor syncs every window, so presenting at once cannot
-    // tear. X11 (perhaps without a compositor) keeps vsync.
-    #[cfg(target_os = "macos")]
-    {
-        options.vsync = false;
-    }
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty()) {
-        options.vsync = false;
-    }
+    // Stream pictures go to the screen as soon as they are decoded (present.rs).
+    present::low_latency(&mut options);
     #[cfg(all(windows, feature = "windows-software-ui"))]
     let viewport = options.viewport.clone();
     let run_eframe = move || {
@@ -1445,7 +1434,7 @@ impl App {
             if output.more { ctx.request_repaint(); }
             // Decoded against drawn: frames lost between them were decoded but never reached the window.
             let (start, decoded_at, drawn, _, _) = self.frame_rates;
-            if output.image.is_some() { self.frame_rates.2 = drawn + 1; self.video_log.2 += 1; }
+            if output.image.is_some() { self.frame_rates.2 = drawn + 1; self.video_log.2 += 1; present::picture_drawn(); }
             let (logged, logged_decoded, logged_drawn) = self.video_log;
             if logged.elapsed() >= Duration::from_secs(10) {
                 let secs = logged.elapsed().as_secs_f32();
@@ -1669,6 +1658,7 @@ impl eframe::App for App {
     }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.update_inner(ctx);
+        present::pace();
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.exit_inner();
