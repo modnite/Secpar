@@ -84,22 +84,31 @@ const BAR_FILL: Color32 = Color32::from_rgba_premultiplied(6, 8, 11, 175);
 /// to the Files glyph. Given `avail` points it keeps the dropdowns' values, then the ping bars.
 /// Every width is a fixed slot, so a changing value never resizes the bar.
 #[derive(Debug, PartialEq)]
-pub(crate) struct BarLayout { pub bars: bool, pub values: bool }
+pub(crate) struct BarLayout { pub bars: bool, pub values: bool, pub tight: bool }
 impl BarLayout {
     pub(crate) fn fit(avail: f32, logo: bool, ping: bool, controls: bool, ms_w: f32, disconnect_w: f32, slots: &[f32], glyphs: usize) -> Self {
-        let mut room = avail - 12.;
-        if logo { room -= GLYPH + GAP; }
-        if ping { room -= ms_w + GAP; }
-        if controls {
-            room -= slots.len() as f32 * (DROP_COMPACT + GAP) + 1. + GAP + glyphs as f32 * (GLYPH + GAP) + disconnect_w + 28.;
-        }
+        let room = |gap: f32, disconnect: f32| {
+            let mut room = avail - 12.;
+            if logo { room -= GLYPH + gap; }
+            if ping { room -= ms_w + gap; }
+            if controls {
+                room -= slots.len() as f32 * (DROP_COMPACT + gap) + 1. + gap + glyphs as f32 * (GLYPH + gap) + disconnect;
+            }
+            room
+        };
+        let mut room = room(GAP, disconnect_w + 28.);
         let extra: f32 = slots.iter().map(|s| s + 6.).sum();
         let values = controls && room >= extra;
         if values { room -= extra; }
         let bars = ping && room >= BARS_W + GAP;
-        Self { bars, values }
+        // Still too wide (a 640-point window): closer controls and Disconnect as a glyph, so
+        // Disconnect and Fullscreen are never cut off the end of the bar.
+        Self { bars, values, tight: room < 0. }
     }
+    /// Space between the bar's controls.
+    pub(crate) fn gap(&self) -> f32 { if self.tight { TIGHT_GAP } else { GAP } }
 }
+const TIGHT_GAP: f32 = 2.;
 
 /// The decoder choice as the bar shows it: short, as the list says it in full.
 fn decoder_short(p: video::Preference) -> &'static str {
@@ -167,7 +176,6 @@ impl App {
                     egui::Frame::new().fill(BAR_FILL).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57)))
                         .corner_radius(22).inner_margin(egui::Margin::symmetric(6,6)).show(ui,|ui|{
                         ui.horizontal(|ui|{
-                            ui.spacing_mut().item_spacing.x=GAP;
                             let value_font=FontId::proportional(13.);
                             let slots:Vec<f32>=drops.iter().map(|d|ui.painter().layout_no_wrap(d.4.into(),value_font.clone(),TEXT).size().x).collect();
                             let ms_slot=ui.painter().layout_no_wrap("888 ms".into(),design::display(15.),design::ACCENT).size().x;
@@ -175,6 +183,7 @@ impl App {
                                 ms_slot,
                                 ui.painter().layout_no_wrap("Disconnect".into(),design::display(13.),RED).size().x,
                                 &slots,glyphs);
+                            ui.spacing_mut().item_spacing.x=layout.gap();
                             if !self.menu_button_hidden {
                                 // The logo the bar grew from: it folds the bar back into the button.
                                 let (logo,hit)=ui.allocate_exact_size(Vec2::new(GLYPH,GLYPH),Sense::click());
@@ -265,12 +274,14 @@ impl App {
                                 if glyph(ui,Icon::Palette,if self.client.full_colour {"Full colour (4:4:4) on"} else {"Full colour (4:4:4) off"},true,self.client.full_colour).0 {colour_click=true;}
                                 if glyph(ui,Icon::FileUp,if sending {"Sending logs…"} else {"Send logs to the Secpar developer"},!sending,false).0 {clicks.1=true;}
                                 if glyph(ui,if self.fs.on {Icon::Windowed} else {Icon::Window},&format!("{} ({})",if self.fs.on {"Window"} else {"Fullscreen"},self.client.escape.chord(keys::Escape::Fullscreen)),true,false).0 {clicks.2=true;}
-                                // Disconnect: a quiet red pill, red text on a dark red fill.
+                                // Disconnect: a quiet red pill, red text on a dark red fill; only its glyph when tight.
                                 let text=ui.painter().layout_no_wrap("Disconnect".into(),design::display(13.),RED);
-                                let (rect,hit)=ui.allocate_exact_size(Vec2::new(text.size().x+28.,GLYPH),Sense::click());
-                                let hit=hit.on_hover_text(self.client.escape.chord(keys::Escape::Disconnect));
+                                let (rect,hit)=ui.allocate_exact_size(Vec2::new(if layout.tight {GLYPH} else {text.size().x+28.},GLYPH),Sense::click());
+                                let chord=self.client.escape.chord(keys::Escape::Disconnect);
+                                let hit=hit.on_hover_text(if layout.tight {format!("Disconnect ({chord})")} else {chord.to_string()});
                                 ui.painter().rect_filled(rect,16.,if hit.hovered() {Color32::from_rgb(92,32,36)} else {Color32::from_rgb(64,24,28)});
-                                ui.painter().galley(rect.center()-text.size()/2.,text,RED);
+                                if layout.tight {icon(ui,Icon::Exit,Rect::from_center_size(rect.center(),egui::vec2(16.,16.)),RED);}
+                                else {ui.painter().galley(rect.center()-text.size()/2.,text,RED);}
                                 if hit.clicked() {clicks.3=true;}
                             }
                         });
@@ -521,13 +532,20 @@ mod tests {
         let wide = BarLayout::fit(1400., true, true, true, 40., 70., &slots, 7);
         assert!(wide.bars && wide.values);
         // Narrower: the bars go first, then the values.
-        let mid = BarLayout::fit(need(&BarLayout { bars: false, values: true }), true, true, true, 40., 70., &slots, 7);
+        let mid = BarLayout::fit(need(&BarLayout { bars: false, values: true, tight: false }), true, true, true, 40., 70., &slots, 7);
         assert!(!mid.bars && mid.values);
         for avail in [1000., 900., 800., 700.] {
             let l = BarLayout::fit(avail, true, true, true, 40., 70., &slots, 7);
             assert!(need(&l) <= avail + 0.5 || (!l.values && !l.bars), "{avail}: {l:?}");
         }
         assert!(!BarLayout::fit(650., true, true, true, 40., 70., &slots, 7).values);
+        // 640-point window (616 inside the margins): tight, and then it fits with 8 glyphs.
+        let tight = BarLayout::fit(616., true, true, true, 48., 70., &slots, 8);
+        assert!(tight.tight && !tight.values && !tight.bars);
+        let g = tight.gap();
+        let used = 12. + GLYPH + g + 48. + g + slots.len() as f32 * (DROP_COMPACT + g) + 1. + g + 8. * (GLYPH + g) + GLYPH;
+        assert!(used <= 616., "{used}");
+        assert!(!BarLayout::fit(1000., true, true, true, 48., 70., &slots, 8).tight);
     }
     #[test]
     fn menu_strings() {
