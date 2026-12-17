@@ -1,5 +1,5 @@
 //! One new picture per display refresh where the window presents without waiting for vsync
-//! (macOS and Wayland, see `run` in lib.rs).
+//! (macOS, Wayland and Windows on Direct3D 12, see present.rs).
 //!
 //! Presenting a picture the moment it is decoded is right for one picture, but network jitter
 //! delivers pairs: two pictures a few milliseconds apart. Both were drawn inside the same refresh,
@@ -32,7 +32,7 @@ pub enum Release {
 }
 
 impl Pacer {
-    /// None where the swap already waits for vsync (Windows, X11): nothing to pace.
+    /// None where the swap already waits for vsync (X11, Windows on OpenGL): nothing to pace.
     pub fn new(ctx: &Context) -> Option<Self> {
         if !needed() { return None; }
         let _ = ctx;
@@ -103,7 +103,10 @@ fn needed() -> bool {
     { true }
     #[cfg(target_os = "linux")]
     { std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty()) }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    // Direct3D 12 presents in mailbox mode (present.rs); the OpenGL fallback keeps its vsync swap.
+    #[cfg(windows)]
+    { crate::gpu::direct3d() }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     { false }
 }
 
