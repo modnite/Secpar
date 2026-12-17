@@ -56,7 +56,12 @@ const second = () => new Promise((done) => setTimeout(done, 1000));
  * Secpar already runs. The relay only carries the tunnel's encrypted packets. */
 async function relay(env: Environment, api: Helpers): Promise<Response> {
   if (!env.RELAY) api.fail(503, "relay_not_configured");
-  const answer = await env.RELAY.credentials();
+  // The relay service retries the TURN service and falls back to recent credentials itself; this
+  // only keeps a lost or hung call here from becoming a 500 after the client gave up.
+  const answer = await Promise.race([
+    env.RELAY.credentials().catch(() => "!502"),
+    new Promise<string>((done) => setTimeout(() => done("!504"), 15_000)),
+  ]);
   if (answer === "!503") api.fail(503, "relay_not_configured");
   if (answer.startsWith("!")) api.fail(502, "relay_unavailable");
   type Ice = { urls?: string | string[]; username?: string; credential?: string };

@@ -2,6 +2,7 @@
 // its phones, and hands out TURN credentials. Protocol: docs/remote-protocol.md.
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { b64urlDecode, freshTs, hostSig, phoneSig, sameHex } from "./auth";
+import { turnCredentials } from "./turn";
 import { firstFrameOk, isWelcome, MAX_GUESTS, MAX_PENDING_GUESTS, PENDING_SECONDS } from "./guest";
 
 export interface Env {
@@ -11,19 +12,6 @@ export interface Env {
 }
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
-
-/** Relay credentials from the TURN key this service holds, or why not. */
-async function turnCredentials(env: Env): Promise<Response> {
-  const { TURN_KEY_ID: id, TURN_KEY_TOKEN: token } = env;
-  if (!id || !token) return new Response("relay not configured", { status: 503 });
-  const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${id}/credentials/generate-ice-servers`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ ttl: 6 * 3600 }),
-  });
-  if (!r.ok) return new Response("relay error", { status: 502 });
-  return new Response(await r.text(), { headers: { "Content-Type": "application/json" } });
-}
 
 /** For the account service only, through a service binding: it has already
  * checked who is asking. Not reachable from the internet. */

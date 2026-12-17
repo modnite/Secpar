@@ -1760,12 +1760,31 @@ impl Api {
         let relay = value["host"]["relay"].as_str().ok_or_else(bad)?;
         // The relay and computer id are checked here, so a bad answer never reaches the session.
         secpar_client::control::guest_url(relay, pc).map_err(|note| (StatusCode::BAD_GATEWAY, note))?;
-        // Without a relay a friend behind a strict NAT gets no video; joining still works without one.
-        let turn = self.call(Method::POST, "/v1/devices/relay", None).await.ok().and_then(|v| {
-            let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
-            Some(secpar_client::session::GuestTurn { server: text("server")?, user: text("username")?, pass: text("credential")? })
-        });
+        // Without a relay a friend behind a strict NAT gets no video at all, so a failed call here is
+        // tried again and logged rather than quietly joining without one.
+        let turn = self.guest_turn().await;
         Ok(Grant { relay: relay.into(), pc: pc.into(), grant: grant.into(), name: computer.name.clone(), owner_handle: computer.owner_handle.clone(), permissions, turn })
+    }
+    /// Relay (TURN) credentials for joining a friend's computer: three tries, each failure logged.
+    async fn guest_turn(&self) -> Option<secpar_client::session::GuestTurn> {
+        let started = Instant::now();
+        for attempt in 1..=3u64 {
+            match self.call(Method::POST, "/v1/devices/relay", None).await {
+                Ok(v) => {
+                    let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
+                    let turn = (|| Some(secpar_client::session::GuestTurn { server: text("server")?, user: text("username")?, pass: text("credential")? }))();
+                    if turn.is_some() {
+                        connlog::note("account", "guest_turn", &format!("relay credentials on try {attempt}"), ms(started));
+                        return turn;
+                    }
+                    connlog::note("account", "guest_turn", &format!("try {attempt}: answer not understood"), ms(started));
+                }
+                Err((status, note)) => connlog::note("account", "guest_turn", &format!("try {attempt}: {status} {note}"), ms(started)),
+            }
+            if attempt < 3 { tokio::time::sleep(Duration::from_millis(700 * attempt)).await; }
+        }
+        connlog::note("account", "guest_turn", "no relay credentials, joining without the relay", ms(started));
+        None
     }
     async fn live(&self) -> Result<(Vec<Friend>, Vec<Incoming>), (StatusCode, String)> {
         let friends = serde_json::from_value(self.call(Method::GET, "/v1/friends", None).await?)
