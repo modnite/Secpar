@@ -601,7 +601,8 @@ impl Video {
         // Since when the bitrate has been too low for full colour (see below).
         let mut thin_since: Option<Instant> = None;
         let mut interval = stream_interval(self.fps, self.cap.refresh_rate());
-        let mut work_budget = interval.min(Duration::from_millis(10));
+        let mut budget = Budget::new(interval);
+        let mut work_budget = budget.current;
         let mut pending = false;
         // One send per frame interval, sampled from the newest captured image. Sending on DXGI
         // delivery made arrival spacing follow capture jitter, which a client on a fixed refresh
@@ -692,7 +693,8 @@ impl Video {
                         crate::log::line(&format!("stream: switched to {}", v.shown.id));
                         self = v;
                         interval = stream_interval(self.fps, self.cap.refresh_rate());
-                        work_budget = interval.min(Duration::from_millis(10));
+                        budget = Budget::new(interval);
+                        work_budget = budget.current;
                         source_clock = false;
                         prepared.clear();
                         prepared_packets = None;
@@ -866,9 +868,15 @@ impl Video {
             if std::mem::take(&mut self.cap.reinit) {
                 conv = None;
                 interval = stream_interval(self.fps, self.cap.refresh_rate());
-                work_budget = interval.min(Duration::from_millis(10));
+                budget = Budget::new(interval);
+                work_budget = budget.current;
                 source_clock = false;
                 key_all = true;
+            }
+            if let Some(b) = budget.review(Instant::now()) {
+                crate::log::line(&format!("stream: pictures now leave {:.1} ms after capture (convert and encode take up to {:.1} ms)", b.as_secs_f64() * 1000., budget.worst.as_secs_f64() * 1000.));
+                work_budget = b;
+                source_clock = false; // the send slots move to the new distance from capture
             }
             let watched = members.iter().any(|m| m.sh.peer().is_some());
             // Sample the source slot, not an old capture encoded early and held
@@ -886,6 +894,7 @@ impl Video {
                         conv = self.converter(size);
                     }
                     let timing = secpar_stream::timing::begin();
+                    let work = Instant::now();
                     if let Some(nv12) = conv.as_mut().and_then(|c| {let t0=Instant::now();let r=c.convert_frame(src).ok();st.convert.add(t0.elapsed());r}) {
                         secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Convert, timing);
                         let timing = secpar_stream::timing::begin();
@@ -898,6 +907,7 @@ impl Video {
                         let t0 = Instant::now();
                         let encoded = self.enc.encode(&nv12, cap_us, force);
                         { let took = t0.elapsed(); st.encode.add(took); st.late += (took > interval) as u32; st.slow(took, interval, self.enc.stages(), false, last_new); cost.1 += took; cost.2 += 1; }
+                        budget.add(work.elapsed());
                         cost.3 += 1;
                         match encoded {
                             Ok(outs) => {
@@ -1273,6 +1283,66 @@ impl Pace {
             crate::log::line(&format!("stream: slowest encode {:.1} ms ({}, {}){parts}", took.as_secs_f64() * 1000., if repeat { "repeat" } else { "new picture" }, still));
         }
         *self = Pace::new();
+    }
+}
+
+/// How long before its send deadline a picture is taken: time to convert and encode it, then
+/// the 3 ms its packets are spread over (video_packet_schedule). It was a fixed 10 ms, so a
+/// picture an NVENC encodes in 3-4 ms sat ready for 3 ms or more of every frame, which a viewer
+/// a long way off felt on top of the network. It now follows the slowest recent encodes (the
+/// 98th percentile over two seconds), never under 5 ms and never over the old 10 ms.
+struct Budget {
+    cap: Duration,
+    current: Duration,
+    recent: std::collections::VecDeque<Duration>,
+    reviewed: Instant,
+    /// What the last review saw as the slowest work.
+    worst: Duration,
+}
+
+impl Budget {
+    const FLOOR: Duration = Duration::from_millis(5);
+    /// Packets spread over 3 ms, plus room for a slower frame than any recent one.
+    const SEND_AND_MARGIN: Duration = Duration::from_micros(4_500);
+    const WINDOW: usize = 120;
+    const EVERY: Duration = Duration::from_secs(2);
+
+    fn new(interval: Duration) -> Budget {
+        let cap = interval.min(Duration::from_millis(10));
+        Budget { cap, current: cap, recent: Default::default(), reviewed: Instant::now(), worst: Duration::ZERO }
+    }
+
+    /// Converting and encoding one new picture took `d`.
+    fn add(&mut self, d: Duration) {
+        if self.recent.len() == Self::WINDOW {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(d);
+    }
+
+    /// A new budget, when the recent work calls for one at least 1 ms away. A slower stretch
+    /// raises it at the next review; a faster one lowers it only after a full window.
+    fn review(&mut self, now: Instant) -> Option<Duration> {
+        if now.duration_since(self.reviewed) < Self::EVERY || self.recent.len() < Self::WINDOW / 2 {
+            return None;
+        }
+        self.reviewed = now;
+        let mut sorted: Vec<Duration> = self.recent.iter().copied().collect();
+        sorted.sort_unstable();
+        self.worst = sorted[(sorted.len() - 1) * 98 / 100];
+        let want = (self.worst + Self::SEND_AND_MARGIN).clamp(Self::FLOOR.min(self.cap), self.cap);
+        // Whole half milliseconds, so the slots don't move on noise.
+        let want = Duration::from_micros(want.as_micros().div_ceil(500) as u64 * 500).min(self.cap);
+        let lower = want < self.current;
+        if lower && self.recent.len() < Self::WINDOW {
+            return None;
+        }
+        let apart = if lower { self.current - want } else { want - self.current };
+        if apart < Duration::from_millis(1) {
+            return None;
+        }
+        self.current = want;
+        Some(want)
     }
 }
 

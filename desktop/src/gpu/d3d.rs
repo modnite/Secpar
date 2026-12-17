@@ -338,6 +338,10 @@ pub fn choose(options: &mut eframe::NativeOptions) {
     options.renderer = eframe::Renderer::Wgpu;
     // One frame in flight, not two: a stream frame reaches the screen a refresh sooner.
     options.wgpu_options.desired_maximum_frame_latency = Some(1);
+    // Mailbox, not FIFO: a decoded picture is handed over at once and the compositor shows the
+    // newest at each refresh, rather than waiting for a refresh first (present.rs). Direct3D 12
+    // always offers it, and it never tears.
+    options.wgpu_options.present_mode = wgpu::PresentMode::Mailbox;
     let setup = egui_wgpu::WgpuSetupCreateNew::default();
     let default_device = setup.device_descriptor.clone();
     options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
