@@ -110,6 +110,9 @@ fun HomeScreen(
 ) {
     val c = LocalMidnight.current
     var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
+    // Friends only means something with an account, as on the desktop: signed out, no Friends tab.
+    val tabs = if (account.user != null) HomeTab.entries else HomeTab.entries - HomeTab.FRIENDS
+    if (tab !in tabs) tab = HomeTab.COMPUTERS
     // DeX, desktop windowing or a tablet on a monitor: the desktop app's layout, tabs in the header.
     val wide = com.pcremote.ui.components.rememberWideWindow()
     Column(Modifier.fillMaxSize().background(c.bg).safeDrawingPadding()
@@ -121,10 +124,10 @@ fun HomeScreen(
                 androidx.compose.ui.input.key.Key.Two -> HomeTab.FRIENDS
                 androidx.compose.ui.input.key.Key.Three -> HomeTab.SETTINGS
                 else -> null
-            } ?: return@onPreviewKeyEvent false
+            }?.takeIf { it in tabs } ?: return@onPreviewKeyEvent false
             tab = to; true
         }) {
-        Header(updateAvailable, a.updates, account, acts, tabs = if (wide) ({ HeaderTabs(tab) { tab = it } }) else null)
+        Header(updateAvailable, a.updates, account, acts, tabs = if (wide) ({ HeaderTabs(tab, tabs) { tab = it } }) else null)
         BrandLine()
         if (tab != HomeTab.SETTINGS) account.error?.let { ErrorBar(it, acts.dismissError) }
         notice?.let { NoticeBar(it, dismissNotice) }
@@ -150,7 +153,7 @@ fun HomeScreen(
                 }
             }
         }
-        if (!wide) TabBar(tab) { tab = it }
+        if (!wide) TabBar(tab, tabs) { tab = it }
     }
 }
 
@@ -159,10 +162,10 @@ val LocalWide = compositionLocalOf { false }
 
 /** The desktop's header tabs: glyph and label in a pill, the chosen one filled mint. */
 @Composable
-private fun HeaderTabs(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
+private fun HeaderTabs(selected: HomeTab, tabs: List<HomeTab>, onSelect: (HomeTab) -> Unit) {
     val c = LocalMidnight.current
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-        HomeTab.entries.forEach { t ->
+        tabs.forEach { t ->
             val on = t == selected
             Row(Modifier.height(38.dp).focusRing(MidnightShapes.pill).clip(MidnightShapes.pill)
                 .background(if (on) c.accent else Color.Transparent)
@@ -211,12 +214,12 @@ private fun Header(updateAvailable: Boolean, onUpdates: () -> Unit, account: Acc
 
 /** The three sections along the bottom, in thumb reach: glyph over label, the chosen one in the accent. */
 @Composable
-private fun TabBar(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
+private fun TabBar(selected: HomeTab, tabs: List<HomeTab>, onSelect: (HomeTab) -> Unit) {
     val c = LocalMidnight.current
     Column(Modifier.fillMaxWidth()) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
         Row(Modifier.fillMaxWidth().height(68.dp).background(c.bg)) {
-            HomeTab.entries.forEach { t ->
+            tabs.forEach { t ->
                 val on = t == selected
                 val tint = if (on) c.accent else c.textDim
                 Column(Modifier.weight(1f).fillMaxHeight().focusRing().hoverSurface()

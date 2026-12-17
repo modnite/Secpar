@@ -51,7 +51,7 @@ fun LogViewer(saved: Diagnostics.Saved, onClose: () -> Unit) {
             }
             if (saved.parts.size > 1) {
                 Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     saved.parts.forEach { (label, line) ->
                         GhostButton(label, { scope.launch { list.scrollToItem(line) } }, compact = true)
                     }
