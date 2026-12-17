@@ -960,6 +960,7 @@ impl Video {
                         for l in lanes.iter_mut().filter(|l| l.pending && l.prepared.is_empty()) {
                             let timing = secpar_stream::timing::begin();
                             let force = l.take_key(self.fps);
+                            st.keys += force as u32;
                             if force && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_encode repeat=false");}
                             let t0 = Instant::now();
                             let encoded = l.enc.encode(&tex, cap_us, force);
@@ -1037,6 +1038,7 @@ impl Video {
                     // A sweep needs a run of frames: repeats keep coming at the full rate while one
                     // runs, so a loss on a still screen heals without a key frame (each was a visible flash).
                     let force = l.take_key(self.fps);
+                            st.keys += force as u32;
                     if force && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_encode repeat=true");}
                     let stamp = if l.pending { cap_us } else { now_us() };
                     let t0 = Instant::now();
@@ -1403,6 +1405,8 @@ struct Pace {
     encode: Spread,
     /// Encoders running (one per lane).
     lanes: usize,
+    /// Key frames forced (a viewer started, asked for one, or lost a frame a sweep can't heal).
+    keys: u32,
 }
 
 #[derive(Default)]
@@ -1432,7 +1436,7 @@ impl Pace {
         }
     }
     fn new() -> Self {
-        Pace { since: Instant::now(), captured: 0, sent: 0, repeats: 0, late: 0, slowest: None, convert: Spread::default(), encode: Spread::default(), lanes: 1 }
+        Pace { since: Instant::now(), captured: 0, sent: 0, repeats: 0, late: 0, slowest: None, convert: Spread::default(), encode: Spread::default(), lanes: 1, keys: 0 }
     }
     fn maybe_log(&mut self) {
         let secs = self.since.elapsed().as_secs_f64();
@@ -1440,8 +1444,8 @@ impl Pace {
             return;
         }
         crate::log::line(&format!(
-            "stream: per second {:.0} captured, {:.0} sent ({:.0} repeats); convert {}; encode {} ({} too slow for their slot){}",
-            self.captured as f64 / secs, self.sent as f64 / secs, self.repeats as f64 / secs, self.convert.text(), self.encode.text(), self.late,
+            "stream: per second {:.0} captured, {:.0} sent ({:.0} repeats); convert {}; encode {} ({} too slow for their slot); {} key frames{}",
+            self.captured as f64 / secs, self.sent as f64 / secs, self.repeats as f64 / secs, self.convert.text(), self.encode.text(), self.late, self.keys,
             if self.lanes > 1 { format!("; {} encoders", self.lanes) } else { String::new() }
         ));
         if let Some((took, stages, repeat, still)) = self.slowest {
