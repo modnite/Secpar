@@ -1887,7 +1887,8 @@ impl App {
                             let chosen = pages.iter().position(|(page, _, _)| *page == self.page
                                 || *page == Page::Settings && matches!(self.page, Page::Hosting | Page::ClientSettings)).unwrap_or(0);
                             let items: Vec<(icons::Icon, &str)> = pages.iter().map(|(_, icon, label)| (*icon, *label)).collect();
-                            if let Some(picked) = design::tabs(ui, &items, chosen) {
+                            let reserve = if self.account.user.is_some() { 220. } else { 180. };
+                            if let Some(picked) = design::tabs(ui, &items, chosen, reserve) {
                                 self.page = pages[picked].0;
                             }
                         }

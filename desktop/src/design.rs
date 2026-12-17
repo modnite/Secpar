@@ -186,14 +186,29 @@ pub fn badge(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
 }
 
 /// The main sections as pills with their glyphs; the chosen one filled mint. Returns the index clicked.
-pub fn tabs(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], chosen: usize) -> Option<usize> {
+/// `reserve`: room the header keeps at its right (hosting badge, updates, account). When the
+/// labels don't fit beside it (a 640 px window hid Settings under the badge), the tabs not chosen
+/// show their glyph only, named on hover.
+pub fn tabs(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], chosen: usize, reserve: f32) -> Option<usize> {
     let font = egui::FontId::proportional(13.);
     let mut picked = None;
     ui.spacing_mut().item_spacing.x = 2.;
+    let full: f32 = items.iter().map(|(_, l)| ui.fonts_mut(|f| f.layout_no_wrap((*l).into(), bold(13.), TEXT)).size().x + 52.).sum();
+    let narrow = full > ui.available_width() - reserve;
     for (index, (icon, label)) in items.iter().enumerate() {
         let on = index == chosen;
         let galley = ui.fonts_mut(|f| f.layout_no_wrap((*label).into(), font.clone(), TEXT));
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 50., 32.), egui::Sense::click());
+        let glyph_only = narrow && !on;
+        let (rect, mut response) = ui.allocate_exact_size(egui::vec2(if glyph_only { 40. } else { galley.size().x + 50. }, 32.), egui::Sense::click());
+        if glyph_only {
+            response = response.on_hover_text(*label);
+            let colour = if response.hovered() { TEXT } else { MUTED };
+            if response.hovered() { ui.painter().rect_filled(rect, 16, SURFACE); }
+            crate::icons::paint(ui, *icon, egui::Rect::from_center_size(rect.center(), egui::vec2(15., 15.)), colour);
+            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
+            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { picked = Some(index); }
+            continue;
+        }
         let colour = if on { ON_ACCENT } else if response.hovered() { TEXT } else { MUTED };
         if on { ui.painter().rect_filled(rect, 16, ACCENT); }
         else if response.hovered() { ui.painter().rect_filled(rect, 16, SURFACE); }
