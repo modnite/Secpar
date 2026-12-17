@@ -96,6 +96,14 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
         }
     }
 
+    // Leaving the stream ends the session: with "Send logs after each session" on, the log goes.
+    DisposableEffect(Unit) {
+        val began = System.currentTimeMillis()
+        onDispose {
+            val minutes = (System.currentTimeMillis() - began) / 60_000
+            com.pcremote.account.Diagnostics.afterSession(ctx, "This device's stream from a host ended after about $minutes min.")
+        }
+    }
     Immersive()
     KeepScreenOn()
     com.pcremote.modes.LowLatencyWifi()

@@ -45,6 +45,11 @@ class SettingsModel(private val kv: KeyValue) {
         get() = bool("pcremote_full_colour", false)
         set(v) = kv.put("pcremote_full_colour", v.toString())
 
+    /** General: send the logs to the developer by themselves after each stream. Opt-in, off by default. */
+    var sendSessionLogs: Boolean
+        get() = bool(K_SESSION_LOGS, false)
+        set(v) = kv.put(K_SESSION_LOGS, v.toString())
+
     /** What controllers appear as on the host: one of [PadKinds.ALL]. */
     var padKind: String
         get() = kv.get(K_PAD_KIND)?.takeIf { k -> PadKinds.ALL.any { it.first == k } } ?: "x360"
@@ -124,6 +129,7 @@ class SettingsModel(private val kv: KeyValue) {
         const val K_POINTER = "pcremote_pointer_speed"
         const val K_DEVICE_CURSORS = "pcremote_device_cursors"
         const val K_GYRO = "pcremote_gyro_sensitivity"
+        const val K_SESSION_LOGS = "pcremote_send_session_logs"
 
         fun get(ctx: Context) = SettingsModel(prefsKv(ctx))
     }

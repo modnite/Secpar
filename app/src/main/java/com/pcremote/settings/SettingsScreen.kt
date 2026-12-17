@@ -167,20 +167,36 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                     Group(R.string.pcr_set_about) {
                         SettingRow("Version") { Text(com.pcremote.BuildConfig.VERSION_NAME, color = c.accent, style = com.pcremote.ui.theme.displayStyle(15)) }
                         SettingRow("Updates") { GhostButton("Check for updates", updates, compact = true) }
-                        SettingRow("Logs") {
-                            val scope = rememberCoroutineScope()
-                            var sending by remember { mutableStateOf(false) }
-                            var note by remember { mutableStateOf<String?>(null) }
-                            Column(horizontalAlignment = Alignment.End) {
-                                GhostButton("Send logs", {
-                                    sending = true
-                                    scope.launch { note = com.pcremote.account.Diagnostics.send(ctx); sending = false }
-                                }, compact = true, enabled = !sending)
-                                note?.let { Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall) }
-                            }
-                        }
                         LinkRow(R.string.pcr_help) { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HELP_URL))) }
                         LinkRow(R.string.pcr_source) { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(REPO_URL))) }
+                    }
+                    GroupText("Logs") {
+                        // As on the desktop: send now, send after each session (opt-in), view a saved copy.
+                        val scope = rememberCoroutineScope()
+                        var busy by remember { mutableStateOf(false) }
+                        var note by remember { mutableStateOf<String?>(null) }
+                        var sessionLogs by remember { mutableStateOf(model.sendSessionLogs) }
+                        var viewing by remember { mutableStateOf<com.pcremote.account.Diagnostics.Saved?>(null) }
+                        SettingRow("Send logs to Secpar") {
+                            GhostButton("Send logs", {
+                                busy = true
+                                scope.launch { note = com.pcremote.account.Diagnostics.send(ctx); busy = false }
+                            }, compact = true, enabled = !busy)
+                        }
+                        SwitchRow("Send logs after each session", sessionLogs) { sessionLogs = it; model.sendSessionLogs = it }
+                        SettingRow("See this device's logs") {
+                            GhostButton("View logs", {
+                                busy = true
+                                scope.launch {
+                                    com.pcremote.account.Diagnostics.save(ctx)
+                                        .onSuccess { viewing = it; note = null }
+                                        .onFailure { note = "Could not save the log: ${it.message}" }
+                                    busy = false
+                                }
+                            }, compact = true, enabled = !busy)
+                        }
+                        note?.let { Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(end = 8.dp, bottom = 8.dp)) }
+                        viewing?.let { LogViewer(it) { viewing = null } }
                     }
                 }
             }

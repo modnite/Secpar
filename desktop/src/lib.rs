@@ -326,6 +326,9 @@ struct App {
     tray: Option<tray::Tray>,
     updates: updates::Panel,
     logs: logs::Panel,
+    /// When the last viewer leaves this computer, for Send logs after each session.
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+    host_session: logs::HostSession,
     client: client_settings::Settings,
     shortcut_key: Option<Key>,
     hosting: hosting::Panel,
@@ -508,6 +511,7 @@ impl App {
             TextureOptions::LINEAR,
         );
         let client=client_settings::Settings::load();
+        logs::set_after_session(client.send_session_logs);
         let client_files_dir=client.files_dir.clone();
         let options=client.options();
         let icon=image::load_from_memory(include_bytes!("../../assets/branding/secpar-icon.png")).expect("Secpar icon")
@@ -528,6 +532,7 @@ impl App {
             tray,
             updates: updates::Panel::new(ctx.clone()),
             logs: logs::Panel::default(),
+            host_session: logs::HostSession::default(),
             hosting: hosting::Panel::new(ctx.clone()),
             account: account::Panel::new(ctx.clone()),
             files: new_files(ctx.clone(), &client_files_dir),
@@ -718,6 +723,8 @@ impl App {
             eprintln!("review_wayland available={}",app.wayland.is_some());
             if std::env::var_os("SECPAR_REVIEW_START_FULLSCREEN").is_some(){app.remote_keyboard=true;app.set_fullscreen(ctx,true);}
         }
+        #[cfg(feature="ui-review")]
+        if std::env::var_os("SECPAR_REVIEW_LOGS").is_some() { app.logs.open_for_review(); }
         app
     }
     /// Reconnects to the computer this device remembers. Account computers pair themselves.
@@ -1378,6 +1385,7 @@ impl App {
                 Event::Ended(s) => {
                     // Why it ended, for Send logs: "Disconnected" is this side's own Disconnect.
                     secpar_client::connlog::note("stream","ended",&s,0);
+                    logs::after_session(format!("This computer's stream from a host ended: {s}"));
                     self.mic=None;self.mic_asked=false;self.cam=None;self.cam_asked=false;self.host_caps.clear();
                     self.guest_error=self.guest_session && s!="Disconnected";
                     self.guest_session=false;
@@ -1718,7 +1726,9 @@ impl App {
             tray.set_connected(self.command.is_some(), stop);
             // Who is connected to this computer, kept current while the window is hidden.
             self.hosting.tick(ctx);
-            tray.set_viewers(self.hosting.viewers(self.account.user.as_ref().map(|u| u.handle.as_str())));
+            let viewers = self.hosting.viewers(self.account.user.as_ref().map(|u| u.handle.as_str()));
+            self.host_session.watch(viewers.len());
+            tray.set_viewers(viewers);
             for id in tray.take_kicks() { self.hosting.disconnect(id); }
             if tray.take_disconnect() && self.command.is_some() {
                 self.capture(ctx, false);
@@ -2118,6 +2128,8 @@ impl App {
                         let mut section: usize = ctx.data(|d| d.get_temp(key)).unwrap_or(first).min(sections.len() - 1);
                         let wide = ui.available_width() >= 600.;
                         let mut body = |this: &mut Self, ui: &mut egui::Ui, section: usize| {
+                            // View logs fills the General page with its own scrolling text.
+                            if sections[section].1 == "General" && this.logs.viewing() { this.logs.viewer_ui(ui); return; }
                             design::to_window_edge(ui, |ui| design::scroll(ui, settings_scroll.clone(), |ui| {
                                 ui.set_width(ui.available_width());
                                 match sections[section].1 {
@@ -2130,7 +2142,7 @@ impl App {
                                         ui.add_space(8.);
                                         this.updates.about_ui(ui);
                                         ui.add_space(8.);
-                                        this.logs.ui(ui);
+                                        if this.logs.ui(ui, &mut this.client.send_session_logs) { this.client.save(); }
                                     }
                                 }
                             }));
