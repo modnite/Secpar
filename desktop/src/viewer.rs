@@ -123,6 +123,7 @@ impl eframe::App for View {
         }
         let output = self.decoder.output();
         if output.request_key { let _ = self.commands.try_send(Command::Keyframe); }
+        if let Some(wait) = output.again { ctx.request_repaint_after(wait); }
         if let Some(error) = output.error { self.status = error; }
         if let Some(mut p) = output.image {
             p.packed = self.full_colour && p.size[1] % 2 == 0;
