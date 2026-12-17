@@ -590,3 +590,30 @@ fn a_second_viewers_frame_waits_for_the_first_to_leave() {
     // The next refresh is far enough on to need no shift.
     assert_eq!(next_window(&mut busy, next_frame, 40), next_frame);
 }
+
+#[test]
+fn the_send_slot_follows_the_encoder_but_stays_between_5_and_10_ms() {
+    let ms = Duration::from_millis;
+    let t = Instant::now();
+    let mut b = Budget::new(stream_interval(60, None));
+    assert_eq!(b.current, ms(10), "starts where it always did");
+    for _ in 0..30 { b.add(Duration::from_micros(3_600)); }
+    assert_eq!(b.review(t + ms(2_100)), None, "not on a handful of frames");
+    for _ in 0..90 { b.add(Duration::from_micros(3_600)); }
+    // 3.6 ms of work + 4.5 ms for sending and margin, in whole half milliseconds.
+    assert_eq!(b.review(t + ms(4_200)), Some(Duration::from_micros(8_500)));
+    assert_eq!(b.review(t + ms(4_300)), None, "reviewed every 2 s");
+    // A very fast encoder still keeps the floor.
+    for _ in 0..120 { b.add(Duration::from_micros(200)); }
+    assert_eq!(b.review(t + ms(6_300)), Some(ms(5)));
+    // A slow stretch raises it again, never past 10 ms.
+    for _ in 0..120 { b.add(ms(14)); }
+    assert_eq!(b.review(t + ms(8_400)), Some(ms(10)));
+    // Noise under 1 ms leaves the slots where they are.
+    for _ in 0..120 { b.add(Duration::from_micros(5_200)); }
+    assert_eq!(b.review(t + ms(10_500)), None);
+    // A 30 fps stream: still capped at 10 ms; 240 fps: capped at the frame interval.
+    assert_eq!(Budget::new(stream_interval(30, None)).current, ms(10));
+    let fast = Budget::new(stream_interval(240, None));
+    assert!(fast.current < ms(5));
+}
