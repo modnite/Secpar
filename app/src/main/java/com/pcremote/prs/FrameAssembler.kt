@@ -115,6 +115,15 @@ class FrameAssembler(
 
     var dropped = 0; private set
     var delivered = 0; private set
+    /** Frames handed out over 20 ms after their first packet (waiting for resent packets): how many, total and longest wait (µs). */
+    private val waits = LongArray(3)
+
+    /** The waits since the last call: (frames, average µs, longest µs). The delay a far viewer feels on top of the network. */
+    fun takeWaits(): LongArray {
+        val out = longArrayOf(waits[0], if (waits[0] == 0L) 0 else waits[1] / waits[0], waits[2])
+        waits.fill(0)
+        return out
+    }
 
     /** How long a frame may wait for lost packets: two round trips and a margin. */
     private fun windowUs() = (2 * rttUs + 40_000).coerceIn(WINDOW_FLOOR_US, 300_000)
@@ -207,6 +216,8 @@ class FrameAssembler(
                 if (!refreshing) needKey = true else lostOnRefresh(first.id - 1, nowUs)
             }
             held.removeAt(0)
+            val waited = nowUs - first.firstUs
+            if (waited > HELD_LINE_US) { waits[0]++; waits[1] += waited; waits[2] = maxOf(waits[2], waited) }
             if (started && first.id - lastDone <= 0) continue // an older drop already moved past it
             lastDone = first.id; started = true
             if (needKey && !first.header.keyframe) { idr(nowUs); continue }
@@ -263,6 +274,8 @@ class FrameAssembler(
         const val WINDOW_FLOOR_US = 250_000L
         /** Waiting for a frame's shards before asking again: reordering on Wi-Fi. */
         const val NACK_WAIT_US = 3_000L
+        /** A frame's packets take about 3 ms to arrive: longer than this, it waited. */
+        const val HELD_LINE_US = 20_000L
         /** Asks per frame, spaced out by [askAgainUs] (about 3, 23, 63 and 143 ms on a LAN) so they
          *  don't all fall inside one Wi-Fi burst. */
         const val MAX_NACKS = 4

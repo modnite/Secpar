@@ -779,6 +779,10 @@ pub async fn run_with(
                     // Kept under the log's 90-character detail limit.
                     crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stats",&format!("{:.0} fps in, {:.1} Mbps, rtt {rtt} ms, lost {}, hidden {}, key asks {log_keys}, resends {log_resends}",log_frames as f32/secs,log_bytes as f32*8./secs/1_000_000.,dropped.saturating_sub(log_dropped),hidden.saturating_sub(log_hidden)),start.elapsed().as_millis() as u64);
                     (log_at,log_bytes,log_frames,log_dropped,log_keys,log_resends,log_hidden)=(Instant::now(),0,0,dropped,0,0,hidden);
+                    // How long frames waited for resends: the delay on top of the network a far viewer feels.
+                    if let Some((n,avg,max))=receiver.as_mut().map(|r|r.assembler.take_held()).filter(|h|h.0>0) {
+                        crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"held",&format!("{n} frames waited for resent packets, {} ms avg, {} ms longest",avg.as_millis(),max.as_millis()),start.elapsed().as_millis() as u64);
+                    }
                 }
                 if start.elapsed()>Duration::from_secs(20) && last_packet.elapsed()>Duration::from_secs(15){
                     return Err(if received_authenticated{"Stream packets stopped arriving for 15 seconds"}else{"Host control connected, but no authenticated stream packets arrived"}.into());
