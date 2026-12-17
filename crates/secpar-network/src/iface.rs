@@ -1,0 +1,125 @@
+//! One line about the network link a stream uses, for the logs: which kind of link (Wi-Fi,
+//! Ethernet, other), its speed and, on Wi-Fi, signal, rates and band. Logged when a stream
+//! starts and every 30 s, by clients and hosts, so a stutter in a log can be matched with a
+//! weak signal, a slow rate or a 100 Mbps cable. Best effort and std only: it asks the system's
+//! own tools (Linux sysfs and `iw`, macOS `ifconfig` and `airport`, Windows PowerShell) and
+//! says less when they are missing. Call it off the stream's own threads: a tool can take a
+//! second to answer.
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+
+/// This computer's address on the route to `peer` (no packet is sent).
+pub fn local_toward(peer: IpAddr) -> Option<IpAddr> {
+    let socket = UdpSocket::bind(if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).ok()?;
+    socket.connect(SocketAddr::new(peer, 53)).ok()?;
+    socket.local_addr().ok().map(|a| a.ip())
+}
+
+/// The link toward `peer`, as one line: "link: Wi-Fi wlan0, signal -58 dBm, rx 866 Mbps tx 650
+/// Mbps, 5 GHz" or "link: Ethernet eth0, 1000 Mbps". None when nothing could be found.
+pub fn describe_toward(peer: IpAddr) -> Option<String> {
+    let local = local_toward(peer)?;
+    describe(local).map(|d| format!("link: {d}"))
+}
+
+/// Keeps a line to what the logs take: plain words and numbers.
+fn clean(text: &str) -> String {
+    text.chars().filter(|c| c.is_ascii_alphanumeric() || " .,-/:()".contains(*c)).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(target_os = "linux")]
+fn describe(local: IpAddr) -> Option<String> {
+    let name = name_of(local)?;
+    let sys = std::path::Path::new("/sys/class/net").join(&name);
+    if sys.join("wireless").exists() || sys.join("phy80211").exists() {
+        let mut parts = vec![format!("Wi-Fi {name}")];
+        // `iw` has signal, both rates and the frequency; /proc/net/wireless has the signal only.
+        if let Ok(out) = std::process::Command::new("iw").args(["dev", &name, "link"]).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let field = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().to_string()));
+            if let Some(s) = field("signal:") { parts.push(format!("signal {s}")); }
+            let rate = |v: Option<String>| v.and_then(|v| v.split_whitespace().next().map(str::to_string));
+            if let Some(r) = rate(field("rx bitrate:")) { parts.push(format!("rx {r} Mbps")); }
+            if let Some(t) = rate(field("tx bitrate:")) { parts.push(format!("tx {t} Mbps")); }
+            if let Some(f) = field("freq:") { parts.push(format!("{} MHz", f.split('.').next().unwrap_or(&f))); }
+        }
+        if parts.len() == 1 {
+            if let Ok(text) = std::fs::read_to_string("/proc/net/wireless") {
+                if let Some(line) = text.lines().find(|l| l.trim_start().starts_with(&format!("{name}:"))) {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    if let Some(level) = cols.get(3) { parts.push(format!("signal {} dBm", level.trim_end_matches('.'))); }
+                }
+            }
+        }
+        return Some(clean(&parts.join(", ")));
+    }
+    let speed = std::fs::read_to_string(sys.join("speed")).ok().and_then(|s| s.trim().parse::<i64>().ok()).filter(|s| *s > 0);
+    let kind = if sys.join("device").exists() { "Ethernet" } else { "virtual or other" };
+    Some(clean(&match speed { Some(s) => format!("{kind} {name}, {s} Mbps"), None => format!("{kind} {name}") }))
+}
+
+#[cfg(target_os = "macos")]
+fn describe(local: IpAddr) -> Option<String> {
+    let name = name_of(local)?;
+    let out = std::process::Command::new("ifconfig").arg(&name).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let media = text.lines().find_map(|l| l.trim().strip_prefix("media:").map(|v| v.trim().to_string())).unwrap_or_default();
+    // Wi-Fi: `airport -I` (on macOS up to 14) has signal, noise, rate and channel.
+    const AIRPORT: &str = "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport";
+    if let Ok(out) = std::process::Command::new(AIRPORT).arg("-I").output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let field = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().to_string()));
+        if let Some(rssi) = field("agrCtlRSSI:") {
+            let mut parts = vec![format!("Wi-Fi {name}, signal {rssi} dBm")];
+            if let Some(n) = field("agrCtlNoise:") { parts.push(format!("noise {n} dBm")); }
+            if let Some(r) = field("lastTxRate:") { parts.push(format!("tx {r} Mbps")); }
+            if let Some(c) = field("channel:") { parts.push(format!("channel {c}")); }
+            return Some(clean(&parts.join(", ")));
+        }
+    }
+    let kind = if media.contains("baseT") || media.contains("Ethernet") { "Ethernet" } else if media.is_empty() { "link" } else { "Wi-Fi or other" };
+    Some(clean(&if media.is_empty() { format!("{kind} {name}") } else { format!("{kind} {name}, {media}") }))
+}
+
+#[cfg(windows)]
+fn describe(local: IpAddr) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    // One PowerShell call: the adapter that holds this address, its kind and link speed. Wi-Fi
+    // signal and rates come from the wlan lines beside this one.
+    let script = format!(
+        "$a=(Get-NetIPAddress -IPAddress '{local}' -ErrorAction SilentlyContinue).InterfaceAlias; if($a){{$n=Get-NetAdapter -Name $a; \"$($n.PhysicalMediaType)|$($n.Name)|$($n.LinkSpeed)|$($n.InterfaceDescription)\"}}"
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut cols = text.trim().splitn(4, '|');
+    let (media, name, speed, desc) = (cols.next()?, cols.next()?, cols.next()?, cols.next().unwrap_or(""));
+    let kind = if media.contains("802.11") || media.contains("Wireless") { "Wi-Fi" } else if media.contains("802.3") { "Ethernet" } else { "other" };
+    Some(clean(&format!("{kind} {name}, {speed}, {desc}")))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn describe(_: IpAddr) -> Option<String> {
+    None
+}
+
+/// The interface's name for one of its addresses.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn name_of(local: IpAddr) -> Option<String> {
+    get_if_addrs::get_if_addrs().ok()?.into_iter().find(|i| i.ip() == local).map(|i| i.name)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn lines_keep_plain_words_and_numbers() {
+        assert_eq!(super::clean("Wi-Fi  wlan0, signal -58 dBm\n"), "Wi-Fi wlan0, signal -58 dBm");
+        assert_eq!(super::clean("Ethernet \"eth0\", 1 Gbps"), "Ethernet eth0, 1 Gbps");
+    }
+    #[test]
+    fn loopback_has_a_local_address() {
+        assert_eq!(super::local_toward("127.0.0.1".parse().unwrap()), Some("127.0.0.1".parse().unwrap()));
+    }
+}

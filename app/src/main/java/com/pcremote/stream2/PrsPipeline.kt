@@ -57,11 +57,22 @@ class PrsPipeline(
         Log.i(TAG, "host candidates ${ready.cands}, direct $direct")
         val listener = object : ReceiverListener {
             private var reports = 0
+            // Round trips over the ten reports between log lines: lowest, highest and jitter.
+            private var rttMin = Int.MAX_VALUE; private var rttMax = 0; private var rttLast = -1; private var jitterSum = 0; private var jitterN = 0
             override fun onFrame(f: Frame) = decoder.submit(f)
             override fun onAudio(a: AudioPacket) = audio.play(a)
             override fun onBye() = onEnded()
             override fun onStats(stats: Stats) {
-                if (++reports % 10 == 0) Log.i("PcrReceive", "fps=${stats.fps} kbps=${stats.kbps} loss=${stats.lossPct} rttMs=${stats.rttMs} assemblyDrops=${stats.dropped} invalid=${stats.invalidPackets} processPeakMs=${stats.processPeakMs} backlog=${stats.packetBacklog} socketDrops=${stats.socketDrops} audioMissing=${stats.audioMissing} audioReordered=${stats.audioReordered}")
+                stats.rttMs.takeIf { it > 0 }?.let { r ->
+                    rttMin = minOf(rttMin, r); rttMax = maxOf(rttMax, r)
+                    if (rttLast >= 0) { jitterSum += kotlin.math.abs(r - rttLast); jitterN++ }
+                    rttLast = r
+                }
+                if (++reports % 10 == 0) {
+                    if (rttMax > 0) Log.i("PcrNet", "rtt $rttMin-$rttMax ms jitter ${if (jitterN > 0) "%.1f".format(jitterSum.toFloat() / jitterN) else "0"} ms")
+                    rttMin = Int.MAX_VALUE; rttMax = 0; jitterSum = 0; jitterN = 0
+                }
+                if (reports % 10 == 0) Log.i("PcrReceive", "fps=${stats.fps} kbps=${stats.kbps} loss=${stats.lossPct} rttMs=${stats.rttMs} jitterMs=${stats.jitterMs} assemblyDrops=${stats.dropped} invalid=${stats.invalidPackets} processPeakMs=${stats.processPeakMs} backlog=${stats.packetBacklog} socketDrops=${stats.socketDrops} audioMissing=${stats.audioMissing} audioReordered=${stats.audioReordered}")
             }
         }
         receiver = Receiver(sock, Crypt(Base64.decode(ready.key, Base64.DEFAULT), ready.session.toInt()), listener)

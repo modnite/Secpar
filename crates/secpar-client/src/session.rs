@@ -472,6 +472,14 @@ mod reconnect_tests {
         assert!(super::refused("this device is not paired"));
         assert!(!super::refused("Computer is offline"));
     }
+    #[test]
+    fn rtt_window_reads_range_and_jitter() {
+        let mut w = super::RttWindow::default();
+        assert_eq!(w.take(), None);
+        for us in [4000, 6000, 5000, 12000] { w.add(us); }
+        assert_eq!(w.take().as_deref(), Some("rtt 4.0-12.0 ms avg 6.8 jitter 3.3 ms, 4 probes"));
+        assert_eq!(w.take(), None);
+    }
 }
 
 /// How long a running stream waits for its control connection to come back (the host keeps it as long).
@@ -481,6 +489,28 @@ pub const RIDE_OUT: Duration = Duration::from_secs(20);
 async fn ctl(socket: &mut control::Socket, down: bool, value: Value) -> Result<(), String> {
     if down { return Ok(()); }
     control::send(socket, value).await
+}
+
+/// Round trips over one log window, in microseconds: "rtt 3-12 ms avg 5.1 jitter 1.4 ms, 20 probes".
+/// Jitter is the mean change between one probe and the next, as RTP counts it.
+#[derive(Default)]
+struct RttWindow { count: u32, min: u64, max: u64, sum: u64, last: Option<u64>, jitter_sum: u64 }
+impl RttWindow {
+    fn add(&mut self, us: u64) {
+        if self.count == 0 { self.min = us; self.max = us; }
+        self.min = self.min.min(us); self.max = self.max.max(us);
+        self.sum += us; self.count += 1;
+        if let Some(last) = self.last { self.jitter_sum += last.abs_diff(us); }
+        self.last = Some(us);
+    }
+    /// The window's line, and a fresh window. None when no probe came back.
+    fn take(&mut self) -> Option<String> {
+        let w = std::mem::take(self);
+        if w.count == 0 { return None; }
+        let ms = |us: u64| us as f64 / 1000.;
+        let jitter = if w.count > 1 { w.jitter_sum as f64 / (w.count - 1) as f64 / 1000. } else { 0. };
+        Some(format!("rtt {:.1}-{:.1} ms avg {:.1} jitter {jitter:.1} ms, {} probes", ms(w.min), ms(w.max), ms(w.sum) / w.count as f64, w.count))
+    }
 }
 
 /// A Wi-Fi line for connect.log.
@@ -574,6 +604,10 @@ pub async fn run_with(
     let (mut stats_at,mut stats_bytes,mut stats_frames,mut rtt_known)=(Instant::now(),0u64,0u32,false);
     // Every 10 s into the connection log ("Send logs"): what this device received and asked for.
     let (mut log_at,mut log_bytes,mut log_frames,mut log_dropped,mut log_keys,mut log_resends)=(Instant::now(),0u64,0u32,0u64,0u32,0u32);
+    // Round trips in the current 10 s log window, for the "net" line: lowest, highest and jitter.
+    let mut rtt_window=RttWindow::default();
+    // The link line (Wi-Fi signal and rates, or the cable's speed) goes in every 30 s.
+    let mut link_at=Instant::now()-Duration::from_secs(25);
     let mut log_hidden=0u64;
     // The control connection may drop under a running stream (a relay or Wi-Fi blip). The video
     // and input keep their own UDP path and the host keeps the stream for twenty seconds, so the
@@ -754,7 +788,7 @@ pub async fn run_with(
                         else{events.emit(Event::Audio{packet,received_at:Instant::now()})?;}
                     },
                     Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{paths.other(((now-echo)/1000).min(u16::MAX as u64) as u16);}},
-                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
+                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_window.add(now-echo);r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
                     Type::Cursor if plain.len()>=5=>events.emit(Event::Cursor{x:i16::from_be_bytes(plain[..2].try_into().unwrap()),y:i16::from_be_bytes(plain[2..4].try_into().unwrap()),visible:plain[4]!=0})?,
                     // A stream this device just asked to restart (full colour, another screen) says goodbye
                     // on its way out; the new one follows on the control connection.
@@ -778,7 +812,16 @@ pub async fn run_with(
                     let hidden=receiver.as_ref().map_or(log_hidden,|r|r.assembler.concealed);
                     // Kept under the log's 90-character detail limit.
                     crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stats",&format!("{:.0} fps in, {:.1} Mbps, rtt {rtt} ms, lost {}, hidden {}, key asks {log_keys}, resends {log_resends}",log_frames as f32/secs,log_bytes as f32*8./secs/1_000_000.,dropped.saturating_sub(log_dropped),hidden.saturating_sub(log_hidden)),start.elapsed().as_millis() as u64);
+                    if let Some(line)=rtt_window.take() {crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"net",&line,start.elapsed().as_millis() as u64);}
                     (log_at,log_bytes,log_frames,log_dropped,log_keys,log_resends,log_hidden)=(Instant::now(),0,0,dropped,0,0,hidden);
+                    if link_at.elapsed()>=Duration::from_secs(30) {
+                        link_at=Instant::now();
+                        let toward=peer.confirmed.map(|(a,_)|a.ip()).or_else(||conn.direct_host.as_deref().and_then(|h|h.parse().ok()));
+                        if let Some(ip)=toward {
+                            let label=crate::connlog::short_label(&conn.computer.id);
+                            tokio::task::spawn_blocking(move||if let Some(line)=secpar_network::iface::describe_toward(ip) {crate::connlog::note(&label,"link",line.trim_start_matches("link: "),0);});
+                        }
+                    }
                 }
                 if start.elapsed()>Duration::from_secs(20) && last_packet.elapsed()>Duration::from_secs(15){
                     return Err(if received_authenticated{"Stream packets stopped arriving for 15 seconds"}else{"Host control connected, but no authenticated stream packets arrived"}.into());
