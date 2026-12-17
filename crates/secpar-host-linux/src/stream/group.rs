@@ -92,6 +92,31 @@ pub(super) fn pace(shared: &Shared, packets: &[(Header, Vec<u8>)]) {
     }
 }
 
+/// One encoder and the viewers it feeds.
+struct Lane {
+    /// The capture's lane id (0: the chain's own encoder).
+    id: u32,
+    viewers: Vec<Viewer>,
+    kbps: u32,
+    /// Its next frame must be a key frame.
+    key: bool,
+    /// Frame ids are per lane: each viewer sees one lane's frames, in order.
+    frame: u32,
+}
+
+impl Lane {
+    /// Takes in another lane's viewers. They start again on this lane's next key frame, with ids
+    /// past the ones they had (clients drop older ids).
+    fn absorb(&mut self, other: Lane) {
+        self.frame = secpar_host_core::lanes::later_id(self.frame, other.frame);
+        for mut v in other.viewers {
+            (v.started, v.key_asked) = (false, false);
+            self.viewers.push(v);
+        }
+        self.key = true;
+    }
+}
+
 pub(super) struct Group {
     display: String,
     info: Mutex<Info>,
@@ -167,39 +192,79 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
     GROUPS.lock().unwrap().push(group.clone());
     let runtime = tokio::runtime::Handle::try_current().ok();
     std::thread::spawn(move || {
-        let mut viewers = vec![first];
+        // One encoder per viewer (see `secpar_host_core::lanes`): lane 0 is the chain's own
+        // encoder, the others hang off its tee. Each lane's bitrate and key frames follow only
+        // its own viewers, so a far-off viewer no longer pulls a nearby one down with it.
+        let mut lanes = vec![Lane { id: 0, viewers: vec![first], kbps: 0, key: true, frame: 0 }];
         // A panic in here must end these streams and say why. It would otherwise end only this
         // thread and leave the sessions open with a picture that never moves.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (mut id, mut kbps, mut key) = (0u32, 0u32, true);
             loop {
                 let joined = std::mem::take(&mut *group.joining.lock().unwrap());
                 for mut v in joined {
                     v.announce(capture.size(), capture.packed());
-                    viewers.push(v);
-                    eprintln!("secpar: a viewer joined the shared stream ({} watching)", viewers.len());
+                    let kbps = v.shared.kbps.load(Ordering::Relaxed);
+                    let own = (lanes.len() < secpar_host_core::lanes::MAX_LANES).then(|| capture.add_lane(kbps)).flatten();
+                    match own {
+                        Some(id) => {
+                            lanes.push(Lane { id, viewers: vec![v], kbps, key: true, frame: 0 });
+                            eprintln!("secpar: the viewer gets its own encoder ({} encoders)", lanes.len());
+                        }
+                        None => {
+                            let rates: Vec<u32> = lanes.iter().map(|l| l.kbps).collect();
+                            let i = secpar_host_core::lanes::closest(&rates, kbps).unwrap_or(0);
+                            lanes[i].viewers.push(v);
+                            eprintln!("secpar: the viewer shares encoder {} ({} kbps)", i + 1, rates[i]);
+                        }
+                    }
+                    let watching: usize = lanes.iter().map(|l| l.viewers.len()).sum();
+                    eprintln!("secpar: a viewer joined the shared stream ({watching} watching)");
                 }
-                viewers.retain(Viewer::keep);
-                if viewers.is_empty() {
+                for l in &mut lanes {
+                    l.viewers.retain(Viewer::keep);
+                }
+                // The chain's own encoder can't be taken off: when its viewers leave, another
+                // lane's viewers move onto it and that lane's encoder goes.
+                if lanes[0].viewers.is_empty() {
+                    if let Some(i) = (1..lanes.len()).rev().find(|&i| !lanes[i].viewers.is_empty()) {
+                        let other = lanes.remove(i);
+                        capture.remove_lane(other.id);
+                        lanes[0].absorb(other);
+                    }
+                }
+                let before = lanes.len();
+                lanes.retain(|l| {
+                    let keep = l.id == 0 || !l.viewers.is_empty();
+                    if !keep {
+                        capture.remove_lane(l.id);
+                    }
+                    keep
+                });
+                if lanes.len() < before {
+                    eprintln!("secpar: {} encoders after a viewer left", lanes.len());
+                }
+                if lanes.iter().all(|l| l.viewers.is_empty()) {
                     if group.close(false) {
                         return None;
                     }
                     continue;
                 }
-                for v in &mut viewers {
-                    // A viewer starts on a key frame: the first one after its address is known.
-                    if !v.started && !v.key_asked && v.peer() {
-                        v.key_asked = true;
-                        key = true;
+                for l in &mut lanes {
+                    for v in &mut l.viewers {
+                        // A viewer starts on a key frame of its lane: the first one after its address is known.
+                        if !v.started && !v.key_asked && v.peer() {
+                            v.key_asked = true;
+                            l.key = true;
+                        }
                     }
                 }
-                if !viewers.iter().any(Viewer::peer) {
+                if !lanes.iter().flat_map(|l| l.viewers.iter()).any(Viewer::peer) {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 }
                 // A shared picture keeps its size until one viewer has it alone.
-                if viewers.len() == 1 {
-                    let wanted = viewers[0].resize.lock().unwrap().take();
+                if lanes.len() == 1 && lanes[0].viewers.len() == 1 {
+                    let wanted = lanes[0].viewers[0].resize.lock().unwrap().take();
                     if let Some(wanted) = wanted {
                         // the encoder renegotiates on the new size and opens with a keyframe
                         if let Some((w, h)) = capture.set_size(wanted) {
@@ -207,42 +272,56 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                             let mut i = group.info.lock().unwrap();
                             (i.size, i.packed) = ((w, h), capture.packed());
                             drop(i);
-                            viewers[0].announce((w, h), capture.packed());
-                            key = true;
+                            lanes[0].viewers[0].announce((w, h), capture.packed());
+                            lanes[0].key = true;
                         }
                     }
                 }
-                // The lowest bitrate any viewer's link takes.
-                let wanted = viewers.iter().map(|v| v.shared.kbps.load(Ordering::Relaxed)).min().unwrap_or(kbps);
-                if wanted != kbps {
-                    kbps = wanted;
-                    capture.set_bitrate(kbps);
-                    eprintln!("secpar: bitrate {kbps} kbps");
+                for l in &mut lanes {
+                    // The lowest bitrate this lane's viewers' links take.
+                    let wanted = l.viewers.iter().map(|v| v.shared.kbps.load(Ordering::Relaxed)).min().unwrap_or(l.kbps);
+                    if wanted != l.kbps && wanted > 0 {
+                        l.kbps = wanted;
+                        capture.set_lane_bitrate(l.id, wanted);
+                        eprintln!("secpar: bitrate {wanted} kbps (encoder {})", l.id + 1);
+                    }
+                    for v in &l.viewers {
+                        l.key |= v.shared.idr.swap(false, Ordering::Relaxed);
+                    }
+                    if std::mem::take(&mut l.key) {
+                        capture.lane_keyframe(l.id);
+                    }
                 }
-                for v in &viewers {
-                    key |= v.shared.idr.swap(false, Ordering::Relaxed);
-                }
-                if std::mem::take(&mut key) {
-                    capture.request_keyframe();
-                }
-                let frame = match capture.next_frame(Duration::from_millis(100)) {
-                    Ok(Some(f)) => f,
-                    Ok(None) => continue,
-                    Err(error) => return Some(error),
-                };
                 // A friend never follows the owner onto the lock screen.
-                let locked = viewers.iter().any(|v| v.gate.is_some()) && crate::lock::locked_or_unknown();
-                for v in &viewers {
+                let locked = lanes.iter().flat_map(|l| l.viewers.iter()).any(|v| v.gate.is_some()) && crate::lock::locked_or_unknown();
+                for v in lanes.iter().flat_map(|l| l.viewers.iter()) {
                     if let Some(g) = v.gate.as_ref().filter(|g| locked || !g.view()) {
                         g.close_because("locked");
                     }
                 }
-                let fh = FrameHeader { refresh: false, len: frame.data.len() as u32, capture_us: frame.capture_us, keyframe: frame.key, codec: info.codec };
-                let packets: Packets = Arc::new(packetize(id, &fh, &frame.data, 15));
-                for v in viewers.iter_mut().filter(|v| v.gate.as_ref().is_none_or(|g| g.view())) {
-                    v.deliver(&packets, frame.key);
+                // The chain's own encoder paces the loop; the others' frames of the same picture
+                // follow it within a few milliseconds.
+                for i in 0..lanes.len() {
+                    let mut wait = if i == 0 { Duration::from_millis(100) } else { Duration::from_millis(4) };
+                    loop {
+                        let frame = match capture.lane_frame(lanes[i].id, wait) {
+                            Ok(Some(f)) => f,
+                            Ok(None) => break,
+                            Err(error) => return Some(error),
+                        };
+                        let l = &mut lanes[i];
+                        let fh = FrameHeader { refresh: false, len: frame.data.len() as u32, capture_us: frame.capture_us, keyframe: frame.key, codec: info.codec };
+                        let packets: Packets = Arc::new(packetize(l.frame, &fh, &frame.data, 15));
+                        for v in l.viewers.iter_mut().filter(|v| v.gate.as_ref().is_none_or(|g| g.view())) {
+                            v.deliver(&packets, frame.key);
+                        }
+                        l.frame = l.frame.wrapping_add(1);
+                        if i == 0 {
+                            break;
+                        }
+                        wait = Duration::ZERO; // then whatever else is ready
+                    }
                 }
-                id = id.wrapping_add(1);
             }
         }));
         let why = match outcome {
@@ -250,6 +329,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
             Err(_) => Some("Desktop capture stopped unexpectedly.".to_string()),
         };
         group.close(true);
+        let viewers: Vec<Viewer> = lanes.into_iter().flat_map(|l| l.viewers).collect();
         for v in &viewers {
             if let Some(why) = &why {
                 v.out.send(ServerMsg::error("capture_failed", why, Some("stream.start")));
