@@ -8,6 +8,7 @@ pub mod files;
 pub mod fs_edit;
 pub mod guest_grant;
 pub mod guest_policy;
+pub mod lanes;
 pub mod limits;
 pub mod media;
 pub mod cam;
