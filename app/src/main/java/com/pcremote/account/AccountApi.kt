@@ -20,7 +20,7 @@ private val HEX64 = Regex("[a-f0-9]{64}")
 private val DIRECTORY_QUERY = Regex("q=[a-z0-9_]{1,30}")
 private val UUID = Regex("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
 private const val UUID_PATTERN = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"
-private val PERMISSIONS = setOf("view", "audio", "gamepad", "keyboard", "mouse", "clipboard", "files", "browse", "mic")
+private val PERMISSIONS = setOf("view", "audio", "gamepad", "keyboard", "mouse", "clipboard", "files", "browse", "mic", "cam")
 private val REQUEST_STATE = Regex("[a-z_]{1,20}")
 private val GRANT_TEXT = Regex("[A-Za-z0-9_.-]{1,4096}")
 /** Every path this client calls. The account session is never sent anywhere else on the service. */
@@ -145,7 +145,9 @@ data class Friend(val id: String, val handle: String, val state: String, val req
     /** Whether this friend may browse your files. An older service leaves it out. */
     val browse: Boolean = false,
     /** Whether this friend may send their microphone to your computers. Null: an older service, so no switch. */
-    val mic: Boolean? = null) {
+    val mic: Boolean? = null,
+    /** The same for their camera. */
+    val cam: Boolean? = null) {
     val accepted get() = state == "accepted"
     val pending get() = state == "pending"
 }
@@ -165,7 +167,9 @@ data class FriendComputer(val id: String, val name: String, val platform: String
     /** Whether the owner lets you browse this computer's files. */
     val browse: Boolean = false,
     /** Whether the owner lets you send your microphone there. */
-    val mic: Boolean = false)
+    val mic: Boolean = false,
+    /** The same for your camera. */
+    val cam: Boolean = false)
 /** A request to use a friend's computer. [expires] is a Unix second. [permissions] is what the Worker kept. */
 data class AccessRequest(val id: String, val state: String, val expires: Long, val permissions: List<String>) {
     val approved get() = state == "approved"
@@ -229,6 +233,7 @@ interface AccountService {
     suspend fun friendInput(id: String, keyboard: Boolean?, mouse: Boolean?) {}
     suspend fun friendBrowse(id: String, browse: Boolean) {}
     suspend fun friendMic(id: String, mic: Boolean) {}
+    suspend fun friendCam(id: String, cam: Boolean) {}
     suspend fun requests(): List<ConnectionRequest> = emptyList()
     suspend fun answer(answer: Answer, id: String) {}
     suspend fun friendComputers(): List<FriendComputer> = emptyList()
@@ -366,7 +371,8 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
                 state, o.text("requester").also { valid(UUID.matches(it)) },
                 input, o.optionalChoice("connect", "ask", "always"), flag("keyboard"), flag("mouse"),
                 (o["browse"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
-                (o["mic"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull)
+                (o["mic"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull,
+                (o["cam"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull)
         }
     }
 
@@ -405,6 +411,11 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
     override suspend fun friendMic(id: String, mic: Boolean) {
         pathId(id)
         call("PUT", "/v1/friends/$id/settings", buildJsonObject { put("mic", mic) })
+    }
+
+    override suspend fun friendCam(id: String, cam: Boolean) {
+        pathId(id)
+        call("PUT", "/v1/friends/$id/settings", buildJsonObject { put("cam", cam) })
     }
 
     override suspend fun friendInput(id: String, keyboard: Boolean?, mouse: Boolean?) {
@@ -457,7 +468,8 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
                 (o["keyboard"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
                 (o["mouse"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
                 (o["browse"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
-                (o["mic"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false)
+                (o["mic"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
+                (o["cam"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false)
         }.getOrNull() }
     }
 

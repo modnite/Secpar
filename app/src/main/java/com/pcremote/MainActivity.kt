@@ -299,7 +299,7 @@ class MainActivity : ComponentActivity() {
                                 dismissError = { account.dismissError() },
                                 friend = account::friendAction, note = account::showNote,
                                 search = account::search, setVisible = account::setVisible,
-                                friendSetting = account::friendSetting, friendInput = account::friendInput, friendBrowse = account::friendBrowse, friendMic = account::friendMic, answer = account::answerRequest,
+                                friendSetting = account::friendSetting, friendInput = account::friendInput, friendBrowse = account::friendBrowse, friendMic = account::friendMic, friendCam = account::friendCam, answer = account::answerRequest,
                                 connectFriend = { computer, permissions, mode ->
                                     account.connectFriend(computer, permissions) { route -> nav.navigate(Routes.mode(route, mode)) }
                                 },

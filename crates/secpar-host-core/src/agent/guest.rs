@@ -92,6 +92,7 @@ impl GuestAdmission {
                     pass.gate.set_keyboard(policy.allows_keyboard());
                     pass.gate.set_mouse(policy.allows_mouse());
                     pass.gate.set_mic(policy.mic);
+                    pass.gate.set_cam(policy.cam);
                 }
                 pass.gate.mark_checked();
                 Recheck::Good

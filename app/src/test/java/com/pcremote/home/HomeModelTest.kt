@@ -104,4 +104,10 @@ class HomeModelTest {
         assertEquals("macOS", ComputerList.platform("macos"))
         assertEquals("beos", ComputerList.platform("beos"))
     }
+
+    @Test fun theCameraIsAskedForOnlyWhereTheOwnerAllowsIt() {
+        val pc = com.pcremote.account.FriendComputer("c", "PC", "linux", "o", "owner", mic = true)
+        assertFalse("cam" in ComputerList.connectPermissions(pc))
+        assertTrue("cam" in ComputerList.connectPermissions(pc.copy(cam = true)))
+    }
 }

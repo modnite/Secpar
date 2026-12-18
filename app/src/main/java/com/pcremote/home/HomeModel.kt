@@ -119,7 +119,7 @@ object ComputerList {
      */
     fun connectPermissions(c: FriendComputer): List<String> =
         // The microphone only when the owner allows it: a service that predates it refuses the name.
-        listOf("view", "audio", "gamepad", "clipboard", "keyboard", "mouse") + listOfNotNull("mic".takeIf { c.mic })
+        listOf("view", "audio", "gamepad", "clipboard", "keyboard", "mouse") + listOfNotNull("mic".takeIf { c.mic }, "cam".takeIf { c.cam })
 
     /** What the owner lets you do on a friend's computer, in the words of the Friends page. */
     fun access(c: FriendComputer): String {

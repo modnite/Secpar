@@ -268,7 +268,7 @@ pub enum ServerMsg {
     #[serde(rename = "pong")]
     Pong,
     /// A friend's keyboard, mouse or microphone changed while connected (the owner changed it in
-    /// Friends): what was turned off and on ("keyboard", "mouse", "mic"). `by` is the owner's
+    /// Friends): what was turned off and on ("keyboard", "mouse", "mic", "cam"). `by` is the owner's
     /// username, empty when unknown. Old clients ignore it.
     #[serde(rename = "access")]
     Access { off: Vec<String>, on: Vec<String>, by: String },

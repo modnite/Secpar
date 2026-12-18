@@ -471,11 +471,13 @@ impl Stream {
                         }
                     }
                     Type::Cam => {
-                        // Only the owner's own devices: a friend's session never gets a camera.
-                        if rx_gate.is_none() {
-                            if let Some(cam) = rx_cam.lock().unwrap().as_mut() {
-                                cam.push(h.frame_id, h.frag, h.count, &p);
+                        // As the microphone: the owner can take a friend's camera away mid-session.
+                        if rx_gate.as_ref().is_some_and(|g| !g.has("cam")) {
+                            if rx_cam.lock().unwrap().take().is_some() {
+                                rx_out.send(ServerMsg::DevStop { kind: "cam".into(), code: "not_allowed".into(), msg: "Your camera is no longer allowed on this computer.".into() });
                             }
+                        } else if let Some(cam) = rx_cam.lock().unwrap().as_mut() {
+                            cam.push(h.frame_id, h.frag, h.count, &p);
                         }
                     }
                     Type::Bye => break,
