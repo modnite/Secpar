@@ -585,7 +585,7 @@ impl Panel {
                     ui.label(INSTALL_WARNING);
                     if streaming { ui.label("Disconnect your current stream before installing."); }
                     if !watching.is_empty() {
-                        ui.label(egui::RichText::new(format!("Connected to this computer now: {}. Installing disconnects them.", watching.join(", "))).color(crate::design::WARN));
+                        ui.label(egui::RichText::new(format!("Connected now: {}", watching.join(", "))).color(crate::design::WARN));
                     }
                 }
                 ui.add_space(8.);
