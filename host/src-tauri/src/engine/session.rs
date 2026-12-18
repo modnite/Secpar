@@ -1575,6 +1575,9 @@ pub struct StreamSession {
     sh: Arc<Shared>,
     threads: Vec<std::thread::JoinHandle<()>>,
     rect: crate::input::Rect,
+    /// The games frame rate cap this stream holds (Host setting, win::framecap): lifted once
+    /// the stream has stopped.
+    cap: Option<crate::win::framecap::Hold>,
 }
 
 impl StreamSession {
@@ -1710,7 +1713,7 @@ impl StreamSession {
                 });
             }));
         }
-        Ok((ready.msg(info.picture, info.packed), StreamSession { sh, threads, rect: p.rect.clone() }))
+        Ok((ready.msg(info.picture, info.packed), StreamSession { sh, threads, rect: p.rect.clone(), cap: None }))
     }
 
     /// A phone candidate from `stream.cand`: punch towards it too, restarting the window.
@@ -1735,6 +1738,11 @@ impl StreamSession {
     pub fn alive(&self) -> bool {
         !self.sh.stopped()
     }
+
+    /// Keeps games capped at this stream's frame rate while it runs.
+    pub fn cap_games(&mut self, fps: u32) {
+        self.cap = Some(crate::win::framecap::hold(fps));
+    }
 }
 
 impl Drop for StreamSession {
@@ -1745,6 +1753,7 @@ impl Drop for StreamSession {
             let _ = t.join();
         }
         *self.rect.lock().unwrap() = None;
+        self.cap = None;
     }
 }
 
