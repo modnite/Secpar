@@ -563,7 +563,9 @@ private fun CardTitle(name: String, platform: String, status: ComputerStatus, me
         Box(Modifier.padding(top = if (LocalHero.current) 14.dp else 6.dp)) { StatusDot(statusColor(status)) }
         Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f)) {
-            Text(name, color = c.text, style = if (LocalHero.current) com.pcremote.ui.theme.displayStyle(30) else MaterialTheme.typography.titleSmall,
+            Text(name, color = c.text, // A small phone takes the hero name a size down so a two-word name stays on one line.
+                style = if (LocalHero.current) com.pcremote.ui.theme.displayStyle(
+                    if (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 360) 24 else 30) else MaterialTheme.typography.titleSmall,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             subline(status, platform).takeIf { it.isNotEmpty() }?.let { Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1) }
         }
@@ -730,9 +732,11 @@ private fun GlyphTile(@androidx.annotation.DrawableRes icon: Int, label: String,
     BoxWithConstraints(modifier) {
     // A 320 dp phone leaves each of five chips under 60 dp: the name gets a smaller size there.
     val small = maxWidth < 64.dp
-    Column(Modifier.fillMaxWidth().height(54.dp).clip(MidnightShapes.control).background(if (primary) c.accent else c.surfaceHigh)
-        .then(if (primary) Modifier else Modifier.border(1.dp, c.controlBorder, MidnightShapes.control))
-        .hoverSurface(MidnightShapes.control)
+    // There a full pill is nearly a circle and the name meets its edge, so the chip squares off a little.
+    val shape = if (small) RoundedCornerShape(14.dp) else MidnightShapes.control
+    Column(Modifier.fillMaxWidth().height(54.dp).clip(shape).background(if (primary) c.accent else c.surfaceHigh)
+        .then(if (primary) Modifier else Modifier.border(1.dp, c.controlBorder, shape))
+        .hoverSurface(shape)
         .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label) { haptics.tick(); onClick() }
         .semantics { contentDescription = label }, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         Icon(painterResource(icon), null, tint = if (primary) c.onAccent else c.text, modifier = Modifier.size(20.dp))
