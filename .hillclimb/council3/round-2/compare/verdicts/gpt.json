@@ -1,0 +1,47 @@
+{
+  "better": {
+    "hierarchy": "A",
+    "fit": "A",
+    "consistency": "B",
+    "clarity": "A",
+    "polish": "A",
+    "overall": "A"
+  },
+  "why": "A keeps Connect prominent on small phones, avoids a clipped file row and identifies the failed transfer by name. B has more consistent shortcut styling across Android screen sizes, but A's usability improvements matter more.",
+  "regressions": [
+    {
+      "worse_in": "B",
+      "evidence": "android/computers-signedin-small.png — Studio computer heading and bottom of the selected card",
+      "what": "The oversized heading wraps onto two lines, pushing Connect and the shortcuts 85 pixels lower. The card nearly touches the bottom navigation and hides all indication of the other computers below."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "desktop/files-sample-640x400.png — bottom of the file list, immediately above Transfers",
+      "what": "The budget.xlsx row is cut through its filename, date, size and download icon. A ends the list cleanly after two complete rows."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "desktop/files-sample-640x400.png — transfer summary",
+      "what": "The generic '1 failed' loses the failed filename. A identifies scan 0042.pdf directly in the compact view."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "desktop/settings-general-sample-1280x720.png and desktop/settings-general-sample-640x400.png — account card, This PC row",
+      "what": "The 'Not linked' and 'Link' wording obscures what the action does. At 1280×720 it also appears to contradict the Linked devices section identifying this device as active. A makes the distinction explicit by naming Computers as the destination."
+    },
+    {
+      "worse_in": "A",
+      "evidence": "android/computers-signedin-phone.png, android/computers-signedin-land.png, android/computers-signedin-small.png, android/computers-error-phone.png and android/computers-error-land.png — five shortcuts beneath Connect",
+      "what": "The shortcuts change to rounded rectangles on phones while retaining pill shapes on DeX. B keeps the same control shape across these layouts."
+    },
+    {
+      "worse_in": "A",
+      "evidence": "desktop/files-sample-640x400.png — mint scrollbar handle at the right of the file list",
+      "what": "The handle shrinks from 40 to 24 pixels tall, giving the pointer a smaller target for dragging in an already cramped list."
+    }
+  ],
+  "mapping": {
+    "A": "new",
+    "B": "kept"
+  }
+}

@@ -1,0 +1,165 @@
+{
+  "verdict": "A confident, cohesive Signal design whose hero computer cards and Connect flow look genuinely high-end, held back by undersized Android touch controls, mobile layouts that do not adapt to landscape and DeX width, and a handful of state and small-window details that still feel unfinished.",
+  "scores": {
+    "hierarchy": 8,
+    "fit": 6,
+    "consistency": 7,
+    "clarity": 7,
+    "polish": 8,
+    "overall": 7
+  },
+  "findings": [
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/friends-phone.png (Accept/Decline pills ~99 px tall), android/settings-general-phone.png (Sign out ~96 px, Install ~99 px), android/settings-phone.png (Resolution/Frame rate segments ~100 px, Client/General tabs ~107 px); phone captures are 1179 px wide for 412 dp, so these are ~34-38 dp",
+      "defect": "Almost every Android pill control other than Connect (Accept, Decline, Sign out, Install, Send, View, segmented options, section tabs) is ~35 dp tall, below the 48 dp touch target minimum, and these are the primary actions for friend requests and settings.",
+      "fix": "Raise all Android pills, segmented controls and section tabs to a 48 dp minimum height (or keep the visual pill and extend an invisible 48 dp hit area), preserving the pill radius."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/computers-signedin-phone.png, lower grid: left 'Travel laptop...' card ends at y=2024 px, right 'Old host' card at y=1975 px",
+      "defect": "The two compact computer cards in the same row have different heights because the title wraps to two lines on one side, so the grid bottoms are visibly misaligned by ~17 dp.",
+      "fix": "Stretch cards in each row to equal height (grid row stretch / align-items: stretch) and clamp or reserve two title lines."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/computers-signedin-phone.png, computers-signedin-small.png, computers-error-phone.png (compact cards below the hero)",
+      "defect": "Each compact computer card devotes over half its height to a near-black empty preview box containing only a small grey monitor glyph, which reads as an unloaded image and pushes the card list down the phone.",
+      "fix": "Use the desktop sidebar's compact row pattern for non-selected computers (small thumbnail or icon + name + status), or show a real frame instead of a large blank 16:9 box."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/settings-land.png, android/settings-general-land.png (2556x1179 landscape phone captures)",
+      "defect": "Landscape phone Settings stretches the stacked mobile layout to full width: the Resolution pill ends at about 45% of the card width with the rest blank, rows stay label-over-control, and only about two and a half rows fit on a 410 dp-tall screen, so Picture's Full colour, Sound, Microphone and Touch all require long scrolling.",
+      "fix": "At landscape/tablet widths (>=600 dp) switch to the desktop/DeX row layout (label left, control right) or the side-nav + two-column card layout so the horizontal space and short height are both used."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-640x400.png (table shows only 'Invoices 2026' and 'Photos from the trip...' rows with an inner mint scrollbar at y=186-212)",
+      "defect": "In the 640x400 window the file list, the main content of Files, is reduced to a 98 px window of two rows while the Files title row, 'Close files', toolbar, Transfers summary and Save-to bar consume the rest of the screen.",
+      "fix": "Collapse the heading and 'Close files' row at small heights, fold the toolbar into that row, and let the table take the remaining flexible height before showing Transfers."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "desktop/stream-stats-640x400.png, desktop/stream-stats-menu-sample-640x400.png (bar spans x=12-635; dropdown pills show icons only; no ping bars)",
+      "defect": "In the 640x400 stream bar the bar swells to almost the full window width with only ~4 px right margin (12 px left), the 720p / Display 1 / Auto dropdowns collapse to bare icons so the current resolution, display and input mode are no longer visible, and the signal icon set is squeezed.",
+      "fix": "Move secondary icons (palette, document) into an overflow menu at small widths, keep short value text on the resolution/mode pills, and keep symmetric 12 px margins."
+    },
+    {
+      "criterion": "fit",
+      "severity": "low",
+      "evidence": "desktop/owned-preview-sample-640x400.png, left sidebar ('Linux lapt...', 'Jamie's des...', 'Any time · Keyb...')",
+      "defect": "At 640x400 every computer name and metadata line in the sidebar is truncated (including other people's computers, which then cannot be told apart), while the full name is shown only in the card for the selected one.",
+      "fix": "Widen the sidebar list at small window widths or allow two-line names / drop the 32 px thumbnail so names fit."
+    },
+    {
+      "criterion": "fit",
+      "severity": "low",
+      "evidence": "desktop/signin-1280x720.png (form y=160-375 in a 720 px window), android/computers-empty-dex.png (form y=160-375), android/computers-empty-land.png (form y=180-650 of 1179 px)",
+      "defect": "The sign-in form is pinned near the top on large windows, leaving about 45% of the window as dead space below, while at 640x400 (desktop/signin-640x400.png) it sits near centre.",
+      "fix": "Vertically centre the sign-in card in the content area so its position is stable across sizes."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "android/friends-dex.png (list column x=316-956), android/settings-dex.png (content x=355-1174), android/settings-general-dex.png, android/computers-signedin-dex.png (block x=157-1122) versus desktop/friends-mock-sample-1280x720.png (20-1260), desktop/settings-sample-1280x720.png",
+      "defect": "At the same 1280x720 window the Android DeX app caps content at a 640 px Friends column (320 px empty margins each side; 965 px on Computers, 1062 px on Settings) and uses a smaller type scale than the desktop app, which fills the window; the same product looks like a stretched tablet/phone column on Android and a wide desktop app on PC.",
+      "fix": "Give Android at >=1000 dp the same fluid content widths and type scale as desktop (or apply one shared max-width and scale to both platforms)."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "android/friends-phone.png, android/friends-dex.png, android/friends-many-land.png (gear and ellipsis are bare glyphs on the card colour, ~17 dp tall) versus desktop/friends-mock-sample-1280x720.png (same controls sit in 32 px circular chips)",
+      "defect": "The per-friend gear and ellipsis controls lose their circular chip on Android and shrink to small bare icons, changing the control style and making the two most-used row actions small touch targets.",
+      "fix": "Keep the circular chip container on Android at a 48 dp touch size for these icon buttons, matching desktop's control style."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "desktop/stream-stats-640x400.png and android/stream-bar-land.png (no ping bars, only '6 ms') versus desktop/stream-stats-1280x720.png and android/stream-bar-dex.png; desktop/owned-preview-sample-1280x720.png (15 mint bars, one amber bar) versus android/computers-signedin-phone.png (7 short grey stub bars + 14 mint bars, no amber)",
+      "defect": "The signature ping meter is dropped entirely in the 640 desktop stream bar and the landscape phone stream bar, and its construction differs by platform (amber bar only on desktop; short grey stub bars only on Android), so the signature element is inconsistent and absent where latency matters most on a phone.",
+      "fix": "Keep the ping meter at compact stream-bar sizes (drop lower-priority icons instead) and define one meter construction (same bar count/lengths and one alert colour) used by desktop and Android."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "low",
+      "evidence": "desktop/settings-sample-1280x720.png ('Picture', 'Sound and clipboard' in muted grey #8d98ad) versus android/settings-phone.png, android/settings-general-phone.png, android/settings-dex.png (same group headings in bright white #eaf0f7, same colour as row labels)",
+      "defect": "Settings card headings are muted eyebrow labels on desktop but bright white body-weight headings on Android (including DeX), so the grouping hierarchy reads differently across platforms and on Android the headings blend into the labels.",
+      "fix": "Use one heading token on both platforms (e.g. muted small-weight eyebrow as on desktop, scaled up on phone) so group headings stay visually distinct from row labels."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "android/computers-error-phone.png, android/computers-error-land.png, android/computers-error-dex.png (banner 'Can't reach Secpar' above card showing mint online dot, ping bars '15 ms' and mint Connect)",
+      "defect": "In the server-unreachable state the featured card still presents live status (online dot, 15 ms latency) and an active Connect button, contradicting the error banner and presenting stale data as current.",
+      "fix": "In the error state replace the ping meter with an unavailable state (dimmed/'—'), remove the online dot and disable or relabel Connect until Retry succeeds."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "desktop/friends-mock-sample-1280x720.png (Add a friend | Username field | 'You are @Player'), desktop/friends-mock-sample-640x400.png, android/friends-phone.png ('Add a friend' placeholder only), android/friends-dex.png",
+      "defect": "The add-a-friend field has no visible submit button or icon on any platform, so the screen's main 'add' action can only be completed by guessing that Enter or the keyboard action submits.",
+      "fix": "Add a visible mint 'Add' button (or icon button) at the end of the field, enabled once text is entered."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-640x400.png (Transfers shows one line '2 running, scan 0042.pdf failed') versus desktop/files-sample-1280x720.png ('2 going', per-file rows with 60% progress and 'Waiting')",
+      "defect": "At 640x400 the Transfers section collapses to a single unstyled summary line that hides all progress and buries a failure ('scan 0042.pdf failed') as inline text with no row or retry, and the wording changes from '2 going' to '2 running' for the same state.",
+      "fix": "Show at least one compact transfer row at small heights with name, progress/failed styling and a retry/cancel control, and use one status wording across sizes."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "desktop/files-sample-1280x720.png top-right 'Close files' pill, desktop/files-sample-640x400.png top-right",
+      "defect": "Files is a top-level tab reached from the tab bar, yet the page carries a 'Close files' button whose effect and purpose are unexplained, duplicating navigation and taking header space on the small window.",
+      "fix": "Remove 'Close files' (switching tabs already leaves Files) or relabel it to the action it performs, e.g. 'Disconnect'."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "desktop/signin-1280x720.png, desktop/signin-640x400.png (header top-right shows mint-dot 'Hosting' pill while the page is Sign in to Secpar)",
+      "defect": "The signed-out desktop screen still shows 'Hosting' as an active mint status, implying this PC is already serving friends while the account is signed out.",
+      "fix": "Hide the Hosting pill when signed out or show a neutral signed-out state."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "android/computers-signedin-phone.png, -land.png, -dex.png, -small.png (mint online dot before the title plus ping bars + '15 ms') versus desktop/owned-preview-sample-1280x720.png (ping bars only on the selected card)",
+      "defect": "The Android featured card stacks two 'online' indicators (an unlabelled mint dot and the ping meter) while the desktop selected card shows only the meter, breaking the one-indicator-per-state rule and leaving the dot unexplained on the online card.",
+      "fix": "Drop the dot on the selected/featured card and let the ping meter (or a short status word) carry the state, matching desktop."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "desktop/settings-host-sample-1280x720.png, desktop/settings-host-sample-640x400.png ('Studio PC' field with mint focus-style border at top)",
+      "defect": "The host PC name is presented as an unlabelled text field with a bright mint focus ring at rest, so it reads ambiguously as a page title or an actively focused input rather than an editable name setting, and it out-shouts the live 'Connected now' card.",
+      "fix": "Label the field (e.g. 'This PC') and use a neutral rest border, reserving the mint ring for actual focus."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "low",
+      "evidence": "desktop/signin-1280x720.png, desktop/signin-640x400.png, android/computers-empty-phone.png, android/computers-empty-land.png, android/computers-empty-dex.png (Computers tab/section marked active with a filled mint pill)",
+      "defect": "On the signed-out screens the 'Computers' tab is filled mint like the primary Sign in button, naming a content area that does not exist yet and competing with the one action the page offers.",
+      "fix": "While signed out, show the nav in a neutral state with no tab selected (or hide the nav), so Sign in is the only mint element."
+    },
+    {
+      "criterion": "polish",
+      "severity": "low",
+      "evidence": "desktop/stream-stats-menu-sample-1280x720.png, desktop/stream-stats-menu-sample-640x400.png (stats panel x=59-299 under the logo/ping meter; ascent-bars icon at x~823 in the 1280 bar, ~476 in the 640 bar)",
+      "defect": "The stats popover opens flush-left under the logo, 400-760 px from the bar's right-hand icon group (the ascending-bars icon that logically opens it), with no trigger shown in an active state, so the panel looks detached from its control.",
+      "fix": "Anchor the popover under the ascending-bars icon it belongs to and show that icon in the open/active state while the panel is visible."
+    }
+  ],
+  "strengths": [
+    "The hero computer card is an unmistakable focal point at every size: bold machine name, ping-bar latency readout, and one full-width mint Connect pill, with the landscape phone card now a properly proportioned two-column hero rather than a slit.",
+    "The Signal visual system holds together across desktop and Android: near-black surfaces, mint active pills and tabs with dark-on-mint text, consistent toggle/segment/slider controls, crisp line icons and pill radii that feel deliberate rather than default-toolkit.",
+    "State-specific layouts mostly read at a glance: the phone's request card with a mint Accept, the small-phone variant that wraps Decline/Accept below the name, the terse error banner with Retry, and the clean signed-out form are all good foundations to keep."
+  ]
+}
