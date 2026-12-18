@@ -279,12 +279,18 @@ impl View {
     /// One line for when there is no room for rows: what is running and what failed.
     pub fn summary(&self) -> String {
         let running = self.transfers.iter().filter(|t| !t.finished()).count();
-        let failed = self.transfers.iter().filter(|t| t.phase == Phase::Failed && t.error != "Cancelled").count();
-        match (running, failed) {
-            (0, 0) => format!("{} finished", self.transfers.len()),
-            (0, f) => format!("{f} failed"),
-            (r, 0) => format!("{r} running"),
-            (r, f) => format!("{r} running, {f} failed"),
+        let failed: Vec<&Transfer> = self.transfers.iter().filter(|t| t.phase == Phase::Failed && t.error != "Cancelled").collect();
+        // A single failure is named, so the line says which file needs another try.
+        let failed_text = match failed.as_slice() {
+            [] => String::new(),
+            [one] => format!("{} failed", one.name),
+            many => format!("{} failed", many.len()),
+        };
+        match (running, failed.is_empty()) {
+            (0, true) => format!("{} finished", self.transfers.len()),
+            (0, false) => failed_text,
+            (r, true) => format!("{r} running"),
+            (r, false) => format!("{r} running, {failed_text}"),
         }
     }
     pub fn clear_finished(&mut self) {
@@ -1171,7 +1177,10 @@ impl Panel {
             let mut toggle = None;
             let (mut menu, mut moving) = (None, None);
             let shown = self.view.shown();
-            design::scroll(ui, egui::ScrollArea::vertical().auto_shrink([false, false]).min_scrolled_height(0.).max_height((inner - heading_height).max(0.)), |ui| {
+            // A list longer than its box ends on a whole row; the scroll handle says there is more.
+            let room = (inner - heading_height).max(0.);
+            let room = if shown.len() as f32 * ROW > room && room >= ROW { (room / ROW).floor() * ROW } else { room };
+            design::scroll(ui, egui::ScrollArea::vertical().auto_shrink([false, false]).min_scrolled_height(0.).max_height(room), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 if shown.is_empty() {
                     ui.add_space(12.);
@@ -1697,7 +1706,7 @@ mod tests {
         for (id, phase) in [("a", Phase::Done), ("b", Phase::Failed), ("c", Phase::Active)] {
             v.apply(Notice::Transfer(transfer(id, phase)));
         }
-        assert_eq!(v.summary(), "1 running, 1 failed");
+        assert_eq!(v.summary(), "1 running, b failed");
         v.clear_finished();
         assert_eq!(v.summary(), "1 running");
         assert_eq!(v.visible(0).1, 1);
