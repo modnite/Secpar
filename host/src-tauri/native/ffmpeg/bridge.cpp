@@ -130,16 +130,7 @@ struct Encoder {
         // frame heals by itself instead of needing a key frame (which comes out blocky at the
         // stream's per-frame budget). Key frames remain for a device that joins.
         const std::string cycle = std::to_string(rate / 2 < 10 ? 10 : rate / 2);
-        if (std::strcmp(backend,"nvenc") == 0) {
-            set("preset", quality == 2 ? "p7" : quality == 1 ? "p4" : "p1");
-            set("tune","ull"); set("rc","cbr"); set("rc-lookahead","0");
-            set("zerolatency","1"); set("delay","0"); set("forced-idr","1");
-            if (refresh) {
-                // NVENC takes the cycle from the GOP length and then makes the GOP infinite.
-                set("intra-refresh","1");
-                codec->gop_size = codec->keyint_min = std::stoi(cycle);
-            }
-        } else if (qsv) {
+        if (qsv) {
             set("preset", quality == 2 ? "slow" : quality == 1 ? "medium" : "veryfast");
             // Without low power (no fixed-function encoder) one frame took 20-28 ms on a friend's
             // GPU: about 35-50 fps. Two frames in flight let the GPU start the next while it

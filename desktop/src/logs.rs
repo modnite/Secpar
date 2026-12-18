@@ -1,7 +1,7 @@
 //! Settings, General, Logs. View logs saves this computer's connection, hosting and crash logs as
 //! one file in Downloads/Secpar/logs and opens it in the app's own viewer, which also says where
 //! the file is. Send logs sends them to the Secpar account service, where the developer reads
-//! them (kept 30 days). With "Send logs after each session" on (opt-in), they go there by
+//! them (kept 30 days). With "Auto-send logs" on (opt-in), they go there by
 //! themselves, quietly, when a stream from or to this computer ends. Crash reports are separate
 //! and go whatever the switch says.
 use eframe::egui;
@@ -113,7 +113,7 @@ fn send_with(session: Option<String>) -> Result<String, String> {
     })
 }
 
-/// The "Send logs after each session" switch, kept by itself so the hosting side and the stream
+/// The "Auto-send logs" switch, kept by itself so the hosting side and the stream
 /// read the same answer without holding the client settings.
 static AFTER_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -138,7 +138,7 @@ pub(crate) fn after_session(what: String) {
             // Let the last lines of the stream reach the log first.
             std::thread::sleep(std::time::Duration::from_secs(2));
             let text = format!(
-                "Sent by itself after a session ended (Settings, General, Send logs after each session).\n{what}\nSecpar {} on {} {}\n",
+                "Sent by itself after a session ended (Settings, General, Auto-send logs).\n{what}\nSecpar {} on {} {}\n",
                 env!("CARGO_PKG_VERSION"),
                 std::env::consts::OS,
                 std::env::consts::ARCH
@@ -297,7 +297,7 @@ impl Panel {
         let busy = self.busy.load(std::sync::atomic::Ordering::Relaxed);
         let mut changed = false;
         design::group(ui, "Logs", |ui| {
-            design::row(ui, "Send logs to Secpar", |ui| {
+            design::tip(ui, "Sends this computer's recent logs to the developer.", |ui| design::row(ui, "Send logs to Secpar", |ui| {
                 if ui.add_enabled(!busy, design::pill("Send", false).min_size(egui::vec2(104., design::CONTROL))).clicked() {
                     self.busy.store(true, std::sync::atomic::Ordering::Relaxed);
                     let (note, busy, ctx) = (self.note.clone(), self.busy.clone(), ui.ctx().clone());
@@ -308,16 +308,16 @@ impl Panel {
                         ctx.request_repaint();
                     });
                 }
-            });
+            }));
             // Opt-in, off until turned on. Crash reports go either way.
-            let label = "Send logs after each session";
-            let flipped = design::row(ui, label, |ui| design::switch(ui, after_session, label));
+            let label = "Auto-send logs";
+            let flipped = design::tip(ui, "Sends the logs by themselves after each session ends.", |ui| design::row(ui, label, |ui| design::switch(ui, after_session, label)));
             if flipped {
                 set_after_session(*after_session);
                 changed = true;
             }
-            design::row(ui, "This computer's logs", |ui| {
-                if ui.add_enabled(!busy, design::pill("View", false).min_size(egui::vec2(104., design::CONTROL))).clicked() {
+            design::tip(ui, "Saves this computer's logs to a folder and opens them here.", |ui| design::row(ui, "View logs", |ui| {
+                if ui.add_enabled(!busy, design::pill("Open", false).min_size(egui::vec2(104., design::CONTROL))).clicked() {
                     self.busy.store(true, std::sync::atomic::Ordering::Relaxed);
                     let (note, busy, viewer, ctx) = (self.note.clone(), self.busy.clone(), self.viewer.clone(), ui.ctx().clone());
                     std::thread::spawn(move || {
@@ -332,7 +332,7 @@ impl Panel {
                         ctx.request_repaint();
                     });
                 }
-            });
+            }));
             if let Some(text) = self.note.lock().unwrap().as_ref() {
                 ui.add(egui::Label::new(egui::RichText::new(text).color(design::MUTED)).wrap());
                 ui.add_space(4.);

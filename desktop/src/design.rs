@@ -325,13 +325,38 @@ pub fn value_width(ui: &egui::Ui) -> f32 {
     (ui.available_width() * 0.5).clamp(120., 220.)
 }
 
+/// What the setting does, on hover over the row's name (owner, 2026-12-18: every setting has
+/// one). Rows drawn inside `contents` pick it up.
+pub fn tip<R>(ui: &mut egui::Ui, text: &str, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let id = egui::Id::new("design-row-tip");
+    let before = ui.ctx().data(|d| d.get_temp::<String>(id));
+    ui.ctx().data_mut(|d| d.insert_temp(id, text.to_string()));
+    let inner = contents(ui);
+    ui.ctx().data_mut(|d| match before { Some(b) => d.insert_temp(id, b), None => d.remove::<String>(id) });
+    inner
+}
+/// A settings row's name, with the tooltip [tip] set for it.
+fn row_label(ui: &mut egui::Ui, label: egui::Label) {
+    let text = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::new("design-row-tip"))).filter(|t| !t.is_empty());
+    let name = label.text().to_string();
+    let response = ui.add(label.sense(egui::Sense::hover()));
+    if let Some(text) = text {
+        // Layout review: one row's tooltip shown open (SECPAR_REVIEW_TIP=its name).
+        #[cfg(feature = "ui-review")]
+        if std::env::var("SECPAR_REVIEW_TIP").is_ok_and(|t| t == name) {
+            egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), response.id, &response).show(|ui| { ui.label(&text); });
+        }
+        response.on_hover_text(&text).on_disabled_hover_text(&text);
+    }
+}
+
 /// One settings row: the label at the left, its control at the right edge.
 pub fn row<R>(ui: &mut egui::Ui, label: &str, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let width = ui.available_width();
     let value = value_width(ui);
     ui.allocate_ui_with_layout(egui::vec2(width, CONTROL + 8.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.allocate_ui_with_layout(egui::vec2((width - value - 8.).max(60.), CONTROL), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.add(egui::Label::new(label).truncate());
+            row_label(ui, egui::Label::new(label).truncate());
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), contents).inner
     })
@@ -420,7 +445,7 @@ pub fn pills_row(ui: &mut egui::Ui, label: &str, options: &[&str], chosen: usize
     let label_w = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), egui::FontId::proportional(14.), TEXT).size().x);
     if label_w + 16. + pills_w > ui.available_width() {
         ui.add_space(6.);
-        ui.label(label);
+        row_label(ui, egui::Label::new(label));
         ui.add_space(4.);
         let picked = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), CONTROL + 6.), egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.allocate_ui_with_layout(egui::vec2(pills_w, CONTROL + 6.), egui::Layout::left_to_right(egui::Align::Center), |ui| pills(ui, options, chosen)).inner
@@ -429,7 +454,7 @@ pub fn pills_row(ui: &mut egui::Ui, label: &str, options: &[&str], chosen: usize
         return picked;
     }
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), CONTROL + 12.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.label(label);
+        row_label(ui, egui::Label::new(label));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // Right to left: lay the pills out in a left-to-right child at the far right.
             let font = egui::FontId::proportional(12.5);
@@ -458,7 +483,7 @@ pub fn choice_row(ui: &mut egui::Ui, id: &str, label: &str, options: &[&str], ch
 /// A stepped slider: a mint track and knob, with the chosen step's words in the display face.
 pub fn steps_row(ui: &mut egui::Ui, label: &str, steps: &[&str], chosen: usize) -> Option<usize> {
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), CONTROL + 10.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.label(label);
+        row_label(ui, egui::Label::new(label));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let text = steps.get(chosen).copied().unwrap_or("");
             let (value, _) = ui.allocate_exact_size(egui::vec2(76., CONTROL), egui::Sense::hover());

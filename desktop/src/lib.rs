@@ -289,6 +289,9 @@ fn settings_sections() -> &'static [(icons::Icon, &'static str)] {
 }
 const SECTION_HOST: usize = 1;
 fn section_index(name: &str) -> usize { settings_sections().iter().position(|(_, n)| *n == name).unwrap_or(0) }
+/// The Computers footer's lists.
+#[derive(Clone, Copy, PartialEq)]
+enum Footer { Connected, Paired }
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
     Computers,
@@ -309,7 +312,7 @@ struct App {
     tray: Option<tray::Tray>,
     updates: updates::Panel,
     logs: logs::Panel,
-    /// When the last viewer leaves this computer, for Send logs after each session.
+    /// When the last viewer leaves this computer, for Auto-send logs.
     #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     host_session: logs::HostSession,
     client: client_settings::Settings,
@@ -714,6 +717,57 @@ impl App {
         #[cfg(feature="ui-review")]
         if std::env::var_os("SECPAR_REVIEW_LOGS").is_some() { app.logs.open_for_review(); }
         app
+    }
+    /// Computers' footer: who is on this computer now and the devices with access, each a line
+    /// with its count. One opens at a time, above the lines, so the computers keep the page.
+    fn footer_ui(&mut self, ui: &mut egui::Ui, max_list_height: f32) {
+        let key = egui::Id::new("computers-footer");
+        let owner = self.account.user.as_ref().map(|u| u.handle.clone());
+        let review = std::env::var("SECPAR_REVIEW_FOOTER").ok().filter(|_| cfg!(feature = "ui-review"));
+        let mut open: Option<Footer> = ui.ctx().data(|d| d.get_temp(key)).or(match review.as_deref() {
+            Some("connected") => Some(Footer::Connected),
+            Some("paired") => Some(Footer::Paired),
+            _ => None,
+        });
+        let connected = self.hosting.connected_count(ui.ctx(), owner.as_deref());
+        let sections = [(Footer::Connected, "Connected now", connected), (Footer::Paired, "Devices with access", self.hosting.paired_count())];
+        // Closed, it is a plain status line; open, a surface holds the list above it.
+        let frame = if open.is_some() { design::surface().inner_margin(egui::Margin::symmetric(12, 8)) }
+            else { egui::Frame::NONE.inner_margin(egui::Margin { left: 2, right: 2, top: 8, bottom: 0 }) };
+        if open.is_none() {
+            let r = ui.available_rect_before_wrap();
+            ui.painter().hline(r.x_range(), r.top(), egui::Stroke::new(1_f32, design::LINE));
+        }
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(section) = open {
+                design::scroll(ui, egui::ScrollArea::vertical().id_salt(("computers-footer-list", section as u8)).max_height(max_list_height), |ui| {
+                    match section {
+                        Footer::Connected => self.hosting.connected_list_ui(ui, owner.as_deref()),
+                        Footer::Paired => self.hosting.paired_list_ui(ui),
+                    }
+                });
+                ui.add_space(6.);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.;
+                for (section, title, count) in sections {
+                    let text = format!("{title} ({count})");
+                    let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(13.), design::MUTED);
+                    let (rect, header) = ui.allocate_exact_size(egui::vec2(20. + galley.size().x, 22.), egui::Sense::click());
+                    let shown = open == Some(section);
+                    let colour = if shown || header.hovered() { design::TEXT } else { design::MUTED };
+                    icons::paint(ui, if shown { icons::Icon::ChevronDown } else { icons::Icon::Chevron },
+                        egui::Rect::from_min_size(egui::pos2(rect.min.x, rect.center().y - 8.), egui::vec2(16., 16.)), colour);
+                    ui.painter().text(egui::pos2(rect.min.x + 20., rect.center().y), egui::Align2::LEFT_CENTER, &text, egui::FontId::proportional(13.), colour);
+                    header.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::CollapsingHeader, true, &text));
+                    if header.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        open = if shown { None } else { Some(section) };
+                    }
+                }
+            });
+        });
+        ui.ctx().data_mut(|d| match open { Some(section) => d.insert_temp(key, section), None => d.remove::<Footer>(key) });
     }
     fn start(&mut self, ctx: &egui::Context) {
         if self.command.is_some() {
@@ -2054,6 +2108,16 @@ impl App {
                         }
                         ctx.data_mut(|d| d.insert_temp(key, section));
                     } else {
+                        // Who is on this computer and who may connect, at a glance under the
+                        // computers (owner, 2026-12-18: not buried in Settings).
+                        if self.hosting.available() {
+                            let max_list_height = (ui.available_height() * 0.45).max(44.);
+                            egui::TopBottomPanel::bottom("this-computer-footer")
+                                .resizable(false)
+                                .show_separator_line(false)
+                                .frame(egui::Frame::NONE.inner_margin(egui::Margin { top: 12, ..Default::default() }))
+                                .show_inside(ui, |ui| self.footer_ui(ui, max_list_height));
+                        }
                         ui.add_space(8.);
                         // Narrow windows keep the Android-style card order and scroll as one list.
                         let shown = design::to_window_edge(ui, |ui| design::scroll(ui, egui::ScrollArea::vertical().id_salt("computers-page").auto_shrink([false, false]), |ui| {

@@ -126,7 +126,7 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, initialPage: 
         }
         // The list hangs under the control that opened it, kept inside the screen.
         val top = StreamMenuModel.panelTop(strip).dp
-        val width = if (page == MenuPage.STATS) 300.dp else if (page == MenuPage.MIC_SOURCE || page == MenuPage.CAM_SOURCE || page == MenuPage.MORE || page == MenuPage.AUDIO) 260.dp else 240.dp
+        val width = if (page == MenuPage.STATS) 300.dp else if (page == MenuPage.RESOLUTION) 320.dp else if (page == MenuPage.MIC_SOURCE || page == MenuPage.CAM_SOURCE || page == MenuPage.MORE || page == MenuPage.AUDIO) 260.dp else 240.dp
         val start = (MenuTokens.BUTTON_MARGIN.dp + pageX).coerceAtMost(maxWidth - width - 12.dp).coerceAtLeast(12.dp)
         val shown = page
         val listMax = (maxHeight - top - 12.dp).coerceAtLeast(120.dp)
@@ -227,7 +227,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                     Spacer(Modifier.width(4.dp))
                     if (state.displays.size > 1) Drop(MenuPage.DISPLAYS, R.drawable.lucide_monitor, "Display",
                         state.displays.firstOrNull { it.id == state.display }?.name ?: "Display")
-                    Drop(MenuPage.RESOLUTION, R.drawable.lucide_ratio, "Quality", qualityLabel(state.sizeW, state.sizeH, state.decoder))
+                    Drop(MenuPage.RESOLUTION, R.drawable.lucide_ratio, "Quality", qualityLabel(state.sizeW, state.sizeH, state.fps, state.decoder))
                 }
                 Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(20.dp).background(Color(0xFF2A3340)))
                 @Composable
@@ -313,27 +313,35 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
         while (true) { audioDetails = a.audioDetails(); delay(1000) }
     }
     CompositionLocalProvider(LocalFirstRow provides first) {
-    Column(modifier.widthIn(max = MenuTokens.PANEL_WIDTH.dp).fillMaxWidth()
+    // Quality's rows of pills need more room than a list of rows.
+    Column(modifier.widthIn(max = if (page == MenuPage.RESOLUTION) 330.dp else MenuTokens.PANEL_WIDTH.dp).fillMaxWidth()
         .clip(RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
         .background(MenuColors.fill)
         .border(1.dp, Color(MenuTokens.LINE), RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
         .verticalScroll(rememberScrollState()).padding(MenuTokens.PANEL_PADDING.dp)) {
             when (page) {
                 MenuPage.RESOLUTION -> {
-                    // Quality: the stream's size, then how this device decodes it, as on the desktop.
+                    // Quality: size, frame rate and bitrate, then how this device decodes it, as on the
+                    // desktop (owner, 2026-12-18: all three change while connected).
+                    val sizes = STREAM_SIZES.reversed()
                     PanelHeading("Resolution")
-                    STREAM_SIZES.reversed().forEach { (w, h) -> StreamMenuRow(R.drawable.lucide_ratio, sizeLabel(w, h), checked = w == state.sizeW && h == state.sizeH) {
-                        if (w != state.sizeW || h != state.sizeH) { state.sizeW = w; state.sizeH = h; a.selectSize(w, h) }
-                        close()
-                    } }
-                    MenuDivider()
-                    PanelHeading("Decoder")
-                    DECODERS.filter { it.first != "software" || state.softwareDecoder }.forEach { (id, label) ->
-                        StreamMenuRow(R.drawable.lucide_cpu, label, checked = state.decoder == id) {
-                            if (state.decoder != id) { state.decoder = id; a.setDecoder(id) }
-                            close()
-                        }
+                    MenuPills(sizes.map { (w, h) -> sizeLabel(w, h) }, sizes.indexOfFirst { (w, h) -> w == state.sizeW && h == state.sizeH }) { i ->
+                        val (w, h) = sizes[i]; state.sizeW = w; state.sizeH = h; a.selectSize(w, h)
                     }
+                    val rates = com.pcremote.settings.SettingsModel.FRAME_RATES
+                    PanelHeading("Frame rate")
+                    MenuPills(rates.map { "$it fps" }, rates.indexOf(state.fps)) { i -> state.fps = rates[i]; a.setRate(state.fps, state.bitrateMbps) }
+                    val rateSteps = com.pcremote.settings.SettingsModel.BITRATES_MBPS
+                    PanelHeading("Bitrate (Mb/s)")
+                    MenuPills(rateSteps.map { if (it == 0) "Auto" else "$it" }, rateSteps.indexOf(state.bitrateMbps)) { i ->
+                        state.bitrateMbps = rateSteps[i]; a.setRate(state.fps, state.bitrateMbps)
+                    }
+                    val decoders = DECODERS.filter { it.first != "software" || state.softwareDecoder }
+                    PanelHeading("Decoder")
+                    MenuPills(decoders.map { if (it.second == "Automatic") "Auto" else it.second }, decoders.indexOfFirst { it.first == state.decoder }) { i ->
+                        val id = decoders[i].first; state.decoder = id; a.setDecoder(id)
+                    }
+                    Spacer(Modifier.height(4.dp))
                 }
                 MenuPage.MORE -> {
                     StreamMenuRow(R.drawable.lucide_keyboard, "Ctrl+Alt+Del") { a.shortcut(Shortcut.CTRL_ALT_DEL); close() }
@@ -409,11 +417,29 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
     }
 }
 
-/** The Quality chip's value: the size and the decoder, "720p · Auto". */
-internal fun qualityLabel(w: Int, h: Int, decoder: String): String =
-    sizeLabel(w, h) + " · " + (DECODERS.firstOrNull { it.first == decoder }?.second?.let { if (it == "Automatic") "Auto" else it } ?: "Auto")
+/** The Quality chip's value: the size, frame rate and decoder, "720p60 · Auto". */
+internal fun qualityLabel(w: Int, h: Int, fps: Int, decoder: String): String =
+    sizeLabel(w, h).let { if (it.endsWith("p")) "$it$fps" else "$it $fps" } + " · " + (DECODERS.firstOrNull { it.first == decoder }?.second?.let { if (it == "Automatic") "Auto" else it } ?: "Auto")
 
 internal val DECODERS = listOf("auto" to "Automatic", "software" to "Software", "hardware" to "Hardware")
+
+/** One row of equal pills on a dark track, the chosen one mint, as the desktop's Quality menu. */
+@Composable
+private fun MenuPills(options: List<String>, chosen: Int, onPick: (Int) -> Unit) {
+    val c = LocalMidnight.current
+    Row(Modifier.fillMaxWidth().padding(horizontal = MenuTokens.ICON_X.dp, vertical = 4.dp).height(36.dp)
+        .clip(RoundedCornerShape(18.dp)).background(c.bg).padding(3.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        options.forEachIndexed { i, text ->
+            val on = i == chosen
+            // Each pill as wide as its words need, so "1080p" and "Native" never cut off.
+            Box(Modifier.weight(text.length.coerceAtLeast(3).toFloat()).fillMaxHeight().clip(RoundedCornerShape(15.dp)).background(if (on) c.accent else Color.Transparent)
+                .clickable(role = androidx.compose.ui.semantics.Role.RadioButton) { if (!on) onPick(i) }, contentAlignment = Alignment.Center) {
+                Text(text, color = if (on) c.onAccent else MenuColors.text, fontSize = 12.sp, maxLines = 1,
+                    fontWeight = if (on) androidx.compose.ui.text.font.FontWeight.Bold else null)
+            }
+        }
+    }
+}
 
 @Composable
 private fun PanelHeading(text: String) {

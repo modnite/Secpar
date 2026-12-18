@@ -145,7 +145,17 @@ class StreamController(
     }
 
     /** Asks the host to resize the running stream; it answers with a new `stream.ready`, no reconnect. */
-    fun selectSize(w: Int, h: Int) { send(Msg.StreamSize(w, h)) }
+    fun selectSize(w: Int, h: Int) { request = request?.copy(w = w, h = h); send(Msg.StreamSize(w, h)) }
+
+    /** Asks for the same stream again at another frame rate and bitrate ceiling, as [setFullColour] does. */
+    fun setRate(fps: Int, maxKbps: Int): Boolean {
+        val r = request ?: return false
+        if (r.fps == fps && r.maxKbps == maxKbps) return false
+        request = r.copy(fps = fps, maxKbps = maxKbps)
+        timeout?.cancel(); teardown(); send(Msg.StreamStop)
+        ask()
+        return true
+    }
 
     fun stop() {
         timeout?.cancel(); listen?.cancel(); listen = null

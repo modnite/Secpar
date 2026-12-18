@@ -66,7 +66,14 @@ fn divider(ui:&mut egui::Ui) {
     ui.add_space(5.);
 }
 
-use crate::client_settings::{SIZES,resolution_label};
+use crate::client_settings::{SIZES,RATES,BITRATES,auto_kbps,resolution_label};
+/// The stream bar's bitrate choices, in Mb/s, by [BITRATES].
+const BITRATE_SHORT:[&str;7]=["Auto","5","10","20","30","50","80"];
+/// Which of [BITRATES] the running stream asks for: Automatic when its ceiling is the automatic one.
+pub(crate) fn stream_bitrate_index(o:&session::Options)->usize {
+    if o.max_kbps==auto_kbps(o.width,o.height,o.fps) {return 0}
+    BITRATES.iter().position(|b|*b==o.max_kbps).unwrap_or(0)
+}
 
 const BARS_W: f32 = 16. * 6. - 2.;
 const GAP: f32 = 8.;
@@ -157,7 +164,7 @@ impl App {
             // first, then its size and quality in one chip (owner, 2026-12-18).
             let mut drops:Vec<(u8,Icon,&str,String,&str)>=Vec::new();
             if self.displays.len()>1 {drops.push((2,Icon::Display,"Display",display_name,"Display 88"));}
-            drops.push((4,Icon::Ratio,"Quality",quality_label(resolution_label(self.options.width,self.options.height),self.client.decoder),"Native · Software"));
+            drops.push((4,Icon::Ratio,"Quality",quality_label(resolution_label(self.options.width,self.options.height),self.options.fps,self.client.decoder),"Native 120 · Software"));
             // The microphone and camera chevrons take about one more glyph between them.
             // Files on the streamed computer (owner, 2026-12-15); a guest has no file access.
             let files_offered=!self.guest_session && self.computer.is_some();
@@ -439,7 +446,7 @@ impl App {
         }
         let mut chosen=None;
         let page=self.menu_page;
-        let w=if page==3 {300.} else if page>=5 {260.} else {240.};
+        let w=if page==3 || page==4 {300.} else if page>=5 {260.} else {240.};
         let at=egui::pos2(at.x.min(ctx.content_rect().width()-w-28.).max(12.),at.y);
         let panel=egui::Area::new(egui::Id::new("stream-menu-panel")).order(egui::Order::Foreground)
             .fixed_pos(at).show(ctx,|ui|{
@@ -448,25 +455,44 @@ impl App {
                     // Scroll bars beside the rows, not over them.
                     ui.spacing_mut().scroll=egui::style::ScrollStyle::solid();
                     if page==4 {
-                        // Quality: the stream's size, then how this computer decodes it.
+                        // Quality: the stream's size, frame rate and bitrate, then how this computer
+                        // decodes it (owner, 2026-12-18: all three change while connected).
+                        let pad=egui::Margin{left:FOOTER_LEFT as i8,right:FOOTER_LEFT as i8,top:0,bottom:0};
                         heading(ui,"Resolution");
-                        for (label,(w,h)) in SIZES {
-                            let current=self.options.width==w && self.options.height==h;
-                            if row(ui,Icon::Ratio,label,"",false,current,false).clicked(){
-                                if !current {self.options.width=w;self.options.height=h;self.send(Command::Size(w,h));self.resize_wait=Some((std::time::Instant::now(),(w,h)));}
-                                self.stream_menu_open=false;
-                            }
+                        let sizes:Vec<&str>=SIZES.iter().map(|(l,_)|*l).collect();
+                        let at=SIZES.iter().position(|(_,s)|*s==(self.options.width,self.options.height)).unwrap_or(usize::MAX);
+                        if let Some(i)=ui.push_id("quality-size",|ui|egui::Frame::new().inner_margin(pad).show(ui,|ui|design::segmented(ui,&sizes,at)).inner).inner {
+                            let (w,h)=SIZES[i].1;
+                            self.options.width=w;self.options.height=h;self.send(Command::Size(w,h));self.resize_wait=Some((std::time::Instant::now(),(w,h)));
                         }
-                        divider(ui);
+                        ui.add_space(8.);
+                        heading(ui,"Frame rate");
+                        let rates:Vec<String>=RATES.iter().map(|r|format!("{r} fps")).collect();
+                        let rates:Vec<&str>=rates.iter().map(|r|r.as_str()).collect();
+                        let at=RATES.iter().position(|r|*r==self.options.fps).unwrap_or(usize::MAX);
+                        let mut rate=None;
+                        if let Some(i)=ui.push_id("quality-rate",|ui|egui::Frame::new().inner_margin(pad).show(ui,|ui|design::segmented(ui,&rates,at)).inner).inner {rate=Some((RATES[i],stream_bitrate_index(&self.options)));}
+                        ui.add_space(8.);
+                        heading(ui,"Bitrate (Mb/s)");
+                        let at=stream_bitrate_index(&self.options);
+                        if let Some(i)=ui.push_id("quality-bitrate",|ui|egui::Frame::new().inner_margin(pad).show(ui,|ui|design::segmented(ui,&BITRATE_SHORT,at)).inner).inner {rate=Some((self.options.fps,i));}
+                        if let Some((fps,i))=rate {
+                            let kbps=if BITRATES[i]==0 {auto_kbps(self.options.width,self.options.height,fps)} else {BITRATES[i]};
+                            self.options.fps=fps;self.options.max_kbps=kbps;
+                            self.send(Command::Rate(fps,kbps));
+                        }
+                        ui.add_space(4.);
+                        ui.add_space(8.);
                         heading(ui,"Decoder");
-                        for preference in [video::Preference::Automatic,video::Preference::Software,video::Preference::HARDWARE] {
-                            if preference==video::Preference::HARDWARE && video::hardware_available()==Some(false){continue;}
-                            if row(ui,Icon::Decoder,preference.label(),"",false,self.client.decoder==preference,false).clicked(){
-                                if self.client.decoder!=preference {self.client.decoder=preference;self.client.save();self.decoder=None;self.ensure_video_decoder(ctx);self.client.active_decoder=None;self.send(Command::Keyframe);}
-                                self.stream_menu_open=false;
-                            }
+                        let prefs:Vec<video::Preference>=[video::Preference::Automatic,video::Preference::Software,video::Preference::HARDWARE].into_iter()
+                            .filter(|p|*p!=video::Preference::HARDWARE || video::hardware_available()!=Some(false)).collect();
+                        let names:Vec<&str>=prefs.iter().map(|p|decoder_short(*p)).collect();
+                        let at=prefs.iter().position(|p|*p==self.client.decoder).unwrap_or(usize::MAX);
+                        if let Some(i)=ui.push_id("quality-decoder",|ui|egui::Frame::new().inner_margin(pad).show(ui,|ui|design::segmented(ui,&names,at)).inner).inner {
+                            let preference=prefs[i];
+                            self.client.decoder=preference;self.client.save();self.decoder=None;self.ensure_video_decoder(ctx);self.client.active_decoder=None;self.send(Command::Keyframe);
                         }
-                        if let Some(active)=&self.client.active_decoder {ui.add_space(8.);ui.horizontal(|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(active).size(11.).color(MUTED));});}
+                        if let Some(active)=&self.client.active_decoder {ui.add_space(6.);ui.horizontal(|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(active).size(11.).color(MUTED));});}
                     } else if page==8 {
                         if row(ui,Icon::Keyboard,"Ctrl+Alt+Del","",false,false,false).clicked(){chosen=Some(More::CtrlAltDel);self.stream_menu_open=false;}
                         if row(ui,Icon::Keyboard,"Windows key","",false,false,false).clicked(){chosen=Some(More::WindowsKey);self.stream_menu_open=false;}
@@ -566,9 +592,10 @@ fn heading(ui:&mut egui::Ui,text:&str) {
     ui.add_space(2.);
 }
 
-/// The Quality chip's value: the stream's size and the decoder, "1280 × 720 · Auto".
-pub(crate) fn quality_label(size:&str,decoder:video::Preference)->String {
-    format!("{size} · {}",decoder_short(decoder))
+/// The Quality chip's value: the stream's size, frame rate and decoder, "1080p60 · Auto".
+pub(crate) fn quality_label(size:&str,fps:u32,decoder:video::Preference)->String {
+    let sep=if size.ends_with('p') {""} else {" "};
+    format!("{size}{sep}{fps} · {}",decoder_short(decoder))
 }
 
 #[cfg(test)]

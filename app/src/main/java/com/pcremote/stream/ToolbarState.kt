@@ -54,6 +54,9 @@ class ToolbarState {
     var filesOpen by mutableStateOf(false)
     /** How this device decodes the stream, as the Quality chip shows it. */
     var decoder by mutableStateOf("auto")
+    /** The running stream's frame rate and bitrate setting (Mb/s, 0 = Automatic), as the Quality menu shows them. */
+    var fps by mutableStateOf(com.pcremote.settings.SettingsModel.DEFAULT_FPS)
+    var bitrateMbps by mutableStateOf(com.pcremote.settings.SettingsModel.DEFAULT_BITRATE_MBPS)
     var softwareDecoder by mutableStateOf(true)
     /** Stream volume on this device, 0 to 1. */
     var volume by mutableStateOf(1f)
@@ -98,5 +101,7 @@ interface ToolbarActions {
     fun setFullColour(on: Boolean) {}
     /** The decoder for the running stream: "auto", "software" or "hardware". The stream is asked for again. */
     fun setDecoder(preference: String) {}
+    /** Frame rate and bitrate (Mb/s, 0 = Automatic) for the running stream; it is asked for again. */
+    fun setRate(fps: Int, bitrateMbps: Int) {}
     fun setVolume(v: Float) {}
 }

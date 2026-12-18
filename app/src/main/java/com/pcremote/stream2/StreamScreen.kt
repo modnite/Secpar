@@ -94,12 +94,13 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             this.shareClipboard = settings.shareClipboard; audioOn = settings.playHostAudio
             fullColour = settings.fullColour
             decoder = settings.decoder
+            fps = settings.frameRate; bitrateMbps = settings.bitrateMbps
             com.pcremote.prs.CodecPicker.preference = settings.decoder
             softwareDecoder = runCatching { com.pcremote.prs.CodecPicker.hasSoftware() }.getOrDefault(false)
         }
     }
 
-    // Leaving the stream ends the session: with "Send logs after each session" on, the log goes.
+    // Leaving the stream ends the session: with "Auto-send logs" on, the log goes.
     DisposableEffect(Unit) {
         val began = System.currentTimeMillis()
         onDispose {
@@ -441,6 +442,13 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 com.pcremote.prs.CodecPicker.preference = preference
                 moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
                 currentController.restart()
+            }
+            override fun setRate(fps: Int, bitrateMbps: Int) {
+                // Saved as the settings too, as the size is. The stream is asked for again.
+                settings.frameRate = fps; settings.bitrateMbps = bitrateMbps
+                val r = request(ctx, settings)
+                moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
+                currentController.setRate(r.fps, r.maxKbps)
             }
             override fun setVolume(v: Float) { pipe?.setVolume(v) }
             override fun selectSize(w: Int, h: Int) {

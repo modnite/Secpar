@@ -24,6 +24,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.*
@@ -218,7 +219,7 @@ fun FlatDropdown(label: String, value: String, options: List<String>, onPick: (I
     var open by remember { mutableStateOf(false) }
     Column(modifier) {
         if (label.isNotEmpty()) {
-            Text(label, color = c.textDim, style = MaterialTheme.typography.bodySmall)
+            HintLabel(label, c.textDim, MaterialTheme.typography.bodySmall)
             Spacer(Modifier.height(4.dp))
         }
         Box {
@@ -289,13 +290,44 @@ fun FlatSwitch(checked: Boolean, label: String, onChange: (Boolean) -> Unit) {
     }
 }
 
+/** What the setting does, shown by [HintLabel] for rows inside [Hint] (owner, 2026-12-18: every setting has one). */
+val LocalHint = staticCompositionLocalOf { "" }
+
+/** Gives the setting rows drawn in [content] a hint: on mouse hover or a long press on their name. */
+@Composable
+fun Hint(text: String, content: @Composable () -> Unit) {
+    CompositionLocalProvider(LocalHint provides text, content = content)
+}
+
+/** A setting's name, with the [LocalHint] text as its tooltip when there is one. */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+fun HintLabel(text: String, color: Color, style: androidx.compose.ui.text.TextStyle, modifier: Modifier = Modifier) {
+    val hint = LocalHint.current
+    val label = @Composable { Text(text, color = color, style = style, maxLines = 1,
+        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) }
+    if (hint.isEmpty()) { Box(modifier) { label() }; return }
+    val state = androidx.compose.material3.rememberTooltipState(isPersistent = false)
+    // Layout review: one row's hint shown open (screen renders).
+    if (ReviewHint.open == text) LaunchedEffect(Unit) { state.show() }
+    Box(modifier) {
+        androidx.compose.material3.TooltipBox(
+            positionProvider = androidx.compose.material3.TooltipDefaults.rememberPlainTooltipPositionProvider(),
+            tooltip = { PlainTooltip { Text(hint) } },
+            state = state,
+        ) { label() }
+    }
+}
+
+/** Which row's hint the screen renders show open; empty in the app. */
+object ReviewHint { var open = "" }
+
 /** One settings row, as on the desktop: the label at the left, its control at the right. */
 @Composable
 fun SettingRow(label: String, content: @Composable RowScope.() -> Unit) {
     val c = LocalMidnight.current
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, color = c.text, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
-            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(end = 8.dp))
+        HintLabel(label, c.text, MaterialTheme.typography.bodyMedium, Modifier.weight(1f).padding(end = 8.dp))
         content()
     }
 }

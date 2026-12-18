@@ -97,54 +97,84 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         // Smallest first, Native last, as on the desktop. A very narrow phone gets a dropdown.
                         val sizes = SettingsOptions.resolutions.reversed()
                         val narrow = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 360
-                        if (narrow) FlatDropdown(stringResource(R.string.pcr_resolution), SettingsOptions.resolutionPills.reversed()[sizes.indexOf(resolution).coerceAtLeast(0)],
-                            SettingsOptions.resolutionPills.reversed(), { i -> resolution = sizes[i]; model.resolution = resolution },
-                            Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp))
-                        else PillsRow(stringResource(R.string.pcr_resolution), SettingsOptions.resolutionPills.reversed(),
-                            sizes.indexOf(resolution)) { i ->
-                            resolution = sizes[i]; model.resolution = resolution
+                        Hint("The size of the picture asked for. Native is the computer's own screen size.") {
+                            if (narrow) FlatDropdown(stringResource(R.string.pcr_resolution), SettingsOptions.resolutionPills.reversed()[sizes.indexOf(resolution).coerceAtLeast(0)],
+                                SettingsOptions.resolutionPills.reversed(), { i -> resolution = sizes[i]; model.resolution = resolution },
+                                Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp))
+                            else PillsRow(stringResource(R.string.pcr_resolution), SettingsOptions.resolutionPills.reversed(),
+                                sizes.indexOf(resolution)) { i ->
+                                resolution = sizes[i]; model.resolution = resolution
+                            }
                         }
-                        PillsRow(stringResource(R.string.pcr_frame_rate), SettingsModel.FRAME_RATES.map { "$it" },
-                            SettingsModel.FRAME_RATES.indexOf(fps)) { i ->
-                            fps = SettingsModel.FRAME_RATES[i]; model.frameRate = fps
+                        Hint("Frames per second asked for. Higher is smoother and uses more data.") {
+                            PillsRow(stringResource(R.string.pcr_frame_rate), SettingsModel.FRAME_RATES.map { "$it" },
+                                SettingsModel.FRAME_RATES.indexOf(fps)) { i ->
+                                fps = SettingsModel.FRAME_RATES[i]; model.frameRate = fps
+                            }
                         }
                         // A stepped slider with the value in mint, as on the desktop.
-                        BitrateRow("Bitrate", bitrate) { bitrate = it; model.bitrateMbps = it }
-                        SwitchRow("Full colour (4:4:4)", fullColour) { fullColour = it; model.fullColour = it }
+                        Hint("The most video data per second. Automatic picks it from the size and frame rate and lowers it on a weak network.") {
+                            BitrateRow("Bitrate", bitrate) { bitrate = it; model.bitrateMbps = it }
+                        }
+                        Hint("Sharper coloured text, at about twice the data.") {
+                            SwitchRow("Full colour (4:4:4)", fullColour) { fullColour = it; model.fullColour = it }
+                        }
                     }
                     GroupText("Sound and clipboard") {
-                        SwitchRow("Play sound here", audio) { audio = it; model.playHostAudio = it }
-                        SwitchRow("Share clipboard", clipboard) { clipboard = it; model.shareClipboard = it }
+                        Hint("Plays the computer's sound on this device.") {
+                            SwitchRow("Play sound here", audio) { audio = it; model.playHostAudio = it }
+                        }
+                        Hint("Copy on one device, paste on the other.") {
+                            SwitchRow("Share clipboard", clipboard) { clipboard = it; model.shareClipboard = it }
+                        }
                     }
                     GroupText("Microphone and camera") {
                         // What the stream bar's microphone and camera send. The bar can change them too.
                         val mics = remember { com.pcremote.stream2.MicSources.list(ctx) }
                         val cams = remember { com.pcremote.stream2.CamSources.list(ctx) }
-                        FlatDropdown("Microphone", mics.firstOrNull { it.id == micSource }?.label ?: mics.first().label, mics.map { it.label },
-                            { i -> micSource = mics[i].id; model.micSource = micSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp))
-                        if (cams.size > 1) FlatDropdown("Camera", cams.firstOrNull { it.id == camSource }?.label ?: cams.first().label, cams.map { it.label },
-                            { i -> camSource = cams[i].id; model.camSource = camSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp))
+                        Hint("The microphone sent when you turn it on in the stream bar.") {
+                            FlatDropdown("Microphone", mics.firstOrNull { it.id == micSource }?.label ?: mics.first().label, mics.map { it.label },
+                                { i -> micSource = mics[i].id; model.micSource = micSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp))
+                        }
+                        Hint("The camera sent when you turn it on in the stream bar.") {
+                            if (cams.size > 1) FlatDropdown("Camera", cams.firstOrNull { it.id == camSource }?.label ?: cams.first().label, cams.map { it.label },
+                                { i -> camSource = cams[i].id; model.camSource = camSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp))
+                        }
                     }
                     GroupText("Touch") {
-                        SwitchRow(stringResource(R.string.pcr_haptics), haptics) { haptics = it; model.haptics = it }
-                        SwitchRow(stringResource(R.string.pcr_natural_scroll), natural) { natural = it; model.naturalScroll = it }
-                        SliderRow(R.string.pcr_pointer_speed, pointer, 0.5f..3f) { pointer = it; model.pointerSpeed = it }
-                        SliderRow(R.string.pcr_gyro_sensitivity, gyro, 0.25f..3f) { gyro = it; model.gyroSensitivity = it }
+                        Hint("A small buzz on taps and clicks.") {
+                            SwitchRow(stringResource(R.string.pcr_haptics), haptics) { haptics = it; model.haptics = it }
+                        }
+                        Hint("Two-finger scrolling moves the page the way your fingers go.") {
+                            SwitchRow(stringResource(R.string.pcr_natural_scroll), natural) { natural = it; model.naturalScroll = it }
+                        }
+                        Hint("How far the pointer moves for each swipe on the trackpad.") {
+                            SliderRow(R.string.pcr_pointer_speed, pointer, 0.5f..3f) { pointer = it; model.pointerSpeed = it }
+                        }
+                        Hint("How much tilting the device moves a controller's gyro aim.") {
+                            SliderRow(R.string.pcr_gyro_sensitivity, gyro, 0.25f..3f) { gyro = it; model.gyroSensitivity = it }
+                        }
                     }
                     GroupText("Keyboard and mouse") {
                         // A hardware keyboard's chords that stay on this device: + Q disconnects, + S hides the button.
                         val all = com.pcremote.stream2.EscapeKeys.entries
-                        PillsRow("Release keys", all.map { it.label }, all.indexOf(escapeKeys)) { i ->
-                            escapeKeys = all[i]; model.escapeKeys = escapeKeys
+                        Hint("Hold these on a keyboard to get it back during a stream.") {
+                            PillsRow("Release keys", all.map { it.label }, all.indexOf(escapeKeys)) { i ->
+                                escapeKeys = all[i]; model.escapeKeys = escapeKeys
+                            }
                         }
                         // Text, hand and resize cursors from the computer: its picture of them, or this device's own.
-                        PillsRow("Cursor", listOf("Host's arrow", "My arrow"), if (deviceCursors) 1 else 0) { i ->
-                            deviceCursors = i == 1; model.deviceCursors = deviceCursors
+                        Hint("Text, hand and resize pointers as the computer draws them, or as this device does.") {
+                            PillsRow("Cursor", listOf("Host's arrow", "My arrow"), if (deviceCursors) 1 else 0) { i ->
+                                deviceCursors = i == 1; model.deviceCursors = deviceCursors
+                            }
                         }
                     }
                     GroupText("Controllers") {
-                        PillsRow("Appears as", PadKinds.ALL.map { it.second }, PadKinds.ALL.indexOfFirst { it.first == padKind }) { i ->
-                            padKind = PadKinds.ALL[i].first; model.padKind = padKind
+                        Hint("The controller the computer sees when you use one here.") {
+                            PillsRow("Appears as", PadKinds.ALL.map { it.second }, PadKinds.ALL.indexOfFirst { it.first == padKind }) { i ->
+                                padKind = PadKinds.ALL[i].first; model.padKind = padKind
+                            }
                         }
                     }
                     WakeGroup()
@@ -179,15 +209,15 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         var note by remember { mutableStateOf<String?>(null) }
                         var sessionLogs by remember { mutableStateOf(model.sendSessionLogs) }
                         var viewing by remember { mutableStateOf<com.pcremote.account.Diagnostics.Saved?>(null) }
-                        SettingRow("Send logs to Secpar") {
+                        Hint("Sends this device's recent logs to the developer.") { SettingRow("Send logs to Secpar") {
                             GhostButton("Send", {
                                 busy = true
                                 scope.launch { note = com.pcremote.account.Diagnostics.send(ctx); busy = false }
                             }, compact = true, enabled = !busy)
-                        }
-                        SwitchRow("Send logs after each session", sessionLogs) { sessionLogs = it; model.sendSessionLogs = it }
-                        SettingRow("This device's logs") {
-                            GhostButton("View", {
+                        } }
+                        Hint("Sends the logs by themselves after each session ends.") { SwitchRow("Auto-send logs", sessionLogs) { sessionLogs = it; model.sendSessionLogs = it } }
+                        Hint("Saves this device's logs to a folder and opens them here.") { SettingRow("View logs") {
+                            GhostButton("Open", {
                                 busy = true
                                 scope.launch {
                                     com.pcremote.account.Diagnostics.save(ctx)
@@ -196,7 +226,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                                     busy = false
                                 }
                             }, compact = true, enabled = !busy)
-                        }
+                        } }
                         note?.let { Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(end = 8.dp, bottom = 8.dp)) }
                         viewing?.let { LogViewer(it) { viewing = null } }
                     }
@@ -251,7 +281,7 @@ private fun PillsRow(label: String?, options: List<String>, chosen: Int, onPick:
     val c = LocalMidnight.current
     val h = rememberHaptics()
     Column(Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        label?.let { Text(it, color = c.text, style = MaterialTheme.typography.bodyMedium) }
+        label?.let { HintLabel(it, c.text, MaterialTheme.typography.bodyMedium) }
         // Scrolls sideways on a narrow phone rather than wrapping onto a second row. The track is drawn
         // outside the scroll so it keeps its round ends; inside it, 480p to Native fit a 411 dp phone.
         Row(Modifier.clip(MidnightShapes.pill).background(c.bg).horizontalScroll(rememberScrollState()).padding(3.dp),
@@ -279,7 +309,7 @@ private fun BitrateRow(label: String, mbps: Int, onChange: (Int) -> Unit) {
     val source = remember { MutableInteractionSource() }
     Column(Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(label, color = c.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            HintLabel(label, c.text, MaterialTheme.typography.bodyMedium, Modifier.weight(1f))
             Text(if (mbps == 0) "Automatic" else "$mbps Mb/s", color = c.accent, style = com.pcremote.ui.theme.displayStyle(15))
         }
         val colors = SliderDefaults.colors(thumbColor = c.accent, activeTrackColor = c.accent, inactiveTrackColor = c.surfaceHigh,
@@ -309,11 +339,17 @@ private fun WakeGroup() {
                 verticalAlignment = Alignment.CenterVertically) {
                 RadioButton(selected = option == method, onClick = null)
                 Spacer(Modifier.width(10.dp))
-                Text(stringResource(when (option) {
-                    WakeMethod.LOCAL -> R.string.secpar_wake_local
-                    WakeMethod.WEBHOOK -> R.string.secpar_wake_webhook
-                    WakeMethod.HOME_ASSISTANT -> R.string.secpar_wake_ha
-                }), color = c.text, style = MaterialTheme.typography.bodyMedium)
+                Hint(when (option) {
+                    WakeMethod.LOCAL -> "Wakes the computer from this network."
+                    WakeMethod.WEBHOOK -> "Opens your link to wake the computer from anywhere."
+                    WakeMethod.HOME_ASSISTANT -> "Asks your Home Assistant to wake the computer."
+                }) {
+                    HintLabel(stringResource(when (option) {
+                        WakeMethod.LOCAL -> R.string.secpar_wake_local
+                        WakeMethod.WEBHOOK -> R.string.secpar_wake_webhook
+                        WakeMethod.HOME_ASSISTANT -> R.string.secpar_wake_ha
+                    }), c.text, MaterialTheme.typography.bodyMedium)
+                }
             }
         }
         if (method != WakeMethod.LOCAL) {
@@ -396,7 +432,7 @@ private fun SliderRow(title: Int, value: Float, range: ClosedFloatingPointRange<
     val source = remember { MutableInteractionSource() }
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(title), color = c.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            HintLabel(stringResource(title), c.text, MaterialTheme.typography.bodyMedium, Modifier.weight(1f))
             Text("%.1f×".format(value), color = c.textDim, style = MaterialTheme.typography.bodySmall)
         }
         val colors = SliderDefaults.colors(thumbColor = c.accent, activeTrackColor = c.accent, inactiveTrackColor = c.surfaceHigh)
