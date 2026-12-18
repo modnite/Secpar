@@ -376,3 +376,18 @@ fun SignalGlyph(ms: Int, modifier: Modifier = Modifier) {
         }
     }
 }
+
+/**
+ * A ghost button that copies [text]. Android 13 and later show their own "Copied" panel, so only
+ * older versions turn the button's words into "Copied" for a moment: one sign either way.
+ */
+@Composable
+fun CopyButton(label: String, text: () -> String, compact: Boolean = true) {
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) { if (copied) { kotlinx.coroutines.delay(1500); copied = false } }
+    GhostButton(if (copied) "Copied" else label, {
+        clipboard.setText(androidx.compose.ui.text.AnnotatedString(text()))
+        if (Build.VERSION.SDK_INT < 33) copied = true
+    }, compact = compact)
+}

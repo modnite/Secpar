@@ -203,6 +203,7 @@ private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: Acc
     val c = LocalMidnight.current
     val label = FriendsModel.label(friend, ownId)
     var settingsOpen by remember(friend.id) { mutableStateOf(false) }
+    var confirmRemove by remember(friend.id) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Avatar(friend.handle)
@@ -223,7 +224,12 @@ private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: Acc
             }
             AnchoredMenu(friend.handle, listOf(
                 MenuItem(R.drawable.lucide_ban, FriendsModel.BLOCK) { acts.friend(FriendAction.BLOCK, friend.id) },
-                MenuItem(R.drawable.lucide_user_minus, FriendsModel.removeText(friend)) { acts.friend(FriendAction.REMOVE, friend.id) },
+                // Removing a friend can't be undone from here (they would have to accept a new
+                // request), so it asks once more, as Forget does: the row turns into "Tap again".
+                MenuItem(R.drawable.lucide_user_minus, if (confirmRemove) androidx.compose.ui.res.stringResource(R.string.pcr_pw_tap_again) else FriendsModel.removeText(friend),
+                    destructive = friend.accepted, keepOpen = friend.accepted && !confirmRemove) {
+                    if (!friend.accepted || confirmRemove) acts.friend(FriendAction.REMOVE, friend.id) else confirmRemove = true
+                },
             ))
         }
         // What this friend may do on your computers, behind the gear as on the desktop.

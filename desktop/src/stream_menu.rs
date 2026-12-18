@@ -486,7 +486,7 @@ impl App {
                                 if self.audio.is_none() && self.audio_error.is_none() {ui.label(egui::RichText::new(AUDIO_OFF).size(12.).color(MUTED));}
                                 if let Some(details)=&details {ui.label(egui::RichText::new(details).size(12.).color(TEXT));}
                             });
-                            if let Some(details)=details {if row(ui,Icon::Clipboard,"Copy details","",false,false,false).clicked(){ui.ctx().copy_text(details);}}
+                            if let Some(details)=details {if row(ui,if design::copied(ui.ctx(),"details") {Icon::Check} else {Icon::Clipboard},design::copy_label(ui,"details","Copy details"),"",false,false,false).clicked(){design::copy(ui.ctx(),"details",details);}}
                             if self.client.audio && row(ui,Icon::Audio,"Reopen output","",false,false,false).clicked(){self.open_audio();}
                         });
                         divider(ui);

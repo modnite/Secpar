@@ -662,6 +662,8 @@ impl App {
                 app.computer=Some(secpar_client::control::Computer{id:"review".into(),name:"Review".into(),hosts:vec![],port:0,fingerprint:[0;32],token:String::new(),relay:None});
             }
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("waiting")) {app.stream_stats=None;}
+            // Before the first picture: what someone sees while it connects.
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("connecting")) {app.texture=None;app.stream_stats=None;}
             if let Some(path)=std::env::var_os("SECPAR_REVIEW_STREAM") {
                 // Recorded host frames through the real decode worker, GL shader and stats strip.
                 let (tx,rx)=mpsc::channel(256);app.events=Some(rx);
@@ -1766,7 +1768,8 @@ impl App {
             self.brand_scale = scale;
         }
         self.updates.tick(ctx);
-        self.updates.window(ctx, self.command.is_some());
+        let watching: Vec<String> = self.hosting.viewers(self.account.user.as_ref().map(|u| u.handle.as_str())).into_iter().map(|(_, label)| label).collect();
+        self.updates.window(ctx, self.command.is_some(), &watching);
         #[cfg(windows)]
         if self.command.is_none() && !self.files.has_pending_work()
             && self.tray.as_ref().is_some_and(|tray| tray.close_to_idle(ctx))
@@ -1934,7 +1937,7 @@ impl App {
                                     if let Some(audio) = self.audio.as_ref() {
                                         let details = audio.details();
                                         ui.label(&details);
-                                        if ui.button("Copy details").clicked() { ui.ctx().copy_text(details); }
+                                        if ui.button(design::copy_label(ui, "audio-details", "Copy details")).clicked() { design::copy(ui.ctx(), "audio-details", details); }
                                     } else if let Some(error) = &self.audio_error { ui.label(error); }
                                     if ui.button("Reopen system output").clicked() { self.open_audio(); ui.close(); }
                                 });
@@ -2034,7 +2037,8 @@ impl App {
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                                 if design::icon_button(ui,icons::Icon::Close,"Dismiss").clicked(){self.connection_error=None;}
-                                if design::icon_button(ui,icons::Icon::Clipboard,"Copy the error").clicked(){ui.ctx().copy_text(error.clone());}
+                                let done=design::copied(ui.ctx(),"error");
+                                if design::icon_button(ui,if done {icons::Icon::Check} else {icons::Icon::Clipboard},if done {"Copied"} else {"Copy the error"}).clicked(){design::copy(ui.ctx(),"error",error.clone());}
                                 if retry && ui.add(egui::Button::new("Retry").min_size(egui::vec2(80.,design::CONTROL))).clicked() {
                                     self.connection_error=None;
                                     if self.computer.is_some() {self.start(ctx);}
@@ -2233,7 +2237,7 @@ impl App {
                                 let mut forget = false;
                                 let mut menu = |ui: &mut egui::Ui| {
                                     ui.menu_button("…", |ui| {
-                                        if ui.button("Forget on this device").clicked() {
+                                        if design::confirm_button(ui, egui::Id::new("forget-saved"), "Forget on this device", "Click again to forget") {
                                             forget = true;
                                             ui.close();
                                         }
@@ -2268,10 +2272,24 @@ impl App {
                         let _ = shown;
                     }
                 } else {
-                    ui.centered_and_justified(|ui| {
-                        let name = if self.guest_session { self.guest_name.as_deref() } else { self.computer.as_ref().map(|c|c.name.as_str()) };
-                        ui.label(connecting_text(name));
+                    // As on Android: a spinner, the computer's name and Cancel, so a slow or stuck
+                    // connection can be given up without closing the window.
+                    let name = if self.guest_session { self.guest_name.as_deref() } else { self.computer.as_ref().map(|c|c.name.as_str()) };
+                    let text = connecting_text(name);
+                    let mut cancel = false;
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() / 2. - 70.).max(0.));
+                        ui.add(egui::Spinner::new().size(40.).color(design::ACCENT));
+                        ui.add_space(20.);
+                        ui.label(egui::RichText::new(text).size(18.).color(design::TEXT));
+                        ui.add_space(24.);
+                        cancel = ui.add(design::pill("Cancel", false).min_size(egui::vec2(96., design::CONTROL))).clicked();
                     });
+                    if cancel {
+                        secpar_client::connlog::note("stream","ended","Cancel while connecting",0);
+                        self.capture(ctx,false);
+                        self.send(Command::Stop);
+                    }
                 }
             });
         if self.command.is_some() {
