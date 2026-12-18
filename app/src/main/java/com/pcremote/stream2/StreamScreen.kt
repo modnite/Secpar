@@ -114,7 +114,14 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     Immersive()
     KeepScreenOn()
     com.pcremote.modes.LowLatencyWifi()
-    BackHandler(onBack = onBack)
+    // One back gesture is easy to make by accident mid-game, so the first one only says how to
+    // leave, on the stream's fading notice line, and a second within 3 s disconnects (owner, 2026-12-18).
+    var backAt by remember { androidx.compose.runtime.mutableLongStateOf(0L) }
+    BackHandler {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (backAt != 0L && now - backAt < BACK_AGAIN_MS) onBack()
+        else { backAt = now; toolbar.notice = "Back again to disconnect" }
+    }
 
     var surface by remember { mutableStateOf<SurfaceHolder?>(null) }
     var cursorShape by remember { mutableStateOf<HostPointer.Shape?>(null) }
@@ -724,3 +731,4 @@ private fun saveDisplay(ctx: Context, pcId: String, id: String) =
 
 /** How long a running stream waits for its control connection to come back. */
 private const val RIDE_OUT_MS = 20_000L
+private const val BACK_AGAIN_MS = 3_000L
