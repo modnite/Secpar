@@ -21,7 +21,7 @@ const TOKEN: &str = "dG9rZW4tdG9rZW4tdG9rZW4tdG9rZW4tdG9rZW4tMTI";
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Normal,
-    /// Knows no token and no pairing code.
+    /// Knows no token and no code.
     Refuses,
     /// Only a pairing request works. The saved token is out of date.
     PairOnly,
@@ -289,7 +289,7 @@ async fn a_second_refusal_is_shown_and_does_not_loop() {
         let pair = OwnedConnection::Pair { owner: OWNER.into(), id: ACCOUNT_ID.into(), pairing: pairing(&host) };
         assert!(p.receive(pair, Some(OWNER), name_of));
         run_until(&mut p, |p| matches!(p.view.conn, Conn::Closed(_)));
-        assert_eq!(p.view.conn, Conn::Closed("Office did not accept the pairing. Open Secpar there and try again.".into()));
+        assert_eq!(p.view.conn, Conn::Closed("Office refused this device".into()));
         assert!(p.take_stale().is_none());
     })
     .await
@@ -308,7 +308,7 @@ async fn an_unreachable_computer_says_so_in_plain_words() {
         let connection = OwnedConnection::Cached { owner: OWNER.into(), id: ACCOUNT_ID.into(), computer: gone };
         assert!(p.receive(connection, Some(OWNER), name_of));
         run_until(&mut p, |p| matches!(p.view.conn, Conn::Closed(_)));
-        assert_eq!(p.view.conn, Conn::Closed("Can't reach Office. Check that it is on, online and running Secpar.".into()));
+        assert_eq!(p.view.conn, Conn::Closed("Can't reach Office".into()));
     })
     .await
     .unwrap();
@@ -355,20 +355,20 @@ fn waiting_for_the_account_has_an_end() {
     assert_eq!(p.view.conn, Conn::Connecting);
     p.pending_since = Some(Instant::now() - PENDING_LIMIT - Duration::from_secs(1));
     p.poll();
-    assert!(matches!(&p.view.conn, Conn::Closed(why) if why.contains("did not get an answer")));
+    assert!(matches!(&p.view.conn, Conn::Closed(why) if why.contains("didn't answer")));
     assert!(!p.wants(ACCOUNT_ID));
 }
 
 #[test]
 fn failures_become_plain_reasons() {
     let o = "Office";
-    assert_eq!(explain("Computer is offline", o).0, "Can't reach Office. Check that it is on, online and running Secpar.");
-    assert_eq!(explain("Computer did not respond. Check that Secpar is open there.", o).0, "Can't reach Office. Check that it is on, online and running Secpar.");
+    assert_eq!(explain("Computer is offline", o).0, "Can't reach Office");
+    assert_eq!(explain("Computer didn't respond", o).0, "Can't reach Office");
     assert_eq!(explain("Connection timed out", o).1, false);
-    assert_eq!(explain("Could not establish a secure connection", o).0, "Can't reach Office. Check that it is on, online and running Secpar.");
-    assert_eq!(explain("Access was refused or revoked. Pair this computer again.", o), ("Office no longer accepts this device.".into(), true));
-    assert_eq!(explain("Host identity changed", o).0, "Office does not match what your account has on record. Refresh the list and try again.");
-    assert_eq!(explain("Connection closed", "").0, "Can't reach the computer. Check that it is on, online and running Secpar.");
+    assert_eq!(explain("Could not establish a secure connection", o).0, "Can't reach Office");
+    assert_eq!(explain("Access was refused or revoked. Pair this computer again.", o), ("Office no longer accepts this device".into(), true));
+    assert_eq!(explain("Host identity changed", o).0, "Office doesn't match your account");
+    assert_eq!(explain("Connection closed", "").0, "Can't reach the computer");
     assert_eq!(explain("Sign in to connect to your computers", o).0, "Sign in to connect to your computers");
 }
 
@@ -410,7 +410,7 @@ async fn a_previews_connection_is_reused_instead_of_opening_a_second_one() {
 
 #[test]
 fn a_computer_set_up_again_is_renewed_through_the_account_not_reported_unreachable() {
-    let (text, renew) = explain("Host certificate does not match the pairing code", "Office");
+    let (text, renew) = explain("Host certificate changed", "Office");
     assert!(renew, "a new credential is requested once");
     assert!(text.contains("set up again"), "{text}");
 }

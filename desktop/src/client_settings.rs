@@ -97,9 +97,9 @@ impl Settings {
     pub(crate) fn quality_rows(&mut self,ui:&mut egui::Ui) {
         let chosen=SIZES.iter().position(|(_,s)|*s==(self.width,self.height)).unwrap_or(1);
         let labels:Vec<&str>=SIZES.iter().map(|(l,_)|*l).collect();
-        if let Some(i)=choice_row(ui,"client-resolution","Resolution",&labels,chosen) {(self.width,self.height)=SIZES[i].1;}
+        if let Some(i)=design::choice_row(ui,"client-resolution","Resolution",&labels,chosen) {(self.width,self.height)=SIZES[i].1;}
         let rates=["60","90","120"];
-        if let Some(i)=choice_row(ui,"client-fps","Frame rate",&rates,RATES.iter().position(|r|*r==self.fps).unwrap_or(0)) {self.fps=RATES[i];}
+        if let Some(i)=design::choice_row(ui,"client-fps","Frame rate",&rates,RATES.iter().position(|r|*r==self.fps).unwrap_or(0)) {self.fps=RATES[i];}
     }
     pub fn ui(&mut self,ui:&mut egui::Ui)->bool {
         let old=self.clone();
@@ -109,20 +109,18 @@ impl Settings {
             self.quality_rows(ui);
             let near=if self.kbps==0 {0} else {BITRATES.iter().enumerate().skip(1).min_by_key(|(_,k)|k.abs_diff(self.kbps)).map(|(i,_)|i).unwrap_or(4)};
             if let Some(i)=design::steps_row(ui,"Bitrate",&BITRATE_LABELS,near) {self.kbps=BITRATES[i];}
-            let hardware=video::hardware_available();
-            design::row(ui,"Decoder",|ui| {
-                egui::ComboBox::from_id_salt("client-decoder").icon(design::chevron).width(design::fit(ui,width,&(self.decoder.label()).to_string())).selected_text(self.decoder.label()).show_ui(ui,|ui| {
-                    ui.selectable_value(&mut self.decoder,video::Preference::Automatic,video::Preference::Automatic.label());
-                    if hardware!=Some(false) {ui.selectable_value(&mut self.decoder,video::Preference::HARDWARE,video::Preference::HARDWARE.label());}
-                    ui.selectable_value(&mut self.decoder,video::Preference::Software,video::Preference::Software.label());
-                }).response.on_hover_text(match hardware {
-                    Some(true)=>"H.264 hardware decode verified on this computer",
-                    Some(false)=>"No working hardware H.264 decoder detected",
-                    None=>"Hardware decoding is checked when a stream starts",
-                });
-            });
             design::switch_row(ui,&mut self.full_colour,"Full colour (4:4:4)");
-            if let Some(active)=&self.active_decoder {ui.label(egui::RichText::new(active).size(12.).color(design::MUTED));ui.add_space(4.);}
+            let hardware=video::hardware_available();
+            egui::CollapsingHeader::new("Advanced").id_salt("client-advanced").show(ui,|ui| {
+                design::row(ui,"Decoder",|ui| {
+                    egui::ComboBox::from_id_salt("client-decoder").icon(design::chevron).width(design::fit(ui,width,&(self.decoder.label()).to_string())).selected_text(self.decoder.label()).show_ui(ui,|ui| {
+                        ui.selectable_value(&mut self.decoder,video::Preference::Automatic,video::Preference::Automatic.label());
+                        if hardware!=Some(false) {ui.selectable_value(&mut self.decoder,video::Preference::HARDWARE,video::Preference::HARDWARE.label());}
+                        ui.selectable_value(&mut self.decoder,video::Preference::Software,video::Preference::Software.label());
+                    });
+                });
+                if let Some(active)=&self.active_decoder {ui.label(egui::RichText::new(active).size(12.).color(design::MUTED));}
+            });
         });
         design::group(ui,"Sound and clipboard",|ui| {
             design::switch_row(ui,&mut self.audio,"Play sound here");
@@ -146,7 +144,7 @@ impl Settings {
                 });
             }
         });
-        design::group(ui,"Keyboard",|ui| {
+        design::group(ui,"Keyboard and mouse",|ui| {
             design::switch_row(ui,&mut self.system_keys,"Send system shortcuts");
             let width=design::value_width(ui);
             design::row(ui,"Release keys",|ui| {
@@ -167,11 +165,8 @@ impl Settings {
                     });
                 });
             }
-            ui.add_space(4.);
-        });
-        design::group(ui,"Mouse",|ui| {
             // Text, hand and resize cursors from the host: its picture of them, or this computer's own.
-            if let Some(i)=design::pills_row(ui,"Cursor look",&["Host's","This device's"],self.device_cursors as usize) {self.device_cursors=i==1;}
+            if let Some(i)=design::pills_row(ui,"Cursor",&["Host's arrow","My arrow"],self.device_cursors as usize) {self.device_cursors=i==1;}
         });
         design::group(ui,"Controllers",|ui| {
             let width=design::value_width(ui);
@@ -180,7 +175,7 @@ impl Settings {
                     for (kind,label) in CONTROLLERS {
                         if ui.selectable_label(self.controller==kind,label).clicked(){self.controller=kind.into();}
                     }
-                }).response.on_hover_text("Hosts that cannot create this controller use Xbox 360. Applies from the next connection.");
+                });
             });
         });
         if !self.note.is_empty(){ui.label(&self.note);}

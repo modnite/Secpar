@@ -190,6 +190,11 @@ pub fn badge(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
 /// labels don't fit beside it (a 640 px window hid Settings under the badge), the tabs not chosen
 /// show their glyph only, named on hover.
 pub fn tabs(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], chosen: usize, reserve: f32) -> Option<usize> {
+    tabs_counted(ui, items, &[], chosen, reserve)
+}
+/// The same, with a number after a tab's label where `counts` has one above zero (Friends'
+/// waiting requests). The number is that state's only indicator.
+pub fn tabs_counted(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], counts: &[usize], chosen: usize, reserve: f32) -> Option<usize> {
     let font = egui::FontId::proportional(13.);
     let mut picked = None;
     ui.spacing_mut().item_spacing.x = 2.;
@@ -199,12 +204,18 @@ pub fn tabs(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], chosen: usi
         let on = index == chosen;
         let galley = ui.fonts_mut(|f| f.layout_no_wrap((*label).into(), font.clone(), TEXT));
         let glyph_only = narrow && !on;
-        let (rect, mut response) = ui.allocate_exact_size(egui::vec2(if glyph_only { 40. } else { galley.size().x + 50. }, 32.), egui::Sense::click());
+        let count = counts.get(index).copied().filter(|n| *n > 0).map(|n| ui.fonts_mut(|f| f.layout_no_wrap(n.to_string(), bold(12.), ACCENT)));
+        let extra = count.as_ref().map_or(0., |g| g.size().x + 6.);
+        let (rect, mut response) = ui.allocate_exact_size(egui::vec2(if glyph_only { 40. + extra } else { galley.size().x + 50. + extra }, 32.), egui::Sense::click());
+        if let Some(g) = count {
+            let ink = if on { ON_ACCENT } else { ACCENT };
+            ui.painter().galley(egui::pos2(rect.right() - 14. - g.size().x, rect.center().y - g.size().y / 2.), g, ink);
+        }
         if glyph_only {
             response = response.on_hover_text(*label);
             let colour = if response.hovered() { TEXT } else { MUTED };
             if response.hovered() { ui.painter().rect_filled(rect, 16, SURFACE); }
-            crate::icons::paint(ui, *icon, egui::Rect::from_center_size(rect.center(), egui::vec2(15., 15.)), colour);
+            crate::icons::paint(ui, *icon, egui::Rect::from_center_size(egui::pos2(rect.left() + 20., rect.center().y), egui::vec2(15., 15.)), colour);
             response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
             if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { picked = Some(index); }
             continue;
@@ -538,12 +549,8 @@ pub fn side_nav(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], chosen:
             ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(0., 12.), egui::vec2(3., rect.height() - 24.)), 1, ACCENT);
         } else if response.hovered() { ui.painter().rect_filled(rect, 14, SURFACE); }
         crate::icons::paint(ui, *icon, egui::Rect::from_center_size(egui::pos2(rect.left() + 22., rect.center().y), egui::vec2(18., 18.)), if on { ACCENT } else { MUTED });
-        let sub = match *label { "Client" => "Streams on this PC", "Host" => "Sharing this PC", "General" => "Account, updates, logs", _ => "" };
         let name = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), display(15.), TEXT));
-        let line = ui.fonts_mut(|f| f.layout_no_wrap(sub.into(), egui::FontId::proportional(11.), MUTED));
-        let top = rect.center().y - (name.size().y + line.size().y) / 2.;
-        ui.painter().galley(egui::pos2(rect.left() + 42., top), name.clone(), TEXT);
-        ui.painter().galley(egui::pos2(rect.left() + 42., top + name.size().y), line, MUTED);
+        ui.painter().galley(egui::pos2(rect.left() + 42., rect.center().y - name.size().y / 2.), name, TEXT);
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on { picked = Some(index); }
         ui.add_space(4.);

@@ -77,31 +77,6 @@ impl Friend {
     pub fn mic(&self) -> bool { self.mic.unwrap_or(false) }
 }
 /// What this friend may do on the computers you host. Shown beside the name.
-/// A friend's computer as a pill: its name and a mint play button. True when clicked.
-fn computer_chip(ui: &mut eframe::egui::Ui, name: &str, hint: &str, enabled: bool, ping: Option<u16>) -> bool {
-    use eframe::egui;
-    use crate::design;
-    let g = ui.fonts_mut(|f| f.layout_no_wrap(name.to_string(), design::display(13.), design::TEXT));
-    // The latest round trip, as on the mock: signal glyph and ms between the name and play.
-    let ms = ping.map(|ms| ui.fonts_mut(|f| f.layout_no_wrap(format!("{ms} ms"), egui::FontId::proportional(12.), design::MUTED)));
-    let extra = ms.as_ref().map_or(0., |m| m.size().x + 34.);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(g.size().x + 54. + extra, 36.), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
-    let fill = if enabled && response.hovered() { egui::Color32::from_rgb(30, 39, 52) } else { design::RAISED };
-    ui.painter().rect(rect, 18, fill, egui::Stroke::new(1_f32, design::LINE), egui::StrokeKind::Inside);
-    let name_w = g.size().x;
-    ui.painter().galley(egui::pos2(rect.left() + 14., rect.center().y - g.size().y / 2.), g, if enabled { design::TEXT } else { design::MUTED });
-    if let (Some(m), Some(ms)) = (ms, ping) {
-        let x = rect.left() + 14. + name_w + 10.;
-        design::signal(ui.painter(), egui::pos2(x, rect.center().y + 6.), 12., design::signal_level(ms));
-        ui.painter().galley(egui::pos2(x + 22., rect.center().y - m.size().y / 2.), m, design::MUTED);
-    }
-    let play = egui::Rect::from_center_size(egui::pos2(rect.right() - 18., rect.center().y), egui::vec2(26., 26.));
-    ui.painter().circle_filled(play.center(), 13., if enabled { design::ACCENT } else { design::LINE });
-    crate::icons::paint(ui, crate::icons::Icon::Play, play.shrink(8.), design::ON_ACCENT);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, format!("Connect to {name}")));
-    let response = response.on_hover_text(hint);
-    enabled && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-}
 pub fn friend_summary(friend: &Friend) -> String {
     let control = match (friend.keyboard(), friend.mouse()) {
         (true, true) => "Keyboard and mouse",
@@ -137,7 +112,7 @@ fn save_known(user: &User, computers: &[OwnedComputer], last: &mut String) {
 fn forget_known() {
     if let Some(path) = known_path() { let _ = std::fs::remove_file(path); }
 }
-pub(crate) const UNREACHABLE: &str = "Secpar can't reach its account service right now. Your computers on this network still connect.";
+pub(crate) const UNREACHABLE: &str = "Can't reach the account service";
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct OwnedComputer {
@@ -242,7 +217,7 @@ fn guest_refusal(state: &str, owner: &str, was_approved: bool) -> String {
     match (state, was_approved) {
         ("rejected" | "revoked", false) => format!("@{owner} said no."),
         ("rejected" | "revoked", true) => "Access was removed.".into(),
-        _ => "This request was already used. Ask again.".into(),
+        _ => "Request already used".into(),
     }
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -255,12 +230,14 @@ pub fn computer_status(linked: bool, presence: Presence) -> (&'static str, efram
     match presence {
         Presence::Streaming => ("Streaming", ACCENT),
         Presence::Locked => ("Locked", WARN),
-        Presence::Online => ("Online", OK),
+        Presence::Online => ("", OK),
         Presence::Offline => ("Offline", MUTED),
     }
 }
 pub const NO_COMPUTERS: &str = "No computers yet";
 pub const NO_OTHER_COMPUTERS: &str = "No other computers yet";
+pub const INSTALL_NEXT: &str = "Install Secpar on a PC and sign in there";
+pub const DOWNLOAD_URL: &str = "https://secpar.win/#downloads";
 /// The computers you can connect to. The one this app is hosting from is left out: you are already
 /// on it and cannot connect to yourself.
 /// This machine's name, lowercased, as hosts report it to the account.
@@ -457,6 +434,8 @@ pub struct Panel {
     friend_computers: Vec<FriendComputer>,
     /// The computer shown large beside the list, by id.
     selected: Option<String>,
+    /// Friends asked to show a friend's computers on Computers.
+    show_computers: bool,
     /// The friend shown beside the list on Friends, by id.
     friend_selected: Option<String>,
     /// Filters the computer list.
@@ -597,7 +576,7 @@ impl Panel {
                     } else {
                         Vec::new()
                     },
-                                        selected: None, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
+                                        selected: None, show_computers: false, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
                     guest_choice: None,
                     guest_waiting: None,
                     session_open: false,
@@ -636,7 +615,7 @@ impl Panel {
             people: vec![],
             requests: vec![],
             friend_computers: Vec::new(),
-                        selected: None, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
+                        selected: None, show_computers: false, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
             guest_choice: None,
             guest_waiting: None,
             session_open: false,
@@ -661,9 +640,6 @@ impl Panel {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.;
                             ui.label(egui::RichText::new(format!("@{}", user.handle)).font(design::display(20.)));
-                            let friends = self.friends.iter().filter(|f| f.state == "accepted").count();
-                            let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
-                            ui.label(egui::RichText::new(format!("Signed in · {} · {}", plural(self.computers.len(), "computer", "computers"), plural(friends, "friend", "friends"))).size(12.).color(design::MUTED));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add_enabled(!self.busy, design::pill("Sign out", false).min_size(egui::vec2(96., design::CONTROL))).clicked() { self.send(Command::SignOut); }
@@ -673,11 +649,17 @@ impl Panel {
                     let mut visible = user.visible;
                     let changed = ui.add_enabled_ui(!self.busy, |ui| design::switch_row(ui, &mut visible, "Show me in search")).inner;
                     if changed { self.send(Command::SetVisible(visible)); }
+                    // This PC's link to the account, where this app can host.
+                    if cfg!(any(windows, target_os = "linux")) { self.host_rows(ui); }
                 });
                 ui.add_space(8.);
                 if let Some(call) = self.security.ui(ui, self.busy) { self.send(Command::Security(call)); }
             }
-            None => design::group(ui, "Account", |ui| { ui.label(egui::RichText::new("Not signed in. Sign in on Computers.").color(design::MUTED)); ui.add_space(6.); }),
+            None => design::group(ui, "Account", |ui| {
+                design::row(ui, "Not signed in", |ui| {
+                    if ui.add(design::pill("Sign in", false)).clicked() { self.show_computers = true; }
+                });
+            }),
         }
     }
     pub fn refresh(&mut self) { if self.user.is_some() { self.send(Command::Refresh); } }
@@ -686,7 +668,7 @@ impl Panel {
         if self.tx.try_send(command).is_ok() {
             self.busy = true;
         } else {
-            self.note = "An account request is already in progress. Please wait.".into();
+            self.note = "Still working…".into();
         }
     }
     /// Asks the account worker for a connection to an owned computer, then sends it a power action.
@@ -757,7 +739,7 @@ impl Panel {
         if self.tx.try_send(Command::RequestGuest { computer, permissions }).is_ok() {
             self.guest_waiting = Some(owner);
         } else {
-            self.note = "An account request is already in progress. Please wait.".into();
+            self.note = "Still working…".into();
         }
     }
     /// The sign in, sign up and recovery form.
@@ -803,7 +785,7 @@ impl Panel {
                 let (status, color) = computer_status(computer.linked == 1, presence);
                 // Who is on it now, after its state.
                 let status = if computer.online == 1 && !computer.viewers.is_empty() {
-                    format!("{} · {}", computer.viewers.join(", "), status)
+                    computer.viewers.join(", ")
                 } else { status.to_string() };
                 Tile {
                     name: computer.name.clone(), status, color, platform: platform_name(&computer.platform),
@@ -816,10 +798,14 @@ impl Panel {
                 }
             }).collect();
             if !waiting {
-                for (index, computer) in self.friend_computers.iter().enumerate() {
+                // Grouped by friend, so each friend's computers sit under their name.
+                let mut order: Vec<usize> = (0..self.friend_computers.len()).collect();
+                order.sort_by_key(|&i| self.friend_computers[i].owner_handle.to_lowercase());
+                for index in order {
+                    let computer = &self.friend_computers[index];
                     let enabled = !self.busy && !self.session_open;
                     tiles.push(Tile {
-                        name: computer.name.clone(), status: format!("@{} · {}", computer.owner_handle, computer.access()), color: design::OK,
+                        name: computer.name.clone(), status: computer.access(), color: design::OK,
                         platform: platform_name(&computer.platform), preview: self.textures.get(&computer.id).cloned(),
                         connect: enabled, files: enabled, friend: Some(index), id: computer.id.clone(), power: false,
                     });
@@ -846,12 +832,13 @@ impl Panel {
                             ui.add_space(2.);
                         }
                         let filter = self.computer_filter.trim().to_lowercase();
-                        let both = tiles.iter().any(|t| t.friend.is_some()) && tiles.iter().any(|t| t.friend.is_none());
-                        let mut heading = None;
+                        let both = tiles.iter().any(|t| t.friend.is_some());
+                        let mut heading: Option<String> = None;
                         for (index, tile) in tiles.iter().enumerate() {
                             if tiles.len() >= 5 && !filter.is_empty() && !tile.name.to_lowercase().contains(&filter) { continue; }
-                            let part = if tile.friend.is_some() { "Friends" } else { "Yours" };
-                            if both && heading != Some(part) { design::list_heading(ui, part); heading = Some(part); }
+                            // Yours first, then each friend's computers under their name.
+                            let part = match tile.friend.and_then(|i| self.friend_computers.get(i)) { Some(c) => format!("@{}", c.owner_handle), None => "Yours".into() };
+                            if both && heading.as_deref() != Some(part.as_str()) { design::list_heading(ui, &part); heading = Some(part); }
                             let ping = self.previews.pings(&tile.id).iter().rev().flatten().next().copied();
                             let response = crate::card::row(ui, &tile.name, &tile.status, tile.color, tile.preview.as_ref(), index == chosen, tile.connect, ping);
                             if response.clicked() { pick = Some(tile.id.clone()); }
@@ -926,7 +913,7 @@ impl Panel {
                             if self.tx.try_send(Command::RequestGuest { computer, permissions }).is_ok() {
                                 self.guest_waiting = Some(owner);
                             } else {
-                                self.note = "An account request is already in progress. Please wait.".into();
+                                self.note = "Still working…".into();
                             }
                         }
                     }
@@ -959,7 +946,13 @@ impl Panel {
                 if let Some((owner, id, computer)) = done.paired { self.remember_owned(owner, id, computer); }
             }
             ui.spacing_mut().item_spacing.y=8.;
-            if none_of_ours && self.friend_computers.is_empty() { ui.label(egui::RichText::new(if self.computers.is_empty() {NO_COMPUTERS}else{NO_OTHER_COMPUTERS}).color(design::MUTED)); }
+            if none_of_ours && self.friend_computers.is_empty() {
+                ui.label(egui::RichText::new(if self.computers.is_empty() {NO_COMPUTERS} else {NO_OTHER_COMPUTERS}).font(design::display(17.)));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(INSTALL_NEXT).color(design::MUTED));
+                    if ui.add(design::pill("Download", false)).clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab(DOWNLOAD_URL)); }
+                });
+            }
             if let Some(id)=connect { self.connect_owned(id); }
             if !self.note.is_empty() { ui.label(&self.note); }
             ui.add_space(6.);
@@ -1038,147 +1031,40 @@ impl Panel {
         }
     }
     pub fn host_ui(&mut self, ui: &mut eframe::egui::Ui) {
+        crate::design::surface().show(ui, |ui| { ui.set_width(ui.available_width()); self.host_rows(ui); });
+    }
+    /// This PC's link to the account: one row, in General's Account group and the hosting card.
+    pub fn host_rows(&mut self, ui: &mut eframe::egui::Ui) {
         use crate::design;
         use eframe::egui;
-        design::surface().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("This computer").size(15.).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if cfg!(windows)
-                        && ui
-                            .add_enabled(
-                                !self.busy,
-                                egui::Button::new(egui::RichText::new("Refresh").size(12.))
-                                    .frame(false),
-                            )
-                            .clicked()
-                    {
-                        self.send(Command::HostRefresh);
-                    }
-                });
-            });
-            match self.host.clone() {
-                Some(Ok(state)) if state.computer.is_some() => {
-                    let own = self
-                        .user
-                        .as_ref()
-                        .is_some_and(|u| Some(&u.id) == state.owner.as_ref());
-                    ui.horizontal(|ui| {
-                        design::dot(
-                            ui,
-                            if state.online {
-                                design::ACCENT
-                            } else {
-                                design::MUTED
-                            },
-                        );
-                        ui.label(if own {
-                            "Linked to your account"
-                        } else {
-                            "Host account linked"
-                        });
-                        ui.label(
-                            egui::RichText::new(if state.online { "Online" } else { "Offline" })
-                                .size(12.)
-                                .color(design::MUTED),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !self.busy,
-                                    egui::Button::new("Unlink host")
-                                        .min_size(egui::vec2(116., design::CONTROL)),
-                                )
-                                .clicked()
-                            {
-                                self.send(Command::UnlinkHost);
-                            }
-                        });
-                    });
-                    if !state.note.is_empty() {
-                        ui.label(state.note);
-                    }
-                }
-                Some(Ok(_)) => {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Account not linked").color(design::MUTED));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !self.busy && self.user.is_some(),
-                                    egui::Button::new("Link my account"),
-                                )
-                                .on_disabled_hover_text("Sign in on Computers to link this host.")
-                                .clicked()
-                            {
-                                self.send(Command::LinkHost);
-                            }
-                        });
-                    });
-                }
-                Some(Err(_)) => {
-                    ui.horizontal_wrapped(|ui| {
-                        if cfg!(windows) {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Hosting service unavailable or needs an update",
-                                )
-                                .color(design::MUTED),
-                            );
-                            ui.hyperlink_to(
-                                "Secpar downloads",
-                                "https://github.com/modnite/Secpar/releases",
-                            );
-                        } else {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Hosting on this platform is still in development.",
-                                )
-                                .color(design::MUTED),
-                            );
-                        }
-                    });
-                }
-                None => {
-                    ui.label(egui::RichText::new("Checking Secpar Host…").color(design::MUTED));
-                }
+        let size = egui::vec2(96., design::CONTROL);
+        let (state, action) = match self.host.clone() {
+            Some(Ok(state)) if state.computer.is_some() => {
+                let own = self.user.as_ref().is_some_and(|u| Some(&u.id) == state.owner.as_ref());
+                (if !own { "Linked to another account" } else if state.online { "Linked" } else { "Linked, offline" }, Some(("Unlink", Command::UnlinkHost)))
             }
-            if !self.note.is_empty() {
-                ui.label(&self.note);
+            Some(Ok(_)) => ("Not linked", self.user.is_some().then_some(("Link", Command::LinkHost))),
+            Some(Err(_)) => ("Hosting unavailable", None),
+            None => ("Checking…", None),
+        };
+        design::row(ui, "This PC", |ui| {
+            if let Some((label, command)) = action {
+                if ui.add_enabled(!self.busy, design::pill(label, false).min_size(size)).clicked() { self.send(command); }
+            } else if state == "Hosting unavailable" && cfg!(windows) {
+                if ui.add(design::pill("Download", false).min_size(size)).clicked() { let _ = open::that(DOWNLOAD_URL); }
             }
+            if cfg!(windows) && ui.add_enabled(!self.busy, design::pill("Refresh", false).min_size(size)).clicked() { self.send(Command::HostRefresh); }
+            ui.label(egui::RichText::new(state).color(design::MUTED));
         });
+        if let Some(Ok(state)) = &self.host { if !state.note.is_empty() { ui.label(egui::RichText::new(&state.note).size(12.).color(design::MUTED)); } }
+        if !self.note.is_empty() { ui.label(egui::RichText::new(&self.note).size(12.).color(design::MUTED)); }
     }
-    /// Computers › Requests: people waiting for an answer, to use a computer or to be friends.
-    /// An answer here, in a notification or on another device clears it everywhere.
-    pub fn requests_ui(&mut self, ui: &mut eframe::egui::Ui) {
-        use eframe::egui;
-        let own = self.user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
-        let mut waiting: Vec<(String, String, Answer, Answer)> = self.requests.iter()
-            .filter(|r| r.owner == own && r.state == "pending")
-            .map(|r| (r.id.clone(), format!("@{} wants to use {}", r.guest_handle, r.computer_name.as_deref().unwrap_or("your computer")), Answer::AllowConnection, Answer::DenyConnection))
-            .collect();
-        waiting.extend(self.friends.iter().filter(|f| f.state == "pending" && f.requester != own)
-            .map(|f| (f.id.clone(), format!("@{} wants to be your friend", f.handle), Answer::AcceptFriend, Answer::DeclineFriend)));
-        if self.user.is_none() || waiting.is_empty() {
-            return;
-        }
-        let mut answered = None;
-        for (id, text, yes, no) in waiting {
-            let icon = if matches!(yes, Answer::AcceptFriend) { crate::icons::Icon::Users } else { crate::icons::Icon::Display };
-            crate::design::banner(ui, icon, text, |ui| {
-                if ui.add_enabled(!self.busy, crate::design::pill(yes.label(), true)).clicked() { answered = Some((yes, id.clone())); }
-                if ui.add_enabled(!self.busy, crate::design::pill(no.label(), false)).clicked() { answered = Some((no, id.clone())); }
-            });
-            ui.add_space(6.);
-        }
-        ui.add_space(8.);
-        // An answered request leaves at once rather than at the next refresh.
-        if let Some((answer, id)) = answered {
-            self.send(Command::Answer(answer, id.clone()));
-            self.requests.retain(|r| r.id != id);
-            if matches!(answer, Answer::DeclineFriend) { self.friends.retain(|f| f.id != id); }
-        }
+    pub fn take_show_computers(&mut self) -> bool { std::mem::take(&mut self.show_computers) }
+    /// Requests waiting for an answer: the Friends tab shows this count.
+    pub fn waiting_requests(&self) -> usize {
+        let Some(own) = self.user.as_ref().map(|u| u.id.as_str()) else { return 0 };
+        self.requests.iter().filter(|r| r.owner == own && r.state == "pending").count()
+            + self.friends.iter().filter(|f| f.state == "pending" && f.requester != own).count()
     }
     /// Friends: add people and answer requests on the left, the chosen friend on the right.
     pub fn friends_page_ui(&mut self, ui: &mut eframe::egui::Ui) {
@@ -1244,31 +1130,27 @@ impl Panel {
                     }
                 }
             });
-            if !incoming.is_empty() {
+            // Requests live here only: to be friends, and to use one of your computers.
+            let asks: Vec<(String, String, String, Answer, Answer)> = incoming.iter()
+                .map(|f| (f.id.clone(), f.handle.clone(), "Friend request".to_string(), Answer::AcceptFriend, Answer::DeclineFriend))
+                .chain(this.requests.iter().filter(|r| r.owner == own && r.state == "pending")
+                    .map(|r| (r.id.clone(), r.guest_handle.clone(), format!("Wants to use {}", r.computer_name.as_deref().unwrap_or("your computer")), Answer::AllowConnection, Answer::DenyConnection)))
+                .collect();
+            if !asks.is_empty() {
                 design::surface().inner_margin(14).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 8.;
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Requests").font(design::display(15.)));
-                        ui.label(egui::RichText::new(incoming.len().to_string()).font(design::display(15.)).color(design::ACCENT));
-                    });
-                    for friend in &incoming {
+                    ui.label(egui::RichText::new("Requests").font(design::display(15.)));
+                    for (id, handle, what, yes, no) in &asks {
                         ui.horizontal(|ui| {
-                            design::avatar(ui, &friend.handle, 30., egui::Sense::hover());
+                            design::avatar(ui, handle, 30., egui::Sense::hover());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                // Round decline and accept, as on the mock.
-                                let busy = this.busy;
-                                let round = |ui: &mut egui::Ui, glyph: crate::icons::Icon, fill: egui::Color32, ink: egui::Color32, tip: &str| {
-                                    let (rect, hit) = ui.allocate_exact_size(egui::vec2(32., 32.), if busy { egui::Sense::hover() } else { egui::Sense::click() });
-                                    let hit = hit.on_hover_text(tip);
-                                    ui.painter().circle(rect.center(), 15.5, fill, egui::Stroke::new(1_f32, if fill == design::ACCENT { fill } else { design::LINE }));
-                                    crate::icons::paint(ui, glyph, egui::Rect::from_center_size(rect.center(), egui::vec2(15., 15.)), ink);
-                                    hit.clicked()
-                                };
-                                if round(ui, crate::icons::Icon::Close, design::SURFACE, design::MUTED, "Decline") { this.answer(Answer::DeclineFriend, friend.id.clone()); }
-                                if round(ui, crate::icons::Icon::Check, design::ACCENT, design::ON_ACCENT, "Accept") { this.answer(Answer::AcceptFriend, friend.id.clone()); }
-                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                    ui.add(egui::Label::new(egui::RichText::new(&friend.handle).font(design::display(14.))).truncate());
+                                if ui.add_enabled(!this.busy, design::pill("Accept", true)).clicked() { this.answer(*yes, id.clone()); }
+                                if ui.add_enabled(!this.busy, design::pill("Decline", false)).clicked() { this.answer(*no, id.clone()); }
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.;
+                                    ui.add(egui::Label::new(egui::RichText::new(handle).font(design::display(14.))).truncate());
+                                    ui.add(egui::Label::new(egui::RichText::new(what).size(12.).color(design::MUTED)).truncate());
                                 });
                             });
                         });
@@ -1336,8 +1218,8 @@ impl Panel {
                 let line = match (accepted.len(), joinable) {
                     (0, _) => String::new(),
                     (_, 0) => format!("{online} online"),
-                    (_, 1) => format!("{online} online · 1 computer you can join"),
-                    (_, n) => format!("{online} online · {n} computers you can join"),
+                    (_, 1) => format!("{online} online · 1 computer"),
+                    (_, n) => format!("{online} online · {n} computers"),
                 };
                 ui.label(egui::RichText::new(line).size(13.).color(design::MUTED));
             });
@@ -1345,9 +1227,8 @@ impl Panel {
         let mut main = |this: &mut Self, ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing.y = 10.;
             if accepted.is_empty() {
-                ui.label(egui::RichText::new("Add a friend by username to share computers.").color(design::MUTED));
+                ui.label(egui::RichText::new("Add a friend by username").color(design::MUTED));
             }
-            let enabled = !this.busy && !this.session_open;
             for friend in &accepted {
                 let theirs: Vec<FriendComputer> = this.friend_computers.iter().filter(|c| c.owner_handle == friend.handle).cloned().collect();
                 // Offline friends live in the side list; a card shows only while their settings are open.
@@ -1364,12 +1245,20 @@ impl Panel {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.;
                             ui.label(egui::RichText::new(&friend.handle).font(design::display(17.)));
-                            let state = if theirs.is_empty() { "Offline".to_string() } else if theirs.len() == 1 { "Online · 1 computer".to_string() } else { format!("Online · {} computers", theirs.len()) };
-                            ui.label(egui::RichText::new(state).size(12.).color(design::MUTED));
+                            if theirs.is_empty() {
+                                ui.label(egui::RichText::new("Offline").size(12.).color(design::MUTED));
+                            } else {
+                                let state = if theirs.len() == 1 { "1 computer ›".to_string() } else { format!("{} computers ›", theirs.len()) };
+                                if ui.add(egui::Label::new(egui::RichText::new(state).size(12.).color(design::ACCENT)).sense(egui::Sense::click()))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    this.selected = Some(theirs[0].id.clone());
+                                    this.show_computers = true;
+                                }
+                            }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.menu_button("…", |ui| {
-                                if design::confirm_button(ui, egui::Id::new(("remove-friend", &friend.id)), "Remove friend", "Click again to remove") { this.send(Command::Action(Action::Remove(friend.id.clone()))); ui.close(); }
+                                if design::confirm_button(ui, egui::Id::new(("remove-friend", &friend.id)), "Remove friend", "Remove?") { this.send(Command::Action(Action::Remove(friend.id.clone()))); ui.close(); }
                                 if ui.button("Block").clicked() { this.send(Command::Action(Action::Block(friend.id.clone()))); ui.close(); }
                             });
                             let gear = crate::icons::button(ui, crate::icons::Icon::Settings, if is_open { "Close settings" } else { "What they can do on your computers" }, true);
@@ -1384,15 +1273,6 @@ impl Panel {
                             }
                         });
                     });
-                    if !theirs.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(6., 6.);
-                            for computer in &theirs {
-                let ping = this.previews.pings(&computer.id).into_iter().rev().flatten().next();
-                                if computer_chip(ui, &computer.name, &computer.access(), enabled, ping) { this.connect_friend(computer.clone()); }
-                            }
-                        });
-                    }
                     if is_open {
                         ui.separator();
                         ui.label(egui::RichText::new("What they can do on your computers").font(design::display(14.)).color(design::MUTED));
@@ -1478,7 +1358,7 @@ impl Panel {
                     if self.tx.try_send(Command::RequestGuest { computer, permissions }).is_ok() {
                         self.guest_waiting = Some(owner);
                     } else {
-                        self.note = "An account request is already in progress. Please wait.".into();
+                        self.note = "Still working…".into();
                     }
                     self.guest_choice = None;
                 } else if cancel {
@@ -1516,7 +1396,7 @@ impl Api {
         let result = request.send().await.map_err(|_| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Could not reach Secpar. Check your connection and try again.".into(),
+                "Can't reach Secpar".into(),
             )
         })?;
         let status = result.status();
@@ -1543,11 +1423,11 @@ impl Api {
             let code = data["error"].as_str().unwrap_or("request_failed");
             // Map known error codes, never display raw HTTP bodies or credential-bearing URLs.
             let message = match code {
-                "session_expired" | "sign_in_required" => "Your session expired. Sign in again.",
-                "host_already_linked" => "This host is linked to another account. Unlink it first.",
-                "host_challenge_expired_or_used" => "Host linking expired. Please try again.",
+                "session_expired" | "sign_in_required" => "Signed out. Sign in again",
+                "host_already_linked" => "Linked to another account",
+                "host_challenge_expired_or_used" => "Linking expired",
                 "invalid_host_proof" => {
-                    "The host identity could not be verified. Update Secpar and try again."
+                    "Couldn't verify this PC. Update Secpar"
                 }
                 "account_unavailable" => "No one with that username can be added.",
                 // The password was right and the account asks for a second step: the form reads the ticket.
@@ -1558,7 +1438,7 @@ impl Api {
                 "two_step_already_on" => "Two-step sign-in is already on.",
                 "two_step_off" => "Two-step sign-in is off.",
                 "two_step_not_set_up" => "Start again with Turn on.",
-                "rate_limited" => "Too many attempts. Please wait and try again.",
+                "rate_limited" => "Too many attempts",
                 // The service words these for people. Take its text when it is short and plain.
                 "invalid_password" | "invalid_email" | "invalid_username" | "username_taken" | "bad_credentials" | "invalid_code" | "sign_in_expired"
                 | "mail_unavailable" | "mail_failed"
@@ -1573,11 +1453,11 @@ impl Api {
                 "friend_access_required" => "You are not friends with this person any more.",
                 "access_expired_or_revoked" => "Access was removed or the request ran out.",
                 "host_not_sharing" => "That computer is offline, or it needs the latest Secpar.",
-                "grant_not_available" => "This request was already used. Ask again.",
+                "grant_not_available" => "Request already used",
                 "intended_guest_required" => "This request belongs to someone else.",
                 "invalid_permissions" => "Choose what you want to do first.",
-                "wrong_code" => "That code is wrong. Use the newest code from your authenticator app, or a backup code.",
-                _ => "The account request failed. Please try again.",
+                "wrong_code" => "Wrong code",
+                _ => "Account request failed",
             };
             return Err((status, message.into()));
         }
@@ -1634,7 +1514,7 @@ impl Api {
                 }
                 Err((
                     StatusCode::BAD_GATEWAY,
-                    "The host could not save its account link. Refresh and try linking again."
+                    "Couldn't save the link"
                         .into(),
                 ))
             }
@@ -1644,7 +1524,7 @@ impl Api {
     where F: FnMut(&'static str,Value) -> Fut, Fut: std::future::Future<Output=Result<Value,String>> {
         let state: local_host::State = serde_json::from_value(host("host_account_state",Value::Null).await.map_err(|note| (StatusCode::BAD_GATEWAY,note))?).map_err(|_| (StatusCode::BAD_GATEWAY,"Invalid local host state".into()))?;
         if state.owner.as_deref().is_some_and(|current| current != owner) {
-            return Err((StatusCode::CONFLICT,"This host is linked to another account. Unlink it first.".into()));
+            return Err((StatusCode::CONFLICT,"Linked to another account".into()));
         }
         if state.computer.is_some() || !enroll { return Ok(state); }
         self.link_host_via(host).await
@@ -2359,7 +2239,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                                     // Every session of the account is gone, this one too: sign out here as well.
                                     pending_pair=None;signed_owner=None;api.token=None;
                                     forget_known();me=None;known.clear();known_saved.clear();
-                                    let note=vault::forget(CREDENTIAL).err().unwrap_or_else(||"Signed out everywhere. Your computers forget the devices that were paired through your account.".into());
+                                    let note=vault::forget(CREDENTIAL).err().unwrap_or_else(||"Signed out everywhere".into());
                                     let _=events.send(Event::SignedOut(note)).await;
                                 }
                                 Ok(_) if matches!(call,crate::security::Call::RemoveDevice(_))=>{
@@ -2548,7 +2428,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                 if pending_pair.as_ref().is_some_and(|p|Instant::now()>=p.next) {
                     let p=pending_pair.as_mut().unwrap();
                     if Instant::now()>=p.expires {
-                        pending_pair=None;let _=events.send(Event::Message("Computer did not respond. Check that Secpar is open there.".into())).await;
+                        pending_pair=None;let _=events.send(Event::Message("Computer didn't respond".into())).await;
                     } else {
                         p.next=Instant::now()+pair_poll_delay(p.since.elapsed());
                         match api.call(Method::GET,&format!("/v1/owner-pairings/{}",p.id),None).await {
@@ -2994,7 +2874,7 @@ mod tests {
                 .await
                 .err()
                 .unwrap();
-            assert!(error.1.contains("could not save"));
+            assert!(error.1.contains("save the link"));
         });
         server.join().unwrap();
     }
@@ -3050,7 +2930,7 @@ mod status_tests {
     use crate::design::{ACCENT, MUTED, OK, WARN};
     #[test]
     fn status_text_and_colour() {
-        assert_eq!(computer_status(true, Presence::Online), ("Online", OK));
+        assert_eq!(computer_status(true, Presence::Online), ("", OK));
         assert_eq!(computer_status(true, Presence::Offline), ("Offline", MUTED));
         assert_eq!(computer_status(true, Presence::Streaming), ("Streaming", ACCENT));
         assert_eq!(computer_status(true, Presence::Locked), ("Locked", WARN));

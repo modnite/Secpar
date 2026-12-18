@@ -109,7 +109,7 @@ impl ServerCertVerifier for Pinned {
         let hash = ring::digest::digest(&ring::digest::SHA256, end.as_ref());
         if hash.as_ref() != self.fingerprint {
             return Err(rustls::Error::General(
-                "Host certificate does not match the pairing code".into(),
+                "Host certificate changed".into(),
             ));
         }
         Ok(ServerCertVerified::assertion())
@@ -217,7 +217,7 @@ fn why(error: &str) -> &'static str {
     let e = error.to_ascii_lowercase();
     if e.contains("timed out") {
         "timeout"
-    } else if e.contains("does not match") || e.contains("certificate") {
+    } else if e.contains("changed") || e.contains("certificate") {
         "pin_mismatch"
     } else if e.contains("closed") {
         "closed"
@@ -274,13 +274,13 @@ async fn open_with(url: &str, pin: Option<[u8; 32]>, tcp: Duration, total: Durat
                 let tls = match tokio_rustls::TlsConnector::from(cfg).connect(name, stream).await {
                     Ok(tls) => tls,
                     Err(e) => {
-                        let pinned = e.to_string().to_ascii_lowercase().contains("does not match");
+                        let pinned = e.to_string().to_ascii_lowercase().contains("certificate changed");
                         if let Some(p) = probe {
                             p.step("tls", if pinned { "pin_mismatch" } else { "failed" }, t1);
                         }
                         // A different certificate than the one this computer was paired with: say so,
                         // so the app can ask for a new credential instead of reporting "unreachable".
-                        return Err(if pinned { "Host certificate does not match the pairing code" } else { "Could not establish a secure connection" }.to_string());
+                        return Err(if pinned { "Host certificate changed" } else { "Could not establish a secure connection" }.to_string());
                     }
                 };
                 if let Some(p) = probe {
@@ -623,7 +623,7 @@ impl Connected {
                 };
                 if expected.as_ref().is_some_and(|expected| *expected != id) {
                     let _ = ws.close(None).await;
-                    return Attempt::Fatal("Host identity does not match the pairing code".into());
+                    return Attempt::Fatal("Host identity changed".into());
                 }
                 let Some(token) = v["token"].as_str().map(str::to_string) else {
                     return Attempt::Fatal("Host did not return a device credential".into());
@@ -996,7 +996,7 @@ mod tests {
         drop(c);
         assert_eq!(
             open(&format!("wss://{addr}/v1"), Some([0; 32])).await.err().as_deref(),
-            Some("Host certificate does not match the pairing code"),
+            Some("Host certificate changed"),
             "a computer that was set up again says so, which the app answers with a new credential"
         );
         server.await.unwrap();

@@ -53,21 +53,21 @@ pub fn explain(error: &str, name: &str) -> (String, bool) {
     let name = if name.is_empty() { "the computer" } else { name };
     let lower = error.to_lowercase();
     if lower.contains("refused or revoked") {
-        return (format!("{name} no longer accepts this device."), true);
+        return (format!("{name} no longer accepts this device"), true);
     }
-    let unreachable = ["offline", "timed out", "secure connection", "no connection address", "did not answer", "did not respond", "connection closed", "connection to the computer was lost"];
+    let unreachable = ["offline", "timed out", "secure connection", "no connection address", "did not answer", "didn't answer", "did not respond", "didn't respond", "connection closed", "connection to the computer was lost"];
     if unreachable.iter().any(|k| lower.contains(k)) {
-        return (format!("Can't reach {name}. Check that it is on, online and running Secpar."), false);
+        return (format!("Can't reach {name}"), false);
     }
     // The computer shows another certificate than the one it was paired with: it was set up again.
-    if lower.contains("does not match the pairing code") {
-        return (format!("{name} was set up again and no longer accepts this device."), true);
+    if lower.contains("certificate changed") {
+        return (format!("{name} was set up again"), true);
     }
     if lower.contains("pairing was refused") {
-        return (format!("{name} did not accept the pairing. Open Secpar there and try again."), false);
+        return (format!("{name} refused this device"), false);
     }
     if lower.contains("identity") {
-        return (format!("{name} does not match what your account has on record. Refresh the list and try again."), false);
+        return (format!("{name} doesn't match your account"), false);
     }
     (error.to_string(), false)
 }
@@ -351,7 +351,8 @@ pub fn crumbs(path: &str) -> Vec<(String, String)> {
         return out;
     }
     if path.starts_with('/') {
-        out.push(("/".into(), "/".into()));
+        // The root has no step of its own: the computer's step lists it.
+        if path == "/" { out.push(("Root".into(), "/".into())); }
         let mut acc = String::new();
         for part in path.split('/').filter(|p| !p.is_empty()) {
             acc.push('/');
@@ -438,7 +439,6 @@ pub struct Panel {
     save_dir: PathBuf,
     save_changed: Option<String>,
     /// Back to Computers was pressed.
-    leave: bool,
     /// Each running transfer's speed: bytes then, when, and a smoothed bytes per second.
     rates: std::collections::HashMap<String, (u64, Instant, f64)>,
     chosen: Option<String>,
@@ -474,7 +474,6 @@ impl Panel {
             ctx,
             save_dir,
             save_changed: None,
-            leave: false,
             rates: Default::default(),
             chosen: None,
             pending: None,
@@ -529,7 +528,7 @@ impl Panel {
                 v.transfers = vec![
                     t("a", "holiday-video-final-cut.mp4", false, 734_003_200, 441_450_496, Phase::Active, "", ""),
                     t("b", "notes.txt", true, 812, 812, Phase::Done, "/home/player/Secpar/notes.txt", ""),
-                    t("c", "scan 0042.pdf", true, 2_411_724, 0, Phase::Failed, "", "The computer refused the file. File transfer may be turned off there."),
+                    t("c", "scan 0042.pdf", true, 2_411_724, 0, Phase::Failed, "", "Refused by the computer"),
                     t("d", "budget.xlsx", false, 48_213, 0, Phase::Queued, "", ""),
                 ];
                 if page == "files-downloads" {
@@ -561,7 +560,6 @@ impl Panel {
     }
 
     /// Back to Computers was pressed, once.
-    pub fn take_leave(&mut self) -> bool { std::mem::take(&mut self.leave) }
     /// A new save folder to remember, once.
     pub fn take_save_dir(&mut self) -> Option<String> {
         self.save_changed.take()
@@ -780,7 +778,7 @@ impl Panel {
             self.stale = Some((owner, id));
         }
         if self.pending_since.is_some_and(|since| since.elapsed() > PENDING_LIMIT) {
-            self.fail("Secpar did not get an answer from the computer through your account. Try again.");
+            self.fail("Computer didn't answer");
         }
         if let Some(rx) = &self.dialog {
             if let Ok(picked) = rx.try_recv() {
@@ -886,28 +884,17 @@ impl Panel {
             self.fail(&why);
         }
         let mut action = None;
-        let mut leave = false;
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            leave = design::icon_button(ui, crate::icons::Icon::Back, "Back to computers").clicked();
-            // Signal: the page name large in the display face, the computer after it as a muted line.
             ui.label(RichText::new("Files").font(design::display(30.)).color(design::TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if self.view.conn != Conn::Idle && !matches!(self.view.conn, Conn::Closed(_)) {
                 let online = self.view.conn == Conn::Online;
-                if ui.add(if online { design::danger_pill("Disconnect") } else { design::pill("Cancel", false) }).clicked() {
+                if ui.add(design::pill(if online { "Close files" } else { "Cancel" }, false)).clicked() {
                     self.close();
                 }
             }
-            if self.view.conn == Conn::Online {
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add_space(4.);
-                    design::dot(ui, design::ACCENT);
-                    ui.add(egui::Label::new(RichText::new(&self.name).size(13.).color(design::MUTED)).truncate()).on_hover_text(format!("Connected to {}", self.name));
-                });
-            }
         });
         });
-        if leave { self.leave = true; }
         ui.add_space(6.);
         match self.view.conn.clone() {
             Conn::Idle | Conn::Closed(_) => {
@@ -1042,7 +1029,8 @@ impl Panel {
                     ui.allocate_ui(egui::vec2(170., 32.), |ui| { design::search(ui, &mut self.view.filter, "Filter"); });
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let steps = crumbs(&self.view.path);
+                    let mut steps = crumbs(&self.view.path);
+                    if !self.name.is_empty() { steps[0].0 = self.name.clone(); }
                     let width = ui.available_width();
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 32.), egui::Sense::hover());
                     ui.painter().rect(rect, 16, Color32::from_rgb(8, 10, 14), egui::Stroke::new(1_f32, design::LINE), egui::StrokeKind::Inside);
@@ -1058,7 +1046,7 @@ impl Panel {
                     child.spacing_mut().item_spacing.x = 2.;
                     child.set_clip_rect(rect);
                     if first > 0 {
-                        let more = child.add(egui::Button::new("…").frame(false)).on_hover_text("Every folder on the way here");
+                        let more = child.add(egui::Button::new("…").frame(false));
                         egui::Popup::menu(&more).show(|ui| {
                             for (label, path) in &steps {
                                 if ui.selectable_label(path == &self.view.path, label).clicked() { go = Some(path.clone()); ui.close(); }
@@ -1070,7 +1058,7 @@ impl Panel {
                     for (index, (label, path)) in steps.iter().enumerate().skip(first) {
                         let last = index + 1 == steps.len();
                         let text = RichText::new(label).size(13.).color(if last { design::TEXT } else { design::MUTED });
-                        let button = child.add(egui::Button::new(text).frame(false).truncate()).on_hover_text(if path.is_empty() { "Computer" } else { path.as_str() });
+                        let button = child.add(egui::Button::new(text).frame(false).truncate()).on_hover_text(if path.is_empty() { self.name.as_str() } else { path.as_str() });
                         if button.clicked() && !last { go = Some(path.clone()); }
                         if !last {
                             icons::paint(&child, Icon::Chevron, egui::Rect::from_center_size(child.cursor().min + egui::vec2(6., 16.), egui::vec2(12., 12.)), design::MUTED);
@@ -1145,7 +1133,7 @@ impl Panel {
                 ui.add_space(12.);
                 ui.horizontal(|ui| {
                     ui.add_space(12.);
-                    ui.label(RichText::new("Update Secpar on this computer to browse its files.").color(design::MUTED));
+                    ui.label(RichText::new("Update Secpar on this computer").color(design::MUTED));
                 });
                 return;
             }
@@ -1288,14 +1276,14 @@ impl Panel {
             // The narrow panel over a stream leaves the count out rather than crowd the buttons.
             if going > 0 && !(self.in_stream && ui.available_width() < 330.) { ui.label(RichText::new(format!("{going} going")).size(SMALL).color(design::MUTED)); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(design::pill("Cancel downloads", false)).on_hover_text("Cancel all downloads, including pending folder contents. Uploads continue.").clicked() {
+                if ui.add(design::pill("Cancel downloads", false)).clicked() {
                     requests.push(Request::CancelDownloads);
                 }
                 let uploads: Vec<String> = self.view.transfers.iter().filter(|t| t.upload && !t.finished()).map(|t| t.id.clone()).collect();
-                if !uploads.is_empty() && ui.add(design::pill("Cancel uploads", false)).on_hover_text("Stop every file still going to this computer").clicked() {
+                if !uploads.is_empty() && ui.add(design::pill("Cancel uploads", false)).clicked() {
                     requests.extend(uploads.into_iter().map(Request::Cancel));
                 }
-                if self.view.transfers.iter().any(Transfer::finished) && icons::button(ui, Icon::Close, "Clear finished transfers", true) {
+                if self.view.transfers.iter().any(Transfer::finished) && ui.add(design::pill("Clear", false)).clicked() {
                     self.view.clear_finished();
                 }
             });
@@ -1344,7 +1332,7 @@ impl Panel {
                     if ui.add_enabled(self.view.upload && self.dialog.is_none(), design::primary("Upload files")).on_hover_text("Send files to this computer").clicked() {
                         self.pick(false);
                     }
-                    if ui.available_width() > 250. && ui.add_enabled(self.view.upload && self.dialog.is_none(), egui::Button::new("Upload folder")).on_hover_text("Send a whole folder, keeping what is inside it in place").clicked() {
+                    if ui.available_width() > 250. && ui.add_enabled(self.view.upload && self.dialog.is_none(), egui::Button::new("Upload folder")).clicked() {
                         self.pick_as(2);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1360,7 +1348,7 @@ impl Panel {
                 if ui.add_enabled(self.view.upload && self.dialog.is_none(), design::primary("Upload files")).on_hover_text(if self.view.edit && !self.view.path.is_empty() { "Send files into the folder that is open. Dropping files on this window works too." } else { "Send files to this computer. They land in its received files folder, Downloads\\Secpar unless its Hosting settings name another. Dropping files on this window works too." }).clicked() {
                     self.pick(false);
                 }
-                if ui.add_enabled(self.view.upload && self.dialog.is_none(), egui::Button::new("Upload folder")).on_hover_text("Send a whole folder, keeping what is inside it in place").clicked() {
+                if ui.add_enabled(self.view.upload && self.dialog.is_none(), egui::Button::new("Upload folder")).clicked() {
                     self.pick_as(2);
                 }
                 if ui.add_enabled(self.dialog.is_none(), egui::Button::new("Change")).on_hover_text("Choose the download folder").clicked() { self.pick(true); }
@@ -1607,9 +1595,9 @@ mod tests {
     fn crumbs_for_unix_and_network_paths() {
         let c = crumbs("/home/player/Documents");
         let labels: Vec<_> = c.iter().map(|x| x.0.as_str()).collect();
-        assert_eq!(labels, ["Computer", "/", "home", "player", "Documents"]);
-        assert_eq!(c[1].1, "/");
-        assert_eq!(c[3].1, "/home/player");
+        assert_eq!(labels, ["Computer", "home", "player", "Documents"]);
+        assert_eq!(c[1].1, "/home");
+        assert_eq!(c[2].1, "/home/player");
         assert_eq!(crumbs("/").len(), 2);
         let unc = crumbs("\\\\server\\share\\dir");
         assert_eq!(unc[1].1, "\\\\server");
@@ -1901,7 +1889,7 @@ mod tests {
         let mut view = View { conn: Conn::Online, path: "/x".into(), ..View::default() };
         view.entries = (0..60).map(|i| entry(&format!("a file with quite a long name number {i}.mp4"), i % 3 == 0)).collect();
         for i in 0..8 {
-            view.transfers.push(Transfer { error: "The computer refused the file. File transfer may be turned off there.".into(), ..transfer(&format!("t{i}"), if i % 2 == 0 { Phase::Failed } else { Phase::Active }) });
+            view.transfers.push(Transfer { error: "Refused by the computer".into(), ..transfer(&format!("t{i}"), if i % 2 == 0 { Phase::Failed } else { Phase::Active }) });
         }
         // 480 x 245 is what the page gets inside a 480 x 360 window after the toolbar and tabs.
         for (w, h) in [(420., 245.), (640., 285.), (480., 245.), (480., 360.), (1280., 720.), (1366., 768.)] {

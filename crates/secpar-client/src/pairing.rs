@@ -54,7 +54,7 @@ impl Pairing {
         let fingerprint = fingerprint(&get("fp"))?;
         let otp = get("t");
         if otp.is_empty() || otp.len() > 256 {
-            return Err("Missing or invalid pairing code".into());
+            return Err("Missing or invalid code".into());
         }
         let hosts: Vec<String> = get("h")
             .split(',')

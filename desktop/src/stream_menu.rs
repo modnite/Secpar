@@ -204,7 +204,7 @@ impl App {
                                 let galley=ui.painter().layout_no_wrap(text,design::display(15.),colour);
                                 ui.painter().galley(egui::pos2(slot.left(),slot.center().y-galley.size().y/2.),galley,colour);
                             } else {
-                                let text="This computer's Secpar can't resize a live stream yet. Update it there, then pick the resolution again.";
+                                let text="Update Secpar on that computer to change this";
                                 ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(TEXT)).truncate());
                             }
                             if waiting.is_none() {
@@ -525,7 +525,7 @@ mod tests {
     #[test]
     fn strip_joins_parts() {
         let t=strip_text([1280,720],60,"Connected",Some((Some(2),18.44,59.96)),Some("H.264 · software"));
-        assert_eq!(t,"1280 × 720   ·   60 fps   ·   Connected   ·   Ping (RTT) 2 ms   ·   18.4 Mbps   ·   60.0 received fps   ·   H.264 · software");
+        assert_eq!(t,"1280 × 720   ·   60 fps   ·   Connected   ·   18.4 Mbps   ·   60.0 received fps   ·   H.264 · software");
         let t=strip_text([1280,720],60,"Connected",Some((None,1.,2.)),None);
         assert!(!t.contains("RTT") && t.ends_with("2.0 received fps"));
     }
