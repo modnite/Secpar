@@ -57,12 +57,8 @@ class StringsTest {
         assertEquals(emptyList<String>(), strings.keys.filter { it.endsWith("_desc") && it != "pcr_files_send_desc" })
     }
 
-    @Test fun `pairing dialog and button wording`() {
-        assertEquals("Pair a computer", strings["pcr_manual_title"])
-        assertEquals("Pair and connect", strings["pcr_pair"])
-        assertEquals("Paste a Secpar Host pairing link", strings["pcr_manual_hint"])
+    @Test fun `retry wording`() {
         assertEquals("Retry", strings["pcr_retry"])
-        assertEquals("Pairing with %1\$s\u2026", strings["pcr_ob_pairing"])
     }
 
     @Test fun `home wording`() {

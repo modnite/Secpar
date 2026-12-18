@@ -310,7 +310,7 @@ impl Panel {
                     Self::muted(ui, "Scan this with an authenticator app, such as Google Authenticator, Microsoft Authenticator or 1Password. Or type the key.");
                     ui.add_space(6.);
                     if let Some(qr) = &self.qr {
-                        ui.allocate_ui(egui::vec2(176., 176.), |ui| crate::hosting::paint_qr(ui, qr));
+                        ui.allocate_ui(egui::vec2(176., 176.), |ui| paint_qr(ui, qr));
                     }
                     ui.add_space(4.);
                     let grouped: String = secret.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" ");
@@ -545,5 +545,27 @@ mod tests {
         assert!(matches!(p.flow, Flow::Codes(_)));
         p.answer(Answer::Off);
         assert_eq!((p.status, &p.flow), (Some((false, 0)), &Flow::Idle));
+    }
+}
+
+/// The authenticator setup code for two-step sign-in.
+fn paint_qr(ui: &mut egui::Ui, qr: &qrcode::QrCode) {
+    // Integer-sized modules and a four-module quiet zone; never interpolate a QR.
+    let modules = qr.width() + 8;
+    let scale = (ui.available_width() / modules as f32).floor().max(1.);
+    let size = modules as f32 * scale;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 0., egui::Color32::WHITE);
+    for y in 0..qr.width() {
+        for x in 0..qr.width() {
+            if qr[(x, y)] == qrcode::Color::Dark {
+                let min = rect.min + egui::vec2((x + 4) as f32 * scale, (y + 4) as f32 * scale);
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(min, egui::vec2(scale, scale)),
+                    0.,
+                    egui::Color32::BLACK,
+                );
+            }
+        }
     }
 }

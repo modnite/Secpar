@@ -17,7 +17,7 @@ class OwnedAccess(val computerId: String, val pc: PairedPc) {
 }
 
 /**
- * Separate from manual QR pairings. Account access is encrypted in its entirety and may only
+ * Account access is encrypted in its entirety and may only
  * be committed by the still-current session, including after a delayed network response.
  * The Android preference adapter is shared by all callers; hold one store for each process.
  */

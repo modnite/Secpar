@@ -1,5 +1,9 @@
 # Account-owned computer access
 
+> Manual pairing (host QR codes, pairing codes and pasted links) was removed on 2026-12-18.
+> Devices pair only through the account and friend system. Older entries below that mention
+> QR or manual pairing are history, not current behaviour.
+
 Status: server and Windows/Linux/Android native integration shipped in3.9.0.
 User confirms Android3.9 sign-in lists the Windows PC and connects without QR.
 Windows3.9 auto-enrollment is verified live. Linux remote hosting and

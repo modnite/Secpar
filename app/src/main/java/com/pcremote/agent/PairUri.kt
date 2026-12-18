@@ -2,7 +2,7 @@ package com.pcremote.agent
 
 import java.net.URLDecoder
 
-/** The pairing QR payload: `pcremote://pair?n=&h=&p=&fp=&t=` (docs/protocol.md). */
+/** The owner pairing link the account hands out: `secpar://pair?n=&h=&p=&fp=&t=` (docs/protocol.md). */
 data class PairUri(val name: String, val hosts: List<String>, val port: Int, val fingerprint: String, val otp: String, val relayUrl: String? = null, val pcId: String? = null) {
     companion object {
         private val PREFIXES = listOf("secpar://pair?", "pcremote://pair?")

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use url::Url;
 
-// Do not derive Debug: a QR contains a live one-time credential.
+// Do not derive Debug: an owner pairing link holds a live one-time credential.
 #[derive(Clone)]
 pub struct Pairing {
     pub name: String,
@@ -29,7 +29,7 @@ impl Pairing {
         if text.len() > 16_384 {
             return Err("Pairing link is too long".into());
         }
-        let u = Url::parse(text.trim()).map_err(|_| "Paste a complete Secpar pairing link")?;
+        let u = Url::parse(text.trim()).map_err(|_| "Invalid pairing link")?;
         if !matches!(u.scheme(), "secpar" | "pcremote")
             || u.host_str() != Some("pair")
             || !u.path().is_empty()

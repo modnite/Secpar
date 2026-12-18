@@ -1,5 +1,9 @@
 # Remote access: rendezvous, hole punching and relay
 
+> Manual pairing (host QR codes, pairing codes and pasted links) was removed on 2026-12-18.
+> Devices pair only through the account and friend system. Older entries below that mention
+> QR or manual pairing are history, not current behaviour.
+
 How the phone reaches the PC from outside the home network. The pieces:
 - **Rendezvous:** a Cloudflare Worker (`cloud/rendezvous`) that carries the agent's control messages when the PC's TLS port isn't reachable.
 - **Hole punching:** STUN-discovered UDP candidates for the PRS stream (`docs/stream-protocol.md`).

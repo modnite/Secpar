@@ -4,29 +4,13 @@
     <string name="pcr_retry">Retry</string>
     <string name="pcr_close">Close</string>
     <string name="pcr_settings">Settings</string>
-    <string name="pcr_pair">Pair and connect</string>
-    <string name="pcr_wake">Wake</string>
     <string name="pcr_checking">Checking…</string>
-    <string name="pcr_pair_failed">Pairing failed. Check that Secpar is open on the computer and try again.</string>
-    <string name="pcr_zoom_reset">Reset zoom</string>
-    <string name="pcr_qr_invalid">That is not a Secpar code. Open Secpar on your computer and scan the code it shows.</string>
-    <string name="pcr_legacy_remote_pair">This code is from an older version. Use a fresh code from Secpar.</string>
-    <string name="pcr_qr_expired">That code expired. Scan the new one on your computer.</string>
-    <string name="pcr_same_wifi">Could not reach your computer. Check that it is online and try a fresh code.</string>
     <string name="pcr_cert_mismatch">Security check failed. The computer at that address did not show this code. Nothing was saved.</string>
     <string name="pcr_ob_welcome_title">Secpar</string>
     <string name="pcr_ob_get_title">Get Secpar</string>
     <string name="pcr_ob_get_body">Install Secpar on your computer.</string>
-    <string name="pcr_ob_get_link">github.com/modnite/Secpar/releases</string>
-    <string name="pcr_ob_download">Download host</string>
     <string name="pcr_ob_share">Share link</string>
-    <string name="pcr_ob_scan_title">Scan the code on your computer</string>
-    <string name="pcr_ob_scan">Scan code</string>
-    <string name="pcr_ob_manual">Paste a pairing link</string>
-    <string name="pcr_ob_next">Next</string>
     <string name="pcr_ob_skip">Skip</string>
-    <string name="pcr_ob_pairing">Pairing with %1$s…</string>
-    <string name="pcr_mode_screen">Screen</string>
     <string name="pcr_mode_remote">Remote</string>
     <string name="pcr_mode_media">Media</string>
     <string name="pcr_mode_slides">Slides</string>
@@ -97,8 +81,6 @@
     <string name="pcr_pad_no_gyro">No gyroscope: aiming layouts are hidden</string>
     <string name="pcr_click_left">Left click</string>
     <string name="pcr_click_right">Right click</string>
-    <string name="pcr_scan_need_camera">Secpar needs the camera to scan the pairing code on your computer.</string>
-    <string name="pcr_scan_allow">Allow camera</string>
     <string name="pcr_s2_err_title">Could not start the screen</string>
     <string name="pcr_s2_err_no_encoder">Your computer has no hardware video encoder available. Update its graphics driver and try again.</string>
     <string name="pcr_s2_err_capture">Your computer could not capture its screen. If a login or admin (UAC) prompt is showing, answer it on the computer and retry.</string>
@@ -106,8 +88,6 @@
     <string name="pcr_s2_err_timeout">Your computer did not answer. Make sure Secpar is running on it and retry.</string>
     <string name="pcr_s2_err_no_decoder">This device could not decode the video from the host.</string>
     <string name="pcr_s2_retry">Retry</string>
-    <string name="pcr_manual_title">Pair a computer</string>
-    <string name="pcr_wol_sent">Wake request sent</string>
     <string name="pcr_wol_no_mac">This computer can\'t be woken remotely yet. Open Secpar on it once while it\'s on.</string>
     <!-- v3 -->
     <string name="pcr_app_name">Secpar</string>
@@ -189,8 +169,6 @@
     <string name="secpar_wake_token">Bearer token (optional for a wake link)</string>
     <string name="secpar_wake_https">Enter a valid HTTPS link.</string>
     <string name="secpar_connection_limit">Connection limit reached. Three devices are already streaming. Disconnect a device and try again.</string>
-    <string name="pcr_manual_hint">Paste a Secpar Host pairing link</string>
-    <string name="pcr_s2_back">Back</string>
     <string name="pcr_set_video">Video</string>
     <string name="pcr_set_audio">Audio</string>
     <string name="pcr_set_clipboard">Clipboard</string>

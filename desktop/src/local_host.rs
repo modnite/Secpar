@@ -104,22 +104,18 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn accepts_the_hosts_large_qr_svg_without_truncating_the_link() {
+    async fn accepts_a_large_reply_without_truncating_it() {
         let (client, mut server) = tokio::io::duplex(65536);
         tokio::spawn(async move {
             let mut request = [0; 512];
             let n = server.read(&mut request).await.unwrap();
             let request: Value = serde_json::from_slice(&request[..n]).unwrap();
-            assert_eq!(request["cmd"], "new_qr");
-            let reply = format!(
-                "{}\n",
-                json!({"id":1,"ok":{"link":"secpar://pair?fixture=not-a-credential","svg":"x".repeat(100_000)}})
-            );
+            assert_eq!(request["cmd"], "devices");
+            let reply = format!("{}\n", json!({"id":1,"ok":{"names":"x".repeat(100_000)}}));
             server.write_all(reply.as_bytes()).await.unwrap();
         });
-        let response = exchange(client, "new_qr", Value::Null).await.unwrap();
-        assert_eq!(response["link"], "secpar://pair?fixture=not-a-credential");
-        assert_eq!(response["svg"].as_str().unwrap().len(), 100_000);
+        let response = exchange(client, "devices", Value::Null).await.unwrap();
+        assert_eq!(response["names"].as_str().unwrap().len(), 100_000);
     }
     #[tokio::test]
     async fn waits_for_the_matching_reply_and_bounds_unterminated_input() {
@@ -145,7 +141,7 @@ mod tests {
         tokio::spawn(async move {
             let mut request = [0; 512];
             server.read(&mut request).await.unwrap();
-            // A QR SVG can exceed 16KB; still bound malformed/unterminated data.
+            // Large replies are fine; malformed or unterminated data is still bounded.
             let _ = server.write_all(&vec![b'a'; MAX_RESPONSE + 1]).await;
         });
         assert!(exchange(client, "host_account_state", Value::Null)

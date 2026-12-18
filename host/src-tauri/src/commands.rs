@@ -11,7 +11,7 @@ use std::sync::Arc;
 const NAME_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 pub const PORT: u16 = 48999;
 
-pub fn qr_payload(name: &str, ips: &[String], port: u16, fp: &str, otp: &str) -> String {
+pub fn pair_link(name: &str, ips: &[String], port: u16, fp: &str, otp: &str) -> String {
     format!(
         "secpar://pair?n={}&h={}&p={port}&fp={fp}&t={otp}",
         utf8_percent_encode(name, NAME_SET),
@@ -88,40 +88,13 @@ pub(crate) fn state(app: &App) -> StateView {
     StateView { name: crate::win::sys::pc_name(), devices, friends, locked: crate::win::desk::is_locked() }
 }
 
-/// A fresh pairing code: the QR (SVG) and the same one-time link as text, for "Copy pairing link".
-#[derive(Serialize)]
-pub struct PairCode {
-    svg: String,
-    link: String,
-}
-
-fn new_qr(app: &App) -> PairCode {
-    let link = pair_url(app);
-    let svg = qrcode::QrCode::with_error_correction_level(&link, qrcode::EcLevel::M)
-        .map(|q| {
-            q.render::<qrcode::render::svg::Color>()
-                .quiet_zone(true)
-                .dark_color(qrcode::render::svg::Color("#000000"))
-                .light_color(qrcode::render::svg::Color("#FFFFFF"))
-                .build()
-        })
-        .unwrap_or_default();
-    PairCode { svg, link }
-}
-
-/// A fresh one-time pairing link (what the QR code encodes).
-pub fn pair_url(app: &App) -> String {
-    let mut store = app.store.lock().unwrap();
-    let otp = store.new_otp();
-    pair_url_using(app, &store, &otp)
-}
 pub fn owner_pair_url(app: &App, request: &str, owner: &str) -> Result<String,String> {
     let mut store = app.store.lock().unwrap();
     let otp = store.owner_otp(request,owner)?;
     Ok(pair_url_using(app, &store, &otp))
 }
 fn pair_url_using(app: &App, store: &crate::store::Store, otp: &str) -> String {
-    let mut link = qr_payload(&crate::win::sys::pc_name(), &rank_ips(crate::win::sys::adapters().0), PORT, &app.fp, &otp);
+    let mut link = pair_link(&crate::win::sys::pc_name(), &rank_ips(crate::win::sys::adapters().0), PORT, &app.fp, &otp);
     if let Some(base) = crate::remote::url().filter(|_| store.relay_registered()) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         // The Worker's fixed +/-600s window expires this URL after 120s, matching the OTP.
@@ -261,7 +234,6 @@ pub async fn dispatch(app: Arc<App>, cmd: String, args: Value) -> Result<Value, 
             for device in revoked { app.revoke(&device); }
             to_value(state)
         }
-        "new_qr" => to_value(new_qr(&app)),
         "revoke" => {
             let id = arg::<String>(&args, "id")?;
             // One of the owner's own devices: sign it out of the account too, or it pairs again.
@@ -368,24 +340,6 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
-    fn export_host_qr_fixture() {
-        let Some(dir) = std::env::var_os("SECPAR_QR_FIXTURE_DIR") else { return };
-        let dir = std::path::PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let fp = "ab".repeat(32);
-        let mut link = qr_payload("DESKTOP-Secpar", &["192.168.0.126".into(), "10.0.0.5".into()], PORT, &fp, "abcdefghijklmnopqrstuv");
-        let pc = "12345678-1234-1234-1234-123456789012";
-        let relay = pairing_relay_url("wss://pcr-rendezvous.sadikhossain747.workers.dev", pc, "pair_abcdefghijklmnopqrstuv", &[7;32], 1_700_000_000);
-        link.push_str(&format!("&pc={pc}&r={}", utf8_percent_encode(&relay, NAME_SET)));
-        let q = qrcode::QrCode::with_error_correction_level(&link, qrcode::EcLevel::M).unwrap();
-        let svg = q.render::<qrcode::render::svg::Color>().quiet_zone(true)
-            .dark_color(qrcode::render::svg::Color("#000000"))
-            .light_color(qrcode::render::svg::Color("#FFFFFF")).build();
-        std::fs::write(dir.join("host-qr.svg"), svg).unwrap();
-        std::fs::write(dir.join("host-qr.txt"), link).unwrap();
-    }
-
-    #[test]
     fn secpar_host_does_not_share_legacy_runtime_or_installer_identity() {
         assert_eq!(PORT, 48999);
         assert_eq!(crate::engine::session::STREAM_PORT, 48998);
@@ -418,15 +372,15 @@ mod tests {
     }
 
     #[test]
-    fn qr_payload_matches_protocol() {
+    fn pair_link_matches_protocol() {
         let fp = "ab".repeat(32);
-        let uri = qr_payload("DESKTOP-ABC", &["192.168.0.126".into(), "10.0.0.5".into()], 48999, &fp, "otp_-x");
+        let uri = pair_link("DESKTOP-ABC", &["192.168.0.126".into(), "10.0.0.5".into()], 48999, &fp, "otp_-x");
         assert_eq!(uri, format!("secpar://pair?n=DESKTOP-ABC&h=192.168.0.126,10.0.0.5&p=48999&fp={fp}&t=otp_-x"));
     }
 
     #[test]
-    fn qr_payload_url_encodes_name() {
-        let uri = qr_payload("Sadik's PC & Co é", &[], 48999, "f", "t");
+    fn pair_link_url_encodes_name() {
+        let uri = pair_link("Sadik's PC & Co é", &[], 48999, "f", "t");
         assert!(uri.starts_with("secpar://pair?n=Sadik%27s%20PC%20%26%20Co%20%C3%A9&h=&p=48999"), "{uri}");
     }
 

@@ -31,7 +31,6 @@ struct State {
 }
 enum Command {
     Refresh,
-    Pair,
     Patch(Value),
     /// Remove a paired device: its id and name.
     Revoke(String, String),
@@ -48,7 +47,6 @@ enum Event {
     Refresh(Result<(State, Value), String>),
     State(Result<(State, Value), String>),
     Friends(Result<Vec<FriendRow>, String>),
-    Pair(Result<String, String>),
     Error(String),
     /// A device was removed; a note when the account could not sign it out too.
     Removed(Option<String>),
@@ -65,12 +63,8 @@ pub struct Panel {
     error: String,
     busy: bool,
     refreshing: bool,
-    pairing: bool,
     settings_open: bool,
     account_open: bool,
-    link: String,
-    expires: Instant,
-    qr: Option<qrcode::QrCode>,
     revoke: Option<Device>,
     /// After a Remove the account could not complete: what that means, until dismissed.
     removed_note: Option<String>,
@@ -96,18 +90,6 @@ impl Panel {
                     while let Some(command) = commands.recv().await {
                         let event = match command {
                             Command::Refresh => Event::Refresh(snapshot().await),
-                            Command::Pair => Event::Pair(
-                                local_host::call("new_qr", Value::Null).await.and_then(|v| {
-                                    let link = v["link"]
-                                        .as_str()
-                                        .filter(|s| s.starts_with("secpar://pair?"))
-                                        .ok_or("Host returned an invalid pairing link")?;
-                                    if link.len() > 8192 {
-                                        return Err("Host pairing link is too large".into());
-                                    }
-                                    Ok(link.into())
-                                }),
-                            ),
                             Command::Patch(patch) => {
                                 // Read fresh settings, preserving unrelated/unknown fields.
                                 match patch_config(patch).await {
@@ -191,14 +173,9 @@ impl Panel {
             error: String::new(),
             busy: false,
             refreshing: false,
-            pairing: sample
-                && std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("pair")),
             settings_open: sample
                 && std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("settings")),
             account_open: false,
-            link: String::new(),
-            expires: Instant::now(),
-            qr: None,
             revoke: None,
             removed_note: None,
             paired_open: sample && std::env::var_os("SECPAR_REVIEW_PAIRED_OPEN").is_some(),
@@ -224,21 +201,7 @@ impl Panel {
                 }
                 Event::Friends(Ok(rows)) => self.friend_rows = rows,
                 Event::Friends(Err(e)) => self.error = e,
-                Event::Pair(Ok(link)) => {
-                    match qrcode::QrCode::with_error_correction_level(
-                        link.as_bytes(),
-                        qrcode::EcLevel::M,
-                    ) {
-                        Ok(qr) => {
-                            self.qr = Some(qr);
-                            self.link = link;
-                            self.expires = Instant::now() + Duration::from_secs(110);
-                            self.error.clear();
-                        }
-                        Err(_) => self.error = "Could not render the pairing code".into(),
-                    }
-                }
-                Event::Pair(Err(e)) | Event::Error(e) => self.error = e,
+                Event::Error(e) => self.error = e,
                 Event::Removed(note) => self.removed_note = note,
                 Event::Wake(ready) => self.wake_ready = Some(ready),
             }
@@ -318,11 +281,6 @@ impl Panel {
     ) -> bool {
         let mut back=false;
         self.pump(ctx);
-        if account.user.is_some() {
-            self.pairing=false;
-            self.link.clear();
-            self.qr=None;
-        }
         ctx.request_repaint_after(Duration::from_secs(1));
         if inline {
             // Settings, This computer: what it is and whether it hosts, as rows.
@@ -385,29 +343,13 @@ impl Panel {
                         )
                         .strong(),
                     );
-                    if account.user.is_none() {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    self.state.is_some() && !self.busy,
-                                    design::primary("Pair a device"),
-                                )
-                                .clicked()
-                            {
-                                self.pairing = true;
-                                self.link.clear();
-                                self.qr = None;
-                                self.send(Command::Pair);
-                            }
-                        });
-                    }
                 });
                 if let Some(state) = &self.state {
                     ui.label(
                         egui::RichText::new(if state.locked {
                             "Locked"
                         } else {
-                            "Ready for paired devices"
+                            "Ready"
                         })
                         .color(design::MUTED),
                     );
@@ -479,81 +421,6 @@ impl Panel {
                     self.account_open = false;
                 }
             });
-        }
-        if self.pairing {
-            egui::Modal::new(egui::Id::new("host-pairing")).show(ctx, |ui| {
-                // The heading and the modal's margins take about 150 points; at 640×400 the code still fits.
-                let size = (ctx.content_rect().height() - 150.).clamp(140., 320.);
-                ui.set_width((size + 196.).min(ctx.content_rect().width() - 48.));
-                ui.horizontal(|ui| {
-                    ui.heading("Pair a device");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            self.pairing = false;
-                            self.link.clear();
-                            self.qr = None;
-                        }
-                    });
-                });
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui(egui::vec2(size, size), |ui| {
-                        if let Some(qr) = &self.qr {
-                            paint_qr(ui, qr);
-                        } else {
-                            let (rect, _) = ui
-                                .allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-                            ui.painter().rect_filled(rect, 4., design::BG);
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                if self.sample {
-                                    "Pairing code hidden"
-                                } else {
-                                    "Creating code…"
-                                },
-                                egui::FontId::proportional(14.),
-                                design::MUTED,
-                            );
-                        }
-                    });
-                    ui.vertical(|ui| {
-                        ui.set_width(176.);
-                        if ui
-                            .add_enabled(
-                                !self.link.is_empty(),
-                                egui::Button::new(design::copy_label(ui, "pair-link", "Copy pairing link")),
-                            )
-                            .clicked()
-                        {
-                            design::copy(ctx, "pair-link", self.link.clone());
-                        }
-                        if ui
-                            .add_enabled(!self.busy, egui::Button::new("New code"))
-                            .clicked()
-                        {
-                            self.send(Command::Pair);
-                        }
-                        if !self.link.is_empty() {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Refreshes in {}s",
-                                    self.expires
-                                        .saturating_duration_since(Instant::now())
-                                        .as_secs()
-                                ))
-                                .size(12.)
-                                .color(design::MUTED),
-                            );
-                        }
-                    });
-                });
-                if !self.error.is_empty() {
-                    ui.label(&self.error);
-                }
-            });
-            if !self.link.is_empty() && Instant::now() >= self.expires && !self.busy {
-                self.send(Command::Pair);
-            }
         }
         back
     }
@@ -715,7 +582,7 @@ impl Panel {
         }
     }
 
-    pub fn paired_list_ui(&mut self, ui: &mut egui::Ui, signed_out: bool) {
+    pub fn paired_list_ui(&mut self, ui: &mut egui::Ui) {
         match self.state.clone() {
             Some(state) => {
                 if state.devices.is_empty() {
@@ -730,13 +597,6 @@ impl Panel {
                 }
             }
             None => { ui.label(egui::RichText::new("Hosting unavailable").color(design::MUTED)); }
-        }
-        if signed_out {
-            let mut pair = false;
-            Self::device_row(ui, "New device", "", false, &mut |ui| {
-                pair = ui.add_enabled(self.state.is_some() && !self.busy, egui::Button::new("Pair a device")).clicked();
-            });
-            if pair { self.pairing = true; self.link.clear(); self.qr = None; self.send(Command::Pair); }
         }
     }
     /// Layout review: start with the paired devices open.
@@ -911,26 +771,6 @@ impl Panel {
 /// Layout review on Linux: the Windows host's settings (SECPAR_REVIEW_WINDOWS_HOST).
 fn review_windows_host() -> bool {
     cfg!(feature = "ui-review") && std::env::var_os("SECPAR_REVIEW_WINDOWS_HOST").is_some()
-}
-pub(crate) fn paint_qr(ui: &mut egui::Ui, qr: &qrcode::QrCode) {
-    // Integer-sized modules and a four-module quiet zone; never interpolate a QR.
-    let modules = qr.width() + 8;
-    let scale = (ui.available_width() / modules as f32).floor().max(1.);
-    let size = modules as f32 * scale;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 0., Color32::WHITE);
-    for y in 0..qr.width() {
-        for x in 0..qr.width() {
-            if qr[(x, y)] == qrcode::Color::Dark {
-                let min = rect.min + egui::vec2((x + 4) as f32 * scale, (y + 4) as f32 * scale);
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(min, egui::vec2(scale, scale)),
-                    0.,
-                    Color32::BLACK,
-                );
-            }
-        }
-    }
 }
 async fn snapshot() -> Result<(State, Value), String> {
     let state = serde_json::from_value(local_host::call("get_state", Value::Null).await?)

@@ -1,6 +1,6 @@
 # Secpar desktop application
 
-The desktop application hosts and connects through one interface on Windows. Hosting → Pair a device pairs Android and desktop clients with the same Windows service. The combined Windows installer includes that service and the desktop UI, preserving existing Secpar owner pairings and TLS identity. Android stays client-only. Linux hosts and connects. macOS is a preview that connects; its hosting is experimental and only runs when started with `SECPAR_MACOS_HOST=1`. PC Remote stays separate.
+The desktop application hosts and connects through one interface on Windows. Devices pair through the account and friend system. The combined Windows installer includes that service and the desktop UI, preserving existing Secpar owner pairings and TLS identity. Android stays client-only. Linux hosts and connects. macOS is a preview that connects; its hosting is experimental and only runs when started with `SECPAR_MACOS_HOST=1`. PC Remote stays separate.
 
 Implemented: pairing links for pinned direct TLS and signed relay bootstrap, OS credential-store persistence for the last paired computer, encrypted UDP video, bounded frame assembly/FEC, duplicate rejection, direct candidate probing, STUN discovery, TURN allocation/channel/permission refresh, Opus audio playback, bounded worker decoding with verified Linux VA-API and OpenH264 fallback to a GPU-rendered window, host-native/720p/1080p/1440p/4K resolution choice, the host's pointer as the window's own OS cursor (its real shape, scaled with the picture, hidden when the host hides it; painted only while this computer's pointer is elsewhere), display switching, fullscreen, a locked mouse with relative input while the host hides its pointer (games) and held-input cleanup on focus loss/disconnect.
 
@@ -58,11 +58,6 @@ a computer, a quiet second connection to it receives them.
 
 Layout pages for the screenshot review: `files-sample`, `files-empty`, `files-off`, `files-closed`,
 `files-downloads` (an active folder download and queued children), `owned-sample` (other computers only), `owned-only-sample` (no other computers).
-To review the real page against a real host build with `--features ui-review`, set
-`SECPAR_REVIEW_PAGE=files-live`, `SECPAR_REVIEW_FILES_LINK` (a file holding a one-time pairing link),
-`SECPAR_REVIEW_FILES_SAVE` (a download folder) and `SECPAR_REVIEW_FILES_SCRIPT`, for example
-`cd:/home/me;get:notes.txt;put:/tmp/a.bin;wait:1500;idle`. The screenshot is taken when the
-script ends. `crates/secpar-client/examples/files_probe.rs` does the same transfers without a window.
 
 ## Linking the local Windows host
 

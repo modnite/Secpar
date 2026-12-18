@@ -377,8 +377,6 @@ pub enum Command {
     Refresh,
     Action(Action),
     SignOut,
-    Remember(Computer),
-    ForgetComputer,
     ConnectOwned(String),
     RememberOwned { owner: String, id: String, computer: Computer },
     Search(String),
@@ -403,8 +401,6 @@ pub enum Event {
     },
     Message(String),
     Busy(bool),
-    Restored(Computer),
-    ForgotComputer,
     /// No saved sign-in to check (sent once at startup).
     NothingToRestore,
     StorageNote(String),
@@ -424,8 +420,6 @@ pub struct Panel {
     /// The account id of this computer from the last answer of the local host. A later failed
     /// answer does not clear it, so this computer stays out of its own list.
     local_computer: Option<String>,
-    pub restored_computer: Option<Computer>,
-    pub forgot_computer: bool,
     pub storage_note: Option<String>,
     pub user: Option<User>,
     pub computers: Vec<OwnedComputer>,
@@ -461,10 +455,6 @@ pub struct Panel {
     people: Vec<Person>,
     requests: Vec<Incoming>,
     friend_computers: Vec<FriendComputer>,
-    /// The computer paired on this device by link or QR (id, name), drawn as a tile with the others.
-    pub manual: Option<(String, String)>,
-    /// What was pressed on that tile: connect, files, forget.
-    pub manual_clicked: (bool, bool, bool),
     /// The computer shown large beside the list, by id.
     selected: Option<String>,
     /// The friend shown beside the list on Friends, by id.
@@ -508,7 +498,6 @@ impl Panel {
                             local_host::State::default()
                         },
                     )),
-                    restored_computer: None,
                     computers: if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("owned")) {
                         let long=std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("long"));
                         let mut list=vec![("00000000-0000-4000-8000-000000000010","Studio PC","windows",1),("00000000-0000-4000-8000-000000000011","Linux laptop","linux",1),("00000000-0000-4000-8000-000000000012","Workshop","linux",0)];
@@ -530,7 +519,6 @@ impl Panel {
                     restore_until: Instant::now(),
                     previews: review_pings(),
                     textures: review_textures(&ctx),
-                    forgot_computer: false,
                     local_computer: None,
                     storage_note: None,
                     user: sample.then(|| User {
@@ -609,8 +597,7 @@ impl Panel {
                     } else {
                         Vec::new()
                     },
-                    manual: None,
-                    manual_clicked: (false, false, false), selected: None, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
+                                        selected: None, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
                     guest_choice: None,
                     guest_waiting: None,
                     session_open: false,
@@ -624,7 +611,6 @@ impl Panel {
         Self {
             host: None,
             local_computer: None,
-            restored_computer: None,
             computers: vec![],
             owned_connection: None,
             files_wanted: false,
@@ -637,7 +623,6 @@ impl Panel {
             restore_until: Instant::now() + Duration::from_secs(10),
             previews: previews::Previews::new(preview_ctx),
             textures: Default::default(),
-            forgot_computer: false,
             storage_note: None,
             user: None,
             friends: vec![],
@@ -651,8 +636,7 @@ impl Panel {
             people: vec![],
             requests: vec![],
             friend_computers: Vec::new(),
-            manual: None,
-            manual_clicked: (false, false, false), selected: None, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
+                        selected: None, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
             guest_choice: None,
             guest_waiting: None,
             session_open: false,
@@ -705,12 +689,6 @@ impl Panel {
             self.note = "An account request is already in progress. Please wait.".into();
         }
     }
-    pub fn remember(&mut self, computer: Computer) {
-        self.send(Command::Remember(computer));
-    }
-    pub fn forget_computer(&mut self) {
-        self.send(Command::ForgetComputer);
-    }
     /// Asks the account worker for a connection to an owned computer, then sends it a power action.
     fn start_power(&mut self, ctx: &eframe::egui::Context, id: String, name: String, action: &'static str) {
         self.note.clear();
@@ -728,17 +706,13 @@ impl Panel {
     }
     /// What the account worker last said, such as pairing progress or why a request failed.
     pub fn note(&self) -> &str { &self.note }
-    /// Computers the Files page can open: the other computers on the account and one paired by hand.
-    pub fn picks(&self, manual: Option<&Computer>) -> Vec<crate::files::Pick> {
-        let mut out: Vec<crate::files::Pick> = if self.user.is_some() {
+    /// Computers the Files page can open: the other computers on the account.
+    pub fn picks(&self) -> Vec<crate::files::Pick> {
+        if self.user.is_some() {
             remote_computers(&self.computers, self.local_id()).into_iter()
                 .map(|c| crate::files::Pick { id: c.id.clone(), name: c.name.clone(), ready: c.online == 1 && c.linked == 1, saved: None })
                 .collect()
-        } else { vec![] };
-        if let Some(c) = manual.filter(|c| out.iter().all(|p| p.id != c.id)) {
-            out.push(crate::files::Pick { id: c.id.clone(), name: c.name.clone(), ready: true, saved: Some(c.clone()) });
-        }
-        out
+        } else { vec![] }
     }
     pub fn remember_owned(&mut self, owner: String, id: String, computer: Computer) {
         self.send(Command::RememberOwned { owner, id, computer });
@@ -749,7 +723,7 @@ impl Panel {
     }
     /// Takes new preview frames and tells the preview worker which computers to watch. A computer
     /// being streamed, this computer and offline ones get no preview.
-    pub fn sync_previews(&mut self, ctx: &eframe::egui::Context, streaming: Option<&str>, manual: Option<&Computer>) {
+    pub fn sync_previews(&mut self, ctx: &eframe::egui::Context, streaming: Option<&str>) {
         let local = match &self.host { Some(Ok(state)) => state.computer.as_deref(), _ => self.local_computer.as_deref() };
         let owner = self.user.as_ref().map(|user| user.id.as_str());
         let shown = |c: &OwnedComputer| c.online == 1 && c.linked == 1 && Some(c.id.as_str()) != local && Some(c.id.as_str()) != streaming;
@@ -759,20 +733,14 @@ impl Panel {
                 Some(previews::Target { id: c.id.clone(), key: owned_key(owner, &c.id).ok()?, fingerprint })
             }).collect::<Vec<_>>()
         });
-        let mut targets = targets.unwrap_or_default();
-        // A computer paired by link or QR on this device is watched the same way, from its saved credential.
-        let manual = manual.filter(|c| Some(c.id.as_str()) != streaming && targets.iter().all(|t| t.id != c.id));
-        if let Some(c) = manual {
-            targets.push(previews::Target { id: c.id.clone(), key: "paired-computer".into(), fingerprint: c.fingerprint });
-        }
+        let targets = targets.unwrap_or_default();
         self.previews.set(previews::Wanted { targets });
         let mut updates = self.previews.take();
         updates.extend(std::mem::take(&mut self.friend_frames));
         self.textures.apply(updates, |id, image| previews::Pic::load(ctx, &format!("preview {id}"), image));
         let computers = &self.computers;
-        let manual_id = manual.map(|c| c.id.as_str());
         let friends = &self.friend_computers;
-        self.textures.retain(|id| manual_id == Some(id) || computers.iter().any(|c| c.id == id && shown(c)) || friends.iter().any(|c| c.id == id));
+        self.textures.retain(|id| computers.iter().any(|c| c.id == id && shown(c)) || friends.iter().any(|c| c.id == id));
     }
     /// The newest preview picture of a computer, if it gave one.
     pub fn preview(&self, id: &str) -> Option<&previews::Pic> {
@@ -828,7 +796,7 @@ impl Panel {
             let shown = remote_computers(&self.computers,self.local_id());
             // Your computers first, then friends' computers you are paired with,
             // all as tiles with their screens.
-            struct Tile { name: String, status: String, color: egui::Color32, platform: &'static str, preview: Option<previews::Pic>, connect: bool, files: bool, friend: Option<usize>, id: String, manual: bool, power: bool }
+            struct Tile { name: String, status: String, color: egui::Color32, platform: &'static str, preview: Option<previews::Pic>, connect: bool, files: bool, friend: Option<usize>, id: String, power: bool }
             let platform_name = |p: &str| match p { "windows" => "Windows", "linux" => "Linux", "macos" => "macOS", _ => "" };
             let mut tiles: Vec<Tile> = shown.iter().map(|computer| {
                 let presence = if computer.online == 1 { Presence::Online } else { Presence::Offline };
@@ -842,31 +810,22 @@ impl Panel {
                     preview: self.textures.get(&computer.id).filter(|_| computer.online == 1).cloned(),
                     connect: !self.busy && computer.linked == 1 && computer.online == 1,
                     files: !self.busy && computer.linked == 1 && computer.online == 1,
-                    friend: None, id: computer.id.clone(), manual: false,
+                    friend: None, id: computer.id.clone(),
                     // Windows and Linux hosts take power actions from their owner's devices.
                     power: !self.busy && computer.linked == 1 && computer.online == 1 && matches!(computer.platform.as_str(), "windows" | "linux"),
                 }
             }).collect();
-            // A computer paired here directly gives way to the same computer listed through a friend.
-            let listed_by_friend = |name: &str| self.friend_computers.iter().any(|c| c.name.eq_ignore_ascii_case(name));
-            if let Some((id, name)) = self.manual.clone().filter(|(_, name)| !listed_by_friend(name)) {
-                tiles.push(Tile {
-                    name, status: "Paired on this device".into(), color: design::OK, platform: "",
-                    preview: self.textures.get(&id).cloned(), connect: !self.busy, files: !self.busy, friend: None, id, manual: true, power: false,
-                });
-            }
             if !waiting {
                 for (index, computer) in self.friend_computers.iter().enumerate() {
                     let enabled = !self.busy && !self.session_open;
                     tiles.push(Tile {
                         name: computer.name.clone(), status: format!("@{} · {}", computer.owner_handle, computer.access()), color: design::OK,
                         platform: platform_name(&computer.platform), preview: self.textures.get(&computer.id).cloned(),
-                        connect: enabled, files: enabled, friend: Some(index), id: computer.id.clone(), manual: false, power: false,
+                        connect: enabled, files: enabled, friend: Some(index), id: computer.id.clone(), power: false,
                     });
                 }
             }
             let mut actions = Vec::new();
-            let mut forget = false;
             let mut power_pick = None;
             // Wide enough: the list on the left, the chosen computer large on the right.
             let split = ui.available_width() >= 540. && !tiles.is_empty();
@@ -897,7 +856,7 @@ impl Panel {
                             let response = crate::card::row(ui, &tile.name, &tile.status, tile.color, tile.preview.as_ref(), index == chosen, tile.connect, ping);
                             if response.clicked() { pick = Some(tile.id.clone()); }
                             if response.double_clicked() && tile.connect {
-                                actions.push((tile.friend, tile.id.clone(), tile.manual, crate::card::Action { connect: true, files: false }));
+                                actions.push((tile.friend, tile.id.clone(), crate::card::Action { connect: true, files: false }));
                             }
                         }
                     });
@@ -906,23 +865,19 @@ impl Panel {
                         let tile = &tiles[chosen];
                         let mut menu = |ui: &mut egui::Ui| {
                             ui.menu_button("…", |ui| {
-                                if tile.manual {
-                                    if crate::design::confirm_button(ui, egui::Id::new(("forget", &tile.id)), "Forget on this device", "Click again to forget") { forget = true; ui.close(); }
-                                } else {
-                                    for (action, label) in POWER_ACTIONS {
-                                        if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
-                                    }
+                                for (action, label) in POWER_ACTIONS {
+                                    if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
                                 }
                             });
                         };
                         let card = crate::card::Card {
                             name: &tile.name, status: Some((tile.status.as_str(), tile.color)), platform: tile.platform, preview: tile.preview.as_ref(),
                             connect: Some(tile.connect), files: Some(tile.files),
-                            menu: if tile.manual || tile.power { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
+                            menu: if tile.power { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
                         };
                         let last = !self.last_computer.is_empty() && tile.id == self.last_computer;
                         let pings = self.previews.pings(&tile.id);
-                        actions.push((tile.friend, tile.id.clone(), tile.manual, crate::card::pane(ui, card, last, &pings, quality)));
+                        actions.push((tile.friend, tile.id.clone(), crate::card::pane(ui, card, last, &pings, quality)));
                     });
                 });
                 if let Some(id) = pick { self.selected = Some(id); }
@@ -935,30 +890,22 @@ impl Panel {
                     for tile in row {
                         let mut menu = |ui: &mut egui::Ui| {
                             ui.menu_button("…", |ui| {
-                                if tile.manual {
-                                    if crate::design::confirm_button(ui, egui::Id::new(("forget", &tile.id)), "Forget on this device", "Click again to forget") { forget = true; ui.close(); }
-                                } else {
-                                    for (action, label) in POWER_ACTIONS {
-                                        if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
-                                    }
+                                for (action, label) in POWER_ACTIONS {
+                                    if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
                                 }
                             });
                         };
                         let card = crate::card::Card {
                             name: &tile.name, status: Some((tile.status.as_str(), tile.color)), platform: tile.platform, preview: tile.preview.as_ref(),
                             connect: Some(tile.connect), files: Some(tile.files),
-                            menu: if tile.manual || tile.power { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
+                            menu: if tile.power { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
                         };
-                        actions.push((tile.friend, tile.id.clone(), tile.manual, crate::card::tile(ui, card, width)));
+                        actions.push((tile.friend, tile.id.clone(), crate::card::tile(ui, card, width)));
                     }
                 });
                 ui.add_space(crate::card::TILE_GAP);
             }
-            for (friend, id, manual, action) in actions {
-                if manual {
-                    self.manual_clicked = (action.connect, action.files, forget);
-                    continue;
-                }
+            for (friend, id, action) in actions {
                 match friend {
                     None => {
                         if action.connect { connect = Some(id.clone()); }
@@ -1080,8 +1027,6 @@ impl Panel {
                 Event::Message(note) => self.note = note,
                 Event::Security(answer) => self.security.answer(answer),
                 Event::Busy(busy) => self.busy = busy,
-                Event::Restored(computer) => self.restored_computer = Some(computer),
-                Event::ForgotComputer => self.forgot_computer = true,
                 Event::StorageNote(note) => self.storage_note = Some(note),
                 Event::Owned(computers) => self.computers = computers,
                 Event::OwnedConnection(connection) => {
@@ -2204,12 +2149,8 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
         };
         runtime.block_on(async move {
             // Keyring I/O runs on this dedicated worker, never the render thread.
-            if let Ok(Some(saved)) = vault::load("paired-computer") {
-                if let Ok(computer) = serde_json::from_str::<Computer>(&saved) {
-                    let _ = events.send(Event::Restored(computer)).await;
-                    ctx.request_repaint();
-                }
-            }
+            // A computer saved by the old link pairing is dropped for good.
+            let _ = vault::forget("paired-computer");
             let token=match vault::load(CREDENTIAL) { Ok(t)=>t,Err(note)=>{let _=events.send(Event::Message(note)).await;None} };
             if token.is_none() { let _=events.send(Event::NothingToRestore).await; ctx.request_repaint(); }
             let client=match Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).connect_timeout(Duration::from_secs(8)).build() { Ok(c)=>c,Err(_)=>{let _=events.send(Event::SignedOut("Could not start secure account networking".into())).await;ctx.request_repaint();return} };
@@ -2376,7 +2317,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                 if crate::alerts::take_answered() { next_alerts=Instant::now(); }
                 if let Some(command)=command {
                     let _=events.send(Event::Busy(true)).await;
-                    let skip_refresh=matches!(&command,Command::Remember(_)|Command::ForgetComputer|Command::HostRefresh|Command::LinkHost|Command::UnlinkHost|Command::ConnectOwned(_)|Command::RememberOwned{..}|Command::Security(_));
+                    let skip_refresh=matches!(&command,Command::HostRefresh|Command::LinkHost|Command::UnlinkHost|Command::ConnectOwned(_)|Command::RememberOwned{..}|Command::Security(_));
                     let result: Result<String,(StatusCode,String)>= match command {
                         Command::Changed=>Ok(String::new()),
                         Command::HostRefresh=>{let _=events.send(Event::Host(local_host::state().await)).await;let _=events.send(Event::Message(String::new())).await;Ok(String::new())},
@@ -2444,13 +2385,6 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                             forget_known();me=None;known.clear();known_saved.clear();let note=match vault::forget(CREDENTIAL){Err(note)=>note,Ok(()) if !revoked=>"Signed out here. Could not revoke the remote session while offline.".into(),_=>String::new()};
                             let _=events.send(Event::SignedOut(note)).await;Ok(String::new())
                         }
-                        Command::Remember(computer)=>{
-                            match serde_json::to_string(&computer) {
-                                Ok(saved)=>{if let Err(note)=vault::save("paired-computer",&saved){let _=events.send(Event::StorageNote(note)).await;}Ok(String::new())},
-                                Err(_)=>Err((StatusCode::INTERNAL_SERVER_ERROR,"Could not remember this computer".into()))
-                            }
-                        },
-                        Command::ForgetComputer=>{match vault::forget("paired-computer"){Ok(())=>{let _=events.send(Event::ForgotComputer).await;},Err(note)=>{let _=events.send(Event::StorageNote(note)).await;}}Ok(String::new())},
                         Command::RememberOwned{owner,id,computer}=>{
                             if signed_owner.as_deref()!=Some(&owner) {Ok(String::new())} else {
                                 match owned_key(&owner,&id).and_then(|key| serde_json::to_string(&computer).map_err(|_|"Could not remember this computer".into()).and_then(|value| vault::save(&key,&value))) {

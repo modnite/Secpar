@@ -465,13 +465,6 @@ pub struct Panel {
     in_stream: bool,
     #[cfg(feature = "ui-review")]
     inert: bool,
-    /// Screenshot review against a real host: steps to run, and when to wait until.
-    #[cfg(feature = "ui-review")]
-    live: bool,
-    #[cfg(feature = "ui-review")]
-    script: std::collections::VecDeque<String>,
-    #[cfg(feature = "ui-review")]
-    script_wait: Option<std::time::Instant>,
 }
 
 impl Panel {
@@ -500,64 +493,7 @@ impl Panel {
             in_stream: false,
             #[cfg(feature = "ui-review")]
             inert: false,
-            #[cfg(feature = "ui-review")]
-            live: false,
-            #[cfg(feature = "ui-review")]
-            script: Default::default(),
-            #[cfg(feature = "ui-review")]
-            script_wait: None,
         }
-    }
-    /// Screenshot review against a real host. Pairs with the one-time link in `link_file`, then runs
-    /// `script`: `cd:PATH`, `get:NAME`, `put:LOCAL`, `wait:MS`, `idle`, separated by `;`.
-    #[cfg(feature = "ui-review")]
-    pub fn live(ctx: egui::Context, link_file: &str, script: &str, save_dir: &str) -> Self {
-        let mut panel = Self::new(ctx, Some(save_dir));
-        let link = std::fs::read_to_string(link_file).expect("pairing link file");
-        let pairing = Pairing::parse(link.trim()).expect("pairing link");
-        panel.open("live", "Review host", None, Source::Pair(pairing));
-        panel.live = true;
-        panel.script = script.split(';').filter(|s| !s.is_empty()).map(String::from).collect();
-        panel
-    }
-    /// True once a live review has run its whole script.
-    #[cfg(feature = "ui-review")]
-    pub fn review_ready(&self) -> bool {
-        !self.live || self.script.is_empty()
-    }
-    #[cfg(feature = "ui-review")]
-    fn run_script(&mut self) {
-        if !self.live || self.view.conn != Conn::Online || self.view.loading {
-            return;
-        }
-        self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        if let Some(until) = self.script_wait {
-            if std::time::Instant::now() < until {
-                return;
-            }
-            self.script_wait = None;
-        }
-        let Some(step) = self.script.front().cloned() else { return };
-        let (cmd, arg) = step.split_once(':').unwrap_or((step.as_str(), ""));
-        match cmd {
-            "cd" => {
-                let request = self.view.go(arg);
-                self.send(request);
-            }
-            "get" => match self.view.entries.iter().find(|e| e.name == arg).cloned() {
-                Some(e) => self.send(Request::Get(e.path)),
-                None => eprintln!("review script: {arg} is not in the listing"),
-            },
-            "put" => self.upload(vec![PathBuf::from(arg)]),
-            "wait" => self.script_wait = Some(std::time::Instant::now() + std::time::Duration::from_millis(arg.parse().unwrap_or(0))),
-            "idle" => {
-                if self.view.transfers.is_empty() || self.view.transfers.iter().any(|t| !t.finished()) {
-                    return;
-                }
-            }
-            _ => {}
-        }
-        self.script.pop_front();
     }
     /// A page with made-up contents for the screenshot review. No connection exists.
     #[cfg(feature = "ui-review")]
@@ -834,8 +770,6 @@ impl Panel {
         for request in follow {
             self.send(request);
         }
-        #[cfg(feature = "ui-review")]
-        self.run_script();
         if ended {
             self.session = None;
             self.asked_at = None;

@@ -49,7 +49,7 @@ export function devices(state: State, reload: () => void): HTMLElement {
     h("h2", {}, "Paired devices"),
     state.devices.length
       ? h("ul.list", {}, ...state.devices.map((d) => row(d, reload)))
-      : h("p.empty", {}, "No paired devices. Use the code or pairing link on Home."),
+      : h("p.empty", {}, "No paired devices"),
     ...(state.friends.length ? [h("h2", {}, "Friends connected"), h("ul.list", {}, ...state.friends.map((d) => friend(d, reload)))] : []),
   );
 }

@@ -84,7 +84,6 @@ enum class HomeTab(val label: Int, @androidx.annotation.DrawableRes val icon: In
 class HomeActions(
     val open: (PcCardUi, Mode) -> Unit,
     val primary: (PcCardUi) -> Unit,
-    val addPc: () -> Unit,
     val refresh: () -> Unit,
     val rename: (PcCardUi, String) -> Unit,
     val remove: (PcCardUi) -> Unit,

@@ -235,10 +235,6 @@ fn new_files(ctx: egui::Context, dir: &str) -> files::Panel {
     #[cfg(feature = "ui-review")]
     if let Ok(page) = std::env::var("SECPAR_REVIEW_PAGE") {
         if std::env::var_os("SECPAR_REVIEW_SCREENSHOT_TO").is_some() && page.starts_with("files") {
-            if let Ok(link) = std::env::var("SECPAR_REVIEW_FILES_LINK") {
-                let script = std::env::var("SECPAR_REVIEW_FILES_SCRIPT").unwrap_or_default();
-                return files::Panel::live(ctx, &link, &script, &std::env::var("SECPAR_REVIEW_FILES_SAVE").unwrap_or_default());
-            }
             return files::Panel::sample(ctx, &page);
         }
         // The Files panel over a stream shows the Files page's sample folder.
@@ -427,9 +423,6 @@ struct App {
     #[cfg(target_os="macos")]
     mac_hooked: bool,
     pads: gamepad::Runner,
-    /// A pairing link being typed, and whether its box is open. Only used without an account.
-    pair_link: String,
-    pair_open: bool,
     pad_unsupported: bool,
     auto_capture_pending: bool,
     /// The pointer is known to be free (no grab, visible): releasing again sends nothing. Each
@@ -606,8 +599,6 @@ impl App {
             #[cfg(target_os="macos")]
             mac_hooked: false,
             pads: Default::default(),
-            pair_link: String::new(),
-            pair_open: false,
             pad_unsupported: false,
             auto_capture_pending: false,
             cursor_free: false,
@@ -753,7 +744,7 @@ impl App {
                         ui.spacing_mut().item_spacing.y = 10.;
                         match section {
                             Footer::Connected => self.hosting.connected_list_ui(ui, owner.as_deref()),
-                            Footer::Paired => self.hosting.paired_list_ui(ui, !signed_in),
+                            Footer::Paired => self.hosting.paired_list_ui(ui),
                         }
                     });
                 ui.add_space(6.);
@@ -780,38 +771,6 @@ impl App {
             });
         });
         ui.ctx().data_mut(|d| match open { Some(section) => d.insert_temp(key, section), None => d.remove::<Footer>(key) });
-    }
-    fn pairing_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        design::surface().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("Pair a computer").size(14.).strong());
-            ui.add_sized(
-                [ui.available_width(), 34.],
-                egui::TextEdit::singleline(&mut self.pair_link)
-                    .hint_text("Paste a Secpar Host pairing link")
-                    .password(true)
-                    .margin(egui::vec2(10., 8.)),
-            );
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), design::CONTROL), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!self.pair_link.trim().is_empty(), design::primary("Pair and connect")).clicked() {
-                    self.pair_and_connect(ctx);
-                }
-            });
-        });
-    }
-    fn pair_and_connect(&mut self, ctx: &egui::Context) {
-        if self.command.is_some() {
-            return;
-        }
-        match Pairing::parse(&self.pair_link) {
-            Ok(p) => {
-                self.pair_link.clear();
-                self.computer_account = None;
-                self.owned_connecting = None;
-                self.connect(ctx, Some(p));
-            }
-            Err(e) => self.status = e,
-        }
     }
     fn start(&mut self, ctx: &egui::Context) {
         if self.command.is_some() {
@@ -901,7 +860,7 @@ impl App {
                     if let Ok(c) = &connected { account::save_learned(c); }
                     connected
                 } else {
-                    Err("Pair a computer first".into())
+                    Err("Computer unavailable".into())
                 };
                 let mut rx = rx;
                 let result = match connection {
@@ -1275,14 +1234,12 @@ impl App {
             match event {
                 Event::Paired(c) => {
                     // A response may arrive after logout while the worker drains.
-                    // Never save that account credential as a manual/global pair.
+                    // Never keep that account credential for another account.
                     if self.session_account.as_ref().is_some_and(|owner|self.account.user.as_ref().is_none_or(|user|user.id!=*owner)) {
                         self.send(Command::Stop); continue;
                     }
                     if let Some((owner,id))=self.owned_connecting.take() {
                         self.account.remember_owned(owner,id,c.clone());
-                    } else if self.computer_account.is_none() && !self.guest_session {
-                        self.account.remember(c.clone());
                     }
                     if !self.guest_session {
                         // Files the computer offers while we stream arrive through a second, quiet connection.
@@ -1809,8 +1766,7 @@ impl App {
             self.files.account_gone();
         }
         let streaming = if self.command.is_some() { self.owned_connecting.as_ref().map(|(_, id)| id.clone()).or_else(|| self.computer.as_ref().map(|c| c.id.clone())) } else { None };
-        let manual = self.computer.clone().filter(|_| self.computer_account.is_none());
-        self.account.sync_previews(ctx, streaming.as_deref(), manual.as_ref());
+        self.account.sync_previews(ctx, streaming.as_deref());
         // Remember the computer being streamed: Computers opens on it next time.
         if let Some(id) = streaming.as_ref().filter(|id| **id != self.client.last_computer) {
             self.client.last_computer = id.clone();
@@ -1852,16 +1808,8 @@ impl App {
                 }
             }
         } else { self.account.owned_connection=None; }
-        if std::mem::take(&mut self.account.forgot_computer) {
-            self.computer = None;
-        }
         if let Some(note) = self.account.storage_note.take() {
             self.status = note;
-        }
-        if let Some(computer) = self.account.restored_computer.take() {
-            if self.computer.is_none() {
-                self.computer = Some(computer);
-            }
         }
         if (self.options.width,self.options.height)!=(self.client.width,self.client.height) {
             self.client.width=self.options.width;self.client.height=self.options.height;self.client.save();
@@ -2111,8 +2059,7 @@ impl App {
                     }
                 } else if self.command.is_none() || self.managed_stream {
                     if self.page == Page::Files {
-                        let manual = self.computer.clone().filter(|_| self.computer_account.is_none());
-                        let picks = self.account.picks(manual.as_ref());
+                        let picks = self.account.picks();
                         let note = self.account.note().to_string();
                         if let Some(files::Action::Owned(id)) = self.files.ui(ui, &picks, &note) {
                             self.account.connect_owned_for_files(id);
@@ -2183,7 +2130,6 @@ impl App {
                         ui.add_space(8.);
                         // Narrow windows keep the Android-style card order and scroll as one list.
                         let shown = design::to_window_edge(ui, |ui| design::scroll(ui, egui::ScrollArea::vertical().id_salt("computers-page").auto_shrink([false, false]), |ui| {
-                            self.account.manual = self.computer.as_ref().filter(|_| self.computer_account.is_none()).map(|c| (c.id.clone(), c.name.clone()));
                             // Someone waiting for an answer comes first.
                             if let Some(note) = crash::take_note() { self.crash_note = Some(note); }
                             if let Some(note) = self.crash_note.clone() {
@@ -2219,51 +2165,6 @@ impl App {
                             }
                             // Nothing below may move under the pointer while the sign-in settles.
                             if self.account.restoring { return; }
-                            // Signed in, the link-paired computer is a tile in the grid above.
-                            let tiled = self.account.user.is_some();
-                            if tiled {
-                                let (connect, files, forget) = std::mem::take(&mut self.account.manual_clicked);
-                                if let Some(computer) = self.computer.clone().filter(|_| self.computer_account.is_none()) {
-                                    if files {
-                                        self.files.open(&computer.id, &computer.name, None, files::Source::Saved(computer.clone()));
-                                        self.page = Page::Files;
-                                    }
-                                    if forget { self.account.forget_computer(); }
-                                    if connect { self.start(ctx); }
-                                }
-                            }
-                            if let Some(computer) = self.computer.as_ref().filter(|_|self.computer_account.is_none() && !tiled) {
-                                let name = computer.name.clone();
-                                let mut forget = false;
-                                let mut menu = |ui: &mut egui::Ui| {
-                                    ui.menu_button("…", |ui| {
-                                        if design::confirm_button(ui, egui::Id::new("forget-saved"), "Forget on this device", "Click again to forget") {
-                                            forget = true;
-                                            ui.close();
-                                        }
-                                    });
-                                };
-                                let preview = self.account.preview(&computer.id).cloned();
-                                let connect = card::show(ui, card::Card { name: &name, status: None, platform: "", preview: preview.as_ref(), connect: Some(true), files: Some(true), menu: Some(&mut menu) });
-                                if connect.files {
-                                    let computer=computer.clone();
-                                    self.files.open(&computer.id, &name, None, files::Source::Saved(computer.clone()));
-                                    self.page=Page::Files;
-                                }
-                                if forget { self.account.forget_computer(); }
-                                if connect.connect { self.start(ctx); }
-                            }
-                            // Without an account a computer is still paired by its link, kept out of the way.
-                            if self.account.user.is_none() {
-                                ui.add_space(12.);
-                                let text = if self.pair_open { "Hide" } else { "Use without an account" };
-                                ui.vertical_centered(|ui| {
-                                    if ui.add(egui::Label::new(egui::RichText::new(text).size(13.).color(design::MUTED)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                        self.pair_open = !self.pair_open;
-                                    }
-                                });
-                                if self.pair_open { self.pairing_ui(ui, ctx); }
-                            }
                         }));
                         #[cfg(feature = "ui-review")]
                         if self.review_frames == 11 {
@@ -2344,7 +2245,7 @@ impl App {
         #[cfg(feature = "ui-review")]
         if let Some(path) = std::env::var_os("SECPAR_REVIEW_SCREENSHOT_TO") {
             self.review_frames += 1;
-            if self.review_frames >= if std::env::var_os("SECPAR_REVIEW_STREAM").is_some() {150} else {12} && !self.review_shot && (self.files.review_ready() || self.review_frames > 3000) {
+            if self.review_frames >= if std::env::var_os("SECPAR_REVIEW_STREAM").is_some() {150} else {12} && !self.review_shot {
                 self.review_shot = true;
                 ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
             }

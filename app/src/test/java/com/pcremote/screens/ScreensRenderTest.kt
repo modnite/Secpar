@@ -18,7 +18,6 @@ import com.github.takahirom.roborazzi.captureScreenRoboImage
 import com.pcremote.account.*
 import com.pcremote.home.*
 import com.pcremote.nav.Mode
-import com.pcremote.onboarding.ManualPairDialog
 import com.pcremote.settings.SettingsModel
 import com.pcremote.settings.SettingsPage
 import com.pcremote.stream.ToolbarActions
@@ -123,7 +122,6 @@ class ScreensRenderTest {
         "friends" to home(HomeTab.FRIENDS, cards, friendsFull.copy(note = AccountText.REQUEST_SENT)),
         "friends-many" to home(HomeTab.FRIENDS, cards, friendsMany),
         "settings" to home(HomeTab.SETTINGS, cards, AccountUi(ready = true)),
-        "pair-dialog" to { Box(Modifier.fillMaxSize().background(Color(0xFF11151C))) { ManualPairDialog({}, {}) } },
         "stream-closed" to overlay(menu = false, perf = false),
         "stream-bar" to overlay(menu = false, perf = true),
     ) }

@@ -74,7 +74,7 @@ class LayoutReviewActivity : ComponentActivity() {
                                 com.pcremote.account.Friend("riley", "Riley", "accepted", "review"),
                                 com.pcremote.account.Friend("alex", "Alex", "pending", "alex")))
                         HomeScreen(emptyList(), emptyMap(), Mode.entries.toSet(),
-                            HomeActions(open = { _, _ -> }, primary = {}, addPc = {}, refresh = {}, rename = { _, _ -> }, remove = {}),
+                            HomeActions(open = { _, _ -> }, primary = {}, refresh = {}, rename = { _, _ -> }, remove = {}),
                             account = state, initialTab = HomeTab.FRIENDS,
                             friends = { com.pcremote.account.FriendsPage(state, com.pcremote.account.AccountActions()) })
                     } else if (desk) {
@@ -91,7 +91,7 @@ class LayoutReviewActivity : ComponentActivity() {
                             "d3" to List(16) { 24 }, "d5" to List(16) { 33 + it % 4 })
                         val settingsTab = intent.getBooleanExtra("settings", false)
                         HomeScreen(cards, thumbs, Mode.entries.toSet(),
-                            HomeActions(open = { _, _ -> }, primary = {}, addPc = {}, refresh = {}, rename = { _, _ -> }, remove = {}),
+                            HomeActions(open = { _, _ -> }, primary = {}, refresh = {}, rename = { _, _ -> }, remove = {}),
                             account = com.pcremote.account.AccountUi(ready = true, user = com.pcremote.account.AccountUser("review", "Layout sample")),
                             initialTab = if (settingsTab) HomeTab.SETTINGS else HomeTab.COMPUTERS, pings = pings,
                             settings = { com.pcremote.settings.SettingsPage(com.pcremote.settings.SettingsModel.get(this@LayoutReviewActivity), {}) })
@@ -99,7 +99,7 @@ class LayoutReviewActivity : ComponentActivity() {
                             add(PcCardUi("fixture", "Studio PC", true, false, Mode.entries.toList(), PrimaryAction.OPEN, os = "Windows 11"))
                             if (intent.getBooleanExtra("multi", false)) add(PcCardUi("fixture-2", "Linux laptop", true, false, Mode.entries.toList(), PrimaryAction.OPEN, os = "KDE Plasma"))
                         }, emptyMap(), Mode.entries.toSet(),
-                        HomeActions(open = { _, _ -> }, primary = {}, addPc = {}, refresh = {}, rename = { _, _ -> }, remove = {}),
+                        HomeActions(open = { _, _ -> }, primary = {}, refresh = {}, rename = { _, _ -> }, remove = {}),
                         account = if (intent.getBooleanExtra("multi", false)) com.pcremote.account.AccountUi(ready = true,
                             user = com.pcremote.account.AccountUser("review", "Layout sample")) else com.pcremote.account.AccountUi())
                     // Only on phone-sized samples, where it sits under the tab bar's labels; never over a desk window.

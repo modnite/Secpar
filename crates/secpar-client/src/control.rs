@@ -616,7 +616,7 @@ impl Connected {
                 };
                 probe.step("pair", if v["t"] == "paired" { "ok" } else { "refused" }, asked);
                 if v["t"] != "paired" {
-                    return Attempt::Fatal("Pairing was refused. Generate a fresh pairing link on the host.".into());
+                    return Attempt::Fatal("Pairing was refused".into());
                 }
                 let Some(id) = v["pc"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string) else {
                     return Attempt::Fatal("Host did not identify itself".into());

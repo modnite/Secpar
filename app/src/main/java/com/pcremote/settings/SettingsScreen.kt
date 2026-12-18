@@ -53,7 +53,7 @@ object SettingsOptions {
  */
 @Composable
 fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Modifier = Modifier,
-                 computers: List<Pair<String, String>> = emptyList(), forget: (String) -> Unit = {}, updates: () -> Unit = {},
+                 updates: () -> Unit = {},
                  /** Two-step sign-in and Sign out everywhere, while signed in. */
                  security: (@Composable ColumnScope.() -> Unit)? = null,
                  /** Linked devices: apps signed in to the account, their pairing history and Remove. */
@@ -115,15 +115,6 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                             { i -> camSource = cams[i].id; model.camSource = camSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp))
                         Text("Speakerphone uses the microphone Android uses for speaker calls, so you can talk with the phone away from your ear.",
                             color = c.textDim, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(end = 8.dp, bottom = 6.dp))
-                    }
-                    GroupText("Paired on this device") {
-                        if (computers.isEmpty()) {
-                            Text("No computers paired on this device.",
-                                color = c.textDim, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(vertical = 8.dp))
-                        }
-                        computers.forEach { (id, name) ->
-                            SettingRow(name) { GhostButton(stringResource(R.string.pcr_forget), { forget(id) }, tint = c.bad, compact = true) }
-                        }
                     }
                     WakeGroup()
                     UnlockGroup()

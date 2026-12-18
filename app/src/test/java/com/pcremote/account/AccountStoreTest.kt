@@ -46,11 +46,8 @@ class AccountStoreTest {
         assertFalse(access().toString().contains(pc.token))
     }
 
-    @Test fun `sign out deletes owned access and keeps manual pairings`() {
+    @Test fun `sign out deletes owned access`() {
         val kv = Memory()
-        val manual = PcStore(kv, Box)
-        manual.upsert(access().pc.copy(token = "manual-token"))
-        val before = kv.values["pcremote_pcs"]
         val store = AccountStore(kv, Box) { 1000 }
         val session = session()
         store.saveSession(session)
@@ -59,8 +56,6 @@ class AccountStoreTest {
         assertNull(store.session())
         assertTrue(store.owned(session).isEmpty())
         assertFalse(kv.values.keys.any { it.startsWith("secpar.account.owned.") })
-        assertEquals(before, kv.values["pcremote_pcs"])
-        assertEquals("manual-token", manual.all().single().token)
     }
 
     @Test fun `late pairing and sign out from old session cannot change new session`() {
