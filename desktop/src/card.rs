@@ -282,7 +282,10 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     // Fill the column down to the status bar, as in the mock, but never taller than it is wide.
     // The visible area's bottom, so this works inside a scroll area too.
     let room = ui.clip_rect().bottom() - ui.cursor().top();
-    let height = if room.is_finite() { (room - 16.).clamp(240., width * 0.95) } else { (width * 9. / 16.).clamp(240., 420.) }.round();
+    // In a short window (640×400) the card shrinks to what is left, with a slimmer band, so
+    // Connect stays on screen instead of under the status bar.
+    let height = if room.is_finite() { (room - 16.).min(width * 0.95).max(150.) } else { (width * 9. / 16.).clamp(240., 420.) }.round();
+    let compact = height < 240.;
     let sense = if can_connect { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
     const R: u8 = 20;
@@ -292,50 +295,60 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     match card.preview {
         Some(pic) => {
             // The screen fills the card above the band, as in the mock; the band sits below it, not over it.
-            let shot = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.bottom() - 130.));
+            let shot = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.bottom() - if compact { 92. } else { 130. }));
             let texture = pic.fit(ui.ctx(), shot.width().max(shot.height() * 16. / 9.));
             let [w, h] = texture.size();
             let uv = crate::previews::cover_uv_for(w, h, shot.width() / shot.height());
             egui::Image::new(texture).uv(uv).corner_radius(egui::CornerRadius { nw: R, ne: R, sw: 0, se: 0 }).paint_at(ui, shot);
         }
-        None => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(rect.center() - egui::vec2(0., 50.), egui::vec2(44., 44.)), if can_connect { design::MUTED } else { design::LINE }),
+        None if !compact => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(rect.center() - egui::vec2(0., 50.), egui::vec2(44., 44.)), if can_connect { design::MUTED } else { design::LINE }),
+        None => {}
     }
     // The band: name, ping and Connect sit on the picture, so the screen stays the largest thing.
-    let band_h = 130.;
+    let band_h = if compact { 92. } else { 130. };
     let band = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - band_h), rect.max);
     let solid = Color32::from_rgb(9, 13, 18);
     ui.painter().rect_filled(band, egui::CornerRadius { nw: 0, ne: 0, sw: R, se: R }, solid);
     // Connect at the band's right.
-    let connect_h: f32 = 48.;
+    let connect_h: f32 = if compact { 40. } else { 48. };
+    let pad = if compact { 14. } else { 20. };
     let mut connect_w = 0.;
     if let Some(enabled) = card.connect {
         let probe = ui.fonts_mut(|f| f.layout_no_wrap("Connect".into(), design::display((connect_h * 0.36).round()), design::ON_ACCENT)).size().x;
         connect_w = probe + (connect_h * 0.32).round() + connect_h * 0.9 + 8.;
-        let at = egui::Rect::from_min_size(egui::pos2(band.right() - 20. - connect_w, band.bottom() - 20. - connect_h), egui::vec2(connect_w, connect_h));
+        let at = egui::Rect::from_min_size(egui::pos2(band.right() - pad - connect_w, band.bottom() - pad - connect_h), egui::vec2(connect_w, connect_h));
         let r = ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| design::connect_button(ui, enabled, connect_h)).inner;
         clicked.connect |= r.clicked();
         connect_w += 20.;
     }
     let text_w = band.width() - 40. - connect_w;
-    let name_w = band.width() - 40.;
-    let mut size: f32 = 44.;
-    let name_g = loop {
-        let g = ui.fonts_mut(|f| f.layout_no_wrap(card.name.to_string(), design::display(size), design::TEXT));
-        if g.size().x <= name_w || size <= 26. { break if g.size().x <= name_w { g } else { one_line_font(ui, card.name, design::display(size), design::TEXT, name_w) }; }
-        size -= 2.;
+    let name_top = band.top() + if compact { 8. } else { 14. };
+    let name_y = name_top + if last { 10. } else { 4. };
+    let connect_top = band.bottom() - pad - connect_h;
+    let fit_name = |ui: &egui::Ui, name_w: f32| {
+        let mut size: f32 = if compact { 30. } else { 44. };
+        loop {
+            let g = ui.fonts_mut(|f| f.layout_no_wrap(card.name.to_string(), design::display(size), design::TEXT));
+            if g.size().x <= name_w || size <= 22. { break if g.size().x <= name_w { g } else { one_line_font(ui, card.name, design::display(size), design::TEXT, name_w) }; }
+            size -= 2.;
+        }
     };
-    let name_top = band.top() + 14.;
+    // The name may run over Connect's column only while it stays above the button.
+    let mut name_g = fit_name(ui, band.width() - 40.);
+    if card.connect.is_some() && name_y + name_g.size().y - 6. > connect_top && name_g.size().x > text_w {
+        name_g = fit_name(ui, text_w);
+    }
     if last {
         let label = one_line(ui, "JUMP BACK IN", 10., design::ACCENT, 200.);
         ui.painter().galley(egui::pos2(band.left() + 22., name_top - 2.), label, design::ACCENT);
     }
-    ui.painter().galley(egui::pos2(band.left() + 20., name_top + if last { 10. } else { 4. }), name_g, design::TEXT);
+    ui.painter().galley(egui::pos2(band.left() + 20., name_y), name_g, design::TEXT);
     let second = match (card.status, card.platform.is_empty()) {
         (Some((status, _)), false) => format!("{status} · {}", card.platform),
         (Some((status, _)), true) => status.to_string(),
         (None, _) => card.platform.to_string(),
     };
-    ping_readout(ui, egui::pos2(band.left() + 22., band.bottom() - 22.), pings, 24., &second, text_w);
+    ping_readout(ui, egui::pos2(band.left() + 22., band.bottom() - if compact { 14. } else { 22. }), pings, if compact { 18. } else { 24. }, &second, text_w);
     ui.painter().rect_stroke(rect, R, egui::Stroke::new(if can_connect { 2_f32 } else { 1_f32 }, if can_connect { design::ACCENT } else { design::LINE }), egui::StrokeKind::Inside);
     // Quality over the top-left corner, Files and the menu over the top-right one.
     if rect.width() > 380. {

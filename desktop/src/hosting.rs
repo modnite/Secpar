@@ -482,7 +482,8 @@ impl Panel {
         }
         if self.pairing {
             egui::Modal::new(egui::Id::new("host-pairing")).show(ctx, |ui| {
-                let size = (ctx.content_rect().height() - 100.).clamp(160., 320.);
+                // The heading and the modal's margins take about 150 points; at 640×400 the code still fits.
+                let size = (ctx.content_rect().height() - 150.).clamp(140., 320.);
                 ui.set_width((size + 196.).min(ctx.content_rect().width() - 48.));
                 ui.horizontal(|ui| {
                     ui.heading("Pair a device");

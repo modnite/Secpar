@@ -115,6 +115,10 @@ fun HomeScreen(
     if (tab !in tabs) tab = HomeTab.COMPUTERS
     // DeX, desktop windowing or a tablet on a monitor: the desktop app's layout, tabs in the header.
     val wide = com.pcremote.ui.components.rememberWideWindow()
+    // A phone on its side is too short for a bottom tab bar as well: the tabs move into the header,
+    // as on DeX, so the chosen computer's Connect stays on screen.
+    val conf = androidx.compose.ui.platform.LocalConfiguration.current
+    val headerTabs = wide || (conf.screenWidthDp > conf.screenHeightDp && conf.screenHeightDp < 480)
     Column(Modifier.fillMaxSize().background(c.bg).safeDrawingPadding()
         .onPreviewKeyEvent { e ->
             // Ctrl+1, 2 and 3 switch tabs from a keyboard, as on the desktop.
@@ -127,7 +131,7 @@ fun HomeScreen(
             }?.takeIf { it in tabs } ?: return@onPreviewKeyEvent false
             tab = to; true
         }) {
-        Header(updateAvailable, a.updates, account, acts, tabs = if (wide) ({ HeaderTabs(tab, tabs) { tab = it } }) else null)
+        Header(updateAvailable, a.updates, account, acts, tabs = if (headerTabs) ({ HeaderTabs(tab, tabs) { tab = it } }) else null)
         BrandLine()
         if (tab != HomeTab.SETTINGS) account.error?.let { ErrorBar(it, acts.dismissError) }
         notice?.let { NoticeBar(it, dismissNotice) }
@@ -153,7 +157,7 @@ fun HomeScreen(
                 }
             }
         }
-        if (!wide) TabBar(tab, tabs) { tab = it }
+        if (!headerTabs) TabBar(tab, tabs) { tab = it }
     }
 }
 
@@ -657,13 +661,18 @@ private fun SavedCard(card: PcCardUi, thumb: ImageBitmap?, implemented: Set<Mode
 private fun Screen(thumb: ImageBitmap?, enabled: Boolean, label: String, onClick: () -> Unit) {
     val c = LocalMidnight.current
     val haptics = com.pcremote.ui.theme.rememberHaptics()
-    Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(12.dp)).background(c.bg)
+    // A phone on its side (about 390dp tall): the header and the card's name, ping and Connect take
+    // about 300dp, so the screen gives up height instead of pushing Connect off screen.
+    val cap = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp - 300).coerceAtLeast(96).dp
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+    Box(Modifier.fillMaxWidth().height(minOf(maxWidth * 9f / 16f, cap)).clip(RoundedCornerShape(12.dp)).background(c.bg)
         .then(if (enabled) Modifier.pointerHoverIcon(androidx.compose.ui.input.pointer.PointerIcon.Hand).clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
             androidx.compose.material3.ripple(), role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label) { haptics.tick(); onClick() } else Modifier)
         .semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
         if (thumb != null) Image(thumb, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         else Icon(painterResource(R.drawable.lucide_monitor), null, tint = if (enabled) c.textDim else c.border, modifier = Modifier.size(32.dp))
     }
+}
 }
 
 /** The computer's screen as a 16:9 preview. Shown only while a thumbnail exists. */

@@ -432,6 +432,10 @@ struct App {
     pair_open: bool,
     pad_unsupported: bool,
     auto_capture_pending: bool,
+    /// The pointer is known to be free (no grab, visible): releasing again sends nothing. Each
+    /// viewport command asks for another frame, so releasing every frame while the window is in the
+    /// background kept the app drawing nonstop.
+    cursor_free: bool,
     video_rect: Option<egui::Rect>,
     video_layer: Option<egui::LayerId>,
     remote_keyboard: bool,
@@ -606,6 +610,7 @@ impl App {
             pair_open: false,
             pad_unsupported: false,
             auto_capture_pending: false,
+            cursor_free: false,
             video_rect: None, video_layer: None, remote_keyboard: false, pointer_in_video: false,
             observed_fullscreen: None,
             before_stream: None,
@@ -976,6 +981,7 @@ impl App {
         if on && self.fs.on && self.texture.is_some() && self.command.is_some() {
             self.input.capture();
             host_cursor::set_grabbed(true);
+            self.cursor_free = false;
             ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::Confined));
             ctx.send_viewport_cmd(ViewportCommand::CursorVisible(false));
         } else {
@@ -984,8 +990,11 @@ impl App {
             for event in self.input.release() {
                 self.send(Command::Input(event));
             }
-            ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
-            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
+            if !self.cursor_free {
+                self.cursor_free = true;
+                ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
+                ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
+            }
         }
     }
     /// Locks the mouse and sends its movements while the host hides its pointer over the picture
@@ -999,10 +1008,12 @@ impl App {
         if on {
             for m in self.input.release_buttons() { self.send(Command::Input(m)); }
             self.input.capture();
+            self.cursor_free = false;
             ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::Locked));
             ctx.send_viewport_cmd(ViewportCommand::CursorVisible(false));
         } else {
             self.input.free();
+            self.cursor_free = true;
             ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
             ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
             if let (Some(picture), true) = (self.video_rect, self.dimensions[0] > 0 && self.dimensions[1] > 0) {
@@ -2186,7 +2197,9 @@ impl App {
                                 const PRESETS: [(&str, (u32, u32)); 4] = [("720p", (1280, 720)), ("1080p", (1920, 1080)), ("1440p", (2560, 1440)), ("Native", (0, 0))];
                                 let chosen = PRESETS.iter().position(|(_, size)| *size == (options.width, options.height)).unwrap_or(usize::MAX);
                                 // With the frame rate, as in the mock: 1080p60.
-                                let owned: Vec<String> = PRESETS.iter().map(|(label, size)| if size.0 == 0 { (*label).to_string() } else { format!("{label}{}", client.fps) }).collect();
+                                // A narrow preview (640×400) drops the frame rate so the pills clear Files and the menu.
+                                let with_fps = ui.available_width() >= 270.;
+                                let owned: Vec<String> = PRESETS.iter().map(|(label, size)| if size.0 == 0 || !with_fps { (*label).to_string() } else { format!("{label}{}", client.fps) }).collect();
                                 let labels: Vec<&str> = owned.iter().map(|l| l.as_str()).collect();
                                 if let Some(picked) = design::pills(ui, &labels, chosen) {
                                     let (w, h) = PRESETS[picked].1;
