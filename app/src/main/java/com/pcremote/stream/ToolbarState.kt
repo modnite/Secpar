@@ -52,6 +52,14 @@ class ToolbarState {
     var filesOffered by mutableStateOf(false)
     /** The Files sheet is open over the stream (owner, 2026-12-15). */
     var filesOpen by mutableStateOf(false)
+    /** How this device decodes the stream, as the Quality chip shows it. */
+    var decoder by mutableStateOf("auto")
+    var softwareDecoder by mutableStateOf(true)
+    /** Stream volume on this device, 0 to 1. */
+    var volume by mutableStateOf(1f)
+    var sendingLogs by mutableStateOf(false)
+    /** What Send logs answered, for the bar's fading line. */
+    var logsAnswer by mutableStateOf<String?>(null)
     /** A short line under the stream bar that fades, like "Logs sent". */
     var notice by mutableStateOf<String?>(null)
     /** Ctrl+Alt+S hides the Secpar button. */
@@ -88,4 +96,7 @@ interface ToolbarActions {
     fun pickCam(id: String) {}
     /** Full colour (4:4:4) on or off for the running stream; it is asked for again. */
     fun setFullColour(on: Boolean) {}
+    /** The decoder for the running stream: "auto", "software" or "hardware". The stream is asked for again. */
+    fun setDecoder(preference: String) {}
+    fun setVolume(v: Float) {}
 }

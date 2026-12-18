@@ -136,6 +136,14 @@ class StreamController(
         return true
     }
 
+    /** The same stream asked for again, so a new decoder takes it from the first keyframe. */
+    fun restart(): Boolean {
+        request ?: return false
+        timeout?.cancel(); teardown(); send(Msg.StreamStop)
+        ask()
+        return true
+    }
+
     /** Asks the host to resize the running stream; it answers with a new `stream.ready`, no reconnect. */
     fun selectSize(w: Int, h: Int) { send(Msg.StreamSize(w, h)) }
 

@@ -40,6 +40,11 @@ class SettingsModel(private val kv: KeyValue) {
         get() = kv.get(K_BITRATE)?.toIntOrNull()?.takeIf { it in BITRATES_MBPS } ?: DEFAULT_BITRATE_MBPS
         set(v) { if (v in BITRATES_MBPS) kv.put(K_BITRATE, v.toString()) }
 
+    /** How this device decodes the stream: "auto", "software" or "hardware". */
+    var decoder: String
+        get() = kv.get("pcremote_decoder")?.takeIf { it in listOf("auto", "software", "hardware") } ?: "auto"
+        set(v) = kv.put("pcremote_decoder", v)
+
     /** Ask for 4:4:4 colour: sharper coloured text, about twice the video to send. */
     var fullColour: Boolean
         get() = bool("pcremote_full_colour", false)

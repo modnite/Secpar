@@ -646,6 +646,8 @@ impl App {
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("resolution")) {app.menu_page=4;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("audio")) {app.menu_page=3;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("audio-menu")) {app.stream_menu_open=true;app.menu_page=7;}
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("more-menu")) {app.stream_menu_open=true;app.menu_page=8;}
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("one-display")) {app.displays.truncate(1);}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("displays")) {
                 app.menu_page=2;
                 app.displays=(1..=4).map(|i|(i.to_string(),format!("Screen {i} (1366×768)"))).chain([("portal".into(),"Another screen (choose it on this computer)".into())]).collect();

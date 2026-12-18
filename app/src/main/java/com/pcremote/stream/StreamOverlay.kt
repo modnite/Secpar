@@ -82,10 +82,10 @@ private const val VK_F1 = 0x70
 private fun glass() = LocalMidnight.current.surface.copy(alpha = 0.86f)
 
 @Composable
-internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, onLocalUi: (Boolean) -> Unit = {}) {
+internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, initialPage: MenuPage? = null, initialX: androidx.compose.ui.unit.Dp = 0.dp, onLocalUi: (Boolean) -> Unit = {}) {
     // The open dropdown of the stream bar (owner, 2026-12-12: the menu lives in the bar), and where it hangs.
-    var page by remember { mutableStateOf<MenuPage?>(null) }
-    var pageX by remember { mutableStateOf(0.dp) }
+    var page by remember { mutableStateOf(initialPage) }
+    var pageX by remember { mutableStateOf(initialX) }
     val panel = page != null
     BackHandler(enabled = panel) { page = null }
     DisposableEffect(panel, state.keyboardOpen, state.filesOpen) {
@@ -126,12 +126,12 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, onLocalUi: (B
         }
         // The list hangs under the control that opened it, kept inside the screen.
         val top = StreamMenuModel.panelTop(strip).dp
-        val width = if (page == MenuPage.STATS) 300.dp else if (page == MenuPage.MIC_SOURCE || page == MenuPage.CAM_SOURCE) 260.dp else 230.dp
+        val width = if (page == MenuPage.STATS) 300.dp else if (page == MenuPage.MIC_SOURCE || page == MenuPage.CAM_SOURCE || page == MenuPage.MORE || page == MenuPage.AUDIO) 260.dp else 240.dp
         val start = (MenuTokens.BUTTON_MARGIN.dp + pageX).coerceAtMost(maxWidth - width - 12.dp).coerceAtLeast(12.dp)
         val shown = page
         val listMax = (maxHeight - top - 12.dp).coerceAtLeast(120.dp)
         if (shown != null) Box(Modifier.align(Alignment.TopStart).padding(start = start, top = top, bottom = 12.dp).width(width)) {
-            EdgePanel(state, a, shown, Modifier.heightIn(max = listMax)) { page = null }
+            EdgePanel(state, a, shown, Modifier.heightIn(max = listMax), open = { page = it }) { page = null }
         }
 
     }
@@ -151,6 +151,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
     // Other short news from the stream (the microphone stopped) uses the same fading line.
     var answerIcon by remember { mutableStateOf(R.drawable.lucide_check) }
     LaunchedEffect(state.notice) { state.notice?.let { answerIcon = R.drawable.lucide_circle_alert; answer = it; state.notice = null } }
+    LaunchedEffect(state.logsAnswer) { state.logsAnswer?.let { answerIcon = R.drawable.lucide_check; answer = it; state.logsAnswer = null } }
     LaunchedEffect(answer) {
         if (answer != null) {
             fade.snapTo(1f); delay(1000)
@@ -162,10 +163,11 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
     val mint = Color(0xFF0AFFB6)
     val pings = if (state.resizeNotice || state.perfText.isEmpty()) emptyList() else state.rttHistory
     val density = androidx.compose.ui.platform.LocalDensity.current
-    // One row of fixed width (owner, 2026-12-12): Resolution and Display are dropdowns, the rest
-    // glyph buttons. On a narrow window the dropdowns drop their values, then the ping bars go.
+    // One row of fixed width (owner, 2026-12-12), ordered as the desktop's (owner, 2026-12-18): what
+    // you see (Display, Quality), what you hear and say, the tools, More, Disconnect. On a narrow
+    // window the dropdowns drop their values, then the ping bars go.
     val drops = 1 + if (state.displays.size > 1) 1 else 0
-    val glyphs = (if (state.filesOffered) 1 else 0) + (if (state.audioOn) 1 else 0) + (if (state.micOffered) 1 else 0) + (if (state.camOffered) 1 else 0) + 5 + (if (state.canPip) 1 else 0)
+    val glyphs = (if (state.filesOffered) 1 else 0) + (if (state.audioOn) 1 else 0) + (if (state.micOffered) 1 else 0) + (if (state.camOffered) 1 else 0) + 3
     // No computer name in the bar (owner, 2026-12-15): its room went to the Files glyph.
     val fixed = 40 + 52 + drops * 54 + 9 + glyphs * 38 + 100 + 24
     val values = maxWidth.value >= fixed + 62 + drops * 80
@@ -216,16 +218,16 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                         verticalAlignment = Alignment.CenterVertically) {
                         Icon(painterResource(icon), null, Modifier.size(16.dp), tint = MenuColors.muted)
                         if (values) Text(value, color = MenuColors.text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(start = 6.dp).widthIn(max = 80.dp))
+                            modifier = Modifier.padding(start = 6.dp).widthIn(max = 120.dp))
                         Icon(painterResource(if (on) R.drawable.lucide_chevron_up else R.drawable.lucide_chevron_down), null,
                             Modifier.padding(start = 4.dp).size(12.dp), tint = MenuColors.muted)
                     }
                 }
                 Row(Modifier.onGloballyPositioned { barX = it.positionInRoot().x - it.positionInParent().x }, verticalAlignment = Alignment.CenterVertically) {
                     Spacer(Modifier.width(4.dp))
-                    Drop(MenuPage.RESOLUTION, R.drawable.lucide_ratio, "Resolution", sizeLabel(state.sizeW, state.sizeH))
                     if (state.displays.size > 1) Drop(MenuPage.DISPLAYS, R.drawable.lucide_monitor, "Display",
                         state.displays.firstOrNull { it.id == state.display }?.name ?: "Display")
+                    Drop(MenuPage.RESOLUTION, R.drawable.lucide_ratio, "Quality", qualityLabel(state.sizeW, state.sizeH, state.decoder))
                 }
                 Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(20.dp).background(Color(0xFF2A3340)))
                 @Composable
@@ -234,10 +236,6 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                         .semantics { contentDescription = label }.clickable(enabled = enabled, onClick = click), contentAlignment = Alignment.Center) {
                         Icon(painterResource(icon), null, Modifier.size(17.dp), tint = if (!enabled) MenuColors.muted else if (on) mint else MenuColors.text)
                     }
-                }
-                // Files on this computer, as a sheet over the stream. Mint while it is open.
-                if (state.filesOffered) Glyph(R.drawable.lucide_folder, if (state.filesOpen) "Close Files" else "Files on this computer", on = state.filesOpen) {
-                    closeMenu(); state.filesOpen = !state.filesOpen
                 }
                 // Microphone and camera: the glyph turns it on and off; the chevron beside it picks
                 // which one is sent, on a page under it like the other dropdowns.
@@ -264,22 +262,20 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                     "Sound", state.muted, MenuPage.AUDIO) { state.muted = !state.muted; a.setMuted(state.muted) }
                 if (state.micOffered) Split(R.drawable.lucide_mic, "Microphone", state.micOn, MenuPage.MIC_SOURCE) { state.micOn = !state.micOn; a.setMic(state.micOn) }
                 if (state.camOffered) Split(R.drawable.lucide_video, "Camera", state.camOn, MenuPage.CAM_SOURCE) { state.camOn = !state.camOn; a.setCam(state.camOn) }
-                var statsX by remember { mutableStateOf(0f) }
-                Box(Modifier.onGloballyPositioned { statsX = it.positionInRoot().x }) {
-                    Glyph(R.drawable.lucide_chart_no_axes_column_increasing, "Stream details", on = openPage == MenuPage.STATS) {
-                        toggle(MenuPage.STATS, with(density) { (statsX - barX).toDp() })
-                    }
-                }
-                Glyph(R.drawable.lucide_palette, if (state.fullColour) "Full colour (4:4:4) on" else "Full colour (4:4:4) off", on = state.fullColour) {
-                    state.fullColour = !state.fullColour; a.setFullColour(state.fullColour)
-                }
-                Glyph(R.drawable.lucide_file_up, if (sending) "Sending logs" else "Send logs", enabled = !sending) {
-                    sending = true
-                    scope.launch { val sent = com.pcremote.account.Diagnostics.send(ctx); answerIcon = R.drawable.lucide_check; answer = sent; sending = false }
-                }
+                Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(20.dp).background(Color(0xFF2A3340)))
                 Glyph(R.drawable.lucide_keyboard, "Keyboard", on = state.keyboardOpen) { closeMenu(); a.keyboard() }
                 Glyph(R.drawable.lucide_mouse, "Trackpad", on = state.trackpad) { state.trackpad = !state.trackpad; a.setTrackpad(state.trackpad) }
-                if (state.canPip) Glyph(R.drawable.lucide_picture_in_picture_2, "Picture in picture") { closeMenu(); a.pictureInPicture() }
+                // Files on this computer, as a sheet over the stream. Mint while it is open.
+                if (state.filesOffered) Glyph(R.drawable.lucide_folder, if (state.filesOpen) "Close Files" else "Files on this computer", on = state.filesOpen) {
+                    closeMenu(); state.filesOpen = !state.filesOpen
+                }
+                // Colour, Send logs, Stream details, picture in picture and the special keys: one More menu.
+                var moreX by remember { mutableStateOf(0f) }
+                Box(Modifier.onGloballyPositioned { moreX = it.positionInRoot().x }) {
+                    Glyph(R.drawable.lucide_ellipsis, "More", on = openPage == MenuPage.MORE || openPage == MenuPage.STATS) {
+                        if (openPage == MenuPage.STATS) closeMenu() else toggle(MenuPage.MORE, with(density) { (moreX - barX).toDp() })
+                    }
+                }
                 // Disconnect: a quiet red pill, as in the mock.
                 Box(Modifier.padding(start = 4.dp, end = 5.dp).height(30.dp).clip(RoundedCornerShape(50)).background(Color(0xFF40181C))
                     .clickable { a.disconnect() }.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
@@ -305,7 +301,8 @@ internal fun MenuDivider() {
 }
 
 @Composable
-private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, modifier: Modifier, close: () -> Unit) {
+private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, modifier: Modifier, open: (MenuPage) -> Unit = {}, close: () -> Unit) {
+    val scope = rememberCoroutineScope()
     var audioDetails by remember { mutableStateOf("") }
     val context = LocalContext.current
     // With a remote or keyboard, focus starts on the page's first row, so the D-pad moves through it.
@@ -322,10 +319,39 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
         .border(1.dp, Color(MenuTokens.LINE), RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
         .verticalScroll(rememberScrollState()).padding(MenuTokens.PANEL_PADDING.dp)) {
             when (page) {
-                MenuPage.RESOLUTION -> STREAM_SIZES.reversed().forEach { (w, h) -> StreamMenuRow(R.drawable.lucide_ratio, sizeLabel(w, h), checked = w == state.sizeW && h == state.sizeH) {
-                    if (w != state.sizeW || h != state.sizeH) { state.sizeW = w; state.sizeH = h; a.selectSize(w, h) }
-                    close()
-                } }
+                MenuPage.RESOLUTION -> {
+                    // Quality: the stream's size, then how this device decodes it, as on the desktop.
+                    PanelHeading("Resolution")
+                    STREAM_SIZES.reversed().forEach { (w, h) -> StreamMenuRow(R.drawable.lucide_ratio, sizeLabel(w, h), checked = w == state.sizeW && h == state.sizeH) {
+                        if (w != state.sizeW || h != state.sizeH) { state.sizeW = w; state.sizeH = h; a.selectSize(w, h) }
+                        close()
+                    } }
+                    MenuDivider()
+                    PanelHeading("Decoder")
+                    DECODERS.filter { it.first != "software" || state.softwareDecoder }.forEach { (id, label) ->
+                        StreamMenuRow(R.drawable.lucide_cpu, label, checked = state.decoder == id) {
+                            if (state.decoder != id) { state.decoder = id; a.setDecoder(id) }
+                            close()
+                        }
+                    }
+                }
+                MenuPage.MORE -> {
+                    StreamMenuRow(R.drawable.lucide_keyboard, "Ctrl+Alt+Del") { a.shortcut(Shortcut.CTRL_ALT_DEL); close() }
+                    StreamMenuRow(R.drawable.lucide_keyboard, "Windows key") { a.shortcut(Shortcut.WIN); close() }
+                    MenuDivider()
+                    StreamMenuRow(R.drawable.lucide_palette, "Full colour (4:4:4)", checked = state.fullColour) {
+                        state.fullColour = !state.fullColour; a.setFullColour(state.fullColour); close()
+                    }
+                    StreamMenuRow(R.drawable.lucide_chart_no_axes_column_increasing, "Stream details", arrow = true) { open(MenuPage.STATS) }
+                    if (state.canPip) StreamMenuRow(R.drawable.lucide_picture_in_picture_2, "Picture in picture") { close(); a.pictureInPicture() }
+                    StreamMenuRow(R.drawable.lucide_file_up, if (state.sendingLogs) "Sending logs…" else "Send logs") {
+                        if (!state.sendingLogs) {
+                            state.sendingLogs = true
+                            scope.launch { val sent = com.pcremote.account.Diagnostics.send(context); state.logsAnswer = sent; state.sendingLogs = false }
+                        }
+                        close()
+                    }
+                }
                 MenuPage.DISPLAYS -> state.displays.forEach { display -> StreamMenuRow(R.drawable.lucide_monitor, display.name, checked = display.id == state.display) {
                     state.display = display.id; a.selectDisplay(display.id); close()
                 } }
@@ -343,7 +369,21 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
                         modifier = Modifier.fillMaxWidth().padding(horizontal = MenuTokens.ICON_X.dp, vertical = 8.dp))
                     if (state.audioOn) StreamMenuRow(R.drawable.lucide_clipboard, StreamMenuModel.AUDIO_COPY_DETAILS) { a.copyText(audioDetails) }
                 }
-                MenuPage.AUDIO -> StreamMenuRow(R.drawable.lucide_volume_2, StreamMenuModel.AUDIO_REOPEN) { a.reopenAudio(); close() }
+                MenuPage.AUDIO -> {
+                    // Volume on this device, then the output to play it on.
+                    Row(Modifier.fillMaxWidth().height(MenuTokens.ROW_HEIGHT.dp).padding(start = MenuTokens.ICON_X.dp, end = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(painterResource(if (state.volume == 0f) R.drawable.lucide_volume_x else R.drawable.lucide_volume_2), null,
+                            tint = MenuColors.muted, modifier = Modifier.size(MenuTokens.ICON.dp))
+                        androidx.compose.material3.Slider(state.volume, { state.volume = it; a.setVolume(it) },
+                            Modifier.weight(1f).padding(horizontal = 8.dp).semantics { contentDescription = "Volume" },
+                            colors = androidx.compose.material3.SliderDefaults.colors(thumbColor = LocalMidnight.current.accent,
+                                activeTrackColor = LocalMidnight.current.accent, inactiveTrackColor = Color(0xFF2A3340)))
+                        Text("${(state.volume * 100).toInt()}%", color = MenuColors.muted, fontSize = 12.sp, modifier = Modifier.width(36.dp))
+                    }
+                    MenuDivider()
+                    StreamMenuRow(R.drawable.lucide_volume_2, StreamMenuModel.AUDIO_REOPEN) { a.reopenAudio(); close() }
+                }
                 MenuPage.MIC_SOURCE, MenuPage.CAM_SOURCE -> {
                     val camera = page == MenuPage.CAM_SOURCE
                     val sources = remember(page) { if (camera) a.camSources() else a.micSources() }
@@ -367,6 +407,18 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
             }
     }
     }
+}
+
+/** The Quality chip's value: the size and the decoder, "720p · Auto". */
+internal fun qualityLabel(w: Int, h: Int, decoder: String): String =
+    sizeLabel(w, h) + " · " + (DECODERS.firstOrNull { it.first == decoder }?.second?.let { if (it == "Automatic") "Auto" else it } ?: "Auto")
+
+internal val DECODERS = listOf("auto" to "Automatic", "software" to "Software", "hardware" to "Hardware")
+
+@Composable
+private fun PanelHeading(text: String) {
+    Text(text, color = MenuColors.muted, fontSize = 12.sp,
+        modifier = Modifier.fillMaxWidth().padding(start = MenuTokens.ICON_X.dp, end = MenuTokens.ICON_X.dp, top = 6.dp, bottom = 2.dp))
 }
 
 /** The first row composed on a menu page takes this page's requester. */

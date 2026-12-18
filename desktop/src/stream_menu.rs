@@ -153,15 +153,17 @@ impl App {
             let mic_offered=self.host_caps.iter().any(|c|c=="mic");
             let cam_offered=self.host_caps.iter().any(|c|c=="cam");
             let display_name=self.displays.iter().find(|(id,_)|*id==self.display).map(|(_,n)|n.clone()).unwrap_or_else(||"Display".into());
-            // (page, icon, tooltip, value, widest value): the dropdowns, each a fixed slot.
-            let mut drops:Vec<(u8,Icon,&str,String,&str)>=vec![(4,Icon::Ratio,"Resolution",resolution_label(self.options.width,self.options.height).to_string(),"Native")];
+            // (page, icon, tooltip, value, widest value): the dropdowns, each a fixed slot. The screen
+            // first, then its size and quality in one chip (owner, 2026-12-18).
+            let mut drops:Vec<(u8,Icon,&str,String,&str)>=Vec::new();
             if self.displays.len()>1 {drops.push((2,Icon::Display,"Display",display_name,"Display 88"));}
-            drops.push((1,Icon::Decoder,"Decoder",decoder_short(self.client.decoder).into(),"Hardware"));
+            drops.push((4,Icon::Ratio,"Quality",quality_label(resolution_label(self.options.width,self.options.height),self.client.decoder),"Native · Software"));
             // The microphone and camera chevrons take about one more glyph between them.
             // Files on the streamed computer (owner, 2026-12-15); a guest has no file access.
             let files_offered=!self.guest_session && self.computer.is_some();
             let splits=usize::from(self.client.audio)+usize::from(mic_offered)+usize::from(cam_offered);
-            let glyphs=usize::from(files_offered)+splits+splits.div_ceil(2)+4;
+            // Files, More and Fullscreen, beside the sound and device splits.
+            let glyphs=usize::from(files_offered)+splits+splits.div_ceil(2)+2;
             let mut clicks=(false,false,false,false);
             let mut picked:Option<u8>=None;
             let (mut mute_click,mut mic_click,mut cam_click,mut colour_click,mut files_click)=(false,false,false,false,false);
@@ -237,8 +239,6 @@ impl App {
                                     icon(ui,kind,Rect::from_center_size(rect.center(),egui::vec2(16.,16.)),if !enabled {MUTED} else if on||hit.hovered() {design::ACCENT} else {TEXT});
                                     (hit.clicked(),rect)
                                 };
-                                // Files: a panel over the right of the stream, on this computer. Mint while open.
-                                if files_offered && glyph(ui,Icon::Folder,if self.files_panel_open {"Close Files"} else {"Files on this computer"},true,self.files_panel_open).0 {files_click=true;}
                                 // Microphone and camera: the glyph turns it on and off; the chevron beside it
                                 // picks which one is sent, on a page under it like the other dropdowns.
                                 let split=|ui:&mut egui::Ui,kind:Icon,tip:&str,sources:&str,on:bool,open:bool|{
@@ -266,18 +266,22 @@ impl App {
                                     if pick {picked=Some(5);}
                                     if open_page==Some(5) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
                                 }
-                                if cam_offered {
+                                // A narrow window moves the camera into More.
+                                if cam_offered && !layout.tight {
                                     let tip=if self.cam_asked && self.cam.is_none() {"Camera: starting"} else if self.cam.is_some() {"Stop sending your camera"} else {"Send your camera"};
                                     let (toggle,pick,rect)=split(ui,Icon::Video,tip,"Choose the camera",self.cam.is_some(),open_page==Some(6));
                                     if toggle {cam_click=true;}
                                     if pick {picked=Some(6);}
                                     if open_page==Some(6) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
                                 }
-                                let (details,rect)=glyph(ui,Icon::Stats,"Stream details",true,open_page==Some(3));
-                                if details {picked=Some(3);}
-                                if open_page==Some(3) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
-                                if glyph(ui,Icon::Palette,if self.client.full_colour {"Full colour (4:4:4) on"} else {"Full colour (4:4:4) off"},true,self.client.full_colour).0 {colour_click=true;}
-                                if glyph(ui,Icon::FileUp,if sending {"Sending logs…"} else {"Send logs to the Secpar developer"},!sending,false).0 {clicks.1=true;}
+                                // Files: a panel over the right of the stream, on this computer. Mint while open.
+                                if files_offered && glyph(ui,Icon::Folder,if self.files_panel_open {"Close Files"} else {"Files on this computer"},true,self.files_panel_open).0 {files_click=true;}
+                                // Colour, Send logs, Stream details and the special keys: one More menu.
+                                let (more,rect)=glyph(ui,Icon::More,"More",true,matches!(open_page,Some(3|8)));
+                                if more {picked=Some(8);}
+                                if matches!(open_page,Some(3|8)) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
+                                if layout.tight {ctx.data_mut(|d|d.insert_temp(egui::Id::new("stream-bar-tight"),true));}
+                                else {ctx.data_mut(|d|d.remove::<bool>(egui::Id::new("stream-bar-tight")));}
                                 if glyph(ui,if self.fs.on {Icon::Windowed} else {Icon::Window},&format!("{} ({})",if self.fs.on {"Window"} else {"Fullscreen"},self.client.escape.chord(keys::Escape::Fullscreen)),true,false).0 {clicks.2=true;}
                                 // Disconnect: a quiet red pill, red text on a dark red fill; only its glyph when tight.
                                 let text=ui.painter().layout_no_wrap("Disconnect".into(),design::display(13.),RED);
@@ -300,7 +304,16 @@ impl App {
             if !self.menu_button_hidden {self.stream_menu_button_bounds=Some(bar);}
             if collapse && strip {self.show_stream_stats=false;self.stream_menu_open=false;}
             if let Some(page)=picked {
-                if open_page==Some(page) {self.stream_menu_open=false;} else {self.stream_menu_open=true;self.menu_page=page;}
+                let same=open_page==Some(page) || (page==8 && open_page==Some(3));
+                if same {self.stream_menu_open=false;} else {self.stream_menu_open=true;self.menu_page=page;}
+            }
+            match self.stream_menu_page(ctx,menu_at,&full,sending,cam_offered) {
+                Some(More::Colour)=>colour_click=true,
+                Some(More::Logs)=>clicks.1=true,
+                Some(More::Camera)=>cam_click=true,
+                Some(More::CtrlAltDel)=>self.send_keys(&[0xA2,0xA4,0x2E]),
+                Some(More::WindowsKey)=>self.send_keys(&[0x5B]),
+                None=>{}
             }
             if files_click {self.toggle_files_panel();}
             if mute_click {crate::audio::MUTED.store(!muted,std::sync::atomic::Ordering::Relaxed);}
@@ -340,7 +353,6 @@ impl App {
                     ctx.request_repaint();
                 });
             }
-            self.stream_menu_page(ctx,menu_at,&full);
         } else {
             self.strip_send_bounds=None;
             self.stream_menu_open=false;
@@ -413,14 +425,21 @@ impl App {
         }
     }
 
-    /// The open dropdown's list, hung under its control in the bar.
-    fn stream_menu_page(&mut self,ctx:&egui::Context,at:Pos2,full:&str) {
+    /// Keys pressed in order and released in reverse, as one chord on the streamed computer.
+    fn send_keys(&mut self,vks:&[u32]) {
+        for vk in vks {self.send(Command::Input(serde_json::json!({"t":"key","vk":vk,"down":true})));}
+        for vk in vks.iter().rev() {self.send(Command::Input(serde_json::json!({"t":"key","vk":vk,"down":false})));}
+    }
+
+    /// The open dropdown's list, hung under its control in the bar. More's choices come back to the bar.
+    fn stream_menu_page(&mut self,ctx:&egui::Context,at:Pos2,full:&str,sending:bool,cam_offered:bool)->Option<More> {
         if !self.stream_menu_open {
             self.stream_menu_bounds=None;
-            return;
+            return None;
         }
+        let mut chosen=None;
         let page=self.menu_page;
-        let w=if page==3 {300.} else if page>=5 {280.} else {220.};
+        let w=if page==3 {300.} else if page>=5 {260.} else {240.};
         let at=egui::pos2(at.x.min(ctx.content_rect().width()-w-28.).max(12.),at.y);
         let panel=egui::Area::new(egui::Id::new("stream-menu-panel")).order(egui::Order::Foreground)
             .fixed_pos(at).show(ctx,|ui|{
@@ -428,7 +447,18 @@ impl App {
                     ui.set_width(w);ui.spacing_mut().item_spacing.y=0.;
                     // Scroll bars beside the rows, not over them.
                     ui.spacing_mut().scroll=egui::style::ScrollStyle::solid();
-                    if page==1 {
+                    if page==4 {
+                        // Quality: the stream's size, then how this computer decodes it.
+                        heading(ui,"Resolution");
+                        for (label,(w,h)) in SIZES {
+                            let current=self.options.width==w && self.options.height==h;
+                            if row(ui,Icon::Ratio,label,"",false,current,false).clicked(){
+                                if !current {self.options.width=w;self.options.height=h;self.send(Command::Size(w,h));self.resize_wait=Some((std::time::Instant::now(),(w,h)));}
+                                self.stream_menu_open=false;
+                            }
+                        }
+                        divider(ui);
+                        heading(ui,"Decoder");
                         for preference in [video::Preference::Automatic,video::Preference::Software,video::Preference::HARDWARE] {
                             if preference==video::Preference::HARDWARE && video::hardware_available()==Some(false){continue;}
                             if row(ui,Icon::Decoder,preference.label(),"",false,self.client.decoder==preference,false).clicked(){
@@ -437,15 +467,33 @@ impl App {
                             }
                         }
                         if let Some(active)=&self.client.active_decoder {ui.add_space(8.);ui.horizontal(|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(active).size(11.).color(MUTED));});}
-                    } else if page==4 {
-                        for (label,(w,h)) in SIZES {
-                            let current=self.options.width==w && self.options.height==h;
-                            if row(ui,Icon::Ratio,label,"",false,current,false).clicked(){
-                                if !current {self.options.width=w;self.options.height=h;self.send(Command::Size(w,h));self.resize_wait=Some((std::time::Instant::now(),(w,h)));}
-                                self.stream_menu_open=false;
-                            }
+                    } else if page==8 {
+                        if row(ui,Icon::Keyboard,"Ctrl+Alt+Del","",false,false,false).clicked(){chosen=Some(More::CtrlAltDel);self.stream_menu_open=false;}
+                        if row(ui,Icon::Keyboard,"Windows key","",false,false,false).clicked(){chosen=Some(More::WindowsKey);self.stream_menu_open=false;}
+                        divider(ui);
+                        if cam_offered && ctx.data(|d|d.get_temp::<bool>(egui::Id::new("stream-bar-tight"))).unwrap_or(false) {
+                            if row(ui,Icon::Video,"Camera","",false,self.cam.is_some(),false).clicked(){chosen=Some(More::Camera);self.stream_menu_open=false;}
+                            if row(ui,Icon::Video,"Choose the camera","",true,false,false).clicked(){self.menu_page=6;}
                         }
+                        if row(ui,Icon::Palette,"Full colour (4:4:4)","",false,self.client.full_colour,false).clicked(){chosen=Some(More::Colour);self.stream_menu_open=false;}
+                        if row(ui,Icon::Stats,"Stream details","",true,false,false).clicked(){self.menu_page=3;}
+                        ui.add_enabled_ui(!sending,|ui|{
+                            if row(ui,Icon::FileUp,if sending {"Sending logs…"} else {"Send logs"},"",false,false,false).clicked(){chosen=Some(More::Logs);self.stream_menu_open=false;}
+                        });
                     } else if page==7 {
+                        // Volume on this computer, then the output to play it on.
+                        ui.add_space(4.);
+                        ui.horizontal(|ui|{
+                            ui.add_space(FOOTER_LEFT);
+                            let mut v=crate::audio::VOLUME.load(std::sync::atomic::Ordering::Relaxed);
+                            let (r,_)=ui.allocate_exact_size(Vec2::new(20.,20.),Sense::hover());
+                            icon(ui,if v==0 {Icon::Mute} else {Icon::Audio},r,MUTED);
+                            ui.spacing_mut().slider_width=w-FOOTER_LEFT*2.-74.;
+                            if ui.add(egui::Slider::new(&mut v,0..=100).show_value(false)).changed(){crate::audio::VOLUME.store(v,std::sync::atomic::Ordering::Relaxed);}
+                            ui.label(egui::RichText::new(format!("{v}%")).size(12.).color(MUTED));
+                        });
+                        ui.add_space(4.);
+                        divider(ui);
                         if row(ui,Icon::Audio,"Reopen output","",false,false,false).clicked(){self.open_audio();self.stream_menu_open=false;}
                     } else if page==5 || page==6 {
                         let camera=page==6;
@@ -504,7 +552,23 @@ impl App {
                 });
             });
         self.stream_menu_bounds=Some(panel.response.rect);
+        chosen
     }
+}
+
+/// What a row in More asks the bar to do.
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub(crate) enum More {Colour,Logs,Camera,CtrlAltDel,WindowsKey}
+
+/// A small muted heading over a group of rows.
+fn heading(ui:&mut egui::Ui,text:&str) {
+    ui.horizontal(|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(text).size(11.).color(MUTED));});
+    ui.add_space(2.);
+}
+
+/// The Quality chip's value: the stream's size and the decoder, "1280 × 720 · Auto".
+pub(crate) fn quality_label(size:&str,decoder:video::Preference)->String {
+    format!("{size} · {}",decoder_short(decoder))
 }
 
 #[cfg(test)]
