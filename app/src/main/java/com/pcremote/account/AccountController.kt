@@ -37,6 +37,8 @@ object AccountText {
     const val SIGNED_OUT_OFFLINE = "Signed out here. Could not revoke the remote session while offline."
     const val UNREACHABLE = "Secpar can't reach its account service right now. Your computers on this network still connect."
     const val REQUEST_SENT = "Friend request sent"
+    /** After Block the person leaves every list at once; this says where they went. */
+    const val BLOCKED = "Blocked. You can unblock them under Blocked people."
     /** [AccountController.signIn] answers with this and a ticket when the account asks for a code. */
     const val TWO_STEP = "two-step:"
     const val SIGNED_OUT_EVERYWHERE = "Signed out everywhere. Your computers forget the devices that were paired through your account."
@@ -464,7 +466,7 @@ class AccountController(
                 val blocked = service.blocks()
                 if (epoch != generation) return@launch
                 mutable.value = state.value.copy(friends = friends, blocked = blocked, working = false,
-                    note = if (action == FriendAction.INVITE) AccountText.REQUEST_SENT else null)
+                    note = when (action) { FriendAction.INVITE -> AccountText.REQUEST_SENT; FriendAction.BLOCK -> AccountText.BLOCKED; else -> null })
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch
