@@ -1053,13 +1053,14 @@ impl Panel {
         let (state, action) = match self.host.clone() {
             Some(Ok(state)) if state.computer.is_some() => {
                 let own = self.user.as_ref().is_some_and(|u| Some(&u.id) == state.owner.as_ref());
-                (if !own { "Linked to another account" } else if state.online { "Linked" } else { "Linked, offline" }, Some(("Unlink", Command::UnlinkHost)))
+                (if !own { "On another account" } else if state.online { "Added" } else { "Added, offline" }, Some(("Remove", Command::UnlinkHost)))
             }
-            Some(Ok(_)) => ("Not linked", self.user.is_some().then_some(("Link", Command::LinkHost))),
+            // "Linked devices" are sign-ins; this row is whether this PC is one of your computers, so it says that.
+            Some(Ok(_)) => ("Not added", self.user.is_some().then_some(("Add", Command::LinkHost))),
             Some(Err(_)) => ("Hosting unavailable", None),
             None => ("Checking…", None),
         };
-        design::row(ui, "This PC", |ui| {
+        design::row(ui, "This PC in Computers", |ui| {
             if let Some((label, command)) = action {
                 if ui.add_enabled(!self.busy, design::pill(label, false).min_size(size)).clicked() { self.send(command); }
             } else if state == "Hosting unavailable" && cfg!(windows) {
