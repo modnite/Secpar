@@ -109,6 +109,12 @@ android {
             useLegacyPackaging = true
         }
     }
+    // Screen renders on the JVM (Robolectric): ScreensRenderTest, run only with SECPAR_SCREENS set.
+    testOptions {
+        unitTests {
+            includeAndroidResources = true
+        }
+    }
 }
 
 if (!hasReleaseSigning) {
@@ -140,6 +146,12 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.bouncycastle:bcpkix-jdk18on:1.85' // test certificates only
     testImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2'
+    // Screen renders without an emulator (ScreensRenderTest).
+    testImplementation 'org.robolectric:robolectric:4.18.1'
+    testImplementation 'io.github.takahirom.roborazzi:roborazzi:1.82.0'
+    testImplementation 'io.github.takahirom.roborazzi:roborazzi-compose:1.82.0'
+    testImplementation 'androidx.compose.ui:ui-test-junit4'
+    debugImplementation 'androidx.compose.ui:ui-test-manifest'
 
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
 }

@@ -1,0 +1,151 @@
+package com.pcremote.screens
+
+import android.app.Application
+import android.graphics.Bitmap
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.test.core.app.ActivityScenario
+import com.github.takahirom.roborazzi.captureScreenRoboImage
+import com.pcremote.account.*
+import com.pcremote.home.*
+import com.pcremote.nav.Mode
+import com.pcremote.onboarding.ManualPairDialog
+import com.pcremote.settings.SettingsModel
+import com.pcremote.settings.SettingsPage
+import com.pcremote.stream.ToolbarActions
+import com.pcremote.stream.ToolbarState
+import com.pcremote.stream.StreamOverlay
+import com.pcremote.ui.theme.MidnightTheme
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowLooper
+
+/**
+ * Every screen with sample data at phone, small phone, landscape and DeX sizes, drawn on the JVM so
+ * no emulator is needed. Run with SECPAR_SCREENS=1 ./gradlew :app:testNonRootDebugUnitTest --tests
+ * '*ScreensRenderTest*'; the pictures land in app/build/screens. No accounts, network or real data.
+ */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [36], application = Application::class)
+class ScreensRenderTest {
+    private val owner = "11111111-1111-4111-8111-111111111111"
+    private fun id(n: Int) = "22222222-2222-4222-8222-%012d".format(n)
+    private fun card(id: String, name: String, online: Boolean, primary: PrimaryAction, os: String = "Windows 11", locked: Boolean = false) =
+        PcCardUi(id, name, online, false, if (online) Mode.entries.toList() else emptyList(), primary, canPower = online,
+            locked = locked, canUnlock = locked, os = os, fingerprint = id)
+    private val cards = listOf(
+        card("a", "Studio computer", true, PrimaryAction.OPEN),
+        card("b", "Travel laptop with a very long name that must truncate", false, PrimaryAction.WAKE, os = "Linux"),
+        card("c", "Mac mini", true, PrimaryAction.OPEN, os = "macOS", locked = true),
+        card("d", "Office", false, PrimaryAction.CHECKING),
+    )
+    private fun thumb(): ImageBitmap {
+        val bmp = Bitmap.createBitmap(320, 180, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bmp)
+        canvas.drawColor(android.graphics.Color.rgb(36, 52, 80))
+        val p = android.graphics.Paint().apply { color = android.graphics.Color.rgb(60, 80, 110) }
+        canvas.drawRect(40f, 60f, 110f, 180f, p); canvas.drawRect(130f, 110f, 170f, 180f, p); canvas.drawRect(220f, 20f, 300f, 180f, p)
+        return bmp.asImageBitmap()
+    }
+    private val user = AccountUser(owner, "player")
+    private val signedIn = AccountUi(ready = true, user = user, computers = listOf(
+        OwnedComputer(id(1), "Studio computer", "windows", "b".repeat(64), true, true),
+        OwnedComputer(id(2), "Old host", "linux", null, false, false)))
+    private val friendsFull = signedIn.copy(
+        friends = listOf(
+            Friend(id(11), "jamie", "accepted", owner, input = "full"),
+            Friend(id(12), "rook", "accepted", owner),
+            Friend(id(13), "sasha_with_a_really_long_username", "accepted", owner),
+            Friend(id(14), "milo", "pending", id(14)),
+            Friend(id(15), "riley", "pending", owner)),
+        friendComputers = listOf(
+            FriendComputer(id(21), "GAMER-PC", "windows", id(11), "jamie", connect = "always", keyboard = true, mouse = true),
+            FriendComputer(id(22), "Office", "windows", id(11), "jamie"),
+            FriendComputer(id(23), "Laptop with a very long computer name", "linux", id(11), "jamie"),
+            FriendComputer(id(24), "ROOK-RIG", "windows", id(12), "rook"),
+            FriendComputer(id(25), "HTPC", "linux", id(12), "rook")),
+        blocked = listOf(AccountUser(id(31), "noisy-neighbour")))
+    private val friendsMany = signedIn.copy(
+        friends = listOf(Friend(id(11), "jamie", "accepted", owner)) + (40..52).map { Friend(id(it), "friend$it", "accepted", owner) },
+        friendComputers = (1..7).map { FriendComputer(id(60 + it), "Jamie's PC $it", "windows", id(11), "jamie") })
+    private val noop = HomeActions({ _, _ -> }, {}, {}, {}, { _, _ -> }, {})
+
+    private fun home(tab: HomeTab, cards: List<PcCardUi>, acct: AccountUi, update: Boolean = false): @Composable () -> Unit = {
+        val acts = AccountActions()
+        val ctx = LocalContext.current
+        HomeScreen(cards, cards.associate { it.id to thumb() }.filterKeys { it == "a" || it == "c" }, Mode.entries.toSet(), noop, acct, acts, update, tab,
+            friends = { FriendsPage(acct, acts) },
+            settings = { SettingsPage(SettingsModel.get(ctx), {}, computers = cards.map { it.id to it.name }) },
+            pings = mapOf("a" to listOf(14, 15, 13, 16, 15, 14, 22, 15), "c" to listOf(31, 30, 33)))
+    }
+
+    private fun overlay(menu: Boolean, perf: Boolean): @Composable () -> Unit = {
+        val state = ToolbarState().apply {
+            connected = true; pcName = "Studio computer"; showPerf = perf
+            perfText = "6 ms · 1280 × 720 · 60 fps · 18.4 Mb/s"
+            perfDetails = "1280 × 720\n60 fps\nDirect\nPing (RTT) 6 ms\n18.4 Mbps"
+            rttHistory = listOf(6, 7, 6, 5, 9, 6, 6, 8, 6, 6, 7, 6)
+            micOffered = true; camOffered = true; filesOffered = true; canPip = true
+        }
+        val acts = object : ToolbarActions {
+            override fun shortcut(s: com.pcremote.stream.Shortcut) {}
+            override fun keyboard() {}
+            override fun setTrackpad(on: Boolean) {}
+            override fun disconnect() {}
+            override fun keys(events: List<com.pcremote.stream.KeyEvt>) {}
+            override fun selectDisplay(id: String) {}
+        }
+        Box(Modifier.fillMaxSize().background(Color(0xFF26344F))) { StreamOverlay(state, acts) }
+    }
+
+    private val cases: Map<String, @Composable () -> Unit> by lazy { linkedMapOf(
+        "computers" to home(HomeTab.COMPUTERS, cards, AccountUi(ready = true)),
+        "computers-signedin" to home(HomeTab.COMPUTERS, cards.take(2), signedIn, update = true),
+        "computers-error" to home(HomeTab.COMPUTERS, cards.take(1), signedIn.copy(error = "Could not reach Secpar. Check your connection and try again.")),
+        "computers-empty" to home(HomeTab.COMPUTERS, emptyList(), AccountUi(ready = true)),
+        "friends-signedout" to home(HomeTab.FRIENDS, cards, AccountUi(ready = true)),
+        "friends-empty" to home(HomeTab.FRIENDS, cards, signedIn),
+        "friends" to home(HomeTab.FRIENDS, cards, friendsFull.copy(note = AccountText.REQUEST_SENT)),
+        "friends-many" to home(HomeTab.FRIENDS, cards, friendsMany),
+        "settings" to home(HomeTab.SETTINGS, cards, AccountUi(ready = true)),
+        "pair-dialog" to { Box(Modifier.fillMaxSize().background(Color(0xFF11151C))) { ManualPairDialog({}, {}) } },
+        "stream-closed" to overlay(menu = false, perf = false),
+        "stream-bar" to overlay(menu = false, perf = true),
+    ) }
+
+    private fun render(device: String, qualifiers: String) {
+        assumeTrue(System.getenv("SECPAR_SCREENS") != null)
+        System.setProperty("roborazzi.test.record", "true")
+        RuntimeEnvironment.setQualifiers(qualifiers)
+        val only = System.getenv("SECPAR_SCREENS_ONLY")?.split(',')
+        for ((name, content) in cases) {
+            if (only != null && only.none { name.startsWith(it) }) continue
+            ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+                scenario.onActivity { it.setContent { MidnightTheme(dark = true) { content() } } }
+                ShadowLooper.idleMainLooper()
+                Thread.sleep(50); ShadowLooper.idleMainLooper()
+                captureScreenRoboImage("build/screens/$name-$device.png")
+            }
+        }
+    }
+
+    @Test fun phone() = render("phone", "w393dp-h852dp-port-xxhdpi")
+    @Test fun smallPhone() = render("small", "w320dp-h568dp-port-xhdpi")
+    @Test fun landscape() = render("land", "w852dp-h393dp-land-xxhdpi")
+    @Test fun dex() = render("dex", "w1280dp-h720dp-land-mdpi")
+}
