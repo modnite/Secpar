@@ -29,7 +29,7 @@ object CrashReports {
     private const val NOTICE_ID = 4040
     /** Opened from the crash notice: the banner it pairs with goes away. */
     const val EXTRA_SEEN = "secpar_crash_seen"
-    const val SENT = "Secpar closed unexpectedly last time. A crash report was sent to the developer."
+    const val SENT = "Crash report sent"
     private const val MAX_TRACE = 200_000
     @Volatile private var installed = false
 

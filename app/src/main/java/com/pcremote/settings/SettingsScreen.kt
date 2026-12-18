@@ -42,10 +42,13 @@ object SettingsOptions {
     val resolutions: List<Pair<Int, Int>> = STREAM_SIZES
     val resolutionLabels: List<String> = STREAM_SIZES.map { (w, h) -> sizeLabel(w, h) }
     val frameRateLabels: List<String> = SettingsModel.FRAME_RATES.map { "$it fps" }
-    val bitrateLabels: List<String> = SettingsModel.BITRATES_MBPS.map { "$it Mbps" }
+    val bitrateLabels: List<String> = SettingsModel.BITRATES_MBPS.map { if (it == 0) "Automatic" else "$it Mb/s" }
     /** Short pill labels, as on the desktop. */
     val resolutionPills: List<String> = STREAM_SIZES.map { (w, h) -> if (w == 0) "Native" else if (h >= 2160) "4K" else "${h}p" }
 }
+
+/** Which Settings section is open: the avatar in the header opens General. */
+object SettingsNav { var section by mutableIntStateOf(0) }
 
 /**
  * The Settings tab, laid out like the desktop's: a segmented control for the sections, then titled
@@ -54,11 +57,15 @@ object SettingsOptions {
 @Composable
 fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Modifier = Modifier,
                  updates: () -> Unit = {},
+                 /** General's Account group: who is signed in, Sign out, Show me in search. */
+                 account: (@Composable () -> Unit)? = null,
+                 /** Whether an update is waiting: its Install button is the page's one mint button. */
+                 updateReady: Boolean = false,
                  /** Two-step sign-in and Sign out everywhere, while signed in. */
                  security: (@Composable ColumnScope.() -> Unit)? = null,
                  /** Linked devices: apps signed in to the account, their pairing history and Remove. */
                  linked: (@Composable ColumnScope.() -> Unit)? = null) {
-    var section by rememberSaveable { mutableIntStateOf(0) }
+    var section by SettingsNav::section
     var theme by remember { mutableStateOf(model.theme) }
     var haptics by remember { mutableStateOf(model.haptics) }
     var natural by remember { mutableStateOf(model.naturalScroll) }
@@ -78,18 +85,22 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     val ctx = LocalContext.current
     val c = LocalMidnight.current
 
-    // Client is how this phone streams, Controls is touch and pads, General is the app itself.
-    val sections = listOf("Client" to "Streams on this device", "Controls" to "Touch, mouse and pads", "General" to "Appearance, security, updates, logs")
-    val icons = listOf(R.drawable.lucide_monitor, R.drawable.lucide_gamepad_2, R.drawable.lucide_settings)
+    // Client is how this device streams and controls, General is the account and the app itself.
+    val sections = listOf("Client", "General")
+    val icons = listOf(R.drawable.lucide_monitor, R.drawable.lucide_settings)
     val body: @Composable () -> Unit = {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            when (section.coerceIn(0, 2)) {
+            when (section.coerceIn(0, 1)) {
                 0 -> {
-                    GroupText("Stream") {
-                        // Smallest first, Native last, as on the desktop.
+                    GroupText("Picture") {
+                        // Smallest first, Native last, as on the desktop. A very narrow phone gets a dropdown.
                         val sizes = SettingsOptions.resolutions.reversed()
-                        PillsRow(stringResource(R.string.pcr_resolution), SettingsOptions.resolutionPills.reversed(),
+                        val narrow = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 360
+                        if (narrow) FlatDropdown(stringResource(R.string.pcr_resolution), SettingsOptions.resolutionPills.reversed()[sizes.indexOf(resolution).coerceAtLeast(0)],
+                            SettingsOptions.resolutionPills.reversed(), { i -> resolution = sizes[i]; model.resolution = resolution },
+                            Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp))
+                        else PillsRow(stringResource(R.string.pcr_resolution), SettingsOptions.resolutionPills.reversed(),
                             sizes.indexOf(resolution)) { i ->
                             resolution = sizes[i]; model.resolution = resolution
                         }
@@ -98,7 +109,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                             fps = SettingsModel.FRAME_RATES[i]; model.frameRate = fps
                         }
                         // A stepped slider with the value in mint, as on the desktop.
-                        BitrateRow(stringResource(R.string.pcr_bitrate_limit), bitrate) { bitrate = it; model.bitrateMbps = it }
+                        BitrateRow("Bitrate", bitrate) { bitrate = it; model.bitrateMbps = it }
                         SwitchRow("Full colour (4:4:4)", fullColour) { fullColour = it; model.fullColour = it }
                     }
                     GroupText("Sound and clipboard") {
@@ -113,29 +124,21 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                             { i -> micSource = mics[i].id; model.micSource = micSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp))
                         if (cams.size > 1) FlatDropdown("Camera", cams.firstOrNull { it.id == camSource }?.label ?: cams.first().label, cams.map { it.label },
                             { i -> camSource = cams[i].id; model.camSource = camSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp))
-                        Text("Speakerphone uses the microphone Android uses for speaker calls, so you can talk with the phone away from your ear.",
-                            color = c.textDim, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(end = 8.dp, bottom = 6.dp))
                     }
-                    WakeGroup()
-                    UnlockGroup()
-                }
-                1 -> {
-                    Group(R.string.pcr_set_controls) {
+                    GroupText("Touch") {
                         SwitchRow(stringResource(R.string.pcr_haptics), haptics) { haptics = it; model.haptics = it }
                         SwitchRow(stringResource(R.string.pcr_natural_scroll), natural) { natural = it; model.naturalScroll = it }
                         SliderRow(R.string.pcr_pointer_speed, pointer, 0.5f..3f) { pointer = it; model.pointerSpeed = it }
                         SliderRow(R.string.pcr_gyro_sensitivity, gyro, 0.25f..3f) { gyro = it; model.gyroSensitivity = it }
                     }
-                    GroupText("Keyboard") {
+                    GroupText("Keyboard and mouse") {
                         // A hardware keyboard's chords that stay on this device: + Q disconnects, + S hides the button.
                         val all = com.pcremote.stream2.EscapeKeys.entries
-                        PillsRow("Escape keys", all.map { it.label }, all.indexOf(escapeKeys)) { i ->
+                        PillsRow("Release keys", all.map { it.label }, all.indexOf(escapeKeys)) { i ->
                             escapeKeys = all[i]; model.escapeKeys = escapeKeys
                         }
-                    }
-                    GroupText("Mouse") {
                         // Text, hand and resize cursors from the computer: its picture of them, or this device's own.
-                        PillsRow("Cursor look", listOf("Host's", "This device's"), if (deviceCursors) 1 else 0) { i ->
+                        PillsRow("Cursor", listOf("Host's arrow", "My arrow"), if (deviceCursors) 1 else 0) { i ->
                             deviceCursors = i == 1; model.deviceCursors = deviceCursors
                         }
                     }
@@ -144,8 +147,11 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                             padKind = PadKinds.ALL[i].first; model.padKind = padKind
                         }
                     }
+                    WakeGroup()
+                    UnlockGroup()
                 }
                 else -> {
+                    account?.invoke()
                     Group(R.string.pcr_set_appearance) {
                         val themes = listOf(ThemeChoice.SYSTEM to R.string.pcr_theme_system, ThemeChoice.DARK to R.string.pcr_theme_dark,
                             ThemeChoice.LIGHT to R.string.pcr_theme_light)
@@ -153,11 +159,16 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                             theme = themes[i].first; model.theme = theme; onThemeChanged()
                         }
                     }
-                    security?.let { GroupText("Security", it) }
-                    linked?.let { GroupText("Linked devices", it) }
-                    Group(R.string.pcr_set_about) {
-                        SettingRow("Version") { Text(com.pcremote.BuildConfig.VERSION_NAME, color = c.accent, style = com.pcremote.ui.theme.displayStyle(15)) }
-                        SettingRow("Updates") { GhostButton("Check for updates", updates, compact = true) }
+                    if (security != null || linked != null) GroupText("Security") {
+                        security?.invoke(this)
+                        linked?.let { Text("Linked devices", color = c.text, style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(top = 6.dp)); it() }
+                    }
+                    GroupText("Updates and help") {
+                        SettingRow(com.pcremote.BuildConfig.VERSION_NAME.replace('-', ' ')) {
+                            if (updateReady) PrimaryButton("Install", updates, compact = true)
+                            else GhostButton("Check now", updates, compact = true)
+                        }
                         LinkRow(R.string.pcr_help) { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HELP_URL))) }
                         LinkRow(R.string.pcr_source) { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(REPO_URL))) }
                     }
@@ -169,19 +180,19 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         var sessionLogs by remember { mutableStateOf(model.sendSessionLogs) }
                         var viewing by remember { mutableStateOf<com.pcremote.account.Diagnostics.Saved?>(null) }
                         SettingRow("Send logs to Secpar") {
-                            GhostButton("Send logs", {
+                            GhostButton("Send", {
                                 busy = true
                                 scope.launch { note = com.pcremote.account.Diagnostics.send(ctx); busy = false }
                             }, compact = true, enabled = !busy)
                         }
                         SwitchRow("Send logs after each session", sessionLogs) { sessionLogs = it; model.sendSessionLogs = it }
-                        SettingRow("See this device's logs") {
-                            GhostButton("View logs", {
+                        SettingRow("This device's logs") {
+                            GhostButton("View", {
                                 busy = true
                                 scope.launch {
                                     com.pcremote.account.Diagnostics.save(ctx)
                                         .onSuccess { viewing = it; note = null }
-                                        .onFailure { note = "Could not save the log: ${it.message}" }
+                                        .onFailure { note = "Couldn't save the log" }
                                     busy = false
                                 }
                             }, compact = true, enabled = !busy)
@@ -199,31 +210,27 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
         Row(modifier.fillMaxSize().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 1110.dp).fillMaxWidth()
             .padding(start = 20.dp, end = 20.dp, top = 16.dp)) {
             Column(Modifier.width(230.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                sections.forEachIndexed { i, (title, note) ->
-                    SideNavRow(icons[i], title, note, i == section.coerceIn(0, 2)) { section = i }
+                sections.forEachIndexed { i, title ->
+                    SideNavRow(icons[i], title, i == section.coerceIn(0, 1)) { section = i }
                 }
             }
             Spacer(Modifier.width(20.dp))
             Box(Modifier.weight(1f)) { Column(Modifier.widthIn(max = 820.dp).fillMaxWidth()) {
-                Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.padding(bottom = 12.dp)) {
-                    Text(sections[section.coerceIn(0, 2)].first, color = c.text, style = com.pcremote.ui.theme.displayStyle(28))
-                    Spacer(Modifier.width(12.dp))
-                    Text(sections[section.coerceIn(0, 2)].second, color = c.textDim, style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(bottom = 5.dp))
-                }
+                Text(sections[section.coerceIn(0, 1)], color = c.text, style = com.pcremote.ui.theme.displayStyle(28),
+                    modifier = Modifier.padding(bottom = 12.dp))
                 body()
             } }
         }
     } else Column(modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, top = 8.dp)) {
-        SegmentedControl(sections.map { it.first }, section.coerceIn(0, 2)) { section = it }
+        SegmentedControl(sections, section.coerceIn(0, 1)) { section = it }
         Spacer(Modifier.height(10.dp))
         body()
     }
 }
 
-/** One section in the wide Settings side list: glyph, title and a muted note, the chosen one with a mint edge. */
+/** One section in the wide Settings side list: glyph and title, the chosen one with a mint edge. */
 @Composable
-private fun SideNavRow(@androidx.annotation.DrawableRes icon: Int, title: String, note: String, on: Boolean, onClick: () -> Unit) {
+private fun SideNavRow(@androidx.annotation.DrawableRes icon: Int, title: String, on: Boolean, onClick: () -> Unit) {
     val c = LocalMidnight.current
     Row(Modifier.fillMaxWidth().height(56.dp).focusRing(MidnightShapes.control).clip(MidnightShapes.control)
         .background(if (on) c.surface else androidx.compose.ui.graphics.Color.Transparent)
@@ -234,10 +241,7 @@ private fun SideNavRow(@androidx.annotation.DrawableRes icon: Int, title: String
         Spacer(Modifier.width(10.dp))
         Icon(painterResource(icon), null, tint = if (on) c.accent else c.textDim, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(12.dp))
-        Column {
-            Text(title, color = c.text, style = if (on) com.pcremote.ui.theme.chosenStyle(14) else MaterialTheme.typography.bodyMedium, maxLines = 1)
-            Text(note, color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
-        }
+        Text(title, color = c.text, style = if (on) com.pcremote.ui.theme.chosenStyle(14) else MaterialTheme.typography.bodyMedium, maxLines = 1)
     }
 }
 
@@ -276,7 +280,7 @@ private fun BitrateRow(label: String, mbps: Int, onChange: (Int) -> Unit) {
     Column(Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(label, color = c.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-            Text("$mbps Mb/s", color = c.accent, style = com.pcremote.ui.theme.displayStyle(15))
+            Text(if (mbps == 0) "Automatic" else "$mbps Mb/s", color = c.accent, style = com.pcremote.ui.theme.displayStyle(15))
         }
         val colors = SliderDefaults.colors(thumbColor = c.accent, activeTrackColor = c.accent, inactiveTrackColor = c.surfaceHigh,
             activeTickColor = androidx.compose.ui.graphics.Color.Transparent, inactiveTickColor = androidx.compose.ui.graphics.Color.Transparent)

@@ -7,8 +7,7 @@
     <string name="pcr_wake">Wake</string>
     <string name="pcr_checking">Checking…</string>
     <string name="pcr_zoom_reset">Reset zoom</string>
-    <string name="pcr_same_wifi">Could not reach your computer. Check that it is online and try a fresh code.</string>
-    <string name="pcr_cert_mismatch">Security check failed. The computer at that address did not show this code. Nothing was saved.</string>
+    <string name="pcr_cert_mismatch">Security check failed</string>
     <string name="pcr_ob_welcome_title">Secpar</string>
     <string name="pcr_ob_get_title">Get Secpar</string>
     <string name="pcr_ob_get_body">Install Secpar on your computer.</string>
@@ -17,13 +16,12 @@
     <string name="pcr_ob_next">Next</string>
     <string name="pcr_ob_skip">Skip</string>
     <string name="pcr_mode_screen">Screen</string>
-    <string name="pcr_mode_remote">Remote</string>
+    <string name="pcr_mode_remote">Trackpad</string>
     <string name="pcr_mode_media">Media</string>
     <string name="pcr_mode_slides">Slides</string>
     <string name="pcr_mode_pad">Gamepad</string>
     <string name="pcr_mode_files">Files</string>
-    <string name="pcr_add_pc">Add computer</string>
-    <string name="pcr_no_pcs_title">No computers yet. Sign in to Secpar on a computer with this account and it appears here.</string>
+    <string name="pcr_no_pcs_title">No computers yet</string>
     <string name="pcr_status_online">Online</string>
     <string name="pcr_status_offline">Offline</string>
     <string name="pcr_status_streaming">Streaming</string>
@@ -47,7 +45,7 @@
     <string name="pcr_conn_connecting">Connecting to your computer…</string>
     <string name="pcr_conn_disconnected">Disconnected on that computer.</string>
     <string name="pcr_conn_revoked">This device was removed on that computer.</string>
-    <string name="pcr_conn_unreachable">Could not reach your computer. Is it on, and is Secpar running?</string>
+    <string name="pcr_conn_unreachable">Can\'t reach your computer</string>
     <string name="pcr_conn_unknown_pc">This computer is no longer paired.</string>
     <string name="pcr_remote_hint">Tap to click · two fingers to scroll or right-click · hold to drag</string>
     <string name="pcr_remote_typing">Type on your keyboard. It goes straight to your computer.</string>
@@ -66,7 +64,6 @@
     <string name="pcr_pad_shooter">Shooter</string>
     <string name="pcr_pad_minimal">Minimal</string>
     <string name="pcr_files_send">Move files to your computer</string>
-    <string name="pcr_files_send_desc">Files and whole folders land in Downloads › Secpar on the computer. Transfers keep going in the background.</string>
     <string name="pcr_files_recent">Transfers</string>
     <string name="pcr_files_sent">Sent</string>
     <string name="pcr_files_saved">Saved to Downloads/Secpar</string>
@@ -79,7 +76,7 @@
     <string name="pcr_pw_restart">Restart</string>
     <string name="pcr_pw_shutdown">Shut down</string>
     <string name="pcr_pw_signout">Sign out</string>
-    <string name="pcr_pw_tap_again">Tap again to confirm</string>
+    <string name="pcr_pw_tap_again">Tap again</string>
     <string name="pcr_pw_sent">Sent to %1$s</string>
     <string name="pcr_pw_unsupported">%1$s needs a newer Secpar for power actions.</string>
     <string name="pcr_pw_no_answer">%1$s did not answer. Please try again.</string>
@@ -88,14 +85,14 @@
     <string name="pcr_click_left">Left click</string>
     <string name="pcr_click_right">Right click</string>
     <string name="pcr_s2_err_title">Could not start the screen</string>
-    <string name="pcr_s2_err_no_encoder">Your computer has no hardware video encoder available. Update its graphics driver and try again.</string>
-    <string name="pcr_s2_err_capture">Your computer could not capture its screen. If a login or admin (UAC) prompt is showing, answer it on the computer and retry.</string>
+    <string name="pcr_s2_err_no_encoder">No video encoder on that computer</string>
+    <string name="pcr_s2_err_capture">Screen capture failed</string>
     <string name="pcr_s2_err_busy">The host is busy. Try again or update Secpar on the host.</string>
-    <string name="pcr_s2_err_timeout">Your computer did not answer. Make sure Secpar is running on it and retry.</string>
+    <string name="pcr_s2_err_timeout">Computer didn\'t answer</string>
     <string name="pcr_s2_err_no_decoder">This device could not decode the video from the host.</string>
     <string name="pcr_s2_retry">Retry</string>
     <string name="pcr_wol_sent">Wake request sent</string>
-    <string name="pcr_wol_no_mac">This computer can\'t be woken remotely yet. Open Secpar on it once while it\'s on.</string>
+    <string name="pcr_wol_no_mac">Can\'t wake this computer yet</string>
     <!-- v3 -->
     <string name="pcr_app_name">Secpar</string>
     <string name="pcr_back">Back</string>
@@ -103,17 +100,17 @@
     <string name="pcr_saved">Saved</string>
     <string name="pcr_forget">Forget</string>
     <string name="pcr_status_locked">Locked</string>
-    <string name="pcr_wol_failed">Could not reach Home Assistant. Check its address and token in Settings.</string>
+    <string name="pcr_wol_failed">Can\'t reach Home Assistant</string>
 
     <string name="pcr_unlock">Unlock</string>
     <string name="pcr_unlock_fp">Unlock with fingerprint</string>
     <string name="pcr_unlock_prompt">Unlock your computer</string>
     <string name="pcr_unlock_done">Computer unlocked</string>
-    <string name="pcr_unlock_failed">The computer is still locked. Check the PIN in Settings › Fingerprint unlock.</string>
-    <string name="pcr_unlock_offline">Not connected to the computer right now. Try again in a moment.</string>
+    <string name="pcr_unlock_failed">Still locked. Check the PIN</string>
+    <string name="pcr_unlock_offline">Not connected</string>
     <string name="pcr_unlock_setup_title">Your Windows PIN</string>
-    <string name="pcr_unlock_setup_body">Enter the PIN or password you use to sign in to this computer. It stays on this device, locked behind your fingerprint.</string>
-    <string name="pcr_unlock_setup_body_nofp">Enter the PIN or password you use to sign in to this computer. This device has no fingerprint set up, so it isn\'t saved.</string>
+    <string name="pcr_unlock_setup_body">PIN or password for this computer</string>
+    <string name="pcr_unlock_setup_body_nofp">PIN or password for this computer</string>
     <string name="pcr_unlock_pin">PIN or password</string>
     <string name="pcr_set_unlock">Fingerprint unlock</string>
 
@@ -147,11 +144,11 @@
     <string name="pcr_files_close">Close Files</string>
     <string name="pcr_files_upload">Upload</string>
     <string name="pcr_files_this_pc">This computer</string>
-    <string name="pcr_files_browse_failed">Could not open this folder. It may be protected, or the computer went offline.</string>
+    <string name="pcr_files_browse_failed">Can\'t open this folder</string>
     <string name="pcr_files_empty">This folder is empty.</string>
-    <string name="pcr_files_refused">The computer refused this file. Check Receive and browse files in its settings.</string>
+    <string name="pcr_files_refused">Refused by the computer</string>
     <string name="pcr_files_download">Download</string>
-    <string name="pcr_files_offline">The computer did not answer. Check that it is online and try again.</string>
+    <string name="pcr_files_offline">Computer didn\'t answer</string>
     <string name="pcr_files_going">%1$d going</string>
     <string name="pcr_files_picked">%1$d picked</string>
     <string name="pcr_files_clear_picked">Clear picks</string>
@@ -175,7 +172,7 @@
     <string name="secpar_wake_link">HTTPS wake link</string>
     <string name="secpar_wake_token">Bearer token (optional for a wake link)</string>
     <string name="secpar_wake_https">Enter a valid HTTPS link.</string>
-    <string name="secpar_connection_limit">Connection limit reached. Three devices are already streaming. Disconnect a device and try again.</string>
+    <string name="secpar_connection_limit">Three devices are already streaming</string>
     <string name="pcr_s2_back">Back</string>
     <string name="pcr_set_video">Video</string>
     <string name="pcr_set_audio">Audio</string>

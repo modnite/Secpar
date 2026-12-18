@@ -10,19 +10,20 @@ import org.junit.Test
 class StreamStripTest {
     @Test fun `sizes are the six menu items with native first`() {
         assertEquals(listOf(0 to 0, 3840 to 2160, 2560 to 1440, 1920 to 1080, 1280 to 720, 854 to 480), STREAM_SIZES)
-        assertEquals("Host native", sizeLabel(0, 0))
-        assertEquals("1280 × 720", sizeLabel(1280, 720))
+        assertEquals("Native", sizeLabel(0, 0))
+        assertEquals("720p", sizeLabel(1280, 720))
+        assertEquals("4K", sizeLabel(3840, 2160))
     }
 
     @Test fun `strip joins the parts with spaced dots`() {
         val s = StripStats(1920, 1080, 60, "Direct", 12, 24_500, 59, "c2.qti.hevc.decoder")
-        assertEquals("1920 × 1080   ·   60 fps   ·   Direct   ·   Ping (RTT) 12 ms   ·   24.5 Mbps   ·   59.0 received fps   ·   c2.qti.hevc.decoder",
+        assertEquals("1920 × 1080   ·   60 fps   ·   Direct   ·   24.5 Mbps   ·   59.0 received fps   ·   c2.qti.hevc.decoder",
             stripText(s))
     }
 
     @Test fun `strip shows decoded and drawn fps and full colour as the desktop does`() {
         val s = StripStats(1920, 1080, 60, "Direct", 12, 24_500, 59, "c2.amlogic.hevc.decoder", 59.4f, 41.2f, fullColour = true)
-        assertEquals("1920 × 1080   ·   60 fps   ·   Direct   ·   Ping (RTT) 12 ms   ·   24.5 Mbps   ·   59.0 received fps   ·   " +
+        assertEquals("1920 × 1080   ·   60 fps   ·   Direct   ·   24.5 Mbps   ·   59.0 received fps   ·   " +
             "59 decoded · 41 drawn fps · c2.amlogic.hevc.decoder · 4:4:4", stripText(s))
     }
 

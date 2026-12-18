@@ -418,7 +418,7 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
                 else -> "That could not be deleted"
             }
             return when (code) {
-                "unsupported" -> "Changing files is turned off on this computer."
+                "unsupported" -> "Changing files is off on this computer"
                 "forbidden" -> "Friends cannot change files on this computer."
                 "protected" -> "$what. Secpar does not change system folders or drive roots."
                 "bad_name" -> "$what. Names cannot be empty or use \\ / : * ? \" < > |."

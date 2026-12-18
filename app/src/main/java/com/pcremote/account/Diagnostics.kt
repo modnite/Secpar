@@ -72,8 +72,8 @@ object Diagnostics {
                 when (code) {
                     201 -> { if (crash != null) CrashReports.sent(ctx); "Logs sent." }
                     401 -> "Sign in to Secpar again to send logs"
-                    413 -> "The logs are too large to send; use View logs to see them"
-                    429 -> "Logs were sent a moment ago; try again in a minute"
+                    413 -> "Logs too large to send"
+                    429 -> "Logs just sent. Retry in a minute"
                     else -> "The account service refused the logs ($code)"
                 }
             },

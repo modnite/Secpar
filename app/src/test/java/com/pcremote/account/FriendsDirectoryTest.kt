@@ -165,8 +165,8 @@ class FriendsDirectoryTest {
     }
 
     @Test fun `notification buttons have plain labels`() {
-        assertEquals("Allow", AlertService.label(Answer.ALLOW_CONNECTION))
-        assertEquals("Deny", AlertService.label(Answer.DENY_CONNECTION))
+        assertEquals("Accept", AlertService.label(Answer.ALLOW_CONNECTION))
+        assertEquals("Decline", AlertService.label(Answer.DENY_CONNECTION))
         assertEquals("Accept", AlertService.label(Answer.ACCEPT_FRIEND))
         assertFalse(AlertService.label(Answer.DECLINE_FRIEND).isBlank())
     }

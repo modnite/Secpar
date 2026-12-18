@@ -111,7 +111,7 @@ class AccountApiTest {
         assertEquals("DELETE", f.requests.last().method)
         assertEquals("https://accounts.secpar.win/v1/me/devices/$b", f.requests.last().url)
         rejects(AccountError.INVALID_ARGUMENT) { api.removeDevice("../../me") }
-        assertEquals("Linux · Last active 2 days ago · Paired with Desk PC", LinkedText.detail(list.devices[1].copy(lastSeen = 1000), 1000 + 2 * 86400 + 5))
+        assertEquals("Active 2 days ago", LinkedText.detail(list.devices[1].copy(lastSeen = 1000), 1000 + 2 * 86400 + 5))
         assertEquals("yesterday", LinkedText.ago(0 + 1, 1 + 90000))
     }
 

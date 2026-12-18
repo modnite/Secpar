@@ -55,7 +55,7 @@ enum class AccountError { NETWORK, INVALID_RESPONSE, INVALID_ARGUMENT, SIGN_IN_R
     FRIEND_UNAVAILABLE, REQUEST_GONE, BAD_NAME, INPUT_NOT_ALLOWED, REQUEST_ANSWERED,
     HOST_NOT_SHARING, GRANT_NOT_AVAILABLE, ACCESS_ENDED }
 open class AccountException(val kind: AccountError, detail: String? = null) : Exception(detail ?: when (kind) {
-    AccountError.NETWORK -> "Could not reach Secpar. Check your connection and try again."
+    AccountError.NETWORK -> "Can't reach Secpar"
     AccountError.INVALID_RESPONSE -> "Unexpected account response."
     AccountError.INVALID_ARGUMENT -> "Invalid account request."
     AccountError.SIGN_IN_REQUIRED -> "Your session expired. Sign in again."
@@ -67,10 +67,10 @@ open class AccountException(val kind: AccountError, detail: String? = null) : Ex
     AccountError.REQUEST_GONE -> "This friend request is no longer available."
     AccountError.BAD_NAME -> "Enter a username of 3 to 30 letters, numbers or underscores."
     AccountError.INPUT_NOT_ALLOWED -> "This friend may not use the keyboard or mouse."
-    AccountError.REQUEST_ANSWERED -> "This request was already answered or has expired."
+    AccountError.REQUEST_ANSWERED -> "Request already answered"
     AccountError.HOST_NOT_SHARING -> "That computer is offline, or it needs the latest Secpar."
     AccountError.GRANT_NOT_AVAILABLE -> "This request was already used. Ask again."
-    AccountError.ACCESS_ENDED -> "Access to this computer ended or is not allowed."
+    AccountError.ACCESS_ENDED -> "Access ended"
     AccountError.UNAVAILABLE -> "Computer pairing is no longer available."
     AccountError.REQUEST_FAILED -> "The account request failed. Please try again."
 })

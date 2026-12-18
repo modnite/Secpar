@@ -42,6 +42,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.pcremote.R
 import com.pcremote.account.AccountActions
 import com.pcremote.account.AccountUi
@@ -112,6 +113,13 @@ fun HomeScreen(
     // Friends only means something with an account, as on the desktop: signed out, no Friends tab.
     val tabs = if (account.user != null) HomeTab.entries else HomeTab.entries - HomeTab.FRIENDS
     if (tab !in tabs) tab = HomeTab.COMPUTERS
+    LaunchedEffect(HomeNav.tab) { HomeNav.tab?.let { if (it in tabs) tab = it; HomeNav.tab = null } }
+    // Requests waiting for an answer: the Friends tab shows how many.
+    val waiting = account.user?.let { u ->
+        com.pcremote.account.FriendsModel.waiting(account.requests, u.id).size +
+            account.friends.count { com.pcremote.account.FriendsModel.label(it, u.id) == com.pcremote.account.FriendLabel.ACCEPT }
+    } ?: 0
+    val counts = mapOf(HomeTab.FRIENDS to waiting)
     // DeX, desktop windowing or a tablet on a monitor: the desktop app's layout, tabs in the header.
     val wide = com.pcremote.ui.components.rememberWideWindow()
     // A phone on its side is too short for a bottom tab bar as well: the tabs move into the header,
@@ -130,9 +138,10 @@ fun HomeScreen(
             }?.takeIf { it in tabs } ?: return@onPreviewKeyEvent false
             tab = to; true
         }) {
-        Header(updateAvailable, a.updates, account, acts, tabs = if (headerTabs) ({ HeaderTabs(tab, tabs) { tab = it } }) else null)
+        Header(updateAvailable, a.updates, account, { com.pcremote.settings.SettingsNav.section = 1; tab = HomeTab.SETTINGS },
+            tabs = if (headerTabs) ({ HeaderTabs(tab, tabs, counts) { tab = it } }) else null)
         BrandLine()
-        if (tab != HomeTab.SETTINGS) account.error?.let { ErrorBar(it, acts.dismissError) }
+        if (tab != HomeTab.SETTINGS) account.error?.let { ErrorBar(it, { acts.dismissError(); acts.refresh() }, acts.dismissError) }
         notice?.let { NoticeBar(it, dismissNotice) }
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter) {
             Box(Modifier.widthIn(max = if (wide) 1280.dp else 760.dp).fillMaxSize()) {
@@ -156,7 +165,23 @@ fun HomeScreen(
                 }
             }
         }
-        if (!headerTabs) TabBar(tab, tabs) { tab = it }
+        if (!headerTabs) TabBar(tab, tabs, counts) { tab = it }
+    }
+}
+
+/** Other pages asking Home to show a computer: a friend's count on Friends opens it on Computers. */
+object HomeNav {
+    var tab by mutableStateOf<HomeTab?>(null)
+    var chosen by mutableStateOf<String?>(null)
+    fun show(computerId: String) { chosen = computerId; tab = HomeTab.COMPUTERS }
+}
+
+/** Selects the computer another page asked for, once its row is there. */
+@Composable
+private fun TakeChosen(rows: List<ComputerRow>, choose: (String) -> Unit) {
+    val wanted = HomeNav.chosen
+    LaunchedEffect(wanted, rows) {
+        if (wanted != null) rows.firstOrNull { it.key.substringAfter(':') == wanted }?.let { choose(it.key); HomeNav.chosen = null }
     }
 }
 
@@ -165,7 +190,7 @@ val LocalWide = compositionLocalOf { false }
 
 /** The desktop's header tabs: glyph and label in a pill, the chosen one filled mint. */
 @Composable
-private fun HeaderTabs(selected: HomeTab, tabs: List<HomeTab>, onSelect: (HomeTab) -> Unit) {
+private fun HeaderTabs(selected: HomeTab, tabs: List<HomeTab>, counts: Map<HomeTab, Int>, onSelect: (HomeTab) -> Unit) {
     val c = LocalMidnight.current
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
         tabs.forEach { t ->
@@ -179,6 +204,10 @@ private fun HeaderTabs(selected: HomeTab, tabs: List<HomeTab>, onSelect: (HomeTa
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(t.label), color = if (on) c.onAccent else c.textDim, maxLines = 1,
                     style = if (on) com.pcremote.ui.theme.chosenStyle(14) else MaterialTheme.typography.bodyMedium)
+                counts[t]?.takeIf { it > 0 }?.let { n ->
+                    Spacer(Modifier.width(6.dp))
+                    Text("$n", color = if (on) c.onAccent else c.accent, style = com.pcremote.ui.theme.chosenStyle(13), maxLines = 1)
+                }
             }
         }
     }
@@ -195,7 +224,7 @@ private fun BrandLine() {
 }
 
 @Composable
-private fun Header(updateAvailable: Boolean, onUpdates: () -> Unit, account: AccountUi, acts: AccountActions,
+private fun Header(updateAvailable: Boolean, onUpdates: () -> Unit, account: AccountUi, openAccount: () -> Unit,
     tabs: (@Composable () -> Unit)? = null) {
     val c = LocalMidnight.current
     Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -203,21 +232,15 @@ private fun Header(updateAvailable: Boolean, onUpdates: () -> Unit, account: Acc
         SecparWordmark(Modifier.width(112.dp).height(27.dp))
         if (tabs != null) { Spacer(Modifier.width(20.dp)); tabs() }
         Spacer(Modifier.weight(1f))
-        HeaderAction(R.drawable.lucide_download, if (updateAvailable) "Update available" else "Check for updates", onUpdates, accent = updateAvailable)
-        // Signed in, the account is one round initial whose menu holds Refresh and Sign out. Signed out,
-        // the sign-in form is the Computers page, so the header needs nothing more.
-        account.user?.let { user ->
-            AvatarMenu(user.handle, "Account", listOf(
-                MenuItem(R.drawable.lucide_refresh_cw, "Refresh") { if (!account.busy) acts.refresh() },
-                MenuItem(R.drawable.lucide_log_out, "Sign out") { if (!account.busy) acts.signOut() },
-            ))
-        }
+        HeaderAction(R.drawable.lucide_download, if (updateAvailable) "Update ready" else "Check for updates", onUpdates, accent = updateAvailable)
+        // Signed in, the account is one round initial that opens Settings, General, as on the desktop.
+        account.user?.let { user -> AvatarButton(user.handle, "Account", openAccount) }
     }
 }
 
 /** The three sections along the bottom, in thumb reach: glyph over label, the chosen one in the accent. */
 @Composable
-private fun TabBar(selected: HomeTab, tabs: List<HomeTab>, onSelect: (HomeTab) -> Unit) {
+private fun TabBar(selected: HomeTab, tabs: List<HomeTab>, counts: Map<HomeTab, Int>, onSelect: (HomeTab) -> Unit) {
     val c = LocalMidnight.current
     Column(Modifier.fillMaxWidth()) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
@@ -234,8 +257,9 @@ private fun TabBar(selected: HomeTab, tabs: List<HomeTab>, onSelect: (HomeTab) -
                         Icon(painterResource(t.icon), null, tint = tint, modifier = Modifier.size(22.dp))
                     }
                     Spacer(Modifier.height(4.dp))
-                    Text(stringResource(t.label), color = tint, style = MaterialTheme.typography.bodySmall,
-                        fontWeight = if (on) FontWeight.Bold else FontWeight.Normal, maxLines = 1)
+                    val n = counts[t]?.takeIf { it > 0 }
+                    Text(stringResource(t.label) + (n?.let { " $it" } ?: ""), color = tint, style = MaterialTheme.typography.bodySmall,
+                        fontWeight = if (on || n != null) FontWeight.Bold else FontWeight.Normal, maxLines = 1)
                 }
             }
         }
@@ -255,14 +279,18 @@ private fun NoticeBar(message: String, dismiss: () -> Unit) {
     }
 }
 
+/** The account's error as a banner: what failed, Retry, and a close glyph. */
 @Composable
-private fun ErrorBar(message: String, dismiss: () -> Unit) {
+private fun ErrorBar(message: String, retry: () -> Unit, dismiss: () -> Unit) {
     val c = LocalMidnight.current
-    Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin), verticalAlignment = Alignment.CenterVertically,
+    Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin, vertical = 4.dp).clip(MidnightShapes.control).background(c.surface)
+        .padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(message, color = c.bad, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f).padding(vertical = 8.dp))
-        com.pcremote.ui.components.CopyButton(stringResource(R.string.pcr_copy_error), { message })
-        GhostButton(stringResource(R.string.pcr_dismiss), dismiss, compact = true)
+        GhostButton("Retry", retry, compact = true)
+        androidx.compose.material3.IconButton(onClick = dismiss, modifier = Modifier.size(44.dp)) {
+            Icon(painterResource(R.drawable.lucide_x), stringResource(R.string.pcr_dismiss), tint = c.textDim, modifier = Modifier.size(16.dp))
+        }
     }
 }
 
@@ -277,6 +305,7 @@ private fun ComputersPage(
     // The chosen computer large at the top, with its full card; the others as small tiles under it.
     // Tapping a tile makes it the chosen one, as the list does on the desktop.
     var chosenKey by rememberSaveable { mutableStateOf<String?>(null) }
+    TakeChosen(rows) { chosenKey = it }
     val hero = rows.firstOrNull { it.key == chosenKey } ?: rows.firstOrNull()
     val others = rows.filter { it.key != hero?.key }
     LazyVerticalGrid(columns = GridCells.Fixed(if (landscape) 3 else 2), modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageMargin, end = PageMargin, top = 12.dp, bottom = 24.dp),
@@ -315,11 +344,13 @@ private fun WideComputersPage(
     }
     if (rows.isEmpty()) { Box(Modifier.padding(PageMargin)) { EmptyState() }; return }
     var chosenKey by rememberSaveable { mutableStateOf<String?>(null) }
+    TakeChosen(rows) { chosenKey = it }
     var filter by rememberSaveable { mutableStateOf("") }
     val hero = rows.firstOrNull { it.key == chosenKey } ?: rows.firstOrNull { rowStatus(it) != ComputerStatus.OFFLINE } ?: rows.first()
     val long = rows.size >= 5
-    val shown = if (long && filter.isNotBlank()) rows.filter { rowName(it).contains(filter.trim(), ignoreCase = true) } else rows
-    val both = rows.any { it is ComputerRow.Friends } && rows.any { it !is ComputerRow.Friends }
+    val grouped = rows.filter { it !is ComputerRow.Friends } + rows.filterIsInstance<ComputerRow.Friends>().sortedBy { it.computer.ownerHandle.lowercase() }
+    val shown = if (long && filter.isNotBlank()) grouped.filter { rowName(it).contains(filter.trim(), ignoreCase = true) } else grouped
+    val both = rows.any { it is ComputerRow.Friends }
     // The list and the chosen computer side by side, centred together. The card is as big as the
     // window allows while its Connect stays in view.
     BoxWithConstraints(Modifier.fillMaxSize().padding(start = PageMargin, end = PageMargin, top = 16.dp), contentAlignment = Alignment.TopCenter) {
@@ -334,7 +365,7 @@ private fun WideComputersPage(
                 }
                 var heading: String? = null
                 shown.forEach { row ->
-                    val part = if (row is ComputerRow.Friends) "Friends" else "Yours"
+                    val part = if (row is ComputerRow.Friends) "@" + row.computer.ownerHandle.trimStart('@') else "Yours"
                     if (both && heading != part) {
                         heading = part
                         item("h:$part") {
@@ -382,7 +413,7 @@ private fun ListRow(row: ComputerRow, thumbs: Map<String, ImageBitmap>, chosen: 
     val (id, name, line, status) = when (row) {
         is ComputerRow.Saved -> Quad(row.card.id, row.card.name, ComputerList.platform(row.card.os.substringBefore(' ')), ComputerList.status(row.card))
         is ComputerRow.FromAccount -> Quad(row.computer.id, row.computer.name, ComputerList.platform(row.computer.platform), ComputerList.status(row.computer))
-        is ComputerRow.Friends -> Quad(row.computer.id, row.computer.name, FriendsConnect.owner(row.computer.ownerHandle), ComputerStatus.ONLINE)
+        is ComputerRow.Friends -> Quad(row.computer.id, row.computer.name, ComputerList.platform(row.computer.platform), ComputerStatus.ONLINE)
     }
     val online = status != ComputerStatus.OFFLINE
     Row(Modifier.fillMaxWidth().height(60.dp).focusRing(MidnightShapes.control).clip(MidnightShapes.control)
@@ -401,15 +432,12 @@ private fun ListRow(row: ComputerRow, thumbs: Map<String, ImageBitmap>, chosen: 
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(name, color = if (online) c.text else c.textDim, style = com.pcremote.ui.theme.displayStyle(14), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(listOf(statusText(status), line).filter { it.isNotEmpty() }.joinToString(" · "), color = c.textDim,
+            Text(subline(status, line), color = c.textDim,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         val ms = LocalPings.current[id]?.lastOrNull()?.takeIf { online }
-        if (ms != null) {
-            com.pcremote.ui.components.SignalGlyph(ms, Modifier.size(width = 14.dp, height = 11.dp))
-            Spacer(Modifier.width(4.dp))
-            Text("$ms ms", color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
-        } else StatusDot(statusColor(status), 7.dp)
+        if (ms != null) com.pcremote.ui.components.SignalGlyph(ms, Modifier.size(width = 14.dp, height = 11.dp))
+        else StatusDot(statusColor(status), 7.dp)
         Spacer(Modifier.width(12.dp))
     }
 }
@@ -470,19 +498,17 @@ private fun MiniTile(row: ComputerRow, thumbs: Map<String, ImageBitmap>, account
             else Icon(painterResource(R.drawable.lucide_monitor), null, tint = if (online) c.textDim else c.border, modifier = Modifier.size(24.dp))
         }
         Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusDot(statusColor(status), 7.dp)
-                Spacer(Modifier.width(6.dp))
-                Text(name, color = if (online) c.text else c.textDim, style = com.pcremote.ui.theme.displayStyle(14), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false))
-                LocalPings.current[id]?.lastOrNull()?.takeIf { online }?.let { ms ->
-                    Spacer(Modifier.weight(1f).widthIn(min = 6.dp))
-                    com.pcremote.ui.components.SignalGlyph(ms, Modifier.size(width = 14.dp, height = 11.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("$ms ms", color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+            // The name may take two lines; the system or the state goes under it.
+            Row(verticalAlignment = Alignment.Top) {
+                Text(name, color = if (online) c.text else c.textDim, style = com.pcremote.ui.theme.displayStyle(14), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f))
+                val ms = LocalPings.current[id]?.lastOrNull()?.takeIf { online }
+                Box(Modifier.padding(start = 6.dp, top = 4.dp)) {
+                    if (ms != null) com.pcremote.ui.components.SignalGlyph(ms, Modifier.size(width = 14.dp, height = 11.dp))
+                    else StatusDot(statusColor(status), 7.dp)
                 }
             }
-            Text(listOf(statusText(status), line).filter { it.isNotEmpty() }.joinToString(" · "), color = c.textDim,
+            Text(subline(status, line), color = c.textDim,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
@@ -490,11 +516,21 @@ private fun MiniTile(row: ComputerRow, thumbs: Map<String, ImageBitmap>, account
 
 private data class Quad(val id: String, val name: String, val line: String, val status: ComputerStatus)
 
+/** Under a computer's name: its system while it is online, otherwise its state. */
+@Composable
+private fun subline(status: ComputerStatus, platform: String) =
+    if (status == ComputerStatus.ONLINE) platform else statusText(status)
+
 @Composable
 private fun EmptyState() {
     val c = LocalMidnight.current
+    val ctx = androidx.compose.ui.platform.LocalContext.current
     Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(stringResource(R.string.pcr_no_pcs_title), color = c.textDim, style = MaterialTheme.typography.bodyMedium)
+        Text(stringResource(R.string.pcr_no_pcs_title), color = c.text, style = com.pcremote.ui.theme.displayStyle(17))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Install Secpar on a PC and sign in there", color = c.textDim, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f, fill = false))
+            GhostButton("Download", { ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://secpar.win/#downloads"))) }, compact = true)
+        }
     }
 }
 
@@ -528,11 +564,9 @@ private fun CardTitle(name: String, platform: String, status: ComputerStatus, me
         Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f)) {
             Text(name, color = c.text, style = if (LocalHero.current) com.pcremote.ui.theme.displayStyle(30) else MaterialTheme.typography.titleSmall,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(statusText(status), color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            subline(status, platform).takeIf { it.isNotEmpty() }?.let { Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1) }
         }
-        if (platform.isNotEmpty()) Text(platform, color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1,
-            modifier = Modifier.padding(start = 8.dp, top = 2.dp))
         // The 48dp touch target overhangs a 36dp slot centred on the name line, so the row keeps its height.
         if (menu != null) Box(Modifier.width(36.dp).height(20.dp), contentAlignment = Alignment.Center) { menu(Modifier.requiredSize(48.dp)) }
     }
@@ -591,7 +625,7 @@ private fun FriendCard(computer: FriendComputer, thumb: ImageBitmap?, account: A
         }
         CardTitle(computer.name, ComputerList.platform(computer.platform), ComputerStatus.ONLINE)
         HeroPing(computer.id)
-        Text(FriendsConnect.owner(computer.ownerHandle) + " · " + ComputerList.access(computer), color = c.textDim,
+        Text(FriendsConnect.owner(computer.ownerHandle), color = c.textDim,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (progress == null && LocalHero.current) PrimaryButton(stringResource(R.string.pcr_connect),
             { acts.connectFriend(computer, ComputerList.connectPermissions(computer), Mode.SCREEN) }, Modifier.fillMaxWidth().height(52.dp), enabled = ready, icon = R.drawable.lucide_play)
@@ -681,17 +715,24 @@ private fun Preview(thumb: ImageBitmap, modifier: Modifier) {
         .border(1.dp, c.border, MidnightShapes.control), contentScale = ContentScale.Crop)
 }
 
-/** A 44dp tall button holding one glyph. The label is only for screen readers. */
+/** A mode chip: its glyph over its name. */
 @Composable
 private fun GlyphTile(@androidx.annotation.DrawableRes icon: Int, label: String, modifier: Modifier, primary: Boolean = false, onClick: () -> Unit) {
     val c = LocalMidnight.current
     val haptics = com.pcremote.ui.theme.rememberHaptics()
-    Box(modifier.height(44.dp).clip(MidnightShapes.control).background(if (primary) c.accent else c.surfaceHigh)
+    BoxWithConstraints(modifier) {
+    // A 320 dp phone leaves each of five chips under 60 dp: the name gets a smaller size there.
+    val small = maxWidth < 64.dp
+    Column(Modifier.fillMaxWidth().height(54.dp).clip(MidnightShapes.control).background(if (primary) c.accent else c.surfaceHigh)
         .then(if (primary) Modifier else Modifier.border(1.dp, c.controlBorder, MidnightShapes.control))
         .hoverSurface(MidnightShapes.control)
         .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label) { haptics.tick(); onClick() }
-        .semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
-        Icon(painterResource(icon), null, tint = if (primary) c.onAccent else c.text, modifier = Modifier.size(22.dp))
+        .semantics { contentDescription = label }, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Icon(painterResource(icon), null, tint = if (primary) c.onAccent else c.text, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.height(3.dp))
+        Text(label, color = if (primary) c.onAccent else c.text, maxLines = 1, overflow = TextOverflow.Clip, softWrap = false,
+            style = MaterialTheme.typography.labelSmall.let { if (small) it.copy(fontSize = 9.5.sp, letterSpacing = 0.sp) else it })
+    }
     }
 }
 

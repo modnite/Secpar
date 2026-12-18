@@ -31,9 +31,9 @@ import okhttp3.Request
 import java.io.File
 
 data class Release(val version: String, val apkUrl: String, val sha256: String = "", val size: Long = 0)
-const val CHECKING = "Checking for updates…"
-const val UP_TO_DATE = "You’re up to date."
-const val CHECK_FAILED = "Could not check for updates. Try again."
+const val CHECKING = "Checking…"
+const val UP_TO_DATE = "Up to date"
+const val CHECK_FAILED = "Couldn't check for updates"
 
 data class UpdateState(val release: Release? = null, val message: String = CHECKING, val busy: Boolean = false)
 
@@ -130,7 +130,7 @@ object Updater {
                     .use { check(it.isSuccessful) { "Update service unavailable. Try again later." }; it.body.string() }
                 val r = select(body, BuildConfig.VERSION_NAME.contains("secpar"))
                 val newer = r?.takeIf { isNewer(it.version, BuildConfig.VERSION_NAME) }
-                mutableState.value = UpdateState(newer, if (newer == null) UP_TO_DATE else "Secpar ${newer.version} is available.")
+                mutableState.value = UpdateState(newer, if (newer == null) UP_TO_DATE else "")
                 // No notification: the Updates button turning mint is the one sign of an update.
             } catch (_: Exception) {
                 mutableState.value = mutableState.value.copy(message = CHECK_FAILED, busy = false)
@@ -145,11 +145,11 @@ object Updater {
         val r = state.value.release ?: return
         if (Build.VERSION.SDK_INT >= 26 && !ctx.packageManager.canRequestPackageInstalls()) {
             ctx.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.packageName)))
-            mutableState.value = state.value.copy(message = "Allow updates from Secpar, then tap Download update again.")
+            mutableState.value = state.value.copy(message = "Allow installs from Secpar, then try again")
             return
         }
         if (!operation.compareAndSet(false, true)) return
-        mutableState.value = state.value.copy(busy = true, message = "Downloading update…")
+        mutableState.value = state.value.copy(busy = true, message = "Downloading…")
         scope.launch {
             val apk = File(ctx.cacheDir, "secpar-update.apk")
             try {
@@ -175,9 +175,9 @@ object Updater {
                 check(downloaded.packageName == ctx.packageName && version(downloaded) > version(installed)) { "Wrong app or older update" }
                 check(signers(installed).isNotEmpty() && signers(installed) == signers(downloaded)) { "Update signing key does not match" }
                 install(ctx, apk)
-                mutableState.value = state.value.copy(busy = false, message = "Download verified. Confirm installation when Android asks.")
+                mutableState.value = state.value.copy(busy = false, message = "Confirm the install")
             } catch (_: Exception) {
-                mutableState.value = state.value.copy(busy = false, message = "Update could not be verified or installed. Try again.")
+                mutableState.value = state.value.copy(busy = false, message = "Update failed")
             } finally { apk.delete(); operation.set(false) }
         }
     }
@@ -217,7 +217,7 @@ class UpdateReceiver : BroadcastReceiver() {
                 Updater.notify(ctx, ctx.getString(R.string.pcr_update_tap), confirm)
             }
             PackageInstaller.STATUS_SUCCESS -> {}
-            else -> Updater.notify(ctx, "Update was not installed. Tap to retry.", Intent(ctx, UpdatesActivity::class.java))
+            else -> Updater.notify(ctx, "Update not installed", Intent(ctx, UpdatesActivity::class.java))
         }
     }
 }

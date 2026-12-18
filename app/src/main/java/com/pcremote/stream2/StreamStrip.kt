@@ -6,9 +6,10 @@ import java.util.Locale
 /** Sizes the stream menu offers; 0x0 is the PC display's own size. */
 val STREAM_SIZES: List<Pair<Int, Int>> = listOf(0 to 0, 3840 to 2160, 2560 to 1440, 1920 to 1080, 1280 to 720, 854 to 480)
 
-fun sizeLabel(w: Int, h: Int) = if (w == 0) "Host native" else "$w × $h"
+/** The short name the desktop uses too: 480p to 4K, and Native for the host's own size. */
+fun sizeLabel(w: Int, h: Int) = if (w == 0) "Native" else if (h >= 2160) "4K" else "${h}p"
 
-const val RESIZE_UNSUPPORTED = "This computer's Secpar can't resize a live stream yet. Update it there, then pick the resolution again."
+const val RESIZE_UNSUPPORTED = "Update Secpar on that computer to change this"
 
 /** The stream bar's short line, as on the desktop: "720p60 · 18 Mb/s · Direct". */
 fun compactText(s: StripStats): String {
@@ -26,7 +27,6 @@ data class StripStats(
 
 fun stripText(s: StripStats): String {
     val parts = mutableListOf("${s.w} × ${s.h}", "${s.fps} fps", s.status)
-    if (s.rttMs > 0) parts += "Ping (RTT) ${s.rttMs} ms"
     parts += String.format(Locale.ROOT, "%.1f Mbps", s.kbps / 1000f)
     parts += String.format(Locale.ROOT, "%.1f received fps", s.receivedFps.toFloat())
     if (s.decoder.isNotEmpty()) {

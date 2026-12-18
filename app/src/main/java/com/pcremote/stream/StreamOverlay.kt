@@ -239,8 +239,6 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                 if (state.filesOffered) Glyph(R.drawable.lucide_folder, if (state.filesOpen) "Close Files" else "Files on this computer", on = state.filesOpen) {
                     closeMenu(); state.filesOpen = !state.filesOpen
                 }
-                if (state.audioOn) Glyph(if (state.muted) R.drawable.lucide_volume_x else R.drawable.lucide_volume_2,
-                    if (state.muted) "Unmute audio" else "Mute audio", on = state.muted) { state.muted = !state.muted; a.setMuted(state.muted) }
                 // Microphone and camera: the glyph turns it on and off; the chevron beside it picks
                 // which one is sent, on a page under it like the other dropdowns.
                 @Composable
@@ -261,6 +259,9 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                         }
                     }
                 }
+                // Sound: the glyph mutes; the chevron opens Reopen output, as on the desktop.
+                if (state.audioOn) Split(if (state.muted) R.drawable.lucide_volume_x else R.drawable.lucide_volume_2,
+                    "Sound", state.muted, MenuPage.AUDIO) { state.muted = !state.muted; a.setMuted(state.muted) }
                 if (state.micOffered) Split(R.drawable.lucide_mic, "Microphone", state.micOn, MenuPage.MIC_SOURCE) { state.micOn = !state.micOn; a.setMic(state.micOn) }
                 if (state.camOffered) Split(R.drawable.lucide_video, "Camera", state.camOn, MenuPage.CAM_SOURCE) { state.camOn = !state.camOn; a.setCam(state.camOn) }
                 var statsX by remember { mutableStateOf(0f) }
@@ -321,7 +322,7 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
         .border(1.dp, Color(MenuTokens.LINE), RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
         .verticalScroll(rememberScrollState()).padding(MenuTokens.PANEL_PADDING.dp)) {
             when (page) {
-                MenuPage.RESOLUTION -> STREAM_SIZES.forEach { (w, h) -> StreamMenuRow(R.drawable.lucide_ratio, sizeLabel(w, h), checked = w == state.sizeW && h == state.sizeH) {
+                MenuPage.RESOLUTION -> STREAM_SIZES.reversed().forEach { (w, h) -> StreamMenuRow(R.drawable.lucide_ratio, sizeLabel(w, h), checked = w == state.sizeW && h == state.sizeH) {
                     if (w != state.sizeW || h != state.sizeH) { state.sizeW = w; state.sizeH = h; a.selectSize(w, h) }
                     close()
                 } }
@@ -340,11 +341,9 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
                     val body = StreamMenuModel.audioBody(state.audioOn, audioDetails)
                     if (body.isNotEmpty()) Text(body, color = if (state.audioOn) MenuColors.text else MenuColors.muted, fontSize = 12.sp,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = MenuTokens.ICON_X.dp, vertical = 8.dp))
-                    if (state.audioOn) {
-                        StreamMenuRow(R.drawable.lucide_clipboard, StreamMenuModel.AUDIO_COPY_DETAILS) { a.copyText(audioDetails) }
-                        StreamMenuRow(R.drawable.lucide_volume_2, StreamMenuModel.AUDIO_REOPEN) { a.reopenAudio() }
-                    }
+                    if (state.audioOn) StreamMenuRow(R.drawable.lucide_clipboard, StreamMenuModel.AUDIO_COPY_DETAILS) { a.copyText(audioDetails) }
                 }
+                MenuPage.AUDIO -> StreamMenuRow(R.drawable.lucide_volume_2, StreamMenuModel.AUDIO_REOPEN) { a.reopenAudio(); close() }
                 MenuPage.MIC_SOURCE, MenuPage.CAM_SOURCE -> {
                     val camera = page == MenuPage.CAM_SOURCE
                     val sources = remember(page) { if (camera) a.camSources() else a.micSources() }

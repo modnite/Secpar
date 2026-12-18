@@ -54,8 +54,9 @@ object FriendsModel {
     const val SEARCH_HINT = "Search by username"
     const val NO_ONE = "No one found"
     const val NOTIFY = "Notify me of requests"
-    const val ALLOW = "Allow"
-    const val DENY = "Deny"
+    const val ALLOW = "Accept"
+    const val DENY = "Decline"
+    const val ADD_FRIEND = "Add a friend"
 
     /** What this friend may do on the computers you host. Same wording as desktop. */
     fun summary(friend: Friend) =

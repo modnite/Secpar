@@ -89,7 +89,7 @@ class ScreensRenderTest {
         val ctx = LocalContext.current
         HomeScreen(cards, cards.associate { it.id to thumb() }.filterKeys { it == "a" || it == "c" }, Mode.entries.toSet(), noop, acct, acts, update, tab,
             friends = { FriendsPage(acct, acts) },
-            settings = { SettingsPage(SettingsModel.get(ctx), {}) },
+            settings = { SettingsPage(SettingsModel.get(ctx), {}, account = { com.pcremote.account.AccountGroup(acct, acts, false) {} }, updateReady = update) },
             pings = mapOf("a" to listOf(14, 15, 13, 16, 15, 14, 22, 15), "c" to listOf(31, 30, 33)))
     }
 
@@ -97,7 +97,7 @@ class ScreensRenderTest {
         val state = ToolbarState().apply {
             connected = true; pcName = "Studio computer"; showPerf = perf
             perfText = "6 ms · 1280 × 720 · 60 fps · 18.4 Mb/s"
-            perfDetails = "1280 × 720\n60 fps\nDirect\nPing (RTT) 6 ms\n18.4 Mbps"
+            perfDetails = "1280 × 720\n60 fps\nDirect\n18.4 Mbps"
             rttHistory = listOf(6, 7, 6, 5, 9, 6, 6, 8, 6, 6, 7, 6)
             micOffered = true; camOffered = true; filesOffered = true; canPip = true
         }
@@ -115,13 +115,14 @@ class ScreensRenderTest {
     private val cases: Map<String, @Composable () -> Unit> by lazy { linkedMapOf(
         "computers" to home(HomeTab.COMPUTERS, cards, AccountUi(ready = true)),
         "computers-signedin" to home(HomeTab.COMPUTERS, cards.take(2), signedIn, update = true),
-        "computers-error" to home(HomeTab.COMPUTERS, cards.take(1), signedIn.copy(error = "Could not reach Secpar. Check your connection and try again.")),
+        "computers-error" to home(HomeTab.COMPUTERS, cards.take(1), signedIn.copy(error = "Can't reach Secpar")),
         "computers-empty" to home(HomeTab.COMPUTERS, emptyList(), AccountUi(ready = true)),
         "friends-signedout" to home(HomeTab.FRIENDS, cards, AccountUi(ready = true)),
         "friends-empty" to home(HomeTab.FRIENDS, cards, signedIn),
         "friends" to home(HomeTab.FRIENDS, cards, friendsFull.copy(note = AccountText.REQUEST_SENT)),
         "friends-many" to home(HomeTab.FRIENDS, cards, friendsMany),
-        "settings" to home(HomeTab.SETTINGS, cards, AccountUi(ready = true)),
+        "settings" to { com.pcremote.settings.SettingsNav.section = 0; home(HomeTab.SETTINGS, cards, AccountUi(ready = true))() },
+        "settings-general" to { com.pcremote.settings.SettingsNav.section = 1; home(HomeTab.SETTINGS, cards, signedIn, update = true)() },
         "stream-closed" to overlay(menu = false, perf = false),
         "stream-bar" to overlay(menu = false, perf = true),
     ) }

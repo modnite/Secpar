@@ -65,8 +65,8 @@ object SecurityRules {
         val backup = !authenticatorOnly && bare.length == 10 && bare.all { it.isLetterOrDigit() && it.code < 128 }
         return plain.takeIf { digits || backup }
     }
-    fun problem(authenticatorOnly: Boolean) = if (authenticatorOnly) "Enter the six digit code from your authenticator app."
-        else "Enter a six digit code from your authenticator app, or a backup code."
+    fun problem(authenticatorOnly: Boolean) = if (authenticatorOnly) "Enter the six digit code"
+        else "Enter a code"
     /** The key in groups of four, easier to type into an authenticator app. */
     fun grouped(secret: String) = secret.chunked(4).joinToString(" ")
 }
@@ -108,20 +108,20 @@ fun ColumnScope.SecurityGroup(acts: SecurityActions) {
                 Text("On", color = c.ok, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(end = 10.dp))
                 GhostButton("Turn off", { open(SecurityFlow.TurnOff) }, compact = true, enabled = !busy)
             }
-            else -> PrimaryButton("Turn on", { call(acts.setup) { open(SecurityFlow.Setup(it)) } }, compact = true, enabled = !busy)
+            else -> GhostButton("Turn on", { call(acts.setup) { open(SecurityFlow.Setup(it)) } }, compact = true, enabled = !busy)
         }
     }
     when (val f = flow) {
         SecurityFlow.Idle -> if (on) SettingRow("Backup codes: ${status?.backupCodes ?: 0} left") {
             GhostButton("New codes", { open(SecurityFlow.NewCodes) }, compact = true, enabled = !busy)
-        } else if (status != null) muted("Asks for a code from an authenticator app after your password, so a stolen password alone can't reach your computers.")()
+        }
         is SecurityFlow.Setup -> {
-            muted("Add Secpar to an authenticator app, such as Google Authenticator, Microsoft Authenticator or 1Password. Or type the key into it.")()
+            muted("Add to an authenticator app, or enter the key.")()
             SelectionContainer { Text(SecurityRules.grouped(f.setup.secret), color = c.text, fontFamily = FontFamily.Monospace,
                 style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 6.dp)) }
             GhostButton("Open authenticator app", {
                 runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(f.setup.uri)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                    .onFailure { error = "No authenticator app is installed. Type the key into one instead." }
+                    .onFailure { error = "No authenticator app" }
             }, compact = true)
             Spacer(Modifier.height(8.dp))
             codeField("Six digit code", KeyboardType.NumberPassword)()
@@ -138,7 +138,7 @@ fun ColumnScope.SecurityGroup(acts: SecurityActions) {
             }
         }
         is SecurityFlow.Codes -> {
-            muted("Save these backup codes somewhere safe. Each one signs you in once without your phone. Without them and your authenticator app, the account can't be recovered.")()
+            muted("Backup codes. Each works once.")()
             SelectionContainer { Column(Modifier.padding(bottom = 8.dp)) {
                 f.codes.chunked(2).forEach { pair ->
                     Row { pair.forEach { Text(it, color = c.text, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium,
@@ -152,8 +152,7 @@ fun ColumnScope.SecurityGroup(acts: SecurityActions) {
         }
         SecurityFlow.TurnOff, SecurityFlow.NewCodes -> {
             val off = f == SecurityFlow.TurnOff
-            muted("Enter a code from your authenticator app, or a backup code.")()
-            codeField("Code", KeyboardType.Ascii)()
+            codeField("Authenticator or backup code", KeyboardType.Ascii)()
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val submit: () -> Unit = {
@@ -176,7 +175,6 @@ fun ColumnScope.SecurityGroup(acts: SecurityActions) {
     if (error.isNotEmpty()) Text(error, color = c.bad, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp, end = 8.dp))
     Spacer(Modifier.height(6.dp))
     if (flow == SecurityFlow.SignOutEverywhere) {
-        muted("Every device signs out, this one too, and your computers forget the devices that were paired through your account. Your own devices pair again when you sign back in.")()
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 6.dp)) {
             GhostButton("Sign out everywhere", {
                 busy = true; error = ""
@@ -208,16 +206,11 @@ object LinkedText {
     }
     fun label(name: String) = name.ifBlank { "Unnamed device" }
     fun platform(p: String) = when (p) { "windows" -> "Windows"; "macos" -> "Mac"; "linux" -> "Linux"; "android" -> "Android"; else -> "" }
-    fun detail(d: LinkedDevice, now: Long): String {
-        val parts = mutableListOf<String>()
-        platform(d.platform).takeIf { it.isNotEmpty() }?.let(parts::add)
-        parts += when {
-            d.current -> "Active now"
-            d.lastSeen == 0L -> "Not seen since this list started"
-            else -> ago(d.lastSeen, now).let { if (it == "just now") "Active now" else "Last active $it" }
-        }
-        if (d.computers.isNotEmpty()) parts += "Paired with ${d.computers.joinToString(", ")}"
-        return parts.joinToString(" · ")
+    /** When it was last active, as on the desktop. Its system shows beside its name. */
+    fun detail(d: LinkedDevice, now: Long): String = when {
+        d.current -> "Active now"
+        d.lastSeen == 0L -> "Not seen yet"
+        else -> ago(d.lastSeen, now).let { if (it == "just now") "Active now" else "Active $it" }
     }
     fun line(e: DeviceEvent): String {
         val who = label(e.device)
@@ -246,8 +239,6 @@ fun ColumnScope.LinkedDevicesGroup(acts: SecurityActions) {
     fun load() { busy = true; error = ""; acts.devices { r -> busy = false; r.onSuccess { list = it; removing = null }.onFailure { error = it.message.orEmpty() } } }
     LaunchedEffect(Unit) { load() }
     val now = System.currentTimeMillis() / 1000
-    Text("Apps signed in to your account. Removing one signs it out, and your computers forget it.", color = c.textDim,
-        style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp, end = 8.dp, bottom = 6.dp))
     val l = list
     if (l == null) {
         if (error.isEmpty()) Text("Checking…", color = c.textDim, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 6.dp))
@@ -258,6 +249,8 @@ fun ColumnScope.LinkedDevicesGroup(acts: SecurityActions) {
             Column(Modifier.weight(1f).padding(end = 8.dp)) {
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                     Text(name, color = c.text, style = MaterialTheme.typography.bodyMedium)
+                    LinkedText.platform(d.platform).takeIf { it.isNotEmpty() }?.let {
+                        Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 8.dp)) }
                     if (d.current) Text("This device", color = c.ok, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 8.dp))
                 }
                 Text(LinkedText.detail(d, now), color = c.textDim, style = MaterialTheme.typography.bodySmall)
@@ -265,7 +258,7 @@ fun ColumnScope.LinkedDevicesGroup(acts: SecurityActions) {
             if (!d.current) GhostButton("Remove", { removing = d.id; error = "" }, compact = true, enabled = !busy && removing == null)
         }
         if (removing == d.id) {
-            Text("Remove $name? It signs out, and your computers forget it. Signing in on it again pairs it again.", color = c.textDim,
+            Text("Remove $name?", color = c.textDim,
                 style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(end = 8.dp, bottom = 6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 6.dp)) {
                 GhostButton("Remove", {

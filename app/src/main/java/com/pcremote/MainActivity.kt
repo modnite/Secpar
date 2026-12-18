@@ -337,6 +337,9 @@ class MainActivity : ComponentActivity() {
                             settings = { com.pcremote.settings.SettingsPage(settings,
                                 onThemeChanged = { themeTick++; if (settings.theme == com.pcremote.settings.ThemeChoice.LIGHT) recreate() },
                                 updates = { startActivity(Intent(this@MainActivity, com.pcremote.update.UpdatesActivity::class.java)) },
+                                updateReady = update.release != null,
+                                account = { com.pcremote.account.AccountGroup(shown, accountActions, alertsOn) {
+                                    com.pcremote.home.HomeNav.tab = com.pcremote.home.HomeTab.COMPUTERS } },
                                 // Keyed to the user, so a new sign-in asks the service afresh.
                                 security = if (!signedIn) null else ({ key(accountState.user?.id) { SecurityGroup(securityActions) } }),
                                 linked = if (!signedIn) null else ({ key(accountState.user?.id) { LinkedDevicesGroup(securityActions) } })) })

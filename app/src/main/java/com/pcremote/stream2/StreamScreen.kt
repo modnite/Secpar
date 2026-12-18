@@ -149,7 +149,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 appVsyncOffsetNs = (ctx as? Activity)?.window?.decorView?.display?.appVsyncOffsetNanos ?: 0L,
                 onFullColourTooSlow = { scope.launch {
                     if (dropFullColour.get()?.invoke() == true) android.widget.Toast.makeText(ctx,
-                        "Full colour is off for this stream: this device can't show it at full speed at this size.", android.widget.Toast.LENGTH_LONG).show()
+                        "Full colour off for this stream", android.widget.Toast.LENGTH_LONG).show()
                 } },
                 guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
                 pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true)
@@ -679,14 +679,14 @@ private fun fit(box: IntSize, w: Int, h: Int): Pic? {
 
 /**
  * The stream request, straight from Settings: the saved Resolution (default 1280 x 720; 0 x 0 is the
- * host's own size), Frame rate (default 60) and Bitrate limit (default 30 Mbps). The menu shows the
+ * host's own size), Frame rate (default 60) and Bitrate (default Automatic). The menu shows the
  * same size. Mobile data keeps its silent cap.
  */
 private fun request(ctx: Context, settings: SettingsModel): StreamRequest {
     val (rw, rh) = settings.resolution
     val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
     val cellular = cm?.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) == true
-    return StreamRequest(rw, rh, settings.frameRate, SettingsModel.requestKbps(settings.bitrateMbps, cellular), settings.playHostAudio, fullColour = settings.fullColour)
+    return StreamRequest(rw, rh, settings.frameRate, SettingsModel.requestKbps(settings.bitrateMbps, cellular, rw, rh, settings.frameRate), settings.playHostAudio, fullColour = settings.fullColour)
 }
 
 @Composable

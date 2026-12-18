@@ -2262,7 +2262,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                             // Revoke remotely first. Offline logout still forgets locally and reports the limit.
                             let revoked=if api.token.is_some(){api.call(Method::POST,"/auth/logout",None).await.is_ok()}else{true};
                             api.token=None;
-                            forget_known();me=None;known.clear();known_saved.clear();let note=match vault::forget(CREDENTIAL){Err(note)=>note,Ok(()) if !revoked=>"Signed out here. Could not revoke the remote session while offline.".into(),_=>String::new()};
+                            forget_known();me=None;known.clear();known_saved.clear();let note=match vault::forget(CREDENTIAL){Err(note)=>note,Ok(()) if !revoked=>"Signed out here only".into(),_=>String::new()};
                             let _=events.send(Event::SignedOut(note)).await;Ok(String::new())
                         }
                         Command::RememberOwned{owner,id,computer}=>{
