@@ -2017,7 +2017,8 @@ impl App {
                             // View logs fills the General page with its own scrolling text.
                             if sections[section].1 == "General" && this.logs.viewing() { this.logs.viewer_ui(ui); return; }
                             design::to_window_edge(ui, |ui| design::scroll(ui, settings_scroll.clone(), |ui| {
-                                ui.set_width(ui.available_width());
+                                // On a wide window the rows stop at a readable width, so a label stays near its control.
+                                ui.set_width(ui.available_width().min(820.));
                                 match sections[section].1 {
                                     "Client" => { design::section_title(ui, "Client", ""); if this.client.ui(ui) { this.options=this.client.options(); this.client.save(); } }
                                     "Host" => { design::section_title(ui, "Host", ""); this.hosting.inline_ui(ui, ctx, &mut this.account) }
