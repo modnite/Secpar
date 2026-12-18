@@ -732,8 +732,8 @@ private fun GlyphTile(@androidx.annotation.DrawableRes icon: Int, label: String,
     BoxWithConstraints(modifier) {
     // A 320 dp phone leaves each of five chips under 60 dp: the name gets a smaller size there.
     val small = maxWidth < 64.dp
-    // There a full pill is nearly a circle and the name meets its edge, so the chip squares off a little.
-    val shape = if (small) RoundedCornerShape(14.dp) else MidnightShapes.control
+    // A full pill is nearly a circle at these sizes and the name meets its edge, so chips are squared off a little everywhere.
+    val shape = RoundedCornerShape(14.dp)
     Column(Modifier.fillMaxWidth().height(54.dp).clip(shape).background(if (primary) c.accent else c.surfaceHigh)
         .then(if (primary) Modifier else Modifier.border(1.dp, c.controlBorder, shape))
         .hoverSurface(shape)
