@@ -46,7 +46,7 @@ class GuestRelayTest {
         assertEquals("The computer is busy. Try again later.", GuestMessages.forCode("busy"))
         assertEquals("The computer is locked.", GuestMessages.forCode("locked"))
         assertEquals("The owner does not allow that.", GuestMessages.forCode("forbidden"))
-        assertEquals("The computer did not accept the request. Ask again.", GuestMessages.forCode("guest_refused"))
+        assertEquals("Request declined", GuestMessages.forCode("guest_refused"))
         assertEquals("The owner ended the session.", GuestMessages.forCode("guest_ended"))
         assertEquals("The owner ended the session: Back in a minute", GuestMessages.forCode("guest_ended", "Back in a minute"))
         assertEquals("The owner ended the session.", GuestMessages.forCode("guest_ended", "x".repeat(200)))
@@ -102,7 +102,7 @@ class GuestConnectorTest {
 
     @Test fun `a host error becomes a plain message and nothing is registered`() = runTest {
         for ((code, text) in listOf("busy" to "The computer is busy. Try again later.", "locked" to "The computer is locked.",
-            "guest_refused" to "The computer did not accept the request. Ask again.")) {
+            "guest_refused" to "Request declined")) {
             val relay = FakeRelay { listOf(Msg.Error(code)) }
             try {
                 GuestConnector.open(backgroundScope, grant, "Studio PC", "bob_1", setOf("view"), "r2") { relay }

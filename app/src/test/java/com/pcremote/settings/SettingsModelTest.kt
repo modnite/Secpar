@@ -85,23 +85,26 @@ class SettingsModelTest {
         assertEquals(listOf(60, 90, 120), SettingsModel.FRAME_RATES)
     }
 
-    @Test fun `bitrate limit defaults to 30 Mbps and keeps only offered values`() {
+    @Test fun `bitrate defaults to Automatic and keeps only offered values`() {
         val kv = MemKv()
-        assertEquals(30, SettingsModel(kv).bitrateMbps)
+        assertEquals(0, SettingsModel(kv).bitrateMbps)
         SettingsModel(kv).bitrateMbps = 80; assertEquals(80, SettingsModel(kv).bitrateMbps)
         SettingsModel(kv).bitrateMbps = 7; assertEquals(80, SettingsModel(kv).bitrateMbps)
-        assertEquals(listOf(5, 10, 20, 30, 50, 80), SettingsModel.BITRATES_MBPS)
+        assertEquals(listOf(0, 5, 10, 20, 30, 50, 80), SettingsModel.BITRATES_MBPS)
     }
 
     @Test fun `mobile data caps the requested bitrate at 8 Mbps`() {
         assertEquals(30_000, SettingsModel.requestKbps(30, cellular = false))
         assertEquals(8_000, SettingsModel.requestKbps(30, cellular = true))
         assertEquals(5_000, SettingsModel.requestKbps(5, cellular = true))
+        // Automatic matches the desktop: 20 Mb/s for 1080p at 60, held to the cap on mobile data.
+        assertEquals(20_000, SettingsModel.requestKbps(0, cellular = false, w = 1920, h = 1080, fps = 60))
+        assertEquals(8_000, SettingsModel.requestKbps(0, cellular = true, w = 1920, h = 1080, fps = 60))
     }
 
     @Test fun `dropdown labels match the desktop lists`() {
-        assertEquals(listOf("Host native", "3840 × 2160", "2560 × 1440", "1920 × 1080", "1280 × 720", "854 × 480"), SettingsOptions.resolutionLabels)
+        assertEquals(listOf("Native", "4K", "1440p", "1080p", "720p", "480p"), SettingsOptions.resolutionLabels)
         assertEquals(listOf("60 fps", "90 fps", "120 fps"), SettingsOptions.frameRateLabels)
-        assertEquals(listOf("5 Mbps", "10 Mbps", "20 Mbps", "30 Mbps", "50 Mbps", "80 Mbps"), SettingsOptions.bitrateLabels)
+        assertEquals(listOf("Automatic", "5 Mb/s", "10 Mb/s", "20 Mb/s", "30 Mb/s", "50 Mb/s", "80 Mb/s"), SettingsOptions.bitrateLabels)
     }
 }

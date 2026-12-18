@@ -1,5 +1,10 @@
 # Secpar working agreement
 
+Pairing happens only through the account and friend system. Code, QR and
+pasted-link pairing were removed on 2026-12-18 on every platform and must never
+return: not in the apps, the host, tests, examples, mocks or docs. The QR code
+for setting up an authenticator app (two-step sign-in) is unrelated and stays.
+
 Read `docs/delivery-status.md` when continuing this project. Update it after a
 verified milestone so unfinished work survives chat/context changes.
 Read `docs/user-requirements.md` for the cumulative user preferences and latest
@@ -25,8 +30,8 @@ original project's installations and identities separate.
 Use the approved mint/orange triangle and Secpar wordmark. Desktop app icons must
 use the triangle on transparency; Android icons use BLACK with safe padding
 (latest user correction on 2026-11-06 overrides the earlier white background).
-Keep the approved geometry and colours when resizing. Never include QR
-pairing credentials, account tokens, private keys or personal data in screenshots.
+Keep the approved geometry and colours when resizing. Never include pairing
+links, account tokens, private keys or personal data in screenshots.
 
 Flat and clean must still look deliberately designed: align control heights,
 baselines, shared column edges and section spacing. Use restrained surface contrast,

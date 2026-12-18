@@ -68,11 +68,9 @@ class AccountHostInstrumentedTest {
             withContext(Dispatchers.Main) { controller.connect(signedIn.computers.single()) { opened.complete(it) } }
             val route = withTimeout(15_000) { opened.await() }
             val overlay = OwnedPcAccess(vault) { controller.state.value.user?.id }
-            val combined = PcStore(kv, KeystoreBox, overlay)
-            combined.upsert(PairedPc("pc", "Old manual pairing", emptyList(), 47999, fp, "revoked-manual-fixture", emptyList()))
+            val combined = PcStore(kv, overlay)
             val pc = combined.find(route)
-            assertTrue("Account Connect must resolve account credentials beside a manual pairing", pc?.accountOwner == owner)
-            assertTrue("No account credential may overwrite the manual pairing", combined.find("pc")?.token == "revoked-manual-fixture")
+            assertTrue("Account Connect must resolve account credentials", pc?.accountOwner == owner)
             val conn = AgentConnection.forPc(pc!!, scope)
             connection = conn
             withContext(Dispatchers.Main) { conn.hello(pc.token, "Android owner bridge") }

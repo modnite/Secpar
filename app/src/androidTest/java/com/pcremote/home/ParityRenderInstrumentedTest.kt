@@ -20,9 +20,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.pcremote.MainActivity
 import com.pcremote.account.*
 import com.pcremote.nav.Mode
-import com.pcremote.onboarding.ManualPairDialog
-import com.pcremote.onboarding.PairingOverlay
-import com.pcremote.onboarding.PairingState
 import com.pcremote.settings.SettingsModel
 import com.pcremote.settings.SettingsPage
 import com.pcremote.stream2.Failure
@@ -34,7 +31,7 @@ import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-/** Synthetic render review for Home tabs, pairing, failure. No accounts, network or paired-device data. */
+/** Synthetic render review for Home tabs and failure. No accounts, network or paired-device data. */
 class ParityRenderInstrumentedTest {
     private val owner = "11111111-1111-4111-8111-111111111111"
     private val fr = "22222222-2222-4222-8222-"
@@ -66,7 +63,7 @@ class ParityRenderInstrumentedTest {
         Friend(fr + "000000000013", "tess", "pending", owner)),
         blocked = listOf(AccountUser(fr + "000000000021", "noisy-neighbour")), note = AccountText.REQUEST_SENT)
 
-    private val noop = HomeActions({ _, _ -> }, {}, {}, {}, { _, _ -> }, {})
+    private val noop = HomeActions({ _, _ -> }, {}, {}, { _, _ -> }, {})
     private fun home(tab: HomeTab, cards: List<PcCardUi>, acct: AccountUi, update: Boolean = false): @Composable () -> Unit = {
         val acts = AccountActions()
         val ctx = androidx.compose.ui.platform.LocalContext.current
@@ -83,10 +80,6 @@ class ParityRenderInstrumentedTest {
             "friends-signedout" to home(HomeTab.FRIENDS, cards, AccountUi(ready = true)),
             "friends" to home(HomeTab.FRIENDS, cards, friends),
             "settings-top" to home(HomeTab.SETTINGS, cards, AccountUi(ready = true)),
-            "pair-dialog" to { Box(Modifier.background(Color(0xFF11151C))) { ManualPairDialog({}, {}) } },
-            "pair-error" to { Box(Modifier.background(Color(0xFF11151C))) {
-                PairingOverlay(PairingState.Error(com.pcremote.R.string.pcr_pair_failed), {}, {}) } },
-            "pairing" to { Box(Modifier.background(Color(0xFF11151C))) { PairingOverlay(PairingState.Pairing("Studio computer"), {}, {}) } },
             "failure" to { Box(Modifier.background(Color(0xFF000000))) { Failure(StreamUi.Failed("capture_failed", ""), {}, {}) } },
         )
         val instrumentation = InstrumentationRegistry.getInstrumentation()

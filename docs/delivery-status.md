@@ -1,5 +1,9 @@
 # Secpar delivery record
 
+> Manual pairing (host QR codes, pairing codes and pasted links) was removed on 2026-12-18.
+> Devices pair only through the account and friend system. Older entries below that mention
+> QR or manual pairing are history, not current behaviour.
+
 > Secpar 4 is a rebuild, not a 3.x patch. Its current state, decisions and checked
 > work are in [the Secpar 4 plan](secpar-4-plan.md). This file remains the 3.x
 > release record. The 3.x engine is no longer developed for the product.

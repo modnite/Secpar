@@ -394,7 +394,7 @@ class AgentConnection(
         }
     }
 
-    /** First-time pairing with the QR one-time token; returns the long-lived device token. */
+    /** First-time pairing with the account's one-time token; returns the long-lived device token. */
     suspend fun pair(otp: String, device: String, pin: String): Result<String> {
         closed = false
         this.device = device

@@ -29,19 +29,13 @@ import com.pcremote.ui.components.*
 import com.pcremote.ui.theme.LocalMidnight
 
 
-/** Friends use the same account and permissions; this page only arranges their controls. */
-@OptIn(ExperimentalMaterial3Api::class)
+/** Friends: people only. Their computers are on Computers; a friend's count opens them there. */
 @Composable
 fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Modifier, alertsOn: Boolean = false) {
     val c = LocalMidnight.current
-    val ctx = LocalContext.current
     var query by remember { mutableStateOf("") }
-    var findOpen by remember { mutableStateOf(false) }
-    var preferencesOpen by remember { mutableStateOf(false) }
-    val permission = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted -> acts.setAlerts(granted) }
-    LaunchedEffect(query, findOpen, state.user?.id) {
-        if (findOpen && state.user != null) { kotlinx.coroutines.delay(300); acts.search(query) }
+    LaunchedEffect(query, state.user?.id) {
+        if (query.isNotBlank() && state.user != null) { kotlinx.coroutines.delay(300); acts.search(query) }
     }
     val user = state.user
     // In a wide window the page keeps a readable width in the middle; the wheel scrolls it anywhere.
@@ -50,78 +44,106 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
     Column(Modifier.widthIn(max = if (wide) 680.dp else androidx.compose.ui.unit.Dp.Infinity).fillMaxWidth()
         .padding(horizontal = 20.dp, vertical = if (wide) 16.dp else 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (user == null) {
-            Text("Sign in on Computers.", color = c.textDim, style = MaterialTheme.typography.bodyMedium)
-            return@Column
-        }
+        if (user == null) return@Column
         val accepted = state.friends.filter { it.accepted }
-        val joinable = state.friendComputers.size
-        Text("Friends", color = c.text, style = com.pcremote.ui.theme.displayStyle(28))
-        Text("${accepted.size} ${if (accepted.size == 1) "friend" else "friends"} · $joinable ${if (joinable == 1) "computer" else "computers"} you can join",
-            color = c.textDim, style = MaterialTheme.typography.bodyMedium)
-        Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            PrimaryButton(if (findOpen) "Close search" else FriendsModel.FIND_PEOPLE, { findOpen = !findOpen },
-                // A wide window keeps the button its own size rather than a bar across the page.
-                modifier = if (wide) Modifier else Modifier.weight(1f), compact = true, icon = if (findOpen) null else R.drawable.lucide_user_plus)
-            GhostButton("Settings", { preferencesOpen = true }, compact = true, icon = R.drawable.lucide_settings)
+        fun computersOf(f: Friend) = state.friendComputers.filter { it.owner == f.id || it.ownerHandle == f.handle }
+        val online = accepted.count { computersOf(it).isNotEmpty() }
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text("Friends", color = c.text, style = com.pcremote.ui.theme.displayStyle(28))
+            Spacer(Modifier.width(10.dp))
+            Text("$online online · ${state.friendComputers.size} ${if (state.friendComputers.size == 1) "computer" else "computers"}",
+                color = c.textDim, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 5.dp))
         }
-        if (findOpen) FriendSection {
-            FlatField(query, { query = it }, FriendsModel.SEARCH_HINT, Modifier.fillMaxWidth())
-            if (state.people.isEmpty()) Text(FriendsModel.NO_ONE, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
-            state.people.forEach { person ->
-                Row(Modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("@${person.handle}", color = c.text, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    val label = FriendsModel.personLabel(person)
-                    if (label == null) PrimaryButton(FriendsModel.ADD, { acts.friend(FriendAction.INVITE, person.handle) }, compact = true, enabled = !state.working)
-                    else Text(label, color = c.textDim, style = MaterialTheme.typography.bodySmall)
+        FriendSection {
+            FlatField(query, { query = it }, FriendsModel.ADD_FRIEND, Modifier.fillMaxWidth())
+            if (query.isNotBlank()) {
+                if (state.people.isEmpty()) Text(FriendsModel.NO_ONE, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
+                state.people.forEach { person ->
+                    Row(Modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("@${person.handle}", color = c.text, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        val label = FriendsModel.personLabel(person)
+                        if (label == null) GhostButton(FriendsModel.ADD, { acts.friend(FriendAction.INVITE, person.handle) }, compact = true, enabled = !state.working)
+                        else Text(label, color = c.textDim, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
         }
+        // Requests in one place: people asking to be friends and friends asking to use a computer.
         val waiting = FriendsModel.waiting(state.requests, user.id)
-        if (waiting.isNotEmpty()) FriendSection {
-            Text("Connection requests", color = c.text, style = com.pcremote.ui.theme.displayStyle(15))
+        val incoming = state.friends.filter { FriendsModel.label(it, user.id) == FriendLabel.ACCEPT }
+        val sent = state.friends.filter { !it.accepted && FriendsModel.label(it, user.id) == FriendLabel.REQUEST_SENT }
+        if (waiting.isNotEmpty() || incoming.isNotEmpty()) FriendSection {
+            Text("Requests", color = c.text, style = com.pcremote.ui.theme.displayStyle(15))
+            incoming.forEach { friend ->
+                RequestRow(friend.handle, "Friend request", state.working,
+                    { acts.friend(FriendAction.REMOVE, friend.id) }, { acts.friend(FriendAction.ACCEPT, friend.id) })
+            }
             waiting.forEach { request ->
-                Text(FriendsModel.requestText(request), color = c.text, style = MaterialTheme.typography.bodyMedium)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GhostButton(FriendsModel.DENY, { acts.answer(Answer.DENY_CONNECTION, request.id) }, modifier = Modifier.weight(1f), compact = true, enabled = !state.working)
-                    PrimaryButton(FriendsModel.ALLOW, { acts.answer(Answer.ALLOW_CONNECTION, request.id) }, modifier = Modifier.weight(1f), compact = true, enabled = !state.working)
-                }
+                RequestRow(request.guestHandle, "Wants to use ${request.computerName ?: "your computer"}", state.working,
+                    { acts.answer(Answer.DENY_CONNECTION, request.id) }, { acts.answer(Answer.ALLOW_CONNECTION, request.id) })
             }
         }
-        val requests = state.friends.filterNot { it.accepted }
-        if (requests.isNotEmpty()) FriendSection {
-            Text("Friend requests", color = c.text, style = com.pcremote.ui.theme.displayStyle(15))
-            requests.forEach { FriendRow(it, user.id, state.working, acts) }
-        }
-        if (accepted.isEmpty()) Text(FriendsModel.EMPTY, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
+        if (accepted.isEmpty() && sent.isEmpty()) Text(FriendsModel.EMPTY, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
         accepted.forEach { friend ->
-            FriendSection {
-                FriendRow(friend, user.id, state.working, acts, state.friendComputers.filter { it.owner == friend.id || it.ownerHandle == friend.handle }.size)
-                FriendComputersList(state, acts, state.friendComputers.filter { it.owner == friend.id || it.ownerHandle == friend.handle })
-            }
+            FriendSection { FriendRow(friend, user.id, state.working, acts, computersOf(friend)) }
         }
-        // Computers whose owner is not in the list yet (an older service) still show.
-        val loose = state.friendComputers.filter { fc -> accepted.none { it.id == fc.owner || it.handle == fc.ownerHandle } }
-        if (loose.isNotEmpty()) FriendSection { FriendComputersList(state, acts, loose, heading = true) }
+        sent.forEach { friend -> FriendSection { FriendRow(friend, user.id, state.working, acts) } }
         if (state.blocked.isNotEmpty()) FriendSection { BlockedList(state.blocked, state.working, acts) }
         state.note?.let { Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall) }
     }
     }
-    if (preferencesOpen && user != null) ModalBottomSheet(onDismissRequest = { preferencesOpen = false },
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = c.surface) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Friend settings", color = c.text, style = MaterialTheme.typography.titleMedium)
-            FlatCheckbox(user.visible, FriendsModel.SHOW_ME, { acts.setVisible(it) })
-            FlatCheckbox(alertsOn, FriendsModel.NOTIFY, { on ->
-                if (!on) acts.setAlerts(false)
-                else if (android.os.Build.VERSION.SDK_INT >= 33 &&
-                    androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.POST_NOTIFICATIONS) !=
-                    android.content.pm.PackageManager.PERMISSION_GRANTED) permission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-                else acts.setAlerts(true)
-            })
-            GhostButton("Done", { preferencesOpen = false }, modifier = Modifier.fillMaxWidth())
+}
+
+/** One request: avatar, who, what, then Decline and Accept. */
+@Composable
+private fun RequestRow(handle: String, what: String, working: Boolean, decline: () -> Unit, accept: () -> Unit) {
+    val c = LocalMidnight.current
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Avatar(handle, 32)
+        Column(Modifier.weight(1f)) {
+            Text(handle, color = c.text, style = com.pcremote.ui.theme.displayStyle(15), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(what, color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
+        GhostButton(FriendsModel.DENY, decline, compact = true, enabled = !working)
+        PrimaryButton(FriendsModel.ALLOW, accept, compact = true, enabled = !working)
+    }
+}
+
+/**
+ * General's Account group: who is signed in, Sign out, Show me in search and request notifications.
+ * Signed out, a row that leads to the sign-in form on Computers.
+ */
+@Composable
+fun AccountGroup(state: AccountUi, acts: AccountActions, alertsOn: Boolean, signIn: () -> Unit) {
+    val c = LocalMidnight.current
+    val ctx = LocalContext.current
+    val permission = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted -> acts.setAlerts(granted) }
+    val user = state.user
+    Column(Modifier.fillMaxWidth().clip(com.pcremote.ui.theme.MidnightShapes.card).background(c.surface)
+        .padding(start = 14.dp, end = 8.dp, top = 12.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (user == null) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Not signed in", color = c.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                GhostButton("Sign in", signIn, compact = true)
+            }
+            return@Column
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Avatar(user.handle, 40)
+            Text("@${user.handle}", color = c.text, style = com.pcremote.ui.theme.displayStyle(18), maxLines = 1,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            GhostButton("Sign out", { if (!state.busy) acts.signOut() }, compact = true, enabled = !state.busy)
+        }
+        FlatCheckbox(user.visible, FriendsModel.SHOW_ME, { acts.setVisible(it) })
+        FlatCheckbox(alertsOn, FriendsModel.NOTIFY, { on ->
+            if (!on) acts.setAlerts(false)
+            else if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED) permission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            else acts.setAlerts(true)
+        })
     }
 }
 
@@ -143,52 +165,6 @@ private fun FriendGlyph(@androidx.annotation.DrawableRes icon: Int, label: Strin
     }
 }
 
-/** A friend's online computers as mint chips. Tapping one opens the permission choices to ask with. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun FriendComputersList(state: AccountUi, acts: AccountActions, computers: List<FriendComputer>, heading: Boolean = false) {
-    if (computers.isEmpty()) return
-    val c = LocalMidnight.current
-    var picking by remember { mutableStateOf<String?>(null) }
-    var choices by remember { mutableStateOf(GuestChoices()) }
-    if (heading) Text(FriendsConnect.HEADING, color = c.text, style = com.pcremote.ui.theme.displayStyle(15))
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        computers.forEach { computer ->
-            val chosen = picking == computer.id || state.guest?.computerId == computer.id
-            Row(Modifier.heightIn(min = 40.dp).clip(RoundedCornerShape(20.dp))
-                .background(if (chosen) c.accent.copy(alpha = 0.16f) else c.surfaceHigh)
-                .clickable(enabled = state.guest == null) { choices = GuestChoices(); picking = if (picking == computer.id) null else computer.id }
-                .padding(start = 14.dp, end = 6.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(if (heading) "${computer.name} · @${computer.ownerHandle}" else computer.name, color = c.text,
-                    style = com.pcremote.ui.theme.displayStyle(14), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Box(Modifier.size(28.dp).clip(RoundedCornerShape(14.dp)).background(c.accent), contentAlignment = Alignment.Center) {
-                    Icon(painterResource(R.drawable.lucide_play), FriendsConnect.CONNECT, tint = c.onAccent, modifier = Modifier.size(14.dp))
-                }
-            }
-        }
-    }
-    computers.forEach { computer ->
-        val progress = state.guest?.takeIf { it.computerId == computer.id }
-        if (progress != null) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(FriendsConnect.phaseText(progress), color = c.textDim, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-            GhostButton(FriendsConnect.CANCEL, acts.cancelFriendConnect, compact = true)
-        }
-        else if (picking == computer.id) {
-            FlatCheckbox(choices.view, FriendsConnect.VIEW, { choices = choices.copy(view = it) })
-            FlatCheckbox(choices.audio, FriendsConnect.AUDIO, { choices = choices.copy(audio = it) })
-            FlatCheckbox(choices.input, FriendsConnect.INPUT, { choices = choices.copy(input = it) })
-            FlatCheckbox(choices.controller, FriendsConnect.CONTROLLER, { choices = choices.copy(controller = it) })
-            FlatCheckbox(choices.clipboard, FriendsConnect.CLIPBOARD, { choices = choices.copy(clipboard = it) })
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PrimaryButton(FriendsConnect.ASK, { picking = null; acts.connectFriend(computer, choices.permissions(), com.pcremote.nav.Mode.SCREEN) },
-                    enabled = choices.permissions().isNotEmpty(), icon = R.drawable.lucide_play)
-                GhostButton(FriendsConnect.CANCEL, { picking = null })
-            }
-        }
-    }
-}
-
 /** A round initial on the person's own colour, as on the desktop: a solid tint picked from the name, a dark letter. */
 @Composable
 private fun Avatar(handle: String, size: Int = 40) {
@@ -199,7 +175,7 @@ private fun Avatar(handle: String, size: Int = 40) {
 }
 
 @Composable
-private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: AccountActions, online: Int = 0) {
+private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: AccountActions, computers: List<FriendComputer> = emptyList()) {
     val c = LocalMidnight.current
     val label = FriendsModel.label(friend, ownId)
     var settingsOpen by remember(friend.id) { mutableStateOf(false) }
@@ -209,12 +185,15 @@ private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: Acc
             Avatar(friend.handle)
             Column(Modifier.weight(1f)) {
                 Text(friend.handle, color = c.text, style = com.pcremote.ui.theme.displayStyle(17), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (friend.accepted) Text(when (online) { 0 -> "No computers online"; 1 -> "1 computer online"; else -> "$online computers online" },
-                    color = if (online > 0) c.accent else c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                if (friend.accepted) {
+                    val n = computers.size
+                    if (n == 0) Text("Offline", color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                    else Text(if (n == 1) "1 computer ›" else "$n computers ›", color = c.accent, style = MaterialTheme.typography.bodySmall, maxLines = 1,
+                        modifier = Modifier.clickable(role = androidx.compose.ui.semantics.Role.Button) { com.pcremote.home.HomeNav.show(computers.first().id) })
+                }
             }
             when (label) {
-                FriendLabel.ACCEPT -> PrimaryButton(FriendsModel.ACCEPT, { acts.friend(FriendAction.ACCEPT, friend.id) }, compact = true, enabled = !working)
-                FriendLabel.FRIEND -> {}
+                FriendLabel.ACCEPT, FriendLabel.FRIEND -> {}
                 else -> Text(FriendsModel.labelText(label), color = c.textDim, style = MaterialTheme.typography.bodySmall)
             }
             if (friend.accepted) Box(Modifier.size(40.dp).clip(RoundedCornerShape(20.dp)).background(if (settingsOpen) c.surfaceHigh else Color.Transparent)
@@ -235,7 +214,7 @@ private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: Acc
         // What this friend may do on your computers, behind the gear as on the desktop.
         if (friend.accepted && settingsOpen) Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(c.bg).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("What they can do on your computers", color = c.textDim, style = MaterialTheme.typography.bodySmall)
+            Text("What they can do", color = c.textDim, style = MaterialTheme.typography.bodySmall)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 FlatDropdown("", if (friend.connect == "always") "Any time" else "Ask first", listOf("Any time", "Ask first"), { i ->
                     val value = if (i == 0) "always" else "ask"

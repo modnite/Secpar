@@ -31,7 +31,6 @@ struct State {
 }
 enum Command {
     Refresh,
-    Pair,
     Patch(Value),
     /// Remove a paired device: its id and name.
     Revoke(String, String),
@@ -48,7 +47,6 @@ enum Event {
     Refresh(Result<(State, Value), String>),
     State(Result<(State, Value), String>),
     Friends(Result<Vec<FriendRow>, String>),
-    Pair(Result<String, String>),
     Error(String),
     /// A device was removed; a note when the account could not sign it out too.
     Removed(Option<String>),
@@ -65,16 +63,11 @@ pub struct Panel {
     error: String,
     busy: bool,
     refreshing: bool,
-    pairing: bool,
     settings_open: bool,
     account_open: bool,
-    link: String,
-    expires: Instant,
-    qr: Option<qrcode::QrCode>,
     revoke: Option<Device>,
     /// After a Remove the account could not complete: what that means, until dismissed.
     removed_note: Option<String>,
-    paired_open: bool,
     last_refresh: Instant,
     sample: bool,
     /// Linux: Wake on LAN is set up here. Checked once when the settings show, and after setup.
@@ -96,18 +89,6 @@ impl Panel {
                     while let Some(command) = commands.recv().await {
                         let event = match command {
                             Command::Refresh => Event::Refresh(snapshot().await),
-                            Command::Pair => Event::Pair(
-                                local_host::call("new_qr", Value::Null).await.and_then(|v| {
-                                    let link = v["link"]
-                                        .as_str()
-                                        .filter(|s| s.starts_with("secpar://pair?"))
-                                        .ok_or("Host returned an invalid pairing link")?;
-                                    if link.len() > 8192 {
-                                        return Err("Host pairing link is too large".into());
-                                    }
-                                    Ok(link.into())
-                                }),
-                            ),
                             Command::Patch(patch) => {
                                 // Read fresh settings, preserving unrelated/unknown fields.
                                 match patch_config(patch).await {
@@ -191,17 +172,11 @@ impl Panel {
             error: String::new(),
             busy: false,
             refreshing: false,
-            pairing: sample
-                && std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("pair")),
             settings_open: sample
                 && std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("settings")),
             account_open: false,
-            link: String::new(),
-            expires: Instant::now(),
-            qr: None,
             revoke: None,
             removed_note: None,
-            paired_open: sample && std::env::var_os("SECPAR_REVIEW_PAIRED_OPEN").is_some(),
             last_refresh: Instant::now() - Duration::from_secs(10),
             sample,
             wake_ready: None,
@@ -224,21 +199,7 @@ impl Panel {
                 }
                 Event::Friends(Ok(rows)) => self.friend_rows = rows,
                 Event::Friends(Err(e)) => self.error = e,
-                Event::Pair(Ok(link)) => {
-                    match qrcode::QrCode::with_error_correction_level(
-                        link.as_bytes(),
-                        qrcode::EcLevel::M,
-                    ) {
-                        Ok(qr) => {
-                            self.qr = Some(qr);
-                            self.link = link;
-                            self.expires = Instant::now() + Duration::from_secs(110);
-                            self.error.clear();
-                        }
-                        Err(_) => self.error = "Could not render the pairing code".into(),
-                    }
-                }
-                Event::Pair(Err(e)) | Event::Error(e) => self.error = e,
+                Event::Error(e) => self.error = e,
                 Event::Removed(note) => self.removed_note = note,
                 Event::Wake(ready) => self.wake_ready = Some(ready),
             }
@@ -291,7 +252,7 @@ impl Panel {
     /// Under the row being removed: what Remove does.
     fn remove_hint(&self, ui: &mut egui::Ui, device: &Device) {
         if self.revoke.as_ref().is_some_and(|d| d.id == device.id) {
-            ui.label(egui::RichText::new(format!("Remove {}? If it's one of your own devices, it's signed out of your account too, so it can't pair again.", device.name)).size(12.).color(design::MUTED));
+            ui.label(egui::RichText::new(format!("Remove {}?", device.name)).size(12.).color(design::MUTED));
         }
     }
     /// At the top of the list it was removed from: when the account could not sign it out too.
@@ -318,11 +279,6 @@ impl Panel {
     ) -> bool {
         let mut back=false;
         self.pump(ctx);
-        if account.user.is_some() {
-            self.pairing=false;
-            self.link.clear();
-            self.qr=None;
-        }
         ctx.request_repaint_after(Duration::from_secs(1));
         if inline {
             // Settings, This computer: what it is and whether it hosts, as rows.
@@ -344,13 +300,29 @@ impl Panel {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.;
                         ui.add(egui::Label::new(egui::RichText::new(&name).font(design::display(28.))).truncate());
-                        ui.label(egui::RichText::new(problem.unwrap_or("Ready for you and your friends")).size(12.).color(if problem.is_some() { design::WARN } else { design::MUTED }));
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(design::pill("Manage account", false).min_size(egui::vec2(0., design::CONTROL))).clicked() { self.account_open = true; }
+                        if let Some(problem) = problem { ui.label(egui::RichText::new(problem).size(12.).color(design::WARN)); }
                     });
                 });
             });
+            // Who is on this PC now, then every device that may connect: each list has one home, here.
+            if let Some(state) = self.state.clone() {
+                design::group(ui, "Connected now", |ui| {
+                    let owner = account.user.as_ref().map(|u| u.handle.clone());
+                    self.connected_list_ui(ui, owner.as_deref());
+                    let people = self.connected_rows(owner.as_deref()).len();
+                    let everyone: Vec<String> = state.devices.iter().filter(|d| d.connected).map(|d| d.id.clone())
+                        .chain(state.friends.iter().map(|f| f.id.clone())).collect();
+                    if people > 1 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled_ui(!self.busy, |ui| design::confirm_button(ui, egui::Id::new("host-disconnect-all"), "Disconnect all", "Disconnect all?")).inner {
+                                self.send(Command::DisconnectAll(everyone));
+                            }
+                        });
+                    }
+                });
+                let count = state.devices.len();
+                design::group(ui, &format!("Devices with access ({count})"), |ui| self.paired_list_ui(ui));
+            }
         } else {
         ui.horizontal(|ui| {
             back=design::back_button(ui);
@@ -385,34 +357,18 @@ impl Panel {
                         )
                         .strong(),
                     );
-                    if account.user.is_none() {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    self.state.is_some() && !self.busy,
-                                    design::primary("Pair a device"),
-                                )
-                                .clicked()
-                            {
-                                self.pairing = true;
-                                self.link.clear();
-                                self.qr = None;
-                                self.send(Command::Pair);
-                            }
-                        });
-                    }
                 });
                 if let Some(state) = &self.state {
                     ui.label(
                         egui::RichText::new(if state.locked {
                             "Locked"
                         } else {
-                            "Ready for paired devices"
+                            "Ready"
                         })
                         .color(design::MUTED),
                     );
                 } else if cfg!(windows) {
-                    ui.label("Hosting service unavailable. Reinstall Secpar.");
+                    ui.label("Hosting unavailable");
                 } else {
                     ui.label("Hosting on this platform is still in development.");
                 }
@@ -480,81 +436,6 @@ impl Panel {
                 }
             });
         }
-        if self.pairing {
-            egui::Modal::new(egui::Id::new("host-pairing")).show(ctx, |ui| {
-                // The heading and the modal's margins take about 150 points; at 640×400 the code still fits.
-                let size = (ctx.content_rect().height() - 150.).clamp(140., 320.);
-                ui.set_width((size + 196.).min(ctx.content_rect().width() - 48.));
-                ui.horizontal(|ui| {
-                    ui.heading("Pair a device");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            self.pairing = false;
-                            self.link.clear();
-                            self.qr = None;
-                        }
-                    });
-                });
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui(egui::vec2(size, size), |ui| {
-                        if let Some(qr) = &self.qr {
-                            paint_qr(ui, qr);
-                        } else {
-                            let (rect, _) = ui
-                                .allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-                            ui.painter().rect_filled(rect, 4., design::BG);
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                if self.sample {
-                                    "Pairing code hidden"
-                                } else {
-                                    "Creating code…"
-                                },
-                                egui::FontId::proportional(14.),
-                                design::MUTED,
-                            );
-                        }
-                    });
-                    ui.vertical(|ui| {
-                        ui.set_width(176.);
-                        if ui
-                            .add_enabled(
-                                !self.link.is_empty(),
-                                egui::Button::new(design::copy_label(ui, "pair-link", "Copy pairing link")),
-                            )
-                            .clicked()
-                        {
-                            design::copy(ctx, "pair-link", self.link.clone());
-                        }
-                        if ui
-                            .add_enabled(!self.busy, egui::Button::new("New code"))
-                            .clicked()
-                        {
-                            self.send(Command::Pair);
-                        }
-                        if !self.link.is_empty() {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Refreshes in {}s",
-                                    self.expires
-                                        .saturating_duration_since(Instant::now())
-                                        .as_secs()
-                                ))
-                                .size(12.)
-                                .color(design::MUTED),
-                            );
-                        }
-                    });
-                });
-                if !self.error.is_empty() {
-                    ui.label(&self.error);
-                }
-            });
-            if !self.link.is_empty() && Instant::now() >= self.expires && !self.busy {
-                self.send(Command::Pair);
-            }
-        }
         back
     }
     /// Linux hosting settings: the encoder, what paired devices may do, and whether a gamepad can
@@ -568,41 +449,40 @@ impl Panel {
             design::group(ui, "Picture", |ui| {
                 self.quality_ui(ui, &config);
                 self.encoder_ui(ui, &config);
-                self.setting_toggle(ui, &config, "pointer_in_picture", "Show host cursor", "");
-                ui.label(egui::RichText::new("Changes apply to the next connection.").size(12.).color(design::MUTED));
+                egui::CollapsingHeader::new(egui::RichText::new("Advanced").size(13.).color(design::MUTED)).id_salt("host-picture-advanced").show(ui, |ui| {
+                    self.setting_toggle(ui, &config, "pointer_in_picture", "Draw cursor into the video", "");
+                });
             });
-            design::group(ui, "Who can use it", |ui| {
-                self.setting_toggle(ui, &config, "allow_files", "Receive and browse files", "Allow paired devices to send files to this computer and to browse it.");
+            design::group(ui, "What devices can do", |ui| {
+                self.setting_toggle(ui, &config, "allow_files", "Receive and browse files", "");
                 if config["allow_files"].as_bool() == Some(true) && config.get("allow_file_edits").is_some() {
-                    self.setting_toggle(ui, &config, "allow_file_edits", "Change files", "Your own devices can make folders, rename, move and delete files here. Friends never can.");
+                    self.setting_toggle(ui, &config, "allow_file_edits", "Change files", "");
                 }
-                self.setting_toggle(ui, &config, "allow_clip", "Share clipboard", "Allow clipboard exchange with paired devices.");
-                self.setting_toggle(ui, &config, "previews", "Show desktop preview thumbnail", "Your other devices and your friends see a small still of this screen. Off keeps it private.");
-                self.setting_toggle(ui, &config, "allow_mic", "Microphones from devices", "Connected devices can send their microphone here. Apps see it as Secpar Microphone. Friends also need your permission.");
+                self.setting_toggle(ui, &config, "allow_clip", "Share clipboard", "");
+                self.setting_toggle(ui, &config, "allow_mic", "Microphones from devices", "");
                 if config["allow_mic"].as_bool() == Some(true) && self.settings["mic"]["ok"].as_bool() == Some(false) {
                     ui.label(egui::RichText::new(self.settings["mic"]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
                 }
                 if config.get("allow_cam").is_some() {
-                    self.setting_toggle(ui, &config, "allow_cam", "Cameras from devices", "Your own devices can send their camera here. Apps see it as Secpar Camera.");
+                    self.setting_toggle(ui, &config, "allow_cam", "Cameras from devices", "");
                     if config["allow_cam"].as_bool() == Some(true) && self.settings["cam"]["ok"].as_bool() == Some(false) {
                         ui.label(egui::RichText::new(self.settings["cam"]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
                     }
                 }
-
+                self.setting_toggle(ui, &config, "previews", "Show a preview", "");
+            });
+            design::group(ui, "Startup", |ui| {
+                self.setting_toggle(ui, &config, "autostart", "Start in tray", "");
                 if !pad_ok {ui.horizontal(|ui| {
                     design::dot(ui,design::MUTED);
                     ui.label(egui::RichText::new(pad_text).size(12.).color(design::MUTED));
                     if self.settings["pad"]["setup"].as_bool() == Some(true) {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add(egui::Button::new("Set up controllers").min_size(egui::vec2(0., design::CONTROL)))
-                                .on_hover_text("Asks for the administrator password once, then lets Secpar create virtual controllers.")
                                 .clicked() { self.send(Command::SetupControllers); }
                         });
                     }
                 });}
-            });
-            design::group(ui, "Startup", |ui| {
-                self.setting_toggle(ui, &config, "autostart", "Start in tray", "Open Secpar in the tray when you sign in, so this computer can be reached.");
                 #[cfg(target_os = "linux")]
                 let ready = *self.wake_ready.get_or_insert_with(wake_ready);
                 #[cfg(not(target_os = "linux"))]
@@ -611,7 +491,6 @@ impl Panel {
                     if ready {
                         ui.label(egui::RichText::new("On").color(design::MUTED));
                     } else if ui.add(egui::Button::new("Set up").min_size(egui::vec2(0., design::CONTROL)))
-                        .on_hover_text("Lets your other devices wake this computer from sleep over a network cable. Asks for the administrator password once.")
                         .clicked() { self.send(Command::SetupWake); }
                 });
             });
@@ -627,7 +506,7 @@ impl Panel {
         let short = ["No limit", "720p", "1080p", "1440p", "4K"];
         let chosen = choices.iter().position(|(value, _)| *value == quality).unwrap_or(usize::MAX);
         let _ = width;
-        if let Some(i) = design::pills_row(ui, "Quality limit", &short, chosen) { quality = choices[i].0.into(); }
+        if let Some(i) = design::choice_row(ui, "host-quality", "Quality limit", &short, chosen) { quality = choices[i].0.into(); }
         if quality != old { self.send(Command::Patch(json!({"max_quality": quality}))); }
     }
     /// Computers › Paired devices: who may use this computer and who is on it now. Each row is the
@@ -679,7 +558,7 @@ impl Panel {
     pub fn connected_list_ui(&mut self, ui: &mut egui::Ui, owner: Option<&str>) {
         let rows = self.connected_rows(owner);
         if rows.is_empty() {
-            ui.label(egui::RichText::new("No one is connected").color(design::MUTED));
+            ui.label(egui::RichText::new("No one").color(design::MUTED));
         }
         for (who, detail, devices) in rows {
             let mut ends: Vec<String> = Vec::new();
@@ -700,7 +579,7 @@ impl Panel {
                         if i < last { ui.label(egui::RichText::new(",").color(design::MUTED)); }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        all = ui.add_enabled(!self.busy, egui::Button::new("Disconnect all")).clicked();
+                        all = ui.add_enabled_ui(!self.busy, |ui| design::confirm_button(ui, egui::Id::new(("disconnect-all", &who)), "Disconnect all", "Disconnect all?")).inner;
                     });
                 });
                 if all { ends = devices.iter().map(|(id, _)| id.clone()).collect(); }
@@ -715,15 +594,15 @@ impl Panel {
         }
     }
 
-    pub fn paired_list_ui(&mut self, ui: &mut egui::Ui, signed_out: bool) {
+    pub fn paired_list_ui(&mut self, ui: &mut egui::Ui) {
         match self.state.clone() {
             Some(state) => {
                 if state.devices.is_empty() {
-                    ui.label(egui::RichText::new("No paired devices").color(design::MUTED));
+                    ui.label(egui::RichText::new("None").color(design::MUTED));
                 }
                 self.removed_note_ui(ui);
                 for device in state.devices {
-                    Self::device_row(ui, &device.name, if device.connected { "Connected" } else { "Paired" }, device.connected, &mut |ui| {
+                    Self::device_row(ui, &device.name, "", device.connected, &mut |ui| {
                         self.remove_buttons(ui, &device);
                     });
                     self.remove_hint(ui, &device);
@@ -731,18 +610,7 @@ impl Panel {
             }
             None => { ui.label(egui::RichText::new("Hosting unavailable").color(design::MUTED)); }
         }
-        if signed_out {
-            let mut pair = false;
-            Self::device_row(ui, "New device", "", false, &mut |ui| {
-                pair = ui.add_enabled(self.state.is_some() && !self.busy, egui::Button::new("Pair a device")).clicked();
-            });
-            if pair { self.pairing = true; self.link.clear(); self.qr = None; self.send(Command::Pair); }
-        }
     }
-    /// Layout review: start with the paired devices open.
-    pub fn review_paired_open(&self) -> bool { self.paired_open }
-    /// Review only: open "Connected to this computer", with two of the owner's devices on.
-    pub fn review_connected_open(&self) -> bool { self.sample && std::env::var_os("SECPAR_REVIEW_CONNECTED_OPEN").is_some() }
     fn encoder_ui(&mut self, ui:&mut egui::Ui, config:&Value) {
         let choices=self.settings["encoders"].as_array().cloned().unwrap_or_default();
         if choices.is_empty() {return;}
@@ -794,6 +662,7 @@ impl Panel {
             ui.spacing_mut().item_spacing.y = 4.;
             ui.spacing_mut().item_spacing.y = 8.;
             design::group(ui, "Picture", |ui| {
+                self.quality_ui(ui, &config);
                 let width = design::value_width(ui);
                 let mut display = config["display"].as_str().unwrap_or("").to_string();
                 let old = display.clone();
@@ -829,31 +698,33 @@ impl Panel {
                         if size != old { self.send(Command::Patch(json!({"virtual_size": size}))); }
                     }
                 }
-                self.quality_ui(ui, &config);
                 self.encoder_ui(ui, &config);
                 self.cap_games_ui(ui, &config);
-                ui.label(egui::RichText::new("Changes apply to the next connection.").size(12.).color(design::MUTED));
             });
-            design::group(ui, "Who can use it", |ui| {
-                self.setting_toggle(ui,&config,"allow_files","Receive files","Allow paired devices to send files to this computer.");
+            design::group(ui, "What devices can do", |ui| {
+                self.setting_toggle(ui,&config,"allow_files","Receive files","");
                 if config["allow_files"].as_bool() == Some(true) && config.get("allow_file_edits").is_some() {
-                    self.setting_toggle(ui,&config,"allow_file_edits","Change files","Your own devices can make folders, rename, move and delete files here. Friends never can.");
+                    self.setting_toggle(ui,&config,"allow_file_edits","Change files","");
                 }
-                self.setting_toggle(ui,&config,"allow_clip","Share clipboard","Allow clipboard exchange with paired devices.");
-                self.setting_toggle(ui,&config,"previews","Show desktop preview thumbnail","Your other devices and your friends see a small still of this screen. Off keeps it private.");
+                self.setting_toggle(ui,&config,"allow_clip","Share clipboard","");
                 // An older host service has no such setting: the row stays hidden.
                 if config.get("allow_mic").is_some() {
-                    self.setting_toggle(ui,&config,"allow_mic","Microphones from devices","Connected devices can send their microphone here. Apps see it as Secpar Microphone. Friends also need your permission.");
+                    self.setting_toggle(ui,&config,"allow_mic","Microphones from devices","");
                     if config["allow_mic"].as_bool() == Some(true) && self.settings["mic"]["ok"].as_bool() == Some(false) {
                         ui.label(egui::RichText::new(self.settings["mic"]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
                     }
                 }
                 if config.get("allow_cam").is_some() {
-                    self.setting_toggle(ui,&config,"allow_cam","Cameras from devices","Your own devices can send their camera here. Apps see it as Secpar Camera.");
+                    self.setting_toggle(ui,&config,"allow_cam","Cameras from devices","");
                     if config["allow_cam"].as_bool() == Some(true) && self.settings["cam"]["ok"].as_bool() == Some(false) {
                         ui.label(egui::RichText::new(self.settings["cam"]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
                     }
                 }
+                self.setting_toggle(ui,&config,"previews","Show a preview","");
+            });
+            design::group(ui, "Startup", |ui| {
+                self.setting_toggle(ui,&config,"autostart","Start in tray","");
+                self.setting_toggle(ui,&config,"anywhere","Router ports","");
                 if let Some(ok @ false) = self.settings["pad"]["ok"].as_bool() {
                     let setup = self.settings["pad"]["setup"].as_bool() == Some(true);
                     ui.horizontal(|ui| {
@@ -862,7 +733,6 @@ impl Panel {
                         if setup {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add_enabled(!self.busy, egui::Button::new("Set up controllers").min_size(egui::vec2(0., design::CONTROL)))
-                                    .on_hover_text("Asks for the administrator password once, then lets Secpar create virtual controllers.")
                                     .clicked()
                                 {
                                     self.send(Command::SetupControllers);
@@ -871,10 +741,6 @@ impl Panel {
                         }
                     });
                 }
-            });
-            design::group(ui, "Connections and startup", |ui| {
-                self.setting_toggle(ui,&config,"anywhere","Router ports","Use UPnP to request a router port for direct remote connections. Relay connections are separate.");
-                self.setting_toggle(ui,&config,"autostart","Start in tray","Open Secpar in the system tray when you sign in. The hosting service runs independently.");
             });
         });
     }
@@ -888,9 +754,6 @@ impl Panel {
             return;
         }
         self.setting_toggle(ui, config, "cap_games", "Cap games while streaming", "");
-        if config["cap_games"].as_bool() == Some(true) {
-            ui.label(egui::RichText::new("While a device watches, games run at the stream's frame rate, here too, so the stream stays smooth.").size(12.).color(design::MUTED));
-        }
     }
     fn setting_toggle(
         &mut self,
@@ -911,26 +774,6 @@ impl Panel {
 /// Layout review on Linux: the Windows host's settings (SECPAR_REVIEW_WINDOWS_HOST).
 fn review_windows_host() -> bool {
     cfg!(feature = "ui-review") && std::env::var_os("SECPAR_REVIEW_WINDOWS_HOST").is_some()
-}
-pub(crate) fn paint_qr(ui: &mut egui::Ui, qr: &qrcode::QrCode) {
-    // Integer-sized modules and a four-module quiet zone; never interpolate a QR.
-    let modules = qr.width() + 8;
-    let scale = (ui.available_width() / modules as f32).floor().max(1.);
-    let size = modules as f32 * scale;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 0., Color32::WHITE);
-    for y in 0..qr.width() {
-        for x in 0..qr.width() {
-            if qr[(x, y)] == qrcode::Color::Dark {
-                let min = rect.min + egui::vec2((x + 4) as f32 * scale, (y + 4) as f32 * scale);
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(min, egui::vec2(scale, scale)),
-                    0.,
-                    Color32::BLACK,
-                );
-            }
-        }
-    }
 }
 async fn snapshot() -> Result<(State, Value), String> {
     let state = serde_json::from_value(local_host::call("get_state", Value::Null).await?)

@@ -1,19 +1,22 @@
 package com.pcremote.agent
 
-import com.pcremote.onboarding.AgentPairException
-import com.pcremote.onboarding.AgentPaired
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 
-/** Adapts [AgentConnection.pair] to the onboarding model. The connection is closed afterwards. */
+class AgentPairException(val reason: FailReason) : Exception(reason.name)
+
+/** A successful agent pairing: device token, PC info, and the LAN address that answered. */
+data class AgentPaired(val token: String, val pc: PcInfo, val host: String, val relay: RelayInfo? = null)
+
+/** Pairs this device with a computer the account owns. The connection is closed afterwards. */
 suspend fun agentPair(scope: CoroutineScope, uri: PairUri, device: String, pin: String, preferLan: Boolean = false): Result<AgentPaired> {
     val factory = WsFactory { host, port, fp, listener ->
         if (host == RELAY_HOST && uri.relayUrl != null) RelayWs.openUrl(uri.relayUrl, listener)
         else OkHttpWs.open(host, port, fp, listener)
     }
-    // Fresh remote-capable QR codes try the relay first; old QR codes keep the direct path.
+    // Links with a relay try it first unless the caller prefers the LAN.
     val relay = listOfNotNull(uri.relayUrl?.let { RELAY_HOST })
     val hosts = if (preferLan) uri.hosts + relay else relay + uri.hosts
     val c = AgentConnection(hosts, uri.port, uri.fingerprint, scope, factory, continueAfterPinMismatch = preferLan)

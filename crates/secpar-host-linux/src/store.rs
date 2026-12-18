@@ -176,7 +176,7 @@ pub struct Device {
     #[serde(default)]
     trust_epoch: Option<u64>,
     /// The account pairing request this device paired through, so the account can name it again
-    /// when the owner removes the device. None for QR pairing and for older pairings.
+    /// when the owner removes the device. None for older pairings.
     #[serde(default)]
     pairing: Option<String>,
 }
@@ -304,10 +304,6 @@ impl Store {
         self.save()?;
         Ok(id)
     }
-    pub fn new_otp(&mut self) -> String {
-        self.new_otp_at(Instant::now())
-    }
-    fn new_otp_at(&mut self, now: Instant) -> String { self.codes.manual(now) }
     fn take_at(&mut self, otp: &str, now: Instant) -> bool { self.codes.take(otp,now) }
     pub fn owner_otp(&mut self, request: &str, owner: &str) -> Result<String, String> {
         if self.account_owner.as_deref() != Some(owner) { return Err("Host account changed".into()); }
@@ -397,11 +393,9 @@ impl PairingStore for Store {
     fn add_device(&mut self, name: &str) -> io::Result<(String,String)> { self.add_device_owned(name,None) }
     fn pair_device(&mut self, otp: &str, name: &str) -> Result<(String,String), &'static str> {
         let origin = self.codes.consume(otp, Instant::now()).ok_or("bad_otp")?;
-        let owner = match origin {
-            secpar_host_core::pairing_codes::Origin::Manual => None,
-            secpar_host_core::pairing_codes::Origin::Account(owner, request) if self.account_owner.as_deref() == Some(&owner) => Some((owner, request)),
-            _ => return Err("bad_otp"),
-        };
+        let (owner, request) = origin;
+        if self.account_owner.as_deref() != Some(&owner) { return Err("bad_otp"); }
+        let owner = Some((owner, request));
         self.add_device_owned(name,owner).map_err(|_| "internal")
     }
     fn auth(&self, token: &str) -> Result<String, &'static str> {
@@ -512,24 +506,23 @@ mod tests {
     fn account_pairing_is_private_per_device_and_revoked_when_unlinked() {
         let dir=tempfile::tempdir().unwrap(); let mut store=Store::open(dir.path()).unwrap();
         store.set_account_owner(Some("alice".into()));
-        let manual=store.new_otp();
         let code=store.owner_otp("00000000-0000-4000-8000-000000000001","alice").unwrap();
         assert!(store.owner_otp("00000000-0000-4000-8000-000000000002","bob").is_err());
         let (id,token)=store.pair_device(&code,"Laptop").unwrap();
         assert!(store.pair_device(&code,"Replay").is_err());
-        let (_,manual_token)=store.pair_device(&manual,"Manual").unwrap();
+        let (_,unowned_token)=store.add_device("Unowned").unwrap();
         assert!(store.auth(&token).is_ok());
         assert_eq!(store.set_account_owner(None),vec![id.clone()]);
-        assert_eq!(store.auth(&token),Err("revoked")); assert!(store.auth(&manual_token).is_ok());
+        assert_eq!(store.auth(&token),Err("revoked")); assert!(store.auth(&unowned_token).is_ok());
         store.revoke(&id).unwrap(); drop(store);
         let mut restored=Store::open(dir.path()).unwrap(); restored.set_account_owner(Some("alice".into()));
-        assert_eq!(restored.auth(&token),Err("revoked")); assert!(restored.auth(&manual_token).is_ok());
+        assert_eq!(restored.auth(&token),Err("revoked")); assert!(restored.auth(&unowned_token).is_ok());
     }
     #[test]
     fn the_generic_desktop_name_gives_way_to_the_real_one_but_an_owner_rename_stays() {
         let dir=tempfile::tempdir().unwrap(); let mut store=Store::open(dir.path()).unwrap();
-        let otp=store.new_otp(); let (mac,_)=store.pair_device(&otp,"Secpar Desktop").unwrap();
-        let otp=store.new_otp(); let (pc,_)=store.pair_device(&otp,"Desk").unwrap();
+        let (mac,_)=store.add_device("Secpar Desktop").unwrap();
+        let (pc,_)=store.add_device("Desk").unwrap();
         PairingStore::adopt_name(&mut store,&mac,"Mac mini"); PairingStore::adopt_name(&mut store,&pc,"Other");
         let names: Vec<String>=store.devices().into_iter().map(|d| d.name).collect();
         assert_eq!(names,vec!["Mac mini".to_string(),"Desk".to_string()]);
@@ -544,18 +537,17 @@ mod tests {
         let (sold,sold_token)=store.pair_device(&code,"Sold laptop").unwrap();
         let code=store.owner_otp("00000000-0000-4000-8000-00000000000b","alice").unwrap();
         let (_,phone_token)=store.pair_device(&code,"Phone").unwrap();
-        let manual=store.new_otp();
-        let (_,manual_token)=store.pair_device(&manual,"Sold laptop").unwrap();
+        let (_,unowned_token)=store.add_device("Sold laptop").unwrap();
         assert!(store.forget_removed(&[],&[]).is_empty());
         assert_eq!(store.forget_removed(&[first.clone()],&[]),vec![sold.clone()]);
         assert_eq!(store.auth(&sold_token),Err("revoked"));
-        assert!(store.auth(&phone_token).is_ok()); assert!(store.auth(&manual_token).is_ok());
+        assert!(store.auth(&phone_token).is_ok()); assert!(store.auth(&unowned_token).is_ok());
         assert!(store.forget_removed(&[first],&[]).is_empty());
         // A name only reaches account devices paired before pairing ids were kept.
         assert!(store.forget_removed(&[],&["phone".into()]).is_empty());
         store.data.devices.iter_mut().filter(|d| d.name=="Phone").for_each(|d| d.pairing=None);
         assert_eq!(store.forget_removed(&[],&["phone".into()]).len(),1);
-        assert_eq!(store.auth(&phone_token),Err("revoked")); assert!(store.auth(&manual_token).is_ok());
+        assert_eq!(store.auth(&phone_token),Err("revoked")); assert!(store.auth(&unowned_token).is_ok());
     }
     #[test]
     fn a_raised_trust_epoch_revokes_account_devices_paired_before_it() {
@@ -564,8 +556,7 @@ mod tests {
         // Paired before this host heard any epoch: it takes the first one it hears.
         let code=store.owner_otp("00000000-0000-4000-8000-000000000001","alice").unwrap();
         let (old,old_token)=store.pair_device(&code,"Old laptop").unwrap();
-        let manual=store.new_otp();
-        let (_,manual_token)=store.pair_device(&manual,"Manual").unwrap();
+        let (_,unowned_token)=store.add_device("Unowned").unwrap();
         assert!(store.set_trust_epoch(3).is_empty());
         let code=store.owner_otp("00000000-0000-4000-8000-000000000002","alice").unwrap();
         let (_,same_token)=store.pair_device(&code,"Phone").unwrap();
@@ -574,7 +565,7 @@ mod tests {
         let gone=store.set_trust_epoch(4);
         assert_eq!(gone.len(),2); assert!(gone.contains(&old));
         assert_eq!(store.auth(&old_token),Err("revoked")); assert_eq!(store.auth(&same_token),Err("revoked"));
-        assert!(store.auth(&manual_token).is_ok());
+        assert!(store.auth(&unowned_token).is_ok());
         let code=store.owner_otp("00000000-0000-4000-8000-000000000003","alice").unwrap();
         let (_,fresh)=store.pair_device(&code,"Phone").unwrap();
         assert!(store.set_trust_epoch(4).is_empty()); assert!(store.auth(&fresh).is_ok());
@@ -607,11 +598,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(dir.path()).unwrap();
         let now = Instant::now();
-        let otp = s.new_otp_at(now);
+        s.set_account_owner(Some("alice".into()));
+        let otp = s.codes.owner("00000000-0000-4000-8000-000000000001", "alice", now).unwrap();
         assert!(!s.take_at("wrong", now));
         assert!(s.take_at(&otp, now));
         assert!(!s.take_at(&otp, now));
-        let otp = s.new_otp_at(now);
+        let otp = s.codes.owner("00000000-0000-4000-8000-000000000002", "alice", now).unwrap();
         assert!(!s.take_at(&otp, now + Duration::from_secs(121)));
     }
     #[cfg(unix)]

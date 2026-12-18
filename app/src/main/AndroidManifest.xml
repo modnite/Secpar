@@ -71,19 +71,6 @@
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
-            <!-- Secpar links open this client; legacy PC Remote links remain supported -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="secpar" android:host="pair" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="pcremote" android:host="pair" />
-            </intent-filter>
         </activity>
         <activity android:name="com.pcremote.update.UpdatesActivity" android:exported="false" android:label="@string/pcr_update_title" />
         <activity

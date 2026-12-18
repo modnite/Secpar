@@ -1,7 +1,9 @@
 # PC Remote Agent Protocol v1
 
-Secpar uses this same protocol for Android and desktop clients. Its pairing
-links use `secpar://pair`, control port 48999 and stream port 48998. The legacy
+Secpar uses this same protocol for Android and desktop clients. Devices pair
+only through the account and friend system: the account asks the host for a
+one-time owner pairing link and hands it to the owner's own device. The link
+uses `secpar://pair`, control port 48999 and stream port 48998. The legacy
 `pcremote://pair` links remain readable by clients. The upstream examples below
 retain their original ports; there is no Android-specific hosting engine.
 
@@ -10,19 +12,19 @@ The contract between the Android app (`app/`) and PC Remote Host (`host/`). Both
 ## Transport
 
 - WebSocket over TLS: `wss://<host>:47999/v1`.
-- The host uses a self-signed certificate generated on first run (ECDSA P-256, 10 years). The phone pins its SHA-256 fingerprint (lowercase hex of the DER) from the pairing QR code and rejects any other certificate. There is no CA validation and no plaintext fallback.
+- The host uses a self-signed certificate generated on first run (ECDSA P-256, 10 years). The phone pins its SHA-256 fingerprint (lowercase hex of the DER) from the owner pairing link and rejects any other certificate. There is no CA validation and no plaintext fallback.
 - **Text frames:** one JSON object each, with a mandatory string field `t` (the type). Unknown types are ignored. Unknown fields are ignored.
 - **Binary frames:** byte 0 is the kind: `1` = file chunk, `2` = thumbnail.
 - **Keepalive:** the client sends `{"t":"ping"}` every 10 s, and the host answers `{"t":"pong"}`. Either side closes the connection after 30 s of silence.
 
-## Pairing QR code
+## Owner pairing link
 
 ```
 pcremote://pair?n=<url-encoded PC name>&h=<ip1>,<ip2>&p=47999&fp=<64 hex>&t=<otp>
 ```
 
 - `h`: the host's LAN IPv4 addresses, best first. The phone tries them in order.
-- `t`: a one-time token, 22 chars base64url (128 bits). It's valid for 120 s or one use, and is regenerated when it expires or is used.
+- `t`: a one-time token the host issues to the account for one of the owner's devices. It is valid for one use and a short time.
 
 ## Session start
 
@@ -30,7 +32,7 @@ The first frame from the client must be either `pair` or `hello`. Anything else 
 
 ### Pair (first time)
 ```json
-→ {"t":"pair","otp":"<t from QR>","device":"Pixel 8","pin":"4821"}
+→ {"t":"pair","otp":"<t from the link>","device":"Pixel 8","pin":"4821"}
 ← {"t":"paired","token":"<43 chars base64url, 256-bit>","pc":{...PcInfo}}
 ```
 - `pin`: optional and ignored (v1 used it to pair the reference client with the reference host).

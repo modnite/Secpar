@@ -348,23 +348,6 @@ impl Backend {
                 self.store.lock().unwrap().set_config(config).map_err(|_|"Remote hosting is not enabled on Linux yet")?;
                 Ok(Value::Null)
             }
-            "new_qr" => {
-                let addresses = stream::local_addresses();
-                if addresses.is_empty() {
-                    return Err("Connect this computer to a local network before pairing".into());
-                }
-                let mut store = self.store.lock().unwrap();
-                let mut link = url::Url::parse("secpar://pair").unwrap();
-                link.query_pairs_mut()
-                    .append_pair("n", &self.name)
-                    .append_pair("h", &addresses.join(","))
-                    .append_pair("p", &host_port().to_string())
-                    .append_pair("fp", &self.identity.fingerprint())
-                    .append_pair("t", &store.new_otp());
-                drop(store);
-                self.add_relay_bootstrap(&mut link);
-                Ok(json!({"link":link.as_str()}))
-            }
             "revoke" => {
                 let id = args["id"].as_str().ok_or("Missing device")?;
                 // One of the owner's own devices: sign it out of the account too, or it pairs again.

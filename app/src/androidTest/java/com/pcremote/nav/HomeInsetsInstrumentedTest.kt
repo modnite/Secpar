@@ -54,7 +54,7 @@ class HomeInsetsInstrumentedTest {
                     MidnightTheme(dark = true) {
                         HomeScreen(listOf(PcCardUi("fixture", "Review PC", true, false,
                             Mode.entries, PrimaryAction.OPEN)), emptyMap(), Mode.entries.toSet(),
-                            HomeActions({ _, _ -> }, {}, {}, {}, { _, _ -> }, {}))
+                            HomeActions({ _, _ -> }, {}, {}, { _, _ -> }, {}))
                     }
                 }
             }

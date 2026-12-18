@@ -89,7 +89,7 @@ pub struct Device {
     #[serde(default)]
     trust_epoch: Option<u64>,
     /// The account pairing request this device paired through, so the account can name it again
-    /// when the owner removes the device. None for QR pairing and for older pairings.
+    /// when the owner removes the device. None for older pairings.
     #[serde(default)]
     pairing: Option<String>,
 }
@@ -184,12 +184,6 @@ impl Store {
             .map(|d| d.account_owner.clone())
     }
 
-    pub fn new_otp(&mut self) -> String {
-        self.new_otp_at(Instant::now())
-    }
-
-    /// A new manual QR replaces only the previous manual QR.
-    pub fn new_otp_at(&mut self, now: Instant) -> String { self.codes.manual(now) }
     pub fn take_otp(&mut self, otp: &str) -> bool { self.take_otp_at(otp, Instant::now()) }
     pub fn take_otp_at(&mut self, otp: &str, now: Instant) -> bool { self.codes.take(otp, now) }
     pub fn owner_otp(&mut self, request: &str, owner: &str) -> Result<String, String> {
@@ -249,11 +243,9 @@ impl Store {
     }
     pub fn pair_device(&mut self, otp: &str, name: &str) -> Result<(String,String), &'static str> {
         let origin = self.codes.consume(otp, Instant::now()).ok_or("bad_otp")?;
-        let owner = match origin {
-            secpar_host_core::pairing_codes::Origin::Manual => None,
-            secpar_host_core::pairing_codes::Origin::Account(owner, request) if self.account_owner.as_deref() == Some(&owner) => Some((owner, request)),
-            _ => return Err("bad_otp"),
-        };
+        let (owner, request) = origin;
+        if self.account_owner.as_deref() != Some(&owner) { return Err("bad_otp"); }
+        let owner = Some((owner, request));
         self.add_device_owned(name, owner).map_err(|_| "internal")
     }
     pub fn add_device(&mut self, name: &str) -> std::io::Result<(DeviceId, String)> {
@@ -370,22 +362,18 @@ mod tests {
     #[test]
     fn otp_single_use_and_expiry() {
         let mut s = Store::open(&tmp("otp")).unwrap();
+        s.set_account_owner(Some("alice".into()));
         let t0 = Instant::now();
-        let otp = s.new_otp_at(t0);
+        let otp = s.codes.owner("00000000-0000-4000-8000-000000000001", "alice", t0).unwrap();
         assert_eq!(otp.len(), 22);
         assert!(otp.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
         assert!(!s.take_otp_at("wrong", t0));
         assert!(s.take_otp_at(&otp, t0 + Duration::from_secs(119)));
         assert!(!s.take_otp_at(&otp, t0 + Duration::from_secs(119)), "single use");
 
-        let otp2 = s.new_otp_at(t0);
+        let otp2 = s.codes.owner("00000000-0000-4000-8000-000000000002", "alice", t0).unwrap();
         assert_ne!(otp, otp2);
         assert!(!s.take_otp_at(&otp2, t0 + Duration::from_secs(121)), "expired");
-
-        let a = s.new_otp_at(t0);
-        let b = s.new_otp_at(t0);
-        assert!(!s.take_otp_at(&a, t0), "replaced by a newer one");
-        assert!(s.take_otp_at(&b, t0));
     }
 
     #[test]

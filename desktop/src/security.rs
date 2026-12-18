@@ -290,7 +290,7 @@ impl Panel {
                         self.code.clear();
                     }
                     ui.label(RichText::new("On").color(design::OK));
-                } else if ui.add_enabled(!busy, design::pill("Turn on", true).min_size(egui::vec2(88., design::CONTROL))).clicked() {
+                } else if ui.add_enabled(!busy, design::pill("Turn on", false).min_size(egui::vec2(88., design::CONTROL))).clicked() {
                     call = Some(Call::Setup);
                 }
             });
@@ -303,14 +303,14 @@ impl Panel {
                         }
                     });
                 }
-                Flow::Idle => Self::muted(ui, "Asks for a code from an authenticator app after your password, so a stolen password alone can't reach your computers."),
+                Flow::Idle => {}
                 Flow::Setup { secret, .. } => {
                     let secret = secret.clone();
                     ui.add_space(4.);
-                    Self::muted(ui, "Scan this with an authenticator app, such as Google Authenticator, Microsoft Authenticator or 1Password. Or type the key.");
+                    Self::muted(ui, "Scan with an authenticator app, or enter the key.");
                     ui.add_space(6.);
                     if let Some(qr) = &self.qr {
-                        ui.allocate_ui(egui::vec2(176., 176.), |ui| crate::hosting::paint_qr(ui, qr));
+                        ui.allocate_ui(egui::vec2(176., 176.), |ui| paint_qr(ui, qr));
                     }
                     ui.add_space(4.);
                     let grouped: String = secret.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" ");
@@ -331,7 +331,7 @@ impl Panel {
                 Flow::Codes(codes) => {
                     let codes = codes.clone();
                     ui.add_space(4.);
-                    Self::muted(ui, "Save these backup codes somewhere safe. Each one signs you in once without your phone. Without them and your authenticator app, the account can't be recovered.");
+                    Self::muted(ui, "Backup codes. Each works once.");
                     ui.add_space(6.);
                     egui::Grid::new("backup-codes").num_columns(2).spacing([24., 6.]).show(ui, |ui| {
                         for pair in codes.chunks(2) {
@@ -354,9 +354,7 @@ impl Panel {
                 Flow::TurnOff | Flow::NewCodes => {
                     let off = self.flow == Flow::TurnOff;
                     ui.add_space(4.);
-                    Self::muted(ui, "Enter a code from your authenticator app, or a backup code.");
-                    ui.add_space(6.);
-                    let enter = Self::field(ui, &mut self.code, "Code").lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter = Self::field(ui, &mut self.code, "Authenticator or backup code").lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(6.);
                     ui.horizontal(|ui| {
                         let label = if off { "Turn off" } else { "Make new codes" };
@@ -376,10 +374,9 @@ impl Panel {
                 ui.add_space(4.);
                 ui.label(RichText::new(&self.error).color(design::BAD));
             }
+            if let Some(c) = self.linked_ui(ui, busy) { call = Some(c); }
             ui.add_space(6.);
             if self.flow == Flow::SignOutEverywhere {
-                Self::muted(ui, "Every device signs out, this one too, and your computers forget the devices that were paired through your account. Your own devices pair again when you sign back in.");
-                ui.add_space(6.);
                 ui.horizontal(|ui| {
                     if ui.add_enabled(!busy, design::danger_pill("Sign out everywhere").min_size(egui::vec2(140., design::CONTROL))).clicked() {
                         call = Some(Call::SignOutEverywhere);
@@ -396,17 +393,15 @@ impl Panel {
                 });
             }
         });
-        ui.add_space(8.);
-        if let Some(c) = self.linked_ui(ui, busy) { call = Some(c); }
         call
     }
     /// Linked devices: every app signed in to the account, like a messaging app's list.
     fn linked_ui(&mut self, ui: &mut egui::Ui, busy: bool) -> Option<Call> {
         let mut call = None;
         let t = now();
-        design::group(ui, "Linked devices", |ui| {
-            Self::muted(ui, "Apps signed in to your account. Removing one signs it out, and your computers forget it.");
-            ui.add_space(6.);
+        (|ui: &mut egui::Ui| {
+            ui.add_space(4.);
+            ui.label(RichText::new("Linked devices").strong());
             let Some(devices) = self.devices.clone() else {
                 ui.label(RichText::new(if self.devices_error.is_empty() { "Checking…" } else { "Could not load your devices." }).color(design::MUTED));
                 if !self.devices_error.is_empty() && ui.add_enabled(!busy, design::pill("Try again", false).min_size(egui::vec2(88., design::CONTROL))).clicked() {
@@ -422,17 +417,15 @@ impl Panel {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&name).strong());
+                            let platform = platform_name(&d.platform);
+                            if !platform.is_empty() { ui.label(RichText::new(platform).size(12.).color(design::MUTED)); }
                             if d.current { ui.label(RichText::new("This device").size(12.).color(design::OK)); }
                         });
-                        let mut parts: Vec<String> = Vec::new();
-                        let platform = platform_name(&d.platform);
-                        if !platform.is_empty() { parts.push(platform.into()); }
-                        parts.push(if d.current { "Active now".into() } else if d.last_seen == 0 { "Not seen since this list started".into() } else {
+                        let seen: String = if d.current { "Active now".into() } else if d.last_seen == 0 { "Not seen yet".into() } else {
                             let when = ago(d.last_seen, t);
-                            if when == "just now" { "Active now".into() } else { format!("Last active {when}") }
-                        });
-                        if !d.computers.is_empty() { parts.push(format!("Paired with {}", d.computers.join(", "))); }
-                        ui.add(egui::Label::new(RichText::new(parts.join(" · ")).size(12.).color(design::MUTED)).wrap());
+                            if when == "just now" { "Active now".into() } else { format!("Active {when}") }
+                        };
+                        ui.label(RichText::new(seen).size(12.).color(design::MUTED));
                     });
                     if !d.current {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -445,7 +438,7 @@ impl Panel {
                 });
                 if self.removing.as_ref().is_some_and(|(id, _)| *id == d.id) {
                     ui.add_space(2.);
-                    Self::muted(ui, &format!("Remove {name}? It signs out, and your computers forget it. Signing in on it again pairs it again."));
+                    Self::muted(ui, &format!("Remove {name}?"));
                     ui.add_space(4.);
                     ui.horizontal(|ui| {
                         if ui.add_enabled(!busy, design::danger_pill("Remove").min_size(egui::vec2(88., design::CONTROL))).clicked() {
@@ -480,7 +473,7 @@ impl Panel {
                     }
                 }
             }
-        });
+        })(ui);
         call
     }
 }
@@ -545,5 +538,27 @@ mod tests {
         assert!(matches!(p.flow, Flow::Codes(_)));
         p.answer(Answer::Off);
         assert_eq!((p.status, &p.flow), (Some((false, 0)), &Flow::Idle));
+    }
+}
+
+/// The authenticator setup code for two-step sign-in.
+fn paint_qr(ui: &mut egui::Ui, qr: &qrcode::QrCode) {
+    // Integer-sized modules and a four-module quiet zone; never interpolate a QR.
+    let modules = qr.width() + 8;
+    let scale = (ui.available_width() / modules as f32).floor().max(1.);
+    let size = modules as f32 * scale;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 0., egui::Color32::WHITE);
+    for y in 0..qr.width() {
+        for x in 0..qr.width() {
+            if qr[(x, y)] == qrcode::Color::Dark {
+                let min = rect.min + egui::vec2((x + 4) as f32 * scale, (y + 4) as f32 * scale);
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(min, egui::vec2(scale, scale)),
+                    0.,
+                    egui::Color32::BLACK,
+                );
+            }
+        }
     }
 }

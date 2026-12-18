@@ -46,33 +46,25 @@ class StringsTest {
         assertEquals("Could not start the screen", strings["pcr_s2_err_title"])
     }
 
-    @Test fun `old code message does not name the old product`() {
-        val text = strings["pcr_legacy_remote_pair"]
-        assertNotNull(text)
-        assertTrue(text!!.startsWith("This code is from an older version."))
+    @Test fun `strings do not name the old product`() {
         assertFalse(xml.contains("PC Remote"))
     }
 
     @Test fun `no setting row keeps a description string`() {
-        assertEquals(emptyList<String>(), strings.keys.filter { it.endsWith("_desc") && it != "pcr_files_send_desc" })
+        assertEquals(emptyList<String>(), strings.keys.filter { it.endsWith("_desc") })
     }
 
-    @Test fun `pairing dialog and button wording`() {
-        assertEquals("Pair a computer", strings["pcr_manual_title"])
-        assertEquals("Pair and connect", strings["pcr_pair"])
-        assertEquals("Paste a Secpar Host pairing link", strings["pcr_manual_hint"])
+    @Test fun `retry wording`() {
         assertEquals("Retry", strings["pcr_retry"])
-        assertEquals("Pairing with %1\$s\u2026", strings["pcr_ob_pairing"])
     }
 
     @Test fun `home wording`() {
         assertEquals("Computers", strings["pcr_tab_computers"])
         assertEquals("Friends", strings["pcr_tab_friends"])
         assertEquals("Settings", strings["pcr_tab_settings"])
-        assertEquals("Add computer", strings["pcr_add_pc"])
-        assertEquals("No computers yet. Sign in to Secpar on a computer with this account and it appears here.", strings["pcr_no_pcs_title"])
+        assertEquals("No computers yet", strings["pcr_no_pcs_title"])
         assertEquals("Forget on this device", strings["pcr_forget_device"])
-        assertEquals("Tap again to confirm", strings["pcr_pw_tap_again"])
+        assertEquals("Tap again", strings["pcr_pw_tap_again"])
         assertEquals("Updates", strings["pcr_updates"])
         assertEquals("Update available", strings["pcr_update_available"])
         assertEquals("Copy error", strings["pcr_copy_error"])

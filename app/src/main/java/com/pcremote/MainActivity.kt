@@ -23,7 +23,6 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.pcremote.R
-import com.pcremote.agent.agentPair
 import com.pcremote.home.HomeActions
 import com.pcremote.home.HomeController
 import com.pcremote.home.HomeScreen
@@ -31,9 +30,6 @@ import com.pcremote.home.PrimaryAction
 import com.pcremote.nav.Mode
 import com.pcremote.nav.Routes
 import com.pcremote.nav.exitScreen
-import com.pcremote.onboarding.PairingDeps
-import com.pcremote.onboarding.PairingModel
-import com.pcremote.onboarding.PairingOverlay
 import com.pcremote.ui.theme.MidnightTheme
 import kotlinx.coroutines.launch
 import kotlin.concurrent.thread
@@ -178,24 +174,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private lateinit var home: HomeController
-    /** The paste-a-link dialog (phones without a usable camera). */
-    private var manualOpen by mutableStateOf(false)
-    private lateinit var pairing: PairingModel
-
-    /** pcremote://pair… links (camera-app scans) start pairing straight away. */
-    private fun handlePairLink(intent: Intent?) {
-        if (intent?.getBooleanExtra("secpar_paste_pairing", false) == true) {
-            intent.removeExtra("secpar_paste_pairing")
-            manualOpen = true
-        }
-        val link = intent?.dataString?.takeIf { it.startsWith("secpar://pair?") || it.startsWith("pcremote://pair?") } ?: return
-        intent.data = null
-        lifecycleScope.launch { pairing.onScanned(link) }
-    }
-
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handlePairLink(intent)
         // The crash notice was tapped: its banner goes with it.
         if (intent.getBooleanExtra(com.pcremote.account.CrashReports.EXTRA_SEEN, false)) crashNote = null
     }
@@ -224,12 +204,6 @@ class MainActivity : ComponentActivity() {
             com.pcremote.account.CrashReports.reportPrevious(applicationContext)?.let { crashNote = it }
         }
         home = HomeController(applicationContext, lifecycleScope)
-        pairing = PairingModel(PairingDeps(
-            agentPair = { uri, device, pin -> agentPair(lifecycleScope, uri, device, pin) },
-            save = { home.store.upsert(it); home.refreshStore() },
-            device = Build.MODEL,
-        ))
-        handlePairLink(intent)
         com.pcremote.update.Updater.schedule(this)
         // transfer progress and update prompts are notifications
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -254,9 +228,6 @@ class MainActivity : ComponentActivity() {
                 LifecycleResumeEffect(Unit) {
                     onPauseOrDispose {}
                 }
-                if (manualOpen) com.pcremote.onboarding.ManualPairDialog(
-                    onPair = { link -> manualOpen = false; scope.launch { pairing.onScanned(link) } },
-                    onDismiss = { manualOpen = false })
                 NavHost(nav, start,
                     enterTransition = { slideInHorizontally { it / 6 } + fadeIn() },
                     exitTransition = { fadeOut() },
@@ -300,7 +271,6 @@ class MainActivity : ComponentActivity() {
                         val cards by home.cards.collectAsState()
                         val thumbs by home.thumbs.collectAsState()
                         val pings by home.pings.collectAsState()
-                        val pairState by pairing.state.collectAsState()
                         val accountState by account.state.collectAsState()
                         val friendThumbs by account.friendThumbs.collectAsState()
                         val update by com.pcremote.update.Updater.state.collectAsState()
@@ -340,9 +310,6 @@ class MainActivity : ComponentActivity() {
                         val alertsOn by com.pcremote.account.AccountRuntime.get(this@MainActivity).alerts.collectAsState()
                         val signedIn = accountState.user != null
                         LaunchedEffect(alertsOn, signedIn) { com.pcremote.account.AlertService.sync(this@MainActivity, alertsOn && signedIn) }
-                        LaunchedEffect(pairState) {
-                            if (pairState is com.pcremote.onboarding.PairingState.Done) { pairing.reset(); home.stop(); home.start() }
-                        }
                         val shown = accountState
                         HomeScreen(cards, thumbs + friendThumbs, IMPLEMENTED_MODES, HomeActions(
                             open = { card, mode -> nav.navigate(Routes.mode(card.id, mode)) },
@@ -356,7 +323,6 @@ class MainActivity : ComponentActivity() {
                                     PrimaryAction.CHECKING -> Unit
                                 }
                             },
-                            addPc = {},
                             refresh = { home.stop(); home.start() },
                             rename = { card, name -> home.rename(card.id, name) },
                             remove = { card -> home.remove(card) },
@@ -370,15 +336,13 @@ class MainActivity : ComponentActivity() {
                             friends = { com.pcremote.account.FriendsPage(shown, accountActions, alertsOn = alertsOn) },
                             settings = { com.pcremote.settings.SettingsPage(settings,
                                 onThemeChanged = { themeTick++; if (settings.theme == com.pcremote.settings.ThemeChoice.LIGHT) recreate() },
-                                computers = cards.map { it.id to it.name },
-                                forget = { id -> cards.firstOrNull { it.id == id }?.let { home.remove(it) } },
                                 updates = { startActivity(Intent(this@MainActivity, com.pcremote.update.UpdatesActivity::class.java)) },
+                                updateReady = update.release != null,
+                                account = { com.pcremote.account.AccountGroup(shown, accountActions, alertsOn) {
+                                    com.pcremote.home.HomeNav.tab = com.pcremote.home.HomeTab.COMPUTERS } },
                                 // Keyed to the user, so a new sign-in asks the service afresh.
                                 security = if (!signedIn) null else ({ key(accountState.user?.id) { SecurityGroup(securityActions) } }),
                                 linked = if (!signedIn) null else ({ key(accountState.user?.id) { LinkedDevicesGroup(securityActions) } })) })
-                        PairingOverlay(pairState,
-                            onRetry = pairing::reset,
-                            onDismiss = pairing::reset)
                     }
                 }
             }
@@ -387,8 +351,6 @@ class MainActivity : ComponentActivity() {
 
     private fun modeId(e: androidx.navigation.NavBackStackEntry) =
         java.net.URLDecoder.decode(e.arguments?.getString(Routes.ARG_ID).orEmpty(), "UTF-8")
-
-    private fun manualPairing() { manualOpen = true }
 
     private fun wake(card: com.pcremote.home.PcCardUi) {
         thread {

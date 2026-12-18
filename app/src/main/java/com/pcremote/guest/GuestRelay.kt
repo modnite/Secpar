@@ -28,7 +28,7 @@ object GuestRelay {
 /** Plain words for the codes a host sends when it refuses or ends a friend's session. */
 object GuestMessages {
     fun forCode(code: String?, reason: String = ""): String = when (code) {
-        "guest_refused" -> "The computer did not accept the request. Ask again."
+        "guest_refused" -> "Request declined"
         "busy" -> "The computer is busy. Try again later."
         "locked" -> "The computer is locked."
         "forbidden" -> "The owner does not allow that."

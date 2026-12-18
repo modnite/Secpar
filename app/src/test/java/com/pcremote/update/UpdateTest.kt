@@ -21,10 +21,9 @@ class UpdateTest {
     }
 
     @Test fun messagesUseOneEllipsisCharacterAndTheCurlyApostrophe() {
-        assertEquals("Checking for updates\u2026", CHECKING)
-        assertEquals("You\u2019re up to date.", UP_TO_DATE)
-        assertEquals("Could not check for updates. Try again.", CHECK_FAILED)
-        assertEquals("Installing restarts Secpar and ends any active stream.", UPDATE_WARNING)
+        assertEquals("Checking\u2026", CHECKING)
+        assertEquals("Up to date", UP_TO_DATE)
+        assertEquals("Couldn't check for updates", CHECK_FAILED)
         assertEquals(CHECKING, UpdateState().message)
     }
 }

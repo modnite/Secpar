@@ -119,7 +119,7 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>) {
             let paired = ctx.store.lock().unwrap().pair_device(&otp, &device);
             let (id, token) = match paired {
                 Ok(paired) => paired,
-                Err("bad_otp") => return fail(&mut ws, "bad_otp", "pairing code is wrong or expired").await,
+                Err("bad_otp") => return fail(&mut ws, "bad_otp", "code is wrong or expired").await,
                 Err(_) => return fail(&mut ws, "internal", "could not save the device").await,
             };
             let _ = ctx.events.send(Event::Paired { device: id.clone() });

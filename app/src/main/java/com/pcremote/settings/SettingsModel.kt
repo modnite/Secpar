@@ -35,7 +35,7 @@ class SettingsModel(private val kv: KeyValue) {
         get() = kv.get(K_FPS)?.toIntOrNull()?.takeIf { it in FRAME_RATES } ?: DEFAULT_FPS
         set(v) { if (v in FRAME_RATES) kv.put(K_FPS, v.toString()) }
 
-    /** Bitrate limit in Mbps. One of [BITRATES_MBPS]; default 30. */
+    /** Bitrate limit in Mbps. One of [BITRATES_MBPS]; 0, the default, is Automatic. */
     var bitrateMbps: Int
         get() = kv.get(K_BITRATE)?.toIntOrNull()?.takeIf { it in BITRATES_MBPS } ?: DEFAULT_BITRATE_MBPS
         set(v) { if (v in BITRATES_MBPS) kv.put(K_BITRATE, v.toString()) }
@@ -108,13 +108,24 @@ class SettingsModel(private val kv: KeyValue) {
         val DEFAULT_RESOLUTION = 1280 to 720
         val FRAME_RATES = listOf(60, 90, 120)
         const val DEFAULT_FPS = 60
-        val BITRATES_MBPS = listOf(5, 10, 20, 30, 50, 80)
-        const val DEFAULT_BITRATE_MBPS = 30
+        /** 0 is Automatic: a ceiling from the size and frame rate, which the host lowers on a poor link. */
+        val BITRATES_MBPS = listOf(0, 5, 10, 20, 30, 50, 80)
+        const val DEFAULT_BITRATE_MBPS = 0
         /** A mobile-data link is capped at this bitrate whatever the setting says. */
         const val CELLULAR_CAP_MBPS = 8
 
-        /** Bitrate to request in kbps: the setting, held to the cap on mobile data. */
-        fun requestKbps(limitMbps: Int, cellular: Boolean): Int = (if (cellular) minOf(limitMbps, CELLULAR_CAP_MBPS) else limitMbps) * 1000
+        /** Automatic bitrate, as on the desktop: about 20 Mb/s for 1080p at 60, scaled by pixels and frame rate. */
+        fun autoKbps(w: Int, h: Int, fps: Int): Int {
+            val pixels = if (w == 0) 2560.0 * 1440.0 else w.toDouble() * h
+            val kbps = 20000.0 * pixels / (1920.0 * 1080.0) * Math.pow(maxOf(fps, 30) / 60.0, 0.7)
+            return Math.round(kbps).toInt().coerceIn(5000, 100000)
+        }
+
+        /** Bitrate to request in kbps: the setting (or Automatic's ceiling), held to the cap on mobile data. */
+        fun requestKbps(limitMbps: Int, cellular: Boolean, w: Int = 1920, h: Int = 1080, fps: Int = 60): Int {
+            val kbps = if (limitMbps == 0) autoKbps(w, h, fps) else limitMbps * 1000
+            return if (cellular) minOf(kbps, CELLULAR_CAP_MBPS * 1000) else kbps
+        }
 
         internal fun parseResolution(v: String): Pair<Int, Int>? {
             val p = v.split('x')
