@@ -98,7 +98,8 @@ pub struct Shared {
     host_delay: Mutex<secpar_host_core::bitrate::HostDelay>,
     /// Where MIC packets go, and the friend's gate that may take the microphone away.
     mic: Option<(crate::mic::Slot, Option<secpar_host_core::guest_policy::Gate>)>,
-    cam: Option<crate::cam::Slot>,
+    /// Where CAM packets go, and the friend's gate that may take the camera away.
+    cam: Option<(crate::cam::Slot, Option<secpar_host_core::guest_policy::Gate>)>,
 }
 
 fn hdr(typ: Type, frame_id: u32) -> Header {
@@ -433,8 +434,15 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 }
             }
             Type::Cam => {
-                if let Some(cam) = sh.cam.as_ref().and_then(|slot| slot.lock().ok()).as_mut().and_then(|g| g.as_mut()) {
-                    cam.push(h.frame_id, h.frag, h.count, &p);
+                if let Some((slot, gate)) = &sh.cam {
+                    // As the microphone: the owner can take a friend's camera away mid-stream.
+                    if gate.as_ref().is_some_and(|g| !g.has("cam")) {
+                        if let Some(cam) = slot.lock().unwrap().take() {
+                            std::thread::spawn(move || drop(cam));
+                        }
+                    } else if let Some(cam) = slot.lock().unwrap().as_mut() {
+                        cam.push(h.frame_id, h.frag, h.count, &p);
+                    }
                 }
             }
             Type::Bye => break,
@@ -1633,8 +1641,7 @@ impl StreamSession {
         let mut shared = Shared::new(sock, &key, session, Bitrate::new(p.max_kbps, 0).target());
         shared._stream_slot = Some(permit);
         shared.mic = Some((p.mic.clone(), p.gate.clone()));
-        // A friend's camera never gets this far: no grant carries `cam` yet (dev.start refuses it).
-        shared.cam = p.gate.is_none().then(|| p.cam.clone());
+        shared.cam = Some((p.cam.clone(), p.gate.clone()));
         let sh = Arc::new(shared);
 
         // A display already streaming to another viewer: join its pipeline. Otherwise a video

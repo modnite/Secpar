@@ -210,7 +210,7 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>) {
     };
     // The owner can change a friend's keyboard, mouse and microphone mid-session (the gate follows
     // within seconds). The friend is told, so input doesn't just stop working.
-    let access_of = |g: &crate::guest_policy::Gate| (g.keyboard(), g.mouse(), g.has("mic"));
+    let access_of = |g: &crate::guest_policy::Gate| (g.keyboard(), g.mouse(), g.has("mic"), g.has("cam"));
     let mut access = None;
     let mut access_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     let owner = guest.as_ref().map(|(adm, _)| adm.clone());
@@ -225,7 +225,7 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>) {
                 if let Some(was) = access.filter(|was| *was != now) {
                     access = Some(now);
                     let (mut off, mut on) = (Vec::new(), Vec::new());
-                    for (name, before, after) in [("keyboard", was.0, now.0), ("mouse", was.1, now.1), ("mic", was.2, now.2)] {
+                    for (name, before, after) in [("keyboard", was.0, now.0), ("mouse", was.1, now.1), ("mic", was.2, now.2), ("cam", was.3, now.3)] {
                         if before && !after { off.push(name.to_string()) } else if !before && after { on.push(name.to_string()) }
                     }
                     let by = match &owner { Some(adm) => adm.owner_handle().await, None => String::new() };

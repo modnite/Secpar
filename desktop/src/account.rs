@@ -69,12 +69,16 @@ pub struct Friend {
     /// and then the setting is not shown.
     #[serde(default)]
     pub mic: Option<bool>,
+    /// The same for their camera.
+    #[serde(default)]
+    pub cam: Option<bool>,
 }
 impl Friend {
     pub fn keyboard(&self) -> bool { self.keyboard.unwrap_or(self.input == "full") }
     pub fn mouse(&self) -> bool { self.mouse.unwrap_or(self.input == "full") }
     pub fn browse(&self) -> bool { self.browse.unwrap_or(false) }
     pub fn mic(&self) -> bool { self.mic.unwrap_or(false) }
+    pub fn cam(&self) -> bool { self.cam.unwrap_or(false) }
 }
 /// What this friend may do on the computers you host. Shown beside the name.
 pub fn friend_summary(friend: &Friend) -> String {
@@ -147,6 +151,9 @@ pub struct FriendComputer {
     /// Whether the owner lets you send your microphone there.
     #[serde(default)]
     pub mic: bool,
+    /// The same for your camera.
+    #[serde(default)]
+    pub cam: bool,
 }
 impl FriendComputer {
     /// The owner's settings for you, in the words of the friends list.
@@ -187,6 +194,7 @@ pub fn connect_permissions(computer: &FriendComputer) -> Vec<String> {
     let mut list = ["view", "audio", "gamepad", "clipboard", "keyboard", "mouse"].map(String::from).to_vec();
     // Only when the owner allows it: a service that predates the microphone refuses the name.
     if computer.mic { list.push("mic".into()); }
+    if computer.cam { list.push("cam".into()); }
     list
 }
 pub const PERMISSION_LABELS: [&str; 5] = ["View", "Audio", "Keyboard and mouse", "Controller", "Clipboard"];
@@ -344,6 +352,8 @@ pub enum Action {
     Input { id: String, keyboard: Option<bool>, mouse: Option<bool>, browse: Option<bool> },
     /// Whether this friend may send their microphone to your computers.
     Mic { id: String, on: bool },
+    /// Whether this friend may send their camera to your computers.
+    Cam { id: String, on: bool },
 }
 pub enum Command {
     /// The account service says something changed: fetch the lists again, quietly.
@@ -510,7 +520,7 @@ impl Panel {
                     friends: if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("friends-mock")) {
                         // The Friends mock's people: three online, two offline, one asking.
                         let f = |n: u8, handle: &str, state: &str| Friend { id: format!("00000000-0000-4000-8000-0000000001{n:02}"), handle: handle.into(), state: state.into(),
-                            requester: if state == "pending" { "someone".into() } else { own.clone() }, input: "full".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None, mic: None };
+                            requester: if state == "pending" { "someone".into() } else { own.clone() }, input: "full".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None, mic: Some(false), cam: Some(true) };
                         vec![f(1, "Jamie", "accepted"), f(2, "Rook", "accepted"), f(3, "Sasha", "accepted"), f(4, "Dee", "accepted"), f(5, "Kofi", "accepted"), f(6, "Milo", "pending")]
                     } else if sample {
                         vec![
@@ -524,7 +534,7 @@ impl Panel {
                                 keyboard: None,
                                 mouse: None,
                                 browse: None,
-                                mic: None,
+                                mic: None, cam: None,
                             },
                             Friend {
                                 id: "00000000-0000-4000-8000-000000000003".into(),
@@ -536,7 +546,7 @@ impl Panel {
                                 keyboard: None,
                                 mouse: None,
                                 browse: None,
-                                mic: None,
+                                mic: None, cam: None,
                             },
                             Friend {
                                 id: "00000000-0000-4000-8000-000000000004".into(),
@@ -548,7 +558,7 @@ impl Panel {
                                 keyboard: None,
                                 mouse: None,
                                 browse: None,
-                                mic: None,
+                                mic: None, cam: None,
                             },
                         ]
                     } else {
@@ -566,19 +576,19 @@ impl Panel {
                     busy: false,
                     friend_computers: if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("owned")) {
                         vec![
-                            FriendComputer { id: "00000000-0000-4000-8000-000000000020".into(), name: "Jamie's desktop".into(), platform: "windows".into(), owner_handle: "Jamie".into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false },
-                            FriendComputer { id: "00000000-0000-4000-8000-000000000021".into(), name: "Riley's laptop".into(), platform: "linux".into(), owner_handle: "Riley".into(), connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: false },
+                            FriendComputer { id: "00000000-0000-4000-8000-000000000020".into(), name: "Jamie's desktop".into(), platform: "windows".into(), owner_handle: "Jamie".into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false, cam: false },
+                            FriendComputer { id: "00000000-0000-4000-8000-000000000021".into(), name: "Riley's laptop".into(), platform: "linux".into(), owner_handle: "Riley".into(), connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: false, cam: false },
                         ]
                     } else if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("friends-mock")) {
                         [("GAMER-PC", "Jamie", 40), ("Office", "Jamie", 41), ("Laptop", "Jamie", 42), ("ROOK-RIG", "Rook", 43), ("HTPC", "Rook", 44), ("STUDIO", "Sasha", 45)].iter()
-                            .map(|(name, owner, n)| FriendComputer { id: format!("00000000-0000-4000-8000-0000000000{n}"), name: (*name).into(), platform: "windows".into(), owner_handle: (*owner).into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false }).collect()
+                            .map(|(name, owner, n)| FriendComputer { id: format!("00000000-0000-4000-8000-0000000000{n}"), name: (*name).into(), platform: "windows".into(), owner_handle: (*owner).into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false, cam: false }).collect()
                     } else if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("friends-many")) {
                         // A friend with more computers than fit, to check the page scrolls.
-                        (0..7).map(|i| FriendComputer { id: format!("00000000-0000-4000-8000-0000000000{:02}", 30 + i), name: format!("Jamie's PC {}", i + 1), platform: "windows".into(), owner_handle: "Jamie".into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false }).collect()
+                        (0..7).map(|i| FriendComputer { id: format!("00000000-0000-4000-8000-0000000000{:02}", 30 + i), name: format!("Jamie's PC {}", i + 1), platform: "windows".into(), owner_handle: "Jamie".into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false, cam: false }).collect()
                     } else {
                         Vec::new()
                     },
-                                        selected: None, show_computers: false, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
+                                        selected: None, show_computers: false, friend_selected: std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("friend-open")).then(|| "00000000-0000-4000-8000-000000000101".into()), computer_filter: String::new(), last_computer: String::new(),
                     guest_choice: None,
                     guest_waiting: None,
                     session_open: false,
@@ -1305,6 +1315,12 @@ impl Panel {
                                 this.send(Command::Action(Action::Mic { id: friend.id.clone(), on: mic }));
                             }
                         }
+                        if friend.cam.is_some() {
+                            let mut cam = friend.cam();
+                            if ui.add_enabled_ui(!this.busy, |ui| design::switch_row(ui, &mut cam, "Use their camera")).inner {
+                                this.send(Command::Action(Action::Cam { id: friend.id.clone(), on: cam }));
+                            }
+                        }
                     }
                 });
             }
@@ -1699,7 +1715,7 @@ fn action_request(action: &Action) -> Result<(Method, String), String> {
         Action::Remove(id) => (Method::DELETE, format!("/v1/friends/{}", path_id(id)?)),
         Action::Block(id) => (Method::PUT, format!("/v1/blocks/{}", path_id(id)?)),
         Action::Unblock(id) => (Method::DELETE, format!("/v1/blocks/{}", path_id(id)?)),
-        Action::Setting { id, .. } | Action::Input { id, .. } | Action::Mic { id, .. } => (Method::PUT, format!("/v1/friends/{}/settings", path_id(id)?)),
+        Action::Setting { id, .. } | Action::Input { id, .. } | Action::Mic { id, .. } | Action::Cam { id, .. } => (Method::PUT, format!("/v1/friends/{}/settings", path_id(id)?)),
     })
 }
 fn action_body(action: &Action) -> Option<Value> {
@@ -1710,6 +1726,7 @@ fn action_body(action: &Action) -> Option<Value> {
             None => json!({"keyboard": keyboard, "mouse": mouse}),
         }),
         Action::Mic { on, .. } => Some(json!({"mic": on})),
+        Action::Cam { on, .. } => Some(json!({"cam": on})),
         _ => None,
     }
 }
@@ -2558,7 +2575,7 @@ mod tests {
         assert!(!u.visible);
     }
     fn friend(id: &str, state: &str, requester: &str) -> Friend {
-        Friend { id: id.into(), handle: id.into(), state: state.into(), requester: requester.into(), input: "view".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None, mic: None }
+        Friend { id: id.into(), handle: id.into(), state: state.into(), requester: requester.into(), input: "view".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None, mic: None, cam: None }
     }
     #[test]
     fn a_friend_who_connects_is_announced_once_and_not_on_start() {
@@ -2971,7 +2988,7 @@ mod mic_tests {
 
     #[test]
     fn the_microphone_is_asked_for_only_where_the_owner_allows_it() {
-        let mut computer = FriendComputer { id: "c".into(), name: "PC".into(), platform: "linux".into(), owner_handle: "o".into(), connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: false };
+        let mut computer = FriendComputer { id: "c".into(), name: "PC".into(), platform: "linux".into(), owner_handle: "o".into(), connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: false, cam: false };
         assert!(!connect_permissions(&computer).contains(&"mic".to_string()));
         computer.mic = true;
         assert!(connect_permissions(&computer).contains(&"mic".to_string()));
@@ -2979,5 +2996,16 @@ mod mic_tests {
         let old: Friend = serde_json::from_value(serde_json::json!({"id":"a","handle":"a","state":"accepted","requester":"a","input":"view","connect":"ask"})).unwrap();
         assert_eq!(old.mic, None, "an older service: the switch stays hidden");
         assert!(!old.mic());
+    }
+
+    #[test]
+    fn the_camera_is_asked_for_only_where_the_owner_allows_it() {
+        let mut computer = FriendComputer { id: "c".into(), name: "PC".into(), platform: "linux".into(), owner_handle: "o".into(), connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: true, cam: false };
+        assert!(!connect_permissions(&computer).contains(&"cam".to_string()), "the microphone doesn't carry the camera");
+        computer.cam = true;
+        assert!(connect_permissions(&computer).contains(&"cam".to_string()));
+        assert_eq!(action_body(&Action::Cam { id: "a".into(), on: true }), Some(serde_json::json!({"cam": true})));
+        let old: Friend = serde_json::from_value(serde_json::json!({"id":"a","handle":"a","state":"accepted","requester":"a","input":"view","connect":"ask","mic":true})).unwrap();
+        assert_eq!(old.cam, None, "an older service: the switch stays hidden");
     }
 }

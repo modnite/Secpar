@@ -147,6 +147,7 @@ pub fn verify(
         "files",
         "browse",
         "mic",
+        "cam",
     ];
     let mut permissions = BTreeSet::new();
     for permission in claims.permissions {

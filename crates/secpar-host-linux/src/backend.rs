@@ -1018,14 +1018,14 @@ impl OwnerSession {
         });
         None
     }
-    /// `dev.start` for the camera: the owner's own devices only, when Hosting allows it.
+    /// `dev.start` for the camera: checks this computer's setting and the friend's gate.
     fn cam_start(&mut self) -> Option<ServerMsg> {
         let stop = |code: &str, msg: &str| Some(ServerMsg::DevStop { kind: "cam".into(), code: code.into(), msg: msg.into() });
-        if self.gate.is_some() {
-            return stop("not_allowed", "Only the owner's own devices can send a camera to this computer.");
-        }
         if !self.store.lock().unwrap().config().allow_cam {
             return stop("off_on_host", "Cameras from devices are off in this computer's Hosting settings.");
+        }
+        if self.gate.as_ref().is_some_and(|g| !g.has("cam")) {
+            return stop("not_allowed", "The owner has not allowed your camera on this computer.");
         }
         let available = crate::cam::available();
         {

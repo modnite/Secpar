@@ -83,7 +83,7 @@ pub enum Event {
 /// A friend's line when the host owner changes their keyboard, mouse or microphone mid-session:
 /// "Keyboard access off", "Keyboard and mouse access on".
 pub fn access_notice(v:&Value)->Option<String> {
-    let names=|key:&str|->Vec<&'static str>{v[key].as_array().map(|a|a.iter().filter_map(|x|match x.as_str()?{"keyboard"=>Some("keyboard"),"mouse"=>Some("mouse"),"mic"=>Some("microphone"),_=>None}).collect()).unwrap_or_default()};
+    let names=|key:&str|->Vec<&'static str>{v[key].as_array().map(|a|a.iter().filter_map(|x|match x.as_str()?{"keyboard"=>Some("keyboard"),"mouse"=>Some("mouse"),"mic"=>Some("microphone"),"cam"=>Some("camera"),_=>None}).collect()).unwrap_or_default()};
     let line=|n:Vec<&str>,state:&str|{
         let list=match n.as_slice(){[one]=>one.to_string(),[rest@..,last]=>format!("{} and {last}",rest.join(", ")),[]=>return None};
         let mut c=list.chars();Some(format!("{}{} access {state}",c.next()?.to_uppercase(),c.as_str()))
@@ -481,6 +481,7 @@ mod access_tests {
         assert_eq!(n(json!({"t":"access","off":["keyboard"],"on":[],"by":"che"})).as_deref(),Some("Keyboard access off"));
         assert_eq!(n(json!({"t":"access","off":["keyboard","mouse"],"on":[]})).as_deref(),Some("Keyboard and mouse access off"));
         assert_eq!(n(json!({"t":"access","off":[],"on":["mic"]})).as_deref(),Some("Microphone access on"));
+        assert_eq!(n(json!({"t":"access","off":["cam"]})).as_deref(),Some("Camera access off"));
         assert_eq!(n(json!({"t":"access","off":[],"on":[]})),None);
         assert_eq!(n(json!({"t":"access","off":["printer"]})),None);
     }

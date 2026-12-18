@@ -24,6 +24,7 @@ class AccountActions(
     val friendInput: (String, Boolean?, Boolean?) -> Unit = { _, _, _ -> },
     val friendBrowse: (String, Boolean) -> Unit = { _, _ -> },
     val friendMic: (String, Boolean) -> Unit = { _, _ -> },
+    val friendCam: (String, Boolean) -> Unit = { _, _ -> },
     val answer: (Answer, String) -> Unit = { _, _ -> },
     /** Ask to use a friend's computer with these permissions. */
     val connectFriend: (FriendComputer, List<String>, com.pcremote.nav.Mode) -> Unit = { _, _, _ -> },

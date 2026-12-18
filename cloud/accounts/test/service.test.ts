@@ -56,6 +56,7 @@ class Database {
     this.db.exec(readFileSync(new URL("../migrations/0016_friend_mic.sql", import.meta.url), "utf8"));
     this.db.exec(readFileSync(new URL("../migrations/0017_two_step.sql", import.meta.url), "utf8"));
     this.db.exec(readFileSync(new URL("../migrations/0018_linked_devices.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0019_friend_cam.sql", import.meta.url), "utf8"));
   }
   prepare(sql: string) {
     return new Statement(this.db, sql);
@@ -758,7 +759,7 @@ describe("per-friend host settings", () => {
     call("/v1/requests", actor, "POST", { computer: host, permissions });
   it("defaults to view only and ask each time", async () => {
     await friendship();
-    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "view", connect: "ask", keyboard: false, mouse: false, browse: false, mic: false });
+    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "view", connect: "ask", keyboard: false, mouse: false, browse: false, mic: false, cam: false });
     const list = await (await call("/v1/friends", "alice")).json();
     expect(list[0]).toMatchObject({ input: "view", connect: "ask" });
   });
@@ -767,12 +768,12 @@ describe("per-friend host settings", () => {
     await friendship();
     expect((await settings("alice", "mallory", { input: "full" })).status).toBe(404);
     expect((await settings("alice", "bob", { input: "full" })).status).toBe(200);
-    expect(await (await settings("bob", "alice")).json()).toEqual({ input: "view", connect: "ask", keyboard: false, mouse: false, browse: false, mic: false });
+    expect(await (await settings("bob", "alice")).json()).toEqual({ input: "view", connect: "ask", keyboard: false, mouse: false, browse: false, mic: false, cam: false });
     expect((await settings("alice", "bob", {})).status).toBe(400);
     expect((await settings("alice", "bob", { input: "admin" })).status).toBe(400);
     expect((await settings("alice", "bob", { connect: "never" })).status).toBe(400);
     expect((await settings("alice", "bob", { connect: "always" })).status).toBe(200);
-    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "full", connect: "always", keyboard: true, mouse: true, browse: false, mic: false });
+    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "full", connect: "always", keyboard: true, mouse: true, browse: false, mic: false, cam: false });
   });
   it("strips keyboard and mouse for a view only friend and refuses input only requests", async () => {
     await friendship();
@@ -803,20 +804,33 @@ describe("per-friend host settings", () => {
     const list = await (await call("/v1/friends", "alice")).json();
     expect(list[0]).toMatchObject({ mic: true });
   });
+  it("leaves the camera out until the owner allows it", async () => {
+    await friendship();
+    const host = await computer();
+    const before = await (await ask(host, ["view", "cam"])).json();
+    expect(before.permissions).toEqual(["view"]);
+    expect((await settings("alice", "bob", { cam: 1 })).status).toBe(400);
+    expect((await settings("alice", "bob", { cam: true })).status).toBe(200);
+    expect(await (await settings("alice", "bob")).json()).toMatchObject({ mic: false, cam: true });
+    const after = await (await ask(host, ["view", "cam"])).json();
+    expect(after.permissions).toEqual(["cam", "view"]);
+    const list = await (await call("/v1/friends", "alice")).json();
+    expect(list[0]).toMatchObject({ cam: true });
+  });
   it("lets keyboard and mouse be allowed apart and tells the host", async () => {
     await friendship();
     const host = await computer();
     expect((await settings("alice", "bob", { keyboard: true })).status).toBe(200);
-    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "view", connect: "ask", keyboard: true, mouse: false, browse: false, mic: false });
+    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "view", connect: "ask", keyboard: true, mouse: false, browse: false, mic: false, cam: false });
     const made = await (await ask(host, ["view", "keyboard", "mouse"])).json();
     expect(made.permissions).toEqual(["keyboard", "view"]);
     expect((await call(`/v1/requests/${made.id}/approve`, "alice", "POST", { permissions: ["view", "mouse"] })).status).toBe(400);
     expect((await settings("alice", "bob", { mouse: true })).status).toBe(200);
-    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "full", connect: "ask", keyboard: true, mouse: true, browse: false, mic: false });
+    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "full", connect: "ask", keyboard: true, mouse: true, browse: false, mic: false, cam: false });
     expect((await settings("alice", "bob", { keyboard: "yes" })).status).toBe(400);
     // Choosing the single setting again decides both.
     await settings("alice", "bob", { input: "view" });
-    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "view", connect: "ask", keyboard: false, mouse: false, browse: false, mic: false });
+    expect(await (await settings("alice", "bob")).json()).toEqual({ input: "view", connect: "ask", keyboard: false, mouse: false, browse: false, mic: false, cam: false });
     const list = await (await call("/v1/friends", "alice")).json();
     expect(list[0]).toMatchObject({ keyboard: false, mouse: false });
   });

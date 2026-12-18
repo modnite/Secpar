@@ -215,15 +215,17 @@ private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: Acc
         if (friend.accepted && settingsOpen) Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(c.bg).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("What they can do", color = c.textDim, style = MaterialTheme.typography.bodySmall)
+            // The connect choice gets its own line: beside five toggles it shrank to one letter.
+            FlatDropdown("", if (friend.connect == "always") "Any time" else "Ask first", listOf("Any time", "Ask first"), { i ->
+                val value = if (i == 0) "always" else "ask"
+                if (value != friend.connect) acts.friendSetting(friend.id, null, value)
+            }, Modifier.fillMaxWidth())
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FlatDropdown("", if (friend.connect == "always") "Any time" else "Ask first", listOf("Any time", "Ask first"), { i ->
-                    val value = if (i == 0) "always" else "ask"
-                    if (value != friend.connect) acts.friendSetting(friend.id, null, value)
-                }, Modifier.weight(1f))
-                PermissionToggle(R.drawable.lucide_keyboard, "Keyboard", friend.keyboard, Modifier) { acts.friendInput(friend.id, !friend.keyboard, null) }
-                PermissionToggle(R.drawable.lucide_mouse, "Mouse", friend.mouse, Modifier) { acts.friendInput(friend.id, null, !friend.mouse) }
-                PermissionToggle(R.drawable.lucide_folder, "Files", friend.browse, Modifier) { acts.friendBrowse(friend.id, !friend.browse) }
-                friend.mic?.let { mic -> PermissionToggle(R.drawable.lucide_mic, "Microphone", mic, Modifier) { acts.friendMic(friend.id, !mic) } }
+                PermissionToggle(R.drawable.lucide_keyboard, "Keyboard", friend.keyboard, Modifier.weight(1f)) { acts.friendInput(friend.id, !friend.keyboard, null) }
+                PermissionToggle(R.drawable.lucide_mouse, "Mouse", friend.mouse, Modifier.weight(1f)) { acts.friendInput(friend.id, null, !friend.mouse) }
+                PermissionToggle(R.drawable.lucide_folder, "Files", friend.browse, Modifier.weight(1f)) { acts.friendBrowse(friend.id, !friend.browse) }
+                friend.mic?.let { mic -> PermissionToggle(R.drawable.lucide_mic, "Microphone", mic, Modifier.weight(1f)) { acts.friendMic(friend.id, !mic) } }
+                friend.cam?.let { cam -> PermissionToggle(R.drawable.lucide_video, "Camera", cam, Modifier.weight(1f)) { acts.friendCam(friend.id, !cam) } }
             }
         }
     }
@@ -233,7 +235,7 @@ private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: Acc
 @Composable
 private fun PermissionToggle(@androidx.annotation.DrawableRes icon: Int, label: String, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val c = LocalMidnight.current
-    Box(modifier.size(width = 44.dp, height = 32.dp).clip(com.pcremote.ui.theme.MidnightShapes.control).background(if (on) c.surfaceHigh else c.surface)
+    Box(modifier.height(32.dp).clip(com.pcremote.ui.theme.MidnightShapes.control).background(if (on) c.surfaceHigh else c.surface)
         .border(1.dp, if (on) c.accent else c.controlBorder, com.pcremote.ui.theme.MidnightShapes.control)
         .toggleable(value = on, role = androidx.compose.ui.semantics.Role.Switch) { onClick() }
         .semantics { contentDescription = label },

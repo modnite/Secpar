@@ -67,7 +67,7 @@ class ScreensRenderTest {
         OwnedComputer(id(2), "Old host", "linux", null, false, false)))
     private val friendsFull = signedIn.copy(
         friends = listOf(
-            Friend(id(11), "jamie", "accepted", owner, input = "full"),
+            Friend(id(11), "jamie", "accepted", owner, input = "full", mic = false, cam = true),
             Friend(id(12), "rook", "accepted", owner),
             Friend(id(13), "sasha_with_a_really_long_username", "accepted", owner),
             Friend(id(14), "milo", "pending", id(14)),

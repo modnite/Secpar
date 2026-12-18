@@ -40,6 +40,7 @@ const permissions = new Set([
   "files",
   "browse",
   "mic",
+  "cam",
 ]);
 const STATE = "__Host-secpar-oauth";
 const seconds = () => Math.floor(Date.now() / 1000);
@@ -526,7 +527,7 @@ export async function handle(
         deny(403, "friend_access_required");
       const policy = await friendSettings(env, host.owner, me.id);
       // A view only friend never gets keyboard or mouse, whatever the app asks for.
-      const allowed = requested.filter((p) => (p !== "keyboard" || policy.keyboard) && (p !== "mouse" || policy.mouse) && (p !== "browse" || policy.browse) && (p !== "mic" || policy.mic));
+      const allowed = requested.filter((p) => (p !== "keyboard" || policy.keyboard) && (p !== "mouse" || policy.mouse) && (p !== "browse" || policy.browse) && (p !== "mic" || policy.mic) && (p !== "cam" || policy.cam));
       if (!allowed.length) deny(403, "input_not_allowed");
       const id = crypto.randomUUID();
       const auto = policy.connect === "always";
@@ -590,7 +591,7 @@ export async function handle(
         const may = await friendSettings(env, row.owner, row.guest);
         // Settings changed since the request leave out what is no longer allowed, rather than
         // making the owner's approval fail.
-        const approved = asked.filter((p) => (p !== "keyboard" || may.keyboard) && (p !== "mouse" || may.mouse) && (p !== "browse" || may.browse) && (p !== "mic" || may.mic));
+        const approved = asked.filter((p) => (p !== "keyboard" || may.keyboard) && (p !== "mouse" || may.mouse) && (p !== "browse" || may.browse) && (p !== "mic" || may.mic) && (p !== "cam" || may.cam));
         if (!approved.length) deny(400, "input_not_allowed");
         const changed = await q(
           env,

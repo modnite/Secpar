@@ -30,6 +30,8 @@ pub struct Policy {
     pub mouse: Option<bool>,
     /// The friend may send a microphone to this computer. Off unless the owner turned it on.
     pub mic: bool,
+    /// The friend may send a camera to this computer. Off unless the owner turned it on.
+    pub cam: bool,
 }
 impl Policy {
     pub fn allows_keyboard(&self) -> bool {
@@ -118,6 +120,8 @@ struct GateState {
     mouse_on: AtomicBool,
     /// The owner took the microphone away during the session (it is never given beyond the grant).
     mic_off: AtomicBool,
+    /// The same for the camera.
+    cam_off: AtomicBool,
     streaming: AtomicBool,
     announced: AtomicBool,
     /// The owner's live choices have been applied once (the first recheck after admission).
@@ -134,7 +138,7 @@ impl PartialEq for Gate {
 impl Eq for Gate {}
 impl Gate {
     fn new(permissions: BTreeSet<String>) -> Self {
-        Self(Arc::new(GateState { permissions, open: AtomicBool::new(true), keyboard_off: AtomicBool::new(false), mouse_off: AtomicBool::new(false), keyboard_on: AtomicBool::new(false), mouse_on: AtomicBool::new(false), mic_off: AtomicBool::new(false), streaming: AtomicBool::new(false), announced: AtomicBool::new(false), checked: AtomicBool::new(false), handle: std::sync::Mutex::new(String::new()), closed: tokio::sync::Notify::new(), reason: std::sync::Mutex::new("ended") }))
+        Self(Arc::new(GateState { permissions, open: AtomicBool::new(true), keyboard_off: AtomicBool::new(false), mouse_off: AtomicBool::new(false), keyboard_on: AtomicBool::new(false), mouse_on: AtomicBool::new(false), mic_off: AtomicBool::new(false), cam_off: AtomicBool::new(false), streaming: AtomicBool::new(false), announced: AtomicBool::new(false), checked: AtomicBool::new(false), handle: std::sync::Mutex::new(String::new()), closed: tokio::sync::Notify::new(), reason: std::sync::Mutex::new("ended") }))
     }
     pub fn has(&self, permission: &str) -> bool {
         self.0.open.load(Ordering::SeqCst)
@@ -144,6 +148,7 @@ impl Gate {
             && !(self.0.keyboard_off.load(Ordering::SeqCst) && permission == "keyboard")
             && !(self.0.mouse_off.load(Ordering::SeqCst) && permission == "mouse")
             && !(self.0.mic_off.load(Ordering::SeqCst) && permission == "mic")
+            && !(self.0.cam_off.load(Ordering::SeqCst) && permission == "cam")
     }
     pub fn view(&self) -> bool {
         self.has("view")
@@ -247,6 +252,10 @@ impl Gate {
     pub fn set_mic(&self, on: bool) {
         self.0.mic_off.store(!on, Ordering::SeqCst);
     }
+    /// As `set_mic`, for the camera.
+    pub fn set_cam(&self, on: bool) {
+        self.0.cam_off.store(!on, Ordering::SeqCst);
+    }
 }
 /// `signed` is the permission set of the verified grant.
 pub fn admit(
@@ -271,6 +280,7 @@ pub fn admit(
             "keyboard" => policy.allows_keyboard(),
             "mouse" => policy.allows_mouse(),
             "mic" => policy.mic,
+            "cam" => policy.cam,
             _ => true,
         })
         .cloned()
@@ -404,6 +414,22 @@ mod tests {
         assert!(full.mouse(), "and given back");
         full.close();
         assert!(!full.keyboard(), "a closed gate allows nothing");
+    }
+    #[test]
+    fn camera_reaches_a_friend_only_when_the_owner_allows_it() {
+        let r = Roster::parse(&json!([
+            {"id":"eve","handle":"eve","input":"view","connect":"always","cam":true},
+            {"id":"fay","handle":"fay","input":"full","connect":"always","mic":true},
+        ]))
+        .unwrap();
+        let Admission::Allow(eve) = admit(&r, &lease("eve", &["view", "cam"], true), &set(&["view", "cam"]), "eve").unwrap() else { panic!() };
+        assert!(eve.has("cam"));
+        eve.set_cam(false);
+        assert!(!eve.has("cam") && eve.view(), "the owner can take the camera away mid-session");
+        eve.set_cam(true);
+        assert!(eve.has("cam"));
+        let Admission::Allow(fay) = admit(&r, &lease("fay", &["view", "cam"], true), &set(&["view", "cam"]), "fay").unwrap() else { panic!() };
+        assert!(fay.view() && !fay.has("cam"), "absent means off, and the microphone doesn't carry the camera");
     }
     #[test]
     fn mic_reaches_a_friend_only_when_the_owner_allows_it() {
