@@ -1,0 +1,41 @@
+{
+  "mode": "score",
+  "round": "1",
+  "criteria": [
+    "clarity",
+    "consistency",
+    "fit",
+    "hierarchy",
+    "polish"
+  ],
+  "judges": {
+    "gpt": {
+      "scores": {
+        "hierarchy": 8,
+        "fit": 7,
+        "consistency": 8,
+        "clarity": 6,
+        "polish": 8,
+        "overall": 7
+      },
+      "verdict": "Secpar looks distinctive and makes connecting effortless, with a genuinely good landscape preview, but cramped desktop layouts, contradictory status messages and uneven finishing keep it short of high-end polish.",
+      "findings": 18,
+      "high": 2
+    },
+    "deepseek": {
+      "scores": {
+        "hierarchy": 6,
+        "fit": 5,
+        "consistency": 5,
+        "clarity": 5,
+        "polish": 7,
+        "overall": 6
+      },
+      "verdict": "A confident, good-looking dark Signal UI that nails the headline screen on every platform, but small-window breakage, cross-platform drift and a few unclear states keep it short of the high-end polish it aims for.",
+      "findings": 24,
+      "high": 1
+    }
+  },
+  "noVerdict": {},
+  "complete": true
+}

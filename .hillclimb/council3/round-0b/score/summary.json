@@ -1,0 +1,41 @@
+{
+  "mode": "score",
+  "round": "0b",
+  "criteria": [
+    "clarity",
+    "consistency",
+    "fit",
+    "hierarchy",
+    "polish"
+  ],
+  "judges": {
+    "gpt": {
+      "scores": {
+        "hierarchy": 8,
+        "fit": 7,
+        "consistency": 7,
+        "clarity": 6,
+        "polish": 8,
+        "overall": 7
+      },
+      "verdict": "Secpar has a distinctive, attractive identity and a strong connection screen, but cramped small-window layouts, inconsistent settings controls and confusing status information keep it short of a high-end finish.",
+      "findings": 22,
+      "high": 2
+    },
+    "deepseek": {
+      "scores": {
+        "hierarchy": 7,
+        "fit": 6,
+        "consistency": 5,
+        "clarity": 5,
+        "polish": 7,
+        "overall": 6
+      },
+      "verdict": "A confident, well-crafted 'Signal' skin with a genuinely good Connect-led hero and a fixed landscape preview, let down by an unfinished Android responsive/consistency pass (stretched landscape layouts, checkboxes instead of toggles on General, a Friends tab that vanishes on Settings > Client, missing Security) plus a few redundant-cue and state-clarity slips.",
+      "findings": 26,
+      "high": 3
+    }
+  },
+  "noVerdict": {},
+  "complete": true
+}

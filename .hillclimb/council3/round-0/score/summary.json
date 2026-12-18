@@ -1,0 +1,41 @@
+{
+  "mode": "score",
+  "round": "0",
+  "criteria": [
+    "clarity",
+    "consistency",
+    "fit",
+    "hierarchy",
+    "polish"
+  ],
+  "judges": {
+    "gpt": {
+      "scores": {
+        "hierarchy": 8,
+        "fit": 7,
+        "consistency": 7,
+        "clarity": 6,
+        "polish": 8,
+        "overall": 7
+      },
+      "verdict": "Secpar has a distinctive, attractive identity and a strong connection screen, but cramped small-window layouts, inconsistent controls and confusing status information keep it from feeling fully polished.",
+      "findings": 23,
+      "high": 1
+    },
+    "deepseek": {
+      "scores": {
+        "hierarchy": 6,
+        "fit": 5,
+        "consistency": 5,
+        "clarity": 5,
+        "polish": 7,
+        "overall": 6
+      },
+      "verdict": "A confident, genuinely polished Signal-style UI on the main flows, held back by cross-platform control inconsistencies, collapsed/missing states and small-window layout defects.",
+      "findings": 26,
+      "high": 4
+    }
+  },
+  "noVerdict": {},
+  "complete": true
+}

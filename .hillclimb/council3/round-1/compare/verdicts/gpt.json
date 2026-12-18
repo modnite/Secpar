@@ -1,0 +1,67 @@
+{
+  "better": {
+    "hierarchy": "A",
+    "fit": "A",
+    "consistency": "A",
+    "clarity": "A",
+    "polish": "A",
+    "overall": "A"
+  },
+  "why": "A handles narrow screens better, keeps settings controls consistent across platforms and removes distracting repetition. The main connection experience is identical, but A makes the surrounding tasks easier to scan and feels more deliberately finished.",
+  "regressions": [
+    {
+      "worse_in": "B",
+      "evidence": "desktop/files-sample-640x400.png, Transfers heading and summary immediately below",
+      "what": "The heading says '2 going' while the next line says '2 running, 1 failed'. The repeated count adds clutter and uses two terms for the same state."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "desktop/settings-host-sample-1280x720.png and desktop/settings-host-sample-640x400.png, Studio PC field beneath Host",
+      "what": "The oversized computer name competes with the page heading and consumes extra vertical space, pushing connection and access controls farther down."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "desktop/settings-general-sample-1280x720.png, bottom of Security",
+      "what": "The row label 'Sign out of every device' repeats the adjacent 'Sign out everywhere' action. A distinguishes the scope from the action more concisely."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "desktop/signin-1280x720.png, desktop/signin-640x400.png, android/computers-empty-phone.png, android/computers-empty-land.png and android/computers-empty-dex.png, links beneath Sign in",
+      "what": "Create an account and Forgot password bunch together on the left. A separates the two destinations and aligns them with opposite edges of the form."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "android/computers-empty-land.png, sign-in form",
+      "what": "The fields and primary button stretch across nearly the entire landscape window. A's narrower centered form keeps the task visually focused and better matches desktop and DeX."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "desktop/stream-stats-menu-sample-1280x720.png and desktop/stream-stats-menu-sample-640x400.png, final lines of Video statistics",
+      "what": "The codec is appended to the decoded and drawn frame counts, leaving a trailing separator and 'software' stranded on the next line. A keeps the codec and decoding method together."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "android/friends-phone.png, beneath Blocked people and beside riley",
+      "what": "The detached 'Friend request sent' message duplicates the existing 'Request sent' status beside riley and makes the confirmation less clearly associated with its recipient."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "android/friends-small.png, milo's incoming request",
+      "what": "Keeping Decline and Accept alongside the identity squeezes 'Friend request' into two lines with an ellipsis. A moves the actions underneath, preserving the full label and providing larger buttons."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "android/settings-phone.png and android/settings-dex.png, card between Sound and clipboard and Touch",
+      "what": "The heading 'Microphone and camera' promises a camera control that the card does not contain, then repeats 'Microphone' above its only selector. The extra line also pushes Touch farther down."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "android/settings-general-phone.png, android/settings-general-land.png and android/settings-general-dex.png, Show me in search and Notify me of requests",
+      "what": "Faint left-aligned checkboxes replace the clearer right-aligned switches used for comparable preferences elsewhere. This breaks alignment and control consistency, including with the Logs switch on the same page and Show me in search on desktop."
+    }
+  ],
+  "mapping": {
+    "A": "new",
+    "B": "kept"
+  }
+}
