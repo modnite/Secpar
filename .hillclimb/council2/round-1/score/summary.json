@@ -1,0 +1,41 @@
+{
+  "mode": "score",
+  "round": "1",
+  "criteria": [
+    "clarity",
+    "consistency",
+    "fit",
+    "hierarchy",
+    "polish"
+  ],
+  "judges": {
+    "gpt": {
+      "scores": {
+        "hierarchy": 8,
+        "fit": 7,
+        "consistency": 8,
+        "clarity": 6,
+        "polish": 8,
+        "overall": 7
+      },
+      "verdict": "Secpar has a distinctive, polished identity and a genuinely good landscape preview, but cramped desktop layouts, inconsistent settings and ambiguous status information keep it short of a high-end finish.",
+      "findings": 20,
+      "high": 3
+    },
+    "gemini": {
+      "scores": {
+        "hierarchy": 7,
+        "fit": 5,
+        "consistency": 5,
+        "clarity": 5,
+        "polish": 6,
+        "overall": 5
+      },
+      "verdict": "Secpar has a crisp, bold Signal visual identity and strong primary hierarchy on the main Computers view, but repeated cross-platform inconsistencies, missing or contradictory controls in Friends and Settings, and clipping in small desktop and phone layouts hold the UI back from feeling finished.",
+      "findings": 28,
+      "high": 6
+    }
+  },
+  "noVerdict": {},
+  "complete": true
+}

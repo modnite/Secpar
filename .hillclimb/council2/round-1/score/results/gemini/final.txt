@@ -1,0 +1,216 @@
+```json
+{
+  "verdict": "Secpar has a crisp, bold Signal visual identity and strong primary hierarchy on the main Computers view, but repeated cross-platform inconsistencies, missing or contradictory controls in Friends and Settings, and clipping in small desktop and phone layouts hold the UI back from feeling finished.",
+  "scores": {
+    "hierarchy": 7,
+    "fit": 5,
+    "consistency": 5,
+    "clarity": 5,
+    "polish": 6,
+    "overall": 5
+  },
+  "findings": [
+    {
+      "criterion": "fit",
+      "severity": "high",
+      "evidence": "desktop/files-sample-640x400.png (Transfers section at bottom)",
+      "defect": "The Transfers header reports '2 running, 1 failed' beside Clear and Cancel downloads buttons, but zero transfer rows, progress bars, or failure details fit on screen.",
+      "fix": "Put the file browser and Transfers list inside a single page scroll container or toggleable drawer at small heights so active and failed transfers remain visible."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-640x400.png (File table third row)",
+      "defect": "The table clips the third row vertically right through 'budget.xlsx' (making it read like 'budaet.xlsx') while the path bar truncates the host computer name to '...'.",
+      "fix": "Give the file table explicit row-aligned clipping/scroll padding and show the remote computer name as a fixed chip before the scrollable path."
+    },
+    {
+      "criterion": "polish",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-640x400.png (Right edge of file table)",
+      "defect": "Unlike every other desktop view where the solid mint scrollbar handle sits flush at the window's right edge, the mint scrollbar handle sits inside the file table border right next to the row download icons.",
+      "fix": "Move scrolling to the outer page container so the solid mint scrollbar stays anchored at the window's right edge."
+    },
+    {
+      "criterion": "fit",
+      "severity": "high",
+      "evidence": "android/computers-signedin-small.png (Bottom edge of Studio computer card)",
+      "defect": "On a small portrait phone, 'Studio computer' wraps onto two lines and pushes the featured card down so its bottom mint border is clipped behind the bottom navigation bar.",
+      "fix": "Reduce the preview frame height and vertical card padding on compact portrait screens and add bottom clearance above the navigation bar."
+    },
+    {
+      "criterion": "polish",
+      "severity": "medium",
+      "evidence": "android/computers-signedin-small.png (Action chips under Connect and card top-right)",
+      "defect": "Inside the circular action chips, 'Trackpad' and 'Gamepad' text touches the inner circular border edges, and the bare '...' button floats high above the wrapped two-line 'Studio / computer' heading.",
+      "fix": "Widen the action chips into rounded pills or adjust label sizing so text has clear inner padding, and pin '...' inside an outlined circular button aligned to the card's top-right row."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "high",
+      "evidence": "android/settings-phone.png, android/settings-land.png, android/settings-dex.png, android/settings-small.png vs android/settings-general-phone.png, android/settings-general-land.png, android/settings-general-dex.png (Navigation bar and header)",
+      "defect": "All four Settings > Client screens omit both the Friends navigation tab and the (P) account avatar from the header/nav bar, whereas Settings > General displays both.",
+      "fix": "Keep the signed-in navigation tabs (Computers, Friends, Settings) and the (P) avatar persistent across both Client and General settings."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "android/computers-signedin-phone.png, android/settings-general-phone.png vs android/friends-phone.png, android/computers-error-phone.png, android/settings-phone.png (Top-right download/transfers icon)",
+      "defect": "The header tray icon switches arbitrarily between bright mint (Computers, Settings > General) and white (Friends, Computers > Error, Settings > Client) and omits the circular outlined button container used on Desktop.",
+      "fix": "Use one consistent outlined circular button style and icon color across all signed-in Android and Desktop screens."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "high",
+      "evidence": "desktop/settings-general-sample-1280x720.png vs android/settings-general-phone.png, android/settings-general-dex.png (General page sections)",
+      "defect": "Desktop General shows Security (Two-step sign-in, Linked devices, Sign out everywhere) and omits Appearance and Notify me of requests, whereas Android General shows Appearance and Notify me of requests while omitting Security and Linked devices.",
+      "fix": "Include Account, Security, Linked devices, Appearance, Updates, and Logs together on the single General page across both Desktop and Android."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "high",
+      "evidence": "android/settings-phone.png, android/settings-dex.png (Microphone card)",
+      "defect": "The Microphone card renders 'Microphone' as the bold card title and repeats 'Microphone' directly beneath it above the 'Automatic (earpiece)' dropdown.",
+      "fix": "Remove the duplicate field label inside the single-control card, or fold it into the Sound section."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "high",
+      "evidence": "desktop/settings-general-sample-1280x720.png, desktop/settings-general-sample-640x400.png (Account card vs Security > Linked devices)",
+      "defect": "The Account card reports 'This PC: Not linked' with a Link button directly above Security > Linked devices listing 'Desk PC Windows This device Active now', contradicting itself.",
+      "fix": "Separate host computer linking from account sign-in sessions in clear labels so the current device never reads as both 'Not linked' and 'This device' under Linked devices."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "desktop/friends-mock-sample-1280x720.png, desktop/friends-mock-sample-640x400.png (Top bar active Friends pill)",
+      "defect": "When the Friends tab is selected on Desktop, the '1' pending request count becomes invisible (mint text on mint fill, leaving blank space on the right of the pill) unlike Android where '1' switches to dark text.",
+      "fix": "Set the unread count inside the active Friends pill to the same dark ink color used for the icon and 'Friends' text."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "desktop/friends-mock-sample-1280x720.png, desktop/friends-mock-sample-640x400.png, android/friends-phone.png, android/friends-land.png, android/friends-dex.png, android/friends-small.png (Add a friend field)",
+      "defect": "The Add a friend / Username field has no visible Add or Send button on either Desktop or Android (and Android also omits 'You are @Player'), giving no clear submit affordance.",
+      "fix": "Place an explicit Add pill button beside or inside the username field on both platforms and display the user's own @handle on Android."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "desktop/friends-mock-sample-1280x720.png vs android/friends-phone.png, android/friends-many-phone.png (Offline friends and row action icons)",
+      "defect": "Desktop collapses offline friends (Dee, Kofi) into non-interactive chips with no settings or overflow actions and omits Blocked people, whereas Android keeps offline friends as full actionable rows with Blocked people below.",
+      "fix": "Keep per-friend settings and overflow actions available on offline friends on Desktop and include Blocked people on both platforms."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/friends-dex.png, android/friends-many-dex.png (Main list container)",
+      "defect": "The Friends list stays constrained to a narrow centered column taking roughly half the tablet/DeX screen width, leaving wide empty black voids on both sides.",
+      "fix": "Widen the Friends container on DeX/tablet windows to match Desktop's content width or arrange requests and friend rows into two columns."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/computers-signedin-land.png, android/computers-error-land.png (Area below Studio computer card)",
+      "defect": "Because the featured card stacks title, latency, full-width Connect, and five circular chips beside the thumbnail, it fills nearly the entire phone-landscape height and cuts off secondary computers to ~20dp dark slivers at the bottom.",
+      "fix": "Use a two-pane list-and-detail layout in phone landscape (matching DeX and Desktop) or reduce vertical height inside the featured card so other computers remain legible."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/stream-bar-land.png (Right-side stream bar icons)",
+      "defect": "Eleven icon buttons and dropdown chevrons are packed into a single slim pill bar in phone landscape, leaving tight horizontal spacing for touch targets.",
+      "fix": "Increase spacing between controls and move secondary stream toggles behind a compact overflow menu on phone landscape."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "desktop/stream-stats-menu-sample-1280x720.png, desktop/stream-stats-menu-sample-640x400.png, desktop/stream-stats-640x400.png (Floating stream bar and stats popover)",
+      "defect": "The stats popover anchors far to the left under '6 ms' while the stats button in the right half of the bar shows no active highlight, and at 640x400 the three left dropdowns collapse into unlabeled icons creating 12 consecutive icon-only buttons.",
+      "fix": "Anchor the stats panel to the control that opened it with a clear active pill state, and retain short labels like '720p' and 'Auto' on primary stream selectors."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "desktop/owned-preview-sample-1280x720.png, desktop/stream-stats-1280x720.png vs android/computers-signedin-phone.png, android/stream-bar-dex.png (Ping bar indicators)",
+      "defect": "Desktop ping bars include an orange short bar in the middle (against the rule keeping orange only in the logo and header line), whereas Android pads eight faint grey baseline dots on the left before seven mint bars, creating a visible gap before '15 ms', and narrow stream bars drop the ping bars completely.",
+      "fix": "Standardize on one mint-only, flush-left ping bar component across Desktop and Android without orange bars or left-side placeholder gaps."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-1280x720.png, desktop/files-sample-640x400.png (Top-right Close files button and path bar)",
+      "defect": "Files is a primary top-level navigation tab yet renders an isolated 'Close files' button at the top right, offers no obvious computer selector to switch hosts, and labels the cancel action 'Cancel downloads' even when uploads can run.",
+      "fix": "Remove 'Close files', add a host computer dropdown pill at the start of the path bar, and rename 'Cancel downloads' to 'Cancel all'."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "desktop/signin-1280x720.png, desktop/signin-640x400.png, android/computers-empty-phone.png, android/computers-empty-land.png, android/computers-empty-dex.png (Header and navigation tabs while signed out)",
+      "defect": "While signed out on 'Sign in to Secpar', the Computers tab pill stays highlighted as active and the header still displays the transfers tray icon (and Hosting pill on Desktop).",
+      "fix": "Clear the active tab highlight and hide account-scoped transfers chrome until the user signs in."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "desktop/settings-sample-1280x720.png vs android/settings-phone.png, android/settings-land.png, android/settings-dex.png (Settings > Client card rows and sub-nav)",
+      "defect": "Android stacks setting labels above left-aligned controls (leaving the right two-thirds of wide DeX cards empty) and omits '▸ Advanced', while phone landscape switches from the sidebar to a full-width segmented Client/General pill bar.",
+      "fix": "Use Desktop's left-label / right-control row alignment on wide Android layouts, keep '▸ Advanced' across platforms, and use the sidebar sub-navigation in landscape."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "android/computers-signedin-phone.png, android/computers-signedin-land.png, android/computers-signedin-dex.png, android/computers-signedin-small.png (Studio computer detail header)",
+      "defect": "The featured card shows a bright green status dot next to 'Studio computer' in addition to the mint card outline and green ping bars, stacking redundant online indicators that Desktop avoids.",
+      "fix": "Remove the green dot next to the computer name inside the selected detail card so online state is shown once via the live ping bars."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "desktop/owned-preview-sample-640x400.png (Left computer list sidebar)",
+      "defect": "At 640x400, the sidebar truncates 'Linux lapt...' and 'Jamie's des...' heavily and leaves the '@RILEY' group heading stranded alone at the bottom-left edge with its computer cut off.",
+      "fix": "Hide or shrink sidebar preview icons below ~720px width to give computer names room, and keep group headers attached to their first item when scrolling."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "android/settings-general-phone.png, android/settings-general-dex.png (Updates and help card)",
+      "defect": "Displaying bare '4.2.9' beside a bright mint 'Install' button makes it unclear whether 4.2.9 is the currently running version (matching 'Secpar 4.2.9' in the desktop stream stats) or an available update.",
+      "fix": "Add clear status labels such as 'Current: 4.2.8' and 'Update 4.2.9' next to the Install action."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "low",
+      "evidence": "desktop/settings-host-sample-1280x720.png, desktop/settings-host-sample-640x400.png (Top 'Studio PC' box)",
+      "defect": "'Studio PC' is wrapped in a full-width 2px bright-mint border with no field label, making an editable name look like an active focus callout louder than Connected now and Devices with access.",
+      "fix": "Give the host name field a subtle dark border like other inputs (mint only when focused) and pair it with a 'Computer name' label."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "low",
+      "evidence": "desktop/settings-general-sample-1280x720.png (Security card)",
+      "defect": "Inside Security, 'Two-step sign-in', 'Linked devices', 'Pairing history', and 'Every device' are packed together without hairline dividers or vertical spacing, flattening the sub-groups.",
+      "fix": "Insert subtle horizontal dividers and spacing between Two-step sign-in, Linked devices, and Sign out everywhere, and rename 'Pairing history' to 'Device history'."
+    },
+    {
+      "criterion": "polish",
+      "severity": "low",
+      "evidence": "android/computers-error-phone.png, android/computers-error-land.png, android/computers-error-dex.png (Top error banner)",
+      "defect": "The muted crimson 'Can't reach Secpar' text has low contrast against the dark banner card surface.",
+      "fix": "Lighten the error text to a brighter coral/red tint with higher contrast against the dark surface."
+    },
+    {
+      "criterion": "polish",
+      "severity": "low",
+      "evidence": "desktop/settings-sample-1280x720.png, android/settings-phone.png, android/settings-dex.png (Bitrate slider and OFF toggles)",
+      "defect": "The Bitrate slider places its thumb hard-left at 0 when set to 'Automatic', looking like zero bitrate, and OFF toggle thumbs vary between bright white on Android phone and muted grey on DeX and Desktop.",
+      "fix": "Style the Automatic slider thumb neutrally (or disable the track with a distinct state) and standardize the OFF toggle thumb color across all platforms."
+    }
+  ],
+  "strengths": [
+    "High-contrast Signal aesthetic: dark ink on bright mint primary pills (Connect, Accept, Sign in), bold geometric sans headings, and the thin mint/orange header divider give core actions immediate visual priority.",
+    "Strong primary Computers framing on Desktop, DeX, and Android phone portrait/landscape: switching to a thumbnail-left horizontal card in phone landscape resolves slit-like thumbnail compression on the active card.",
+    "Responsive Settings > Client Resolution controls: collapsing the multi-pill Resolution selector into a compact dropdown on narrow windows (640x400 desktop and small phone) keeps the setting usable without horizontal overflow."
+  ]
+}
+```
