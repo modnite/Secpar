@@ -23,8 +23,8 @@ android {
         minSdk 26
         targetSdk 36
 
-        versionName "4.2.8"
-        versionCode = 655
+        versionName "4.2.0-r61"
+        versionCode = 626
     }
 
     flavorDimensions.add("root")
@@ -109,12 +109,6 @@ android {
             useLegacyPackaging = true
         }
     }
-    // Screen renders on the JVM (Robolectric): ScreensRenderTest, run only with SECPAR_SCREENS set.
-    testOptions {
-        unitTests {
-            includeAndroidResources = true
-        }
-    }
 }
 
 if (!hasReleaseSigning) {
@@ -146,12 +140,28 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.bouncycastle:bcpkix-jdk18on:1.85' // test certificates only
     testImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2'
-    // Screen renders without an emulator (ScreensRenderTest).
-    testImplementation 'org.robolectric:robolectric:4.18.1'
-    testImplementation 'io.github.takahirom.roborazzi:roborazzi:1.82.0'
-    testImplementation 'io.github.takahirom.roborazzi:roborazzi-compose:1.82.0'
-    testImplementation 'androidx.compose.ui:ui-test-junit4'
-    debugImplementation 'androidx.compose.ui:ui-test-manifest'
 
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
+}
+
+// The unit-test JVM gets this machine's PATH as its java.library.path. One PATH entry with a stray
+// quote (for example `C:\Program Files\WSL"`) splits that JVM's command line at the next space, so
+// it fails with "Could not find or load main class Files\MPV" before any test runs. Quotes are
+// never valid in a Windows path. The Android plugin builds the test JVM's library path from this
+// Gradle process's own property just before the tests start, so clean it here for the test run
+// and put it back afterwards. (This process loaded its own native libraries at startup, so the
+// change does not affect it.)
+tasks.withType(Test).configureEach {
+    def original = null
+    doFirst {
+        original = System.getProperty('java.library.path')
+        if (original != null && original.contains('"')) {
+            System.setProperty('java.library.path', original.replace('"', ''))
+        }
+    }
+    doLast {
+        if (original != null) {
+            System.setProperty('java.library.path', original)
+        }
+    }
 }
