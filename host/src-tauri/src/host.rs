@@ -531,8 +531,12 @@ impl Session for HostSession {
                 if RUNNING.end(&self.device) {
                     crate::log::line("stream: this device started a new stream; its earlier one ended");
                 }
+                let cap_games = self.store.lock().unwrap().config().cap_games;
                 match StreamSession::start(p, bind, notify, self.stream_input()) {
-                    Ok((ready, s)) => {
+                    Ok((ready, mut s)) => {
+                        if cap_games {
+                            s.cap_games(fps);
+                        }
                         RUNNING.started(&self.device, s.ender());
                         self.stream = Some(s);
                         Some(ready)

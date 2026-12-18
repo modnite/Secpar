@@ -42,6 +42,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&dir)?;
     let identity = tls::Identity::load_or_create(&dir)?;
     let store = Arc::new(Mutex::new(Store::open(&dir)?));
+    // A games frame rate cap left on when the host last stopped mid-stream goes back first.
+    crate::win::framecap::restore_leftover();
     // Account-link failure must never interrupt existing owner connections.
     let account = crate::host_account::open(&dir, &identity.fingerprint_hex);
     let guests = account.as_ref().ok().map(|a| secpar_host_core::agent::GuestAdmission::new(a.clone()));

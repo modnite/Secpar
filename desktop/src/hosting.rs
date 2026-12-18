@@ -187,7 +187,7 @@ impl Panel {
             } else {
                 Vec::new()
             },
-            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"allow_mic":false,"allow_cam":false,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080"},"vdd":true,"displays":[],"encoders":[{"id":"nvenc","name":"NVIDIA NVENC","available":true},{"id":"ffmpeg-nvenc","name":"NVIDIA NVENC (FFmpeg)","available":true},{"id":"ffmpeg-amf","name":"AMD AMF","available":false,"reason":"Not available on this GPU"},{"id":"ffmpeg-qsv","name":"Intel Quick Sync","available":false,"reason":"Not available on this GPU"}],"pad":{"ok":true,"text":"Gamepad ready"},"mic":{"ok":true,"text":"Apps see it as Secpar Microphone"},"cam":{"ok":true,"text":"Apps see it as Secpar Camera"}}),
+            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"allow_mic":false,"allow_cam":false,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080","cap_games":std::env::var_os("SECPAR_REVIEW_CAP_GAMES").is_some()},"vdd":true,"displays":[],"encoders":[{"id":"nvenc","name":"NVIDIA NVENC","available":true},{"id":"ffmpeg-nvenc","name":"NVIDIA NVENC (FFmpeg)","available":true},{"id":"ffmpeg-amf","name":"AMD AMF","available":false,"reason":"Not available on this GPU"},{"id":"ffmpeg-qsv","name":"Intel Quick Sync","available":false,"reason":"Not available on this GPU"}],"pad":{"ok":true,"text":"Gamepad ready"},"mic":{"ok":true,"text":"Apps see it as Secpar Microphone"},"cam":{"ok":true,"text":"Apps see it as Secpar Camera"}}),
             error: String::new(),
             busy: false,
             refreshing: false,
@@ -785,7 +785,7 @@ impl Panel {
         if old!=(backend.clone(),preset.clone()) {self.send(Command::Patch(json!({"encoder":{"backend":backend,"preset":preset}})));}
     }
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
-        if cfg!(target_os = "linux") {
+        if cfg!(target_os = "linux") && !review_windows_host() {
             return self.linux_settings_ui(ui);
         }
         let config = self.settings["config"].clone();
@@ -830,6 +830,7 @@ impl Panel {
                 }
                 self.quality_ui(ui, &config);
                 self.encoder_ui(ui, &config);
+                self.cap_games_ui(ui, &config);
                 ui.label(egui::RichText::new("Changes apply to the next connection.").size(12.).color(design::MUTED));
             });
             design::group(ui, "Who can use it", |ui| {
@@ -876,6 +877,20 @@ impl Panel {
             });
         });
     }
+    /// A game that keeps an NVIDIA card fully busy makes every stream frame wait behind it (the
+    /// host's win::framecap). Windows hosts with NVIDIA's encoder only; an older host service has
+    /// no such setting and the row stays hidden.
+    fn cap_games_ui(&mut self, ui: &mut egui::Ui, config: &Value) {
+        let nvidia = self.settings["encoders"].as_array().into_iter().flatten()
+            .any(|c| c["id"].as_str() == Some("nvenc") && c["available"].as_bool() == Some(true));
+        if !(cfg!(windows) || review_windows_host()) || !nvidia || config.get("cap_games").is_none() {
+            return;
+        }
+        self.setting_toggle(ui, config, "cap_games", "Cap games while streaming", "");
+        if config["cap_games"].as_bool() == Some(true) {
+            ui.label(egui::RichText::new("While a device watches, games run at the stream's frame rate, here too, so the stream stays smooth.").size(12.).color(design::MUTED));
+        }
+    }
     fn setting_toggle(
         &mut self,
         ui: &mut egui::Ui,
@@ -891,6 +906,10 @@ impl Panel {
         }
         let _ = help;
     }
+}
+/// Layout review on Linux: the Windows host's settings (SECPAR_REVIEW_WINDOWS_HOST).
+fn review_windows_host() -> bool {
+    cfg!(feature = "ui-review") && std::env::var_os("SECPAR_REVIEW_WINDOWS_HOST").is_some()
 }
 pub(crate) fn paint_qr(ui: &mut egui::Ui, qr: &qrcode::QrCode) {
     // Integer-sized modules and a four-module quiet zone; never interpolate a QR.

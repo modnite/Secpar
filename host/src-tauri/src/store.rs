@@ -47,6 +47,9 @@ pub struct Config {
     pub virtual_display: bool,
     /// Its size, `WIDTHxHEIGHT`, one of win::vdd::SIZES.
     pub virtual_size: String,
+    /// While a device streams, NVIDIA's global Max Frame Rate is the stream's rate, so a game
+    /// leaves the GPU room to encode (win::framecap). Off: local play runs capped while watched.
+    pub cap_games: bool,
 }
 
 impl Default for Config {
@@ -68,6 +71,7 @@ impl Default for Config {
             previews: true,
             virtual_display: false,
             virtual_size: "1920x1080".into(),
+            cap_games: false,
         }
     }
 }
