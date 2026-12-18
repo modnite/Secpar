@@ -145,7 +145,8 @@ impl App {
             let width=ctx.content_rect().width();
             let decoder=self.client.active_decoder.as_ref().map(|d| {
                 let d = if self.full_colour {format!("{d} · 4:4:4")} else {d.clone()};
-                format!("{:.0} decoded · {:.0} drawn fps · {d}", self.frame_rates.3, self.frame_rates.4)
+                // Two lines in the stats panel, so the decoder name never wraps on its own.
+                format!("{:.0} decoded · {:.0} drawn fps   ·   {d}", self.frame_rates.3, self.frame_rates.4)
             });
             let full=strip_text(self.dimensions,self.stream_fps,&self.status,self.stream_stats,decoder.as_deref());
             let ping=self.rtt_history.iter().rev().flatten().next().copied().filter(|_|waiting.is_none());
