@@ -157,6 +157,15 @@ impl Bitrate {
         FLOOR_KBPS.min(self.max)
     }
 
+    /// The least FEC for this path. A packet that FEC can't rebuild is asked for again, and every
+    /// frame behind it waits a whole round trip: nothing on a LAN, but 80-270 ms to a friend in
+    /// another country (2026-12-15: 5-55 resends every 10 s on a 130 ms relay path, 31-58 of 60
+    /// fps shown). Far paths therefore carry more parity, so a lost packet costs some bitrate
+    /// instead of a visible hitch. Judged by the smallest round trip, so jitter doesn't move it.
+    pub fn fec_floor(&self) -> u8 {
+        fec_floor_for(self.min_rtt)
+    }
+
     /// Feeds one REPORT (`now` is any monotonic time); returns the new target when it changed.
     pub fn on_report(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16) -> Option<Target> {
         self.on_report_queue(now, loss_permille, rtt_ms, 0)
@@ -260,6 +269,7 @@ impl Bitrate {
                 self.clean_since = None;
             }
         }
+        self.t.fec = self.t.fec.max(self.fec_floor());
         (self.t != before).then_some(self.t)
     }
 
@@ -337,6 +347,7 @@ impl Bitrate {
                 self.clean_since = None;
             }
         }
+        self.t.fec = self.t.fec.max(self.fec_floor());
         (self.t != before).then_some(self.t)
     }
 
@@ -345,6 +356,16 @@ impl Bitrate {
         self.last_cut = Some(now);
         self.good_since = None;
         self.loss.clear();
+    }
+}
+
+/// [`Bitrate::fec_floor`] for a path whose smallest round trip is `min_rtt` ms.
+pub fn fec_floor_for(min_rtt: u16) -> u8 {
+    match min_rtt {
+        u16::MAX => 5, // not measured yet
+        r if r >= 80 => 15,
+        r if r >= 40 => 10,
+        _ => 5,
     }
 }
 
@@ -367,6 +388,21 @@ mod tests {
 
     fn ms(v: u64) -> Duration {
         Duration::from_millis(v)
+    }
+
+    #[test]
+    fn far_paths_keep_more_fec_than_near_ones() {
+        assert_eq!(fec_floor_for(u16::MAX), 5);
+        assert_eq!(fec_floor_for(3), 5);
+        assert_eq!(fec_floor_for(45), 10);
+        assert_eq!(fec_floor_for(130), 15);
+        for (rtt, floor) in [(3u16, 5u8), (130, 15)] {
+            let mut b = Bitrate::new(20_000, 0);
+            for i in 0..200u64 {
+                b.on_report_counted(ms(i * 100), 0, rtt, 0, 0, 120);
+            }
+            assert_eq!(b.target().fec, floor, "{rtt} ms path settles at {floor}% FEC");
+        }
     }
 
     #[test]

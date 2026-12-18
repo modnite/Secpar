@@ -1,5 +1,6 @@
 package com.pcremote.prs
 
+import android.util.Log
 import com.pcremote.agent.Msg
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -70,6 +71,7 @@ class Receiver(
     private var lastVideoUs = Long.MIN_VALUE / 2
     private var lastReportUs = 0L
     private var lastStatsUs = 0L
+    private var lastWaitsUs = 0L
     private var peerT = 0L
     private var rttUs = 0L
     private data class ClockSample(val atUs: Long, val rttUs: Long, val offsetUs: Long)
@@ -245,6 +247,12 @@ class Receiver(
                 lastProbeUs = nowUs
                 send(Header(Prs.PROBE), ByteBuffer.allocate(16).putLong(nowUs).putLong(peerT).array())
             }
+        }
+        if (nowUs - lastWaitsUs >= 10_000_000) {
+            lastWaitsUs = nowUs
+            val (n, avg, max) = assembler.takeWaits().let { Triple(it[0], it[1] / 1000, it[2] / 1000) }
+            // How long frames waited for resends: the delay on top of the network a far viewer feels.
+            if (n > 0) runCatching { Log.i("PcrReceive", "held $n frames waited for resent packets, $avg ms avg, $max ms longest") }
         }
         if (nowUs - lastStatsUs >= 500_000) {
             val secs = (nowUs - lastStatsUs) / 1e6

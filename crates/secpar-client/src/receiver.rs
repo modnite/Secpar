@@ -107,7 +107,13 @@ pub struct Assembler {
     gaps: HashMap<u32, (Instant, Option<Instant>, u8)>,
     /// Round-trip time to the host, for when to ask again and when to give up.
     pub rtt: Duration,
+    /// Frames handed out later than [`HELD_LINE`] after their first packet (waiting for a resend
+    /// of their own or an older frame's packets): (how many, total wait, longest wait). The delay a
+    /// far viewer feels on top of the network; taken by the session's 10 s log line.
+    pub waits: (u32, Duration, Duration),
 }
+/// A frame takes about 3 ms to arrive (its packets are spread out): longer than this, it waited.
+const HELD_LINE: Duration = Duration::from_millis(20);
 impl Default for Assembler {
     fn default() -> Self {
         Self {
@@ -127,6 +133,7 @@ impl Default for Assembler {
             concealed: 0,
             gaps: HashMap::new(),
             rtt: Duration::from_millis(50),
+            waits: (0, Duration::ZERO, Duration::ZERO),
         }
     }
 }
@@ -183,6 +190,15 @@ impl Assembler {
             self.unhealed = Some((id, now));
             self.heal_until = None;
         }
+    }
+    fn held_wait(&mut self, waited: Duration) {
+        let (n, total, max) = self.waits;
+        self.waits = (n + 1, total + waited, max.max(waited));
+    }
+    /// The held frames since the last call: (how many, average, longest).
+    pub fn take_held(&mut self) -> (u32, Duration, Duration) {
+        let (n, total, max) = std::mem::replace(&mut self.waits, (0, Duration::ZERO, Duration::ZERO));
+        (n, if n == 0 { Duration::ZERO } else { total / n }, max)
     }
     pub fn needs_keyframe(&self) -> bool {
         self.need_key
@@ -262,6 +278,10 @@ impl Assembler {
                 self.dropped += u64::from(id.wrapping_sub(last).wrapping_sub(1));
             }
             let (mut f, arrived) = self.held.remove(0);
+            let waited = now.saturating_duration_since(arrived);
+            if waited > HELD_LINE {
+                self.held_wait(waited);
+            }
             if self.arrivals.len() < 1024 {
                 self.arrivals.push((f.header.capture_us, arrived));
             }
@@ -739,6 +759,9 @@ mod tests {
         }
         assert_eq!(got, vec![1, 2]);
         assert!(!a.needs_keyframe());
+        let (n, avg, max) = a.take_held();
+        assert_eq!((n, avg, max), (2, Duration::from_millis(30), Duration::from_millis(30)), "both waited 30 ms for the resend");
+        assert_eq!(a.take_held().0, 0, "taken once");
     }
     #[test]
     fn a_frame_rides_out_a_wifi_burst_on_a_fast_lan() {
