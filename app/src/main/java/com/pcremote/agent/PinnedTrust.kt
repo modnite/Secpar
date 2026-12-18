@@ -7,7 +7,7 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
 
-/** Trusts exactly one certificate: the one whose SHA-256 (DER, lowercase hex) came from the pairing QR. */
+/** Trusts exactly one certificate: the one whose SHA-256 (DER, lowercase hex) came from the owner pairing link. */
 object PinnedTrust {
     class PinMismatch(msg: String) : CertificateException(msg)
 

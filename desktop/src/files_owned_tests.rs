@@ -21,7 +21,7 @@ const TOKEN: &str = "dG9rZW4tdG9rZW4tdG9rZW4tdG9rZW4tdG9rZW4tMTI";
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Normal,
-    /// Knows no token and no pairing code.
+    /// Knows no token and no code.
     Refuses,
     /// Only a pairing request works. The saved token is out of date.
     PairOnly,
@@ -289,7 +289,7 @@ async fn a_second_refusal_is_shown_and_does_not_loop() {
         let pair = OwnedConnection::Pair { owner: OWNER.into(), id: ACCOUNT_ID.into(), pairing: pairing(&host) };
         assert!(p.receive(pair, Some(OWNER), name_of));
         run_until(&mut p, |p| matches!(p.view.conn, Conn::Closed(_)));
-        assert_eq!(p.view.conn, Conn::Closed("Office did not accept the pairing. Open Secpar there and try again.".into()));
+        assert_eq!(p.view.conn, Conn::Closed("Office refused this device".into()));
         assert!(p.take_stale().is_none());
     })
     .await
@@ -308,7 +308,7 @@ async fn an_unreachable_computer_says_so_in_plain_words() {
         let connection = OwnedConnection::Cached { owner: OWNER.into(), id: ACCOUNT_ID.into(), computer: gone };
         assert!(p.receive(connection, Some(OWNER), name_of));
         run_until(&mut p, |p| matches!(p.view.conn, Conn::Closed(_)));
-        assert_eq!(p.view.conn, Conn::Closed("Can't reach Office. Check that it is on, online and running Secpar.".into()));
+        assert_eq!(p.view.conn, Conn::Closed("Can't reach Office".into()));
     })
     .await
     .unwrap();
@@ -355,99 +355,21 @@ fn waiting_for_the_account_has_an_end() {
     assert_eq!(p.view.conn, Conn::Connecting);
     p.pending_since = Some(Instant::now() - PENDING_LIMIT - Duration::from_secs(1));
     p.poll();
-    assert!(matches!(&p.view.conn, Conn::Closed(why) if why.contains("did not get an answer")));
+    assert!(matches!(&p.view.conn, Conn::Closed(why) if why.contains("didn't answer")));
     assert!(!p.wants(ACCOUNT_ID));
 }
 
 #[test]
 fn failures_become_plain_reasons() {
     let o = "Office";
-    assert_eq!(explain("Computer is offline", o).0, "Can't reach Office. Check that it is on, online and running Secpar.");
-    assert_eq!(explain("Computer did not respond. Check that Secpar is open there.", o).0, "Can't reach Office. Check that it is on, online and running Secpar.");
+    assert_eq!(explain("Computer is offline", o).0, "Can't reach Office");
+    assert_eq!(explain("Computer didn't respond", o).0, "Can't reach Office");
     assert_eq!(explain("Connection timed out", o).1, false);
-    assert_eq!(explain("Could not establish a secure connection", o).0, "Can't reach Office. Check that it is on, online and running Secpar.");
-    assert_eq!(explain("Access was refused or revoked. Pair this computer again.", o), ("Office no longer accepts this device.".into(), true));
-    assert_eq!(explain("Host identity changed", o).0, "Office does not match what your account has on record. Refresh the list and try again.");
-    assert_eq!(explain("Connection closed", "").0, "Can't reach the computer. Check that it is on, online and running Secpar.");
+    assert_eq!(explain("Could not establish a secure connection", o).0, "Can't reach Office");
+    assert_eq!(explain("Access was refused or revoked. Pair this computer again.", o), ("Office no longer accepts this device".into(), true));
+    assert_eq!(explain("Host identity changed", o).0, "Office doesn't match your account");
+    assert_eq!(explain("Connection closed", "").0, "Can't reach the computer");
     assert_eq!(explain("Sign in to connect to your computers", o).0, "Sign in to connect to your computers");
-}
-
-/// Against real hosts, by hand: `SECPAR_REAL_LINK` is a file with a fresh pairing link and
-/// `SECPAR_REAL_WORK` an empty folder. Pairs once (the first, manual-looking connection), hands the
-/// credential to a scripted account worker, opens the computer through the real Files page code as
-/// an account computer, browses, uploads about 800 KB, downloads it back and compares hashes.
-#[test]
-#[ignore = "needs a real host and a one-time pairing link"]
-fn real_host_through_the_account_path() {
-    let link = std::fs::read_to_string(std::env::var("SECPAR_REAL_LINK").unwrap()).unwrap();
-    let work = PathBuf::from(std::env::var("SECPAR_REAL_WORK").unwrap());
-    let pairing = Pairing::parse(link.trim()).unwrap();
-    let pin = pairing.fingerprint;
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let paired = runtime.block_on(async { Connected::pair_lan_first(pairing, "files-check").await.unwrap() });
-    let mut computer = paired.computer.clone();
-    println!("paired with {} ({} addresses, relay {})", computer.name, computer.hosts.len(), computer.relay.is_some());
-    // The host's own id is not the account's id.
-    computer.id = computer.id.clone();
-    let host_id = computer.id.clone();
-    runtime.block_on(async { let mut s = paired.socket; let _ = s.close(None).await; });
-    // SECPAR_REAL_RELAY_ONLY=1 drops the direct addresses, so only the relay can answer.
-    if std::env::var_os("SECPAR_REAL_RELAY_ONLY").is_some() {
-        computer.hosts.clear();
-    }
-    // The preview worker's connection stays open next to the page.
-    let preview = runtime.block_on(async { Connected::reconnect(computer.clone(), "files-check-preview").await.unwrap() });
-    let (connection, _, pairings) = runtime.block_on(ask_worker_pin(&pin, Some(computer)));
-    assert_eq!(pairings, 0);
-    assert!(matches!(&connection, account::OwnedConnection::Cached { id, computer, .. } if id == ACCOUNT_ID && computer.id == host_id && host_id != ACCOUNT_ID));
-    let dl = work.join("dl");
-    std::fs::create_dir_all(&dl).unwrap();
-    let src = work.join("probe-800k.bin");
-    let mut x = 22u64 | 1;
-    let data: Vec<u8> = (0..800_000).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 24) as u8 }).collect();
-    std::fs::write(&src, &data).unwrap();
-    let mut p = Panel::new(egui::Context::default(), dl.to_str());
-    p.wait_for(ACCOUNT_ID, "Real host");
-    assert!(p.receive(connection, Some(OWNER), |_| "Real host".into()));
-    run_until(&mut p, |p| p.view.conn == Conn::Online && !p.view.loading);
-    println!("online. browse={} upload={} roots: {}", p.view.browse, p.view.upload, p.view.entries.iter().map(|e| e.name.clone()).take(6).collect::<Vec<_>>().join(", "));
-    if std::env::var_os("SECPAR_REAL_FILES_OFF").is_some() {
-        // File transfer is switched off in the host's settings: the page must say so.
-        println!("problem: {:?}, upload allowed: {}", p.view.problem, p.view.upload);
-        assert_eq!(p.view.problem.as_deref(), Some(proto::OFF));
-        assert!(!p.view.upload);
-        p.close();
-        return;
-    }
-    assert!(!p.view.entries.is_empty(), "the roots list is empty");
-    let root = p.view.entries.iter().find(|e| e.dir).expect("a folder among the roots").clone();
-    let request = p.view.go(&root.path);
-    p.send(request);
-    run_until(&mut p, |p| !p.view.loading && p.view.path == root.path);
-    println!("opened {} ({} entries)", root.name, p.view.entries.len());
-    p.upload(vec![src.clone()]);
-    run_until(&mut p, |p| p.view.transfers.iter().any(|t| t.upload && t.finished()));
-    let up = p.view.transfers.iter().find(|t| t.upload).unwrap().clone();
-    assert_eq!(up.phase, Phase::Done, "upload failed: {}", up.error);
-    println!("uploaded {} bytes to the computer, stored at {}", up.size, up.path);
-    // Browse to where it landed and download it from the listing.
-    let parent = up.path.rsplit_once(['\\', '/']).map(|(dir, _)| dir.to_string()).unwrap();
-    let request = p.view.go(&parent);
-    p.send(request);
-    run_until(&mut p, |p| !p.view.loading && p.view.path == parent && !p.view.entries.is_empty());
-    let name = up.path.rsplit(['\\', '/']).next().unwrap().to_string();
-    let entry = p.view.entries.iter().find(|e| e.name == name).expect("the uploaded file is listed").clone();
-    println!("listed {} in {} ({} bytes)", entry.name, parent, entry.size);
-    p.send(Request::Get(entry.path.clone()));
-    run_until(&mut p, |p| p.view.transfers.iter().any(|t| !t.upload && t.finished()));
-    let down = p.view.transfers.iter().find(|t| !t.upload).unwrap().clone();
-    assert_eq!(down.phase, Phase::Done, "download failed: {}", down.error);
-    let sha = |b: &[u8]| hex(ring::digest::digest(&ring::digest::SHA256, b).as_ref());
-    let (a, b) = (sha(&data), sha(&std::fs::read(&down.path).unwrap()));
-    println!("downloaded {} bytes; sha256 {} {}", down.size, &b[..16], if a == b { "MATCH" } else { "MISMATCH" });
-    assert_eq!(a, b);
-    p.close();
-    drop(preview);
 }
 
 /// The preview keeps an authenticated connection. The Files page takes it over instead of
@@ -488,7 +410,7 @@ async fn a_previews_connection_is_reused_instead_of_opening_a_second_one() {
 
 #[test]
 fn a_computer_set_up_again_is_renewed_through_the_account_not_reported_unreachable() {
-    let (text, renew) = explain("Host certificate does not match the pairing code", "Office");
+    let (text, renew) = explain("Host certificate changed", "Office");
     assert!(renew, "a new credential is requested once");
     assert!(text.contains("set up again"), "{text}");
 }

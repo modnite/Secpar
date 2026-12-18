@@ -170,7 +170,7 @@ class AccountControllerTest {
         assertNull(store.session())
         assertNull(c.state.value.user)
         assertFalse(c.state.value.busy)
-        assertTrue(c.state.value.error!!.contains("Could not revoke"))
+        assertTrue(c.state.value.error!!.contains("here only"))
     }
 
     @Test fun `restoring login preserves cached access but unlinked computers revoke it`() = runTest {

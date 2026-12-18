@@ -139,12 +139,13 @@ pub fn tile(ui: &mut egui::Ui, mut card: Card, width: f32) -> Action {
             ui.horizontal(|ui| {
                 ui.set_min_height(design::CONTROL);
                 design::dot(ui, colour);
-                let files_w = if card.files.is_some() { 32. + 8. } else { 0. } + if card.menu.is_some() { MENU } else { 0. };
+                let files_w = if card.files.is_some() { 60. + 8. } else { 0. } + if card.menu.is_some() { MENU } else { 0. };
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width() - files_w, design::CONTROL), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 1.;
                     ui.add(egui::Label::new(RichText::new(card.name).size(NAME).strong()).truncate());
                     let second = match (card.status, card.platform.is_empty()) {
-                        (Some((status, _)), false) => format!("{status} · {}", card.platform),
+                        (Some((status, _)), false) if !status.is_empty() => format!("{status} · {}", card.platform),
+        (Some(_), false) => card.platform.to_string(),
                         (Some((status, _)), true) => status.to_string(),
                         (None, _) => card.platform.to_string(),
                     };
@@ -153,7 +154,7 @@ pub fn tile(ui: &mut egui::Ui, mut card: Card, width: f32) -> Action {
                 if card.files.is_some() || card.menu.is_some() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(enabled) = card.files {
-                            clicked.files = crate::icons::button(ui, crate::icons::Icon::Folder, "Files", enabled);
+                            clicked.files = ui.add_enabled(enabled, design::pill("Files", false).min_size(egui::vec2(0., 30.))).clicked();
                         }
                         if let Some(menu) = card.menu.as_mut() {
                             menu(ui);
@@ -200,14 +201,11 @@ pub fn row(ui: &mut egui::Ui, name: &str, status: &str, colour: Color32, preview
         None => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(screen.center(), egui::vec2(14., 14.)), if enabled { design::MUTED } else { design::LINE }),
     }
     let text_x = screen.right() + 10.;
-    // A ping shows as the signal glyph and its number; without one, the state's dot.
+    // A ping shows as the signal glyph alone (the big card has the number); without one, the state's dot.
     let right_w = match ping {
         Some(ms) => {
-            let g = ui.fonts_mut(|f| f.layout_no_wrap(format!("{ms} ms"), egui::FontId::proportional(11.), design::MUTED));
-            let w = g.size().x;
-            ui.painter().galley(egui::pos2(rect.right() - 10. - w, rect.center().y - g.size().y / 2.), g, design::MUTED);
-            design::signal(ui.painter(), egui::pos2(rect.right() - 10. - w - 22., rect.center().y + 6.), 12., design::signal_level(ms));
-            w + 34.
+            design::signal(ui.painter(), egui::pos2(rect.right() - 28., rect.center().y + 6.), 12., design::signal_level(ms));
+            34.
         }
         None => {
             ui.painter().circle_filled(egui::pos2(rect.right() - 14., rect.center().y), 3.5, colour);
@@ -344,7 +342,8 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     }
     ui.painter().galley(egui::pos2(band.left() + 20., name_y), name_g, design::TEXT);
     let second = match (card.status, card.platform.is_empty()) {
-        (Some((status, _)), false) => format!("{status} · {}", card.platform),
+        (Some((status, _)), false) if !status.is_empty() => format!("{status} · {}", card.platform),
+        (Some(_), false) => card.platform.to_string(),
         (Some((status, _)), true) => status.to_string(),
         (None, _) => card.platform.to_string(),
     };
@@ -360,7 +359,7 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     ui.scope_builder(egui::UiBuilder::new().max_rect(tools).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         if let Some(menu) = card.menu.as_mut() { menu(ui); }
         if let Some(enabled) = card.files {
-            clicked.files |= crate::icons::button(ui, crate::icons::Icon::Folder, "Files", enabled);
+            clicked.files |= ui.add_enabled(enabled, design::pill("Files", false).min_size(egui::vec2(0., 30.))).clicked();
         }
     });
     if can_connect && response.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }

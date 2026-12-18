@@ -76,33 +76,15 @@ fun AnchoredMenu(label: String, items: List<MenuItem>, modifier: Modifier = Modi
 
 /** The account as a round initial in the header; its menu holds Refresh and Sign out. As on the desktop. */
 @Composable
-fun AvatarMenu(handle: String, label: String, items: List<MenuItem>, modifier: Modifier = Modifier) {
+fun AvatarButton(handle: String, label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val c = LocalMidnight.current
-    var open by remember { mutableStateOf(false) }
     val initial = handle.trimStart('@').firstOrNull()?.uppercase() ?: "?"
-    Box(modifier) {
-        Box(Modifier.size(48.dp).focusRing(androidx.compose.foundation.shape.CircleShape)
-            .clip(androidx.compose.foundation.shape.CircleShape)
-            .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label) { open = true }
-            .semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
-            Box(Modifier.size(32.dp).clip(androidx.compose.foundation.shape.CircleShape).background(c.surfaceHigh), contentAlignment = Alignment.Center) {
-                Text(initial, color = c.text, style = MaterialTheme.typography.labelLarge)
-            }
-        }
-        if (open) Popup(BelowEnd(), { open = false }, PopupProperties(focusable = true)) {
-            Column(Modifier.width(MenuTokens.PANEL_WIDTH.dp).clip(RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
-                .background(MenuColors.fill)
-                .border(1.dp, androidx.compose.ui.graphics.Color(MenuTokens.LINE), RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
-                .padding(MenuTokens.PANEL_PADDING.dp)) {
-                Text("@$handle", color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp))
-                items.forEach { item ->
-                    StreamMenuRow(item.icon, item.label, destructive = item.destructive) {
-                        if (!item.keepOpen) open = false
-                        item.onClick()
-                    }
-                }
-            }
+    Box(modifier.size(48.dp).focusRing(androidx.compose.foundation.shape.CircleShape)
+        .clip(androidx.compose.foundation.shape.CircleShape)
+        .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label, onClick = onClick)
+        .semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
+        Box(Modifier.size(32.dp).clip(androidx.compose.foundation.shape.CircleShape).background(c.accent), contentAlignment = Alignment.Center) {
+            Text(initial, color = c.onAccent, style = MaterialTheme.typography.labelLarge)
         }
     }
 }

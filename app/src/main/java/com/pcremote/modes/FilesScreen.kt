@@ -95,8 +95,6 @@ private fun Transfers(hub: TransferHub, onFiles: () -> Unit, onFolder: () -> Uni
                 Icon(painterResource(R.drawable.lucide_arrow_left_right), null, tint = c.accent, modifier = Modifier.size(32.dp))
                 Spacer(Modifier.height(12.dp))
                 Text(stringResource(R.string.pcr_files_send), color = c.text, style = displayStyle(24))
-                Spacer(Modifier.height(4.dp))
-                Text(stringResource(R.string.pcr_files_send_desc), color = c.textDim, style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.height(18.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     PrimaryButton(stringResource(R.string.pcr_files_pick), onFiles, Modifier.weight(1f), icon = R.drawable.lucide_upload)

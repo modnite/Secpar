@@ -298,7 +298,7 @@ impl Panel {
         let mut changed = false;
         design::group(ui, "Logs", |ui| {
             design::row(ui, "Send logs to Secpar", |ui| {
-                if ui.add_enabled(!busy, design::pill("Send logs", true).min_size(egui::vec2(104., design::CONTROL))).on_hover_text("Sends this computer's logs to the Secpar developer").clicked() {
+                if ui.add_enabled(!busy, design::pill("Send", false).min_size(egui::vec2(104., design::CONTROL))).clicked() {
                     self.busy.store(true, std::sync::atomic::Ordering::Relaxed);
                     let (note, busy, ctx) = (self.note.clone(), self.busy.clone(), ui.ctx().clone());
                     std::thread::spawn(move || {
@@ -316,8 +316,8 @@ impl Panel {
                 set_after_session(*after_session);
                 changed = true;
             }
-            design::row(ui, "See this computer's logs", |ui| {
-                if ui.add_enabled(!busy, design::pill("View logs", false).min_size(egui::vec2(104., design::CONTROL))).on_hover_text("Saves a copy in Downloads/Secpar/logs and opens it here").clicked() {
+            design::row(ui, "This computer's logs", |ui| {
+                if ui.add_enabled(!busy, design::pill("View", false).min_size(egui::vec2(104., design::CONTROL))).clicked() {
                     self.busy.store(true, std::sync::atomic::Ordering::Relaxed);
                     let (note, busy, viewer, ctx) = (self.note.clone(), self.busy.clone(), self.viewer.clone(), ui.ctx().clone());
                     std::thread::spawn(move || {

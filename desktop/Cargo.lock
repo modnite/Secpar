@@ -3904,7 +3904,6 @@ dependencies = [
  "minisign-verify",
  "opus",
  "percent-encoding",
- "qrcode",
  "rcgen",
  "reqwest",
  "ring",

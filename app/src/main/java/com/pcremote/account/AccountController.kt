@@ -34,14 +34,14 @@ data class AccountUi(
 
 /** Wording shared with the desktop client. */
 object AccountText {
-    const val SIGNED_OUT_OFFLINE = "Signed out here. Could not revoke the remote session while offline."
-    const val UNREACHABLE = "Secpar can't reach its account service right now. Your computers on this network still connect."
+    const val SIGNED_OUT_OFFLINE = "Signed out here only"
+    const val UNREACHABLE = "Can't reach the account service"
     const val REQUEST_SENT = "Friend request sent"
     /** After Block the person leaves every list at once. */
     const val BLOCKED = "Blocked"
     /** [AccountController.signIn] answers with this and a ticket when the account asks for a code. */
     const val TWO_STEP = "two-step:"
-    const val SIGNED_OUT_EVERYWHERE = "Signed out everywhere. Your computers forget the devices that were paired through your account."
+    const val SIGNED_OUT_EVERYWHERE = "Signed out everywhere"
     const val NO_BROWSER = "No browser is available. Open accounts.secpar.win/activate and enter the code."
     val UUID_ID = Regex("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
     private val USERNAME = Regex("[a-z0-9_]{3,30}")
@@ -227,7 +227,7 @@ class AccountController(
             }.isSuccess
             changes.value++ // Readers must also invalidate after durable credential removal.
             if (epoch == generation) mutable.value = AccountUi(ready = true,
-                error = if (cleared) note else "Could not erase saved access. Please try signing out again.")
+                error = if (cleared) note else "Couldn't sign out. Retry")
             // This API is detached from any future login. Local sign-out does not depend on network.
             if (service != null) {
                 val revoked = runCatching { service.logout() }.isSuccess
@@ -326,7 +326,7 @@ class AccountController(
                     throw AccountException(AccountError.UNAVAILABLE)
                 }
             } catch (e: TimeoutCancellationException) {
-                if (epoch == generation && attempt == pairGeneration) mutable.value = state.value.copy(error = "The computer did not respond. Please try again.")
+                if (epoch == generation && attempt == pairGeneration) mutable.value = state.value.copy(error = "Computer didn't respond")
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch == generation && attempt == pairGeneration) mutable.value = state.value.copy(error = message(e))
@@ -653,7 +653,7 @@ class AccountController(
     }
 
     private fun message(e: Exception) = (e as? AccountException)?.message ?: (e as? com.pcremote.guest.GuestException)?.message
-        ?: "Could not complete the connection. Please try again."
+        ?: "Connection failed"
 }
 
 private data class Refreshed(val computers: List<OwnedComputer>, val friends: List<Friend>?, val blocked: List<AccountUser>?, val requests: List<ConnectionRequest>?, val shared: List<FriendComputer>?)

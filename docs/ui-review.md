@@ -1,5 +1,9 @@
 # Compact interface review
 
+> Manual pairing (host QR codes, pairing codes and pasted links) was removed on 2026-12-18.
+> Devices pair only through the account and friend system. Older entries below that mention
+> QR or manual pairing are history, not current behaviour.
+
 Reviewed on 2026-11-05. These images are actual rendered interfaces, not design mockups.
 Desktop captures come from the native renderer. The Friends list sample uses fictional
 names and is marked Layout sample; it does not claim a live account session.

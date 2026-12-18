@@ -122,15 +122,15 @@ pub(crate) const START_FAILED_TITLE: &str = "Could not start the screen";
 pub(crate) fn friendly_error(raw: &str) -> Option<&'static str> {
     let text = raw.to_ascii_lowercase();
     if text.contains("connection limit") {
-        Some("Connection limit reached. Three devices are already streaming. Disconnect a device and try again.")
+        Some("Three devices are already streaming")
     } else if text.contains("encoder") {
-        Some("This computer has no hardware video encoder available. Update its graphics driver and try again.")
+        Some("No video encoder on that computer")
     } else if text.contains("capture") {
-        Some("This computer could not capture its screen. If a login or admin prompt is showing, answer it there and retry.")
+        Some("Screen capture failed")
     } else if text.contains("busy") || text.contains("already streaming") {
-        Some("The computer is busy. Try again or update Secpar on it.")
+        Some("Computer busy")
     } else if text.contains("decoder") {
-        Some("This computer could not decode the video from the other computer.")
+        Some("Video decode failed")
     } else {
         None
     }
@@ -145,10 +145,10 @@ mod text_tests {
     use super::*;
     #[test]
     fn maps_host_errors_to_plain_text() {
-        assert!(friendly_error("Connection limit reached: 3 devices are already streaming. Disconnect a device and try again.").unwrap().starts_with("Connection limit reached."));
+        assert!(friendly_error("Connection limit reached: 3 devices are already streaming. Disconnect a device and try again.").unwrap().contains("already streaming"));
         assert!(friendly_error("No hardware encoder").unwrap().contains("video encoder"));
-        assert!(friendly_error("Screen capture failed").unwrap().contains("capture its screen"));
-        assert!(friendly_error("This device is already streaming").unwrap().contains("busy"));
+        assert!(friendly_error("Screen capture failed").unwrap().contains("capture failed"));
+        assert!(friendly_error("This device is busy").unwrap().contains("busy"));
         assert!(friendly_error("no decoder").unwrap().contains("decode"));
         assert_eq!(friendly_error("Host ended the stream"), None);
         for t in ["Connection limit","encoder","capture","busy","decoder"] {
@@ -235,10 +235,6 @@ fn new_files(ctx: egui::Context, dir: &str) -> files::Panel {
     #[cfg(feature = "ui-review")]
     if let Ok(page) = std::env::var("SECPAR_REVIEW_PAGE") {
         if std::env::var_os("SECPAR_REVIEW_SCREENSHOT_TO").is_some() && page.starts_with("files") {
-            if let Ok(link) = std::env::var("SECPAR_REVIEW_FILES_LINK") {
-                let script = std::env::var("SECPAR_REVIEW_FILES_SCRIPT").unwrap_or_default();
-                return files::Panel::live(ctx, &link, &script, &std::env::var("SECPAR_REVIEW_FILES_SAVE").unwrap_or_default());
-            }
             return files::Panel::sample(ctx, &page);
         }
         // The Files panel over a stream shows the Files page's sample folder.
@@ -283,8 +279,6 @@ fn initial_page() -> Page {
     if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.starts_with("settings")) {return Page::Settings;}
     Page::Computers
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Footer { Connected, Paired }
 /// Settings sections, in order. Hosting only where this app can host.
 fn settings_sections() -> &'static [(icons::Icon, &'static str)] {
     if cfg!(any(windows, target_os = "linux")) {
@@ -427,9 +421,6 @@ struct App {
     #[cfg(target_os="macos")]
     mac_hooked: bool,
     pads: gamepad::Runner,
-    /// A pairing link being typed, and whether its box is open. Only used without an account.
-    pair_link: String,
-    pair_open: bool,
     pad_unsupported: bool,
     auto_capture_pending: bool,
     /// The pointer is known to be free (no grab, visible): releasing again sends nothing. Each
@@ -606,8 +597,6 @@ impl App {
             #[cfg(target_os="macos")]
             mac_hooked: false,
             pads: Default::default(),
-            pair_link: String::new(),
-            pair_open: false,
             pad_unsupported: false,
             auto_capture_pending: false,
             cursor_free: false,
@@ -656,6 +645,7 @@ impl App {
             app.show_stream_stats=std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("stats"));
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("resolution")) {app.menu_page=4;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("audio")) {app.menu_page=3;}
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("audio-menu")) {app.stream_menu_open=true;app.menu_page=7;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("displays")) {
                 app.menu_page=2;
                 app.displays=(1..=4).map(|i|(i.to_string(),format!("Screen {i} (1366×768)"))).chain([("portal".into(),"Another screen (choose it on this computer)".into())]).collect();
@@ -722,96 +712,6 @@ impl App {
         #[cfg(feature="ui-review")]
         if std::env::var_os("SECPAR_REVIEW_LOGS").is_some() { app.logs.open_for_review(); }
         app
-    }
-    /// Reconnects to the computer this device remembers. Account computers pair themselves.
-    /// Pairing by link, for a computer with no account behind it.
-    /// Computers' footer: who is connected, friends and paired devices, each a collapsed line with
-    /// its count. One opens at a time, above the lines, so the computers keep the page.
-    fn footer_ui(&mut self, ui: &mut egui::Ui, max_list_height: f32) {
-        let key = egui::Id::new("computers-footer");
-        let owner = self.account.user.as_ref().map(|u| u.handle.clone());
-        let signed_in = self.account.user.is_some();
-        let mut open: Option<Footer> = ui.ctx().data(|d| d.get_temp(key))
-            .or_else(|| self.hosting.review_paired_open().then_some(Footer::Paired))
-            .or_else(|| self.hosting.review_connected_open().then_some(Footer::Connected));
-        let connected = self.hosting.connected_count(ui.ctx(), owner.as_deref());
-        let mut sections = vec![(Footer::Connected, "Connected to this computer", connected)];
-        sections.push((Footer::Paired, "Devices with access", self.hosting.paired_count()));
-        // Closed, it is a plain status line; open, a surface holds the list above it.
-        let frame = if open.is_some() { design::surface().inner_margin(egui::Margin::symmetric(12, 8)) }
-            else { egui::Frame::NONE.inner_margin(egui::Margin { left: 2, right: 2, top: 8, bottom: 0 }) };
-        if open.is_none() {
-            let r = ui.available_rect_before_wrap();
-            ui.painter().hline(r.x_range(), r.top(), egui::Stroke::new(1_f32, design::LINE));
-        }
-        frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if let Some(section) = open {
-                design::scroll(ui, egui::ScrollArea::vertical().id_salt(("computers-footer-list", section as u8))
-                    .max_height(max_list_height), |ui| {
-                        // Room between rows, so one row's buttons do not sit on the next row's.
-                        ui.spacing_mut().item_spacing.y = 10.;
-                        match section {
-                            Footer::Connected => self.hosting.connected_list_ui(ui, owner.as_deref()),
-                            Footer::Paired => self.hosting.paired_list_ui(ui, !signed_in),
-                        }
-                    });
-                ui.add_space(6.);
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 18.;
-                for (section, title, count) in sections {
-                    let text = if count > 0 { format!("{title} ({count})") } else { title.to_string() };
-                    let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(12.), design::MUTED);
-                    let (rect, header) = ui.allocate_exact_size(egui::vec2(20. + galley.size().x, 18.), egui::Sense::click());
-                    let shown = open == Some(section);
-                    let colour = if shown || header.hovered() { design::TEXT } else { design::MUTED };
-                    icons::paint(ui, if shown { icons::Icon::ChevronDown } else { icons::Icon::Chevron },
-                        egui::Rect::from_min_size(egui::pos2(rect.min.x, rect.center().y - 8.), egui::vec2(16., 16.)), colour);
-                    ui.painter().text(egui::pos2(rect.min.x + 20., rect.center().y), egui::Align2::LEFT_CENTER, &text, egui::FontId::proportional(12.), colour);
-                    header.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::CollapsingHeader, true, &text));
-                    if header.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        open = if shown { None } else { Some(section) };
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(env!("CARGO_PKG_VERSION")).size(12.).color(design::MUTED));
-                });
-            });
-        });
-        ui.ctx().data_mut(|d| match open { Some(section) => d.insert_temp(key, section), None => d.remove::<Footer>(key) });
-    }
-    fn pairing_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        design::surface().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("Pair a computer").size(14.).strong());
-            ui.add_sized(
-                [ui.available_width(), 34.],
-                egui::TextEdit::singleline(&mut self.pair_link)
-                    .hint_text("Paste a Secpar Host pairing link")
-                    .password(true)
-                    .margin(egui::vec2(10., 8.)),
-            );
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), design::CONTROL), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!self.pair_link.trim().is_empty(), design::primary("Pair and connect")).clicked() {
-                    self.pair_and_connect(ctx);
-                }
-            });
-        });
-    }
-    fn pair_and_connect(&mut self, ctx: &egui::Context) {
-        if self.command.is_some() {
-            return;
-        }
-        match Pairing::parse(&self.pair_link) {
-            Ok(p) => {
-                self.pair_link.clear();
-                self.computer_account = None;
-                self.owned_connecting = None;
-                self.connect(ctx, Some(p));
-            }
-            Err(e) => self.status = e,
-        }
     }
     fn start(&mut self, ctx: &egui::Context) {
         if self.command.is_some() {
@@ -901,7 +801,7 @@ impl App {
                     if let Ok(c) = &connected { account::save_learned(c); }
                     connected
                 } else {
-                    Err("Pair a computer first".into())
+                    Err("Computer unavailable".into())
                 };
                 let mut rx = rx;
                 let result = match connection {
@@ -1254,7 +1154,7 @@ impl App {
             }
         }
         if self.audio.as_ref().is_some_and(|audio|audio.failed()) {
-            self.audio_route.output(None);self.audio=None;self.audio_error=Some("Audio output stopped. Check the selected system output and retry.".into());
+            self.audio_route.output(None);self.audio=None;self.audio_error=Some("Audio output stopped".into());
         }
         if let Some(problem)=self.mic.as_ref().and_then(|m|m.problem()) {
             self.mic=None;self.mic_asked=false;self.send(Command::Mic(false));self.notice=Some(format!("Microphone: {problem}"));
@@ -1275,14 +1175,12 @@ impl App {
             match event {
                 Event::Paired(c) => {
                     // A response may arrive after logout while the worker drains.
-                    // Never save that account credential as a manual/global pair.
+                    // Never keep that account credential for another account.
                     if self.session_account.as_ref().is_some_and(|owner|self.account.user.as_ref().is_none_or(|user|user.id!=*owner)) {
                         self.send(Command::Stop); continue;
                     }
                     if let Some((owner,id))=self.owned_connecting.take() {
                         self.account.remember_owned(owner,id,c.clone());
-                    } else if self.computer_account.is_none() && !self.guest_session {
-                        self.account.remember(c.clone());
                     }
                     if !self.guest_session {
                         // Files the computer offers while we stream arrive through a second, quiet connection.
@@ -1742,7 +1640,7 @@ impl App {
         let pads_on = self.command.is_some() && self.texture.is_some();
         self.pads.set_stream(pads_on, self.focused, { let ctx = ctx.clone(); move || ctx.request_repaint() });
         if self.pad_unsupported && self.notice.is_none() && self.pads.connected() > 0 {
-            self.notice = Some("This computer has no virtual gamepad, so your controller is not passed. See Hosting on that computer.".into());
+            self.notice = Some("No controller support on that computer".into());
         }
         if self.command.is_some() {
             if self.awake.is_none() && !self.awake_tried {
@@ -1809,8 +1707,7 @@ impl App {
             self.files.account_gone();
         }
         let streaming = if self.command.is_some() { self.owned_connecting.as_ref().map(|(_, id)| id.clone()).or_else(|| self.computer.as_ref().map(|c| c.id.clone())) } else { None };
-        let manual = self.computer.clone().filter(|_| self.computer_account.is_none());
-        self.account.sync_previews(ctx, streaming.as_deref(), manual.as_ref());
+        self.account.sync_previews(ctx, streaming.as_deref());
         // Remember the computer being streamed: Computers opens on it next time.
         if let Some(id) = streaming.as_ref().filter(|id| **id != self.client.last_computer) {
             self.client.last_computer = id.clone();
@@ -1852,16 +1749,8 @@ impl App {
                 }
             }
         } else { self.account.owned_connection=None; }
-        if std::mem::take(&mut self.account.forgot_computer) {
-            self.computer = None;
-        }
         if let Some(note) = self.account.storage_note.take() {
             self.status = note;
-        }
-        if let Some(computer) = self.account.restored_computer.take() {
-            if self.computer.is_none() {
-                self.computer = Some(computer);
-            }
         }
         if (self.options.width,self.options.height)!=(self.client.width,self.client.height) {
             self.client.width=self.options.width;self.client.height=self.options.height;self.client.save();
@@ -1883,35 +1772,32 @@ impl App {
                         if self.command.is_none() {
                             // The main sections as pills beside the wordmark.
                             ui.add_space(12.);
-                            // Friends only means something with an account.
+                            // Friends and Files only mean something with an account.
                             let pages: &[(Page, icons::Icon, &str)] = if self.account.user.is_some() {
                                 &[(Page::Computers, icons::Icon::Display, "Computers"), (Page::Friends, icons::Icon::Users, "Friends"), (Page::Files, icons::Icon::Folder, "Files"), (Page::Settings, icons::Icon::Settings, "Settings")]
-                            } else { &[(Page::Computers, icons::Icon::Display, "Computers"), (Page::Files, icons::Icon::Folder, "Files"), (Page::Settings, icons::Icon::Settings, "Settings")] };
-                            if self.page == Page::Friends && self.account.user.is_none() { self.page = Page::Computers; }
+                            } else { &[(Page::Computers, icons::Icon::Display, "Computers"), (Page::Settings, icons::Icon::Settings, "Settings")] };
+                            if matches!(self.page, Page::Friends | Page::Files) && self.account.user.is_none() { self.page = Page::Computers; }
+                            if self.account.take_show_computers() { self.page = Page::Computers; }
                             let chosen = pages.iter().position(|(page, _, _)| *page == self.page
                                 || *page == Page::Settings && matches!(self.page, Page::Hosting | Page::ClientSettings)).unwrap_or(0);
                             let items: Vec<(icons::Icon, &str)> = pages.iter().map(|(_, icon, label)| (*icon, *label)).collect();
                             let reserve = if self.account.user.is_some() { 220. } else { 180. };
-                            if let Some(picked) = design::tabs(ui, &items, chosen, reserve) {
+                            let counts: Vec<usize> = pages.iter().map(|(page, _, _)| if *page == Page::Friends { self.account.waiting_requests() } else { 0 }).collect();
+                            if let Some(picked) = design::tabs_counted(ui, &items, &counts, chosen, reserve) {
                                 self.page = pages[picked].0;
                             }
                         }
                         if self.command.is_none() {
                             // Refresh, sign in or out, and updates, as on Android.
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                // The account as one round initial; its menu holds what the icons did.
+                                // The account as one round initial; it opens General, where the account is.
                                 if let Some(handle) = self.account.user.as_ref().map(|u| u.handle.clone()) {
                                     let avatar = design::avatar(ui, &handle, 30., egui::Sense::click()).on_hover_text(format!("@{handle}"));
-                                    egui::Popup::menu(&avatar).show(|ui| {
-                                        ui.label(egui::RichText::new(format!("@{handle}")).strong());
-                                        ui.separator();
-                                        if ui.button("Refresh").clicked() { self.account.refresh(); }
-                                        if ui.button("Account settings").clicked() {
-                                            self.page = Page::Settings;
-                                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings-section"), section_index("General")));
-                                        }
-                                        if ui.button("Sign out").clicked() { self.account.sign_out(); }
-                                    });
+                                    if avatar.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                        self.page = Page::Settings;
+                                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings-section"), section_index("General")));
+                                        self.account.refresh();
+                                    }
                                     ui.add_space(4.);
                                 }
                                 self.updates.button(ui);
@@ -1920,8 +1806,7 @@ impl App {
                                 {
                                     ui.add_space(6.);
                                     let on = self.hosting.available();
-                                    let hint = if on { "This computer can be reached. Open hosting settings." } else { "Hosting is not running. Open hosting settings." };
-                                    if design::badge(ui, if on { "Hosting" } else { "Hosting off" }, on).on_hover_text(hint).clicked() {
+                                    if design::badge(ui, if on { "Hosting" } else { "Hosting off" }, on).clicked() {
                                         self.page = Page::Settings;
                                         ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-section"), 1usize));
                                     }
@@ -2054,9 +1939,6 @@ impl App {
         }
 
         self.host_pointer(ctx);
-        if self.page != Page::Computers || self.command.is_some() {
-            ctx.data_mut(|d| d.remove::<Footer>(egui::Id::new("computers-footer")));
-        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -2111,13 +1993,11 @@ impl App {
                     }
                 } else if self.command.is_none() || self.managed_stream {
                     if self.page == Page::Files {
-                        let manual = self.computer.clone().filter(|_| self.computer_account.is_none());
-                        let picks = self.account.picks(manual.as_ref());
+                        let picks = self.account.picks();
                         let note = self.account.note().to_string();
                         if let Some(files::Action::Owned(id)) = self.files.ui(ui, &picks, &note) {
                             self.account.connect_owned_for_files(id);
                         }
-                        if self.files.take_leave() { self.page = Page::Computers; }
                         if let Some(dir) = self.files.take_save_dir() {
                             self.client.files_dir = dir;
                             self.client.save();
@@ -2139,11 +2019,11 @@ impl App {
                             design::to_window_edge(ui, |ui| design::scroll(ui, settings_scroll.clone(), |ui| {
                                 ui.set_width(ui.available_width());
                                 match sections[section].1 {
-                                    "Client" => { design::section_title(ui, "Client", "Applies when you connect from this PC"); if this.client.ui(ui) { this.options=this.client.options(); this.client.save(); } }
-                                    "Host" => { design::section_title(ui, "Host", "Sharing this PC with you and friends"); this.hosting.inline_ui(ui, ctx, &mut this.account) }
+                                    "Client" => { design::section_title(ui, "Client", ""); if this.client.ui(ui) { this.options=this.client.options(); this.client.save(); } }
+                                    "Host" => { design::section_title(ui, "Host", ""); this.hosting.inline_ui(ui, ctx, &mut this.account) }
                                     // Account, About and Logs on one page (owner's choice, 2026-12-10).
                                     _ => {
-                                        design::section_title(ui, "General", "Account, updates and logs");
+                                        design::section_title(ui, "General", "");
                                         this.account.account_ui(ui);
                                         ui.add_space(8.);
                                         this.updates.about_ui(ui);
@@ -2172,18 +2052,9 @@ impl App {
                         }
                         ctx.data_mut(|d| d.insert_temp(key, section));
                     } else {
-                        let max_list_height = (ui.available_height() * 0.45).max(44.);
-                        egui::TopBottomPanel::bottom("paired-devices-footer")
-                            .resizable(false)
-                            .show_separator_line(false)
-                            // A gap above it, so cards cut off by the scrolling list end in space
-                            // rather than running into the footer's edge.
-                            .frame(egui::Frame::NONE.inner_margin(egui::Margin { top: 12, ..Default::default() }))
-                            .show_inside(ui, |ui| self.footer_ui(ui, max_list_height));
                         ui.add_space(8.);
                         // Narrow windows keep the Android-style card order and scroll as one list.
                         let shown = design::to_window_edge(ui, |ui| design::scroll(ui, egui::ScrollArea::vertical().id_salt("computers-page").auto_shrink([false, false]), |ui| {
-                            self.account.manual = self.computer.as_ref().filter(|_| self.computer_account.is_none()).map(|c| (c.id.clone(), c.name.clone()));
                             // Someone waiting for an answer comes first.
                             if let Some(note) = crash::take_note() { self.crash_note = Some(note); }
                             if let Some(note) = self.crash_note.clone() {
@@ -2193,23 +2064,22 @@ impl App {
                                 });
                                 ui.add_space(8.);
                             }
-                            if !self.account.restoring { self.account.requests_ui(ui); }
                             let client = &mut self.client;
                             let options = &mut self.options;
                             let mut quality = |ui: &mut egui::Ui| {
-                                // The common sizes one click away; the rest stay in Settings.
-                                const PRESETS: [(&str, (u32, u32)); 4] = [("720p", (1280, 720)), ("1080p", (1920, 1080)), ("1440p", (2560, 1440)), ("Native", (0, 0))];
-                                let chosen = PRESETS.iter().position(|(_, size)| *size == (options.width, options.height)).unwrap_or(usize::MAX);
-                                // With the frame rate, as in the mock: 1080p60.
-                                // A narrow preview (640×400) drops the frame rate so the pills clear Files and the menu.
-                                let with_fps = ui.available_width() >= 270.;
-                                let owned: Vec<String> = PRESETS.iter().map(|(label, size)| if size.0 == 0 || !with_fps { (*label).to_string() } else { format!("{label}{}", client.fps) }).collect();
-                                let labels: Vec<&str> = owned.iter().map(|l| l.as_str()).collect();
-                                if let Some(picked) = design::pills(ui, &labels, chosen) {
-                                    let (w, h) = PRESETS[picked].1;
-                                    options.width = w; options.height = h;
-                                    client.width = w; client.height = h; client.save();
-                                }
+                                // One chip with the size and frame rate; it opens the same list as Settings › Client.
+                                let label = client_settings::quality_label(client.width, client.height, client.fps);
+                                let chip = ui.add(design::pill(&label, false).min_size(egui::vec2(0., 30.)));
+                                egui::Popup::menu(&chip).show(|ui| {
+                                    ui.set_min_width(300.);
+                                    let before = (client.width, client.height, client.fps);
+                                    client.quality_rows(ui);
+                                    if before != (client.width, client.height, client.fps) {
+                                        options.width = client.width; options.height = client.height; options.fps = client.fps;
+                                        options.max_kbps = client.max_kbps();
+                                        client.save();
+                                    }
+                                });
                             };
                             if let Some(id) = self.account.computers_ui(ui, &mut quality) {
                                 let name=self.account.computers.iter().find(|c|c.id==id).map(|c|c.name.clone()).unwrap_or_default();
@@ -2219,51 +2089,6 @@ impl App {
                             }
                             // Nothing below may move under the pointer while the sign-in settles.
                             if self.account.restoring { return; }
-                            // Signed in, the link-paired computer is a tile in the grid above.
-                            let tiled = self.account.user.is_some();
-                            if tiled {
-                                let (connect, files, forget) = std::mem::take(&mut self.account.manual_clicked);
-                                if let Some(computer) = self.computer.clone().filter(|_| self.computer_account.is_none()) {
-                                    if files {
-                                        self.files.open(&computer.id, &computer.name, None, files::Source::Saved(computer.clone()));
-                                        self.page = Page::Files;
-                                    }
-                                    if forget { self.account.forget_computer(); }
-                                    if connect { self.start(ctx); }
-                                }
-                            }
-                            if let Some(computer) = self.computer.as_ref().filter(|_|self.computer_account.is_none() && !tiled) {
-                                let name = computer.name.clone();
-                                let mut forget = false;
-                                let mut menu = |ui: &mut egui::Ui| {
-                                    ui.menu_button("…", |ui| {
-                                        if design::confirm_button(ui, egui::Id::new("forget-saved"), "Forget on this device", "Click again to forget") {
-                                            forget = true;
-                                            ui.close();
-                                        }
-                                    });
-                                };
-                                let preview = self.account.preview(&computer.id).cloned();
-                                let connect = card::show(ui, card::Card { name: &name, status: None, platform: "", preview: preview.as_ref(), connect: Some(true), files: Some(true), menu: Some(&mut menu) });
-                                if connect.files {
-                                    let computer=computer.clone();
-                                    self.files.open(&computer.id, &name, None, files::Source::Saved(computer.clone()));
-                                    self.page=Page::Files;
-                                }
-                                if forget { self.account.forget_computer(); }
-                                if connect.connect { self.start(ctx); }
-                            }
-                            // Without an account a computer is still paired by its link, kept out of the way.
-                            if self.account.user.is_none() {
-                                ui.add_space(12.);
-                                let text = if self.pair_open { "Hide" } else { "Use without an account" };
-                                ui.vertical_centered(|ui| {
-                                    if ui.add(egui::Label::new(egui::RichText::new(text).size(13.).color(design::MUTED)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                        self.pair_open = !self.pair_open;
-                                    }
-                                });
-                                if self.pair_open { self.pairing_ui(ui, ctx); }
-                            }
                         }));
                         #[cfg(feature = "ui-review")]
                         if self.review_frames == 11 {
@@ -2344,7 +2169,7 @@ impl App {
         #[cfg(feature = "ui-review")]
         if let Some(path) = std::env::var_os("SECPAR_REVIEW_SCREENSHOT_TO") {
             self.review_frames += 1;
-            if self.review_frames >= if std::env::var_os("SECPAR_REVIEW_STREAM").is_some() {150} else {12} && !self.review_shot && (self.files.review_ready() || self.review_frames > 3000) {
+            if self.review_frames >= if std::env::var_os("SECPAR_REVIEW_STREAM").is_some() {150} else {12} && !self.review_shot {
                 self.review_shot = true;
                 ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
             }
@@ -2445,6 +2270,6 @@ pub(crate) async fn stay_connected(
             }
         };
         secpar_client::connlog::note("reconnect", "client", "back", 0);
-        tokio::task::spawn_blocking(|| notice("Secpar", "Reconnected. The stream is back."));
+        tokio::task::spawn_blocking(|| notice("Secpar", "Reconnected"));
     }
 }

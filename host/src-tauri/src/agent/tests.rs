@@ -203,7 +203,7 @@ async fn first_message_not_auth_closes_unauthorized() {
 async fn pair_with_otp_returns_token_and_otp_is_consumed() {
     let r = rig("pair", Duration::from_secs(30)).await;
     let mut events = r.handle.events();
-    let otp = r.store.lock().unwrap().new_otp();
+    let otp = owner_code(&r);
     let mut ws = connect(r.handle.addr, &r.fp).await;
     send(&mut ws, json!({"t":"pair","otp":otp,"device":"Pixel 8","pin":"4821"})).await;
     let p = recv(&mut ws).await.unwrap();
@@ -246,12 +246,12 @@ async fn revoke_closes_only_that_device() {
 }
 
 #[tokio::test]
-async fn concurrent_account_pairs_are_independent_and_unlink_preserves_manual_access() {
+async fn concurrent_account_pairs_are_independent_and_unlink_revokes_them() {
     let r = rig("account-pairs", Duration::from_secs(30)).await;
-    let (manual, first, second) = {
+    let (first, second) = {
         let mut store = r.store.lock().unwrap();
         store.set_account_owner(Some("fixture-owner".into()));
-        (store.new_otp(), store.owner_otp("00000000-0000-4000-8000-000000000001","fixture-owner").unwrap(), store.owner_otp("00000000-0000-4000-8000-000000000002","fixture-owner").unwrap())
+        (store.owner_otp("00000000-0000-4000-8000-000000000001","fixture-owner").unwrap(), store.owner_otp("00000000-0000-4000-8000-000000000002","fixture-owner").unwrap())
     };
     async fn pair(r: &Rig, otp: String, name: &str) -> (Ws,String) {
         let mut ws = connect(r.handle.addr,&r.fp).await;
@@ -261,16 +261,13 @@ async fn concurrent_account_pairs_are_independent_and_unlink_preserves_manual_ac
         (ws,reply["token"].as_str().unwrap().to_string())
     }
     let ((mut a, token_a),(mut b, token_b)) = tokio::join!(pair(&r,first,"Laptop"),pair(&r,second,"Android"));
-    let (mut manual, token_manual) = pair(&r,manual,"Manual device").await;
     assert_ne!(token_a,token_b);
     let ids=r.store.lock().unwrap().set_account_owner(None);
     assert_eq!(ids.len(),2);
     for id in ids { r.handle.revoke(&id); }
     assert_eq!(recv(&mut a).await.unwrap()["code"],"revoked");
     assert_eq!(recv(&mut b).await.unwrap()["code"],"revoked");
-    send(&mut manual,json!({"t":"ping"})).await; assert_eq!(recv(&mut manual).await.unwrap()["t"],"pong");
     let mut store=r.store.lock().unwrap();
-    assert!(store.auth(&token_manual).is_ok());
     store.set_account_owner(Some("fixture-owner".into()));
     assert_eq!(store.auth(&token_a),Err("revoked")); assert_eq!(store.auth(&token_b),Err("revoked"));
 }
@@ -341,7 +338,7 @@ async fn wrong_path_is_rejected() {
 #[tokio::test]
 async fn pair_caps_device_name() {
     let r = rig("longname", Duration::from_secs(30)).await;
-    let otp = r.store.lock().unwrap().new_otp();
+    let otp = owner_code(&r);
     let mut ws = connect(r.handle.addr, &r.fp).await;
     send(&mut ws, json!({"t":"pair","otp":otp,"device":"é".repeat(500),"pin":"1"})).await;
     let token = recv(&mut ws).await.unwrap()["token"].as_str().unwrap().to_string();
@@ -436,7 +433,7 @@ mod relay {
     #[tokio::test]
     async fn relayed_pair_issues_independent_credentials_and_consumes_otp() {
         let r = rig("relay-pair", Duration::from_secs(30)).await;
-        let otp = r.store.lock().unwrap().new_otp();
+        let otp = owner_code(&r);
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("ws://{}", l.local_addr().unwrap());
         tokio::spawn(crate::remote::rendezvous::run(r.handle.clone(), r.store.clone(), base));
@@ -598,4 +595,13 @@ mod relay {
             other => panic!("revoked phone: {:?}", other.map(|_| ())),
         }
     }
+}
+
+/// A one-use pairing code from the account, as the owner's devices get them.
+fn owner_code(r: &Rig) -> String {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(100);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut store = r.store.lock().unwrap();
+    store.set_account_owner(Some("fixture-owner".into()));
+    store.owner_otp(&format!("00000000-0000-4000-8000-{n:012}"), "fixture-owner").unwrap()
 }

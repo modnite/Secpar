@@ -106,7 +106,7 @@ impl Form {
                         self.ticket = ticket.to_string();
                         self.code.clear();
                         self.step = Step::TwoStep;
-                        self.info = "Enter the code from your authenticator app.".into();
+                        self.info = String::new();
                     }
                     Some(_) => self.error = "Update Secpar to sign in with two-step sign-in.".into(),
                     None => self.error = note,
@@ -125,21 +125,21 @@ impl Form {
             ("register" | "resend", Ok(())) => {
                 self.step = Step::Code { reset: false };
                 self.code.clear();
-                self.info = format!("We sent a code to {}.", self.email.trim());
+                self.info = format!("Code sent to {}", self.email.trim());
                 None
             }
             ("forgot", Ok(())) => {
                 self.step = Step::Code { reset: true };
                 self.code.clear();
                 self.password.clear();
-                self.info = format!("We sent a code to {}.", self.email.trim());
+                self.info = format!("Code sent to {}", self.email.trim());
                 None
             }
             ("verify", Ok(())) => Some(Request::SignIn { email: self.email.trim().to_string(), password: self.password.clone() }),
             ("reset", Ok(())) => {
                 self.step = Step::SignIn;
                 self.code.clear();
-                self.info = "Password changed. Sign in with the new one.".into();
+                self.info = "Password changed".into();
                 None
             }
             (_, Err(note)) => {
@@ -173,11 +173,9 @@ impl Form {
             Step::Forgot => "Reset your password",
             Step::TwoStep => "Two-step sign-in",
         };
-        ui.label(RichText::new(title).size(20.).strong());
+        ui.label(RichText::new(title).font(design::display(24.)).color(design::TEXT));
         if !self.info.is_empty() {
             ui.label(RichText::new(&self.info).color(design::MUTED));
-        } else if self.step == Step::SignIn {
-            ui.label(RichText::new("Your computers and friends follow your account.").size(13.).color(design::MUTED));
         }
         ui.add_space(4.);
         let mut enter = false;
@@ -194,8 +192,7 @@ impl Form {
                 }
             }
             Step::TwoStep => {
-                enter |= Self::field(ui, &mut self.code, "Code", false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.label(RichText::new("Lost your phone? Enter one of your backup codes instead.").size(12.).color(design::MUTED));
+                enter |= Self::field(ui, &mut self.code, "Authenticator or backup code", false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             }
             Step::Code { reset } => {
                 enter |= Self::field(ui, &mut self.code, "Six digit code", false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

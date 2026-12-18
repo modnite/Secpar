@@ -70,6 +70,6 @@ class FriendsModelTest {
         assertEquals("Sign in to add friends.", FriendsModel.SIGN_IN_PROMPT)
         assertEquals("Add by username", FriendsModel.USERNAME_HINT)
         assertEquals("Blocked people", FriendsModel.BLOCKED_HEADING)
-        assertEquals("Signed out here. Could not revoke the remote session while offline.", AccountText.SIGNED_OUT_OFFLINE)
+        assertEquals("Signed out here only", AccountText.SIGNED_OUT_OFFLINE)
     }
 }
