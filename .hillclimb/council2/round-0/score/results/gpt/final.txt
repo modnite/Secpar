@@ -1,0 +1,167 @@
+```json
+{
+  "verdict": "Secpar has a distinctive, polished identity and an excellent landscape preview, but cramped small-window layouts, inconsistent settings and a few confusing states keep it from feeling finished.",
+  "scores": {
+    "hierarchy": 8,
+    "fit": 7,
+    "consistency": 7,
+    "clarity": 6,
+    "polish": 8,
+    "overall": 7
+  },
+  "findings": [
+    {
+      "criterion": "hierarchy",
+      "severity": "medium",
+      "evidence": "desktop/settings-host-sample-1280x720.png and desktop/settings-host-sample-640x400.png, Studio PC field",
+      "defect": "The computer name gets a large mint outline and heading-sized type, drawing considerably more attention than the connected viewer and access controls.",
+      "fix": "Use a compact, neutrally bordered computer-name field and reserve the mint outline for editing focus."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-1280x720.png and desktop/files-sample-640x400.png, right edge of file rows and bottom action bar",
+      "defect": "Downloading a remote file is represented by a tiny muted icon, while uploading gets a prominent labelled mint button. The main action on each remote file is easy to overlook.",
+      "fix": "Give each download icon a clearer outline, stronger contrast and a larger visible button area."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "low",
+      "evidence": "android/friends-many-phone.png, android/friends-many-land.png and android/friends-many-dex.png, offline friends",
+      "defect": "Every offline friend gets the same large card, bright avatar and prominent controls as the one friend with available computers.",
+      "fix": "Group offline friends under a compact heading and use shorter, quieter rows for them."
+    },
+    {
+      "criterion": "fit",
+      "severity": "high",
+      "evidence": "desktop/files-sample-640x400.png, file table and lower transfer area",
+      "defect": "Only two complete file rows fit. The third is cut through its text, the destination path is truncated and the transfer area has lost individual progress and failure details.",
+      "fix": "Combine the title and navigation toolbar, collapse transfers into one expandable summary row and give the remaining height to the file list."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "desktop/owned-preview-sample-640x400.png, left computer list",
+      "defect": "Even ordinary names such as Linux laptop and Jamie’s desktop are truncated, along with Jamie’s access permissions. The thumbnail column takes a substantial share of the narrow list.",
+      "fix": "Use smaller device icons in the compact list and reclaim the horizontal padding for names and permissions."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/friends-small.png, Milo request",
+      "defect": "The request subtitle wraps and ends in 'requ...' despite the requester having a four-letter name. The two action buttons leave very little space for identity.",
+      "fix": "Remove the redundant request subtitle and place the actions below the identity when the available width is narrow."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/computers-signedin-small.png, selected computer card and bottom navigation",
+      "defect": "The selected card consumes virtually the entire available content height. Its oversized two-line name and tightly packed five-chip row leave no visible indication of the other computers below.",
+      "fix": "Reduce the compact heading size and vertical gaps, preserve the preview aspect ratio and leave room for the beginning of the next computer row."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/settings-land.png, Picture card",
+      "defect": "Resolution and frame rate are stacked down the left side of a very wide card, leaving much of its right half empty while the first settings group extends below the viewport.",
+      "fix": "Place labels and their segmented controls on the same row in landscape, with a shorter bitrate slider aligned to the controls."
+    },
+    {
+      "criterion": "fit",
+      "severity": "low",
+      "evidence": "android/friends-many-land.png and android/friends-land.png, friends list",
+      "defect": "The tall heading, input card and widely padded rows leave room for only two complete friends in the long-list view and one in the request view.",
+      "fix": "Put the add-friend field beside the heading in landscape and reduce vertical card padding while retaining comfortable touch areas."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "android/settings-general-phone.png, android/settings-general-land.png and android/settings-general-dex.png, account preferences, compared with desktop/settings-general-sample-1280x720.png",
+      "defect": "Show me in search uses a left-side square checkbox on Android and a right-side switch on desktop. Android itself uses switches for other persistent preferences.",
+      "fix": "Use the existing right-aligned switch component for both Android account preferences."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "android/settings-dex.png and desktop/settings-sample-1280x720.png, Picture settings",
+      "defect": "At the same 1280×720 window size, DeX stacks selectors beneath their labels and stretches the bitrate slider across the card, while desktop uses compact right-aligned controls. The two layouts have markedly different density.",
+      "fix": "Share the desktop label-and-control row layout at wide Android window sizes, retaining Android touch spacing."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "low",
+      "evidence": "desktop/friends-mock-sample-1280x720.png and android/friends-dex.png, main list and request card",
+      "defect": "Desktop stretches each row almost edge to edge, separating names from actions by over a thousand pixels. DeX confines the same content to a much narrower centred column.",
+      "fix": "Give Friends a shared maximum content width on wide windows so names and their actions stay visually associated."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "high",
+      "evidence": "desktop/settings-general-sample-1280x720.png, account and Security cards",
+      "defect": "The account card says 'This PC — Not linked' while Linked devices identifies Desk PC as 'This device' and 'Active now'. The screen presents apparently contradictory link states.",
+      "fix": "Show the current device's link state once. If these represent different relationships, name each relationship explicitly."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "android/computers-error-phone.png, android/computers-error-land.png and android/computers-error-dex.png, error banner and selected computer",
+      "defect": "The server is unreachable, yet the computer still shows a green availability dot, fresh-looking latency and a fully prominent Connect button. It is unclear which information remains reliable.",
+      "fix": "Distinguish service availability from host reachability. Show live latency only when verified and label stale computer information as last known."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-640x400.png, Transfers summary",
+      "defect": "The same area says '2 going' and '2 running, 1 failed'. The active count appears twice and the failure is buried in smaller muted text.",
+      "fix": "Use one summary reading '2 running · 1 failed' and give the failure count a distinct error colour."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "android/computers-signedin-phone.png and android/computers-signedin-dex.png, Travel laptop and Old host cards, and desktop/owned-preview-sample-1280x720.png, Workshop row",
+      "defect": "Unavailable computers carry both a coloured status dot and an explicit Offline or Host update required label. Offline devices also have dimmed names and icons.",
+      "fix": "Keep the explicit status label for unavailable computers and remove the accompanying status dot."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "android/friends-phone.png, Riley row and text below Blocked people",
+      "defect": "Riley already shows 'Request sent', and the detached 'Friend request sent' line repeats the confirmation without identifying anyone.",
+      "fix": "Keep the confirmation attached to Riley and remove the detached duplicate."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "android/settings-phone.png and android/settings-dex.png, Microphone and camera card",
+      "defect": "The complete card promises microphone and camera controls but contains only a microphone selector.",
+      "fix": "Call the group Microphone whenever it contains only that setting."
+    },
+    {
+      "criterion": "polish",
+      "severity": "medium",
+      "evidence": "desktop/stream-stats-menu-sample-1280x720.png and desktop/stream-stats-menu-sample-640x400.png, statistics popup",
+      "defect": "The video statistics form a dense block of small, equally weighted text. The decoder description wraps awkwardly onto a separate line, and the release-key shortcut is particularly small.",
+      "fix": "Arrange metrics in aligned label-value rows, give decoder information its own row and increase the footer's type size and contrast."
+    },
+    {
+      "criterion": "polish",
+      "severity": "low",
+      "evidence": "desktop/settings-host-sample-1280x720.png and desktop/settings-host-sample-640x400.png, Devices with access",
+      "defect": "The two Remove pills nearly touch vertically, making the device actions look crowded against the otherwise generous card spacing.",
+      "fix": "Add a small, consistent vertical gap between device rows and centre each action on its corresponding device."
+    },
+    {
+      "criterion": "polish",
+      "severity": "low",
+      "evidence": "desktop/owned-preview-sample-1280x720.png and desktop/owned-preview-sample-640x400.png, navigation and computer-list icons",
+      "defect": "Several inactive navigation and device icons are extremely small and faint against the near-black surface, especially the offline monitor outline.",
+      "fix": "Increase the optical size and stroke contrast of secondary icons while keeping them quieter than active controls."
+    }
+  ],
+  "strengths": [
+    "The Android landscape computer card provides a substantial 16:9 preview beside the connection controls, even with the error banner present. The reported slit problem is resolved in the evidence shown.",
+    "The bold typography, mint actions, dark surfaces and signature latency bars give Secpar a recognisable identity across desktop and Android.",
+    "The landscape stream bars remain slim and legible, with a clearly separated Disconnect action and very little obstruction of the remote desktop."
+  ]
+}
+```
