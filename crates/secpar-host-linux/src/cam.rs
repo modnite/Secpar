@@ -40,7 +40,7 @@ pub fn available() -> bool {
 
 /// The reason [available] is false, for Hosting settings.
 pub fn missing() -> &'static str {
-    "Cameras from devices need the v4l2loopback module: sudo modprobe v4l2loopback card_label=\"Secpar Camera\" exclusive_caps=1"
+    "Cameras need the v4l2loopback module: sudo modprobe v4l2loopback card_label=\"Secpar Camera\" exclusive_caps=1"
 }
 
 /// One client's camera. Dropping it stops writing to the device.

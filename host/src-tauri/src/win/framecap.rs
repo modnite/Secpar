@@ -1,4 +1,4 @@
-//! The opt-in Host setting "Leave graphics headroom for the stream" (`cap_games`). While a device
+//! The Host setting (on by default) "Leave graphics headroom for the stream" (`cap_games`). While a device
 //! streams, NVIDIA's global "Max Frame Rate" is set to the stream's frame rate, so a game can't
 //! keep the card so busy that every stream frame waits behind it. On 2026-12-17 a game took the
 //! host's RTX 2060 to the point where each encode waited 17-44 ms on the GPU instead of about 3,

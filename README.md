@@ -42,7 +42,7 @@ The [help page](https://secpar.win/help/) covers setup, the stream menu, setting
 
 - Linux hosting needs a signed-in desktop session. It is tested on KDE Plasma (Wayland). The desktop asks once for permission to share the screen. Typing at the Linux lock screen needs write access to `/dev/uinput`.
 - The virtual display is available on Windows only.
-- Router ports (UPnP) are available on Windows only.
+- UPnP is available on Windows only.
 - Android connects to computers; it does not host. The same APK runs on phones, tablets, Android TV and Chromecast with Google TV.
 - Hosting a Mac is experimental and off unless Secpar is started with `SECPAR_MACOS_HOST=1`; it captures with ScreenCaptureKit on macOS 12.3 and later and the older display stream on 10.15 to 12.2. Sound is sent only from macOS 13. See the [help page](https://secpar.win/help/#mac-preview).
 - iOS is not supported.

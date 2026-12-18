@@ -122,6 +122,8 @@ class ScreensRenderTest {
         "friends" to home(HomeTab.FRIENDS, cards, friendsFull.copy(note = AccountText.REQUEST_SENT)),
         "friends-many" to home(HomeTab.FRIENDS, cards, friendsMany),
         "settings" to { com.pcremote.settings.SettingsNav.section = 0; home(HomeTab.SETTINGS, cards, AccountUi(ready = true))() },
+        "settings-hint" to { com.pcremote.settings.SettingsNav.section = 0; com.pcremote.ui.components.ReviewHint.open = "Bitrate"; home(HomeTab.SETTINGS, cards, AccountUi(ready = true))() },
+        "settings-general-hint" to { com.pcremote.settings.SettingsNav.section = 1; com.pcremote.ui.components.ReviewHint.open = "Auto-send logs"; home(HomeTab.SETTINGS, cards, signedIn, update = true)() },
         "settings-general" to { com.pcremote.settings.SettingsNav.section = 1; home(HomeTab.SETTINGS, cards, signedIn, update = true)() },
         "stream-closed" to overlay(menu = false, perf = false),
         "stream-bar" to overlay(menu = false, perf = true),
@@ -137,10 +139,13 @@ class ScreensRenderTest {
         val only = System.getenv("SECPAR_SCREENS_ONLY")?.split(',')
         for ((name, content) in cases) {
             if (only != null && only.none { name.startsWith(it) }) continue
+            com.pcremote.ui.components.ReviewHint.open = ""
             ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
                 scenario.onActivity { it.setContent { MidnightTheme(dark = true) { content() } } }
                 ShadowLooper.idleMainLooper()
                 Thread.sleep(50); ShadowLooper.idleMainLooper()
+                // A hint opens with a short animation: let the clock run past it.
+                if (name.contains("hint")) repeat(10) { ShadowLooper.idleMainLooper(100, java.util.concurrent.TimeUnit.MILLISECONDS) }
                 captureScreenRoboImage("build/screens/$name-$device.png")
             }
         }

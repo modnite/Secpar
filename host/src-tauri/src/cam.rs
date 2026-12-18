@@ -13,7 +13,7 @@ pub fn status() -> (bool, &'static str) {
     if crate::pad::cam_available() {
         (true, "Apps see it as Secpar Camera")
     } else {
-        (false, "Cameras from devices need the virtual device driver. Update or reinstall Secpar.")
+        (false, "Cameras need the virtual device driver. Update or reinstall Secpar.")
     }
 }
 

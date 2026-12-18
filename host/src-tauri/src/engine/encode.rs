@@ -30,7 +30,7 @@ impl Encoder {
         settings.validate().map_err(|message|windows::core::Error::new(windows::core::HRESULT(0x80070057u32 as i32),message))?;
         let configured=if settings.backend=="auto" {
             if cfg!(feature="ffmpeg") {settings::automatic(dev)} else {"media-foundation"}
-        } else {settings.backend.as_str()};
+        } else if settings.backend=="ffmpeg-nvenc" {"nvenc"} else {settings.backend.as_str()};
         let choice=std::env::var("SECPAR_WINDOWS_ENCODER").unwrap_or_else(|_|configured.into());
         let quality=settings.quality();
         let backend=match choice.as_str() {
@@ -38,7 +38,7 @@ impl Encoder {
             #[cfg(not(feature="ffmpeg"))]
             "media-foundation"=>Backend::MediaFoundation(MfEncoder::new(dev,luid,codec,size,fps,kbps)?),
             #[cfg(feature="ffmpeg")]
-            "ffmpeg-nvenc"|"ffmpeg-amf"|"ffmpeg-qsv"=>Backend::Ffmpeg(ffmpeg::Encoder::new(dev,codec,size,fps,kbps,&choice[7..],quality,false)?),
+            "ffmpeg-amf"|"ffmpeg-qsv"=>Backend::Ffmpeg(ffmpeg::Encoder::new(dev,codec,size,fps,kbps,&choice[7..],quality,false)?),
             _=>return Err(windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32),format!("Encoder '{choice}' is unavailable in this build or on this GPU"))),
         };
         let slow={#[cfg(feature="ffmpeg")] {matches!(&backend,Backend::Ffmpeg(e) if !e.fast())} #[cfg(not(feature="ffmpeg"))] {false}};

@@ -23,7 +23,7 @@ pub fn available() -> bool {
 
 /// The reason [available] is false, for Hosting settings.
 pub fn missing() -> &'static str {
-    "Microphones from devices need PipeWire (pw-loopback) and the GStreamer PipeWire plugin."
+    "Microphones need PipeWire (pw-loopback) and the GStreamer PipeWire plugin."
 }
 
 /// One client's microphone. Dropping it removes the source from this computer.

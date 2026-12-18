@@ -213,7 +213,8 @@ impl HostSession {
             }
         };
         if !allowed {
-            return stop("off_on_host", &format!("{what} from devices are off in this computer's Hosting settings."));
+            let _ = what;
+            return stop("off_on_host", "Off in the host's settings");
         }
         if self.gate.as_ref().is_some_and(|g| !g.has(kind)) {
             return stop("not_allowed", if kind == "cam" { "The owner has not allowed your camera on this computer." } else { "The owner has not allowed your microphone on this computer." });

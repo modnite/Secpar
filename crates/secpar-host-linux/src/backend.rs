@@ -817,7 +817,7 @@ impl Session for OwnerSession {
             }
             ClientMsg::FsList { path } => {
                 if !self.store.lock().unwrap().config().allow_files {
-                    return Some(ServerMsg::error("unsupported", "File transfer is off in Hosting settings", Some("fs.list")));
+                    return Some(ServerMsg::error("unsupported", "File transfer is off in Host settings", Some("fs.list")));
                 }
                 match crate::files::list(&path) {
                     Ok(entries) => Some(ServerMsg::FsList { path, entries }),
@@ -826,7 +826,7 @@ impl Session for OwnerSession {
             }
             ClientMsg::FsGet { path, batch } => {
                 if !self.store.lock().unwrap().config().allow_files {
-                    return Some(ServerMsg::error("unsupported", "File transfer is off in Hosting settings", Some("fs.get")));
+                    return Some(ServerMsg::error("unsupported", "File transfer is off in Host settings", Some("fs.get")));
                 }
                 let (outgoing, out) = (self.outgoing.clone(), self.out.clone());
                 tokio::task::spawn_blocking(move || match files::offer_tree(&outgoing, std::path::Path::new(&path)) {
@@ -843,7 +843,7 @@ impl Session for OwnerSession {
             m @ (ClientMsg::FsMkdir { .. } | ClientMsg::FsRename { .. } | ClientMsg::FsMove { .. } | ClientMsg::FsDelete { .. }) => {
                 let (files_on, edits_on) = { let st = self.store.lock().unwrap(); (st.config().allow_files, st.config().allow_file_edits) };
                 if !files_on || !edits_on {
-                    return Some(ServerMsg::error("unsupported", "Changing files is off in Hosting settings", Some(m.t())));
+                    return Some(ServerMsg::error("unsupported", "Changing files is off in Host settings", Some(m.t())));
                 }
                 let out = self.out.clone();
                 tokio::task::spawn_blocking(move || out.send(fs_edit::run(m, &fs_edit::system_folders())));
@@ -852,7 +852,7 @@ impl Session for OwnerSession {
             ClientMsg::ClipSub{on}=>{
                 if !on {self.clipboard=None;return None;}
                 if !self.store.lock().unwrap().config().allow_clip {
-                    return Some(ServerMsg::error("unsupported","Clipboard sharing is off in Hosting settings",Some("clip.sub")));
+                    return Some(ServerMsg::error("unsupported","Clipboard sharing is off in Host settings",Some("clip.sub")));
                 }
                 if self.clipboard.is_none(){self.clipboard=Some(crate::clipboard::Sharing::start(self.store.clone(),self.out.clone()));}
                 None
@@ -862,7 +862,7 @@ impl Session for OwnerSession {
                     return Some(ServerMsg::error("bad_request","Clipboard supports text up to 1 MB",Some("clip")));
                 }
                 if !self.store.lock().unwrap().config().allow_clip {
-                    return Some(ServerMsg::error("unsupported","Clipboard sharing is off in Hosting settings",Some("clip")));
+                    return Some(ServerMsg::error("unsupported","Clipboard sharing is off in Host settings",Some("clip")));
                 }
                 if self.clipboard.as_ref().is_some_and(|sharing|sharing.set(data)) {None}
                 else {Some(ServerMsg::error("clipboard_unavailable","Clipboard sharing is unavailable",Some("clip")))}
@@ -972,7 +972,7 @@ impl OwnerSession {
             return stop("no_device", "This computer cannot use that device.");
         }
         if !self.store.lock().unwrap().config().allow_mic {
-            return stop("off_on_host", "Microphones from devices are off in this computer's Hosting settings.");
+            return stop("off_on_host", "Off in the host's settings");
         }
         if self.gate.as_ref().is_some_and(|g| !g.has("mic")) {
             return stop("not_allowed", "The owner has not allowed your microphone on this computer.");
@@ -1022,7 +1022,7 @@ impl OwnerSession {
     fn cam_start(&mut self) -> Option<ServerMsg> {
         let stop = |code: &str, msg: &str| Some(ServerMsg::DevStop { kind: "cam".into(), code: code.into(), msg: msg.into() });
         if !self.store.lock().unwrap().config().allow_cam {
-            return stop("off_on_host", "Cameras from devices are off in this computer's Hosting settings.");
+            return stop("off_on_host", "Off in the host's settings");
         }
         if self.gate.as_ref().is_some_and(|g| !g.has("cam")) {
             return stop("not_allowed", "The owner has not allowed your camera on this computer.");
@@ -1230,7 +1230,7 @@ mod tests {
         assert_eq!(r.session.on_msg(ClientMsg::FileBegin { id: ID.into(), name: "a.txt".into(), size: 1, dir: None }), Some(denied));
         for m in [ClientMsg::FsList { path: String::new() }, ClientMsg::FsGet { path: "/".into(), batch: None }] {
             let of = m.t();
-            assert_eq!(r.session.on_msg(m), Some(ServerMsg::error("unsupported", "File transfer is off in Hosting settings", Some(of))));
+            assert_eq!(r.session.on_msg(m), Some(ServerMsg::error("unsupported", "File transfer is off in Host settings", Some(of))));
         }
     }
 
@@ -1303,7 +1303,7 @@ mod tests {
         r.host.store.lock().unwrap().set_config(c).unwrap();
         assert!(!r.host.caps().iter().any(|c| c == "fsedit"));
         let off = r.session.on_msg(ClientMsg::FsMkdir { path: shared.to_string_lossy().into(), name: "No".into() });
-        assert_eq!(off, Some(ServerMsg::error("unsupported", "Changing files is off in Hosting settings", Some("fs.mkdir"))));
+        assert_eq!(off, Some(ServerMsg::error("unsupported", "Changing files is off in Host settings", Some("fs.mkdir"))));
     }
 
     #[tokio::test]
