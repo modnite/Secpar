@@ -386,7 +386,7 @@ impl Panel {
                     }
                 });
             } else {
-                design::row(ui, "Sign out of every device", |ui| {
+                design::row(ui, "Every device", |ui| {
                     if ui.add_enabled(!busy && self.flow == Flow::Idle, design::pill("Sign out everywhere", false).min_size(egui::vec2(140., design::CONTROL))).clicked() {
                         self.flow = Flow::SignOutEverywhere;
                     }
