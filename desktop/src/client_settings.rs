@@ -209,11 +209,16 @@ mod tests {
         assert!(!back.system_keys);assert_eq!(back.escape,keys::EscapeKeys::CtrlShift);
     }
     #[test]
-    fn resolutions_descend_after_native() {
-        assert_eq!(RESOLUTIONS[0],(0,0));
-        assert!(RESOLUTIONS[1..].windows(2).all(|p|p[0].0>p[1].0));
-        assert!(RESOLUTIONS.contains(&(854,480)));
-        assert_eq!(resolution_label(0,0),"Host native");
-        assert_eq!(resolution_label(854,480),"854 × 480");
+    fn one_quality_list_and_automatic_bitrate() {
+        assert_eq!(SIZES.last().unwrap().1,(0,0));
+        assert!(SIZES[..5].windows(2).all(|p|p[0].1.0<p[1].1.0));
+        assert_eq!(resolution_label(0,0),"Native");
+        assert_eq!(resolution_label(854,480),"480p");
+        assert_eq!(quality_label(1920,1080,60),"1080p · 60");
+        assert_eq!(auto_kbps(1920,1080,60),20000);
+        assert!(auto_kbps(3840,2160,120)>auto_kbps(1920,1080,60));
+        let s=Settings::default();
+        assert_eq!(s.kbps,0);
+        assert_eq!(s.options().max_kbps,auto_kbps(1280,720,60));
     }
 }

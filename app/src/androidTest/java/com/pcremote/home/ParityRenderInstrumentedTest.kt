@@ -63,7 +63,7 @@ class ParityRenderInstrumentedTest {
         Friend(fr + "000000000013", "tess", "pending", owner)),
         blocked = listOf(AccountUser(fr + "000000000021", "noisy-neighbour")), note = AccountText.REQUEST_SENT)
 
-    private val noop = HomeActions({ _, _ -> }, {}, {}, {}, { _, _ -> }, {})
+    private val noop = HomeActions({ _, _ -> }, {}, {}, { _, _ -> }, {})
     private fun home(tab: HomeTab, cards: List<PcCardUi>, acct: AccountUi, update: Boolean = false): @Composable () -> Unit = {
         val acts = AccountActions()
         val ctx = androidx.compose.ui.platform.LocalContext.current

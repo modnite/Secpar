@@ -293,7 +293,7 @@ pub fn section_title(ui: &mut egui::Ui, title: &str, line: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.;
         ui.label(RichText::new(title).font(display(30.)).color(TEXT));
-        ui.add(egui::Label::new(RichText::new(line).size(13.).color(MUTED)).truncate());
+        if !line.is_empty() { ui.add(egui::Label::new(RichText::new(line).size(13.).color(MUTED)).truncate()); }
     });
     ui.add_space(6.);
 }
@@ -426,6 +426,23 @@ pub fn pills_row(ui: &mut egui::Ui, label: &str, options: &[&str], chosen: usize
             ui.allocate_ui_with_layout(egui::vec2(w, CONTROL + 6.), egui::Layout::left_to_right(egui::Align::Center), |ui| pills(ui, options, chosen)).inner
         }).inner
     }).inner
+}
+/// Pills when they fit beside the label, a dropdown when they don't (small windows).
+pub fn choice_row(ui: &mut egui::Ui, id: &str, label: &str, options: &[&str], chosen: usize) -> Option<usize> {
+    let pills_w: f32 = options.iter().map(|o| ui.fonts_mut(|f| f.layout_no_wrap((*o).into(), bold(12.), TEXT).size().x) + 23.).sum::<f32>() + 6.;
+    let label_w = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), egui::FontId::proportional(14.), TEXT).size().x);
+    if label_w + 16. + pills_w <= ui.available_width() { return pills_row(ui, label, options, chosen); }
+    let width = value_width(ui);
+    let shown = options.get(chosen).copied().unwrap_or("");
+    let mut picked = None;
+    row(ui, label, |ui| {
+        egui::ComboBox::from_id_salt(id).icon(chevron).width(fit(ui, width, shown)).selected_text(shown).show_ui(ui, |ui| {
+            for (i, o) in options.iter().enumerate() {
+                if ui.selectable_label(i == chosen, *o).clicked() && i != chosen { picked = Some(i); }
+            }
+        });
+    });
+    picked
 }
 /// A stepped slider: a mint track and knob, with the chosen step's words in the display face.
 pub fn steps_row(ui: &mut egui::Ui, label: &str, steps: &[&str], chosen: usize) -> Option<usize> {

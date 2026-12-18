@@ -41,9 +41,8 @@ pub(crate) fn resize_notice_state(age:std::time::Duration)->(bool,bool) {
 
 /// The strip text. Before the first stats sample it only says it is waiting.
 pub(crate) fn strip_text(size:[usize;2],fps:u32,status:&str,stats:Option<(Option<u16>,f32,f32)>,decoder:Option<&str>)->String {
-    let Some((rtt,mbps,received))=stats else {return WAITING.into()};
+    let Some((_,mbps,received))=stats else {return WAITING.into()};
     let mut parts=vec![format!("{} × {}",size[0],size[1]),format!("{fps} fps"),status.to_string()];
-    if let Some(n)=rtt {parts.push(format!("Ping (RTT) {n} ms"));}
     parts.push(format!("{mbps:.1} Mbps"));
     parts.push(format!("{received:.1} received fps"));
     if let Some(decoder)=decoder {parts.push(decoder.to_string());}
@@ -67,7 +66,7 @@ fn divider(ui:&mut egui::Ui) {
     ui.add_space(5.);
 }
 
-use crate::client_settings::{RESOLUTIONS,resolution_label};
+use crate::client_settings::{SIZES,resolution_label};
 
 const BARS_W: f32 = 16. * 6. - 2.;
 const GAP: f32 = 8.;
@@ -155,13 +154,14 @@ impl App {
             let cam_offered=self.host_caps.iter().any(|c|c=="cam");
             let display_name=self.displays.iter().find(|(id,_)|*id==self.display).map(|(_,n)|n.clone()).unwrap_or_else(||"Display".into());
             // (page, icon, tooltip, value, widest value): the dropdowns, each a fixed slot.
-            let mut drops:Vec<(u8,Icon,&str,String,&str)>=vec![(4,Icon::Ratio,"Resolution",resolution_label(self.options.width,self.options.height),"2560 × 1440")];
+            let mut drops:Vec<(u8,Icon,&str,String,&str)>=vec![(4,Icon::Ratio,"Resolution",resolution_label(self.options.width,self.options.height).to_string(),"Native")];
             if self.displays.len()>1 {drops.push((2,Icon::Display,"Display",display_name,"Display 88"));}
             drops.push((1,Icon::Decoder,"Decoder",decoder_short(self.client.decoder).into(),"Hardware"));
             // The microphone and camera chevrons take about one more glyph between them.
             // Files on the streamed computer (owner, 2026-12-15); a guest has no file access.
             let files_offered=!self.guest_session && self.computer.is_some();
-            let glyphs=usize::from(files_offered)+usize::from(self.client.audio)+usize::from(mic_offered)+usize::from(cam_offered)+usize::from(mic_offered||cam_offered)+4;
+            let splits=usize::from(self.client.audio)+usize::from(mic_offered)+usize::from(cam_offered);
+            let glyphs=usize::from(files_offered)+splits+splits.div_ceil(2)+4;
             let mut clicks=(false,false,false,false);
             let mut picked:Option<u8>=None;
             let (mut mute_click,mut mic_click,mut cam_click,mut colour_click,mut files_click)=(false,false,false,false,false);
@@ -239,7 +239,6 @@ impl App {
                                 };
                                 // Files: a panel over the right of the stream, on this computer. Mint while open.
                                 if files_offered && glyph(ui,Icon::Folder,if self.files_panel_open {"Close Files"} else {"Files on this computer"},true,self.files_panel_open).0 {files_click=true;}
-                                if self.client.audio && glyph(ui,if muted {Icon::Mute} else {Icon::Audio},if muted {"Unmute audio"} else {"Mute audio"},true,muted).0 {mute_click=true;}
                                 // Microphone and camera: the glyph turns it on and off; the chevron beside it
                                 // picks which one is sent, on a page under it like the other dropdowns.
                                 let split=|ui:&mut egui::Ui,kind:Icon,tip:&str,sources:&str,on:bool,open:bool|{
@@ -254,6 +253,12 @@ impl App {
                                     icon(ui,if open {Icon::ChevronUp} else {Icon::ChevronDown},Rect::from_center_size(egui::pos2(rect.right()-10.,rect.center().y),egui::vec2(11.,11.)),if chevron.hovered()||open {design::ACCENT} else {MUTED});
                                     (toggle.clicked(),chevron.clicked(),rect)
                                 };
+                                if self.client.audio {
+                                    let (toggle,pick,rect)=split(ui,if muted {Icon::Mute} else {Icon::Audio},if muted {"Unmute audio"} else {"Mute audio"},"Audio",muted,open_page==Some(7));
+                                    if toggle {mute_click=true;}
+                                    if pick {picked=Some(7);}
+                                    if open_page==Some(7) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
+                                }
                                 if mic_offered {
                                     let tip=if self.mic_asked && self.mic.is_none() {"Microphone: starting"} else if self.mic.is_some() {"Stop sending your microphone"} else {"Send your microphone"};
                                     let (toggle,pick,rect)=split(ui,Icon::Mic,tip,"Choose the microphone",self.mic.is_some(),open_page==Some(5));
@@ -433,13 +438,15 @@ impl App {
                         }
                         if let Some(active)=&self.client.active_decoder {ui.add_space(8.);ui.horizontal(|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(active).size(11.).color(MUTED));});}
                     } else if page==4 {
-                        for (w,h) in RESOLUTIONS {
+                        for (label,(w,h)) in SIZES {
                             let current=self.options.width==w && self.options.height==h;
-                            if row(ui,Icon::Ratio,&resolution_label(w,h),"",false,current,false).clicked(){
+                            if row(ui,Icon::Ratio,label,"",false,current,false).clicked(){
                                 if !current {self.options.width=w;self.options.height=h;self.send(Command::Size(w,h));self.resize_wait=Some((std::time::Instant::now(),(w,h)));}
                                 self.stream_menu_open=false;
                             }
                         }
+                    } else if page==7 {
+                        if row(ui,Icon::Audio,"Reopen output","",false,false,false).clicked(){self.open_audio();self.stream_menu_open=false;}
                     } else if page==5 || page==6 {
                         let camera=page==6;
                         let (names,default,chosen)=if camera {(crate::sources::cameras(Some(ctx)),crate::sources::FIRST_CAMERA,self.client.cam_source.clone())} else {(crate::sources::microphones(Some(ctx)),crate::sources::DEFAULT_MIC,self.client.mic_source.clone())};
@@ -487,12 +494,11 @@ impl App {
                                 if let Some(details)=&details {ui.label(egui::RichText::new(details).size(12.).color(TEXT));}
                             });
                             if let Some(details)=details {if row(ui,if design::copied(ui.ctx(),"details") {Icon::Check} else {Icon::Clipboard},design::copy_label(ui,"details","Copy details"),"",false,false,false).clicked(){design::copy(ui.ctx(),"details",details);}}
-                            if self.client.audio && row(ui,Icon::Audio,"Reopen output","",false,false,false).clicked(){self.open_audio();}
                         });
                         divider(ui);
                         ui.horizontal(|ui|{
                             ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(concat!("Secpar ",env!("CARGO_PKG_VERSION"))).size(10.).color(MUTED));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(format!("Escape keys {}",self.client.escape.label())).size(10.).color(MUTED));});
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(format!("Release keys {}",self.client.escape.label())).size(10.).color(MUTED));});
                         });
                     }
                 });

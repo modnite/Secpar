@@ -82,14 +82,14 @@ class ScreensRenderTest {
     private val friendsMany = signedIn.copy(
         friends = listOf(Friend(id(11), "jamie", "accepted", owner)) + (40..52).map { Friend(id(it), "friend$it", "accepted", owner) },
         friendComputers = (1..7).map { FriendComputer(id(60 + it), "Jamie's PC $it", "windows", id(11), "jamie") })
-    private val noop = HomeActions({ _, _ -> }, {}, {}, {}, { _, _ -> }, {})
+    private val noop = HomeActions({ _, _ -> }, {}, {}, { _, _ -> }, {})
 
     private fun home(tab: HomeTab, cards: List<PcCardUi>, acct: AccountUi, update: Boolean = false): @Composable () -> Unit = {
         val acts = AccountActions()
         val ctx = LocalContext.current
         HomeScreen(cards, cards.associate { it.id to thumb() }.filterKeys { it == "a" || it == "c" }, Mode.entries.toSet(), noop, acct, acts, update, tab,
             friends = { FriendsPage(acct, acts) },
-            settings = { SettingsPage(SettingsModel.get(ctx), {}, computers = cards.map { it.id to it.name }) },
+            settings = { SettingsPage(SettingsModel.get(ctx), {}) },
             pings = mapOf("a" to listOf(14, 15, 13, 16, 15, 14, 22, 15), "c" to listOf(31, 30, 33)))
     }
 
