@@ -1274,7 +1274,8 @@ impl Panel {
             ui.label(RichText::new("Transfers").font(design::display(18.)).color(design::TEXT));
             let going = self.view.transfers.iter().filter(|t| !t.finished()).count();
             // The narrow panel over a stream leaves the count out rather than crowd the buttons.
-            if going > 0 && !(self.in_stream && ui.available_width() < 330.) { ui.label(RichText::new(format!("{going} going")).size(SMALL).color(design::MUTED)); }
+            // With no room for rows the summary line below says it instead, so the count isn't shown twice.
+            if going > 0 && max > 0 && !(self.in_stream && ui.available_width() < 330.) { ui.label(RichText::new(format!("{going} going")).size(SMALL).color(design::MUTED)); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(design::pill("Cancel downloads", false)).clicked() {
                     requests.push(Request::CancelDownloads);
