@@ -80,6 +80,16 @@ pub enum Event {
     Managed(bool),
 }
 /// Errors that must not end a session: the host refused one message and carries on.
+/// A friend's line when the host owner changes their keyboard, mouse or microphone mid-session.
+pub fn access_notice(v:&Value)->Option<String> {
+    let names=|key:&str|->Vec<&'static str>{v[key].as_array().map(|a|a.iter().filter_map(|x|match x.as_str()?{"keyboard"=>Some("keyboard"),"mouse"=>Some("mouse"),"mic"=>Some("microphone"),_=>None}).collect()).unwrap_or_default()};
+    let list=|n:Vec<&str>|match n.as_slice(){[one]=>one.to_string(),[rest@..,last]=>format!("{} and {last}",rest.join(", ")),[]=>String::new()};
+    let who=v["by"].as_str().filter(|h|!h.is_empty()&&h.len()<=64&&!h.contains(char::is_control)).map(|h|format!("@{h}")).unwrap_or_else(||"The owner".into());
+    let (off,on)=(names("off"),names("on"));
+    if !off.is_empty(){Some(format!("{who} turned off your {}",list(off)))}
+    else if !on.is_empty(){Some(format!("{who} turned your {} back on",list(on)))}
+    else {None}
+}
 pub fn soft_error(v:&Value)->Option<&'static str> {
     match (v["code"].as_str().unwrap_or(""),v["of"].as_str().unwrap_or("")) {
         ("forbidden",_)=>Some("The computer does not allow that."),
@@ -462,6 +472,19 @@ pub fn refused(error: &str) -> bool {
 }
 
 #[cfg(test)]
+mod access_tests {
+    use serde_json::json;
+    #[test]
+    fn a_friend_hears_what_the_owner_changed() {
+        let n=|v|super::access_notice(&v);
+        assert_eq!(n(json!({"t":"access","off":["keyboard"],"on":[],"by":"che"})).as_deref(),Some("@che turned off your keyboard"));
+        assert_eq!(n(json!({"t":"access","off":["keyboard","mouse"],"on":[],"by":"che"})).as_deref(),Some("@che turned off your keyboard and mouse"));
+        assert_eq!(n(json!({"t":"access","off":[],"on":["mic"],"by":""})).as_deref(),Some("The owner turned your microphone back on"));
+        assert_eq!(n(json!({"t":"access","off":[],"on":[],"by":"che"})),None);
+        assert_eq!(n(json!({"t":"access","off":["printer"],"by":"che"})),None);
+    }
+}
+#[cfg(test)]
 mod reconnect_tests {
     #[test]
     fn a_host_restart_is_worth_reconnecting_but_a_refusal_is_not() {
@@ -753,6 +776,7 @@ pub async fn run_with(
                         events.emit(Event::Mic{on:false,reason:v["msg"].as_str().map(str::to_string)})?;
                         events.emit(Event::Cam{on:false,reason:v["msg"].as_str().map(str::to_string)})?;
                     },
+                    "access"=>if let Some(text)=access_notice(&v){events.emit(Event::Notice(text))?;},
                     "error" if soft_error(&v).is_some()=>events.emit(Event::Notice(soft_error(&v).unwrap_or_default().into()))?,
                     "error" if v["code"]=="audio_unavailable"=>events.emit(Event::AudioUnavailable(v["msg"].as_str().unwrap_or("Host audio is unavailable").into()))?,
                     "error" if matches!(v["of"].as_str(),Some("clip"|"clip.sub"))=>{

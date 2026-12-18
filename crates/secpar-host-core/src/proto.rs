@@ -267,6 +267,11 @@ pub enum ServerMsg {
     },
     #[serde(rename = "pong")]
     Pong,
+    /// A friend's keyboard, mouse or microphone changed while connected (the owner changed it in
+    /// Friends): what was turned off and on ("keyboard", "mouse", "mic"). `by` is the owner's
+    /// username, empty when unknown. Old clients ignore it.
+    #[serde(rename = "access")]
+    Access { off: Vec<String>, on: Vec<String>, by: String },
     #[serde(rename = "error")]
     Error {
         code: String,
@@ -567,6 +572,15 @@ mod tests {
         serde_json::to_value(m).unwrap()
     }
 
+
+    #[test]
+    fn access_change_serializes() {
+        use serde_json::json;
+        assert_eq!(
+            s(&ServerMsg::Access { off: vec!["keyboard".into(), "mouse".into()], on: vec![], by: "sam".into() }),
+            json!({"t":"access","off":["keyboard","mouse"],"on":[],"by":"sam"})
+        );
+    }
 
     #[test]
     fn server_examples_serialize() {

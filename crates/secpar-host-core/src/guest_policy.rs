@@ -120,6 +120,8 @@ struct GateState {
     mic_off: AtomicBool,
     streaming: AtomicBool,
     announced: AtomicBool,
+    /// The owner's live choices have been applied once (the first recheck after admission).
+    checked: AtomicBool,
     handle: std::sync::Mutex<String>,
     closed: tokio::sync::Notify,
     reason: std::sync::Mutex<&'static str>,
@@ -132,7 +134,7 @@ impl PartialEq for Gate {
 impl Eq for Gate {}
 impl Gate {
     fn new(permissions: BTreeSet<String>) -> Self {
-        Self(Arc::new(GateState { permissions, open: AtomicBool::new(true), keyboard_off: AtomicBool::new(false), mouse_off: AtomicBool::new(false), keyboard_on: AtomicBool::new(false), mouse_on: AtomicBool::new(false), mic_off: AtomicBool::new(false), streaming: AtomicBool::new(false), announced: AtomicBool::new(false), handle: std::sync::Mutex::new(String::new()), closed: tokio::sync::Notify::new(), reason: std::sync::Mutex::new("ended") }))
+        Self(Arc::new(GateState { permissions, open: AtomicBool::new(true), keyboard_off: AtomicBool::new(false), mouse_off: AtomicBool::new(false), keyboard_on: AtomicBool::new(false), mouse_on: AtomicBool::new(false), mic_off: AtomicBool::new(false), streaming: AtomicBool::new(false), announced: AtomicBool::new(false), checked: AtomicBool::new(false), handle: std::sync::Mutex::new(String::new()), closed: tokio::sync::Notify::new(), reason: std::sync::Mutex::new("ended") }))
     }
     pub fn has(&self, permission: &str) -> bool {
         self.0.open.load(Ordering::SeqCst)
@@ -231,6 +233,14 @@ impl Gate {
     pub fn set_mouse(&self, on: bool) {
         self.0.mouse_on.store(on, Ordering::SeqCst);
         self.0.mouse_off.store(!on, Ordering::SeqCst);
+    }
+    /// The owner's choices were applied at least once. Changes before that are the session settling,
+    /// not the owner changing anything.
+    pub fn mark_checked(&self) {
+        self.0.checked.store(true, Ordering::SeqCst);
+    }
+    pub fn was_checked(&self) -> bool {
+        self.0.checked.load(Ordering::SeqCst)
     }
     /// The owner's current microphone choice for this friend. Off stops it at once; on only
     /// restores what the grant carried.

@@ -208,8 +208,30 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>) {
             (session, None, Some(link), Some(pass.gate.clone()))
         }
     };
+    // The owner can change a friend's keyboard, mouse and microphone mid-session (the gate follows
+    // within seconds). The friend is told, so input doesn't just stop working.
+    let access_of = |g: &crate::guest_policy::Gate| (g.keyboard(), g.mouse(), g.has("mic"));
+    let mut access = None;
+    let mut access_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    let owner = guest.as_ref().map(|(adm, _)| adm.clone());
     loop {
         tokio::select! {
+            _ = access_tick.tick(), if gate.is_some() => {
+                let g = gate.as_ref().unwrap();
+                let now = access_of(g);
+                // Until the first recheck the gate is still settling to the owner's choices: no notice.
+                if !g.was_checked() { continue }
+                if access.is_none() { access = Some(now); continue }
+                if let Some(was) = access.filter(|was| *was != now) {
+                    access = Some(now);
+                    let (mut off, mut on) = (Vec::new(), Vec::new());
+                    for (name, before, after) in [("keyboard", was.0, now.0), ("mouse", was.1, now.1), ("mic", was.2, now.2)] {
+                        if before && !after { off.push(name.to_string()) } else if !before && after { on.push(name.to_string()) }
+                    }
+                    let by = match &owner { Some(adm) => adm.owner_handle().await, None => String::new() };
+                    if !send(&mut ws, &ServerMsg::Access { off, on, by }).await { break }
+                }
+            },
             _ = async { gate.as_ref().unwrap().closed().await }, if gate.is_some() => {
                 let reason = gate.as_ref().unwrap().reason();
                 fail(&mut ws, "guest_ended", guest_reason(reason)).await;
@@ -518,6 +540,25 @@ mod guest_tests {
         c.say(serde_json::json!({"t":"ping"})).await;
         assert_eq!(c.next().await.unwrap()["t"], "pong");
         assert!(r.host.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_friend_is_told_when_the_owner_turns_their_input_off_mid_session() {
+        let r = rig("full", "always", true).await;
+        let mut c = connect(&r.ctx);
+        c.say(serde_json::json!({"t":"guest","grant":token()})).await;
+        assert_eq!(c.next().await.unwrap()["t"], "welcome");
+        // Settling to the owner's choices at the start says nothing.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        r.server.reset().await;
+        friends(&r.server, "view", "always").await;
+        lease(&r.server, true).await;
+        let access = loop {
+            let m = c.next().await.expect("an access notice");
+            if m["t"] == "access" { break m }
+        };
+        assert_eq!(access["off"], serde_json::json!(["keyboard", "mouse"]));
+        assert_eq!(access["on"], serde_json::json!([]));
     }
 
     #[tokio::test]
