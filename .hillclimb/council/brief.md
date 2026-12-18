@@ -66,7 +66,7 @@ End your reply with exactly one fenced `json` block and nothing after it:
   "scores": { "hierarchy": 0, "fit": 0, "consistency": 0, "clarity": 0, "polish": 0, "overall": 0 },
   "findings": [
     {
-      "criterion": "<one of the criterion keys>",
+      "criterion": "hierarchy | fit | consistency | clarity | polish",
       "severity": "high | medium | low",
       "evidence": "file path(s) and where in the image",
       "defect": "what is wrong, concretely",

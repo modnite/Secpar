@@ -1,0 +1,174 @@
+```json
+{
+  "verdict": "Secpar looks distinctive and makes connecting easy, with a genuinely good landscape preview, but cramped secondary screens, conflicting status information and inconsistent Android controls keep it short of a high-end finish.",
+  "scores": {
+    "hierarchy": 8,
+    "fit": 7,
+    "consistency": 6,
+    "clarity": 6,
+    "polish": 8,
+    "overall": 7
+  },
+  "findings": [
+    {
+      "criterion": "consistency",
+      "severity": "high",
+      "evidence": "android/computers-signedin-phone.png, android/friends-phone.png, android/settings-general-phone.png, bottom navigation compared with android/computers-signedin-land.png and android/computers-signedin-dex.png",
+      "defect": "The main tabs move to a bottom navigation bar in portrait and change from solid mint pills to a separate icon highlight and coloured label. This breaks the agreed top navigation design whenever the phone rotates.",
+      "fix": "Keep a compact row of the same top pill tabs beneath the header in portrait, with the same selected treatment as landscape."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "high",
+      "evidence": "android/settings-phone.png, android/settings-general-land.png, android/settings-general-dex.png, settings navigation compared with desktop/settings-host-sample-1280x720.png",
+      "defect": "Android shows only Client and General, leaving Host out of the agreed three-section settings structure even in the spacious DeX layout.",
+      "fix": "Use Client, Host and General in the same order on both platforms, with a clear availability state for any unsupported host functionality."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "android/settings-general-phone.png and android/settings-general-dex.png, account card compared with desktop/settings-general-sample-1280x720.png and the Android Logs card",
+      "defect": "Show me in search uses a left-hand square checkbox on Android and a right-hand switch on desktop. Android also mixes these checkboxes with switches on the very same General page.",
+      "fix": "Use the existing right-aligned switch component for both account preferences on Android."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "high",
+      "evidence": "desktop/settings-general-sample-1280x720.png, This PC row and Linked devices list",
+      "defect": "The account card says This PC is Not linked and offers Link, while the linked-device list identifies Desk PC as This device and Active now. The two descriptions leave the current computer's access status unclear.",
+      "fix": "Give the current device one authoritative link status. If hosting registration and account sessions are different states, name them distinctly and group each with its own management controls."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-640x400.png, file table between the breadcrumb and Transfers",
+      "defect": "Only two complete file rows fit in the browser. The third row is cut through at the table boundary while navigation, headings and transfer controls consume most of the window.",
+      "fix": "Combine the title and close action with the navigation toolbar at this size, and collapse transfers into one expandable status row to give the file list more height."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "desktop/owned-preview-sample-640x400.png, left computer list",
+      "defect": "The sidebar truncates even Linux laptop to Linux lapt... and cuts Jamie’s desktop and its access details short. The Riley group heading is stranded at the bottom without its computer.",
+      "fix": "Reduce the thumbnail gutter and group spacing at compact widths, allow access details to wrap, and keep each group heading with its first computer."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/friends-small.png, incoming request for milo",
+      "defect": "The Friend request subtitle wraps into two lines and still ends in requ... despite the short username. The two response buttons leave too little space for the identity column.",
+      "fix": "Remove the redundant subtitle under Requests and place the response buttons beneath the identity on widths where the name cannot fit."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/settings-land.png, Picture card below the section selector",
+      "defect": "Resolution and frame rate remain vertically stacked at the left of a very wide card, leaving its right half largely empty. The first landscape viewport cannot accommodate even the complete Picture group.",
+      "fix": "Place resolution and frame rate side by side in landscape, then use a compact full-width bitrate row and switch row underneath."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/friends-many-land.png and android/friends-land.png, landscape friend list",
+      "defect": "The large header, repeated page title, full-width add field and tall cards leave room for only two complete people in the long list, or one friend beneath an incoming request.",
+      "fix": "Combine the summary and add action into a compact landscape toolbar and use shorter friend rows with comfortable touch spacing."
+    },
+    {
+      "criterion": "fit",
+      "severity": "low",
+      "evidence": "android/computers-signedin-small.png, five shortcut chips beneath Connect",
+      "defect": "Trackpad and Gamepad nearly touch their chip outlines, and the entire shortcut row sits immediately above the bottom navigation divider.",
+      "fix": "Give the shortcuts more horizontal room by reducing the card's inner gutters at this width or arranging the chips across two rows."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-640x400.png, Transfers heading and status underneath",
+      "defect": "The failed transfer is buried in small muted text while Clear and Cancel downloads have substantially more visual prominence. The failure is easy to overlook.",
+      "fix": "Put the failure count in the transfer summary with an error-coloured treatment and a direct way to inspect the failed item. Move bulk cancellation into secondary controls."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "medium",
+      "evidence": "android/friends-many-phone.png and android/friends-many-dex.png, offline entries below jamie",
+      "defect": "Every offline friend receives the same large card, vivid avatar and prominent controls as the one friend with available computers. The long list gives unavailable people most of the visual weight.",
+      "fix": "Group offline friends into a compact, expandable section using the desktop Friends layout as the starting point."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "low",
+      "evidence": "desktop/settings-sample-1280x720.png and desktop/settings-host-sample-1280x720.png, settings rows across the wide content pane",
+      "defect": "Several labels and their controls sit almost a thousand pixels apart with little visual guidance across the gap. Matching a switch to its setting requires unnecessary horizontal scanning.",
+      "fix": "Constrain the settings content width and keep labels and controls in a closer, consistently aligned pair of columns."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-640x400.png, Transfers summary",
+      "defect": "The same running count appears twice as 2 going and 2 running, with different wording a line apart.",
+      "fix": "Use one summary reading 2 running · 1 failed beside Transfers."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "android/computers-signedin-phone.png and android/computers-signedin-dex.png, Travel laptop and Old host entries, plus desktop/owned-preview-sample-1280x720.png, Workshop entry",
+      "defect": "Unavailable computers carry a coloured status dot alongside explicit Offline or Host update required text. The offline entries also dim the computer name, stacking multiple cues for one state.",
+      "fix": "Keep the explicit status text for unavailable computers and remove the additional status dot and redundant name dimming."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "android/friends-phone.png, riley row and text beneath Blocked people",
+      "defect": "Request sent already appears beside riley, then Friend request sent appears again below an unrelated section without identifying the recipient.",
+      "fix": "Keep the confirmation beside the recipient and remove the detached duplicate message."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "desktop/settings-general-sample-1280x720.png, bottom of Security card",
+      "defect": "Sign out of every device and Sign out everywhere repeat the same action on opposite sides of one row.",
+      "fix": "Use one clearly labelled Sign out everywhere button in the security group."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "android/settings-general-phone.png and android/settings-general-dex.png, Updates and help card",
+      "defect": "The isolated version number 4.2.9 beside Install does not establish whether it is the installed version or the available update.",
+      "fix": "Label the row Update available · 4.2.9 and retain the Install action."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "desktop/stream-stats-1280x720.png and android/stream-bar-land.png, speaker control between the folder and microphone",
+      "defect": "Both stream bars give audio its own speaker and dropdown position despite the settled decision to omit a standalone audio menu item.",
+      "fix": "Remove the dedicated speaker dropdown and keep audio configuration within the appropriate existing settings group."
+    },
+    {
+      "criterion": "polish",
+      "severity": "medium",
+      "evidence": "desktop/stream-stats-menu-sample-1280x720.png and desktop/stream-stats-menu-sample-640x400.png, open statistics panel",
+      "defect": "The statistics panel reads like a dense diagnostic text dump. The codec line wraps awkwardly onto a lone software line, and the footer is exceptionally small.",
+      "fix": "Arrange metrics into aligned label-value rows, give codec and decoder their own rows, and increase the footer's type size and spacing."
+    },
+    {
+      "criterion": "polish",
+      "severity": "low",
+      "evidence": "desktop/owned-preview-sample-1280x720.png and desktop/settings-sample-1280x720.png, extreme right edge",
+      "defect": "The intensely mint scrollbar forms a long bright stripe that competes with the selected computer outline and primary controls, especially where it nearly fills the track.",
+      "fix": "Use a subdued neutral thumb at rest and reserve mint for direct scrollbar interaction."
+    },
+    {
+      "criterion": "polish",
+      "severity": "low",
+      "evidence": "desktop/settings-host-sample-1280x720.png and desktop/settings-host-sample-640x400.png, stacked Remove buttons",
+      "defect": "The two outlined Remove pills meet edge to edge vertically, making separate actions look joined and breaking the spacing rhythm of the surrounding cards.",
+      "fix": "Add a small vertical gap between device rows while keeping each button centred on its device name."
+    }
+  ],
+  "strengths": [
+    "The Android landscape computer card gives its preview a substantial 16:9 frame alongside the computer name, latency, Connect and all five shortcuts. It retains those proportions even with the error banner visible.",
+    "The mint primary buttons, geometric headings, dark layered surfaces and latency bars give Secpar a distinctive visual identity that carries convincingly across desktop and Android.",
+    "The main actions are generally easy to find. Connect dominates the selected computer, Accept stands apart from Decline, and the sign-in forms have a clear reading order."
+  ]
+}
+```
