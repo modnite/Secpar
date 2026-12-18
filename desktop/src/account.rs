@@ -353,8 +353,8 @@ pub enum OwnedConnection {
     Cached { owner: String, id: String, computer: Computer },
     Pair { owner: String, id: String, pairing: Pairing },
 }
-/// After Block the person leaves every list at once; this says where they went.
-pub const BLOCKED_NOTE: &str = "Blocked. You can unblock them under Blocked.";
+/// After Block the person leaves every list at once.
+pub const BLOCKED_NOTE: &str = "Blocked";
 pub enum Action {
     Invite(String),
     Accept(String),

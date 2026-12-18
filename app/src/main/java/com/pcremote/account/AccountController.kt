@@ -37,8 +37,8 @@ object AccountText {
     const val SIGNED_OUT_OFFLINE = "Signed out here. Could not revoke the remote session while offline."
     const val UNREACHABLE = "Secpar can't reach its account service right now. Your computers on this network still connect."
     const val REQUEST_SENT = "Friend request sent"
-    /** After Block the person leaves every list at once; this says where they went. */
-    const val BLOCKED = "Blocked. You can unblock them under Blocked people."
+    /** After Block the person leaves every list at once. */
+    const val BLOCKED = "Blocked"
     /** [AccountController.signIn] answers with this and a ticket when the account asks for a code. */
     const val TWO_STEP = "two-step:"
     const val SIGNED_OUT_EVERYWHERE = "Signed out everywhere. Your computers forget the devices that were paired through your account."
