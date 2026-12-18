@@ -1,0 +1,70 @@
+```json
+{
+  "better": {
+    "hierarchy": "A",
+    "fit": "A",
+    "consistency": "A",
+    "clarity": "A",
+    "polish": "A",
+    "overall": "A"
+  },
+  "why": "A handles narrow screens better, makes settings easier to scan and removes several redundant messages. The main Computers experience is identical, but A has a more consistently finished interface around it.",
+  "regressions": [
+    {
+      "worse_in": "B",
+      "evidence": "desktop/files-sample-640x400.png, Transfers heading and summary",
+      "what": "The heading says '2 going' immediately above '2 running, 1 failed'. The duplicated count adds clutter to an already cramped layout."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "desktop/settings-host-sample-1280x720.png and desktop/settings-host-sample-640x400.png, Studio PC field",
+      "what": "The oversized computer name competes with the Host heading and consumes an extra 19 pixels of vertical space, pushing useful settings farther down."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "desktop/settings-general-sample-1280x720.png, bottom of Security card",
+      "what": "'Sign out of every device' repeats the adjacent 'Sign out everywhere' action. A's shorter scope label makes the row easier to scan."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "desktop/signin-1280x720.png, desktop/signin-640x400.png, android/computers-empty-phone.png, android/computers-empty-land.png and android/computers-empty-dex.png, links beneath Sign in",
+      "what": "Create an account and Forgot password are crowded together on the left. A separates the two actions and aligns them to opposite edges of the form."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "android/computers-empty-land.png, sign-in form",
+      "what": "The fields and button stretch across nearly the entire landscape window. A's narrower centered form keeps the controls together and better matches DeX and desktop."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "desktop/stream-stats-menu-sample-1280x720.png and desktop/stream-stats-menu-sample-640x400.png, last two Video lines",
+      "what": "H.264 runs into the frame statistics and leaves 'software' stranded on its own line. A keeps the codec and decoding method together."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "android/friends-small.png, milo request card",
+      "what": "The inline action buttons squeeze the request description into two lines ending in 'requ...'. A places the buttons below the description, preserving the full text and giving both actions more room."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "android/friends-phone.png, below Blocked people and in riley's row",
+      "what": "The detached 'Friend request sent' message repeats riley's 'Request sent' status without identifying the recipient."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "android/settings-general-phone.png, android/settings-general-land.png and android/settings-general-dex.png, account preferences",
+      "what": "The two faint checkboxes are difficult to distinguish from the card background and inconsistent with the right-aligned switches used for other preferences, including the same search setting on desktop."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "android/settings-phone.png and android/settings-dex.png, microphone card heading",
+      "what": "'Microphone and camera' promises a camera control that the card does not contain."
+    },
+    {
+      "worse_in": "A",
+      "evidence": "android/settings-phone.png and android/settings-dex.png, microphone card heading and dropdown label",
+      "what": "The corrected heading leaves 'Microphone' printed twice consecutively above the single dropdown. The card now has two identical labels for one control."
+    }
+  ]
+}
+```

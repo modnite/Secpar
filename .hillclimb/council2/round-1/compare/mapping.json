@@ -1,0 +1,10 @@
+{
+  "gpt": {
+    "A": "new",
+    "B": "kept"
+  },
+  "gemini": {
+    "A": "new",
+    "B": "kept"
+  }
+}
