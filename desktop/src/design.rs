@@ -186,14 +186,29 @@ pub fn badge(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
 }
 
 /// The main sections as pills with their glyphs; the chosen one filled mint. Returns the index clicked.
-pub fn tabs(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], chosen: usize) -> Option<usize> {
+/// `reserve`: room the header keeps at its right (hosting badge, updates, account). When the
+/// labels don't fit beside it (a 640 px window hid Settings under the badge), the tabs not chosen
+/// show their glyph only, named on hover.
+pub fn tabs(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], chosen: usize, reserve: f32) -> Option<usize> {
     let font = egui::FontId::proportional(13.);
     let mut picked = None;
     ui.spacing_mut().item_spacing.x = 2.;
+    let full: f32 = items.iter().map(|(_, l)| ui.fonts_mut(|f| f.layout_no_wrap((*l).into(), bold(13.), TEXT)).size().x + 52.).sum();
+    let narrow = full > ui.available_width() - reserve;
     for (index, (icon, label)) in items.iter().enumerate() {
         let on = index == chosen;
         let galley = ui.fonts_mut(|f| f.layout_no_wrap((*label).into(), font.clone(), TEXT));
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 50., 32.), egui::Sense::click());
+        let glyph_only = narrow && !on;
+        let (rect, mut response) = ui.allocate_exact_size(egui::vec2(if glyph_only { 40. } else { galley.size().x + 50. }, 32.), egui::Sense::click());
+        if glyph_only {
+            response = response.on_hover_text(*label);
+            let colour = if response.hovered() { TEXT } else { MUTED };
+            if response.hovered() { ui.painter().rect_filled(rect, 16, SURFACE); }
+            crate::icons::paint(ui, *icon, egui::Rect::from_center_size(rect.center(), egui::vec2(15., 15.)), colour);
+            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
+            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { picked = Some(index); }
+            continue;
+        }
         let colour = if on { ON_ACCENT } else if response.hovered() { TEXT } else { MUTED };
         if on { ui.painter().rect_filled(rect, 16, ACCENT); }
         else if response.hovered() { ui.painter().rect_filled(rect, 16, SURFACE); }
@@ -388,6 +403,20 @@ pub fn pills(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<usize
 }
 /// A settings row whose value is a set of pills, kept at their own width at the right.
 pub fn pills_row(ui: &mut egui::Ui, label: &str, options: &[&str], chosen: usize) -> Option<usize> {
+    // A narrow window (640 px) has no room for the label beside the pills, which cut it to "Re:".
+    // Then the label goes on its own line, with the pills under it at the right.
+    let pills_w: f32 = options.iter().map(|o| ui.fonts_mut(|f| f.layout_no_wrap((*o).into(), bold(12.), TEXT).size().x) + 23.).sum::<f32>() + 6.;
+    let label_w = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), egui::FontId::proportional(14.), TEXT).size().x);
+    if label_w + 16. + pills_w > ui.available_width() {
+        ui.add_space(6.);
+        ui.label(label);
+        ui.add_space(4.);
+        let picked = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), CONTROL + 6.), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(pills_w, CONTROL + 6.), egui::Layout::left_to_right(egui::Align::Center), |ui| pills(ui, options, chosen)).inner
+        }).inner;
+        ui.add_space(6.);
+        return picked;
+    }
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), CONTROL + 12.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.label(label);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -538,6 +567,23 @@ pub fn scroll<R>(ui: &mut egui::Ui, area: egui::ScrollArea, add: impl FnOnce(&mu
     let out = area.show(ui, move |ui| { ui.visuals_mut().widgets = inner; add(ui) });
     ui.visuals_mut().widgets = saved;
     out
+}
+
+/// [scroll] for a long list of rows of one height, of which only those in view are laid out.
+pub fn scroll_rows(ui: &mut egui::Ui, area: egui::ScrollArea, row_height: f32, rows: usize, add: impl FnOnce(&mut egui::Ui, std::ops::Range<usize>)) {
+    let saved = ui.visuals().widgets.clone();
+    let w = &mut ui.visuals_mut().widgets;
+    w.inactive.fg_stroke.color = ACCENT;
+    w.hovered.fg_stroke.color = ACCENT.lerp_to_gamma(Color32::WHITE, 0.25);
+    w.active.fg_stroke.color = ACCENT.lerp_to_gamma(Color32::WHITE, 0.25);
+    let inner = saved.clone();
+    // Rows touch: show_rows adds this spacing to each row's height.
+    ui.spacing_mut().item_spacing.y = 0.;
+    area.show_rows(ui, row_height, rows, move |ui, range| {
+        ui.visuals_mut().widgets = inner;
+        add(ui, range)
+    });
+    ui.visuals_mut().widgets = saved;
 }
 
 /// Lays out `add` in the rest of the page widened to the window's right edge, so a page's

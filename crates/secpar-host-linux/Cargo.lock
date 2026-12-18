@@ -1971,6 +1971,7 @@ dependencies = [
 name = "secpar-network"
 version = "0.1.0"
 dependencies = [
+ "get_if_addrs",
  "log",
  "ring",
  "tokio",
