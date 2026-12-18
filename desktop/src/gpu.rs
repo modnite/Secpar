@@ -71,7 +71,23 @@ pub fn new(cc: &eframe::CreationContext) -> Option<Handle> {
     let gl = cc.gl.as_ref()?;
     let ok = ShaderVersion::get(gl).is_new_shader_interface();
     SHADER.store(ok, Ordering::Relaxed);
+    // Which GPU and OpenGL draw the stream, and the machine they run on (Send logs had neither).
+    // SAFETY: plain queries on the context eframe made current.
+    let (renderer, version) = unsafe { (gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION)) };
+    secpar_client::connlog::note("video", "renderer", &format!("OpenGL {version} on {renderer}, shader {}, {}", if ok { "yes" } else { "no (CPU colour)" }, machine()), 0);
     ok.then(Handle::default)
+}
+
+/// The Mac's model and macOS version ("MacBookPro16,2, macOS 12.7.6"); the OS name elsewhere.
+fn machine() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let run = |program: &str, args: &[&str]| std::process::Command::new(program).args(args).output().ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).unwrap_or_default();
+        format!("{}, macOS {}", run("/usr/sbin/sysctl", &["-n", "hw.model"]), run("/usr/bin/sw_vers", &["-productVersion"]))
+    }
+    #[cfg(not(target_os = "macos"))]
+    { std::env::consts::OS.to_string() }
 }
 
 pub fn submit(handle: &Handle, picture: Picture) {

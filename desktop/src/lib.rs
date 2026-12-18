@@ -1439,7 +1439,7 @@ impl App {
                 self.send(Command::Stop);
             }
             if output.request_key { self.send(Command::Keyframe); }
-            if output.more { ctx.request_repaint(); }
+            if let Some(wait) = output.again { ctx.request_repaint_after(wait); }
             // Decoded against drawn: frames lost between them were decoded but never reached the window.
             let (start, decoded_at, drawn, _, _) = self.frame_rates;
             if output.image.is_some() { self.frame_rates.2 = drawn + 1; self.video_log.2 += 1; present::picture_drawn(); }
@@ -1447,8 +1447,8 @@ impl App {
             if logged.elapsed() >= Duration::from_secs(10) {
                 let secs = logged.elapsed().as_secs_f32();
                 let window = ctx.content_rect().size();
-                secpar_client::connlog::note("video", "drawn", &format!("decoded {:.0} fps, drawn {:.0} fps, picture {}x{}, window {:.0}x{:.0} scale {:.2}",
-                    output.decoded.saturating_sub(logged_decoded) as f32 / secs, logged_drawn as f32 / secs,
+                secpar_client::connlog::note("video", "drawn", &format!("decoded {:.0} fps, drawn {:.0} fps, paced skips {}, picture {}x{}, window {:.0}x{:.0} scale {:.2}",
+                    output.decoded.saturating_sub(logged_decoded) as f32 / secs, logged_drawn as f32 / secs, output.skipped,
                     self.dimensions[0], self.dimensions[1], window.x, window.y, ctx.pixels_per_point()), 0);
                 self.video_log = (Instant::now(), output.decoded, 0);
             }
