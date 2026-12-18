@@ -90,7 +90,9 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
         }
         sent.forEach { friend -> FriendSection { FriendRow(friend, user.id, state.working, acts) } }
         if (state.blocked.isNotEmpty()) FriendSection { BlockedList(state.blocked, state.working, acts) }
-        state.note?.let { Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall) }
+        // The sent request already reads "Request sent" on its own row, so that note isn't repeated below.
+        state.note?.takeIf { !(it == AccountText.REQUEST_SENT && sent.isNotEmpty()) }
+            ?.let { Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall) }
     }
     }
 }
@@ -99,14 +101,26 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
 @Composable
 private fun RequestRow(handle: String, what: String, working: Boolean, decline: () -> Unit, accept: () -> Unit) {
     val c = LocalMidnight.current
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Avatar(handle, 32)
-        Column(Modifier.weight(1f)) {
-            Text(handle, color = c.text, style = com.pcremote.ui.theme.displayStyle(15), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(what, color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    // On a narrow phone the buttons drop under the name so the request text never wraps or cuts off.
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val narrow = maxWidth < 300.dp
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Avatar(handle, 32)
+                Column(Modifier.weight(1f)) {
+                    Text(handle, color = c.text, style = com.pcremote.ui.theme.displayStyle(15), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(what, color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (!narrow) {
+                    GhostButton(FriendsModel.DENY, decline, compact = true, enabled = !working)
+                    PrimaryButton(FriendsModel.ALLOW, accept, compact = true, enabled = !working)
+                }
+            }
+            if (narrow) Row(Modifier.fillMaxWidth().padding(start = 42.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GhostButton(FriendsModel.DENY, decline, Modifier.weight(1f), compact = true, enabled = !working)
+                PrimaryButton(FriendsModel.ALLOW, accept, Modifier.weight(1f), compact = true, enabled = !working)
+            }
         }
-        GhostButton(FriendsModel.DENY, decline, compact = true, enabled = !working)
-        PrimaryButton(FriendsModel.ALLOW, accept, compact = true, enabled = !working)
     }
 }
 
@@ -136,14 +150,14 @@ fun AccountGroup(state: AccountUi, acts: AccountActions, alertsOn: Boolean, sign
                 overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             GhostButton("Sign out", { if (!state.busy) acts.signOut() }, compact = true, enabled = !state.busy)
         }
-        FlatCheckbox(user.visible, FriendsModel.SHOW_ME, { acts.setVisible(it) })
-        FlatCheckbox(alertsOn, FriendsModel.NOTIFY, { on ->
+        SwitchRow(FriendsModel.SHOW_ME, user.visible) { acts.setVisible(it) }
+        SwitchRow(FriendsModel.NOTIFY, alertsOn) { on ->
             if (!on) acts.setAlerts(false)
             else if (android.os.Build.VERSION.SDK_INT >= 33 &&
                 androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.POST_NOTIFICATIONS) !=
                 android.content.pm.PackageManager.PERMISSION_GRANTED) permission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
             else acts.setAlerts(true)
-        })
+        }
     }
 }
 
