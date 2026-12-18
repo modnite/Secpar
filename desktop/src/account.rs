@@ -330,6 +330,8 @@ pub enum OwnedConnection {
     Cached { owner: String, id: String, computer: Computer },
     Pair { owner: String, id: String, pairing: Pairing },
 }
+/// After Block the person leaves every list at once.
+pub const BLOCKED_NOTE: &str = "Blocked";
 pub enum Action {
     Invite(String),
     Accept(String),
@@ -555,7 +557,7 @@ impl Panel {
                     blocked: vec![],
                     form: Default::default(), security: crate::security::Panel::review(),
                     friend_frames: Vec::new(),
-                    note: String::new(),
+                    note: if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("blocked-note")) { BLOCKED_NOTE.into() } else { String::new() },
                     query: String::new(),
                     asked: None,
                     query_at: None,
@@ -1311,12 +1313,19 @@ impl Panel {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.;
             heading(self, ui);
+            // What the last action did ("Friend request sent", "Blocked", an error), on the same
+            // banner as the other in-app news. It sat under the scrolling list before, out of sight.
+            if !self.note.is_empty() {
+                let note = self.note.clone();
+                crate::design::banner(ui, crate::icons::Icon::Users, egui::RichText::new(note).size(13.), |ui| {
+                    if ui.add(design::pill("OK", false)).clicked() { self.note.clear(); }
+                });
+            }
             top(self, ui);
             main(self, ui);
             bottom(self, ui);
         }));
         if let Some(id) = pick.or(side_pick.take()) { self.friend_selected = id; }
-        if !self.note.is_empty() { ui.label(&self.note); }
     }
     /// Answers a request at once: it leaves the lists now rather than at the next refresh.
     fn answer(&mut self, answer: Answer, id: String) {
@@ -2305,7 +2314,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                         Command::Action(action)=>{
                             match action_request(&action) {
                                 Err(note)=>Err((StatusCode::BAD_REQUEST,note)),
-                                Ok((method,path))=>api.call(method,&path,action_body(&action)).await.map(|_| if matches!(action,Action::Invite(_)){"Friend request sent".into()}else{String::new()})
+                                Ok((method,path))=>api.call(method,&path,action_body(&action)).await.map(|_| match action {Action::Invite(_)=>"Friend request sent".into(),Action::Block(_)=>BLOCKED_NOTE.into(),_=>String::new()})
                             }
                         }
                     };
