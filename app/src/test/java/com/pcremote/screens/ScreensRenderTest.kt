@@ -146,5 +146,6 @@ class ScreensRenderTest {
     @Test fun phone() = render("phone", "w393dp-h852dp-port-xxhdpi")
     @Test fun smallPhone() = render("small", "w320dp-h568dp-port-xhdpi")
     @Test fun landscape() = render("land", "w852dp-h393dp-land-xxhdpi")
+    @Test fun smallLandscape() = render("smallland", "w640dp-h360dp-land-xhdpi")
     @Test fun dex() = render("dex", "w1280dp-h720dp-land-mdpi")
 }

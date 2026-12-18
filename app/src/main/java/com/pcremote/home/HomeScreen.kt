@@ -573,15 +573,24 @@ private fun CardTitle(name: String, platform: String, status: ComputerStatus, me
 }
 
 @Composable
-private fun CardFrame(content: @Composable ColumnScope.() -> Unit) {
+private fun CardFrame(screen: @Composable () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val c = LocalMidnight.current
     var selected by remember { mutableStateOf(false) }
     // A TV remote or keyboard on anything in the card: the whole card gets the accent border.
     val hero = LocalHero.current
-    Column(Modifier.fillMaxWidth().onFocusChanged { selected = it.hasFocus }.clip(MidnightShapes.card).background(c.surface)
-        .border(2.dp, if (selected || hero) c.accent else Color.Transparent, MidnightShapes.card).padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+    val frame = Modifier.fillMaxWidth().onFocusChanged { selected = it.hasFocus }.clip(MidnightShapes.card).background(c.surface)
+        .border(2.dp, if (selected || hero) c.accent else Color.Transparent, MidnightShapes.card).padding(12.dp)
+    // A phone on its side has no height for a screen above the name and Connect: it goes beside them, at full 16:9.
+    val config = LocalConfiguration.current
+    val side = hero && config.orientation == Configuration.ORIENTATION_LANDSCAPE && config.screenHeightDp < 600
+    if (side) Row(frame, horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) { CompositionLocalProvider(LocalSideScreen provides true) { screen() } }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+    } else Column(frame, verticalArrangement = Arrangement.spacedBy(8.dp)) { screen(); content() }
 }
+
+/** True for the screen of a card laid out beside its details: it keeps its full 16:9. */
+private val LocalSideScreen = androidx.compose.runtime.staticCompositionLocalOf { false }
 
 @Composable
 private fun AccountCard(computer: OwnedComputer, thumb: ImageBitmap?, connecting: String?, acts: AccountActions, wake: (() -> Unit)? = null) {
@@ -598,8 +607,7 @@ private fun AccountCard(computer: OwnedComputer, thumb: ImageBitmap?, connecting
         if (canPower) add(MenuItem(R.drawable.lucide_power, powerLabel) { power = true })
         wake?.let { add(MenuItem(R.drawable.lucide_zap, wakeLabel, onClick = it)) }
     }
-    CardFrame {
-        Screen(thumb, ready, stringResource(R.string.pcr_connect) + " " + computer.name) { acts.connect(computer) }
+    CardFrame({ Screen(thumb, ready, stringResource(R.string.pcr_connect) + " " + computer.name) { acts.connect(computer) } }) {
         CardTitle(computer.name, ComputerList.platform(computer.platform), status, menu = items.takeIf { it.isNotEmpty() }?.let { list -> { m: Modifier ->
             AnchoredMenu(stringResource(R.string.pcr_more), list, m)
         } })
@@ -618,11 +626,10 @@ private fun FriendCard(computer: FriendComputer, thumb: ImageBitmap?, account: A
     val c = LocalMidnight.current
     val progress = account.guest?.takeIf { it.computerId == computer.id }
     val ready = account.guest == null
-    CardFrame {
-        Screen(thumb, ready && progress == null, stringResource(R.string.pcr_connect) + " " + computer.name) {
+    CardFrame({ Screen(thumb, ready && progress == null, stringResource(R.string.pcr_connect) + " " + computer.name) {
             // Everything the owner allows; permissions are chosen in the Friends tab only.
             acts.connectFriend(computer, ComputerList.connectPermissions(computer), Mode.SCREEN)
-        }
+        } }) {
         CardTitle(computer.name, ComputerList.platform(computer.platform), ComputerStatus.ONLINE)
         HeroPing(computer.id)
         Text(FriendsConnect.owner(computer.ownerHandle), color = c.textDim,
@@ -664,11 +671,10 @@ private fun SavedCard(card: PcCardUi, thumb: ImageBitmap?, implemented: Set<Mode
             if (confirmForget) a.remove(card) else confirmForget = true
         })
     }
-    CardFrame {
-        // The screen is the Connect button; an offline computer that can be woken wakes instead.
-        val tapToWake = !card.online && card.primary == PrimaryAction.WAKE
-        Screen(thumb.takeIf { card.online }, card.online || tapToWake,
-            stringResource(if (tapToWake) R.string.pcr_wake else R.string.pcr_connect) + " " + card.name) { a.primary(card) }
+    // The screen is the Connect button; an offline computer that can be woken wakes instead.
+    val tapToWake = !card.online && card.primary == PrimaryAction.WAKE
+    val screenLabel = stringResource(if (tapToWake) R.string.pcr_wake else R.string.pcr_connect) + " " + card.name
+    CardFrame({ Screen(thumb.takeIf { card.online }, card.online || tapToWake, screenLabel) { a.primary(card) } }) {
         CardTitle(card.name, ComputerList.platform(card.os.substringBefore(' ')), ComputerList.status(card)) { m ->
             AnchoredMenu(stringResource(R.string.pcr_more), items, m)
         }
@@ -695,7 +701,8 @@ private fun Screen(thumb: ImageBitmap?, enabled: Boolean, label: String, onClick
     val haptics = com.pcremote.ui.theme.rememberHaptics()
     // A phone on its side (about 390dp tall): the header and the card's name, ping and Connect take
     // about 300dp, so the screen gives up height instead of pushing Connect off screen.
-    val cap = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp - 300).coerceAtLeast(96).dp
+    val cap = if (LocalSideScreen.current) androidx.compose.ui.unit.Dp.Infinity
+        else (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp - 300).coerceAtLeast(96).dp
     BoxWithConstraints(Modifier.fillMaxWidth()) {
     Box(Modifier.fillMaxWidth().height(minOf(maxWidth * 9f / 16f, cap)).clip(RoundedCornerShape(12.dp)).background(c.bg)
         .then(if (enabled) Modifier.pointerHoverIcon(androidx.compose.ui.input.pointer.PointerIcon.Hand).clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
