@@ -2144,19 +2144,19 @@ impl App {
                             let client = &mut self.client;
                             let options = &mut self.options;
                             let mut quality = |ui: &mut egui::Ui| {
-                                // The common sizes one click away; the rest stay in Settings.
-                                const PRESETS: [(&str, (u32, u32)); 4] = [("720p", (1280, 720)), ("1080p", (1920, 1080)), ("1440p", (2560, 1440)), ("Native", (0, 0))];
-                                let chosen = PRESETS.iter().position(|(_, size)| *size == (options.width, options.height)).unwrap_or(usize::MAX);
-                                // With the frame rate, as in the mock: 1080p60.
-                                // A narrow preview (640×400) drops the frame rate so the pills clear Files and the menu.
-                                let with_fps = ui.available_width() >= 270.;
-                                let owned: Vec<String> = PRESETS.iter().map(|(label, size)| if size.0 == 0 || !with_fps { (*label).to_string() } else { format!("{label}{}", client.fps) }).collect();
-                                let labels: Vec<&str> = owned.iter().map(|l| l.as_str()).collect();
-                                if let Some(picked) = design::pills(ui, &labels, chosen) {
-                                    let (w, h) = PRESETS[picked].1;
-                                    options.width = w; options.height = h;
-                                    client.width = w; client.height = h; client.save();
-                                }
+                                // One chip with the size and frame rate; it opens the same list as Settings › Client.
+                                let label = client_settings::quality_label(client.width, client.height, client.fps);
+                                let chip = ui.add(design::pill(&label, false).min_size(egui::vec2(0., 30.)));
+                                egui::Popup::menu(&chip).show(|ui| {
+                                    ui.set_min_width(300.);
+                                    let before = (client.width, client.height, client.fps);
+                                    client.quality_rows(ui);
+                                    if before != (client.width, client.height, client.fps) {
+                                        options.width = client.width; options.height = client.height; options.fps = client.fps;
+                                        options.max_kbps = client.max_kbps();
+                                        client.save();
+                                    }
+                                });
                             };
                             if let Some(id) = self.account.computers_ui(ui, &mut quality) {
                                 let name=self.account.computers.iter().find(|c|c.id==id).map(|c|c.name.clone()).unwrap_or_default();

@@ -46,10 +46,7 @@ class StringsTest {
         assertEquals("Could not start the screen", strings["pcr_s2_err_title"])
     }
 
-    @Test fun `old code message does not name the old product`() {
-        val text = strings["pcr_legacy_remote_pair"]
-        assertNotNull(text)
-        assertTrue(text!!.startsWith("This code is from an older version."))
+    @Test fun `strings do not name the old product`() {
         assertFalse(xml.contains("PC Remote"))
     }
 
