@@ -76,6 +76,9 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
     /** Muted plays silence: the output keeps its timing, so unmuting is instant and in sync. */
     @Volatile private var muted = false
 
+    /** Stream volume on this device, 0 to 1, set in the stream bar. */
+    @Volatile var volume = 1f
+
     fun setMuted(on: Boolean) {
         if (muted == on) return
         muted = on
@@ -211,6 +214,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
                 if (playing) reserve.playing(nowUs)
                 if (playing && t.trims && queued > TRIM_ABOVE_FRAMES.coerceAtLeast(reserve.frames(RATE) + RATE / 100)) { trimmedPackets++; gapCaptureUs = hostCaptureUs; continue }
                 if (muted) java.util.Arrays.fill(pcm, 0, info.size, 0)
+                else if (volume < 1f) PcmGain.apply(pcm, info.size, volume)
                 if (gapCaptureUs?.let { hostCaptureUs >= it } == true) {
                     PcmFade.bridge(pcm, info.size, previousLeft, previousRight)
                     gapCaptureUs = null

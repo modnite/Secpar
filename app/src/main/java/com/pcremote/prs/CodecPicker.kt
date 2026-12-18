@@ -13,8 +13,17 @@ object CodecPicker {
 
     fun supported(): List<String> = order(decoders())
 
-    /** The decoder to use for `codec`: hardware first, low-latency first. */
-    fun decoderFor(codec: String): Decoder? = decoders().filter { it.mime == MIME[codec] }.sortedWith(compareBy({ !it.hardware }, { !it.lowLatency })).firstOrNull()
+    /** The decoder choice from the stream bar: "auto", "software" or "hardware". */
+    @Volatile var preference = "auto"
+
+    /** The decoder to use for `codec`: hardware first, low-latency first; software first when asked. */
+    fun decoderFor(codec: String): Decoder? = pick(decoders().filter { it.mime == MIME[codec] }, preference)
+
+    fun pick(available: List<Decoder>, preference: String): Decoder? =
+        available.sortedWith(compareBy({ if (preference == "software") it.hardware else !it.hardware }, { !it.lowLatency })).firstOrNull()
+
+    /** Whether this phone has a software decoder at all, so the bar only offers what exists. */
+    fun hasSoftware(): Boolean = decoders().any { !it.hardware }
 
     fun order(available: List<Decoder>): List<String> {
         val hw = PREFERENCE.filter { c -> available.any { it.mime == MIME[c] && it.hardware } }

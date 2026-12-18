@@ -93,6 +93,9 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             sizeW = settings.resolution.first; sizeH = settings.resolution.second
             this.shareClipboard = settings.shareClipboard; audioOn = settings.playHostAudio
             fullColour = settings.fullColour
+            decoder = settings.decoder
+            com.pcremote.prs.CodecPicker.preference = settings.decoder
+            softwareDecoder = runCatching { com.pcremote.prs.CodecPicker.hasSoftware() }.getOrDefault(false)
         }
     }
 
@@ -153,7 +156,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 } },
                 guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
                 pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true)
-            created.setMuted(toolbar.muted)
+            created.setMuted(toolbar.muted); created.setVolume(toolbar.volume)
             pipe = created
             moving.set(false)
             created
@@ -433,6 +436,13 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
                 currentController.setFullColour(on)
             }
+            override fun setDecoder(preference: String) {
+                settings.decoder = preference
+                com.pcremote.prs.CodecPicker.preference = preference
+                moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
+                currentController.restart()
+            }
+            override fun setVolume(v: Float) { pipe?.setVolume(v) }
             override fun selectSize(w: Int, h: Int) {
                 settings.resolution = w to h
                 currentController.selectSize(w, h); resize.asked(System.currentTimeMillis()); resizeTick++

@@ -93,7 +93,7 @@ class ScreensRenderTest {
             pings = mapOf("a" to listOf(14, 15, 13, 16, 15, 14, 22, 15), "c" to listOf(31, 30, 33)))
     }
 
-    private fun overlay(menu: Boolean, perf: Boolean): @Composable () -> Unit = {
+    private fun overlay(menu: Boolean, perf: Boolean, open: com.pcremote.stream.MenuPage? = null, x: Int = 0): @Composable () -> Unit = {
         val state = ToolbarState().apply {
             connected = true; pcName = "Studio computer"; showPerf = perf
             perfText = "6 ms · 1280 × 720 · 60 fps · 18.4 Mb/s"
@@ -109,7 +109,7 @@ class ScreensRenderTest {
             override fun keys(events: List<com.pcremote.stream.KeyEvt>) {}
             override fun selectDisplay(id: String) {}
         }
-        Box(Modifier.fillMaxSize().background(Color(0xFF26344F))) { StreamOverlay(state, acts) }
+        Box(Modifier.fillMaxSize().background(Color(0xFF26344F))) { StreamOverlay(state, acts, initialPage = open, initialX = androidx.compose.ui.unit.Dp(x.toFloat())) }
     }
 
     private val cases: Map<String, @Composable () -> Unit> by lazy { linkedMapOf(
@@ -125,6 +125,9 @@ class ScreensRenderTest {
         "settings-general" to { com.pcremote.settings.SettingsNav.section = 1; home(HomeTab.SETTINGS, cards, signedIn, update = true)() },
         "stream-closed" to overlay(menu = false, perf = false),
         "stream-bar" to overlay(menu = false, perf = true),
+        "stream-quality" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.RESOLUTION, x = 90),
+        "stream-more" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.MORE, x = 400),
+        "stream-sound" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.AUDIO, x = 200),
     ) }
 
     private fun render(device: String, qualifiers: String) {
