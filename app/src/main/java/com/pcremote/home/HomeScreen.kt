@@ -111,9 +111,8 @@ fun HomeScreen(
     val c = LocalMidnight.current
     var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
     // Friends only means something with an account, as on the desktop: signed out, no Friends tab.
-    val signedOut = account.ready && account.user == null
-    val tabs = HomeTab.entries.filter { !signedOut || it != HomeTab.FRIENDS }
-    if (signedOut && tab == HomeTab.FRIENDS) tab = HomeTab.COMPUTERS
+    val tabs = if (account.user != null) HomeTab.entries else HomeTab.entries - HomeTab.FRIENDS
+    if (tab !in tabs) tab = HomeTab.COMPUTERS
     // DeX, desktop windowing or a tablet on a monitor: the desktop app's layout, tabs in the header.
     val wide = com.pcremote.ui.components.rememberWideWindow()
     // A phone on its side is too short for a bottom tab bar as well: the tabs move into the header,
@@ -126,10 +125,10 @@ fun HomeScreen(
             if (e.type != androidx.compose.ui.input.key.KeyEventType.KeyDown || !e.isCtrlPressed) return@onPreviewKeyEvent false
             val to = when (e.key) {
                 androidx.compose.ui.input.key.Key.One -> HomeTab.COMPUTERS
-                androidx.compose.ui.input.key.Key.Two -> HomeTab.FRIENDS.takeUnless { signedOut }
+                androidx.compose.ui.input.key.Key.Two -> HomeTab.FRIENDS
                 androidx.compose.ui.input.key.Key.Three -> HomeTab.SETTINGS
                 else -> null
-            } ?: return@onPreviewKeyEvent false
+            }?.takeIf { it in tabs } ?: return@onPreviewKeyEvent false
             tab = to; true
         }) {
         Header(updateAvailable, a.updates, account, acts, tabs = if (headerTabs) ({ HeaderTabs(tab, tabs) { tab = it } }) else null)

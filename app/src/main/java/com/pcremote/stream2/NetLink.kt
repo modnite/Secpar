@@ -1,0 +1,40 @@
+package com.pcremote.stream2
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+
+/**
+ * One line about the network this device streams over, for the logs, as the desktop's
+ * `link:` line: Wi-Fi signal, link rates and band, or Ethernet or mobile data with the speed
+ * Android estimates. Logged when a stream starts and every 30 s, so a stutter in Send logs can be
+ * matched with a weak signal or a slow link.
+ */
+object NetLink {
+    fun describe(ctx: Context): String? = runCatching {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return null
+        val net = cm.activeNetwork ?: return "link: no network"
+        val caps = cm.getNetworkCapabilities(net) ?: return "link: unknown"
+        val est = "est down ${caps.linkDownstreamBandwidthKbps / 1000} up ${caps.linkUpstreamBandwidthKbps / 1000} Mbps"
+        when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> {
+                val info: WifiInfo? = if (Build.VERSION.SDK_INT >= 31) caps.transportInfo as? WifiInfo
+                    else @Suppress("DEPRECATION") ctx.applicationContext.getSystemService(WifiManager::class.java)?.connectionInfo
+                if (info == null) "link: Wi-Fi, $est" else {
+                    val rates = if (Build.VERSION.SDK_INT >= 29) "rx ${info.rxLinkSpeedMbps} tx ${info.txLinkSpeedMbps} Mbps" else "${info.linkSpeed} Mbps"
+                    val standard = if (Build.VERSION.SDK_INT >= 30) " wifi${wifiStandard(info.wifiStandard)}" else ""
+                    "link: Wi-Fi$standard, signal ${info.rssi} dBm, $rates, ${info.frequency} MHz"
+                }
+            }
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "link: Ethernet, $est"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "link: mobile data, $est"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "link: VPN, $est"
+            else -> "link: other, $est"
+        }
+    }.getOrNull()
+
+    private fun wifiStandard(s: Int) = when (s) { 4 -> "4"; 5 -> "5"; 6 -> "6"; 7 -> "7"; 8 -> "7"; else -> "" }
+}

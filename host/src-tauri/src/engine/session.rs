@@ -621,6 +621,7 @@ impl Video {
     fn run(mut self, group: &Group, first: Vec<Member>) {
         // A host on Wi-Fi: no background scans while it streams (12-29% loss seen on a T480).
         let _wlan = secpar_network::wlan::hold(Some(crate::log::line));
+        let mut link_at = Instant::now() - Duration::from_secs(25);
         // The host's encoder settings: the same in every viewer's parameters.
         let mut settings = first[0].p.encoder.clone();
         // Encode time per frame slot, all lanes together, while gradual refresh is on: on some
@@ -944,6 +945,23 @@ impl Video {
             }
             let watched = lanes.iter().flat_map(|l| l.members.iter()).any(|m| m.sh.peer().is_some());
             let pending = lanes.iter().any(|l| l.pending);
+            // The host's own link toward each viewer (Wi-Fi signal and rates, or the cable's speed),
+            // every 30 s, so a stutter in the log can be matched with this side's network too.
+            if link_at.elapsed() >= Duration::from_secs(30) {
+                link_at = Instant::now();
+                let peers: Vec<std::net::IpAddr> = lanes.iter().flat_map(|l| l.members.iter()).filter_map(|m| m.sh.peer().map(|p| p.ip())).collect();
+                if !peers.is_empty() {
+                    let _ = std::thread::Builder::new().name("link-line".into()).spawn(move || {
+                        let mut seen = Vec::new();
+                        for ip in peers {
+                            if let Some(line) = secpar_network::iface::describe_toward(ip).filter(|l| !seen.contains(l)) {
+                                crate::log::line(&line);
+                                seen.push(line);
+                            }
+                        }
+                    });
+                }
+            }
             // Sample the source slot, not an old capture encoded early and held
             // for a send timer. Faster capture rates keep only their newest image.
             let encode_due = next_due.checked_sub(work_budget).unwrap_or(next_due);

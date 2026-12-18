@@ -16,6 +16,7 @@ pub mod dxgl;
 #[cfg(target_os="macos")]
 mod mac;
 mod nal;
+mod pace;
 use secpar_stream::frame::Codec;
 #[derive(Clone,Copy,Default,PartialEq,serde::Serialize,serde::Deserialize)]
 pub enum Preference { #[default] Automatic, Software, Vaapi, D3d11, VideoToolbox }
@@ -190,6 +191,8 @@ struct State {
     warming: bool,
     fps:u32,
     decoded: u64,
+    /// Pictures dropped by the pacer to win back a frame of latency.
+    skipped: u64,
 }
 /// Frames waiting to be decoded before the queue is given up for a key frame. A repaired frame
 /// releases the frames held behind it all at once; at 3 that burst alone wiped the queue and
@@ -229,13 +232,15 @@ impl State {
 }
 pub struct Output {
     pub image: Option<Picture>,
-    /// Another picture is waiting: draw a frame again soon.
-    pub more: bool,
+    /// Another picture is waiting: draw again after this long (zero: at once).
+    pub again: Option<Duration>,
     pub request_key: bool,
     pub error: Option<String>,
     pub backend: Option<&'static str>,
     /// Pictures the decoder has finished since it started, drawn or not.
     pub decoded: u64,
+    /// Pictures the pacer skipped to stay current.
+    pub skipped: u64,
 }
 #[derive(Clone)]
 struct Submitter {state:Arc<(Mutex<State>,Condvar)>}
@@ -259,6 +264,8 @@ impl Route {
 pub struct Worker {
     state: Arc<(Mutex<State>, Condvar)>,
     thread: Option<JoinHandle<()>>,
+    /// Where the window presents without waiting for vsync: one new picture per refresh.
+    pacer: Option<Mutex<pace::Pacer>>,
 }
 impl Worker {
     #[cfg(test)]
@@ -274,6 +281,11 @@ impl Worker {
     }
     fn spawn_at_rate(ctx:Context,fps:u32,create:impl FnOnce()->Result<Backend,()>+Send+'static)->Self {
         let state = Arc::new((Mutex::new(State { waiting_key: true, warming: true, fps, ..Default::default() }), Condvar::new()));
+        let pacer = pace::Pacer::new(&ctx);
+        if let Some(pacer) = &pacer {
+            secpar_client::connlog::note("video", "pacing", if pacer.paced_by_display() {"one picture per display refresh (display link)"} else {"one picture per refresh (timed)"}, 0);
+        }
+        let pacer = pacer.map(Mutex::new);
         let shared = state.clone();
         let thread = std::thread::spawn(move || {
             let (lock, ready) = &*shared;
@@ -411,7 +423,7 @@ impl Worker {
                 ctx.request_repaint();
             }
         });
-        Self { state, thread: Some(thread) }
+        Self { state, thread: Some(thread), pacer }
     }
     pub fn submit(&self, frame: VideoFrame) {Submitter{state:self.state.clone()}.submit(frame);}
     pub fn set_frame_rate(&self,fps:u32) {self.state.0.lock().unwrap().fps=fps;}
@@ -419,8 +431,17 @@ impl Worker {
         let mut state = self.state.0.lock().unwrap();
         let request_key = state.request_key && state.key_requested.is_none_or(|at| at.elapsed() >= Duration::from_millis(250));
         if request_key { state.request_key = false; state.key_requested = Some(Instant::now()); }
-        let image = state.images.pop_front();
-        Output { image, more: !state.images.is_empty(), request_key, error: state.error.take(), backend:state.backend.take(), decoded: state.decoded }
+        let (image, again) = match &self.pacer {
+            None => { let image = state.images.pop_front(); (image, (!state.images.is_empty()).then_some(Duration::ZERO)) }
+            Some(pacer) => match pacer.lock().unwrap().release(state.images.len(), state.fps) {
+                pace::Release::Now { skip_one } => {
+                    if skip_one && state.images.len() > 1 { state.images.pop_front(); state.skipped += 1; }
+                    (state.images.pop_front(), None)
+                }
+                pace::Release::Later(wait) => (None, wait),
+            },
+        };
+        Output { image, again, request_key, error: state.error.take(), backend:state.backend.take(), decoded: state.decoded, skipped: state.skipped }
     }
 }
 impl Drop for Worker {

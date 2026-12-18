@@ -315,6 +315,9 @@ struct App {
     tray: Option<tray::Tray>,
     updates: updates::Panel,
     logs: logs::Panel,
+    /// When the last viewer leaves this computer, for Send logs after each session.
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+    host_session: logs::HostSession,
     client: client_settings::Settings,
     shortcut_key: Option<Key>,
     hosting: hosting::Panel,
@@ -501,6 +504,7 @@ impl App {
             TextureOptions::LINEAR,
         );
         let client=client_settings::Settings::load();
+        logs::set_after_session(client.send_session_logs);
         let client_files_dir=client.files_dir.clone();
         let options=client.options();
         let icon=image::load_from_memory(include_bytes!("../../assets/branding/secpar-icon.png")).expect("Secpar icon")
@@ -521,6 +525,7 @@ impl App {
             tray,
             updates: updates::Panel::new(ctx.clone()),
             logs: logs::Panel::default(),
+            host_session: logs::HostSession::default(),
             hosting: hosting::Panel::new(ctx.clone()),
             account: account::Panel::new(ctx.clone()),
             files: new_files(ctx.clone(), &client_files_dir),
@@ -712,6 +717,8 @@ impl App {
             eprintln!("review_wayland available={}",app.wayland.is_some());
             if std::env::var_os("SECPAR_REVIEW_START_FULLSCREEN").is_some(){app.remote_keyboard=true;app.set_fullscreen(ctx,true);}
         }
+        #[cfg(feature="ui-review")]
+        if std::env::var_os("SECPAR_REVIEW_LOGS").is_some() { app.logs.open_for_review(); }
         app
     }
     /// Reconnects to the computer this device remembers. Account computers pair themselves.
@@ -1378,6 +1385,7 @@ impl App {
                 Event::Ended(s) => {
                     // Why it ended, for Send logs: "Disconnected" is this side's own Disconnect.
                     secpar_client::connlog::note("stream","ended",&s,0);
+                    logs::after_session(format!("This computer's stream from a host ended: {s}"));
                     self.mic=None;self.mic_asked=false;self.cam=None;self.cam_asked=false;self.host_caps.clear();
                     self.guest_error=self.guest_session && s!="Disconnected";
                     self.guest_session=false;
@@ -1442,7 +1450,7 @@ impl App {
                 self.send(Command::Stop);
             }
             if output.request_key { self.send(Command::Keyframe); }
-            if output.more { ctx.request_repaint(); }
+            if let Some(wait) = output.again { ctx.request_repaint_after(wait); }
             // Decoded against drawn: frames lost between them were decoded but never reached the window.
             let (start, decoded_at, drawn, _, _) = self.frame_rates;
             if output.image.is_some() { self.frame_rates.2 = drawn + 1; self.video_log.2 += 1; present::picture_drawn(); }
@@ -1450,8 +1458,8 @@ impl App {
             if logged.elapsed() >= Duration::from_secs(10) {
                 let secs = logged.elapsed().as_secs_f32();
                 let window = ctx.content_rect().size();
-                secpar_client::connlog::note("video", "drawn", &format!("decoded {:.0} fps, drawn {:.0} fps, picture {}x{}, window {:.0}x{:.0} scale {:.2}",
-                    output.decoded.saturating_sub(logged_decoded) as f32 / secs, logged_drawn as f32 / secs,
+                secpar_client::connlog::note("video", "drawn", &format!("decoded {:.0} fps, drawn {:.0} fps, paced skips {}, picture {}x{}, window {:.0}x{:.0} scale {:.2}",
+                    output.decoded.saturating_sub(logged_decoded) as f32 / secs, logged_drawn as f32 / secs, output.skipped,
                     self.dimensions[0], self.dimensions[1], window.x, window.y, ctx.pixels_per_point()), 0);
                 self.video_log = (Instant::now(), output.decoded, 0);
             }
@@ -1719,7 +1727,9 @@ impl App {
             tray.set_connected(self.command.is_some(), stop);
             // Who is connected to this computer, kept current while the window is hidden.
             self.hosting.tick(ctx);
-            tray.set_viewers(self.hosting.viewers(self.account.user.as_ref().map(|u| u.handle.as_str())));
+            let viewers = self.hosting.viewers(self.account.user.as_ref().map(|u| u.handle.as_str()));
+            self.host_session.watch(viewers.len());
+            tray.set_viewers(viewers);
             for id in tray.take_kicks() { self.hosting.disconnect(id); }
             if tray.take_disconnect() && self.command.is_some() {
                 self.capture(ctx, false);
@@ -1878,15 +1888,14 @@ impl App {
                             let chosen = pages.iter().position(|(page, _, _)| *page == self.page
                                 || *page == Page::Settings && matches!(self.page, Page::Hosting | Page::ClientSettings)).unwrap_or(0);
                             let items: Vec<(icons::Icon, &str)> = pages.iter().map(|(_, icon, label)| (*icon, *label)).collect();
-                            // Room left of the right-hand controls, as wide as they were last frame.
-                            let right_w: f32 = ctx.data(|d| d.get_temp(egui::Id::new("header-right-w"))).unwrap_or(220.);
-                            if let Some(picked) = design::tabs(ui, &items, chosen, ui.max_rect().right() - ui.cursor().min.x - right_w - 12.) {
+                            let reserve = if self.account.user.is_some() { 220. } else { 180. };
+                            if let Some(picked) = design::tabs(ui, &items, chosen, reserve) {
                                 self.page = pages[picked].0;
                             }
                         }
                         if self.command.is_none() {
                             // Refresh, sign in or out, and updates, as on Android.
-                            let right = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 // The account as one round initial; its menu holds what the icons did.
                                 if let Some(handle) = self.account.user.as_ref().map(|u| u.handle.clone()) {
                                     let avatar = design::avatar(ui, &handle, 30., egui::Sense::click()).on_hover_text(format!("@{handle}"));
@@ -1914,9 +1923,7 @@ impl App {
                                         ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-section"), 1usize));
                                     }
                                 }
-                                ui.min_rect().width()
                             });
-                            ctx.data_mut(|d| d.insert_temp(egui::Id::new("header-right-w"), right.inner));
                         } else {
                             ui.label(&self.status);
                             if let Some(error)=self.audio_error.clone() {
@@ -2123,6 +2130,8 @@ impl App {
                         let mut section: usize = ctx.data(|d| d.get_temp(key)).unwrap_or(first).min(sections.len() - 1);
                         let wide = ui.available_width() >= 600.;
                         let mut body = |this: &mut Self, ui: &mut egui::Ui, section: usize| {
+                            // View logs fills the General page with its own scrolling text.
+                            if sections[section].1 == "General" && this.logs.viewing() { this.logs.viewer_ui(ui); return; }
                             design::to_window_edge(ui, |ui| design::scroll(ui, settings_scroll.clone(), |ui| {
                                 ui.set_width(ui.available_width());
                                 match sections[section].1 {
@@ -2135,7 +2144,7 @@ impl App {
                                         ui.add_space(8.);
                                         this.updates.about_ui(ui);
                                         ui.add_space(8.);
-                                        this.logs.ui(ui);
+                                        if this.logs.ui(ui, &mut this.client.send_session_logs) { this.client.save(); }
                                     }
                                 }
                             }));

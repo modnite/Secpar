@@ -96,6 +96,21 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
         }
     }
 
+    // Leaving the stream ends the session: with "Send logs after each session" on, the log goes.
+    DisposableEffect(Unit) {
+        val began = System.currentTimeMillis()
+        onDispose {
+            val minutes = (System.currentTimeMillis() - began) / 60_000
+            com.pcremote.account.Diagnostics.afterSession(ctx, "This device's stream from a host ended after about $minutes min.")
+        }
+    }
+    // The network link (Wi-Fi signal and rates, or Ethernet or mobile data) in the log every 30 s.
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { NetLink.describe(ctx) }?.let { android.util.Log.i("PcrLink", it) }
+            delay(30_000)
+        }
+    }
     Immersive()
     KeepScreenOn()
     com.pcremote.modes.LowLatencyWifi()
