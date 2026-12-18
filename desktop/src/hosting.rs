@@ -834,7 +834,7 @@ fn setup_controllers() -> Result<(), String> {
 
 /// Wake on LAN, kept across restarts: a udev rule turns on magic-packet wake for wired cards (ethtool)
 /// as they appear, and NetworkManager is told to keep it. The same files the Arch package installs.
-/// Wi-Fi is left alone: with Wi-Fi wake on, the X250 (Intel 7265) froze going into deep sleep and
+/// Wi-Fi is left alone: with Wi-Fi wake on, the Linux laptop (Intel 7265) froze going into deep sleep and
 /// needed a hard restart, where three sleeps earlier in the same boot had resumed normally.
 #[cfg(any(target_os = "linux", test))]
 const WAKE_RULE: &str = r#"ACTION=="add", SUBSYSTEM=="net", KERNEL=="e*", RUN+="/bin/sh -c 'command -v ethtool >/dev/null && ethtool -s %k wol g || true'""#;

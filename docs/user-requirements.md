@@ -141,7 +141,7 @@ corrections take precedence over earlier preferences.
   Desktop icons: triangle only, transparent. Android icons: BLACK background with
   safe padding (latest correction overrides the earlier white request).
 - Linux logo/wordmark looked jagged; filter properly at physical display scale.
-- Known devices: Galaxy S23 on Android 17, USB keyboard/mouse dock; ThinkPad X250,
+- Known devices: Galaxy S23 on Android 17, USB keyboard/mouse dock; Linux laptop,
   CachyOS KDE Plasma Wayland; one Windows PC. Probe the laptop's actual CPU/driver;
   do not invent its exact SKU. OMV is a build runner, not a streaming test target.
 - The user is currently away from home and cannot test Linux. Continue independent
@@ -182,7 +182,7 @@ Preserve the installed working connection while developing/testing replacements.
 platform support and validation; no requirement to prefer Artemis/Apollo by name.
 Selected migration baseline the reference desktop client6.2.0, the reference Android client12.2 and the reference host
 2026.914.233613; keep Artemis/Apollo as feature references. Selection is not a
-claim of measured parity on X250/S23. Keep client devices awake throughout active
+claim of measured parity on Linux laptop/S23. Keep client devices awake throughout active
 remote sessions on ALL OSes and release sleep inhibition on disconnect. Android
 PiP belongs only to the active stream; launcher, computer list and settings must
 not enter PiP, even via desktop-window controls. Current MainActivity declares
@@ -249,7 +249,7 @@ unverified improvements or regressions plainly. The latest Android audio dips ar
 reported worse, so accepted historical audio fixes are not proof of current health.
 
 Latest feedback: frame pacing much improved; Linux720p smoother but above720p
-severely hitches on X250. Do not dismiss that as a hardware limit without evidence.
+severely hitches on Linux laptop. Do not dismiss that as a hardware limit without evidence.
 Android audio clipping/hitching remains a distracting post3.19 regression.
 Prioritize its recovery path, preserve video improvements, conserve the reported
 9% remaining weekly usage, and publish non-UI fixes for user testing.

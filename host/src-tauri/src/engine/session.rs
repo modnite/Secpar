@@ -619,7 +619,7 @@ impl Video {
     }
 
     fn run(mut self, group: &Group, first: Vec<Member>) {
-        // A host on Wi-Fi: no background scans while it streams (12-29% loss seen on a T480).
+        // A host on Wi-Fi: no background scans while it streams (12-29% loss seen on a Windows laptop).
         let _wlan = secpar_network::wlan::hold(Some(crate::log::line));
         let mut link_at = Instant::now() - Duration::from_secs(25);
         // The host's encoder settings: the same in every viewer's parameters.
@@ -1322,7 +1322,7 @@ fn take_key(members: &[Member], all: &mut bool) -> (bool, bool) {
     (key, sweep)
 }
 
-/// Viewers of one display share its capture and one encoder: a T480's Quick Sync ran two 60 fps
+/// Viewers of one display share its capture and one encoder: a Windows laptop's Quick Sync ran two 60 fps
 /// encodes but not three. Viewers joining wait in `joining` for the video thread.
 struct Group {
     info: Mutex<GroupInfo>,

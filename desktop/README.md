@@ -1,34 +1,26 @@
 # Secpar desktop application
 
-The desktop application hosts and connects through one interface on Windows. Devices pair through the account and friend system. The combined Windows installer includes that service and the desktop UI, preserving existing Secpar owner pairings and TLS identity. Android stays client-only. Linux hosts and connects. macOS is a preview that connects; its hosting is experimental and only runs when started with `SECPAR_MACOS_HOST=1`. PC Remote stays separate.
+One Secpar app for Windows, Linux and macOS that hosts this computer and connects to others. Windows and Linux host; hosting a Mac is experimental and runs only when Secpar is started with `SECPAR_MACOS_HOST=1`. Android is client only. Devices get access through the account and friend system.
 
-Implemented: pairing links for pinned direct TLS and signed relay bootstrap, OS credential-store persistence for the last paired computer, encrypted UDP video, bounded frame assembly/FEC, duplicate rejection, direct candidate probing, STUN discovery, TURN allocation/channel/permission refresh, Opus audio playback, bounded worker decoding with verified Linux VA-API and OpenH264 fallback to a GPU-rendered window, host-native/720p/1080p/1440p/4K resolution choice, the host's pointer as the window's own OS cursor (its real shape, scaled with the picture, hidden when the host hides it; painted only while this computer's pointer is elsewhere), display switching, fullscreen, a locked mouse with relative input while the host hides its pointer (games) and held-input cleanup on focus loss/disconnect.
-
-The compact window uses the accepted Secpar triangle and wordmark. Computers and Friends are separate tabs. Friends supports browser-based Secpar sign-in, adding a friend by username (not case sensitive), your own username shown as "You are @name", incoming acceptance, cancellation/removal, blocking and unblocking. Friendship itself grants no PC access; host admission and sharing are still unfinished.
+The client draws the stream in a GPU window with hardware decoding where the system has it (VA-API on Linux, with OpenH264 as the software fallback). It handles encrypted UDP video with FEC and resends, Opus sound, direct, STUN and TURN routes, resolution and display switching, full screen, and the host's pointer as this computer's own cursor. Held keys and buttons are released on focus loss and disconnect.
 
 ## Run
 
-Requires a Rust toolchain, C/C++ build tools and CMake. Linux additionally needs ALSA and window-system development libraries (for example `libasound2-dev`, `libxkbcommon-dev` and `libwayland-dev` and `libdbus-1-dev` on Debian/Ubuntu).
+Requires a Rust toolchain, C/C++ build tools and CMake. Linux additionally needs ALSA, GStreamer and window-system development libraries (for example `libasound2-dev`, `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`, `libxkbcommon-dev`, `libwayland-dev` and `libdbus-1-dev` on Debian/Ubuntu).
 
 ```sh
 cargo run --manifest-path desktop/Cargo.toml
 ```
 
-Generate a fresh pairing link on Secpar Host, paste it in the client and choose Pair and connect. Pairing may interrupt an existing stream because the current host has one active streaming session. Do not use your only remote connection for the first live test.
+Sign in, then pick a computer under Computers and select Connect. Ctrl+Alt+W switches full screen, Ctrl+Alt+S shows or hides the Secpar button that opens the stream bar, and Ctrl+Alt+Q disconnects. The release keys can be changed in Settings › Client. The account session is kept in Windows Credential Manager, macOS Keychain or the Linux Secret Service, with no plaintext fallback.
 
-The client captures mouse and keyboard when the first decoded video frame arrives while its window has focus. Ctrl+F12 releases/reacquires them. Fullscreen capture hides the toolbar until release. Focus loss releases capture and lifts held remote keys/buttons. Disconnect returns to the connection screen. The last paired computer and account session are saved in Windows Credential Manager, macOS Keychain or the desktop Linux Secret Service. There is no plaintext fallback. If secure storage is unavailable, the session can work in memory and a warning is shown. Only the last paired computer is currently retained. Forget on this device removes the local pairing credential; it does not revoke the phone/desktop pairing at the host. Account sign-out revokes its own server session and forgets its saved credential. Signing out does not erase independent owner pairings.
+## Tests
 
-## Validation and remaining work
-
-The portable client has real loopback TLS/WebSocket/UDP tests for pairing/reconnect, certificate mismatch, encrypted input, audio envelopes and video recovery with packet loss and duplicates. Decoder tests exercise actual H.264 and Opus bitstreams. Input tests cover release cleanup and fractional mouse movement. The same suite runs on the Windows desktop runner, OMV Linux runner and GitHub macOS runner.
-
-These are development checks, not a claim that all hardware/platform combinations are supported. Native rendered screenshots have now been reviewed at 800×600 and 640×400 logical pixels, with no scrolling on the Computers or signed-out Friends pages. A signed-in friend-list fixture also fits at 640×400; it is explicitly marked Layout sample and is not proof of a live friend session. See [visual review](../docs/ui-review.md). Real host-to-client sessions and physical mouse-grab behavior require validation on each target OS. TURN allocation against the production relay has not been tested with this desktop client.
-
-Remaining client work: Windows/macOS hardware decoding, audio/video timing and jitter handling, IME and full physical-key coverage, a full saved-computer list, native signed packaging and live network/performance testing. Linux/macOS hosting, the unified host UI, concurrent guest sessions and host/Android account integration are separate unfinished milestones. Native account approval, restart persistence and friend actions need real-user validation on each target OS. Linux VA-API must pass an actual decoded-frame probe before it is offered; failure during a stream requests a fresh keyframe and switches to software. The X250 driver still requires physical validation.
+The client has loopback TLS, WebSocket and UDP tests for reconnects, certificate mismatch, encrypted input, sound and video recovery with lost and repeated packets. Decoder tests use real H.264 and Opus streams. The suite runs on the self-hosted Windows and Linux runners and on GitHub's macOS runners. Tests are development checks; real streams still need trying on each system.
 
 ## Development packages
 
-Windows provides a standalone x64 executable. Linux provides an x64 archive with a user-level launcher installer and the triangle icon; extract it and run `install-user.sh` if you want a desktop entry. The Linux binary is built on the OMV runner, so older distributions may need a source build. macOS provides separate app bundles: Intel for macOS 10.15 or later and Apple Silicon for macOS 11 or later, with the triangle Dock icon. ScreenCaptureKit is weak-linked so the Intel build still opens on Catalina. Mac builds are ad hoc signed, not notarized; Windows builds are unsigned. These are client development packages, not unified host/client installers.
+Windows provides a standalone x64 executable. Linux provides an x64 archive with a user-level launcher installer and the triangle icon; extract it and run `install-user.sh` if you want a desktop entry. The Linux binary is built on the self-hosted Linux runner, so older distributions may need a source build. macOS provides separate app bundles: Intel for macOS 10.15 or later and Apple Silicon for macOS 11 or later, with the triangle Dock icon. ScreenCaptureKit is weak-linked so the Intel build still opens on Catalina. Mac builds are ad hoc signed, not notarized; Windows builds are unsigned.
 
 ## Account sign-in
 
@@ -61,18 +53,15 @@ Layout pages for the screenshot review: `files-sample`, `files-empty`, `files-of
 
 ## Linking the local Windows host
 
-Under Hosting → Settings → Account link, choose Link my account after signing in
-under Friends. The Secpar hosting service must be running in the same Windows session.
-The host proves possession of its existing TLS key using an account-bound one-use
-challenge. The account session stays in the desktop worker. Only a separate,
-machine-scoped credential is sent to the host service and protected with Windows
-DPAPI in the existing restricted Secpar data directory.
+In Settings › General, select Link beside This PC after signing in. The Secpar
+hosting service must be running in the same Windows session. The host proves
+possession of its existing TLS key using an account-bound one-use challenge. The
+account session stays in the desktop worker. Only a separate, machine-scoped
+credential is sent to the host service and protected with Windows DPAPI in the
+restricted Secpar data directory.
 
-Unlink host revokes that credential and guest leases. It does not change existing
-owner pairings. Signing out of the desktop account is separate from unlinking the
-host. Friend access remains off until host permission enforcement is complete.
-Linux/macOS hosting is still in development. This update must not be installed over
-the only working remote connection as part of a development test.
+Unlinking revokes that credential and guest leases. Signing out of the desktop
+account is separate from unlinking the host.
 
 The native screenshot fixture `SECPAR_REVIEW_PAGE=host-sample` shows fictional
 linked state without accessing the account service or local host.

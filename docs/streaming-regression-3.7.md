@@ -14,12 +14,12 @@ Controlled same-binary loopback A/B, with 10% simulated packet drops:
 - Zero wait: p50 3.8 ms, p95 7.8 ms; passed.
 - Earlier failing run: conversion 25-29 ms, encode 62-70 ms, p95 166.9 ms.
 - Fixed run: conversion 0.03-0.06 ms, encode 1.7-2.6 ms, p95 5.5 ms.
-These are local measurements, not a physical S23/X250 success claim. A still or
+These are local measurements, not a physical S23/Linux laptop success claim. A still or
 partially changing desktop is not a 60 fps animation benchmark.
 
 Strict concurrent hardware check still passes HEVC plus two H.264 streams,
 fourth-device refusal, disconnect/replacement, and last-viewer capture shutdown.
-Actual decoded smoothness on the S23/X250 still requires validation.
+Actual decoded smoothness on the S23/Linux laptop still requires validation.
 
 Desktop branding now uses Lanczos downsampling to physical display pixels before
 GPU upload, refreshed after DPI changes, preserving the approved PNG geometry.

@@ -11,7 +11,7 @@ Windows/macOS hardware backends are not implemented by this change.
 Real decode, queue overflow and native-pipeline failure/recovery tests pass on
 Linux. The runner has no hardware decoder; it validates the pipeline with its
 bundled software plugin and explicitly induced native error, not a pretend GPU.
-The actual X250 VA-API driver and playback still need user validation.
+The actual Linux laptop VA-API driver and playback still need user validation.
 
 Android keeps host capture timestamps beside queued PCM sample counts. Decoder
 output PTS no longer determines capture age: some Opus implementations synthesize

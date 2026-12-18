@@ -1,6 +1,6 @@
 # Secpar on Linux
 
-Secpar is one application for hosting and connecting. The first native Linux host supports owner-paired connections on a local network. KDE Plasma on Wayland is the initial target. Android, Windows and another Linux Secpar client use the same host; no separate phone host is required.
+Secpar is one application for hosting and connecting. KDE Plasma on Wayland is the main tested desktop. Android, Windows, Mac and other Linux clients connect to the same host.
 
 Download Secpar-Linux-x64.AppImage from the Linux release, mark it executable and run it. To install a launcher for your user, run:
 
@@ -13,9 +13,9 @@ Without FUSE, or to keep Secpar in one folder, use Secpar-Linux-x64-portable.tar
 
 The installer uses your user data directory and does not need administrator access. It installs the transparent triangle icon. Updates are checked in Secpar; the verified download is installed when you click Install update, then Secpar restarts. The installer waits for the old process before replacing the application.
 
-In Hosting, pair the connecting device. On the first stream, KDE asks you to choose a monitor and allow keyboard/pointer control. PipeWire and xdg-desktop-portal-kde must be running. Bundled GStreamer libraries provide hardware encoder candidates and an H264 software fallback; GPU drivers come from your distribution. System audio requires pipewire-pulse and pactl (libpulse on CachyOS). No microphone fallback is used. Your firewall must allow TCP 48999 and the negotiated UDP media port on your trusted LAN.
+Sign in with the same account on the Linux computer and on the devices that connect to it. On the first stream, KDE asks you to choose a monitor and allow keyboard/pointer control. PipeWire and xdg-desktop-portal-kde must be running. Bundled GStreamer libraries provide hardware encoder candidates and an H264 software fallback; GPU drivers come from your distribution. System audio requires pipewire-pulse and pactl (libpulse on Arch-based systems). No microphone fallback is used. Your firewall must allow TCP 48999 and the negotiated UDP media port on your trusted LAN.
 
-This is initial Linux hosting: real KDE Wayland streaming is awaiting laptop validation. Linux hosting does not yet provide guest access, unattended login-screen capture, autostart, router ports, display switching or power actions. Those host settings are hidden.
+Linux hosting does not have the virtual display, router ports or capping games while streaming; those settings are hidden on Linux.
 
 ## Phone features on a Linux host
 
@@ -59,7 +59,7 @@ followed by `modprobe uinput uhid`, `udevadm control --reload` and `udevadm trig
 
 ### Wake on LAN
 
-The host lists the MAC addresses of its network cards (those with a `device` link in `/sys/class/net`, so not bridges, Docker or VPN interfaces) in `welcome`, and Android keeps them for **Wake**. For a wired card to answer a magic packet while asleep, the Arch package installs `/usr/lib/udev/rules.d/60-secpar-wake.rules` (`ethtool -s <card> wol g`) and `/usr/lib/NetworkManager/conf.d/60-secpar-wake.conf` (`ethernet.wake-on-lan=magic`). Without them (an AppImage install), or with the older rule that also woke Wi-Fi, Hosting settings show **Wake on LAN: Set up**. It writes the same files under `/etc` through `pkexec` and turns wake on for wired cards straight away. Secpar does not turn on Wi-Fi wake and turns it off when it sets up wake: with Wi-Fi wake on, a ThinkPad X250 (Intel 7260) froze in deep sleep and needed a hard reset.
+The host lists the MAC addresses of its network cards (those with a `device` link in `/sys/class/net`, so not bridges, Docker or VPN interfaces) in `welcome`, and Android keeps them for **Wake**. For a wired card to answer a magic packet while asleep, the Arch package installs `/usr/lib/udev/rules.d/60-secpar-wake.rules` (`ethtool -s <card> wol g`) and `/usr/lib/NetworkManager/conf.d/60-secpar-wake.conf` (`ethernet.wake-on-lan=magic`). Without them (an AppImage install), or with the older rule that also woke Wi-Fi, Hosting settings show **Wake on LAN: Set up**. It writes the same files under `/etc` through `pkexec` and turns wake on for wired cards straight away. Secpar does not turn on Wi-Fi wake and turns it off when it sets up wake: with Wi-Fi wake on, a Linux laptop (Intel 7260) froze in deep sleep and needed a hard reset.
 
 Each controller appears as "Microsoft X-Box 360 pad" (045e:028e), so SDL, Steam and Proton map it without setup. The d-pad is a hat, the triggers are `ABS_Z` and `ABS_RZ`, and the sticks follow the kernel Xbox driver (up is negative). The phone's pad stays plugged in for 5 s after it disconnects and is removed at once when the same phone reconnects.
 
