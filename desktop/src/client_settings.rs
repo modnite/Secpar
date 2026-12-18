@@ -37,17 +37,30 @@ pub struct Settings {
     #[serde(skip)] note:String,
 }
 impl Default for Settings {
-    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:30000,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),send_session_logs:false,active_decoder:None,note:String::new()}}
+    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),send_session_logs:false,active_decoder:None,note:String::new()}}
 }
 /// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
 pub(crate) const CONTROLLERS:[(&str,&str);3]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense")];
 fn controller_label(kind:&str)->&'static str {
     CONTROLLERS.iter().find(|(k,_)|*k==kind).map_or("Xbox 360",|(_,l)|l)
 }
-/// Host native first, then largest to smallest. The stream menu uses the same list.
-pub(crate) const RESOLUTIONS:[(u32,u32);6]=[(0,0),(3840,2160),(2560,1440),(1920,1080),(1280,720),(854,480)];
-pub(crate) fn resolution_label(w:u32,h:u32)->String {
-    if w==0 {"Host native".into()} else {format!("{w} × {h}")}
+/// The one quality list. Settings › Client, the computer card and the stream bar all use it.
+pub(crate) const SIZES:[(&str,(u32,u32));6]=[("480p",(854,480)),("720p",(1280,720)),("1080p",(1920,1080)),("1440p",(2560,1440)),("4K",(3840,2160)),("Native",(0,0))];
+pub(crate) const RATES:[u32;3]=[60,90,120];
+/// Bitrate steps in kb/s. 0 is Automatic: a ceiling from the size and frame rate, which the host
+/// lowers when the network needs it.
+pub(crate) const BITRATES:[u32;7]=[0,5000,10000,20000,30000,50000,80000];
+pub(crate) const BITRATE_LABELS:[&str;7]=["Automatic","5 Mb/s","10 Mb/s","20 Mb/s","30 Mb/s","50 Mb/s","80 Mb/s"];
+pub(crate) fn resolution_label(w:u32,h:u32)->&'static str {
+    SIZES.iter().find(|(_,s)|*s==(w,h)).map_or("Native",|(l,_)|*l)
+}
+/// "1080p · 60", as the card's chip shows it.
+pub(crate) fn quality_label(w:u32,h:u32,fps:u32)->String { format!("{} · {fps}",resolution_label(w,h)) }
+/// Automatic bitrate: about 20 Mb/s for 1080p at 60, scaled by pixels and frame rate.
+pub(crate) fn auto_kbps(w:u32,h:u32,fps:u32)->u32 {
+    let pixels=if w==0 {2560.*1440.} else {w as f64*h as f64};
+    let kbps=20000.*pixels/(1920.*1080.)*(fps.max(30) as f64/60.).powf(0.7);
+    (kbps.round() as u32).clamp(5000,100000)
 }
 pub(crate) fn path()->Option<PathBuf> {
     #[cfg(windows)]
@@ -64,9 +77,9 @@ impl Settings {
         #[cfg(feature="ui-review")]
         if std::env::var_os("SECPAR_REVIEW_SCREENSHOT_TO").is_some() {return Self::default()}
         let mut value=path().and_then(|p|std::fs::read(p).ok()).filter(|b|b.len()<=8192).and_then(|b|serde_json::from_slice::<Self>(&b).ok()).unwrap_or_default();
-        if !RESOLUTIONS.contains(&(value.width,value.height)) {(value.width,value.height)=(1280,720);}
-        if ![60,90,120].contains(&value.fps) {value.fps=60;}
-        value.kbps=value.kbps.clamp(1000,150000);
+        if !SIZES.iter().any(|(_,s)|*s==(value.width,value.height)) {(value.width,value.height)=(1280,720);}
+        if !RATES.contains(&value.fps) {value.fps=60;}
+        if value.kbps!=0 {value.kbps=value.kbps.clamp(1000,150000);}
         if !CONTROLLERS.iter().any(|(k,_)|*k==value.controller) {value.controller="x360".into();}
         value
     }
@@ -77,24 +90,25 @@ impl Settings {
         self.note=if result.is_some(){String::new()}else{"Could not save client settings".into()};
     }
     pub fn options(&self)->secpar_client::session::Options {
-        secpar_client::session::Options{width:self.width,height:self.height,fps:self.fps,max_kbps:self.kbps,audio:self.audio,clipboard:self.clipboard,pad_kind:self.controller.clone(),..Default::default()}
+        secpar_client::session::Options{width:self.width,height:self.height,fps:self.fps,max_kbps:self.max_kbps(),audio:self.audio,clipboard:self.clipboard,pad_kind:self.controller.clone(),..Default::default()}
+    }
+    pub fn max_kbps(&self)->u32 { if self.kbps==0 {auto_kbps(self.width,self.height,self.fps)} else {self.kbps} }
+    /// Resolution and frame rate from the one list: pills, or dropdowns where pills don't fit.
+    pub(crate) fn quality_rows(&mut self,ui:&mut egui::Ui) {
+        let chosen=SIZES.iter().position(|(_,s)|*s==(self.width,self.height)).unwrap_or(1);
+        let labels:Vec<&str>=SIZES.iter().map(|(l,_)|*l).collect();
+        if let Some(i)=choice_row(ui,"client-resolution","Resolution",&labels,chosen) {(self.width,self.height)=SIZES[i].1;}
+        let rates=["60","90","120"];
+        if let Some(i)=choice_row(ui,"client-fps","Frame rate",&rates,RATES.iter().position(|r|*r==self.fps).unwrap_or(0)) {self.fps=RATES[i];}
     }
     pub fn ui(&mut self,ui:&mut egui::Ui)->bool {
         let old=self.clone();
         ui.spacing_mut().item_spacing.y=8.;
         design::group(ui,"Picture",|ui| {
             let width=design::value_width(ui);
-            // Smallest to largest, then the host's own size.
-            const SIZES:[(&str,(u32,u32));6]=[("480p",(854,480)),("720p",(1280,720)),("1080p",(1920,1080)),("1440p",(2560,1440)),("4K",(3840,2160)),("Native",(0,0))];
-            let chosen=SIZES.iter().position(|(_,s)|*s==(self.width,self.height)).unwrap_or(1);
-            let labels:Vec<&str>=SIZES.iter().map(|(l,_)|*l).collect();
-            if let Some(i)=design::pills_row(ui,"Resolution",&labels,chosen) {(self.width,self.height)=SIZES[i].1;}
-            const RATES:[u32;3]=[60,90,120];
-            if let Some(i)=design::pills_row(ui,"Frame rate",&["60","90","120"],RATES.iter().position(|r|*r==self.fps).unwrap_or(0)) {self.fps=RATES[i];}
-            const RATES_KBPS:[u32;6]=[5000,10000,20000,30000,50000,80000];
-            let labels=["5 Mb/s","10 Mb/s","20 Mb/s","30 Mb/s","50 Mb/s","80 Mb/s"];
-            let near=RATES_KBPS.iter().enumerate().min_by_key(|(_,k)|k.abs_diff(self.kbps)).map(|(i,_)|i).unwrap_or(3);
-            if let Some(i)=design::steps_row(ui,"Bitrate",&labels,near) {self.kbps=RATES_KBPS[i];}
+            self.quality_rows(ui);
+            let near=if self.kbps==0 {0} else {BITRATES.iter().enumerate().skip(1).min_by_key(|(_,k)|k.abs_diff(self.kbps)).map(|(i,_)|i).unwrap_or(4)};
+            if let Some(i)=design::steps_row(ui,"Bitrate",&BITRATE_LABELS,near) {self.kbps=BITRATES[i];}
             let hardware=video::hardware_available();
             design::row(ui,"Decoder",|ui| {
                 egui::ComboBox::from_id_salt("client-decoder").icon(design::chevron).width(design::fit(ui,width,&(self.decoder.label()).to_string())).selected_text(self.decoder.label()).show_ui(ui,|ui| {
