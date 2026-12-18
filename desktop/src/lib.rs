@@ -34,6 +34,7 @@ pub mod gamepad;
 mod hosting;
 mod input;
 mod host_cursor;
+mod letterbox;
 mod keys;
 #[cfg(target_os="linux")]
 mod wayland_keys;
@@ -411,6 +412,12 @@ struct App {
     /// The mouse is locked to the window and sends movements, not positions: the host hid its
     /// pointer (a game) while the pointer was over the picture.
     relative: bool,
+    /// Pushing a locked mouse past the picture's edge into a black bar (letterbox.rs).
+    escape: letterbox::Escape,
+    /// The lock let go into a bar: it stays off until the pointer is seen off the picture.
+    escaped: bool,
+    /// The whole area the picture is fitted into, black bars included.
+    video_area: Option<egui::Rect>,
     /// This computer's pointer is over the picture, showing the host's shape (or none).
     over_picture: bool,
     fs: keys::Fullscreen,
@@ -588,6 +595,9 @@ impl App {
             cursor_ever_shown: false,
             cursor_hidden_since: None,
             relative: false,
+            escape: letterbox::Escape::default(),
+            escaped: false,
+            video_area: None,
             over_picture: false,
             fs: Default::default(),
             focused: true,
@@ -655,6 +665,14 @@ impl App {
                 app.menu_page=2;
                 app.displays=(1..=4).map(|i|(i.to_string(),format!("Screen {i} (1366×768)"))).chain([("portal".into(),"Another screen (choose it on this computer)".into())]).collect();
                 app.computer=Some(secpar_client::control::Computer{id:"review".into(),name:"Review".into(),hosts:vec![],port:0,fingerprint:[0;32],token:String::new(),relay:None});
+            }
+            // SECPAR_REVIEW_GAME=WxH: a host of that size running a game that hides its pointer and
+            // moves it with the mouse (review loop below), for the locked mouse and the black bars.
+            if let Some((w,h))=std::env::var("SECPAR_REVIEW_GAME").ok().and_then(|g|{let (w,h)=g.split_once('x')?;Some((w.parse().ok()?,h.parse().ok()?))}) {
+                app.dimensions=[w,h];
+                app.cursor=((w/2) as i16,(h/2) as i16,false);
+                (app.cursor_known,app.cursor_ever_shown)=(true,true);
+                app.cursor_hidden_since=Some(Instant::now()-Duration::from_secs(1));
             }
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("waiting")) {app.stream_stats=None;}
             // Before the first picture: what someone sees while it connects.
@@ -817,7 +835,7 @@ impl App {
         self.status = match &guest { Some(g) => format!("Connecting to @{}", g.owner_handle), None => "Connecting".into() };
         self.auto_capture_pending = true;
         self.remote_keyboard = true;
-        self.video_rect = None;
+        self.video_rect = None;self.video_area = None;
         self.decoder = None;
         self.stream_fps=options.fps;
         self.ensure_video_decoder(&ctx);
@@ -960,6 +978,7 @@ impl App {
     fn set_relative(&mut self, ctx: &egui::Context, on: bool) {
         if on == self.relative { return; }
         self.relative = on;
+        self.escape.reset();
         host_cursor::set_grabbed(on);
         #[cfg(feature="ui-review")]
         if std::env::var_os("SECPAR_REVIEW_KEYS").is_some() {eprintln!("review_relative {on}");}
@@ -982,6 +1001,25 @@ impl App {
             }
         }
     }
+    /// The locked mouse pushed past the picture into a black bar: let it go there, so the stream
+    /// bar in the bar can be reached. It locks again once it comes back over the picture.
+    fn escape_lock(&mut self, ctx: &egui::Context, at: egui::Pos2) {
+        if !self.relative { return; }
+        // Moved first, while still locked: Wayland only places a locked pointer.
+        ctx.send_viewport_cmd(ViewportCommand::CursorPosition(at));
+        self.relative = false;
+        self.escape.reset();
+        host_cursor::set_grabbed(false);
+        self.input.free();
+        self.cursor_free = true;
+        self.escaped = true;
+        self.pointer_in_video = false;
+        ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
+        ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
+        ctx.send_viewport_cmd(ViewportCommand::CursorPosition(at));
+        #[cfg(feature="ui-review")]
+        if std::env::var_os("SECPAR_REVIEW_KEYS").is_some() {eprintln!("review_escape {:.0},{:.0}", at.x, at.y);}
+    }
     /// The window's cursor and mouse mode for this frame (host_cursor.rs).
     fn host_pointer(&mut self, ctx: &egui::Context) {
         let ready = self.stream_active() && self.focused;
@@ -990,11 +1028,18 @@ impl App {
         });
         // A game hides the pointer: lock the mouse after a moment, so a pointer that only blinks
         // out (hidden while typing) does not grab it.
-        let hidden_for = self.cursor_hidden_since.filter(|_| self.cursor_known && !self.cursor.2).map(|t| t.elapsed());
+        // A pointer on another of the host's screens is hidden here, but no game asked for the mouse.
+        let elsewhere = letterbox::off_screen((self.cursor.0 as i32, self.cursor.1 as i32), self.dimensions);
+        let hidden_for = self.cursor_hidden_since.filter(|_| self.cursor_known && !self.cursor.2 && !elsewhere).map(|t| t.elapsed());
+        // After letting go into a bar, no lock until the pointer has really left the picture.
+        if self.escaped && (hidden_for.is_none() || !ready || ctx.pointer_latest_pos().is_some_and(|p|
+            !self.video_rect.is_some_and(|picture| picture.contains(p)))) {
+            self.escaped = false;
+        }
         // Never in the middle of a drag: switching lifts the held button, and Windows hides (or
         // capture reports hidden) the pointer while some things are dragged, so the drag let go.
         // Never locked while the Files panel is open: the pointer has to reach it.
-        let relative = ready && !self.stream_menu_open && !self.files_panel_open && self.cursor_ever_shown
+        let relative = ready && !self.stream_menu_open && !self.files_panel_open && self.cursor_ever_shown && !self.escaped
             && hidden_for.is_some_and(|d| d >= Duration::from_millis(250))
             && (self.relative || (over && !self.input.buttons_held()));
         if !relative && hidden_for.is_some_and(|d| d < Duration::from_millis(250)) {
@@ -1007,7 +1052,7 @@ impl App {
         } else if over && self.cursor_known {
             match (&self.cursor_shape, self.cursor.2, self.video_rect) {
                 // A host that never showed a pointer (none plugged in) keeps the local arrow.
-                (_, false, _) if self.cursor_ever_shown => host_cursor::Want::Hidden,
+                (_, false, _) if self.cursor_ever_shown && !elsewhere => host_cursor::Want::Hidden,
                 // "This device's look": the system's own cursor of the same kind.
                 (Some(shape), true, _) if self.client.device_cursors && shape.icon().is_some() => {
                     ctx.set_cursor_icon(shape.icon().unwrap_or_default());
@@ -1063,7 +1108,7 @@ impl App {
         self.stream_menu_open = false;
         self.capture(ctx, false);
         self.remote_keyboard = true;
-        self.video_rect = None;
+        self.video_rect = None;self.video_area = None;
         if self.fs.on && self.focused {
             self.capture(ctx, true);
         } else if self.focused && self.stream_active() {
@@ -1375,7 +1420,7 @@ impl App {
                         }
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
                     }
-                    self.video_rect = None;self.pointer_in_video=false;self.remote_keyboard=false;
+                    self.video_rect = None;self.video_area = None;self.pointer_in_video=false;self.remote_keyboard=false;
                     self.cursor = (0, 0, false);
                     self.cursor_shape = None;
                     self.cursor_known = false;
@@ -1573,7 +1618,13 @@ impl eframe::App for App {
             match &event {
                 // Locked to the window: movements, buttons and the wheel all go to the host.
                 UiEvent::PointerMoved(_)|UiEvent::PointerGone if self.relative => {}
-                UiEvent::MouseMoved(_) if self.relative => {
+                UiEvent::MouseMoved(delta) if self.relative => {
+                    if let (Some(picture), Some(area), false) = (self.video_rect, self.video_area, self.input.buttons_held()) {
+                        if let Some(at) = self.escape.moved(*delta, (self.cursor.0 as i32, self.cursor.1 as i32), self.dimensions, picture, area) {
+                            self.escape_lock(ctx, at);
+                            continue;
+                        }
+                    }
                     for m in self.input.event(&event){self.send(Command::Input(m));}
                 }
                 UiEvent::PointerButton{pressed,..} if self.relative => {
@@ -1670,6 +1721,16 @@ impl App {
                     if let Command::Input(message)=command {
                         if message["t"]=="key" {eprintln!("review_key vk={} down={}",message["vk"],message["down"]);}
                         if message["t"]=="mouse.move"||message["t"]=="mouse.pos" {eprintln!("review_mouse {message}");}
+                        if std::env::var_os("SECPAR_REVIEW_GAME").is_some() {
+                            let [w,h]=self.dimensions.map(|d|d as f64);
+                            let (x,y)=match message["t"].as_str() {
+                                Some("mouse.move")=>(self.cursor.0 as f64+message["dx"].as_f64().unwrap_or(0.),self.cursor.1 as f64+message["dy"].as_f64().unwrap_or(0.)),
+                                Some("mouse.pos")=>(message["x"].as_f64().unwrap_or(0.)*w,message["y"].as_f64().unwrap_or(0.)*h),
+                                _=>continue,
+                            };
+                            self.cursor=(x.clamp(0.,w-1.) as i16,y.clamp(0.,h-1.) as i16,false);
+                            eprintln!("review_host_pointer {} {}",self.cursor.0,self.cursor.1);
+                        }
                     }
                 }
             }
@@ -2013,7 +2074,7 @@ impl App {
                     let display = size * scale;
                     let (_, rect) = ui.allocate_space(available);
                     let picture = egui::Rect::from_center_size(rect.center(), display);
-                    self.video_rect=Some(picture);self.video_layer=Some(ui.layer_id());
+                    self.video_rect=Some(picture);self.video_area=Some(rect);self.video_layer=Some(ui.layer_id());
                     ui.painter().rect_filled(rect, 0., Color32::BLACK);
                     match self.gpu.clone().filter(|_| self.gpu_live) {
                         Some(handle) => { ui.painter().add(gpu::callback(handle, picture)); }
