@@ -259,11 +259,10 @@ private fun NoticeBar(message: String, dismiss: () -> Unit) {
 @Composable
 private fun ErrorBar(message: String, dismiss: () -> Unit) {
     val c = LocalMidnight.current
-    val clipboard = LocalClipboardManager.current
     Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(message, color = c.bad, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f).padding(vertical = 8.dp))
-        GhostButton(stringResource(R.string.pcr_copy_error), { clipboard.setText(AnnotatedString(message)) }, compact = true)
+        com.pcremote.ui.components.CopyButton(stringResource(R.string.pcr_copy_error), { message })
         GhostButton(stringResource(R.string.pcr_dismiss), dismiss, compact = true)
     }
 }

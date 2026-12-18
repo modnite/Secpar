@@ -907,7 +907,7 @@ impl Panel {
                         let mut menu = |ui: &mut egui::Ui| {
                             ui.menu_button("…", |ui| {
                                 if tile.manual {
-                                    if ui.button("Forget on this device").clicked() { forget = true; ui.close(); }
+                                    if crate::design::confirm_button(ui, egui::Id::new(("forget", &tile.id)), "Forget on this device", "Click again to forget") { forget = true; ui.close(); }
                                 } else {
                                     for (action, label) in POWER_ACTIONS {
                                         if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
@@ -936,7 +936,7 @@ impl Panel {
                         let mut menu = |ui: &mut egui::Ui| {
                             ui.menu_button("…", |ui| {
                                 if tile.manual {
-                                    if ui.button("Forget on this device").clicked() { forget = true; ui.close(); }
+                                    if crate::design::confirm_button(ui, egui::Id::new(("forget", &tile.id)), "Forget on this device", "Click again to forget") { forget = true; ui.close(); }
                                 } else {
                                     for (action, label) in POWER_ACTIONS {
                                         if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
@@ -1424,7 +1424,7 @@ impl Panel {
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.menu_button("…", |ui| {
-                                if ui.button("Remove friend").clicked() { this.send(Command::Action(Action::Remove(friend.id.clone()))); ui.close(); }
+                                if design::confirm_button(ui, egui::Id::new(("remove-friend", &friend.id)), "Remove friend", "Click again to remove") { this.send(Command::Action(Action::Remove(friend.id.clone()))); ui.close(); }
                                 if ui.button("Block").clicked() { this.send(Command::Action(Action::Block(friend.id.clone()))); ui.close(); }
                             });
                             let gear = crate::icons::button(ui, crate::icons::Icon::Settings, if is_open { "Close settings" } else { "What they can do on your computers" }, true);

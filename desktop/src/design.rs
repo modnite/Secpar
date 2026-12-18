@@ -643,3 +643,37 @@ mod tests {
         assert_eq!(ctx.style().visuals.widgets.inactive.bg_fill, eframe::egui::Color32::from_rgb(26, 33, 44));
     }
 }
+/// A menu row for a step that can't be undone: the first click arms it ("Click again to …" in red)
+/// and keeps the menu open, a second click within four seconds confirms. Android's rows ask the same
+/// way ("Tap again"), and so does removing a linked device. True once confirmed.
+pub fn confirm_button(ui: &mut egui::Ui, id: egui::Id, label: &str, again: &str) -> bool {
+    let armed_at: Option<f64> = ui.ctx().data(|d| d.get_temp(id));
+    let now = ui.ctx().input(|i| i.time);
+    let armed = armed_at.is_some_and(|t| now - t < 4.);
+    let text = if armed { RichText::new(again).color(BAD) } else { RichText::new(label) };
+    if ui.button(text).clicked() {
+        if armed { ui.ctx().data_mut(|d| d.remove::<f64>(id)); return true; }
+        ui.ctx().data_mut(|d| d.insert_temp(id, now));
+    }
+    if armed { ui.ctx().request_repaint_after(std::time::Duration::from_millis(500)); }
+    false
+}
+/// A copy button's words: "Copied" for a moment after [`copy`] ran for `id`, else `label`. The
+/// button itself is the only sign, so nothing else needs to appear.
+pub fn copy_label(ui: &egui::Ui, id: &str, label: &'static str) -> &'static str {
+    if copied(ui.ctx(), id) { "Copied" } else { label }
+}
+/// Whether `id` was copied in the last 1.5 s (asks for a frame when it runs out).
+pub fn copied(ctx: &egui::Context, id: &str) -> bool {
+    let at: Option<f64> = ctx.data(|d| d.get_temp(egui::Id::new(("copied", id))));
+    let now = ctx.input(|i| i.time);
+    let recent = at.is_some_and(|t| now - t < 1.5);
+    if recent { ctx.request_repaint_after(std::time::Duration::from_millis(300)); }
+    recent
+}
+/// Puts `text` on the clipboard and marks `id` as just copied.
+pub fn copy(ctx: &egui::Context, id: &str, text: String) {
+    ctx.copy_text(text);
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(("copied", id)), now));
+}

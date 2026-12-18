@@ -521,11 +521,11 @@ impl Panel {
                         if ui
                             .add_enabled(
                                 !self.link.is_empty(),
-                                egui::Button::new("Copy pairing link"),
+                                egui::Button::new(design::copy_label(ui, "pair-link", "Copy pairing link")),
                             )
                             .clicked()
                         {
-                            ctx.copy_text(self.link.clone());
+                            design::copy(ctx, "pair-link", self.link.clone());
                         }
                         if ui
                             .add_enabled(!self.busy, egui::Button::new("New code"))

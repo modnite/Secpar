@@ -343,8 +343,8 @@ impl Panel {
                     });
                     ui.add_space(8.);
                     ui.horizontal(|ui| {
-                        if ui.add(design::pill("Copy codes", false).min_size(egui::vec2(96., design::CONTROL))).clicked() {
-                            ui.ctx().copy_text(codes.join("\n"));
+                        if ui.add(design::pill(design::copy_label(ui, "codes", "Copy codes"), false).min_size(egui::vec2(96., design::CONTROL))).clicked() {
+                            design::copy(ui.ctx(), "codes", codes.join("\n"));
                         }
                         if ui.add(design::pill("Done", true).min_size(egui::vec2(88., design::CONTROL))).clicked() {
                             self.flow = Flow::Idle;

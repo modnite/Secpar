@@ -565,7 +565,9 @@ impl Panel {
         let available=self.release.is_some();
         if crate::icons::button_tinted(ui,crate::icons::Icon::Download,if available{"Update available"}else{"Check for updates"},true,available.then_some(crate::design::ACCENT)) {self.open=true;self.start_check(ui.ctx());}
     }
-    pub fn window(&mut self, ctx: &egui::Context, streaming: bool) {
+    /// `watching`: who is connected to this computer now. Installing restarts the host too, so
+    /// they are named before anyone presses Install.
+    pub fn window(&mut self, ctx: &egui::Context, streaming: bool, watching: &[String]) {
         if !self.open {
             return;
         }
@@ -582,6 +584,9 @@ impl Panel {
                     ui.add_space(8.);
                     ui.label(INSTALL_WARNING);
                     if streaming { ui.label("Disconnect your current stream before installing."); }
+                    if !watching.is_empty() {
+                        ui.label(egui::RichText::new(format!("Connected to this computer now: {}. Installing disconnects them.", watching.join(", "))).color(crate::design::WARN));
+                    }
                 }
                 ui.add_space(8.);
                 // Two buttons of the same width: Check, and the next step for an update in the same

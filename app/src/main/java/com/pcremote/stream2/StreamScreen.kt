@@ -653,7 +653,7 @@ internal fun Failure(f: StreamUi.Failed, retry: () -> Unit, back: () -> Unit) {
             Spacer(Modifier.height(16.dp))
             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                 verticalArrangement = Arrangement.spacedBy(0.dp)) {
-                GhostButton(stringResource(R.string.pcr_copy_error), onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString("$title: $text (${f.code})")) }, compact = true)
+                com.pcremote.ui.components.CopyButton(stringResource(R.string.pcr_copy_error), { "$title: $text (${f.code})" })
                 GhostButton(stringResource(R.string.pcr_s2_back), onClick = back, compact = true)
                 PrimaryButton(stringResource(R.string.pcr_s2_retry), onClick = retry)
             }
