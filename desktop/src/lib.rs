@@ -90,7 +90,7 @@ pub(crate) fn device_name() -> String {
             let n: String = n.trim().trim_end_matches(".local").chars().filter(|c| !c.is_control()).take(40).collect();
             (!n.is_empty() && n != "localhost").then_some(n)
         };
-        // A Mac's own name ("Che's Mac mini"); apps opened from Finder have no HOSTNAME.
+        // A Mac's own name ("Sam's Mac mini"); apps opened from Finder have no HOSTNAME.
         #[cfg(target_os = "macos")]
         let name = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output().ok()
             .filter(|o| o.status.success()).and_then(|o| clean(String::from_utf8_lossy(&o.stdout).into_owned()));

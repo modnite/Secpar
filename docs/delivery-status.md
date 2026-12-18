@@ -14,14 +14,14 @@ Published for Windows and Linux as 3.20.6. Android stays on 3.20.2. Not tested o
 
 - A credential store that cannot be read no longer counts as a missing credential. Automatic
   pairing waits instead of making another device entry on the host. This is the likely cause of
-  the repeated x250 entries on Windows; it has not been confirmed on the laptop.
+  the repeated Linux laptop entries on Windows; it has not been confirmed on the laptop.
 - Credentials saved or read in a run are kept for that run, so a failed save does not lead to
   pairing again and previews can still use them.
 - This computer stays out of its own list when the local host answers with an error.
 - Scroll bars are solid, 10 px wide and sit beside the content. Checked in review captures at
   420x640 and 640x400.
 
-Open: the second, offline x250 on the account is a separate enrollment with another host key.
+Open: the second, offline Linux laptop on the account is a separate enrollment with another host key.
 The account service can unlink a computer but cannot delete its record, so there is no clean way
 to remove it yet. Linux sound and shortcut reports are not diagnosed: the audio, shortcut and
 preview code is unchanged since 3.18.0 and needs the laptop's Audio details and the exact keys.
@@ -177,7 +177,7 @@ SHA6f80297a853bcf8cda114ff131b5c0a8c9a4d96a2a9c3dee1f04c39c54206846,
 custom-named the reference desktop client worker, two private X displays, separate Pulse sinks.
 Incorrect PIN rejected, correct separate client authenticated, actual frames
 received/decoded/rendered, generated500Hz tone verified at client output monitor.
-640x360/30 software fixture; NOT hardware/1080p/X250 performance evidence.511 source
+640x360/30 software fixture; NOT hardware/1080p/Linux laptop performance evidence.511 source
 files audited after both integration patches; media/crypto implementations unchanged.
 Managed pairing flag exits Qt CLI after success/failure; standard settings flush.
 Same rejected client identity can hit pending-session409 on immediate retry; broker
@@ -265,7 +265,7 @@ Modules are TEST-ONLY: production has not switched renderers. Implemented retain
 VA NV12 DMA-BUF export, EGL plane importer with fence retirement, GPU YUV shader.
 Six FD/layout tests and five importer tests pass;16 software GL/GLES render cases
 verify colors, crop, padding and orientation. No GPU on OMV; actual VA/EGL import,
-full integration, GPU lifetime and sustained X250 throughput remain UNVERIFIED.
+full integration, GPU lifetime and sustained Linux laptop throughput remain UNVERIFIED.
 Asynchronous NV12 decoder stage also tested: eight dependent H.264 frames decode
 without output draining, retaining only the latest sample with correct capture PTS
 and frame duration. Test uses CPU decoder; VA output remains unverified. No
@@ -319,7 +319,7 @@ Final Linux package passes native Wayland rendering, three real generated-audio
 output/silence/ALSA-fallback gates, monitor discovery with external tools excluded,
 Wayland clipboard exchange, and real delayed native decode→software recovery.
 Android release cold-launch passes on owned5556. Latest13 Android instrumentation
-checks PASS. User S23 and X250 acceptance of NEW changes remains pending.
+checks PASS. User S23 and Linux laptop acceptance of NEW changes remains pending.
 
 CI42351875638: Windows/Linux PASS; Mac tests/builds PASS but packaging FAIL (below).
 Earlier run exposed test-order assumptions: TCP clipboard/control may arrive after
@@ -334,7 +334,7 @@ Mac CI tests and optimized x64/arm64 compilation passed; packaging failed becaus
 portable workflow omitted SECPAR_RELEASE_TAG after build.rs became version-driven.
 Workflow now reads Cargo version into GITHUB_ENV for BOTH compile and packaging.
 No Mac package published; fixed workflow still needs a CI run.
-Next acceptance: Automatic decoder on X250 (Software confirmed smooth workaround),
+Next acceptance: Automatic decoder on Linux laptop (Software confirmed smooth workaround),
 Windows↔Linux text clipboard/Ctrl+V, Windows→KDE host, local corner menu interaction.
 Do not repeat accepted3.10.1 audio/alignment checks. Android engines untouched.
 
@@ -963,7 +963,7 @@ This list is a work record, not a claim that the app family is complete.
 - Latest user steering: source requirements are recorded in AGENTS.md. Narrow the
   app, version beside logo, separate host/client settings, presets labeled by real
   resolution/FPS, configurable one-hand shortcut replacing Ctrl+F12, less website
-  prose and real client hardware decode options. X250/Linux playback/cursor is poor;
+  prose and real client hardware decode options. Linux laptop/Linux playback/cursor is poor;
   current desktop OpenH264 decoding is CPU-only. Restore Android icon background
   to BLACK, keeping the existing padding/geometry. These additions remain required.
 
@@ -971,10 +971,10 @@ This list is a work record, not a claim that the app family is complete.
 - Android/Linux3.8.0 published: https://github.com/modnite/Secpar/releases/tag/v3.8.0 (ecfc96c). Android APK24079999bytes SHA256e989b09d869825fec2d79625a1d6d403de80d0f5ba9c574536674d3906599542; same signing identity/package, non-debuggable/minified, review/test payloads absent, black icons retained. Linux23386616bytes SHA256aa935ab2421b0582f333cc995b9773184201a59ed9351be46cbc566f5f428f01. GitHub digests verified; site refresh42262590998 passed.
 - Android fixes: capture-time PCM timeline + bounded recent clock probes; initialize audio before firstPROBE; bounded audio-only restart after codec/output failure (permanent dead-state bug fixed); free native dock pointer without capture/release shortcuts; absolute input only on video hit target; focus/input safety, clickable Android overlays; streaming text clipboard/refocus; compact stable checking/online home layout and600x420dp freeform default.
 - Validation:217 unit tests; all five real audio gates pass including exact144000 frames, repeated silence/switches, deliberately stopped decoder recovering in sameplayer and180s continuous acceptance/sync. Virtual no-audio sink has artificial underruns, so no physical audible-continuity claim. Four input, two PiP and one video-pacing check pass; PiP final task cleanup made one-shot. Wide/small synthetic layouts visually reviewed; debug/review builds kept local. Release APK cold-launch succeeded on5556, then ONLY our emulator shut down. User's5554 and physical phone untouched.
-- Linux3.8 adds off-UI bounded decoding, real VA-API decoded-frame probe and software fallback;26 desktop tests plus native Arch Wayland AppImage rendering pass. X250 driver/performance and actual KDE hosting remain physically unverified; user cannot test Linux currently.
+- Linux3.8 adds off-UI bounded decoding, real VA-API decoded-frame probe and software fallback;26 desktop tests plus native Arch Wayland AppImage rendering pass. Linux laptop driver/performance and actual KDE hosting remain physically unverified; user cannot test Linux currently.
 - User requirements saved in docs/user-requirements.md, linked from AGENTS.md: new prompts accumulate; audio/video regression gates; Android-dock free pointer/cursor responsiveness; clipboard; compact loading state; responsible narrow subagents. Two fork-none subagents used, no fanout. Main account-owned foundation remains unreleased; Android accounts, Linux anywhere integration and macOS hosting still required. Awaiting S23 audio validation on3.8; do not claim project family complete.
 
-- User physically confirms Android3.8 audio stays live and recovers after pauses/video switches; free dock pointer and Android/PC text clipboard both work. Latest assessment: "This version is simply perfect so far". Record Android3.8 + Windows3.7 as approved baseline. Keep unfinished account/platform work separate and preserve regression gates. Linux testing remains pending; do not assume physical X250 validation.
+- User physically confirms Android3.8 audio stays live and recovers after pauses/video switches; free dock pointer and Android/PC text clipboard both work. Latest assessment: "This version is simply perfect so far". Record Android3.8 + Windows3.7 as approved baseline. Keep unfinished account/platform work separate and preserve regression gates. Linux testing remains pending; do not assume physical Linux laptop validation.
 
 - Preserved the user's approved Android3.8.0 +Windows3.7.0 baseline. Continued
   Android account work separately on main: fixed-origin typed API and encrypted
@@ -1180,7 +1180,7 @@ falls back to software. The synchronous wait remains only in the capability prob
 
 GPU-to-CPU NV12 readback remains. This is not a full the reference client decoder/renderer
 migration or a verified1080p performance fix. Publish after compilation/package
-checks and let the user test the X250, following the non-UI workflow.
+checks and let the user test the Linux laptop, following the non-UI workflow.
 Android3.20.2 feedback: volume dips gone, audio much improved, occasional hitches
 remain. Preserve this recovery behavior; do not call all audio problems resolved.
 
@@ -1276,7 +1276,7 @@ Coral, the main PC, base 20b18cf204ca104ed51af6d450545a34ab620e18.
 
 The optimized Linux executable built in Ubuntu 24.04 WSL using
 cargo build --release --locked --manifest-path desktop/Cargo.toml --bin secpar-desktop.
-X250 resolved its shared libraries with ldd. The Linux desktop suite had
+Linux laptop resolved its shared libraries with ldd. The Linux desktop suite had
 177 passes, eight ignored tests and two known native decoder recovery failures.
 The gamepad and tray tests passed. A private Linux test archive is on Samba.
 
@@ -1286,7 +1286,7 @@ Physical streaming and release signing still need verification.
 
 The main PC installed the authorized Windows test build. Its executable matched
 the built hash, the app window responded, and the Secpar service listened on
-TCP 48999. The X250 stream performance issue remains open.
+TCP 48999. The Linux laptop stream performance issue remains open.
 
 ## 2026-12-02 GPU allocation lifetime and Linux decoder recovery
 
@@ -1314,9 +1314,9 @@ release signing, and version.txt matches the r38 manifests.
 
 The optimized Windows and Linux test builds were staged privately on
 Samba. The Android debug build stayed local. Physical before-and-after
-GPU memory, gaming stability and X250 streaming performance remain open.
+GPU memory, gaming stability and Linux laptop streaming performance remain open.
 
-X250 also produced a private Arch secpar 4.2.0.r38-1 package via
+Linux laptop also produced a private Arch secpar 4.2.0.r38-1 package via
 SECPAR_RELEASE_TAG=v4.2.0-r38 python3 desktop/packaging/archpkg.py.
 pacman read its metadata and the packaged ELF matched the Linux test
 binary's SHA256. The package is on Samba. It was not installed.
@@ -1371,7 +1371,7 @@ was left connected.
 
 ## 2026-12-02 Renderer-free Windows tray and installer ordering
 
-Coral, the main PC Windows 10 19045, Ubuntu WSL and X250, base
+Coral, the main PC Windows 10 19045, Ubuntu WSL and Linux laptop, base
 20b18cf204ca104ed51af6d450545a34ab620e18.
 
 Windows autostart uses the Win32 notification area without constructing
@@ -1381,12 +1381,12 @@ existing behavior. The native tray still lists incoming viewers and
 polls host status on a separate thread. Seven Windows GPU counter
 samples showed no GPU memory or engine rows for the standalone tray
 fixture, which answered its open signal. The visible desktop UI still
-uses its existing graphics renderer. T480 runtime testing is pending.
+uses its existing graphics renderer. Windows laptop runtime testing is pending.
 
 Decoder capability checks on Windows and Linux now wait until streaming.
 Windows thumbnails use GDI without a DXGI fallback. All six thumbnail
 tests, including real capture on the main PC, passed. Linux desktop tests had
-179 passes and eight ignores. X250 packaged the optimized binary for
+179 passes and eight ignores. Linux laptop packaged the optimized binary for
 Arch and verified its dependency relocations and installed-file hash.
 
 Android interrupts delayed relay startup when a stream closes and clears
