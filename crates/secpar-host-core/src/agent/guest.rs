@@ -75,6 +75,11 @@ impl GuestAdmission {
         self.replay.claim(&pass.grant, now())
     }
 
+    /// The host owner's username, for telling a friend who changed what they may do.
+    pub async fn owner_handle(&self) -> String {
+        self.account.state().await.owner_handle.unwrap_or_default()
+    }
+
     /// Reads the lease and friend list again.
     pub async fn recheck(&self, pass: &Pass) -> Recheck {
         let Ok((roster, lease)) = tokio::try_join!(self.account.roster(), self.account.lease(&pass.request)) else {
@@ -88,6 +93,7 @@ impl GuestAdmission {
                     pass.gate.set_mouse(policy.allows_mouse());
                     pass.gate.set_mic(policy.mic);
                 }
+                pass.gate.mark_checked();
                 Recheck::Good
             }
             Err(_) => Recheck::Revoked,
@@ -274,7 +280,7 @@ fn device_permission(kind: &str) -> &'static str {
 pub fn out_allowed(m: &ServerMsg, gate: &Gate) -> bool {
     use ServerMsg::*;
     match m {
-        Welcome { .. } | Pong | Error { .. } | Ok { .. } | Lock { .. } | Status { .. } => true,
+        Welcome { .. } | Pong | Error { .. } | Ok { .. } | Lock { .. } | Status { .. } | Access { .. } => true,
         Clip { .. } => gate.has("clipboard"),
         FileReady { .. } | FileDone { .. } | FileError { .. } | FileOffer { .. } | FileEnd { .. } => gate.has("files"),
         Rumble { .. } => gate.has("gamepad"),

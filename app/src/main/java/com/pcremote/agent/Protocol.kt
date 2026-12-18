@@ -44,6 +44,8 @@ sealed interface Msg {
     /** What this connection's controllers appear as; sent only to hosts offering `pad.<kind>`. */
     @Serializable @SerialName("pad.kind") data class PadKind(val kind: String) : Msg
     @Serializable @SerialName("rumble") data class Rumble(val id: Int, val lo: Int, val hi: Int) : Msg
+    /** The host owner changed this friend's keyboard, mouse or microphone mid-session. */
+    @Serializable @SerialName("access") data class Access(val off: List<String> = emptyList(), val on: List<String> = emptyList(), val by: String = "") : Msg
 
     @Serializable @SerialName("media.sub") data class MediaSub(val on: Boolean) : Msg
     @Serializable @SerialName("media") data class Media(

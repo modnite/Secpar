@@ -211,6 +211,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     LaunchedEffect(session) {
         session.conn.incoming.collect { m ->
             if (m is Msg.StreamReady) { resize.answered(); toolbar.resizeNotice = false }
+            if (m is Msg.Access) AccessNotice.of(m)?.let { toolbar.notice = it }
             if (m is Msg.StreamCand) pipe?.addCandidate(m.c)
             if (m is Msg.StreamDisplays) {
                 if (m.current != toolbar.display) zoom.reset()
