@@ -1,0 +1,364 @@
+{
+ "images": [
+  {
+   "file": "desktop/owned-preview-sample-1280x720.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "Computers (home): your computers and friends' computers, big preview, Connect",
+   "window": "1280x720",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/owned-preview-sample-640x400.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "Computers (home): your computers and friends' computers, big preview, Connect",
+   "window": "640x400",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/friends-mock-sample-1280x720.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "Friends: add a friend, requests, friends list",
+   "window": "1280x720",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/friends-mock-sample-640x400.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "Friends: add a friend, requests, friends list",
+   "window": "640x400",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/files-sample-1280x720.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "Files: browse a remote computer's files, transfers",
+   "window": "1280x720",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/files-sample-640x400.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "Files: browse a remote computer's files, transfers",
+   "window": "640x400",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/settings-sample-1280x720.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "Settings > Client: stream picture, sound, input options",
+   "window": "1280x720",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/settings-sample-640x400.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "Settings > Client: stream picture, sound, input options",
+   "window": "640x400",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/settings-host-sample-1280x720.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "Settings > Host: this PC as a host, connected viewers, access",
+   "window": "1280x720",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/settings-host-sample-640x400.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "Settings > Host: this PC as a host, connected viewers, access",
+   "window": "640x400",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/settings-general-sample-1280x720.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "Settings > General: account, security, linked devices, updates",
+   "window": "1280x720",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/settings-general-sample-640x400.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "Settings > General: account, security, linked devices, updates",
+   "window": "640x400",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/signin-1280x720.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "Signed out: sign in",
+   "window": "1280x720",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/signin-640x400.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "Signed out: sign in",
+   "window": "640x400",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/stream-stats-1280x720.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "In a stream: floating bar at top over the remote desktop",
+   "window": "1280x720",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/stream-stats-640x400.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "In a stream: floating bar at top over the remote desktop",
+   "window": "640x400",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/stream-stats-menu-sample-1280x720.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "In a stream: bar with the stats panel open",
+   "window": "1280x720",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "desktop/stream-stats-menu-sample-640x400.png",
+   "platform": "desktop (Windows/Linux/macOS share this UI)",
+   "state": "In a stream: bar with the stats panel open",
+   "window": "640x400",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/computers-signedin-phone.png",
+   "platform": "Android",
+   "state": "Computers (home) signed in with computers",
+   "window": "phone portrait 412x915dp",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/computers-signedin-land.png",
+   "platform": "Android",
+   "state": "Computers (home) signed in with computers",
+   "window": "phone landscape",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/computers-signedin-dex.png",
+   "platform": "Android",
+   "state": "Computers (home) signed in with computers",
+   "window": "tablet / desktop mode (DeX)",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/computers-signedin-small.png",
+   "platform": "Android",
+   "state": "Computers (home) signed in with computers",
+   "window": "small phone portrait",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/computers-empty-phone.png",
+   "platform": "Android",
+   "state": "Computers with no computers yet",
+   "window": "phone portrait 412x915dp",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/computers-empty-land.png",
+   "platform": "Android",
+   "state": "Computers with no computers yet",
+   "window": "phone landscape",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/computers-empty-dex.png",
+   "platform": "Android",
+   "state": "Computers with no computers yet",
+   "window": "tablet / desktop mode (DeX)",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/friends-phone.png",
+   "platform": "Android",
+   "state": "Friends with a request",
+   "window": "phone portrait 412x915dp",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/friends-land.png",
+   "platform": "Android",
+   "state": "Friends with a request",
+   "window": "phone landscape",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/friends-dex.png",
+   "platform": "Android",
+   "state": "Friends with a request",
+   "window": "tablet / desktop mode (DeX)",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/friends-small.png",
+   "platform": "Android",
+   "state": "Friends with a request",
+   "window": "small phone portrait",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/friends-many-phone.png",
+   "platform": "Android",
+   "state": "Friends with a long list",
+   "window": "phone portrait 412x915dp",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/friends-many-land.png",
+   "platform": "Android",
+   "state": "Friends with a long list",
+   "window": "phone landscape",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/friends-many-dex.png",
+   "platform": "Android",
+   "state": "Friends with a long list",
+   "window": "tablet / desktop mode (DeX)",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/settings-phone.png",
+   "platform": "Android",
+   "state": "Settings > Client",
+   "window": "phone portrait 412x915dp",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/settings-land.png",
+   "platform": "Android",
+   "state": "Settings > Client",
+   "window": "phone landscape",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/settings-dex.png",
+   "platform": "Android",
+   "state": "Settings > Client",
+   "window": "tablet / desktop mode (DeX)",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/settings-small.png",
+   "platform": "Android",
+   "state": "Settings > Client",
+   "window": "small phone portrait",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/settings-general-phone.png",
+   "platform": "Android",
+   "state": "Settings > General",
+   "window": "phone portrait 412x915dp",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/settings-general-land.png",
+   "platform": "Android",
+   "state": "Settings > General",
+   "window": "phone landscape",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/settings-general-dex.png",
+   "platform": "Android",
+   "state": "Settings > General",
+   "window": "tablet / desktop mode (DeX)",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/stream-bar-phone.png",
+   "platform": "Android",
+   "state": "In a stream: bar open",
+   "window": "phone portrait 412x915dp",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/stream-bar-land.png",
+   "platform": "Android",
+   "state": "In a stream: bar open",
+   "window": "phone landscape",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/stream-bar-dex.png",
+   "platform": "Android",
+   "state": "In a stream: bar open",
+   "window": "tablet / desktop mode (DeX)",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/computers-error-phone.png",
+   "platform": "Android",
+   "state": "Computers when the server cannot be reached",
+   "window": "phone portrait 412x915dp",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/computers-error-land.png",
+   "platform": "Android",
+   "state": "Computers when the server cannot be reached",
+   "window": "phone landscape",
+   "theme": "dark",
+   "language": "en"
+  },
+  {
+   "file": "android/computers-error-dex.png",
+   "platform": "Android",
+   "state": "Computers when the server cannot be reached",
+   "window": "tablet / desktop mode (DeX)",
+   "theme": "dark",
+   "language": "en"
+  }
+ ]
+}
