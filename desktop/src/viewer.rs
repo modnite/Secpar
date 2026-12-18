@@ -3,7 +3,7 @@
 //! line. This window streams one display, takes mouse and keyboard, and closes when the stream
 //! ends. Sound, controllers and the clipboard stay with the main window.
 
-use crate::{gpu, input, picture, video};
+use crate::{gpu, input, picture, present, video};
 use eframe::egui::{self, Color32, TextureOptions};
 use secpar_client::{
     control::{Computer, Connected},
@@ -58,6 +58,7 @@ pub fn run() -> eframe::Result {
     };
     #[cfg(windows)]
     gpu::choose_renderer(&mut options);
+    present::low_latency(&mut options);
     eframe::run_native("Secpar display", options, Box::new(|cc| Ok(Box::new(View::new(cc, request)))))
 }
 
@@ -125,6 +126,7 @@ impl eframe::App for View {
         if output.request_key { let _ = self.commands.try_send(Command::Keyframe); }
         if let Some(error) = output.error { self.status = error; }
         if let Some(mut p) = output.image {
+            present::picture_drawn();
             p.packed = self.full_colour && p.size[1] % 2 == 0;
             self.size = p.shown_size();
             let image = match self.gpu.clone().filter(|h| !gpu::failed(h)) {
@@ -167,6 +169,7 @@ impl eframe::App for View {
             }
         });
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        present::pace();
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {

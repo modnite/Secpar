@@ -822,6 +822,10 @@ pub async fn run_with(
                             tokio::task::spawn_blocking(move||if let Some(line)=secpar_network::iface::describe_toward(ip) {crate::connlog::note(&label,"link",line.trim_start_matches("link: "),0);});
                         }
                     }
+                    // How long frames waited for resends: the delay on top of the network a far viewer feels.
+                    if let Some((n,avg,max))=receiver.as_mut().map(|r|r.assembler.take_held()).filter(|h|h.0>0) {
+                        crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"held",&format!("{n} frames waited for resent packets, {} ms avg, {} ms longest",avg.as_millis(),max.as_millis()),start.elapsed().as_millis() as u64);
+                    }
                 }
                 if start.elapsed()>Duration::from_secs(20) && last_packet.elapsed()>Duration::from_secs(15){
                     return Err(if received_authenticated{"Stream packets stopped arriving for 15 seconds"}else{"Host control connected, but no authenticated stream packets arrived"}.into());
