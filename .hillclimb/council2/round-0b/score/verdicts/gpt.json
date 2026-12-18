@@ -1,0 +1,179 @@
+{
+  "verdict": "Secpar has a distinctive, confident look and makes connecting easy, but cramped small-window layouts, conflicting status information and uneven control styling keep it short of a high-end finish.",
+  "scores": {
+    "hierarchy": 8,
+    "fit": 7,
+    "consistency": 7,
+    "clarity": 7,
+    "polish": 8,
+    "overall": 7
+  },
+  "findings": [
+    {
+      "criterion": "clarity",
+      "severity": "high",
+      "evidence": "desktop/settings-general-sample-1280x720.png, account card and Linked devices list",
+      "defect": "The account card says this PC is not linked and offers Link, while Linked devices identifies Desk PC as This device and Active now. The two sections give conflicting answers about the current computer.",
+      "fix": "Show one authoritative linking state for the current computer. If these are different kinds of access, give each a distinct, explicit name."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-640x400.png, file table and bottom destination row",
+      "defect": "The file browser has room for only two complete entries. The third row is cut through its text, and the destination path loses its final folder while three buttons occupy most of the footer.",
+      "fix": "At short heights, collapse Transfers into one expandable summary, move secondary upload actions into a menu and preserve at least four complete file rows."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "desktop/owned-preview-sample-640x400.png, left computer list",
+      "defect": "Even Linux laptop is abbreviated to Linux lapt..., and Jamie's computer loses both its name and part of its access description. The large thumbnail allocation leaves too little room for identifying computers.",
+      "fix": "Use compact thumbnails in the narrow sidebar, reclaim their horizontal padding and allow the access description to wrap to a second line."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/friends-small.png, Milo's request",
+      "defect": "The subtitle wraps into Friend and requ... beside the two response buttons, despite the Requests heading already explaining the row.",
+      "fix": "Remove the redundant request subtitle and vertically centre the username beside the avatar and response buttons."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/settings-land.png, Picture card",
+      "defect": "Resolution and Frame rate each consume separate label and control rows despite ample horizontal room. Most of the right half is empty, and the first viewport ends before the final Picture setting.",
+      "fix": "Use horizontal label-and-control rows in landscape, with a bounded slider aligned to the same control column."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/friends-many-land.png and android/friends-many-dex.png, friend list",
+      "defect": "The landscape phone shows only two complete friends below the heading and add field. Every offline friend consumes the same tall card as the available friend, with a large empty span between name and controls.",
+      "fix": "Use shorter, touch-friendly rows for offline friends and group them under a collapsible Offline heading, especially in short landscape windows."
+    },
+    {
+      "criterion": "fit",
+      "severity": "low",
+      "evidence": "android/computers-signedin-small.png, bottom of the selected computer card",
+      "defect": "The two-line computer heading makes the card extend almost exactly to the navigation divider. Trackpad and Gamepad also nearly touch their chip edges.",
+      "fix": "Reduce the computer heading size at this width, tighten the card's internal vertical gaps and give the longest chip labels more horizontal breathing room."
+    },
+    {
+      "criterion": "fit",
+      "severity": "low",
+      "evidence": "android/computers-empty-land.png, sign-in form",
+      "defect": "The username field, password field and Sign in button stretch across almost the entire landscape window, producing an unnecessarily wide form.",
+      "fix": "Centre the form with a maximum width close to the DeX sign-in form while retaining the available vertical clearance."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-1280x720.png and desktop/files-sample-640x400.png, Transfers section",
+      "defect": "The small window reports a failed transfer, but the larger view gives prominence to an active download and a waiting item while relegating the remaining transfers to and 2 more. The failure is invisible in the more spacious layout.",
+      "fix": "Keep a visible failed count in the Transfers heading at every size and surface failed items ahead of waiting items with a Retry action."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "medium",
+      "evidence": "android/computers-error-phone.png, android/computers-error-land.png and android/computers-error-dex.png, error banner above the selected computer",
+      "defect": "The server error and subdued Retry button compete with a much larger bright Connect button, green availability dot and healthy-looking latency display. It is unclear which action is appropriate while the service is unreachable.",
+      "fix": "Distinguish independently reachable computers from unverified ones. For unverified computers, mute stale connection information and make Retry the primary action until availability is established."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "low",
+      "evidence": "desktop/settings-host-sample-1280x720.png and desktop/settings-host-sample-640x400.png, Studio PC panel",
+      "defect": "The oversized computer name inside a bright full-width mint outline attracts more attention than the connected viewer, access management and host settings.",
+      "fix": "Place the host name in a compact heading or neutral editable row and reserve the bright outline for actual focus."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "desktop/settings-general-sample-1280x720.png compared with android/settings-general-phone.png and android/settings-general-dex.png, account preferences",
+      "defect": "Show me in search uses a right-aligned switch on desktop and a left-aligned square checkbox on Android. Android also mixes these checkboxes with switches elsewhere on the same General page.",
+      "fix": "Use the same right-aligned switch for Show me in search and Notify me of requests as for the other immediate on/off preferences."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "desktop/settings-sample-1280x720.png compared with android/settings-dex.png, Picture and Microphone and camera cards",
+      "defect": "At the same window size, desktop aligns setting values in a right-hand column while DeX stacks several controls beneath their labels and stretches the microphone selector across the card. Equivalent settings have substantially different scanning patterns.",
+      "fix": "Share the desktop horizontal settings layout at wide Android widths and retain stacked controls where the available width requires them."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "low",
+      "evidence": "desktop/friends-mock-sample-1280x720.png compared with android/friends-dex.png, Friends content area",
+      "defect": "The desktop Friends page stretches nearly edge to edge, while the same-size DeX page uses a centred column approximately half as wide. The distance between a requester and the response controls changes dramatically.",
+      "fix": "Use a common maximum content width for Friends on wide windows, keeping names and their actions within a comfortable scanning distance."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-640x400.png, Transfers heading and summary immediately below",
+      "defect": "The same active transfer count appears as 2 going and 2 running, using different terms for the same state.",
+      "fix": "Use a single summary such as 2 running · 1 failed beside Transfers."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "android/computers-signedin-phone.png and android/computers-signedin-dex.png, secondary computers, and desktop/owned-preview-sample-1280x720.png, Workshop row",
+      "defect": "Offline computers have both a grey status dot and an Offline label, and Old host has both a yellow dot and Host update required. These duplicate the same status.",
+      "fix": "Keep the explicit status text for unavailable computers and remove its accompanying dot. Reserve a dot for rows without a written status."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "android/friends-phone.png, Riley row and text below Blocked people",
+      "defect": "Riley already has Request sent beside the name, yet Friend request sent appears again beneath the unrelated Blocked people card.",
+      "fix": "Keep the confirmation on the affected friend's row and remove the detached confirmation line."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "android/settings-phone.png and android/settings-dex.png, Microphone and camera card",
+      "defect": "The complete card contains only a microphone selector, although the heading promises camera settings too.",
+      "fix": "Name the card Microphone when no camera setting is displayed."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "desktop/settings-general-sample-1280x720.png, bottom of Security card",
+      "defect": "Sign out of every device and Sign out everywhere repeat the same action across one row.",
+      "fix": "Use one clearly labelled Sign out everywhere button, aligned with the other account actions."
+    },
+    {
+      "criterion": "polish",
+      "severity": "medium",
+      "evidence": "desktop/stream-stats-menu-sample-1280x720.png and desktop/stream-stats-menu-sample-640x400.png, open statistics panel",
+      "defect": "The statistics are a dense stack of small text with little separation between metrics. The decoder line wraps software onto its own line, and the footer is particularly small.",
+      "fix": "Use aligned metric labels and values, separate codec and decoder information into their own rows, and increase the footer text size and vertical spacing."
+    },
+    {
+      "criterion": "polish",
+      "severity": "low",
+      "evidence": "desktop/settings-host-sample-1280x720.png and desktop/settings-host-sample-640x400.png, Devices with access",
+      "defect": "The two outlined Remove buttons are almost tangent vertically, making the repeated controls look crowded.",
+      "fix": "Increase the device row height enough to leave a clear gap between adjacent button outlines."
+    },
+    {
+      "criterion": "polish",
+      "severity": "low",
+      "evidence": "android/settings-phone.png and android/settings-land.png, Bitrate slider",
+      "defect": "The unfilled slider track is only faintly distinguishable from the card surface, leaving the bright thumb visually isolated.",
+      "fix": "Raise the track contrast toward the desktop slider's slate colour while preserving the mint thumb."
+    },
+    {
+      "criterion": "polish",
+      "severity": "low",
+      "evidence": "android/computers-signedin-phone.png and android/computers-signedin-land.png, overflow dots beside Studio computer",
+      "defect": "The overflow dots sit near the top of the large heading while the availability dot is vertically centred, creating an uneven line of controls around the name.",
+      "fix": "Optically centre the overflow icon against the first line of the computer name and retain a generous touch area."
+    }
+  ],
+  "strengths": [
+    "The landscape phone layout gives the selected computer a substantial, approximately 16:9 preview beside the controls, even with the error banner visible. Keep this side-by-side arrangement.",
+    "The mint Connect button, prominent computer name and distinctive latency bars give the main task an immediate visual focus across platforms.",
+    "The geometric typography, restrained dark surfaces, branded header and pill-shaped controls establish a recognisable product identity that carries through to the slim in-stream bar."
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "mode": "score",
+  "round": "0",
+  "criteria": [
+    "clarity",
+    "consistency",
+    "fit",
+    "hierarchy",
+    "polish"
+  ],
+  "judges": {
+    "gpt": {
+      "scores": {
+        "hierarchy": 8,
+        "fit": 7,
+        "consistency": 7,
+        "clarity": 6,
+        "polish": 8,
+        "overall": 7
+      },
+      "verdict": "Secpar has a distinctive, polished identity and an excellent landscape preview, but cramped small-window layouts, inconsistent settings and a few confusing states keep it from feeling finished.",
+      "findings": 21,
+      "high": 2
+    },
+    "gemini": {
+      "scores": {
+        "hierarchy": 6,
+        "fit": 5,
+        "consistency": 5,
+        "clarity": 5,
+        "polish": 6,
+        "overall": 5
+      },
+      "verdict": "Secpar establishes a bold, legible Signal visual identity on full-size desktop and Android Computers views, but cross-platform Settings mismatches, compact-window clipping and collapsed labels, and inconsistent status cues create noticeable friction across normal flows.",
+      "findings": 38,
+      "high": 9
+    }
+  },
+  "noVerdict": {},
+  "complete": true
+}

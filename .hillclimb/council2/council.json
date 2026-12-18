@@ -1,0 +1,26 @@
+{
+  "roster": {
+    "gpt": {
+      "implementer": "codex",
+      "model": "gpt-6.3-astra",
+      "readOnly": true,
+      "source": "global"
+    },
+    "gemini": {
+      "implementer": "agy",
+      "model": "gemini-4-hydrogen-xhigh",
+      "readOnly": true,
+      "source": "global"
+    }
+  },
+  "criteria": [
+    "clarity",
+    "consistency",
+    "fit",
+    "hierarchy",
+    "polish"
+  ],
+  "briefs": {
+    "score": "b133f1cdd9c925e93ca4a8816b2e6fb296e980ff781c2233a672809ed7b04eb6"
+  }
+}

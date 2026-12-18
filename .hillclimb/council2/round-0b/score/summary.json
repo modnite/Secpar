@@ -1,0 +1,41 @@
+{
+  "mode": "score",
+  "round": "0b",
+  "criteria": [
+    "clarity",
+    "consistency",
+    "fit",
+    "hierarchy",
+    "polish"
+  ],
+  "judges": {
+    "gpt": {
+      "scores": {
+        "hierarchy": 8,
+        "fit": 7,
+        "consistency": 7,
+        "clarity": 7,
+        "polish": 8,
+        "overall": 7
+      },
+      "verdict": "Secpar has a distinctive, confident look and makes connecting easy, but cramped small-window layouts, conflicting status information and uneven control styling keep it short of a high-end finish.",
+      "findings": 23,
+      "high": 1
+    },
+    "gemini": {
+      "scores": {
+        "hierarchy": 6,
+        "fit": 5,
+        "consistency": 5,
+        "clarity": 5,
+        "polish": 6,
+        "overall": 5
+      },
+      "verdict": "Secpar establishes a bold, cohesive dark visual identity and strong primary Connect flow on large screens, but loses polish, clarity, and cross-platform consistency across compact viewports, settings controls, friend additions, and file transfers.",
+      "findings": 37,
+      "high": 7
+    }
+  },
+  "noVerdict": {},
+  "complete": true
+}
