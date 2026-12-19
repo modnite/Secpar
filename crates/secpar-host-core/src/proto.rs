@@ -22,6 +22,13 @@ pub enum ClientMsg {
     /// A friend's first message: the signed grant from `POST /v1/requests/:id/claim`.
     #[serde(rename = "guest")]
     Guest { grant: String },
+    /// A device on the same network, with no account, asks to be trusted. The first one in the
+    /// minutes after the host is set up is; after that the host or a trusted device says yes.
+    #[serde(rename = "nearby")]
+    Nearby { device: String },
+    /// A trusted device's answer to `nearby.ask`.
+    #[serde(rename = "nearby.answer")]
+    NearbyAnswer { id: String, allow: bool },
     #[serde(rename = "ping")]
     Ping,
     #[serde(rename = "mouse.move")]
@@ -204,6 +211,8 @@ impl ClientMsg {
             ClientMsg::Pair { .. } => "pair",
             ClientMsg::Hello { .. } => "hello",
             ClientMsg::Guest { .. } => "guest",
+            ClientMsg::Nearby { .. } => "nearby",
+            ClientMsg::NearbyAnswer { .. } => "nearby.answer",
             ClientMsg::Ping => "ping",
             ClientMsg::MouseMove { .. } => "mouse.move",
             ClientMsg::MouseButton { .. } => "mouse.button",
@@ -267,6 +276,15 @@ pub enum ServerMsg {
     },
     #[serde(rename = "pong")]
     Pong,
+    /// To a `nearby` device: the host is asking whether to let it in.
+    #[serde(rename = "nearby.waiting")]
+    NearbyWaiting,
+    /// To trusted devices: a device nearby asks to be let in. Answer with `nearby.answer`.
+    #[serde(rename = "nearby.ask")]
+    NearbyAsk { id: String, device: String },
+    /// The ask was answered (here or elsewhere) or ran out: take the prompt away.
+    #[serde(rename = "nearby.done")]
+    NearbyDone { id: String },
     /// A friend's keyboard, mouse or microphone changed while connected (the owner changed it in
     /// Friends): what was turned off and on ("keyboard", "mouse", "mic", "cam"). `by` is the owner's
     /// username, empty when unknown. Old clients ignore it.

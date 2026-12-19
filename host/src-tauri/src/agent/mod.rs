@@ -40,6 +40,12 @@ impl secpar_host_core::PairingStore for crate::store::Store {
     fn adopt_name(&mut self, device: &str, name: &str) {
         self.adopt_name(device, name)
     }
+    fn nearby_open(&self) -> bool {
+        self.nearby_open()
+    }
+    fn close_nearby(&mut self) {
+        self.close_nearby()
+    }
 }
 pub struct Agent;
 impl Agent {

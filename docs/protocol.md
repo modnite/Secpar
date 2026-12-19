@@ -40,6 +40,16 @@ The first frame from the client must be either `pair` or `hello`. Anything else 
 - Errors: `bad_otp` (wrong or expired).
 - After `paired`, the session is authenticated, exactly as if `hello` had succeeded.
 
+### Nearby (same network, no account)
+```json
+→ {"t":"nearby","device":"Pixel 8"}
+← {"t":"paired","token":"<device token>","pc":{...PcInfo}}
+```
+- Only from a private, link-local or loopback address. The client pins the certificate from the TXT `fp` (LAN discovery) before it sends this.
+- For about 10 minutes after a host is set up, the first device is trusted at once. After that the host answers `{"t":"nearby.waiting"}` and asks its owner (a system popup and a banner) and every trusted device that is connected: `{"t":"nearby.ask","id":"<request>","device":"Pixel 8"}`. Any of them answers `{"t":"nearby.answer","id":"<request>","allow":true}`; everyone asked then gets `{"t":"nearby.done","id":"<request>"}`. With no answer in two minutes the request is denied.
+- Errors: `not_nearby` (not from the same network), `denied`.
+- The device is then listed with the host's other devices, with Remove, and stays when the host signs in to an account later.
+
 ### Hello (every later connection)
 ```json
 → {"t":"hello","v":1,"token":"<device token>","device":"Pixel 8"}
@@ -202,11 +212,11 @@ Session setup for the real-time media channel: `stream.start`, `stream.ready`, `
 `x` and `y` are 0..1 fractions of the streamed display.
 
 ## LAN discovery
-The host advertises mDNS `_pcremote._udp.local`, port 47999, with TXT `id=<PcInfo.id>`, `v=2` and `name=<pc name>`.
+The host advertises mDNS `_pcremote._udp.local`, port 47999, with TXT `id=<PcInfo.id>`, `v=2`, `name=<pc name>` and `fp=<hex SHA-256 of the host certificate>`. A client pins `fp` for Nearby; older hosts leave it out and can't be reached that way.
 
 ## Errors
 ```json
 {"t":"error","code":"<code>","msg":"<human readable>","of":"<request t, optional>"}
 ```
-Codes: `unauthorized`, `revoked`, `bad_otp`, `bad_request`, `unsupported`, `internal`.
+Codes: `unauthorized`, `revoked`, `bad_otp`, `not_nearby`, `denied`, `bad_request`, `unsupported`, `internal`.
 

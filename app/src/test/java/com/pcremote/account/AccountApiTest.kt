@@ -298,6 +298,16 @@ class AccountApiTest {
         assertTrue(f.requests.isEmpty())
     }
 
+    @Test fun `someone on another server goes into the path with the at sign encoded`() = runBlocking {
+        val f = Fake()
+        rejects(AccountError.BAD_NAME) { AccountApi(token, f).friendAction(FriendAction.INVITE, "river%40../me") }
+        rejects(AccountError.BAD_NAME) { AccountApi(token, f).friendAction(FriendAction.INVITE, "river@example.net") }
+        assertTrue(f.requests.isEmpty())
+        f.reply("{}")
+        AccountApi(token, f).friendAction(FriendAction.INVITE, "river%40example.net")
+        assertEquals("PUT /v1/friends/by-username/river%40example.net", f.requests.single().let { it.method + " " + it.url.removePrefix("https://accounts.secpar.win") })
+    }
+
     @Test fun `friend error codes map to the desktop messages`() = runBlocking {
         for ((code, kind, text) in listOf(
             Triple("account_unavailable", AccountError.FRIEND_UNAVAILABLE, "No one with that username can be added."),

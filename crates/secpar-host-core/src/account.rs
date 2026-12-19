@@ -51,6 +51,9 @@ pub struct Registration {
     pub owner: String,
     pub certificate_fp: String,
     pub credential: String,
+    /// The account server this host is linked to, when it isn't Secpar's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 #[derive(Default, Clone, Serialize)]
 pub struct State {
@@ -94,13 +97,13 @@ impl Presence {
     pub fn new(friends_on: bool, pc: &str, relay: Option<&str>) -> Self {
         // Hosts reach the relay over a WebSocket (`wss://`); the service and the devices that
         // connect take its https origin and make their own WebSocket address from it.
-        let relay = relay.map(|r| match r.strip_prefix("wss://") {
-            Some(rest) => format!("https://{rest}"),
-            None => r.to_string(),
+        let relay = relay.map(|r| match r.split_once("://") {
+            Some(("wss", rest)) => format!("https://{rest}"),
+            Some(("ws", rest)) => format!("http://{rest}"),
+            _ => r.to_string(),
         });
-        let origin = relay.as_deref().map(|r| r.trim_end_matches('/')).filter(|r| {
-            r.strip_prefix("https://").is_some_and(|host| !host.is_empty() && !host.contains(['/', '?', '#', '@', ' ']))
-        });
+        // Plain http only for a self-hosted server on the local network.
+        let origin = relay.as_deref().map(|r| r.trim_end_matches('/')).filter(|r| crate::account_link::valid_origin(r));
         match origin {
             Some(origin) if friends_on && valid_id(pc) => Self { sharing: true, pc: pc.into(), relay: origin.into(), viewers: vec![] },
             _ => Self::default(),
@@ -145,8 +148,9 @@ impl Account {
             None => None,
         };
         let state = view(registration.as_ref(), false, "");
+        // Plain http is allowed only for a self-hosted server on the local network
+        // (`account_link::valid_origin`), checked before any request.
         let client = Client::builder()
-            .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(12))
             .connect_timeout(Duration::from_secs(5))
@@ -231,6 +235,20 @@ impl Account {
         inner.state = State::default();
         Ok(inner.state.clone())
     }
+    /// Where this registration's account server is.
+    fn base<'a>(&'a self, registration: &'a Registration) -> &'a str {
+        registration.origin.as_deref().unwrap_or(&self.origin)
+    }
+    /// Who signs friends' grants for this host: the self-hosted server it is linked to, or Secpar.
+    pub async fn issuer(&self) -> String {
+        let inner = self.inner.lock().await;
+        inner.registration.as_ref().and_then(|r| r.origin.clone()).unwrap_or_else(|| crate::account_link::ORIGIN.into())
+    }
+    /// The account server this host is linked to (Secpar's own when it isn't linked).
+    pub async fn origin(&self) -> String {
+        let inner = self.inner.lock().await;
+        inner.registration.as_ref().map_or(self.origin.clone(), |r| self.base(r).to_string())
+    }
     async fn request(&self, registration: &Registration, method: Method, path: &str) -> Result<serde_json::Value, (StatusCode, String)> {
         self.request_json(registration, method, path, None).await
     }
@@ -241,9 +259,37 @@ impl Account {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, (StatusCode, String)> {
-        let request = self
-            .client
-            .request(method, format!("{}{path}", self.origin))
+        self.send(&self.client, registration, method, path, body).await
+    }
+    /// A call for this computer's community relay. It goes over IPv4, because the service takes the
+    /// relay's address from where the call comes from and relays are IPv4 only.
+    pub async fn relay_call(&self, method: Method, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value, (StatusCode, String)> {
+        static V4: std::sync::OnceLock<Option<Client>> = std::sync::OnceLock::new();
+        let client = V4
+            .get_or_init(|| {
+                Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(12))
+                    .connect_timeout(Duration::from_secs(5))
+                    .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+                    .build()
+                    .ok()
+            })
+            .clone()
+            .ok_or((StatusCode::SERVICE_UNAVAILABLE, "Could not start host networking".to_string()))?;
+        let registration = self.inner.lock().await.registration.clone().ok_or((StatusCode::UNAUTHORIZED, "Not linked".to_string()))?;
+        self.send(&client, &registration, method, path, body).await
+    }
+    async fn send(
+        &self,
+        client: &Client,
+        registration: &Registration,
+        method: Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, (StatusCode, String)> {
+        let request = client
+            .request(method, format!("{}{path}", self.base(registration)))
             .bearer_auth(&registration.credential);
         let request = if let Some(body) = body { request.json(&body) } else { request };
         // A waiting request is held by the service for up to 25 seconds.
@@ -332,6 +378,7 @@ impl Account {
             owner: "fixture".into(),
             certificate_fp: "ab".repeat(32),
             credential: format!("h1_{}", "a".repeat(64)),
+            origin: None,
         };
         Arc::new(Self {
             inner: Mutex::new(Inner { state: view(Some(&registration), true, ""), registration: Some(registration), presence: Presence::default() }),
@@ -348,7 +395,8 @@ impl Account {
     pub async fn signing_keys(&self) -> Result<Vec<crate::guest_grant::PublicKey>, String> {
         #[derive(Deserialize)]
         struct Keys { keys: Vec<crate::guest_grant::PublicKey> }
-        let mut response = self.client.get(format!("{}/.well-known/jwks.json", self.origin)).send().await
+        let origin = self.origin().await;
+        let mut response = self.client.get(format!("{origin}/.well-known/jwks.json")).send().await
             .map_err(|_| "Could not reach Secpar accounts")?;
         if !response.status().is_success() { return Err("Could not read signing keys".into()); }
         let mut bytes = Vec::new();
@@ -460,13 +508,27 @@ impl Account {
     pub async fn run(self: Arc<Self>) {
         let mut timer = tokio::time::interval(Duration::from_secs(30));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut beats = 0u32;
         loop {
             tokio::select! {
                 _ = timer.tick() => {}
                 _ = self.changed.notified() => {}
             }
             self.heartbeat().await;
+            // Community relays near this computer, every five minutes.
+            if beats % 10 == 0 {
+                self.refresh_relays().await;
+            }
+            beats = beats.wrapping_add(1);
         }
+    }
+    async fn refresh_relays(&self) {
+        let registration = self.inner.lock().await.registration.clone();
+        let relays = match registration {
+            Some(r) => self.request(&r, Method::GET, "/v1/host/relays").await.map(|v| crate::relay::parse_community(&v)).unwrap_or_default(),
+            None => vec![],
+        };
+        crate::relay::set_community(relays);
     }
 }
 /// The notice a host shows when a device pairs with it: the owner hears about every new device,
@@ -508,6 +570,7 @@ fn validate(value: &Registration, fingerprint: &str) -> Result<(), String> {
         || !value.credential[3..]
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || value.origin.as_deref().is_some_and(|o| !crate::account_link::valid_origin(o))
     {
         return Err("Invalid credential for this host".into());
     }
@@ -526,7 +589,7 @@ mod tests {
         fn remove(&self) -> Result<(), String> { *self.0.lock().unwrap() = None; Ok(()) }
     }
     fn registration() -> Registration {
-        Registration { computer: "00000000-0000-4000-8000-000000000001".into(), owner: "fixture".into(), certificate_fp: "ab".repeat(32), credential: format!("h1_{}", "a".repeat(64)) }
+        Registration { computer: "00000000-0000-4000-8000-000000000001".into(), owner: "fixture".into(), certificate_fp: "ab".repeat(32), credential: format!("h1_{}", "a".repeat(64)), origin: None }
     }
     fn account(server: &MockServer, storage: Arc<Memory>) -> Account {
         // Each fixture must initialize TLS without depending on another test.

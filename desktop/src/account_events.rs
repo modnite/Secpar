@@ -6,7 +6,15 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 
-const URL: &str = "wss://accounts.secpar.win/v1/events";
+/// `wss://<account server>/v1/events` (`ws://` for a self-hosted server on the local network).
+fn url() -> String {
+    let origin = crate::account::origin();
+    match origin.split_once("://") {
+        Some(("http", rest)) => format!("ws://{rest}/v1/events"),
+        Some((_, rest)) => format!("wss://{rest}/v1/events"),
+        None => origin,
+    }
+}
 
 /// True while the channel is connected: the account loop then polls only every ten minutes.
 pub static LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -28,7 +36,7 @@ pub async fn run(token: String, changed: mpsc::Sender<crate::account::Command>) 
 }
 
 async fn session(token: &str, changed: &mpsc::Sender<crate::account::Command>) -> Result<(), ()> {
-    let mut request = URL.into_client_request().map_err(|_| ())?;
+    let mut request = url().into_client_request().map_err(|_| ())?;
     request.headers_mut().insert("authorization", HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| ())?);
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(request))
         .await.map_err(|_| ())?.map_err(|_| ())?;

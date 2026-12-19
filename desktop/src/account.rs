@@ -12,7 +12,16 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-const ORIGIN: &str = "https://accounts.secpar.win";
+const ORIGIN: &str = secpar_network::server::DEFAULT_ORIGIN;
+/// The account server this app uses: a self-hosted one from Settings, or Secpar's.
+pub(crate) fn origin() -> String {
+    secpar_network::server::normalize(&crate::client_settings::Settings::load().server).ok().flatten().unwrap_or_else(|| ORIGIN.into())
+}
+/// The account service's client. Plain http is allowed only for a self-hosted server on the local
+/// network, which `secpar_network::server::normalize` checked when it was saved.
+pub(crate) fn http(base: &str) -> reqwest::ClientBuilder {
+    Client::builder().https_only(base.starts_with("https://")).redirect(reqwest::redirect::Policy::none())
+}
 const CREDENTIAL: &str = "account-session";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -215,8 +224,13 @@ pub fn guest_permissions(flags: [bool; 5]) -> Vec<String> {
     }
     list
 }
+/// A username, or `name@server` for someone on another Secpar server.
 fn valid_handle(handle: &str) -> bool {
-    (1..=30).contains(&handle.len()) && handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    let (user, server) = match handle.split_once('@') {
+        Some((user, server)) => (user, Some(server)),
+        None => (handle, None),
+    };
+    (1..=30).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && server.is_none_or(|s| server_name(&s.to_ascii_lowercase()))
 }
 /// The permission list from a request row. The service stores lists as JSON text.
 fn permission_list(value: &Value) -> Option<Vec<String>> {
@@ -811,6 +825,8 @@ impl Panel {
             self.note = "Still working…".into();
         }
     }
+    /// "Computers nearby" was pressed on the sign-in screen.
+    pub fn take_nearby(&mut self) -> bool { std::mem::take(&mut self.form.nearby) }
     /// The sign in, sign up and recovery form.
     pub fn sign_in_ui(&mut self, ui: &mut eframe::egui::Ui) {
         // One narrow column in the middle of the page, like the other apps' sign in.
@@ -1749,9 +1765,16 @@ impl Api {
                 Ok(v) => {
                     let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
                     let turn = (|| Some(secpar_client::session::GuestTurn { server: text("server")?, user: text("username")?, pass: text("credential")? }))();
-                    if turn.is_some() {
+                    if let Some(turn) = turn {
                         connlog::note("account", "guest_turn", &format!("relay credentials on try {attempt}"), ms(started));
-                        return turn;
+                        let community = community_relays(&v);
+                        if community.is_empty() {
+                            return Some(turn);
+                        }
+                        let count = community.len();
+                        let chosen = tokio::task::spawn_blocking(move || nearest_relay(turn, community)).await.ok()?;
+                        connlog::note("account", "guest_turn", &format!("relay {} of {} community relays and Secpar's", if chosen.1 { "a community" } else { "Secpar's" }, count), ms(started));
+                        return Some(chosen.0);
                     }
                     connlog::note("account", "guest_turn", &format!("try {attempt}: answer not understood"), ms(started));
                 }
@@ -1829,19 +1852,56 @@ fn path_id(value: &str) -> Result<&str, String> {
     }
     Ok(value)
 }
-pub const USERNAME_ERROR: &str = "Enter a username of 3 to 30 letters, numbers or underscores.";
+pub const USERNAME_ERROR: &str = "Enter a username, or username@server for someone on another server.";
 /// The line that tells people which name to give their friends.
 pub fn you_are(handle: &str) -> String { format!("You are @{handle}") }
+/// Community relays the account server listed beside Secpar's: `ip:port` only, at most eight.
+fn community_relays(v: &serde_json::Value) -> Vec<secpar_client::session::GuestTurn> {
+    let Some(list) = v["relays"].as_array() else { return vec![] };
+    list.iter()
+        .take(8)
+        .filter_map(|r| {
+            let text = |k: &str| r[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
+            let server = text("server").filter(|s| s.parse::<std::net::SocketAddrV4>().is_ok())?;
+            Some(secpar_client::session::GuestTurn { server, user: text("username")?, pass: text("credential")? })
+        })
+        .collect()
+}
+/// Secpar's relay or a community one, by ping; true when it is a community relay. Blocking.
+fn nearest_relay(secpar: secpar_client::session::GuestTurn, community: Vec<secpar_client::session::GuestTurn>) -> (secpar_client::session::GuestTurn, bool) {
+    use std::net::ToSocketAddrs;
+    let Some(addr) = secpar.server.to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4())) else { return (secpar, false) };
+    let mut all = vec![(addr, false)];
+    all.extend(community.iter().filter_map(|t| t.server.parse().ok().map(|a| (a, true))));
+    match secpar_network::relay_pick::pick(&all, std::time::Duration::from_millis(600)) {
+        Some(i) if i > 0 => (community.into_iter().nth(i - 1).unwrap_or(secpar.clone()), true),
+        _ => (secpar, false),
+    }
+}
 /// A username as the server expects it: trimmed, one leading @ removed, lower case. Only letters,
 /// digits and underscore survive, so the result is safe to place in a URL path.
+/// Someone on another Secpar server is `name@server`; the `@` goes into the path as `%40`.
 fn clean_username(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     let name = name.strip_prefix('@').unwrap_or(name).to_ascii_lowercase();
-    if (3..=30).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
-        Ok(name)
+    let (user, server) = match name.split_once('@') {
+        Some((user, server)) => (user, Some(server)),
+        None => (name.as_str(), None),
+    };
+    let user_ok = (3..=30).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let server_ok = server.is_none_or(server_name);
+    if user_ok && server_ok {
+        Ok(match server { Some(server) => format!("{user}%40{server}"), None => user.to_string() })
     } else {
         Err(USERNAME_ERROR.into())
     }
+}
+/// A Secpar server as it follows the `@` in a name: `example.net`, `nas.local:8787`.
+fn server_name(server: &str) -> bool {
+    (3..=253).contains(&server.len())
+        && server.contains('.') | server.starts_with("localhost")
+        && server.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b':'))
+        && !server.starts_with(['.', '-', ':'])
 }
 /// The verb and path for one friend or block change. Invite takes a username, the rest take account ids.
 fn action_request(action: &Action) -> Result<(Method, String), String> {
@@ -2162,9 +2222,10 @@ pub fn answer_link(uri: &str) -> Result<String, String> {
     let token = vault::load(CREDENTIAL)?.ok_or("Sign in to Secpar first")?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Could not start networking")?;
     runtime.block_on(async {
-        let client = Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).build()
+        let base = origin();
+        let client = http(&base).timeout(Duration::from_secs(15)).build()
             .map_err(|_| "Could not start secure account networking".to_string())?;
-        let api = Api { client, token: Some(token), base: ORIGIN.into() };
+        let api = Api { client, token: Some(token), base };
         api.answer(answer, &id).await.map_err(|(_, note)| note)?;
         crate::alerts::signal_answered();
         Ok(match answer { Answer::AllowConnection => "Allowed", Answer::DenyConnection => "Denied", Answer::AcceptFriend => "Friend added", Answer::DeclineFriend => "Declined" }.into())
@@ -2189,11 +2250,12 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
             let _ = vault::forget("paired-computer");
             let token=match vault::load(CREDENTIAL) { Ok(t)=>t,Err(note)=>{let _=events.send(Event::Message(note)).await;None} };
             if token.is_none() { let _=events.send(Event::NothingToRestore).await; ctx.request_repaint(); }
-            let client=match Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).connect_timeout(Duration::from_secs(8)).build() { Ok(c)=>c,Err(_)=>{let _=events.send(Event::SignedOut("Could not start secure account networking".into())).await;ctx.request_repaint();return} };
+            let base=origin();
+            let client=match http(&base).timeout(Duration::from_secs(15)).connect_timeout(Duration::from_secs(8)).build() { Ok(c)=>c,Err(_)=>{let _=events.send(Event::SignedOut("Could not start secure account networking".into())).await;ctx.request_repaint();return} };
             // The local service may be slow to answer. Nothing else waits for it.
             { let host_events=events.clone(); let host_ctx=ctx.clone(); tokio::spawn(async move { let _=host_events.send(Event::Host(local_host::state().await)).await; host_ctx.request_repaint(); }); }
             ctx.request_repaint();
-            let mut api=Api{client,token,base:ORIGIN.into()};
+            let mut api=Api{client,token,base};
             let mut pending_pair: Option<PendingPair> = None;
             let mut pending_guest: Option<PendingGuest> = None;
             let mut friend_tasks = crate::friend_previews::Tasks::default();
@@ -2368,6 +2430,30 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                                 Ok(value)=>{suppressed_owner=signed_owner.clone();if let Some(owner)=&suppressed_owner {let _=vault::save("host-auto-link-disabled",owner);}let state=serde_json::from_value(value).map_err(|_|"Invalid host response".to_string());let _=events.send(Event::Host(state)).await;let _=events.send(Event::Message("Host unlinked".into())).await;Ok(String::new())},
                                 Err(e)=>Err((StatusCode::BAD_GATEWAY,e))
                             }
+                        },
+                        Command::Auth(crate::signin::Request::Server(origin))=>{
+                            // A server is saved only once it answers like a Secpar account server.
+                            let base=origin.clone().unwrap_or_else(||ORIGIN.into());
+                            let answer=match http(&base).timeout(Duration::from_secs(8)).build() {
+                                Ok(client)=>match client.get(format!("{base}/health")).send().await {
+                                    Ok(r) if r.status().is_success()=>r.json::<Value>().await.ok().filter(|v|v["service"]=="secpar-accounts").map(|_|client),
+                                    _=>None,
+                                },
+                                Err(_)=>None,
+                            };
+                            match answer {
+                                Some(_) => {
+                                    let mut settings=crate::client_settings::Settings::load();
+                                    settings.server=origin.clone().unwrap_or_default();
+                                    settings.save();
+                                    match http(&base).timeout(Duration::from_secs(15)).connect_timeout(Duration::from_secs(8)).build() {
+                                        Ok(client)=>{api.client=client;api.base=base;let _=events.send(Event::Auth{route:"server",result:Ok(())}).await;}
+                                        Err(_)=>{let _=events.send(Event::Auth{route:"server",result:Err("Could not start secure account networking".into())}).await;}
+                                    }
+                                }
+                                None=>{let _=events.send(Event::Auth{route:"server",result:Err("Can't reach that server.".into())}).await;}
+                            }
+                            Ok(String::new())
                         },
                         Command::Auth(request)=>{
                             let route=request.route();
@@ -2687,6 +2773,19 @@ mod tests {
         }
     }
     #[test]
+    fn community_relays_are_plain_addresses_with_credentials() {
+        let v = serde_json::json!({"server": "turn.example.com:3478", "relays": [
+            {"server": "203.0.113.9:3478", "username": "1:secpar", "credential": "c"},
+            {"server": "evil.example.com:3478", "username": "1:secpar", "credential": "c"},
+            {"server": "198.51.100.2:3478", "username": "1:secpar"}
+        ]});
+        let r = community_relays(&v);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].server, "203.0.113.9:3478");
+        assert!(community_relays(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
     fn usernames_are_cleaned_before_they_reach_a_path() {
         assert_eq!(clean_username("  @River_2\n").unwrap(), "river_2");
         assert_eq!(clean_username("RIVER").unwrap(), "river");
@@ -2702,6 +2801,8 @@ mod tests {
         let id = "d0d12c4d-13f1-4fbc-b113-a89d901ac34b";
         let line = |a: Action| action_request(&a).map(|(m, p)| format!("{m} {p}"));
         assert_eq!(line(Action::Invite(" @Bob_Smith ".into())).unwrap(), "PUT /v1/friends/by-username/bob_smith");
+        assert_eq!(line(Action::Invite("Sam@Secpar.Example.net".into())).unwrap(), "PUT /v1/friends/by-username/sam%40secpar.example.net");
+        assert!(line(Action::Invite("sam@evil/path".into())).is_err());
         assert_eq!(line(Action::Accept(id.into())).unwrap(), format!("POST /v1/friends/{id}/accept"));
         assert_eq!(line(Action::Remove(id.into())).unwrap(), format!("DELETE /v1/friends/{id}"));
         assert_eq!(line(Action::Block(id.into())).unwrap(), format!("PUT /v1/blocks/{id}"));
@@ -2827,6 +2928,7 @@ mod tests {
         assert!(permission_list(&json!("[\"root\"]")).is_none());
         assert!(permission_list(&Value::Null).is_none());
         assert!(valid_handle("river_2") && !valid_handle("a/b") && !valid_handle("") && !valid_handle(&"x".repeat(31)));
+        assert!(valid_handle("sam@secpar.example.net") && valid_handle("sam@nas.local:8787") && !valid_handle("sam@a/b") && !valid_handle("sam@") && !valid_handle("sam@x"));
     }
     #[test]
     fn the_friend_flow_calls_the_request_routes_in_order() {

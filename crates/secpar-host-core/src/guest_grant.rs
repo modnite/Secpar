@@ -84,6 +84,17 @@ pub fn verify(
     keys: &[PublicKey],
     now: u64,
 ) -> Result<VerifiedGrant, &'static str> {
+    verify_from(token, computer, keys, now, crate::account_link::ORIGIN)
+}
+/// [`verify`] for a host linked to another account server: `issuer` is that server's origin, the
+/// same one `keys` came from.
+pub fn verify_from(
+    token: &str,
+    computer: &str,
+    keys: &[PublicKey],
+    now: u64,
+    issuer: &str,
+) -> Result<VerifiedGrant, &'static str> {
     let invalid = "Invalid guest grant";
     if token.len() > 4096 || !id(computer) || keys.is_empty() || keys.len() > 5 {
         return Err(invalid);
@@ -124,7 +135,7 @@ pub fn verify(
         .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature)
         .map_err(|_| invalid)?;
     let claims: Claims = serde_json::from_slice(&decode(parts[1])?).map_err(|_| invalid)?;
-    if claims.iss != crate::account_link::ORIGIN
+    if claims.iss != issuer
         || claims.aud != computer
         || !id(&claims.sub)
         || !id(&claims.jti)

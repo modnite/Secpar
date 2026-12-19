@@ -665,6 +665,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             com.pcremote.ui.components.PrimaryButton(androidx.compose.ui.res.stringResource(R.string.pcr_unlock_fp), unlock,
                 icon = R.drawable.lucide_fingerprint)
         }
+        if (!inPip) com.pcremote.modes.NearbyAskBanner(session.conn, Modifier.align(Alignment.TopCenter).padding(top = 56.dp, start = 12.dp, end = 12.dp))
         if (!inPip && zoom.isZoomed) ZoomChip(zoom.scale, Modifier.align(Alignment.TopCenter).padding(top = 12.dp), zoom::reset)
         if (!inPip && toolbar.keyboardOpen && streaming != null) {
             Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(c.surface.copy(alpha = 0.9f))) {

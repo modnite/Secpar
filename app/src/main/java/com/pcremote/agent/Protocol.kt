@@ -23,6 +23,15 @@ sealed interface Msg {
     @Serializable @SerialName("ping") data object Ping : Msg
     @Serializable @SerialName("pong") data object Pong : Msg
     @Serializable @SerialName("paired") data class Paired(val token: String, val pc: PcInfo) : Msg
+    /** Asks a computer on the same network to trust this device, with no account (docs/protocol.md, Nearby). */
+    @Serializable @SerialName("nearby") data class Nearby(val device: String) : Msg
+    /** The computer asked its owner; the answer comes within two minutes. */
+    @Serializable @SerialName("nearby.waiting") data object NearbyWaiting : Msg
+    /** To trusted devices: one on the computer's network asks to connect. */
+    @Serializable @SerialName("nearby.ask") data class NearbyAsk(val id: String, val device: String) : Msg
+    /** That request was answered or ran out. */
+    @Serializable @SerialName("nearby.done") data class NearbyDone(val id: String) : Msg
+    @Serializable @SerialName("nearby.answer") data class NearbyAnswer(val id: String, val allow: Boolean) : Msg
     /** First frame of a friend's socket: the one-time grant from the account service. */
     @Serializable @SerialName("guest") data class Guest(val grant: String) : Msg {
         override fun toString() = "Guest(redacted)"

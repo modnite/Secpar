@@ -7,7 +7,12 @@ import android.util.Log
 import java.util.ArrayDeque
 
 /** A PC Remote Host seen on this network: its stable id and current address. */
-data class LanPc(val id: String, val name: String, val host: String, val v: Int)
+data class LanPc(
+    val id: String, val name: String, val host: String, val v: Int,
+    val port: Int = 0,
+    /** Hex SHA-256 of the host certificate (TXT `fp`), so a device nearby can pin it; older hosts don't say. */
+    val fp: String? = null,
+)
 
 /**
  * Browses `_pcremote._udp` with Android's NsdManager while [start]ed. Each host found is resolved
@@ -56,7 +61,7 @@ class Lan(ctx: Context, private val onFound: (LanPc) -> Unit) {
             override fun onServiceResolved(info: NsdServiceInfo) {
                 @Suppress("DEPRECATION")
                 val host = info.host?.hostAddress
-                parse(info.attributes.mapValues { it.value?.let(::String) }, host)?.let { Log.i(TAG, "found ${it.name} at ${it.host}"); onFound(it) }
+                parse(info.attributes.mapValues { it.value?.let(::String) }, host, info.port)?.let { Log.i(TAG, "found ${it.name} at ${it.host}"); onFound(it) }
                 done()
             }
         })
@@ -69,11 +74,14 @@ class Lan(ctx: Context, private val onFound: (LanPc) -> Unit) {
         const val SERVICE = "_pcremote._udp."
 
         /** TXT `id`, `v`, `name` (docs/protocol.md) plus the resolved address; null if not a usable host. */
-        fun parse(txt: Map<String, String?>, host: String?): LanPc? {
-            val id = txt["id"]?.takeIf { it.isNotBlank() } ?: return null
+        fun parse(txt: Map<String, String?>, host: String?, port: Int = 0): LanPc? {
+            val id = txt["id"]?.takeIf { it.isNotBlank() && it.length <= 64 } ?: return null
             if (host.isNullOrBlank() || host.contains('%')) return null // link-local scoped v6 isn't dialable by URL
-            return LanPc(id, txt["name"].orEmpty(), host, txt["v"]?.toIntOrNull() ?: 1)
+            val fp = txt["fp"]?.lowercase()?.takeIf { FP.matches(it) }
+            val name = txt["name"].orEmpty().filter { !it.isISOControl() }.take(64)
+            return LanPc(id, name, host, txt["v"]?.toIntOrNull() ?: 1, port.takeIf { it in 1..65535 } ?: 0, fp)
         }
+        private val FP = Regex("[0-9a-f]{64}")
 
         /** Stored addresses with the freshly discovered one first; null if nothing changes. */
         fun prefer(found: String, hosts: List<String>): List<String>? =

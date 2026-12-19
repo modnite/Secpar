@@ -1,0 +1,37 @@
+# A self-hosted Secpar server. Copy .env.example to .env, fill it in, then: docker compose up -d
+# Run it from the repository's cloud/selfhost folder. docs/self-hosting.md explains each part.
+services:
+  secpar:
+    build:
+      context: ..
+      dockerfile: selfhost/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/data
+    # Behind Caddy below. Without a domain, publish it straight instead: ports: ["8787:8787"]
+    expose: ["8787"]
+
+  # HTTPS with a free certificate for SECPAR_DOMAIN. Leave out for a LAN-only server.
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      SECPAR_DOMAIN: ${SECPAR_DOMAIN:-}
+    command: caddy reverse-proxy --from ${SECPAR_DOMAIN:-localhost} --to secpar:8787
+    volumes:
+      - ./caddy:/data
+    depends_on: [secpar]
+
+  # The video relay for connections that can't go direct (Secpar's own TURN relay, crates/secpar-relay).
+  # Optional; set TURN_SECRET and TURN_URLS in .env to use it. Host networking for its UDP ports.
+  relay:
+    build: { context: ../.., dockerfile: crates/secpar-relay/Dockerfile }
+    restart: unless-stopped
+    network_mode: host
+    profiles: [relay]
+    environment:
+      SECPAR_RELAY_SECRET: ${TURN_SECRET:-}
+      # This machine's public IPv4 address; found with STUN when empty.
+      SECPAR_RELAY_IP: ${TURN_IP:-}

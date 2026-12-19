@@ -90,6 +90,8 @@ class HomeActions(
     val send: (PcCardUi, com.pcremote.agent.Msg) -> Unit = { _, _ -> },
     val connection: (PcCardUi) -> AgentConnection? = { null },
     val updates: () -> Unit = {},
+    /** Opens a computer's stream by its route, such as a computer nearby. */
+    val openRoute: (String) -> Unit = {},
 )
 
 private val PageMargin = 20.dp
@@ -295,6 +297,14 @@ private fun ErrorBar(message: String, retry: () -> Unit, dismiss: () -> Unit) {
     }
 }
 
+/** Signed out: the sign-in form alone, or the computers on this network from its link. */
+@Composable
+private fun SignedOut(acts: AccountActions, busy: Boolean, a: HomeActions) {
+    var nearby by rememberSaveable { mutableStateOf(false) }
+    if (nearby) NearbyPage(onBack = { nearby = false }, open = a.openRoute)
+    else com.pcremote.account.SignInForm(acts, busy, nearby = { nearby = true })
+}
+
 @Composable
 private fun ComputersPage(
     cards: List<PcCardUi>, thumbs: Map<String, ImageBitmap>, implemented: Set<Mode>, a: HomeActions,
@@ -311,7 +321,7 @@ private fun ComputersPage(
     val others = rows.filter { it.key != hero?.key }
     LazyVerticalGrid(columns = GridCells.Fixed(if (landscape) 3 else 2), modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageMargin, end = PageMargin, top = 12.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (account.user == null) item("sign-in", span = { GridItemSpan(maxLineSpan) }) { com.pcremote.account.SignInForm(acts, account.busy) }
+        if (account.user == null) item("sign-in", span = { GridItemSpan(maxLineSpan) }) { SignedOut(acts, account.busy, a) }
         // Computers come from the account: signed out, the sign-in form is the whole page.
         if (rows.isEmpty() && account.user != null) item("empty", span = { GridItemSpan(maxLineSpan) }) { EmptyState() }
         if (hero != null && account.user != null) item(hero.key, span = { GridItemSpan(maxLineSpan) }) {
@@ -339,7 +349,7 @@ private fun WideComputersPage(
     if (account.user == null) {
         // Signed out, the sign-in form alone, centred as on the desktop.
         Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 96.dp), contentAlignment = Alignment.TopCenter) {
-            Box(Modifier.widthIn(max = 420.dp).fillMaxWidth().padding(horizontal = PageMargin)) { com.pcremote.account.SignInForm(acts, account.busy) }
+            Box(Modifier.widthIn(max = 420.dp).fillMaxWidth().padding(horizontal = PageMargin)) { SignedOut(acts, account.busy, a) }
         }
         return
     }

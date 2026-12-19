@@ -117,6 +117,33 @@ class AgentConnectionTest {
         assertTrue(c.state.value is AgentState.Online)
     }
 
+    @Test fun `a device nearby is trusted at once while the window is open`() = runTest {
+        val f = FakeWs(mapOf("h1" to "ok")) { m -> if (m is Msg.Nearby) listOf(Msg.Paired("near", pc)) else emptyList() }
+        val c = conn(f)
+        assertEquals("near", c.nearby("Pixel").getOrThrow())
+        assertEquals(Msg.Nearby("Pixel"), f.live!!.sent.first())
+        assertTrue(c.state.value is AgentState.Online)
+    }
+
+    @Test fun `a device nearby waits for the owner and hears a no`() = runTest {
+        val f = FakeWs(mapOf("h1" to "ok")) { m -> if (m is Msg.Nearby) listOf(Msg.NearbyWaiting) else emptyList() }
+        val c = conn(f)
+        val result = async { c.nearby("Pixel") }
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertTrue("still waiting after a minute", !result.isCompleted)
+        f.live!!.l.onText(Wire.encode(Msg.Error("denied")))
+        assertTrue(result.await().isFailure)
+        assertEquals(AgentState.Failed(FailReason.DENIED), c.state.value)
+    }
+
+    @Test fun `a device nearby gives up when nobody answers`() = runTest {
+        val f = FakeWs(mapOf("h1" to "ok")) { m -> if (m is Msg.Nearby) listOf(Msg.NearbyWaiting) else emptyList() }
+        val c = conn(f)
+        assertTrue(c.nearby("Pixel").isFailure)
+        assertEquals(AgentState.Failed(FailReason.NO_ANSWER), c.state.value)
+    }
+
     @Test fun badOtp() = runTest {
         val c = conn(FakeWs(mapOf("h1" to "ok"), server))
         assertTrue(c.pair("nope", "Pixel", "1234").isFailure)

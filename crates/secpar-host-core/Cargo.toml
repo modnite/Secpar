@@ -7,6 +7,7 @@ description = "Shared Secpar host protocol and authenticated control sessions"
 publish = false
 
 [dependencies]
+secpar-network = { path = "../secpar-network" }
 base64 = "0.23.1"
 ring = "0.17.14"
 rustls-platform-verifier = "0.7.1"

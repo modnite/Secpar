@@ -2,7 +2,7 @@
 //! A friend is never an owner device. This module never touches the pairing store.
 use super::{Ctx, Event, Session};
 use crate::account::Account;
-use crate::guest_grant::{verify, ReplayGuard, VerifiedGrant};
+use crate::guest_grant::{verify_from, ReplayGuard, VerifiedGrant};
 use crate::guest_policy::{admit, Gate};
 use crate::proto::{ClientMsg, ServerMsg};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -56,7 +56,7 @@ impl GuestAdmission {
     pub async fn check(&self, token: &str) -> Result<Pass, String> {
         let computer = self.account.computer().await.ok_or("This PC is not linked to an account.")?;
         let keys = self.account.signing_keys().await?;
-        let grant = verify(token, &computer, &keys, now()).map_err(String::from)?;
+        let grant = verify_from(token, &computer, &keys, now(), &self.account.issuer().await).map_err(String::from)?;
         let (admission, handle) = self
             .account
             .admit_guest(grant.request(), grant.guest(), grant.permissions())
@@ -274,7 +274,7 @@ pub fn verdict(m: &ClientMsg, gate: &Gate) -> Verdict {
         // Changing files on the host: owner devices only. No friend grant carries it yet.
         FsMkdir { .. } | FsRename { .. } | FsMove { .. } | FsDelete { .. } => Deny,
         // Owner only, whatever the grant says.
-        Pair { .. } | Hello { .. } | Guest { .. } | MediaSub { .. }
+        Pair { .. } | Hello { .. } | Guest { .. } | Nearby { .. } | NearbyAnswer { .. } | MediaSub { .. }
         | MediaCmd { .. } | Power { .. } | Net | Unlock { .. } => Deny,
     }
 }
@@ -298,7 +298,7 @@ pub fn out_allowed(m: &ServerMsg, gate: &Gate) -> bool {
         StreamReady { .. } | StreamError { .. } | StreamDisplays { .. } | CursorShape { .. } | StreamCand { .. } => {
             gate.view()
         }
-        Paired { .. } | Media { .. }
+        Paired { .. } | NearbyWaiting | NearbyAsk { .. } | NearbyDone { .. } | Media { .. }
         | Net { .. } | Remote { .. } | UnlockResult { .. } => false,
         FsList { .. } => gate.has("browse") && gate.has("files"),
         FsDone { .. } => false,

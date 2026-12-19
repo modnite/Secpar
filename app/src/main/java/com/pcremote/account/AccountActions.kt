@@ -9,6 +9,8 @@ class AccountActions(
     /** register, resend, verify, forgot or reset, with its fields. */
     val auth: (String, Map<String, String>, (String?) -> Unit) -> Unit = { _, _, _ -> },
     val cancelSignIn: () -> Unit = {},
+    /** Use another account server (null: Secpar's), then the callback: null, or the words to show. */
+    val setServer: (String?, (String?) -> Unit) -> Unit = { _, _ -> },
     val signOut: () -> Unit = {},
     val refresh: () -> Unit = {},
     val connect: (OwnedComputer) -> Unit = {},

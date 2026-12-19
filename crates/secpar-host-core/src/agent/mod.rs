@@ -180,6 +180,11 @@ pub enum Event {
     Disconnected { device: DeviceId },
     GuestConnected { guest: String, handle: String },
     GuestDisconnected { guest: String },
+    /// A device on the same network asks to be let in: show Allow and Deny, answer with
+    /// [`AgentHandle::answer_nearby`].
+    NearbyAsk { id: String, device: String },
+    /// That ask was answered or ran out.
+    NearbyDone { id: String },
 }
 
 pub(crate) enum Out {
@@ -201,6 +206,8 @@ pub(crate) struct Ctx {
     /// The rendezvous socket's outbox while it's connected.
     relay: Mutex<Option<mpsc::Sender<tokio_tungstenite::tungstenite::Message>>>,
     pub guest: guest::GuestState,
+    /// Devices nearby waiting for a yes: id → (name, where the answer goes).
+    pub(crate) nearby: Mutex<HashMap<String, (String, tokio::sync::oneshot::Sender<bool>)>>,
 }
 
 impl Ctx {
@@ -223,6 +230,35 @@ impl Ctx {
         }
     }
 
+    /// Asks the host and every trusted device whether `device` may come in. False after two
+    /// minutes without an answer.
+    pub(crate) async fn ask_nearby(&self, device: &str) -> bool {
+        let id = crate::pairing_codes::random_id();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.nearby.lock().unwrap().insert(id.clone(), (device.to_string(), tx));
+        let _ = self.events.send(Event::NearbyAsk { id: id.clone(), device: device.to_string() });
+        self.tell_owners(ServerMsg::NearbyAsk { id: id.clone(), device: device.to_string() });
+        let allowed = matches!(tokio::time::timeout(Duration::from_secs(120), rx).await, Ok(Ok(true)));
+        self.nearby.lock().unwrap().remove(&id);
+        let _ = self.events.send(Event::NearbyDone { id: id.clone() });
+        self.tell_owners(ServerMsg::NearbyDone { id });
+        allowed
+    }
+
+    /// The first answer wins; false when there is no such ask (already answered or gone).
+    pub(crate) fn answer_nearby(&self, id: &str, allow: bool) -> bool {
+        match self.nearby.lock().unwrap().remove(id) {
+            Some((_, tx)) => tx.send(allow).is_ok(),
+            None => false,
+        }
+    }
+
+    fn tell_owners(&self, m: ServerMsg) {
+        for (_, tx) in self.sessions.lock().unwrap().values() {
+            let _ = tx.send(Out::Msg(m.clone()));
+        }
+    }
+
     pub fn unregister(&self, id: u64) {
         let was_used = self.in_use.lock().unwrap().remove(&id);
         if let Some((dev, _)) = self.sessions.lock().unwrap().remove(&id).filter(|_| was_used) {
@@ -233,7 +269,7 @@ impl Ctx {
 
 /// Messages an app sends without anyone using this computer.
 fn is_background(m: &ClientMsg) -> bool {
-    matches!(m, ClientMsg::ThumbSub { .. } | ClientMsg::Net | ClientMsg::PadKind { .. } | ClientMsg::ClipSub { .. })
+    matches!(m, ClientMsg::ThumbSub { .. } | ClientMsg::Net | ClientMsg::PadKind { .. } | ClientMsg::ClipSub { .. } | ClientMsg::NearbyAnswer { .. })
 }
 
 #[cfg(test)]
@@ -316,13 +352,23 @@ impl AgentHandle {
 
     /// Runs the agent protocol over a relayed connection, exactly as over a direct one.
     pub async fn serve(&self, rx: impl session::Rx, tx: impl session::Tx) {
-        session::serve(rx, tx, self.ctx.clone()).await
+        session::serve(rx, tx, self.ctx.clone(), false).await
     }
 
     /// Device ids with an open session (one entry per session).
     /// Every open owner session, previews included.
     pub fn registered(&self) -> Vec<DeviceId> {
         self.ctx.sessions.lock().unwrap().values().map(|(d, _)| d.clone()).collect()
+    }
+
+    /// The host's own answer to a device nearby (its Allow or Deny).
+    pub fn answer_nearby(&self, id: &str, allow: bool) -> bool {
+        self.ctx.answer_nearby(id, allow)
+    }
+
+    /// Devices nearby waiting for an answer: (id, name).
+    pub fn nearby_waiting(&self) -> Vec<(String, String)> {
+        self.ctx.nearby.lock().unwrap().iter().map(|(id, (name, _))| (id.clone(), name.clone())).collect()
     }
 
     pub fn connected(&self) -> Vec<DeviceId> {
@@ -373,6 +419,7 @@ impl Agent {
             next_id: AtomicU64::new(0),
             relay: Mutex::default(),
             guest: Default::default(),
+            nearby: Mutex::default(),
         });
         let c = ctx.clone();
         tokio::spawn(async move {

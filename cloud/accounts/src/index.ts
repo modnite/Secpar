@@ -1,4 +1,6 @@
-import { hostRoutes } from "./hosts";
+import { friendComputers, hostRoutes } from "./hosts";
+import * as federation from "./federation";
+import * as relays from "./relays";
 import { deviceKeyRoutes, deviceRoutes } from "./devices";
 import { EFFECTIVE, flags, friendSettings, saveSettings } from "./settings";
 import { passwordRoutes } from "./passwords";
@@ -14,6 +16,13 @@ export interface Env {
   PUBLIC_ORIGIN: string;
   GRANT_PRIVATE_JWK: string;
   RESEND_API_KEY?: string;
+  MAIL_LOG?: string;
+  /** "off" turns federation with other Secpar servers off (docs/federation.md). */
+  FEDERATION?: string;
+  /** Servers (host[:port]) this one refuses to federate with, separated by commas. */
+  FEDERATION_BLOCK?: string;
+  /** "off" hides community relays and refuses new ones. */
+  COMMUNITY_RELAYS?: string;
   EMAIL_FROM?: string;
   RELAY?: { credentials(): Promise<string> };
   EVENTS?: DurableObjectNamespace;
@@ -72,10 +81,18 @@ class ApiError extends Error {
 const q = (env: Env, sql: string, ...values: (string | number | null)[]) =>
   env.DB.prepare(sql).bind(...values);
 const pair = (a: string, b: string) => (a < b ? [a, b] : [b, a]);
+/** A name or address that can't leave the local network: a self-hosted server there may use plain http. */
+export function localHost(host: string): boolean {
+  const h = host.toLowerCase();
+  if (h === "localhost" || h === "[::1]" || [".local", ".lan", ".home.arpa", ".internal"].some((s) => h.endsWith(s))) return true;
+  const o = h.split(".").map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : NaN));
+  if (o.length !== 4 || o.some((n) => !(n >= 0 && n <= 255))) return false;
+  return o[0] === 127 || o[0] === 10 || (o[0] === 172 && o[1] >= 16 && o[1] <= 31) || (o[0] === 192 && o[1] === 168) || (o[0] === 100 && o[1] >= 64 && o[1] <= 127);
+}
 function origin(env: Env): string {
   const url = new URL(env.PUBLIC_ORIGIN);
   if (
-    url.protocol !== "https:" ||
+    (url.protocol !== "https:" && !(url.protocol === "http:" && localHost(url.hostname))) ||
     url.hostname.endsWith(".invalid") ||
     url.username ||
     url.password ||
@@ -227,6 +244,69 @@ async function limit(
   if (!row || row.count > max) deny(429, "rate_limited");
 }
 
+/** What one account asks of a friend's computer here. `guest` may stand in for someone on
+ * another server (federation), whose server sent the request for them. */
+async function newRequest(env: Env, guest: string, b: Record<string, unknown>) {
+  const computer = text(b.computer),
+    requested = perms(b.permissions);
+  const host = await q(env, "SELECT owner FROM computers WHERE id=?", computer).first<{ owner: string }>();
+  if (!host || !(await friends(env, host.owner, guest))) deny(403, "friend_access_required");
+  const policy = await friendSettings(env, host.owner, guest);
+  // A view only friend never gets keyboard or mouse, whatever the app asks for.
+  const allowed = requested.filter((p) => (p !== "keyboard" || policy.keyboard) && (p !== "mouse" || policy.mouse) && (p !== "browse" || policy.browse) && (p !== "mic" || policy.mic) && (p !== "cam" || policy.cam));
+  if (!allowed.length) deny(403, "input_not_allowed");
+  const id = crypto.randomUUID();
+  const auto = policy.connect === "always";
+  // A card thumbnail: owners' apps don't announce it as someone using the computer. Only a
+  // view-only request can be one.
+  const preview = b.preview === true && allowed.every((p) => p === "view") ? 1 : 0;
+  await q(
+    env,
+    "INSERT INTO connection_requests(id,computer,owner,guest,requested,approved,state,expires,preview) VALUES(?,?,?,?,?,?,?,?,?)",
+    id, computer, host.owner, guest, JSON.stringify(allowed), auto ? JSON.stringify(allowed) : null, auto ? "approved" : "pending", seconds() + 300, preview,
+  ).run();
+  return { id, state: auto ? "approved" : "pending", expires_in: 300, permissions: allowed };
+}
+/** The guest takes an approved request: a grant good for a minute, and where to reach the computer. */
+async function claimRequest(env: Env, row: Grant, guest: string, base: string) {
+  if (row.guest !== guest) deny(403, "intended_guest_required");
+  const active = row.expires > seconds() && (await friends(env, row.owner, row.guest));
+  if (!active) deny(403, "access_expired_or_revoked");
+  // The host must be online, switched on for friends, and have said where to reach it.
+  const host = await q(
+    env,
+    "SELECT pc,relay,certificate_fp FROM host_keys WHERE computer=? AND sharing=1 AND last_seen>? AND pc IS NOT NULL AND relay IS NOT NULL",
+    row.computer,
+    seconds() - 90,
+  ).first<{ pc: string; relay: string; certificate_fp: string }>();
+  if (!host) deny(409, "host_not_sharing");
+  const key = await signing(env);
+  const claimed = await q(
+    env,
+    "UPDATE connection_requests SET state='claimed',expires=? WHERE id=? AND state='approved' AND expires>? RETURNING approved",
+    seconds() + 8 * 3600,
+    row.id,
+    seconds(),
+  ).first<{ approved: string }>();
+  if (!claimed) deny(409, "grant_not_available");
+  const expires = Math.min(seconds() + 60, row.expires);
+  const token = await new SignJWT({
+    permissions: JSON.parse(claimed.approved),
+  })
+    .setProtectedHeader({ alg: "ES256", kid: key.kid, typ: "JWT" })
+    .setIssuer(base)
+    .setAudience(row.computer)
+    .setSubject(row.guest)
+    .setJti(row.id)
+    .setIssuedAt()
+    .setExpirationTime(expires)
+    .sign(key.privateKey);
+  return {
+    grant: token,
+    expires_at: expires,
+    host: { pc: host.pc, relay: host.relay, fingerprint: host.certificate_fp },
+  };
+}
 export async function handle(
   request: Request,
   env: Env,
@@ -244,6 +324,32 @@ export async function handle(
     if (path === "/.well-known/jwks.json" && method === "GET") {
       const key = await signing(env);
       return response({ keys: [key.publicKey] });
+    }
+    const local: federation.Local = {
+      base,
+      signing: () => signing(env),
+      fail: deny,
+      friendComputers: (account) => friendComputers(env, account),
+      newRequest: (guest, b) => newRequest(env, guest, b),
+      requestRow: async (id, guest) => {
+        const row = await q(env, "SELECT * FROM connection_requests WHERE id=? AND guest=?", id, guest).first<Grant>();
+        if (!row) return null;
+        const active = row.expires > seconds() && (await friends(env, row.owner, row.guest));
+        return { ...row, active: active && row.state === "claimed" };
+      },
+      claim: async (id, guest) => {
+        const row = await q(env, "SELECT * FROM connection_requests WHERE id=? AND guest=?", id, guest).first<Grant>();
+        if (!row) deny(404, "request_not_found");
+        return claimRequest(env, row, guest, base);
+      },
+      revoke: async (id, guest) => {
+        await q(env, "UPDATE connection_requests SET state='revoked' WHERE id=? AND guest=?", id, guest).run();
+      },
+      touch: (account) => touched?.direct.add(account),
+    };
+    if (path === "/v1/federation" && method === "POST") {
+      await limit(request, env, "federation", 600);
+      return federation.inbound(request, env, local, providerFetch);
     }
     const passwordResponse = await passwordRoutes(request, env, providerFetch);
     if (passwordResponse) return passwordResponse;
@@ -269,6 +375,8 @@ export async function handle(
     if (linkedResponse) return linkedResponse;
     const avatarResponse = await avatarRoutes(request, env, me, hostApi);
     if (avatarResponse) return avatarResponse;
+    const relayResponse = await relays.relayRoutes(request, env, me, hostApi);
+    if (relayResponse) return relayResponse;
     const ownerHostResponse=await hostRoutes(request,env,me,hostApi);
     if(ownerHostResponse)return ownerHostResponse;
     const deviceResponse = await deviceRoutes(request, env, me, { ...hostApi, signing: () => signing(env) });
@@ -348,6 +456,14 @@ export async function handle(
       } catch {
         // An undecodable name matches nobody.
       }
+      // "sam@example.net": someone on another Secpar server.
+      const remote = federation.remoteName(name, base);
+      if (remote) {
+        const state = await federation.befriend(env, local, { id: me.id, handle: me.handle, name: me.name }, remote, providerFetch)
+          .catch((e) => deny(e?.status === 404 ? 404 : e?.status === 403 ? 403 : 502, e?.status === 404 ? "account_unavailable" : e?.message ?? "server_unreachable"));
+        return response({ state }, 202);
+      }
+      if (name.endsWith(`@${new URL(base).host}`)) name = name.slice(0, name.lastIndexOf("@"));
       // Unknown, blocked, self and malformed names all answer the same way.
       const other = USERNAME.test(name)
         ? await q(
@@ -389,7 +505,12 @@ export async function handle(
         ).run();
         return response({ state: "pending" }, 202);
       }
+      const remote = await federation.remoteOf(env, other);
       if (method === "POST" && friend[2]) {
+        // Their server hears first, so both sides agree.
+        if (remote && (await q(env, "SELECT 1 FROM friends WHERE a=? AND b=? AND requester<>? AND state='pending'", a, b, me.id).first()))
+          await federation.send(env, local, remote.origin, "friend.accept", { from: { id: me.id, handle: me.handle, name: me.name }, to: remote.remote_id }, providerFetch)
+            .catch((e) => deny(e?.status === 404 ? 404 : 502, e?.status === 404 ? "incoming_request_not_found" : "server_unreachable"));
         const changed = await q(
           env,
           "UPDATE friends SET state='accepted' WHERE a=? AND b=? AND requester<>? AND state='pending'",
@@ -401,6 +522,8 @@ export async function handle(
         return response({ state: "accepted" });
       }
       if (method === "DELETE" && !friend[2]) {
+        // Best effort: their server may be down, and this side forgets them either way.
+        if (remote) await federation.send(env, local, remote.origin, "friend.remove", { from: { id: me.id, handle: me.handle, name: me.name }, to: remote.remote_id }, providerFetch).catch(() => {});
         await env.DB.batch([
           q(env, "DELETE FROM friends WHERE a=? AND b=?", a, b),
           q(
@@ -442,6 +565,8 @@ export async function handle(
       if (!(await q(env, "SELECT 1 FROM accounts WHERE id=?", other).first()))
         deny(404, "account_unavailable");
       const [a, b] = pair(me.id, other);
+      const remote = await federation.remoteOf(env, other);
+      if (remote) await federation.send(env, local, remote.origin, "friend.remove", { from: { id: me.id, handle: me.handle, name: me.name }, to: remote.remote_id }, providerFetch).catch(() => {});
       await env.DB.batch([
         q(
           env,
@@ -517,44 +642,24 @@ export async function handle(
       ).run();
       return response({ id }, 201);
     }
+    if (path === "/v1/friend-computers" && method === "GET") {
+      const here = await friendComputers(env, me.id);
+      const elsewhere = await federation.remoteComputers(env, local, { id: me.id, handle: me.handle, name: me.name }, providerFetch);
+      return response([...here, ...elsewhere]);
+    }
     if (path === "/v1/requests" && method === "POST") {
       await limit(request, env, "connection", 20);
       const b = await body(request);
-      const computer = text(b.computer),
-        requested = perms(b.permissions);
-      const host = await q(
-        env,
-        "SELECT owner FROM computers WHERE id=?",
-        computer,
-      ).first<{ owner: string }>();
-      if (!host || !(await friends(env, host.owner, me.id)))
-        deny(403, "friend_access_required");
-      const policy = await friendSettings(env, host.owner, me.id);
-      // A view only friend never gets keyboard or mouse, whatever the app asks for.
-      const allowed = requested.filter((p) => (p !== "keyboard" || policy.keyboard) && (p !== "mouse" || policy.mouse) && (p !== "browse" || policy.browse) && (p !== "mic" || policy.mic) && (p !== "cam" || policy.cam));
-      if (!allowed.length) deny(403, "input_not_allowed");
-      const id = crypto.randomUUID();
-      const auto = policy.connect === "always";
-      // A card thumbnail: owners' apps don't announce it as someone using the computer. Only a
-      // view-only request can be one.
-      const preview = b.preview === true && allowed.every((p) => p === "view") ? 1 : 0;
-      await q(
-        env,
-        "INSERT INTO connection_requests(id,computer,owner,guest,requested,approved,state,expires,preview) VALUES(?,?,?,?,?,?,?,?,?)",
-        id,
-        computer,
-        host.owner,
-        me.id,
-        JSON.stringify(allowed),
-        auto ? JSON.stringify(allowed) : null,
-        auto ? "approved" : "pending",
-        seconds() + 300,
-        preview,
-      ).run();
-      return response(
-        { id, state: auto ? "approved" : "pending", expires_in: 300, permissions: allowed },
-        201,
-      );
+      // A friend's computer on another server: that server keeps the request.
+      const elsewhere = await federation.computerServer(env, text(b.computer));
+      if (elsewhere) {
+        const answer = await federation.send(env, local, elsewhere, "access.request", { from: { id: me.id, handle: me.handle, name: me.name }, computer: text(b.computer), permissions: perms(b.permissions), preview: b.preview === true }, providerFetch)
+          .catch((e) => deny(e?.status === 403 ? 403 : 502, e?.status === 403 ? e.message : "server_unreachable"));
+        if (typeof answer.id !== "string" || !/^[a-f0-9-]{36}$/.test(answer.id)) deny(502, "server_error");
+        await federation.rememberRequest(env, answer.id, elsewhere, me.id, text(b.computer));
+        return response(answer, 201);
+      }
+      return response(await newRequest(env, me.id, b), 201);
     }
     if (path === "/v1/requests" && method === "GET")
       return response(
@@ -572,6 +677,15 @@ export async function handle(
       /^\/v1\/requests\/([^/]+)(?:\/(approve|claim|revoke))?$/,
     );
     if (grant) {
+      const elsewhere = await federation.requestServer(env, grant[1], me.id);
+      if (elsewhere) {
+        const from = { id: me.id, handle: me.handle, name: me.name };
+        const type = method === "GET" && !grant[2] ? "access.get" : method === "POST" && grant[2] === "claim" ? "access.claim" : method === "POST" && grant[2] === "revoke" ? "access.revoke" : "";
+        if (!type) deny(403, "host_owner_required");
+        const answer = await federation.send(env, local, elsewhere, type, { from, id: grant[1] }, providerFetch)
+          .catch((e) => deny(e?.status === 404 || e?.status === 403 || e?.status === 409 ? e.status : 502, e?.message ?? "server_unreachable"));
+        return response(answer);
+      }
       const row = await q(
         env,
         "SELECT * FROM connection_requests WHERE id=? AND (owner=? OR guest=?)",
@@ -607,44 +721,7 @@ export async function handle(
         if (!changed.meta.changes) deny(409, "request_not_pending");
         return response({ state: "approved" });
       }
-      if (method === "POST" && grant[2] === "claim") {
-        if (row.guest !== me.id) deny(403, "intended_guest_required");
-        if (!active) deny(403, "access_expired_or_revoked");
-        // The host must be online, switched on for friends, and have said where to reach it.
-        const host = await q(
-          env,
-          "SELECT pc,relay,certificate_fp FROM host_keys WHERE computer=? AND sharing=1 AND last_seen>? AND pc IS NOT NULL AND relay IS NOT NULL",
-          row.computer,
-          seconds() - 90,
-        ).first<{ pc: string; relay: string; certificate_fp: string }>();
-        if (!host) deny(409, "host_not_sharing");
-        const key = await signing(env);
-        const claimed = await q(
-          env,
-          "UPDATE connection_requests SET state='claimed',expires=? WHERE id=? AND state='approved' AND expires>? RETURNING approved",
-          seconds() + 8 * 3600,
-          row.id,
-          seconds(),
-        ).first<{ approved: string }>();
-        if (!claimed) deny(409, "grant_not_available");
-        const expires = Math.min(seconds() + 60, row.expires);
-        const token = await new SignJWT({
-          permissions: JSON.parse(claimed.approved),
-        })
-          .setProtectedHeader({ alg: "ES256", kid: key.kid, typ: "JWT" })
-          .setIssuer(base)
-          .setAudience(row.computer)
-          .setSubject(row.guest)
-          .setJti(row.id)
-          .setIssuedAt()
-          .setExpirationTime(expires)
-          .sign(key.privateKey);
-        return response({
-          grant: token,
-          expires_at: expires,
-          host: { pc: host.pc, relay: host.relay, fingerprint: host.certificate_fp },
-        });
-      }
+      if (method === "POST" && grant[2] === "claim") return response(await claimRequest(env, row, me.id, base));
       if (method === "POST" && grant[2] === "revoke") {
         await q(
           env,
@@ -674,6 +751,8 @@ export async function cleanup(env: Env) {
     q(env, "DELETE FROM rate_limits WHERE expires<=?", now),
     q(env, "DELETE FROM connection_requests WHERE expires<?", now - 86400),
     q(env, "DELETE FROM diagnostics WHERE created<?", now - 30 * 86400),
+    ...federation.cleanupStatements(env),
+    ...relays.cleanupStatements(env),
   ]);
   await cleanupLinked(env);
 }

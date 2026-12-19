@@ -54,6 +54,11 @@ pub struct Config {
     /// The owner switched `cap_games` themselves. Until then it is on, also in a store saved when
     /// it was opt-in and off by default.
     pub cap_games_chosen: bool,
+    /// "Relay for others": lend spare upload to the community relay network. Off by default.
+    pub relay_for_others: bool,
+    /// Its upload limit in Mbps and monthly limit in GB (0: none).
+    pub relay_upload_mbps: u32,
+    pub relay_monthly_gb: u32,
 }
 
 impl Default for Config {
@@ -77,6 +82,9 @@ impl Default for Config {
             virtual_size: "1920x1080".into(),
             cap_games: true,
             cap_games_chosen: false,
+            relay_for_others: false,
+            relay_upload_mbps: 10,
+            relay_monthly_gb: 100,
         }
     }
 }
@@ -112,6 +120,10 @@ struct Data {
     /// The Worker accepted the key (later connections leave out `register`).
     #[serde(default)]
     relay_registered: bool,
+    /// Until this Unix time the first device on the same network is trusted without asking.
+    /// Older stores leave it out, so an upgraded computer never opens the window.
+    #[serde(default)]
+    nearby_until: u64,
 }
 
 pub struct Store {
@@ -145,7 +157,7 @@ impl Store {
         let data = match std::fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b).map_err(std::io::Error::other)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Data { pc_id: uuid4(), devices: vec![], config: Config::default(), relay_key: String::new(), relay_registered: false }
+                Data { pc_id: uuid4(), devices: vec![], config: Config::default(), relay_key: String::new(), relay_registered: false, nearby_until: unix_now() + secpar_host_core::NEARBY_WINDOW.as_secs() }
             }
             Err(e) => return Err(e),
         };
@@ -307,6 +319,13 @@ impl Store {
         self.save()
     }
 
+    pub fn nearby_open(&self) -> bool {
+        unix_now() < self.data.nearby_until && self.devices().is_empty()
+    }
+    pub fn close_nearby(&mut self) {
+        self.data.nearby_until = 0;
+        let _ = self.save();
+    }
     pub fn devices(&self) -> Vec<Device> {
         self.data.devices.iter().filter(|d| !d.revoked).cloned().collect()
     }
@@ -479,4 +498,8 @@ mod tests {
         assert!(c.files_dir.is_empty());
         assert!(s.files_dir().ends_with(std::path::Path::new("Downloads").join("Secpar")));
     }
+}
+
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }

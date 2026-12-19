@@ -168,19 +168,46 @@ impl Backend {
         // An account failure must not interrupt existing manually paired devices.
         let account = crate::account::open(&directory, &identity.fingerprint());
         if let Ok(account) = &account { tokio::spawn(account.clone().run()); }
-        let host = Self::new(directory, store, identity, account);
+        let host = Self::new(directory.clone(), store, identity, account);
+        if let Ok(account) = &host.account {
+            let (s, active) = (host.store.clone(), host.active.clone());
+            tokio::spawn(secpar_host_core::community_relay::run(
+                account.clone(),
+                directory,
+                move || {
+                    let c = s.lock().unwrap().config();
+                    secpar_host_core::community_relay::Limits { on: c.relay_for_others, upload_mbps: c.relay_upload_mbps, monthly_gb: c.relay_monthly_gb }
+                },
+                move || active.count() > 0,
+            ));
+        }
         // The first look at the GStreamer plugin registry takes a while. Every `welcome` lists the
         // host's capabilities, so without this the first device to connect waits for it.
         tokio::task::spawn_blocking(|| { let _ = thumb::available(); });
         let handle=Agent::start(&host.identity,host.store.clone(),host.clone(),std::net::SocketAddr::from(([0, 0, 0, 0], host_port())),Duration::from_secs(60),crate::rendezvous::url().map(str::to_owned)).await.map_err(|_|"Could not start Secpar hosting on its port. Check whether another Secpar instance is open.")?;
+        // Devices on the same network find this computer without an account.
+        let id = host.store.lock().unwrap().id().to_string();
+        match secpar_network::lan::advertise(&id, &host.name, &host.identity.fingerprint(), host_port()) {
+            Ok(advert) => std::mem::forget(advert),
+            Err(error) => eprintln!("nearby: {error}"),
+        }
         crate::portal::POINTER_IN_PICTURE.store(host.store.lock().unwrap().config().pointer_in_picture, std::sync::atomic::Ordering::Relaxed);
         // The engine copy older versions made in the data folder is no longer used.
         let _ = std::fs::remove_dir_all(host.directory.join("engine"));
         if let Some(base) = crate::rendezvous::url() {
             crate::rendezvous::start(handle.clone(), host.store.clone(), base.into());
-            // Friends connect through Secpar's own relay.
-            if base != secpar_host_core::rendezvous::FRIENDS_URL {
-                crate::rendezvous::start(handle.clone(), host.store.clone(), secpar_host_core::rendezvous::FRIENDS_URL.into());
+            // Friends connect through the account server's relay: Secpar's own, or a self-hosted one.
+            match &host.account {
+                Ok(account) => {
+                    let (agent, store) = (handle.clone(), host.store.clone());
+                    tokio::spawn(secpar_host_core::rendezvous::follow_account(account.clone(), Some(base.to_string()), move |url| {
+                        crate::rendezvous::start(agent.clone(), store.clone(), url)
+                    }));
+                }
+                Err(_) if base != secpar_host_core::rendezvous::FRIENDS_URL => {
+                    crate::rendezvous::start(handle.clone(), host.store.clone(), secpar_host_core::rendezvous::FRIENDS_URL.into());
+                }
+                Err(_) => {}
             }
         }
         let mut events = handle.events();
@@ -202,6 +229,7 @@ impl Backend {
                         let (title, body) = secpar_host_core::account::paired_notice(&name);
                         crate::files::notice(&title, &body);
                     }
+                    Event::NearbyAsk { device, .. } => crate::files::notice(&format!("{device} wants to connect"), "Allow or deny it in Secpar."),
                     _ => {}
                 }
             }
@@ -223,6 +251,7 @@ impl Backend {
                 let Ok(account) = &host.account else { continue };
                 let account_state = account.state().await;
                 let owner = account_state.owner;
+                let relay = secpar_host_core::rendezvous::relay_for(&account.origin().await);
                 let presence = {
                     let (connected, guests) = host.agent.lock().unwrap().as_ref()
                         .map(|a| (a.connected(), a.guests())).unwrap_or_default();
@@ -233,7 +262,7 @@ impl Backend {
                     let mut viewers: Vec<String> = store.devices().into_iter().filter(|d| connected.contains(&d.id)).map(|d| mine.clone().unwrap_or(d.name))
                         .chain(guests.iter().map(|id| names.get(id).cloned().unwrap_or_else(|| "A friend".into()))).collect();
                     viewers.dedup();
-                    secpar_host_core::account::Presence::new(true, store.id(), Some(secpar_host_core::rendezvous::FRIENDS_URL))
+                    secpar_host_core::account::Presence::new(true, store.id(), Some(&relay))
                         .with_viewers(viewers)
                 };
                 account.set_presence(presence).await;
@@ -313,7 +342,7 @@ impl Backend {
                     .collect();
                 let store = self.store.lock().unwrap();
                 Ok(
-                    json!({"name":self.name,"devices":store.devices().iter().map(|d|json!({"id":d.id,"name":d.name,"connected":connected.contains(&d.id)})).collect::<Vec<_>>(),"friends":friends,"locked":false,"streaming":(self.active.count() > 0)}),
+                    json!({"name":self.name,"devices":store.devices().iter().map(|d|json!({"id":d.id,"name":d.name,"connected":connected.contains(&d.id)})).collect::<Vec<_>>(),"friends":friends,"locked":false,"streaming":(self.active.count() > 0),"nearby":self.agent.lock().unwrap().as_ref().map(|a| a.nearby_waiting()).unwrap_or_default().into_iter().map(|(id, name)| json!({"id":id,"name":name})).collect::<Vec<_>>()}),
                 )
             }
             // `displays` stays empty: the portal picks the monitor, so there is nothing to switch here.
@@ -335,7 +364,7 @@ impl Backend {
                 };
                 let mic = if crate::mic::available() { json!({"ok":true}) } else { json!({"ok":false,"text":crate::mic::missing()}) };
                 let cam = if crate::cam::available() { json!({"ok":true}) } else { json!({"ok":false,"text":crate::cam::missing()}) };
-                Ok(json!({"config":self.store.lock().unwrap().config(),"displays":[],"encoders":encoders,"pad":pad,"mic":mic,"cam":cam}))
+                Ok(json!({"config":self.store.lock().unwrap().config(),"displays":[],"encoders":encoders,"pad":pad,"mic":mic,"cam":cam,"relay":secpar_host_core::community_relay::status()}))
             }
             "set_config" => {
                 let config: Config = serde_json::from_value(args["config"].clone())
@@ -347,6 +376,13 @@ impl Backend {
                 crate::portal::POINTER_IN_PICTURE.store(config.pointer_in_picture, std::sync::atomic::Ordering::Relaxed);
                 self.store.lock().unwrap().set_config(config).map_err(|_|"Remote hosting is not enabled on Linux yet")?;
                 Ok(Value::Null)
+            }
+            // The owner's Allow or Deny for a device nearby that asked to connect.
+            "nearby_answer" => {
+                let id = args["id"].as_str().ok_or("Missing request")?;
+                let allow = args["allow"].as_bool().ok_or("Missing answer")?;
+                let answered = self.agent.lock().unwrap().as_ref().is_some_and(|a| a.answer_nearby(id, allow));
+                Ok(json!({"answered": answered}))
             }
             "revoke" => {
                 let id = args["id"].as_str().ok_or("Missing device")?;

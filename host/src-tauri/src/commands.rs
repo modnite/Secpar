@@ -66,6 +66,14 @@ pub(crate) struct StateView {
     /// Friends with a running session. Never in `devices`: a friend is not a paired device.
     pub(crate) friends: Vec<DeviceView>,
     locked: bool,
+    /// Devices on the same network waiting for the owner's Allow or Deny.
+    pub(crate) nearby: Vec<NearbyView>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct NearbyView {
+    pub(crate) id: String,
+    pub(crate) name: String,
 }
 
 pub(crate) fn state(app: &App) -> StateView {
@@ -85,7 +93,8 @@ pub(crate) fn state(app: &App) -> StateView {
         .into_iter()
         .map(|id| DeviceView { name: names.get(&id).cloned().unwrap_or_else(|| "A friend".into()), connected: true, id })
         .collect();
-    StateView { name: crate::win::sys::pc_name(), devices, friends, locked: crate::win::desk::is_locked() }
+    let nearby = app.agent.nearby_waiting().into_iter().map(|(id, name)| NearbyView { id, name }).collect();
+    StateView { name: crate::win::sys::pc_name(), devices, friends, locked: crate::win::desk::is_locked(), nearby }
 }
 
 pub fn owner_pair_url(app: &App, request: &str, owner: &str) -> Result<String,String> {
@@ -126,6 +135,8 @@ pub struct ConfigView {
     encoders: Vec<crate::engine::encode::Choice>,
     /// This installation carries the virtual display driver.
     vdd: bool,
+    /// "Relay for others" as it runs now (secpar_host_core::community_relay::status).
+    relay: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -142,7 +153,7 @@ fn get_config(app: &App) -> ConfigView {
     let encoders=crate::engine::encode::choices(&config.display);
     let (mic_ok, mic_text) = crate::mic::status();
     let (cam_ok, cam_text) = crate::cam::status();
-    ConfigView { config, encoders, displays: crate::engine::capture::displays(), pad: PadView { ok, text }, mic: PadView { ok: mic_ok, text: mic_text }, cam: PadView { ok: cam_ok, text: cam_text }, vdd: crate::win::vdd::available() }
+    ConfigView { config, encoders, displays: crate::engine::capture::displays(), pad: PadView { ok, text }, mic: PadView { ok: mic_ok, text: mic_text }, cam: PadView { ok: cam_ok, text: cam_text }, vdd: crate::win::vdd::available(), relay: secpar_host_core::community_relay::status() }
 }
 
 async fn set_config(app: &App, config: Config) -> Result<(), String> {
@@ -233,6 +244,12 @@ pub async fn dispatch(app: Arc<App>, cmd: String, args: Value) -> Result<Value, 
             let revoked = app.store.lock().unwrap().set_account_owner(None);
             for device in revoked { app.revoke(&device); }
             to_value(state)
+        }
+        // The owner's Allow or Deny for a device nearby that asked to connect.
+        "nearby_answer" => {
+            let id = arg::<String>(&args, "id")?;
+            let allow = arg::<bool>(&args, "allow")?;
+            to_value(serde_json::json!({"answered": app.agent.answer_nearby(&id, allow)}))
         }
         "revoke" => {
             let id = arg::<String>(&args, "id")?;

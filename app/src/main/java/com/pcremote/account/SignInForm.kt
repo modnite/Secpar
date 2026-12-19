@@ -15,7 +15,7 @@ import androidx.compose.ui.unit.dp
 import com.pcremote.ui.components.*
 import com.pcremote.ui.theme.LocalMidnight
 
-enum class SignInStep { SIGN_IN, SIGN_UP, CODE, FORGOT, TWO_STEP }
+enum class SignInStep { SIGN_IN, SIGN_UP, CODE, FORGOT, TWO_STEP, SERVER }
 
 /** One request the form wants sent, and what to check before sending it. Pure, so tests can run it. */
 object SignInRules {
@@ -44,13 +44,14 @@ object SignInRules {
         step == SignInStep.CODE && !(codeOf(code).length == 6 && codeOf(code).all { it in '0'..'9' }) -> "Enter the six digit code from the email."
         step == SignInStep.CODE && reset && !passwordOk(password) -> "Use a password of 8 to 256 characters."
         step == SignInStep.TWO_STEP && !twoStepOk(code) -> "Enter a code"
+        step == SignInStep.SERVER && runCatching { AccountServer.normalize(email) }.isFailure -> "Not a server address."
         else -> null
     }
 }
 
 /** Sign in, create an account and recover a password, all inside the app. Shared by Computers and Friends. */
 @Composable
-fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifier) {
+fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifier, nearby: (() -> Unit)? = null) {
     val c = LocalMidnight.current
     var step by rememberSaveable { mutableStateOf(SignInStep.SIGN_IN) }
     var reset by rememberSaveable { mutableStateOf(false) }
@@ -61,6 +62,8 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
     var error by rememberSaveable { mutableStateOf("") }
     var info by rememberSaveable { mutableStateOf("") }
     var ticket by rememberSaveable { mutableStateOf("") }
+    var server by rememberSaveable { mutableStateOf("") }
+    var custom by remember { mutableStateOf(if (AccountServer.custom) AccountServer.origin else null) }
     fun go(next: SignInStep, forReset: Boolean = false) { step = next; reset = forReset; error = ""; info = "" }
     fun signIn() = acts.signIn(email.trim(), password) { note ->
         when {
@@ -84,8 +87,16 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
             if (note != null) error = note else then?.invoke()
         }
     fun sent(forReset: Boolean) { step = SignInStep.CODE; reset = forReset; code = ""; if (forReset) password = ""; error = ""; info = "Code sent to ${email.trim()}" }
+    fun useServer(origin: String?) = acts.setServer(origin) { note ->
+        if (note != null) error = note else { custom = origin; go(SignInStep.SIGN_IN) }
+    }
     fun submit() {
         error = ""
+        if (step == SignInStep.SERVER) {
+            val bad = SignInRules.problem(step, false, server, "", "", "")
+            if (bad != null) error = bad else useServer(AccountServer.normalize(server))
+            return
+        }
         val bad = SignInRules.problem(step, reset, email, password, handle, code)
         if (bad != null) { error = bad; return }
         val mail = email.trim()
@@ -101,7 +112,7 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
         }
     }
     val titles = mapOf(SignInStep.SIGN_IN to "Sign in to Secpar", SignInStep.SIGN_UP to "Create an account", SignInStep.FORGOT to "Reset your password",
-        SignInStep.TWO_STEP to "Two-step sign-in")
+        SignInStep.TWO_STEP to "Two-step sign-in", SignInStep.SERVER to "Account server")
     // A readable width in landscape and wide windows instead of fields stretched edge to edge.
     Column(modifier.fillMaxWidth().wrapContentWidth(androidx.compose.ui.Alignment.CenterHorizontally).widthIn(max = 440.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // As on the desktop: the title in the display face, and on the first step what an account is for.
@@ -109,7 +120,8 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
             color = c.text, style = com.pcremote.ui.theme.displayStyle(24))
         if (info.isNotEmpty()) Text(info, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
         // Signing in takes the username too; signing up and resetting need the email for the code.
-        if (step != SignInStep.CODE && step != SignInStep.TWO_STEP) FlatField(email, { email = it }, if (step == SignInStep.SIGN_IN) "Username or email" else "Email", Modifier.fillMaxWidth().semantics { contentType = ContentType.EmailAddress },
+        if (step == SignInStep.SERVER) FlatField(server, { server = it }, "secpar.example.com", Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri)
+        if (step != SignInStep.CODE && step != SignInStep.TWO_STEP && step != SignInStep.SERVER) FlatField(email, { email = it }, if (step == SignInStep.SIGN_IN) "Username or email" else "Email", Modifier.fillMaxWidth().semantics { contentType = ContentType.EmailAddress },
             keyboardType = KeyboardType.Email)
         if (step == SignInStep.SIGN_UP) FlatField(handle, { handle = it }, "Username", Modifier.fillMaxWidth().semantics { contentType = ContentType.NewUsername })
         if (step == SignInStep.CODE) FlatField(code, { code = it }, "Six digit code", Modifier.fillMaxWidth().semantics { contentType = ContentType.SmsOtpCode },
@@ -129,6 +141,7 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
             step == SignInStep.SIGN_IN || step == SignInStep.TWO_STEP -> "Sign in"
             step == SignInStep.SIGN_UP -> "Create account"
             step == SignInStep.FORGOT -> "Send code"
+            step == SignInStep.SERVER -> "Save"
             reset -> "Save password"
             else -> "Confirm"
         }, ::submit, modifier = Modifier.fillMaxWidth(), enabled = !busy)
@@ -147,12 +160,28 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
                 }
                 SignInStep.SIGN_UP, SignInStep.FORGOT -> link("I have an account") { go(SignInStep.SIGN_IN) }()
                 SignInStep.TWO_STEP -> link("Back") { ticket = ""; code = ""; go(SignInStep.SIGN_IN) }()
+                SignInStep.SERVER -> {
+                    link("Back") { go(SignInStep.SIGN_IN) }()
+                    if (custom != null) link("Use Secpar's") { useServer(null) }()
+                }
                 SignInStep.CODE -> {
                     if (SignInRules.emailOk(email)) link("Send a new code") {
                         if (reset) send("forgot", mapOf("email" to email.trim())) { sent(true) } else send("resend", mapOf("email" to email.trim())) { sent(false) }
                     }()
                     link("Back") { go(SignInStep.SIGN_IN) }()
                 }
+            }
+        }
+        if (step == SignInStep.SIGN_IN) {
+            val label = custom?.let { "Server: " + it.substringAfter("://") } ?: "Other server"
+            androidx.compose.foundation.layout.Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(20.dp)) {
+                Text(label, color = c.textDim, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.heightIn(min = 48.dp).wrapContentHeight(androidx.compose.ui.Alignment.CenterVertically).clickable {
+                        server = custom?.removePrefix("https://").orEmpty(); go(SignInStep.SERVER)
+                    })
+                // Streaming on the same network needs no account.
+                if (nearby != null) Text("Computers nearby", color = c.textDim, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.heightIn(min = 48.dp).wrapContentHeight(androidx.compose.ui.Alignment.CenterVertically).clickable { nearby() })
             }
         }
     }

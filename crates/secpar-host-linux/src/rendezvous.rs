@@ -16,8 +16,8 @@ fn unix_now() -> u64 {
 }
 
 /// Keeps the Worker connection up for the life of the process.
-pub fn start(agent: AgentHandle, store: Arc<Mutex<Store>>, base: String) {
-    tokio::spawn(async move { rendezvous::run(agent, store, base, |m| eprintln!("secpar: {m}")).await });
+pub fn start(agent: AgentHandle, store: Arc<Mutex<Store>>, base: String) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move { rendezvous::run(agent, store, base, |m| eprintln!("secpar: {m}")).await })
 }
 
 /// `&pc=<id>&r=<signed phone URL>` for a fresh pairing link, once the Worker knows our key.

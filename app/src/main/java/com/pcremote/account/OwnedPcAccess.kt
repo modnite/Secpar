@@ -23,6 +23,10 @@ class OwnedPcAccess(private val store: AccountStore, private val currentOwner: (
         store.saveOwned(session, OwnedAccess(current.computerId, pc))
     }
 
+    override fun nearby(): List<PairedPc> = store.nearby()
+    override fun saveNearby(pc: PairedPc) = store.saveNearby(pc)
+    override fun forgetNearby(id: String) = store.forgetNearby(id)
+
     override fun remove(id: String) {
         val session = session() ?: return
         store.owned(session).firstOrNull { it.pc.id == id }?.let { store.forgetOwned(session, it.computerId) }

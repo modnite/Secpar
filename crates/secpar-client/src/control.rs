@@ -558,6 +558,10 @@ fn direct_urls(hosts: &[String], port: u16) -> Vec<(String, String)> {
         .collect()
 }
 
+/// What a device nearby hears when the host said no, or nobody answered in time.
+pub const NEARBY_DENIED: &str = "Not allowed on that computer";
+pub const NEARBY_NO_ANSWER: &str = "No answer from that computer";
+
 struct Paired {
     ws: Socket,
     id: String,
@@ -597,11 +601,15 @@ impl Connected {
                 };
                 let _turn = turn.lock().await;
                 let asked = std::time::Instant::now();
-                if send(&mut ws, json!({"t":"pair","otp":otp,"device":device,"pin":""})).await.is_err() {
+                // No code: a device on the same network asking to be trusted (no account). The
+                // host may ask its owner first; that answer can take up to two minutes.
+                let nearby = otp.is_empty();
+                let hello = if nearby { json!({"t":"nearby","device":device}) } else { json!({"t":"pair","otp":otp,"device":device,"pin":""}) };
+                if send(&mut ws, hello).await.is_err() {
                     probe.step("route_try", "closed", started);
                     return Attempt::Retry("Connection closed".into());
                 }
-                let v = match tokio::time::timeout(t.answer, next(&mut ws)).await {
+                let mut v = match tokio::time::timeout(t.answer, next(&mut ws)).await {
                     Ok(Ok(v)) => v,
                     Ok(Err(e)) => {
                         probe.step("pair", why(&e), asked);
@@ -614,8 +622,19 @@ impl Connected {
                         return route.refusal("Host did not answer pairing");
                     }
                 };
+                if nearby && v["t"] == "nearby.waiting" {
+                    probe.step("nearby", "waiting", asked);
+                    v = match tokio::time::timeout(Duration::from_secs(125), next(&mut ws)).await {
+                        Ok(Ok(v)) => v,
+                        Ok(Err(e)) => return Attempt::Fatal(e),
+                        Err(_) => return Attempt::Fatal(NEARBY_NO_ANSWER.into()),
+                    };
+                }
                 probe.step("pair", if v["t"] == "paired" { "ok" } else { "refused" }, asked);
                 if v["t"] != "paired" {
+                    if nearby {
+                        return Attempt::Fatal(match v["code"].as_str() { Some("denied") => NEARBY_DENIED, _ => NEARBY_NO_ANSWER }.into());
+                    }
                     return Attempt::Fatal("Pairing was refused".into());
                 }
                 let Some(id) = v["pc"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string) else {
@@ -782,7 +801,9 @@ pub fn guest_url(relay: &str, pc: &str) -> Result<String, String> {
         return Err("The computer gave an invalid identifier".into());
     }
     let mut url = url::Url::parse(relay).map_err(|_| bad())?;
-    if url.scheme() != "https"
+    // Plain http only for a self-hosted server on the local network.
+    let local_http = url.scheme() == "http" && secpar_network::server::valid_origin(relay.trim_end_matches('/'));
+    if (url.scheme() != "https" && !local_http)
         || url.host_str().is_none_or(str::is_empty)
         || !url.username().is_empty()
         || url.password().is_some()
@@ -792,7 +813,7 @@ pub fn guest_url(relay: &str, pc: &str) -> Result<String, String> {
     {
         return Err(bad());
     }
-    url.set_scheme("wss").map_err(|_| bad())?;
+    url.set_scheme(if local_http { "ws" } else { "wss" }).map_err(|_| bad())?;
     url.set_path("/v1/guest");
     url.query_pairs_mut().append_pair("pc", pc);
     Ok(url.to_string())
@@ -1002,6 +1023,46 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn a_device_nearby_waits_for_the_owner_and_hears_a_no() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pin: [u8; 32] = ring::digest::digest(&ring::digest::SHA256, cert.der()).as_ref().try_into().unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into())
+            .unwrap();
+        let accept = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7; 32]);
+        let server_token = token.clone();
+        let server = tokio::spawn(async move {
+            for allow in [true, false] {
+                let (s, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(accept.accept(s).await.unwrap()).await.unwrap();
+                let m: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                assert_eq!((m["t"].as_str(), m["device"].as_str()), (Some("nearby"), Some("Desktop")));
+                ws.send(Message::text(json!({"t":"nearby.waiting"}).to_string())).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let answer = if allow { json!({"t":"paired","pc":{"id":"pc1","name":"Den PC"},"token":server_token}) } else { json!({"t":"error","code":"denied","msg":"Not allowed"}) };
+                ws.send(Message::text(answer.to_string())).await.unwrap();
+                while let Some(Ok(m)) = ws.next().await {
+                    if m.is_close() {
+                        break;
+                    }
+                }
+            }
+        });
+        let p = Pairing { name: "Den PC".into(), hosts: vec!["127.0.0.1".into()], port: addr.port(), fingerprint: pin, otp: String::new(), relay_url: None, pc_id: Some("pc1".into()) };
+        let mut c = Connected::pair(p.clone(), "Desktop").await.unwrap();
+        assert_eq!((c.computer.name.as_str(), c.computer.token.as_str()), ("Den PC", token.as_str()));
+        c.socket.close(None).await.unwrap();
+        drop(c);
+        assert_eq!(Connected::pair(p, "Desktop").await.err().as_deref(), Some(NEARBY_DENIED));
+        server.await.unwrap();
+    }
+
     #[test]
     fn guest_url_turns_an_https_origin_into_the_guest_route() {
         assert_eq!(guest_url("https://relay.example.com", "abc-123_X").unwrap(), "wss://relay.example.com/v1/guest?pc=abc-123_X");
@@ -1087,7 +1148,7 @@ mod tests {
     }
     #[tokio::test]
     async fn guest_to_a_bad_relay_never_opens_a_socket() {
-        let e = Connected::guest("http://127.0.0.1:9", "pc1", "g", "F").await.err().unwrap();
+        let e = Connected::guest("http://relay.example.com", "pc1", "g", "F").await.err().unwrap();
         assert_eq!(e, "The computer gave an invalid relay address");
     }
 }
@@ -1173,3 +1234,15 @@ mod integration;
 #[cfg(test)]
 #[path = "route_tests.rs"]
 mod route_tests;
+
+#[cfg(test)]
+mod self_hosted_relay_tests {
+    use super::guest_url;
+    #[test]
+    fn plain_http_relays_only_on_the_local_network() {
+        assert_eq!(guest_url("https://relay.secpar.win", "pc1").unwrap(), "wss://relay.secpar.win/v1/guest?pc=pc1");
+        assert_eq!(guest_url("http://192.168.1.20:8787", "pc1").unwrap(), "ws://192.168.1.20:8787/v1/guest?pc=pc1");
+        assert!(guest_url("http://relay.example.com", "pc1").is_err());
+        assert!(guest_url("http://8.8.8.8", "pc1").is_err());
+    }
+}

@@ -28,6 +28,14 @@ struct State {
     #[serde(default)]
     friends: Vec<Device>,
     locked: bool,
+    /// Devices on this network waiting for Allow or Deny.
+    #[serde(default)]
+    nearby: Vec<Nearby>,
+}
+#[derive(Clone, Default, Deserialize)]
+struct Nearby {
+    id: String,
+    name: String,
 }
 enum Command {
     Refresh,
@@ -37,6 +45,8 @@ enum Command {
     Disconnect(String),
     /// Several sessions at once, in one command, so none is lost to a full queue.
     DisconnectAll(Vec<String>),
+    /// Allow or deny a device on this network: its request id.
+    Nearby(String, bool),
     Friend { id: String, keyboard: Option<bool>, mouse: Option<bool>, connect: Option<&'static str> },
     /// Linux: the udev rule and modules for virtual controllers, after the system password prompt.
     SetupControllers,
@@ -119,6 +129,12 @@ impl Panel {
                                 Ok(ready) => Event::Wake(ready),
                                 Err(e) => Event::Error(e),
                             },
+                            Command::Nearby(id, allow) => {
+                                match local_host::call("nearby_answer", json!({"id":id,"allow":allow})).await {
+                                    Ok(_) => Event::State(snapshot().await),
+                                    Err(e) => Event::Error(e),
+                                }
+                            }
                             Command::Disconnect(id) => {
                                 match local_host::call("disconnect_friend", json!({"id":id})).await {
                                     Ok(_) => Event::State(snapshot().await),
@@ -166,6 +182,8 @@ impl Panel {
                     }
                     devices
                 },
+                // A device on this network asking to connect (SECPAR_REVIEW_NEARBY_ASK).
+                nearby: std::env::var_os("SECPAR_REVIEW_NEARBY_ASK").map(|_| vec![Nearby { id: "n1".into(), name: "Kitchen laptop".into() }]).unwrap_or_default(),
                 friends: Vec::new(),
                 locked: false,
             }),
@@ -177,7 +195,7 @@ impl Panel {
             } else {
                 Vec::new()
             },
-            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"allow_mic":false,"allow_cam":false,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080","cap_games":std::env::var_os("SECPAR_REVIEW_CAP_GAMES_OFF").is_none()},"vdd":true,"displays":[],"encoders":review_encoders(),"pad":{"ok":true,"text":"Gamepad ready"},"mic":{"ok":true,"text":"Apps see it as Secpar Microphone"},"cam":{"ok":true,"text":"Apps see it as Secpar Camera"}}),
+            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"allow_mic":false,"allow_cam":false,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080","cap_games":std::env::var_os("SECPAR_REVIEW_CAP_GAMES_OFF").is_none(),"relay_for_others":true,"relay_upload_mbps":10,"relay_monthly_gb":100},"relay":{"state":"on","relaying":2,"month_bytes":3_400_000_000u64},"vdd":true,"displays":[],"encoders":review_encoders(),"pad":{"ok":true,"text":"Gamepad ready"},"mic":{"ok":true,"text":"Apps see it as Secpar Microphone"},"cam":{"ok":true,"text":"Apps see it as Secpar Camera"}}),
             error: String::new(),
             busy: false,
             refreshing: false,
@@ -235,6 +253,14 @@ impl Panel {
     }
     /// Ends that friend's or device's session on this computer.
     pub fn disconnect(&mut self, id: String) {self.send(Command::Disconnect(id));}
+    /// Devices on this network asking to connect: (request id, name).
+    pub fn nearby_asks(&self) -> Vec<(String, String)> {
+        self.state.as_ref().map(|s| s.nearby.iter().map(|n| (n.id.clone(), n.name.clone())).collect()).unwrap_or_default()
+    }
+    pub fn answer_nearby(&mut self, id: String, allow: bool) {
+        if let Some(state) = self.state.as_mut() { state.nearby.retain(|n| n.id != id); }
+        self.send(Command::Nearby(id, allow));
+    }
     fn send(&mut self, command: Command) {
         if self.sample {
             return;
@@ -453,6 +479,7 @@ impl Panel {
                 self.devices_ui(ui, &config);
                 self.setting_toggle(ui, &config, "previews", "Desktop preview", TIP_PREVIEW);
             });
+            if config.get("relay_for_others").is_some() { design::group(ui, "Community", |ui| self.relay_ui(ui, &config)); }
             design::group(ui, "Startup", |ui| {
                 self.setting_toggle(ui, &config, "autostart", "Start in tray", TIP_TRAY);
                 if !pad_ok {ui.horizontal(|ui| {
@@ -700,6 +727,7 @@ impl Panel {
                 self.devices_ui(ui, &config);
                 self.setting_toggle(ui,&config,"previews","Desktop preview",TIP_PREVIEW);
             });
+            if config.get("relay_for_others").is_some() { design::group(ui, "Community", |ui| self.relay_ui(ui, &config)); }
             design::group(ui, "Startup", |ui| {
                 self.setting_toggle(ui,&config,"autostart","Start in tray",TIP_TRAY);
                 self.setting_toggle(ui,&config,"anywhere","UPnP",TIP_UPNP);
@@ -747,6 +775,27 @@ impl Panel {
             self.send(Command::Patch(json!({ key: value })));
         }
     }
+    /// "Relay for others": the switch, then its two limits and how it is doing while it is on.
+    fn relay_ui(&mut self, ui: &mut egui::Ui, config: &Value) {
+        self.setting_toggle(ui, config, "relay_for_others", "Relay for others", TIP_RELAY);
+        if config["relay_for_others"].as_bool() != Some(true) { return; }
+        let upload = [5u64, 10, 25, 50];
+        let chosen = upload.iter().position(|v| Some(*v) == config["relay_upload_mbps"].as_u64()).unwrap_or(usize::MAX);
+        if let Some(i) = design::choice_row(ui, "relay-upload", "Upload limit", &["5 Mbps", "10 Mbps", "25 Mbps", "50 Mbps"], chosen) {
+            self.send(Command::Patch(json!({"relay_upload_mbps": upload[i]})));
+        }
+        let monthly = [50u64, 100, 250, 0];
+        let chosen = monthly.iter().position(|v| Some(*v) == config["relay_monthly_gb"].as_u64()).unwrap_or(usize::MAX);
+        if let Some(i) = design::choice_row(ui, "relay-monthly", "Monthly limit", &["50 GB", "100 GB", "250 GB", "None"], chosen) {
+            self.send(Command::Patch(json!({"relay_monthly_gb": monthly[i]})));
+        }
+        if let Some((good, text)) = relay_status(&self.settings["relay"]) {
+            ui.horizontal(|ui| {
+                design::dot(ui, if good { design::ACCENT } else { design::MUTED });
+                ui.label(egui::RichText::new(text).size(12.).color(design::MUTED));
+            });
+        }
+    }
     /// Microphones and cameras from devices: one switch for both (owner, 2026-12-18). It shows on
     /// when either is on, and sets both. An older host service without them hides the row.
     fn devices_ui(&mut self, ui: &mut egui::Ui, config: &Value) {
@@ -772,6 +821,23 @@ const TIP_CLIP: &str = "Copy on one computer, paste on the other.";
 const TIP_DEVICES: &str = "Devices can send their microphone and camera here. Apps see them as Secpar Microphone and Secpar Camera.";
 const TIP_PREVIEW: &str = "Your devices and friends see a still of this desktop in their Computers list.";
 const TIP_TRAY: &str = "Secpar starts with this computer and waits in the tray.";
+const TIP_RELAY: &str = "Forwards other people's encrypted streams when they can't connect directly. Pauses while this computer streams.";
+/// The relay's state under its limits: (working?, text). None before the host has said.
+fn relay_status(v: &Value) -> Option<(bool, String)> {
+    let gb = v["month_bytes"].as_u64().unwrap_or(0) as f64 / 1e9;
+    let month = if gb >= 0.05 { format!(" · {gb:.1} GB this month") } else { String::new() };
+    Some(match v["state"].as_str()? {
+        "on" => match v["relaying"].as_u64().unwrap_or(0) {
+            0 => (true, format!("Ready{month}")),
+            n => (true, format!("Relaying for {n}{month}")),
+        },
+        "paused" => (false, format!("Paused while streaming{month}")),
+        "limit" => (false, "Monthly limit reached".into()),
+        "unreachable" => (false, "Not reachable. Forward UDP 3478–3486 to this computer.".into()),
+        "starting" => (false, "Starting".into()),
+        _ => return None,
+    })
+}
 const TIP_UPNP: &str = "Asks your router to open a port, so devices outside your network can connect directly.";
 /// Review samples: the GPU in SECPAR_REVIEW_ENCODER (nvenc, amf or qsv) is the one available.
 fn review_encoders() -> Value {
@@ -948,5 +1014,21 @@ mod controller_setup_tests {
             let ok = std::process::Command::new("/bin/sh").args(["-n", "-c", super::CONTROLLER_SETUP]).status().unwrap().success();
             assert!(ok, "the setup script must parse");
         }
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::relay_status;
+    use serde_json::json;
+
+    #[test]
+    fn the_relay_line_is_short_and_says_what_matters() {
+        assert_eq!(relay_status(&json!({"state":"on","relaying":0,"month_bytes":0})), Some((true, "Ready".into())));
+        assert_eq!(relay_status(&json!({"state":"on","relaying":2,"month_bytes":3_400_000_000u64})), Some((true, "Relaying for 2 · 3.4 GB this month".into())));
+        assert_eq!(relay_status(&json!({"state":"paused","month_bytes":0})), Some((false, "Paused while streaming".into())));
+        assert_eq!(relay_status(&json!({"state":"limit"})).unwrap().1, "Monthly limit reached");
+        assert_eq!(relay_status(&json!({"state":"off"})), None);
+        assert_eq!(relay_status(&json!({})), None);
     }
 }

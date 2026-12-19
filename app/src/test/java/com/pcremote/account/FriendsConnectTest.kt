@@ -137,6 +137,16 @@ class FriendsConnectTest {
             listOf(turn.host, turn.port.toString(), turn.user, turn.pass, turn.tlsHost, turn.tlsPort.toString()))
     }
 
+    @Test fun `community relays beside Secpar's are plain addresses with credentials`() {
+        val t = kotlinx.serialization.json.Json.parseToJsonElement("""{"server":"turn.example.com:3478","username":"u","credential":"p","relays":[
+            {"server":"203.0.113.9:3478","username":"1:secpar","credential":"c"},
+            {"server":"evil.example.com:3478","username":"1:secpar","credential":"c"},
+            {"server":"203.0.113.300:3478","username":"1:secpar","credential":"c"},
+            {"server":"198.51.100.2:3478","username":"1:secpar"}]}""") as kotlinx.serialization.json.JsonObject
+        val r = api(Fake()).communityRelays(t)
+        assertEquals(listOf("203.0.113.9:3478"), r.map { "${it.host}:${it.port}" })
+    }
+
     @Test fun `a claim answer that could add a path or a query is refused`() {
         for (relay in listOf("https://relay.example.com/x", "https://relay.example.com?a=b", "http://relay.example.com", "https://a@relay.example.com",
             "https://relay.example.com#f", "wss://relay.example.com", "https://relay.example.com/../v1")) {

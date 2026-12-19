@@ -18,7 +18,7 @@ data class PairUri(val name: String, val hosts: List<String>, val port: Int, val
             val pc = q["pc"]
             if (relay != null) {
                 val u = runCatching { java.net.URI(relay) }.getOrNull() ?: return null
-                if (u.scheme != "wss" || u.host.isNullOrEmpty() || u.userInfo != null || u.fragment != null ||
+                if (!(u.scheme == "wss" || u.scheme == "ws" && com.pcremote.account.AccountServer.localHost(u.host.orEmpty().lowercase())) || u.host.isNullOrEmpty() || u.userInfo != null || u.fragment != null ||
                     u.path != "/v1/phone" || pc.isNullOrBlank()) return null
             }
             val hosts = q["h"].orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }

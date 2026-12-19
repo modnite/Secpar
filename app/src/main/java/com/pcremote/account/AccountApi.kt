@@ -13,10 +13,10 @@ import java.net.URI
 import java.net.URLDecoder
 import java.util.concurrent.TimeUnit
 
-/** Only this fixed service receives the account session. No redirects or custom trust manager. */
-private const val ORIGIN = "https://accounts.secpar.win"
+/** Only the account server in use ([AccountServer]) receives the account session. No redirects or custom trust manager. */
 private const val MAX_BODY = 256 * 1024
 private val HEX64 = Regex("[a-f0-9]{64}")
+private val IPV4_PORT = Regex("((?:\\d{1,3}\\.){3}\\d{1,3}):(\\d{1,5})")
 private val DIRECTORY_QUERY = Regex("q=[a-z0-9_]{1,30}")
 private val UUID = Regex("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
 private const val UUID_PATTERN = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"
@@ -35,7 +35,7 @@ private val ALLOWED_PATHS = listOf(
     Regex("/v1/(me|me/visibility|me/avatar|computers|friends|blocks|directory|requests|friend-computers|owner-pairings)"),
     // One profile photo, by username and version.
     Regex("/v1/avatars/[a-z0-9_]{3,30}/[a-f0-9]{12}"),
-    Regex("/v1/friends/by-username/[a-z0-9_]{3,30}"),
+    Regex("/v1/friends/by-username/[a-z0-9_]{3,30}(%40[a-z0-9.:-]{3,253})?"),
     Regex("/v1/friends/$UUID_PATTERN(/accept|/settings)?"),
     Regex("/v1/blocks/$UUID_PATTERN"),
     Regex("/v1/requests/$UUID_PATTERN(/approve|/claim|/revoke)?"),
@@ -45,12 +45,12 @@ private val ALLOWED_PATHS = listOf(
     Regex("/v1/devices/relay"),
 )
 
-/** True for an https URL on the account service with an allowed path, no fragment, and a query only on the directory. */
+/** True for a URL on the account server in use with an allowed path, no fragment, and a query only on the directory. */
 internal fun transportAllows(url: String): Boolean {
     val u = try { URI(url) } catch (_: Exception) { return false }
     val path = u.rawPath ?: return false
     val queryOk = u.rawQuery == null || (path == "/v1/directory" && DIRECTORY_QUERY.matches(u.rawQuery))
-    return u.scheme == "https" && u.rawAuthority == "accounts.secpar.win" && queryOk && u.rawFragment == null &&
+    return u.scheme == AccountServer.scheme() && u.rawAuthority == AccountServer.authority() && queryOk && u.rawFragment == null &&
         ALLOWED_PATHS.any { it.matches(path) }
 }
 
@@ -68,7 +68,7 @@ open class AccountException(val kind: AccountError, detail: String? = null) : Ex
     AccountError.RATE_LIMITED -> "Too many attempts. Please wait and try again."
     AccountError.FRIEND_UNAVAILABLE -> "No one with that username can be added."
     AccountError.REQUEST_GONE -> "This friend request is no longer available."
-    AccountError.BAD_NAME -> "Enter a username of 3 to 30 letters, numbers or underscores."
+    AccountError.BAD_NAME -> "Enter a username, or username@server for someone on another server."
     AccountError.INPUT_NOT_ALLOWED -> "This friend may not use the keyboard or mouse."
     AccountError.REQUEST_ANSWERED -> "Request already answered"
     AccountError.HOST_NOT_SHARING -> "That computer is offline, or it needs the latest Secpar."
@@ -506,7 +506,7 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
     override suspend fun photo(handle: String, version: String): ByteArray = withContext(Dispatchers.IO) {
         argument(AccountText.cleanUsername(handle) == handle && Avatars.VERSION.matches(version))
         val token = bearer ?: throw AccountException(AccountError.SIGN_IN_REQUIRED)
-        val response = try { transport.execute(AccountRequest("GET", "$ORIGIN/v1/avatars/$handle/$version", token, null)) }
+        val response = try { transport.execute(AccountRequest("GET", "${AccountServer.origin}/v1/avatars/$handle/$version", token, null)) }
             catch (e: AccountException) { throw e } catch (_: java.io.IOException) { throw AccountException(AccountError.NETWORK) }
         if (response.status !in 200..299 || response.body.isEmpty() || response.body.size > Avatars.MAX_UPLOAD) throw AccountException(AccountError.REQUEST_FAILED)
         response.body
@@ -562,7 +562,12 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
                 val port = server.substringAfterLast(':', "").toIntOrNull()?.takeIf { it in 1..65535 }
                 if (port != null) {
                     if (attempt > 1) note("guest relay credentials on try $attempt")
-                    return com.pcremote.remote.TurnServer(host, port, t.text("username"), t.text("credential"), host, 443)
+                    val secpar = com.pcremote.remote.TurnServer(host, port, t.text("username"), t.text("credential"), host, 443)
+                    val community = communityRelays(t)
+                    if (community.isEmpty()) return secpar
+                    val chosen = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.pcremote.remote.RelayPick.pick(secpar, community) }
+                    note(if (chosen === secpar) "Secpar's relay, ${community.size} community relays slower" else "a community relay of ${community.size}")
+                    return chosen
                 }
                 note("guest relay try $attempt: answer not understood")
             } catch (e: CancellationException) {
@@ -575,6 +580,18 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
         note("no relay credentials, joining without the relay")
         return null
     }
+
+    /** Community relays listed beside Secpar's: a plain `a.b.c.d:port` and credentials, at most eight. */
+    internal fun communityRelays(t: JsonObject): List<com.pcremote.remote.TurnServer> =
+        (t["relays"] as? kotlinx.serialization.json.JsonArray).orEmpty().take(8).mapNotNull { e ->
+            val r = e as? JsonObject ?: return@mapNotNull null
+            fun text(k: String) = (r[k] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotEmpty() && it.length <= 512 }
+            val server = text("server") ?: return@mapNotNull null
+            val m = IPV4_PORT.matchEntire(server) ?: return@mapNotNull null
+            val port = m.groupValues[2].toInt().takeIf { it in 1..65535 } ?: return@mapNotNull null
+            if (m.groupValues[1].split('.').any { it.toInt() > 255 }) return@mapNotNull null
+            com.pcremote.remote.TurnServer(m.groupValues[1], port, text("username") ?: return@mapNotNull null, text("credential") ?: return@mapNotNull null)
+        }
 
     /** A line in the app log, which Send logs includes. Unit tests have no Android log. */
     private fun note(line: String) { runCatching { android.util.Log.w("SecparAccount", line) } }
@@ -595,7 +612,7 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
 
     override suspend fun friendAction(action: FriendAction, id: String) {
         // The value goes into the URL path, so only a clean username or an account id gets through.
-        val clean = if (action == FriendAction.INVITE) AccountText.cleanUsername(id) == id else UUID.matches(id)
+        val clean = if (action == FriendAction.INVITE) AccountText.cleanUsername(id.replace("%40", "@")) == id else UUID.matches(id)
         if (!clean) throw AccountException(AccountError.BAD_NAME)
         call(action.method, action.path(id))
     }
@@ -632,7 +649,7 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
     private suspend fun call(method: String, path: String, body: JsonObject? = null, authenticated: Boolean = true, plain: Boolean = false, image: ByteArray? = null): JsonElement = withContext(Dispatchers.IO) {
         val token = if (authenticated) bearer ?: throw AccountException(AccountError.SIGN_IN_REQUIRED) else null
         try {
-            val response = transport.execute(AccountRequest(method, ORIGIN + path, token, body?.toString(), image))
+            val response = transport.execute(AccountRequest(method, AccountServer.origin + path, token, body?.toString(), image))
             valid(response.body.size <= MAX_BODY)
             val data = if (response.body.isEmpty()) JsonNull else Json.parseToJsonElement(response.body.decodeToString(throwOnInvalidSequence = true))
             if (response.status !in 200..299) {
@@ -722,7 +739,7 @@ private fun checkedPair(link: String, fp: String): PairUri {
         valid(pair.hosts.size <= 16 && pair.hosts.all(::numericIp))
         pair.relayUrl?.let { relay ->
             val u = URI(relay)
-            valid(u.scheme == "wss" && !u.host.isNullOrEmpty() && u.userInfo == null && u.fragment == null && u.path == "/v1/phone")
+            valid((u.scheme == "wss" || u.scheme == "ws" && AccountServer.localHost(u.host.orEmpty().lowercase())) && !u.host.isNullOrEmpty() && u.userInfo == null && u.fragment == null && u.path == "/v1/phone")
             valid(!pair.pcId.isNullOrBlank() && query(u.rawQuery ?: invalid())["pc"] == pair.pcId)
         }
         pair

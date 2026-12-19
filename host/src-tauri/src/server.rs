@@ -57,12 +57,21 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let agent = crate::agent::Agent::start(&identity, store.clone(), host, "0.0.0.0:48999".parse()?, Duration::from_secs(30)).await?;
     if let Some(url) = remote::url() {
         tokio::spawn(remote::rendezvous::run(agent.clone(), store.clone(), url.into()));
-        // Friends connect through Secpar's own relay.
-        if url != secpar_host_core::rendezvous::FRIENDS_URL {
-            tokio::spawn(remote::rendezvous::run(agent.clone(), store.clone(), secpar_host_core::rendezvous::FRIENDS_URL.into()));
+        // Friends connect through the account server's relay: Secpar's own, or a self-hosted one.
+        match &account {
+            Ok(account) => {
+                let (agent, store) = (agent.clone(), store.clone());
+                tokio::spawn(secpar_host_core::rendezvous::follow_account(account.clone(), Some(url.to_string()), move |base| {
+                    tokio::spawn(remote::rendezvous::run(agent.clone(), store.clone(), base))
+                }));
+            }
+            Err(_) if url != secpar_host_core::rendezvous::FRIENDS_URL => {
+                tokio::spawn(remote::rendezvous::run(agent.clone(), store.clone(), secpar_host_core::rendezvous::FRIENDS_URL.into()));
+            }
+            Err(_) => {}
         }
     }
-    let _mdns = mdns::Advert::start(store.lock().unwrap().pc_id(), &win::sys::pc_name());
+    let _mdns = mdns::Advert::start(store.lock().unwrap().pc_id(), &win::sys::pc_name(), &identity.fingerprint_hex);
     crate::log::line(&format!("server: up in session {}", win::session::current()));
 
     let ui = broadcast::channel::<Value>(32).0;
@@ -88,6 +97,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 Event::GuestDisconnected { guest } => {
                     names.lock().unwrap().remove(guest);
                 }
+                Event::NearbyAsk { device, .. } => crate::notify::show(&format!("{device} wants to connect"), "Allow or deny it in Secpar."),
                 _ => {}
             }
             let _ = tx.send(json!({"ev": if matches!(e, Event::Paired { .. }) { "paired" } else { "devices" }}));
@@ -98,7 +108,19 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // The virtual display exists only while a device streams: remove one left behind.
     tokio::task::spawn_blocking(crate::win::vdd::clear);
 
-    if let Ok(account) = &account { tokio::spawn(account.clone().run()); }
+    if let Ok(account) = &account {
+        tokio::spawn(account.clone().run());
+        let (s, a) = (store.clone(), agent.clone());
+        tokio::spawn(secpar_host_core::community_relay::run(
+            account.clone(),
+            dir.clone(),
+            move || {
+                let c = s.lock().unwrap().config().clone();
+                secpar_host_core::community_relay::Limits { on: c.relay_for_others, upload_mbps: c.relay_upload_mbps, monthly_gb: c.relay_monthly_gb }
+            },
+            move || !a.connected().is_empty(),
+        ));
+    }
     let app = Arc::new(App { store, agent, fp: identity.fingerprint_hex.clone(), identity, account, outgoing, net, friends });
     let weak = Arc::downgrade(&app);
     if let Ok(account) = &app.account {
@@ -126,8 +148,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                     names.dedup();
                     names
                 };
+                let relay = secpar_host_core::rendezvous::relay_for(&account.origin().await);
                 let store = app.store.lock().unwrap();
-                secpar_host_core::account::Presence::new(true, store.pc_id(), Some(secpar_host_core::rendezvous::FRIENDS_URL))
+                secpar_host_core::account::Presence::new(true, store.pc_id(), Some(&relay))
                     .with_viewers(viewers)
             };
             account.set_presence(presence).await;

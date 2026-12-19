@@ -49,8 +49,21 @@ object AccountText {
     val UUID_ID = Regex("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
     private val USERNAME = Regex("[a-z0-9_]{3,30}")
 
-    /** A username as the server expects it: trimmed, one leading @ removed, lower case. Null when it is not valid. */
-    fun cleanUsername(raw: String): String? = raw.trim().removePrefix("@").lowercase().takeIf { USERNAME.matches(it) }
+    private val SERVER = Regex("(?![.:-])[a-z0-9.:-]{3,253}")
+
+    /**
+     * A username as the server expects it: trimmed, one leading @ removed, lower case. Null when it is not valid.
+     * Someone on another Secpar server is `name@server`; the `@` goes into the path as `%40`.
+     */
+    fun cleanUsername(raw: String): String? {
+        val name = raw.trim().removePrefix("@").lowercase()
+        val user = name.substringBefore('@')
+        val server = name.substringAfter('@', "").takeIf { '@' in name }
+        if (!USERNAME.matches(user)) return null
+        if (server == null) return user
+        val serverOk = SERVER.matches(server) && ('.' in server || server.startsWith("localhost"))
+        return if (serverOk) "$user%40$server" else null
+    }
 }
 
 /** Main-dispatcher controller. Every asynchronous operation belongs to one login generation. */
@@ -201,6 +214,18 @@ class AccountController(
             catch (e: Exception) {
                 if (epoch == generation) { mutable.value = state.value.copy(busy = false); done(message(e)) }
             }
+        }
+    }
+
+    /** Use another account server (null: Secpar's). It is saved only once it answers like one. */
+    fun setServer(server: String?, done: (String?) -> Unit) {
+        if (!state.value.ready || state.value.busy || session != null) return
+        mutable.value = state.value.copy(busy = true, error = null)
+        scope.launch {
+            val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { serverAnswers(server ?: AccountServer.DEFAULT) }
+            if (ok) AccountServer.use(server)
+            mutable.value = state.value.copy(busy = false)
+            done(if (ok) null else "Can't reach that server.")
         }
     }
 

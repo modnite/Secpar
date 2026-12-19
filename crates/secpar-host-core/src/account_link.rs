@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 pub const ORIGIN: &str = "https://accounts.secpar.win";
 
+pub use secpar_network::server::valid_origin;
+
 #[derive(Deserialize)]
 pub struct Challenge {
     pub challenge: String,
@@ -26,9 +28,8 @@ pub struct Proof {
     pub certificate: String,
     pub proof: String,
 }
-
 pub fn prove(identity: &dyn IdentitySource, challenge: Challenge, name: &str) -> Result<Proof, String> {
-    if challenge.origin != ORIGIN
+    if !valid_origin(&challenge.origin)
         || challenge.challenge.len() != 64
         || !challenge
             .challenge
@@ -51,7 +52,7 @@ pub fn prove(identity: &dyn IdentitySource, challenge: Challenge, name: &str) ->
     }
     let header = serde_json::json!({"alg":"ES256","typ":"secpar-host-enrollment+jwt"});
     let claims = serde_json::json!({
-        "iss":"secpar-host","aud":ORIGIN,"sub":challenge.owner,
+        "iss":"secpar-host","aud":challenge.origin,"sub":challenge.owner,
         "purpose":"secpar-host-enrollment","challenge":challenge.challenge,
         "tls_fingerprint":ring::digest::digest(&ring::digest::SHA256, identity.certificate()).as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>(),"name":name.trim(),
         "platform":std::env::consts::OS,
@@ -82,4 +83,5 @@ pub fn prove(identity: &dyn IdentitySource, challenge: Challenge, name: &str) ->
         proof: format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.as_ref())),
     })
 }
+
 

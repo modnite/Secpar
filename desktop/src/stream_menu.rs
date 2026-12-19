@@ -383,6 +383,32 @@ impl App {
     }
     /// The Files panel over the right of the running stream (owner, 2026-12-15), and files dropped
     /// on the stream: sent to the folder open in Files, or the computer's received files folder.
+    /// A device on the streamed computer's network asking to connect. Any trusted device may
+    /// answer it, so it shows over the stream, paired with the system popup.
+    pub(super) fn nearby_asks_overlay(&mut self,ctx:&egui::Context) {
+        let Some((id,name))=self.nearby_asks.first().cloned() else {return};
+        let top=ctx.content_rect().center_top()+Vec2::new(0.,56.);
+        egui::Area::new(egui::Id::new("stream-nearby-ask")).order(egui::Order::Foreground)
+            .pivot(Align2::CENTER_TOP).fixed_pos(top).show(ctx,|ui|{
+                egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9,12,16,235)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57)))
+                    .corner_radius(18).inner_margin(egui::Margin{left:14,right:6,top:5,bottom:5}).show(ui,|ui|{
+                        ui.horizontal(|ui|{
+                            ui.spacing_mut().item_spacing.x=8.;
+                            let (r,_)=ui.allocate_exact_size(Vec2::new(14.,14.),Sense::hover());
+                            icon(ui,Icon::Users,r,design::ACCENT);
+                            let who=if name.is_empty() {"A device"} else {name.as_str()};
+                            ui.add(egui::Label::new(egui::RichText::new(format!("{who} wants to connect")).size(13.).color(TEXT)).truncate());
+                            let mut answer=None;
+                            if ui.add(design::pill("Allow",true)).clicked() {answer=Some(true);}
+                            if ui.add(design::pill("Deny",false)).clicked() {answer=Some(false);}
+                            if let Some(allow)=answer {
+                                self.nearby_asks.retain(|(known,_)|*known!=id);
+                                self.send(Command::NearbyAnswer(id.clone(),allow));
+                            }
+                        });
+                    });
+            });
+    }
     pub(super) fn files_panel(&mut self,ctx:&egui::Context) {
         let streamed=self.computer.as_ref().filter(|_|!self.guest_session && self.texture.is_some()).map(|c|c.id.clone());
         let Some(id)=streamed else {self.files_panel_open=false;self.files_panel_bounds=None;return};

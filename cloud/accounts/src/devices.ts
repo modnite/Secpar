@@ -4,8 +4,9 @@
 // copy while this service is unreachable.
 import { importX509, exportJWK, jwtVerify, SignJWT, type JWTPayload } from "jose";
 import { EFFECTIVE } from "./settings";
+import { nearby } from "./relays";
 
-interface Environment { DB: D1Database; PUBLIC_ORIGIN: string; RELAY?: { credentials(): Promise<string> } }
+interface Environment { DB: D1Database; PUBLIC_ORIGIN: string; RELAY?: { credentials(): Promise<string> }; COMMUNITY_RELAYS?: string }
 interface Owner { id: string }
 interface Helpers {
   body(request: Request): Promise<Record<string, unknown>>;
@@ -54,7 +55,7 @@ const second = () => new Promise((done) => setTimeout(done, 1000));
 
 /** Credentials for the relay, good for a few hours, from the relay service
  * Secpar already runs. The relay only carries the tunnel's encrypted packets. */
-async function relay(env: Environment, api: Helpers): Promise<Response> {
+async function relay(request: Request, env: Environment, api: Helpers): Promise<Response> {
   if (!env.RELAY) api.fail(503, "relay_not_configured");
   // The relay service retries the TURN service and falls back to recent credentials itself; this
   // only keeps a lost or hung call here from becoming a 500 after the client gave up.
@@ -68,7 +69,8 @@ async function relay(env: Environment, api: Helpers): Promise<Response> {
   const { iceServers } = JSON.parse(answer) as { iceServers?: Ice | Ice[] };
   for (const server of [iceServers ?? []].flat()) {
     const url = [server.urls ?? []].flat().find((u) => /^turn:[^?]+:\d+\?transport=udp$/.test(u));
-    if (url && server.username && server.credential) return json({ server: url.slice(5).split("?")[0], username: server.username, credential: server.credential });
+    // Community relays near the asker go alongside; the apps ping them all and use the closest.
+    if (url && server.username && server.credential) return json({ server: url.slice(5).split("?")[0], username: server.username, credential: server.credential, relays: await nearby(env, request) });
   }
   return api.fail(502, "relay_answer_not_understood");
 }
@@ -146,7 +148,7 @@ export async function deviceKeyRoutes(request: Request, env: Environment, api: H
   const device = await q(env, "SELECT * FROM devices WHERE fingerprint=? AND hosts=1", fingerprint).first<Device>();
   // A removed device and one that never hosted look the same from outside.
   if (!device) api.fail(404, "device_not_found");
-  if (purpose === "secpar-relay") return relay(env, api);
+  if (purpose === "secpar-relay") return relay(request, env, api);
   if (purpose === "secpar-knocks") {
     // Answers to earlier knocks first, then wait a while for new ones.
     const answers = Array.isArray(payload.answers) ? (payload.answers as { device?: unknown; candidates?: unknown }[]).slice(0, 8) : [];
@@ -217,7 +219,7 @@ export async function deviceRoutes(request: Request, env: Environment, me: Owner
 
   if (path === "/v1/devices/relay" && method === "POST") {
     await api.limit(request, env, "device_relay", 20);
-    return relay(env, api);
+    return relay(request, env, api);
   }
 
   // A device of this account asks one of its hosting devices to meet it at the

@@ -1,9 +1,10 @@
 import { removeComputer, removedFor, removeFromHost } from "./linked";
 import { importX509, exportJWK, calculateJwkThumbprint, jwtVerify, type JWTPayload } from "jose";
 import { ownerRoutes } from "./ownership";
+import { hostRelayRoutes, nearby } from "./relays";
 import { EFFECTIVE, flags, friendSettings, saveSettings } from "./settings";
 
-interface Environment { DB: D1Database; PUBLIC_ORIGIN: string; GRANT_PRIVATE_JWK: string }
+interface Environment { DB: D1Database; PUBLIC_ORIGIN: string; GRANT_PRIVATE_JWK: string; COMMUNITY_RELAYS?: string }
 interface Owner { id: string }
 interface Helpers {
   body(request: Request): Promise<Record<string, unknown>>;
@@ -33,11 +34,15 @@ export async function hostRoutes(request: Request, env: Environment, me: Owner|n
     if(!token) api.fail(401,"host_auth_required");
     const machine=await q(env,"SELECT k.computer,c.owner,k.certificate_fp,c.name,c.platform,k.credential_hash FROM host_keys k JOIN computers c ON c.id=k.computer WHERE k.credential_hash=?",await api.hash(token)).first<Machine>();
     if(!machine) api.fail(401,"host_credential_revoked");
-    if(method!=="GET"&&path!=="/v1/host/heartbeat") api.changed?.(machine.owner);
+    if(method!=="GET"&&path!=="/v1/host/heartbeat"&&!path.startsWith("/v1/host/relay")) api.changed?.(machine.owner);
     const ownerResponse = await ownerRoutes(request, env, null, machine, api);
     if(ownerResponse) return ownerResponse;
     const {credential_hash: _credentialHash, ...publicMachine} = machine;
     if(path==="/v1/host/status" && method==="GET") return json(publicMachine);
+    const relayResponse = await hostRelayRoutes(request, env, machine, api);
+    if(relayResponse) return relayResponse;
+    // Community relays near this computer, for when nobody can reach it directly.
+    if(path==="/v1/host/relays" && method==="GET") return json({relays: await nearby(env, request)});
     if(path==="/v1/host/heartbeat" && method==="POST") {
       await api.limit(request,env,"host_heartbeat",120);
       // Old hosts send nothing, which means not sharing. A host sharing with friends says so
@@ -55,7 +60,8 @@ export async function hostRoutes(request: Request, env: Environment, me: Owner|n
         pc=presence.pc;
         try {
           const url=new URL(String(presence.relay));
-          if(url.protocol!=="https:"||url.username||url.password||url.search||url.hash||url.pathname!=="/") throw new Error("relay");
+          // Plain http only for a self-hosted server on the local network, whose relay is itself.
+          if((url.protocol!=="https:"&&!(url.protocol==="http:"&&url.origin===new URL(env.PUBLIC_ORIGIN).origin))||url.username||url.password||url.search||url.hash||url.pathname!=="/") throw new Error("relay");
           relay=url.origin;
         } catch { api.fail(400,"invalid_presence"); }
       }
@@ -178,12 +184,14 @@ export async function hostRoutes(request: Request, env: Environment, me: Owner|n
     api.changed?.(me.id);
     return json({removed:true,signed_out:removed.signedOut});
   }
-  if(path==="/v1/friend-computers"&&method==="GET") {
-    const rows=await q(env,"SELECT c.id,c.name,c.platform,c.owner,o.handle AS owner_handle,o.avatar AS owner_avatar,COALESCE(s.connect,'ask') AS connect,"+EFFECTIVE+" FROM computers c JOIN accounts o ON o.id=c.owner JOIN host_keys k ON k.computer=c.id JOIN friends f ON (f.a=? AND f.b=c.owner) OR (f.b=? AND f.a=c.owner) LEFT JOIN friend_settings s ON s.owner=c.owner AND s.friend=? WHERE f.state='accepted' AND k.sharing=1 AND k.last_seen>? AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.owner=? AND b.blocked=c.owner) OR (b.owner=c.owner AND b.blocked=?))",me.id,me.id,me.id,now()-90,me.id,me.id).all();
-    // What the owner lets this account do there, so a client can say so before asking.
-    return json(flags(rows.results));
-  }
   return null;
+}
+
+/** Friends' computers on this server that `account` may ask to use, with what the owner lets it do
+ * there, so a client can say so before asking. Also answers other servers for their people. */
+export async function friendComputers(env: Environment, account: string): Promise<Record<string, unknown>[]> {
+  const rows=await q(env,"SELECT c.id,c.name,c.platform,c.owner,o.handle AS owner_handle,o.avatar AS owner_avatar,COALESCE(s.connect,'ask') AS connect,"+EFFECTIVE+" FROM computers c JOIN accounts o ON o.id=c.owner JOIN host_keys k ON k.computer=c.id JOIN friends f ON (f.a=? AND f.b=c.owner) OR (f.b=? AND f.a=c.owner) LEFT JOIN friend_settings s ON s.owner=c.owner AND s.friend=? WHERE f.state='accepted' AND k.sharing=1 AND k.last_seen>? AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.owner=? AND b.blocked=c.owner) OR (b.owner=c.owner AND b.blocked=?))",account,account,account,now()-90,account,account).all();
+  return flags(rows.results) as Record<string, unknown>[];
 }
 
 async function unlink(env: Environment, computer: string) {

@@ -15,6 +15,8 @@ pub enum Step {
     Forgot,
     /// The password was right; the account asks for a code from the authenticator app.
     TwoStep,
+    /// Which account server to use: Secpar's, or one the person runs (docs/self-hosting.md).
+    Server,
 }
 /// One call to the account service. Routes are `/v1/app/<name>`.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -27,6 +29,8 @@ pub enum Request {
     Verify { email: String, code: String },
     Forgot { email: String },
     Reset { email: String, code: String, password: String },
+    /// Use this account server from now on (None: Secpar's). Checked before it is saved.
+    Server(Option<String>),
 }
 impl Request {
     pub fn route(&self) -> &'static str {
@@ -38,6 +42,7 @@ impl Request {
             Request::Verify { .. } => "verify",
             Request::Forgot { .. } => "forgot",
             Request::Reset { .. } => "reset",
+            Request::Server(_) => "server",
         }
     }
     pub fn body(&self) -> serde_json::Value {
@@ -51,6 +56,7 @@ impl Request {
             Request::Resend { email } | Request::Forgot { email } => json!({"email": email}),
             Request::Verify { email, code } => json!({"email": email, "code": code}),
             Request::Reset { email, code, password } => json!({"email": email, "code": code, "password": password}),
+            Request::Server(origin) => json!({"origin": origin}),
         }
     }
 }
@@ -66,11 +72,21 @@ pub struct Form {
     error: String,
     /// What just happened, such as a code that was sent.
     info: String,
+    /// The self-hosted account server in use, or None for Secpar's.
+    pub server: Option<String>,
+    /// What is typed on the server step.
+    server_text: String,
+    /// "Computers nearby" was pressed.
+    pub nearby: bool,
 }
 impl Default for Form {
     fn default() -> Self {
-        Self { step: Step::SignIn, email: String::new(), password: String::new(), handle: String::new(), code: String::new(), ticket: String::new(), error: String::new(), info: String::new() }
+        Self { step: Step::SignIn, email: String::new(), password: String::new(), handle: String::new(), code: String::new(), ticket: String::new(), error: String::new(), info: String::new(), server: saved_server(), server_text: String::new(), nearby: false }
     }
+}
+/// The self-hosted account server from client settings, or None for Secpar's.
+fn saved_server() -> Option<String> {
+    secpar_network::server::normalize(&crate::client_settings::Settings::load().server).ok().flatten()
 }
 fn email_ok(email: &str) -> bool {
     let e = email.trim();
@@ -90,7 +106,8 @@ fn handle_ok(handle: &str) -> bool {
 impl Form {
     /// Back to the first screen with nothing typed, after signing in or out.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        let server = self.server.take();
+        *self = Self { server, ..Self::default() };
     }
     pub fn email(&self) -> &str {
         self.email.trim()
@@ -142,6 +159,11 @@ impl Form {
                 self.info = "Password changed".into();
                 None
             }
+            ("server", Ok(())) => {
+                self.server = saved_server();
+                self.step = Step::SignIn;
+                None
+            }
             (_, Err(note)) => {
                 self.error = note;
                 None
@@ -172,6 +194,7 @@ impl Form {
             Step::Code { reset: true } => "Choose a new password",
             Step::Forgot => "Reset your password",
             Step::TwoStep => "Two-step sign-in",
+            Step::Server => "Account server",
         };
         ui.label(RichText::new(title).font(design::display(24.)).color(design::TEXT));
         if !self.info.is_empty() {
@@ -194,6 +217,9 @@ impl Form {
             Step::TwoStep => {
                 enter |= Self::field(ui, &mut self.code, "Authenticator or backup code", false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             }
+            Step::Server => {
+                enter |= Self::field(ui, &mut self.server_text, "secpar.example.com", false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            }
             Step::Code { reset } => {
                 enter |= Self::field(ui, &mut self.code, "Six digit code", false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if reset {
@@ -211,6 +237,7 @@ impl Form {
             Step::Code { reset: true } => "Save password",
             Step::Forgot => "Send code",
             Step::TwoStep => "Sign in",
+            Step::Server => "Save",
         };
         let width = ui.available_width().min(360.);
         let pressed = ui.add_enabled_ui(!busy, |ui| ui.add_sized([width, 40.], design::primary(label).corner_radius(20))).inner.clicked() || (enter && !busy);
@@ -234,6 +261,20 @@ impl Form {
                     send = Some(Request::Resend { email: self.email.trim().to_string() });
                 }
             }
+            Step::Server => {
+                ui.allocate_ui_with_layout(egui::vec2(width, 20.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if Self::link(ui, "Back") {
+                        self.go(Step::SignIn);
+                    }
+                    if self.server.is_some() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if Self::link(ui, "Use Secpar's") {
+                                send = Some(Request::Server(None));
+                            }
+                        });
+                    }
+                });
+            }
             Step::TwoStep => {
                 if Self::link(ui, "Back") {
                     self.ticket.clear();
@@ -254,6 +295,24 @@ impl Form {
                 }
             }
         });
+        if self.step == Step::SignIn {
+            ui.add_space(10.);
+            let label = match &self.server {
+                Some(origin) => format!("Server: {}", origin.split_once("://").map_or(origin.as_str(), |(_, h)| h)),
+                None => "Other server".into(),
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.;
+                if ui.add(egui::Label::new(RichText::new(label).size(12.).color(design::MUTED)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.server_text = self.server.as_deref().map(|o| o.strip_prefix("https://").unwrap_or(o).to_string()).unwrap_or_default();
+                    self.go(Step::Server);
+                }
+                // Streaming on the same network needs no account.
+                if ui.add(egui::Label::new(RichText::new("Computers nearby").size(12.).color(design::MUTED)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.nearby = true;
+                }
+            });
+        }
         send
     }
     /// Plain words for a problem the app can see before asking the service.
@@ -271,6 +330,7 @@ impl Form {
             Step::Code { .. } if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) => Some("Enter the six digit code from the email."),
             Step::Code { reset: true } if !password_ok(&self.password) => Some("Use a password of 8 to 256 characters."),
             Step::TwoStep if !two_step_ok(&self.code) => Some("Enter the six digit code from your authenticator app, or a backup code."),
+            Step::Server if secpar_network::server::normalize(&self.server_text).is_err() => Some("Not a server address."),
             _ => None,
         };
         if let Some(note) = bad {
@@ -284,6 +344,7 @@ impl Form {
             Step::Code { reset: false } => Request::Verify { email, code },
             Step::Code { reset: true } => Request::Reset { email, code, password: self.password.clone() },
             Step::TwoStep => Request::TwoStep { ticket: self.ticket.clone(), code },
+            Step::Server => Request::Server(secpar_network::server::normalize(&self.server_text).ok().flatten()),
         })
     }
 }
@@ -359,5 +420,18 @@ mod tests {
         assert!(email_ok("a@b.co") && !email_ok("a@b") && !email_ok("a b@c.de") && !email_ok("@b.co"));
         assert!(handle_ok("Mia_1") && !handle_ok("ab") && !handle_ok("a-b") && !handle_ok(&"a".repeat(31)));
         assert!(password_ok("12345678") && !password_ok("1234567") && !password_ok(&"a".repeat(257)));
+    }
+    #[test]
+    fn a_server_address_is_checked_before_it_is_tried() {
+        let mut f = Form { step: Step::Server, server_text: "http://example.com".into(), ..Form::default() };
+        assert_eq!(f.check(), None);
+        assert_eq!(f.error, "Not a server address.");
+        f.server_text = "secpar.example.com".into();
+        assert_eq!(f.check(), Some(Request::Server(Some("https://secpar.example.com".into()))));
+        f.server_text = String::new();
+        assert_eq!(f.check(), Some(Request::Server(None)));
+        assert_eq!(f.done("server", Err("Can't reach that server.".into())), None);
+        assert_eq!(f.step, Step::Server);
+        assert_eq!(f.error, "Can't reach that server.");
     }
 }

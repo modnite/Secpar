@@ -89,6 +89,29 @@ class AccountStore(private val kv: KeyValue, private val box: SecretBox, private
         AccountSession(AccountUser(stored.id, stored.handle), stored.token, stored.expires)
     }.getOrNull()
 
+    /** Computers on the same network that trusted this device, with no account. Kept across sign-ins. */
+    @Synchronized
+    fun nearby(): List<PairedPc> = runCatching {
+        val text = kv.get(NEARBY) ?: return emptyList()
+        json.decodeFromString(kotlinx.serialization.builtins.ListSerializer(StoredNearby.serializer()), box.open(text))
+            .take(64).mapNotNull { runCatching { it.pc() }.getOrNull() }
+    }.getOrDefault(emptyList())
+
+    @Synchronized
+    fun saveNearby(pc: PairedPc) {
+        val all = nearby().filter { it.id != pc.id } + pc
+        kv.put(NEARBY, box.seal(json.encodeToString(kotlinx.serialization.builtins.ListSerializer(StoredNearby.serializer()),
+            all.map { StoredNearby(it.id, it.name, it.hosts, it.port, it.fingerprint, it.token, it.macs) })))
+    }
+
+    @Synchronized
+    fun forgetNearby(id: String) {
+        val all = nearby()
+        if (all.none { it.id == id }) return
+        kv.put(NEARBY, box.seal(json.encodeToString(kotlinx.serialization.builtins.ListSerializer(StoredNearby.serializer()),
+            all.filter { it.id != id }.map { StoredNearby(it.id, it.name, it.hosts, it.port, it.fingerprint, it.token, it.macs) })))
+    }
+
     private fun readGrants(expected: AccountSession): List<StoredGrant> = runCatching {
         val text = kv.get(ownedKey(expected.user.id)) ?: return emptyList()
         val saved = json.decodeFromString(StoredGrants.serializer(), box.open(text))
@@ -114,6 +137,7 @@ class AccountStore(private val kv: KeyValue, private val box: SecretBox, private
 
     private companion object {
         const val SESSION = "secpar.account.session"
+        const val NEARBY = "secpar.nearby"
         val uuid = Regex("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
         val token = Regex("[a-f0-9]{64}")
         val fingerprint = Regex("[a-f0-9]{64}")
@@ -122,6 +146,16 @@ class AccountStore(private val kv: KeyValue, private val box: SecretBox, private
 
 @Serializable
 private data class StoredSession(val id: String, val handle: String, val token: String, val expires: Long)
+@Serializable
+private data class StoredNearby(
+    val id: String, val name: String, val hosts: List<String>, val port: Int, val fingerprint: String,
+    val token: String, val macs: List<String> = emptyList(),
+) {
+    fun pc(): PairedPc {
+        require(id.isNotBlank() && id.length <= 64 && Regex("[a-f0-9]{64}").matches(fingerprint) && port in 1..65535 && token.isNotBlank())
+        return PairedPc(id, name, hosts, port, fingerprint, token, macs)
+    }
+}
 @Serializable
 private data class StoredGrants(val owner: String, val sessionBinding: String, val grants: List<StoredGrant>)
 @Serializable

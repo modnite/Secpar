@@ -255,7 +255,7 @@ class AccountControllerTest {
         login(c)
         for (bad in listOf("", "  ", "@", "ab", "not a name", "../me", "river-x", friendCode)) {
             c.friendAction(FriendAction.INVITE, bad); runCurrent()
-            assertEquals("Enter a username of 3 to 30 letters, numbers or underscores.", c.state.value.error)
+            assertEquals("Enter a username, or username@server for someone on another server.", c.state.value.error)
             c.dismissError()
         }
         assertTrue(fake.actions.isEmpty())

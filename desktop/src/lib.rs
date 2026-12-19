@@ -33,6 +33,7 @@ mod dialogs;
 mod files;
 pub mod gamepad;
 mod hosting;
+mod nearby;
 mod input;
 mod host_cursor;
 mod letterbox;
@@ -320,6 +321,12 @@ struct App {
     client: client_settings::Settings,
     shortcut_key: Option<Key>,
     hosting: hosting::Panel,
+    /// Computers on the same network, reached from the sign-in screen.
+    nearby: nearby::Page,
+    /// The nearby computer being connected to: its id, and whether a saved credential was used.
+    nearby_session: Option<(String, bool)>,
+    /// Devices on the streamed computer's network asking to connect: (request id, name).
+    nearby_asks: Vec<(String, String)>,
     account: account::Panel,
     files: files::Panel,
     page: Page,
@@ -536,6 +543,9 @@ impl App {
             logs: logs::Panel::default(),
             host_session: logs::HostSession::default(),
             hosting: hosting::Panel::new(ctx.clone()),
+            nearby: nearby::Page::new(),
+            nearby_session: None,
+            nearby_asks: Vec::new(),
             account: account::Panel::new(ctx.clone()),
             files: new_files(ctx.clone(), &client_files_dir),
             page: initial_page(),
@@ -1307,6 +1317,10 @@ impl App {
                     if let Some((owner,id))=self.owned_connecting.take() {
                         self.account.remember_owned(owner,id,c.clone());
                     }
+                    // Trusted on a computer nearby: kept so the next time needs no asking.
+                    if let Some((id,saved))=self.nearby_session.as_mut() {
+                        if *id==c.id { nearby::remember(&c); *saved=true; }
+                    }
                     if !self.guest_session {
                         // Files the computer offers while we stream arrive through a second, quiet connection.
                         self.files.background(&c.id, &c.name, self.session_account.clone(), files::Source::Saved(c.clone()));
@@ -1407,7 +1421,21 @@ impl App {
                     secpar_client::connlog::note("gamepad", "client", &format!("host offers gamepad={ok}"), 0);
                 }
                 Event::Rumble(levels) => for (id, (lo, hi)) in levels.into_iter().enumerate() { self.pads.rumble(id as u8, lo, hi); },
+                Event::NearbyAsk(id, device) => {
+                    if !self.nearby_asks.iter().any(|(known, _)| *known == id) {
+                        let title = format!("{} wants to connect", if device.is_empty() { "A device" } else { device.as_str() });
+                        let on = self.computer.as_ref().map(|c| c.name.clone()).unwrap_or_default();
+                        std::thread::spawn(move || notice(&title, &on));
+                        self.nearby_asks.push((id, device));
+                    }
+                }
+                Event::NearbyDone(id) => self.nearby_asks.retain(|(known, _)| *known != id),
                 Event::Ended(s) => {
+                    self.nearby_asks.clear();
+                    // The computer stopped taking this device: the next Connect asks again.
+                    if let Some((id, true)) = self.nearby_session.take() {
+                        if s.contains("refused or revoked") { nearby::forget(&id); }
+                    }
                     // Why it ended, for Send logs: "Disconnected" is this side's own Disconnect.
                     secpar_client::connlog::note("stream","ended",&s,0);
                     logs::after_session(format!("This computer's stream from a host ended: {s}"));
@@ -2229,6 +2257,15 @@ impl App {
                                 });
                                 ui.add_space(8.);
                             }
+                            // A device on this network asking to connect, paired with the system popup.
+                            for (id, name) in self.hosting.nearby_asks() {
+                                let text = format!("{} wants to connect", if name.is_empty() { "A device" } else { name.as_str() });
+                                design::banner(ui, icons::Icon::Users, egui::RichText::new(text).size(13.), |ui| {
+                                    if ui.add(design::pill("Allow", true)).clicked() { self.hosting.answer_nearby(id.clone(), true); }
+                                    if ui.add(design::pill("Deny", false)).clicked() { self.hosting.answer_nearby(id.clone(), false); }
+                                });
+                                ui.add_space(8.);
+                            }
                             let client = &mut self.client;
                             let options = &mut self.options;
                             let mut quality = |ui: &mut egui::Ui| {
@@ -2248,7 +2285,24 @@ impl App {
                                     }
                                 });
                             };
-                            if let Some(id) = self.account.computers_ui(ui, &mut quality) {
+                            if self.account.take_nearby() { self.nearby.open = true; }
+                            if self.account.user.is_some() { self.nearby.open = false; }
+                            if self.nearby.open {
+                                self.nearby.own = self.account.local_id().map(str::to_owned);
+                                match self.nearby.ui(ui, self.command.is_some()) {
+                                    Some(nearby::Pick::Saved(computer)) => {
+                                        self.computer_account=None;self.owned_connecting=None;
+                                        self.nearby_session=Some((computer.id.clone(), true));
+                                        self.computer=Some(computer);self.connect(ctx,None);
+                                    }
+                                    Some(nearby::Pick::Pair(pairing)) => {
+                                        self.computer_account=None;self.owned_connecting=None;
+                                        self.nearby_session=pairing.pc_id.clone().map(|id| (id, false));
+                                        self.computer=None;self.connect(ctx,Some(pairing));
+                                    }
+                                    None => {}
+                                }
+                            } else if let Some(id) = self.account.computers_ui(ui, &mut quality) {
                                 let name=self.account.computers.iter().find(|c|c.id==id).map(|c|c.name.clone()).unwrap_or_default();
                                 self.files.wait_for(&id, &name);
                                 self.account.connect_owned_for_files(id);
@@ -2286,6 +2340,7 @@ impl App {
             });
         if self.command.is_some() {
             self.stream_menu(ctx);
+            self.nearby_asks_overlay(ctx);
             self.files_panel(ctx);
             ctx.request_repaint_after(Duration::from_millis(8));
         }

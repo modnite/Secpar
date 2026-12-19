@@ -310,6 +310,7 @@ mod tests {
                 next_id: AtomicU64::new(0),
                 relay: Mutex::default(),
                 guest: Default::default(),
+                nearby: Mutex::default(),
             }),
         };
         let (input, mut rx) = mpsc::channel(128);
