@@ -584,7 +584,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             }
             Box(Modifier.fillMaxSize().pointerHoverIcon(hoverIcon).freeMouse(
                 androidx.compose.ui.geometry.Rect(pic.left.toFloat(),pic.top.toFloat(),(pic.left+pic.w).toFloat(),(pic.top+pic.h).toFloat()),
-                zoom,desktop,{capture.forwarding},{hardwarePointerInView=it;capture.pointerInPicture(it)}
+                zoom,desktop,{capture.forwarding},{hardwarePointerInView=it;capture.pointerInPicture(it)},{capture.pictureClicked()}
             ).pointerInput(toolbar.trackpad, pic) {
                 kotlinx.coroutines.coroutineScope {
                     val gestures = this

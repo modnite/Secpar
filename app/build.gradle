@@ -23,8 +23,8 @@ android {
         minSdk 26
         targetSdk 36
 
-        versionName "4.2.13"
-        versionCode = 660
+        versionName "4.2.14"
+        versionCode = 661
     }
 
     flavorDimensions.add("root")

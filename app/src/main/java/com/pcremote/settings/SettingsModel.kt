@@ -90,7 +90,7 @@ class SettingsModel(private val kv: KeyValue) {
         // Ctrl+Alt+Shift+Z was saved under an older name.
         get() = kv.get("secpar_capture_shortcut")?.let { value -> if (value == "MOONLIGHT") "CTRL_ALT_SHIFT_Z" else value }
             ?.let { value -> com.pcremote.stream2.CaptureShortcut.entries.firstOrNull { it.name == value } }
-            ?: com.pcremote.stream2.CaptureShortcut.CTRL_ALT_G
+            ?: com.pcremote.stream2.CaptureShortcut.CTRL_ALT_E
         set(value) = kv.put("secpar_capture_shortcut", value.name)
 
     /** Modifiers of the stream's own chords (disconnect, hide the button), as the desktop's "Escape keys". */
