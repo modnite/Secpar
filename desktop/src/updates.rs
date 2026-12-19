@@ -158,7 +158,7 @@ async fn check() -> Result<Option<Release>, String> {
     };
     let mut response = get(FEED, Some(Duration::from_secs(20)), Duration::from_secs(2))
         .await
-        .map_err(|_| "Couldn't check for updates")?;
+        .map_err(|e| if e.contains("403") || e.contains("429") { "Too many checks, try later" } else { "Couldn't check for updates" })?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -412,6 +412,14 @@ pub struct Panel {
     message: String,
     /// Install and restart was pressed before the package finished downloading.
     install_when_ready: bool,
+    /// The last check failed: its message is shown in place of "Up to date".
+    failed: bool,
+    /// When a check last answered, so "Up to date" is only said after one did.
+    checked: Option<std::time::Instant>,
+    /// When a check last started, background ones included. Opening the window checks again
+    /// once this is old, so an update shows without waiting for the hourly check or a restart.
+    attempted: std::time::Instant,
+    focused: bool,
     pub open: bool,
 }
 impl Drop for Panel {
@@ -428,24 +436,29 @@ impl Panel {
             ready: None,
             busy: false,
             fallback: false,
-            message: "Checks every hour.".into(),
+            message: String::new(),
             install_when_ready: false,
+            failed: false,
+            checked: None,
+            attempted: std::time::Instant::now(),
+            focused: true,
             open: false,
         };
-        if cfg!(feature = "ui-review")
-            && std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.starts_with("updates-"))
-        {
-            panel.open = true;
-            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p == "updates-none-sample") {
-                panel.message = "Up to date".into();
-            } else {
-                panel.message = String::new();
-                panel.release = Some(Release {
-                    tag: "v4.2.9".into(),
-                    url: String::new(),
-                    hash: String::new(),
-                    size: 100,
-                });
+        // Review captures: an updates-<state>-sample page opens the dialog in that state;
+        // SECPAR_REVIEW_UPDATES=<state> sets it behind any other page (header pill, General).
+        if cfg!(feature = "ui-review") {
+            let page = std::env::var("SECPAR_REVIEW_PAGE").unwrap_or_default();
+            panel.open = page.starts_with("updates-");
+            let state = std::env::var("SECPAR_REVIEW_UPDATES").ok()
+                .or_else(|| page.strip_prefix("updates-").map(|p| p.trim_end_matches("-sample").to_string()))
+                .unwrap_or_else(|| "none".into());
+            match state.as_str() {
+                "none" => panel.checked = Some(std::time::Instant::now() - Duration::from_secs(240)),
+                "unchecked" => {}
+                "checking" => { panel.busy = true; panel.message = "Checking…".into(); }
+                "failed" => { panel.failed = true; panel.message = "Couldn't check for updates".into(); }
+                "limit" => { panel.failed = true; panel.message = "Too many checks, try later".into(); }
+                _ => panel.release = Some(Release { tag: "v4.2.17".into(), url: String::new(), hash: String::new(), size: 100 }),
             }
         }
         if !cfg!(feature="ui-review") {
@@ -470,6 +483,8 @@ impl Panel {
             return;
         }
         self.busy = true;
+        self.failed = false;
+        self.attempted = std::time::Instant::now();
         self.message = "Checking…".into();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -504,16 +519,35 @@ impl Panel {
         });
     }
     pub fn tick(&mut self, ctx: &egui::Context) {
+        // Coming back to the window checks again when the last check is a quarter hour old.
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.focused && !self.busy && self.release.is_none() && !cfg!(feature = "ui-review")
+            && self.attempted.elapsed() > Duration::from_secs(900) {
+            self.attempted = std::time::Instant::now();
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            let stop = self.stop.clone();
+            std::thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+                let result = rt.block_on(check());
+                if *stop.0.lock().unwrap() { return; }
+                let _ = tx.send(ResultEvent::BackgroundChecked(result));
+                ctx.request_repaint();
+            });
+        }
+        self.focused = focused;
         while let Ok(event) = self.rx.try_recv() {
             let background=matches!(&event,ResultEvent::BackgroundChecked(_));
             if background && self.busy {continue;}
             if !background {self.busy=false;}
+            if matches!(&event, ResultEvent::Checked(_) | ResultEvent::BackgroundChecked(_)) { self.attempted = self.attempted.max(std::time::Instant::now() - Duration::from_secs(60)); }
             match event {
+                // A background check that fails says nothing; a check that was asked for does.
+                ResultEvent::BackgroundChecked(Err(_)) => {}
                 ResultEvent::Checked(Ok(release)) | ResultEvent::BackgroundChecked(Ok(release)) => {
-                    self.message = release
-                        .as_ref()
-                        .map(|_| String::new())
-                        .unwrap_or_else(|| "Up to date".into());
+                    self.failed = false;
+                    self.checked = Some(std::time::Instant::now());
+                    self.message = String::new();
                     if self.release.as_ref().map(|r| &r.tag) != release.as_ref().map(|r| &r.tag) {
                         self.ready = None;
                     }
@@ -534,21 +568,36 @@ impl Panel {
                     self.fallback = true;
                     self.message = e;
                 }
-                ResultEvent::Checked(Err(e)) | ResultEvent::BackgroundChecked(Err(e)) | ResultEvent::Downloaded(Err(e)) => self.message = e,
+                ResultEvent::Checked(Err(e)) | ResultEvent::Downloaded(Err(e)) => { self.failed = true; self.message = e; }
             }
         }
         ctx.request_repaint_after(Duration::from_secs(60));
     }
+    /// One line for where updates stand, said the same way in the header, General and the dialog.
+    /// The bool asks for a spinner beside it.
+    fn state(&self) -> (String, egui::Color32, bool) {
+        use crate::design;
+        if self.busy { return (self.message.clone(), design::MUTED, true); }
+        if self.failed { return (self.message.clone(), design::WARN, false); }
+        if let Some(r) = &self.release { return (format!("{} ready", shown(&r.tag)), design::ACCENT, false); }
+        match self.checked {
+            Some(at) => (format!("Up to date · {}", ago(at.elapsed())), design::MUTED, false),
+            None => ("Not checked yet".into(), design::MUTED, false),
+        }
+    }
     /// Settings, General: the version, the update check and help.
     pub fn about_ui(&mut self, ui: &mut egui::Ui) {
         use crate::design;
+        let (state, colour, spinning) = self.state();
         design::group(ui, "Updates and help", |ui| {
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 52.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.;
                     ui.label(egui::RichText::new(shown(CURRENT)).font(design::display(22.)).color(design::TEXT));
-                    let state = if self.release.is_some() { "Update ready" } else if self.busy { "Checking…" } else { "Up to date" };
-                    ui.label(egui::RichText::new(state).size(12.).color(if self.release.is_some() { design::ACCENT } else { design::MUTED }));
+                    ui.horizontal(|ui| {
+                        if spinning { ui.add(egui::Spinner::new().size(11.)); }
+                        ui.label(egui::RichText::new(state).size(12.).color(colour));
+                    });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // The one mint button on this page, and only while an update waits.
@@ -565,13 +614,27 @@ impl Panel {
             });
         });
     }
+    /// The header's Updates pill, beside Hosting. Pressing it opens the dialog and checks at once.
     pub fn button(&mut self, ui: &mut egui::Ui) {
-        // An update turns this button mint: the one sign of it, with no system notification.
-        let available=self.release.is_some();
-        if crate::icons::button_tinted(ui,crate::icons::Icon::Download,if available{"Update ready"}else{"Check for updates"},true,available.then_some(crate::design::ACCENT)) {
-            self.open=true;
-            if !available {self.start_check(ui.ctx());}
+        use crate::design;
+        let (text, tint, outlined) = self.button_text();
+        if design::status_pill(ui, crate::icons::Icon::Download, self.busy, &text, tint, outlined).clicked() {
+            self.open = true;
+            if self.release.is_none() { self.start_check(ui.ctx()); }
         }
+    }
+    fn button_text(&self) -> (String, egui::Color32, bool) {
+        use crate::design;
+        // One width in every state, so the tabs beside it never shift: a spinner stands in for the
+        // glyph while checking, and the dialog names the version.
+        if self.release.is_some() { ("Update".into(), design::ACCENT, true) }
+        else if self.failed { ("Updates".into(), design::WARN, false) }
+        else { ("Updates".into(), design::MUTED, false) }
+    }
+    /// The pill's width now, for the room the header keeps at its right.
+    pub fn button_width(&self, ui: &egui::Ui) -> f32 {
+        let text = self.button_text().0;
+        ui.fonts_mut(|f| f.layout_no_wrap(text, egui::FontId::proportional(13.), egui::Color32::WHITE)).size().x + 34.
     }
     /// The downloaded installer runs; this copy ends where it has to for the files to be replaced.
     fn install_ready(&mut self, ctx: &egui::Context, path: &std::path::Path) {
@@ -623,6 +686,7 @@ impl Panel {
         }
         let mut close = false;
         let mut install = false;
+        let mut check = false;
         let modal = egui::Modal::new(egui::Id::new("updates")).frame(design::surface().inner_margin(20).corner_radius(12)).show(ctx, |ui| {
             ui.set_width(340_f32.min(ctx.content_rect().width() - 64.));
             ui.spacing_mut().item_spacing.y = 8.;
@@ -631,12 +695,12 @@ impl Panel {
                 None => format!("Secpar {}", shown(CURRENT)),
             };
             ui.label(egui::RichText::new(title).font(design::display(20.)).color(design::TEXT));
-            // One state line: progress, a result or an error. Nothing that explains itself.
-            let state = if self.release.is_none() && !self.busy && self.message == "Checks every hour." { "Up to date".to_string() } else { self.message.clone() };
-            if !state.is_empty() {
+            // One state line: progress, a result or an error. The title already names a waiting update.
+            let (state, colour, spinning) = self.state();
+            if self.release.is_none() || self.busy || self.failed {
                 ui.horizontal(|ui| {
-                    if self.busy { ui.add(egui::Spinner::new().size(12.)); }
-                    ui.label(egui::RichText::new(state).size(13.).color(design::MUTED));
+                    if spinning { ui.add(egui::Spinner::new().size(12.)); }
+                    ui.label(egui::RichText::new(state).size(13.).color(colour));
                 });
             }
             if self.release.is_some() {
@@ -652,6 +716,7 @@ impl Panel {
                     close = ui.add(design::pill("Later", false).min_size(egui::vec2(88., design::CONTROL))).clicked();
                 } else {
                     close = ui.add(design::pill("Close", false).min_size(egui::vec2(88., design::CONTROL))).clicked();
+                    if ui.add_enabled(!self.busy, design::pill(if self.checked.is_none() && !self.failed { "Check now" } else { "Check again" }, false).min_size(egui::vec2(110., design::CONTROL))).clicked() { check = true; }
                 }
             });
         });
@@ -667,7 +732,16 @@ impl Panel {
                 self.start_download(ctx);
             }
         }
+        if check { self.start_check(ctx); }
         if close || (modal.should_close() && !self.busy) { self.open = false; }
+    }
+}
+/// How long ago a check answered, as short as the state line needs.
+fn ago(d: Duration) -> String {
+    match d.as_secs() / 60 {
+        0 => "just now".into(),
+        m if m < 60 => format!("{m} min ago"),
+        m => format!("{} h ago", m / 60),
     }
 }
 /// A release tag as people read it: "v4.2.8" is "4.2.8", "v4.2.0-r69" is "4.2.0 r69".

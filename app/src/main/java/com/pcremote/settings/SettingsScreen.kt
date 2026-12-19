@@ -196,9 +196,20 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                             modifier = Modifier.padding(top = 6.dp)); it() }
                     }
                     GroupText("Updates and help") {
-                        SettingRow(com.pcremote.BuildConfig.VERSION_NAME.replace('-', ' ')) {
-                            if (updateReady) PrimaryButton("Install", updates, compact = true)
-                            else GhostButton("Check now", updates, compact = true)
+                        // As on the desktop: the version large, where updates stand under it, and one button.
+                        val update by com.pcremote.update.Updater.state.collectAsState()
+                        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(com.pcremote.BuildConfig.VERSION_NAME.replace('-', ' '), color = c.text,
+                                    style = com.pcremote.ui.theme.displayStyle(20))
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (update.busy) CircularProgressIndicator(Modifier.size(11.dp), color = c.textDim, strokeWidth = 1.5.dp)
+                                    Text(update.line(), color = when { update.failed -> c.warn; update.release != null -> c.accent; else -> c.textDim },
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                            if (updateReady) PrimaryButton("Install ${update.release?.version?.replace('-', ' ').orEmpty()}", updates, compact = true)
+                            else GhostButton("Check now", { com.pcremote.update.Updater.checkNow(ctx) }, compact = true, enabled = !update.busy)
                         }
                         LinkRow(R.string.pcr_help) { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HELP_URL))) }
                         LinkRow(R.string.pcr_source) { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(REPO_URL))) }

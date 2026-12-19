@@ -1910,7 +1910,7 @@ impl App {
                             let chosen = pages.iter().position(|(page, _, _)| *page == self.page
                                 || *page == Page::Settings && matches!(self.page, Page::Hosting | Page::ClientSettings)).unwrap_or(0);
                             let items: Vec<(icons::Icon, &str)> = pages.iter().map(|(_, icon, label)| (*icon, *label)).collect();
-                            let reserve = if self.account.user.is_some() { 220. } else { 180. };
+                            let reserve = if self.account.user.is_some() { 216. } else { 176. } + self.updates.button_width(ui);
                             let counts: Vec<usize> = pages.iter().map(|(page, _, _)| if *page == Page::Friends { self.account.waiting_requests() } else { 0 }).collect();
                             if let Some(picked) = design::tabs_counted(ui, &items, &counts, chosen, reserve) {
                                 self.page = pages[picked].0;
@@ -1933,7 +1933,7 @@ impl App {
                                 // Whether this computer can be reached; opens its hosting settings.
                                 #[cfg(any(windows, target_os = "linux"))]
                                 {
-                                    ui.add_space(6.);
+                                    ui.add_space(4.);
                                     let on = self.hosting.available();
                                     if design::badge(ui, if on { "Hosting" } else { "Hosting off" }, on).clicked() {
                                         self.page = Page::Settings;

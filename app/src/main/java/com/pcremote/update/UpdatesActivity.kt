@@ -49,27 +49,40 @@ class UpdatesActivity : ComponentActivity() {
                 LaunchedEffect(confirmation) {
                     confirmation?.let { startActivity(it); Updater.clearConfirmation() }
                 }
-                val c = LocalMidnight.current
-                Box(Modifier.fillMaxSize().background(c.bg), contentAlignment = Alignment.TopCenter) {
-                    Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().safeDrawingPadding().padding(20.dp)
-                        .verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val release = state.release
-                        Text(if (release != null) "Secpar ${release.version} is ready" else "Secpar ${BuildConfig.VERSION_NAME.replace('-', ' ')}",
-                            color = c.text, style = com.pcremote.ui.theme.displayStyle(24))
-                        if (state.busy || state.message.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (state.busy) CircularProgressIndicator(Modifier.size(16.dp), color = c.accent, strokeWidth = 2.dp)
-                            Text(state.message, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
-                        }
-                        Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                            if (release != null) {
-                                GhostButton("Later", { finish() })
-                                PrimaryButton("Install and restart", { Updater.downloadAndInstall(this@UpdatesActivity) }, enabled = !state.busy)
-                            } else GhostButton("Close", { finish() })
-                        }
-                    }
-                }
+                UpdatesPage(state, later = { finish() }, install = { Updater.downloadAndInstall(this@UpdatesActivity) },
+                    check = { Updater.checkNow(this@UpdatesActivity) })
             }
         }
         Updater.checkNow(this)
+    }
+}
+
+/** The updates screen: the version or the waiting update, one state line, and its buttons. */
+@Composable
+internal fun UpdatesPage(state: UpdateState, later: () -> Unit, install: () -> Unit, check: () -> Unit) {
+    val c = LocalMidnight.current
+    Box(Modifier.fillMaxSize().background(c.bg), contentAlignment = Alignment.TopCenter) {
+        Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().safeDrawingPadding().padding(20.dp)
+            .verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val release = state.release
+            Text(if (release != null) "Secpar ${release.version} is ready" else "Secpar ${BuildConfig.VERSION_NAME.replace('-', ' ')}",
+                color = c.text, style = com.pcremote.ui.theme.displayStyle(24))
+            // One state line: progress, a result or an error. The title already names a waiting update.
+            val line = if (release != null) state.message else state.line()
+            if (line.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (state.busy) CircularProgressIndicator(Modifier.size(16.dp), color = c.accent, strokeWidth = 2.dp)
+                Text(line, color = if (state.failed) c.warn else c.textDim, style = MaterialTheme.typography.bodyMedium)
+            }
+            Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                if (release != null) {
+                    GhostButton("Later", later)
+                    PrimaryButton("Install and restart", install, enabled = !state.busy)
+                } else {
+                    GhostButton(if (state.checkedAt == null && !state.failed) "Check now" else "Check again",
+                        check, enabled = !state.busy)
+                    GhostButton("Close", later)
+                }
+            }
+        }
     }
 }

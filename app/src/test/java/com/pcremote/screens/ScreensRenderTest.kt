@@ -84,12 +84,24 @@ class ScreensRenderTest {
         friendComputers = (1..7).map { FriendComputer(id(60 + it), "Jamie's PC $it", "windows", id(11), "jamie") })
     private val noop = HomeActions({ _, _ -> }, {}, {}, { _, _ -> }, {})
 
-    private fun home(tab: HomeTab, cards: List<PcCardUi>, acct: AccountUi, update: Boolean = false): @Composable () -> Unit = {
+    private val upToDate = com.pcremote.update.UpdateState(checkedAt = System.currentTimeMillis() - 4 * 60_000L)
+    private val updateStates = linkedMapOf(
+        "none" to upToDate,
+        "unchecked" to com.pcremote.update.UpdateState(),
+        "checking" to com.pcremote.update.UpdateState(message = com.pcremote.update.CHECKING, busy = true),
+        "failed" to com.pcremote.update.UpdateState(message = com.pcremote.update.CHECK_FAILED, failed = true),
+        "limit" to com.pcremote.update.UpdateState(message = com.pcremote.update.RATE_LIMITED, failed = true),
+        "ready" to com.pcremote.update.UpdateState(com.pcremote.update.Release("4.2.17", "u"), checkedAt = System.currentTimeMillis()),
+    )
+
+    private fun home(tab: HomeTab, cards: List<PcCardUi>, acct: AccountUi, update: Boolean = false,
+        state: com.pcremote.update.UpdateState = if (update) updateStates.getValue("ready") else upToDate): @Composable () -> Unit = {
         val acts = AccountActions()
         val ctx = LocalContext.current
-        HomeScreen(cards, cards.associate { it.id to thumb() }.filterKeys { it == "a" || it == "c" }, Mode.entries.toSet(), noop, acct, acts, update, tab,
+        com.pcremote.update.Updater.showForReview(state)
+        HomeScreen(cards, cards.associate { it.id to thumb() }.filterKeys { it == "a" || it == "c" }, Mode.entries.toSet(), noop, acct, acts, state, tab,
             friends = { FriendsPage(acct, acts) },
-            settings = { SettingsPage(SettingsModel.get(ctx), {}, account = { com.pcremote.account.AccountGroup(acct, acts, false) {} }, updateReady = update) },
+            settings = { SettingsPage(SettingsModel.get(ctx), {}, account = { com.pcremote.account.AccountGroup(acct, acts, false) {} }, updateReady = state.release != null) },
             pings = mapOf("a" to listOf(14, 15, 13, 16, 15, 14, 22, 15), "c" to listOf(31, 30, 33)))
     }
 
@@ -125,6 +137,11 @@ class ScreensRenderTest {
         "settings-hint" to { com.pcremote.settings.SettingsNav.section = 0; com.pcremote.ui.components.ReviewHint.open = "Bitrate"; home(HomeTab.SETTINGS, cards, AccountUi(ready = true))() },
         "settings-general-hint" to { com.pcremote.settings.SettingsNav.section = 1; com.pcremote.ui.components.ReviewHint.open = "Auto-send logs"; home(HomeTab.SETTINGS, cards, signedIn, update = true)() },
         "settings-general" to { com.pcremote.settings.SettingsNav.section = 1; home(HomeTab.SETTINGS, cards, signedIn, update = true)() },
+        *updateStates.flatMap { (k, v) -> listOf<Pair<String, @Composable () -> Unit>>(
+            "updates-header-$k" to home(HomeTab.COMPUTERS, cards.take(2), signedIn, state = v),
+            "updates-general-$k" to @Composable { com.pcremote.settings.SettingsNav.section = 1; home(HomeTab.SETTINGS, cards, signedIn, state = v)() },
+            "updates-screen-$k" to @Composable { com.pcremote.update.UpdatesPage(v, {}, {}, {}) },
+        ) }.toTypedArray(),
         "stream-closed" to overlay(menu = false, perf = false),
         "stream-bar" to overlay(menu = false, perf = true),
         "stream-quality" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.RESOLUTION, x = 90),

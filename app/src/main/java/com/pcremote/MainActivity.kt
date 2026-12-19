@@ -75,6 +75,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshWindowInsets()
+        com.pcremote.update.Updater.checkIfStale(this)
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
@@ -329,7 +330,7 @@ class MainActivity : ComponentActivity() {
                             send = { card, m -> home.connection(card.id)?.send(m) },
                             connection = { card -> home.connection(card.id) },
                             updates = { startActivity(Intent(this@MainActivity, com.pcremote.update.UpdatesActivity::class.java)) },
-                        ), shown, accountActions, updateAvailable = update.release != null,
+                        ), shown, accountActions, update = update,
                             notice = crashNote,
                             dismissNotice = { crashNote = null; com.pcremote.account.CrashReports.clearNotice(applicationContext) },
                             pings = pings,
