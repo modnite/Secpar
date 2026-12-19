@@ -40,6 +40,12 @@ class DesktopCaptureTest {
         assertFalse(capture.relative)
         assertFalse(grabs.last())
         assertTrue(capture.forwarding)
+        // a click on the picture gives the host the mouse back
+        capture.pictureClicked()
+        assertTrue(capture.relative)
+        assertTrue(grabs.last())
+        capture.releaseHost()
+        assertFalse(capture.relative)
         capture.setHostRelative(false)
         capture.setHostRelative(true)
         assertTrue(grabs.last())
@@ -86,6 +92,8 @@ class DesktopCaptureTest {
         assertTrue(CaptureShortcut.CTRL_ALT_SHIFT_Z.matches(54, true, true, true, false))
     }
     @Test fun oneHandShortcutsRequireTheirExactModifiers() {
+        assertTrue(CaptureShortcut.CTRL_ALT_E.matches(33,true,true,false,false))
+        assertFalse(CaptureShortcut.CTRL_ALT_E.matches(33,true,true,true,false))
         assertTrue(CaptureShortcut.CTRL_ALT_G.matches(35,true,true,false,false))
         assertFalse(CaptureShortcut.CTRL_ALT_G.matches(35,true,false,false,false))
         assertFalse(CaptureShortcut.CTRL_ALT_G.matches(35,true,true,true,false))

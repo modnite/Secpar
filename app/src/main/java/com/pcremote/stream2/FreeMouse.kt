@@ -15,6 +15,7 @@ internal fun Modifier.freeMouse(
     input: DesktopInput,
     enabled: () -> Boolean,
     inside: (Boolean) -> Unit,
+    pressed: () -> Unit = {},
 ) = pointerInput(bounds, zoom, input) {
     try {
         awaitPointerEventScope {
@@ -31,6 +32,7 @@ internal fun Modifier.freeMouse(
                     continue
                 }
                 inside(true)
+                if (event.type==PointerEventType.Press) pressed()
                 val buttons=(if(b.isPrimaryPressed)MotionEvent.BUTTON_PRIMARY else 0) or
                     (if(b.isSecondaryPressed)MotionEvent.BUTTON_SECONDARY else 0) or
                     (if(b.isTertiaryPressed)MotionEvent.BUTTON_TERTIARY else 0) or

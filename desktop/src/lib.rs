@@ -416,6 +416,8 @@ struct App {
     escape: letterbox::Escape,
     /// The lock let go into a bar: it stays off until the pointer is seen off the picture.
     escaped: bool,
+    /// The release shortcut let go of the lock: it stays off until the host shows its pointer.
+    host_released: bool,
     /// The whole area the picture is fitted into, black bars included.
     video_area: Option<egui::Rect>,
     /// This computer's pointer is over the picture, showing the host's shape (or none).
@@ -597,6 +599,7 @@ impl App {
             relative: false,
             escape: letterbox::Escape::default(),
             escaped: false,
+            host_released: false,
             video_area: None,
             over_picture: false,
             fs: Default::default(),
@@ -1039,7 +1042,8 @@ impl App {
         // Never in the middle of a drag: switching lifts the held button, and Windows hides (or
         // capture reports hidden) the pointer while some things are dragged, so the drag let go.
         // Never locked while the Files panel is open: the pointer has to reach it.
-        let relative = ready && !self.stream_menu_open && !self.files_panel_open && self.cursor_ever_shown && !self.escaped
+        if hidden_for.is_none() { self.host_released = false; }
+        let relative = ready && !self.stream_menu_open && !self.files_panel_open && self.cursor_ever_shown && !self.escaped && !self.host_released
             && hidden_for.is_some_and(|d| d >= Duration::from_millis(250))
             && (self.relative || (over && !self.input.buttons_held()));
         if !relative && hidden_for.is_some_and(|d| d < Duration::from_millis(250)) {
@@ -1133,6 +1137,12 @@ impl App {
                     self.capture(ctx, false);
                     self.send(Command::Stop);
                     self.stream_menu_open = false;
+                }
+            }
+            keys::Escape::Release => {
+                if self.relative {
+                    self.host_released = true;
+                    self.set_relative(ctx, false);
                 }
             }
             keys::Escape::MenuButton => {
@@ -1567,6 +1577,7 @@ impl eframe::App for App {
                 input::Shortcut::Fullscreen => keys::Escape::Fullscreen,
                 input::Shortcut::Disconnect => keys::Escape::Disconnect,
                 input::Shortcut::MenuButton => keys::Escape::MenuButton,
+                input::Shortcut::Release => keys::Escape::Release,
             });
         }
         if let Some(key) = self.shortcut_key {
@@ -1653,7 +1664,8 @@ impl eframe::App for App {
                 UiEvent::PointerButton{pos,pressed,..} => {
                     self.pointer_in_video=hit(*pos);
                     if self.pointer_in_video {
-                        if *pressed {self.remote_keyboard=true;if !self.input.enabled {self.input.free();}}
+                        // A click on the picture after the release shortcut gives the game the mouse back.
+                        if *pressed {self.remote_keyboard=true;self.host_released=false;if !self.input.enabled {self.input.free();}}
                         if let Some(m)=input::Input::absolute(*pos,self.video_rect.unwrap()){self.send(Command::Input(m));}
                         for m in self.input.modifiers(raw.modifiers){self.send(Command::Input(m));}
                         for m in self.input.event(&event){self.send(Command::Input(m));}
