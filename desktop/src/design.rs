@@ -185,6 +185,25 @@ pub fn badge(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// The header's update pill, shaped like the hosting badge: a glyph (or a spinner while busy) and
+/// a short state. `tint` colours the glyph, the text and, for an update, the outline.
+pub fn status_pill(ui: &mut egui::Ui, icon: crate::icons::Icon, busy: bool, text: &str, tint: Color32, outlined: bool) -> egui::Response {
+    let font = egui::FontId::proportional(13.);
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.into(), font, tint));
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 34., 32.), egui::Sense::click());
+    let fill = if response.hovered() { SURFACE } else { BG };
+    ui.painter().rect(rect, 16, fill, Stroke::new(1_f32, if outlined { tint } else { LINE }), egui::StrokeKind::Inside);
+    let glyph = egui::Rect::from_center_size(egui::pos2(rect.left() + 15., rect.center().y), egui::vec2(15., 15.));
+    if busy {
+        egui::Spinner::new().size(13.).color(MUTED).paint_at(ui, glyph);
+    } else {
+        crate::icons::paint(ui, icon, glyph, tint);
+    }
+    ui.painter().galley(egui::pos2(rect.left() + 27., rect.center().y - galley.size().y / 2.), galley, tint);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// The main sections as pills with their glyphs; the chosen one filled mint. Returns the index clicked.
 /// `reserve`: room the header keeps at its right (hosting badge, updates, account). When the
 /// labels don't fit beside it (a 640 px window hid Settings under the badge), the tabs not chosen

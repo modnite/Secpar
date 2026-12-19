@@ -32,10 +32,21 @@ import java.io.File
 
 data class Release(val version: String, val apkUrl: String, val sha256: String = "", val size: Long = 0)
 const val CHECKING = "Checking…"
-const val UP_TO_DATE = "Up to date"
 const val CHECK_FAILED = "Couldn't check for updates"
+const val RATE_LIMITED = "Too many checks, try later"
 
-data class UpdateState(val release: Release? = null, val message: String = CHECKING, val busy: Boolean = false)
+/** `failed`: the last check that was asked for failed, and `message` says why. `checkedAt`: when a
+ *  check last answered, so "Up to date" is only said after one did. */
+data class UpdateState(val release: Release? = null, val message: String = "", val busy: Boolean = false,
+    val failed: Boolean = false, val checkedAt: Long? = null) {
+    /** One line for where updates stand, said the same way in Settings and on the updates screen. */
+    fun line(): String = when {
+        busy || failed -> message
+        release != null -> "Update ready"
+        checkedAt != null -> "Up to date"
+        else -> "Not checked yet"
+    }
+}
 
 /** Automatic discovery; installation always requires an explicit user action. */
 object Updater {
@@ -48,6 +59,8 @@ object Updater {
     private val pendingConfirmation = kotlinx.coroutines.flow.MutableStateFlow<Intent?>(null)
     val confirmation: kotlinx.coroutines.flow.StateFlow<Intent?> = pendingConfirmation
     fun clearConfirmation() { pendingConfirmation.value = null }
+    /** Screenshot tests: show a state without a network. */
+    internal fun showForReview(s: UpdateState) { mutableState.value = s }
     internal fun confirm(intent: Intent) { pendingConfirmation.value = intent }
     private val operation = java.util.concurrent.atomic.AtomicBoolean(false)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -121,19 +134,34 @@ object Updater {
         checkNow(ctx)
     }
 
-    fun checkNow(ctx: Context, done: () -> Unit = {}) {
+    @Volatile private var attempted = 0L
+
+    /** Coming back to the app checks again once the last check is a quarter hour old, so an update
+     *  shows without waiting for the hourly job or a restart. Quiet: a failure here says nothing. */
+    fun checkIfStale(ctx: Context) {
+        if (BuildConfig.DEBUG || state.value.release != null) return
+        if (System.currentTimeMillis() - attempted > 15 * 60_000L) checkNow(ctx, quiet = true)
+    }
+
+    /** `quiet`: a check nobody asked for; it shows no spinner and keeps a failure to itself. */
+    fun checkNow(ctx: Context, quiet: Boolean = false, done: () -> Unit = {}) {
         if (!operation.compareAndSet(false, true)) return done()
-        mutableState.value = mutableState.value.copy(message = CHECKING, busy = true)
+        attempted = System.currentTimeMillis()
+        if (!quiet) mutableState.value = mutableState.value.copy(message = CHECKING, busy = true, failed = false)
         scope.launch {
             try {
                 val body = execute(Request.Builder().url(LATEST).header("Accept", "application/vnd.github+json").build())
-                    .use { check(it.isSuccessful) { "Update service unavailable. Try again later." }; it.body.string() }
+                    .use {
+                        if (it.code == 403 || it.code == 429) throw RateLimited()
+                        check(it.isSuccessful); it.body.string()
+                    }
                 val r = select(body, BuildConfig.VERSION_NAME.contains("secpar"))
                 val newer = r?.takeIf { isNewer(it.version, BuildConfig.VERSION_NAME) }
-                mutableState.value = UpdateState(newer, if (newer == null) UP_TO_DATE else "")
-                // No notification: the Updates button turning mint is the one sign of an update.
-            } catch (_: Exception) {
-                mutableState.value = mutableState.value.copy(message = CHECK_FAILED, busy = false)
+                mutableState.value = UpdateState(newer, checkedAt = System.currentTimeMillis())
+                // No notification: the Updates pill turning mint is the one sign of an update.
+            } catch (e: Exception) {
+                if (!quiet) mutableState.value = mutableState.value.copy(
+                    message = if (e is RateLimited) RATE_LIMITED else CHECK_FAILED, busy = false, failed = true)
             } finally {
                 operation.set(false)
                 android.os.Handler(android.os.Looper.getMainLooper()).post { done() }
@@ -141,15 +169,17 @@ object Updater {
         }
     }
 
+    private class RateLimited : Exception()
+
     fun downloadAndInstall(ctx: Context) {
         val r = state.value.release ?: return
         if (Build.VERSION.SDK_INT >= 26 && !ctx.packageManager.canRequestPackageInstalls()) {
             ctx.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.packageName)))
-            mutableState.value = state.value.copy(message = "Allow installs from Secpar, then try again")
+            mutableState.value = state.value.copy(message = "Allow installs from Secpar, then try again", failed = true)
             return
         }
         if (!operation.compareAndSet(false, true)) return
-        mutableState.value = state.value.copy(busy = true, message = "Downloading…")
+        mutableState.value = state.value.copy(busy = true, failed = false, message = "Downloading…")
         scope.launch {
             val apk = File(ctx.cacheDir, "secpar-update.apk")
             try {
@@ -177,7 +207,7 @@ object Updater {
                 install(ctx, apk)
                 mutableState.value = state.value.copy(busy = false, message = "Confirm the install")
             } catch (_: Exception) {
-                mutableState.value = state.value.copy(busy = false, message = "Update failed")
+                mutableState.value = state.value.copy(busy = false, failed = true, message = "Update failed")
             } finally { apk.delete(); operation.set(false) }
         }
     }

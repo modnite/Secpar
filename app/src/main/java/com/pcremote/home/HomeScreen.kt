@@ -16,7 +16,6 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -103,7 +102,7 @@ private val PageMargin = 20.dp
 fun HomeScreen(
     cards: List<PcCardUi>, thumbs: Map<String, ImageBitmap>, implemented: Set<Mode>, a: HomeActions,
     account: AccountUi = AccountUi(), acts: AccountActions = AccountActions(),
-    updateAvailable: Boolean = false, initialTab: HomeTab = HomeTab.COMPUTERS,
+    update: com.pcremote.update.UpdateState = com.pcremote.update.UpdateState(), initialTab: HomeTab = HomeTab.COMPUTERS,
     friends: @Composable () -> Unit = {}, settings: @Composable () -> Unit = {},
     pings: Map<String, List<Int>> = emptyMap(),
     notice: String? = null, dismissNotice: () -> Unit = {},
@@ -138,7 +137,7 @@ fun HomeScreen(
             }?.takeIf { it in tabs } ?: return@onPreviewKeyEvent false
             tab = to; true
         }) {
-        Header(updateAvailable, a.updates, account, { com.pcremote.settings.SettingsNav.section = 1; tab = HomeTab.SETTINGS },
+        Header(update, a.updates, account, { com.pcremote.settings.SettingsNav.section = 1; tab = HomeTab.SETTINGS },
             tabs = if (headerTabs) ({ HeaderTabs(tab, tabs, counts) { tab = it } }) else null)
         BrandLine()
         if (tab != HomeTab.SETTINGS) account.error?.let { ErrorBar(it, { acts.dismissError(); acts.refresh() }, acts.dismissError) }
@@ -224,15 +223,15 @@ private fun BrandLine() {
 }
 
 @Composable
-private fun Header(updateAvailable: Boolean, onUpdates: () -> Unit, account: AccountUi, openAccount: () -> Unit,
+private fun Header(update: com.pcremote.update.UpdateState, onUpdates: () -> Unit, account: AccountUi, openAccount: () -> Unit,
     tabs: (@Composable () -> Unit)? = null) {
     val c = LocalMidnight.current
     Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        // The version lives in Settings, so the header carries only the wordmark and its actions.
-        SecparWordmark(Modifier.width(112.dp).height(27.dp))
-        if (tabs != null) { Spacer(Modifier.width(20.dp)); tabs() }
+        // The logo and version live in Settings, General, About: the header keeps only tabs and actions.
+        if (tabs != null) tabs()
         Spacer(Modifier.weight(1f))
-        HeaderAction(R.drawable.lucide_download, if (updateAvailable) "Update ready" else "Check for updates", onUpdates, accent = updateAvailable)
+        UpdatesPill(update, onUpdates)
+        Spacer(Modifier.width(4.dp))
         // Signed in, the account is one round initial that opens Settings, General, as on the desktop.
         account.user?.let { user -> AvatarButton(user.handle, "Account", openAccount) }
     }
@@ -759,18 +758,25 @@ private fun RenameDialog(current: String, onDismiss: () -> Unit, onSave: (String
 }
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+/** The header's Updates pill, as on the desktop: one width in every state, a spinner in place of the
+ *  glyph while checking, amber after a failed check, mint with an outline while an update waits. */
 @Composable
-private fun HeaderAction(@androidx.annotation.DrawableRes icon: Int, label: String, action: () -> Unit,
-    enabled: Boolean = true, accent: Boolean = false) {
+private fun UpdatesPill(update: com.pcremote.update.UpdateState, onClick: () -> Unit) {
     val c = LocalMidnight.current
-    androidx.compose.material3.TooltipBox(
-        positionProvider = androidx.compose.material3.TooltipDefaults.rememberPlainTooltipPositionProvider(),
-        tooltip = { PlainTooltip { Text(label) } },
-        state = androidx.compose.material3.rememberTooltipState()) {
-        androidx.compose.material3.IconButton(onClick = action, enabled = enabled, modifier = Modifier.size(44.dp)
-            .focusRing(androidx.compose.foundation.shape.CircleShape)) {
-            Icon(painterResource(icon), label, modifier = Modifier.size(20.dp),
-                tint = if (!enabled) c.textDim else if (accent) c.accent else c.text)
+    val ready = update.release != null
+    val tint = when { ready -> c.accent; update.failed -> c.warn; else -> c.textDim }
+    val label = if (ready) "Update" else "Updates"
+    Row(Modifier.height(36.dp).clip(MidnightShapes.pill)
+        .border(1.dp, if (ready) c.accent else c.border, MidnightShapes.pill)
+        .focusRing(MidnightShapes.pill).hoverSurface(MidnightShapes.pill)
+        .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label, onClick = onClick)
+        .padding(start = 11.dp, end = 13.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+        Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
+            if (update.busy) androidx.compose.material3.CircularProgressIndicator(Modifier.size(13.dp), color = c.textDim, strokeWidth = 1.5.dp)
+            else Icon(painterResource(R.drawable.lucide_download), null, tint = tint, modifier = Modifier.size(16.dp))
         }
+        Text(label, color = tint, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
+

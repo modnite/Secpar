@@ -22,8 +22,14 @@ class UpdateTest {
 
     @Test fun messagesUseOneEllipsisCharacterAndTheCurlyApostrophe() {
         assertEquals("Checking\u2026", CHECKING)
-        assertEquals("Up to date", UP_TO_DATE)
         assertEquals("Couldn't check for updates", CHECK_FAILED)
-        assertEquals(CHECKING, UpdateState().message)
+    }
+
+    @Test fun theStateLineOnlySaysUpToDateAfterACheckAnswered() {
+        assertEquals("Not checked yet", UpdateState().line())
+        assertEquals("Up to date", UpdateState(checkedAt = 1_000).line())
+        assertEquals(CHECK_FAILED, UpdateState(message = CHECK_FAILED, failed = true, checkedAt = 0).line())
+        assertEquals(CHECKING, UpdateState(message = CHECKING, busy = true).line())
+        assertEquals("Update ready", UpdateState(Release("4.2.17", "u")).line())
     }
 }

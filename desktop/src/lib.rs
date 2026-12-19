@@ -1897,10 +1897,8 @@ impl App {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.image((self.brand.id(), egui::vec2(112., 27.)));
+                        // The logo lives in Settings, General, About: the bar keeps the room for the tabs.
                         if self.command.is_none() {
-                            // The main sections as pills beside the wordmark.
-                            ui.add_space(12.);
                             // Friends and Files only mean something with an account.
                             let pages: &[(Page, icons::Icon, &str)] = if self.account.user.is_some() {
                                 &[(Page::Computers, icons::Icon::Display, "Computers"), (Page::Friends, icons::Icon::Users, "Friends"), (Page::Files, icons::Icon::Folder, "Files"), (Page::Settings, icons::Icon::Settings, "Settings")]
@@ -1910,14 +1908,14 @@ impl App {
                             let chosen = pages.iter().position(|(page, _, _)| *page == self.page
                                 || *page == Page::Settings && matches!(self.page, Page::Hosting | Page::ClientSettings)).unwrap_or(0);
                             let items: Vec<(icons::Icon, &str)> = pages.iter().map(|(_, icon, label)| (*icon, *label)).collect();
-                            let reserve = if self.account.user.is_some() { 220. } else { 180. };
+                            let reserve = if self.account.user.is_some() { 48. } else { 12. } + self.updates.button_width(ui);
                             let counts: Vec<usize> = pages.iter().map(|(page, _, _)| if *page == Page::Friends { self.account.waiting_requests() } else { 0 }).collect();
                             if let Some(picked) = design::tabs_counted(ui, &items, &counts, chosen, reserve) {
                                 self.page = pages[picked].0;
                             }
                         }
                         if self.command.is_none() {
-                            // Refresh, sign in or out, and updates, as on Android.
+                            // Updates and the account, as on Android.
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 // The account as one round initial; it opens General, where the account is.
                                 if let Some(handle) = self.account.user.as_ref().map(|u| u.handle.clone()) {
@@ -1930,16 +1928,6 @@ impl App {
                                     ui.add_space(4.);
                                 }
                                 self.updates.button(ui);
-                                // Whether this computer can be reached; opens its hosting settings.
-                                #[cfg(any(windows, target_os = "linux"))]
-                                {
-                                    ui.add_space(6.);
-                                    let on = self.hosting.available();
-                                    if design::badge(ui, if on { "Hosting" } else { "Hosting off" }, on).clicked() {
-                                        self.page = Page::Settings;
-                                        ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-section"), 1usize));
-                                    }
-                                }
                             });
                         } else {
                             ui.label(&self.status);
@@ -2155,7 +2143,7 @@ impl App {
                                         design::section_title(ui, "General", "");
                                         this.account.account_ui(ui);
                                         ui.add_space(8.);
-                                        this.updates.about_ui(ui);
+                                        this.updates.about_ui(ui, this.brand.id());
                                         ui.add_space(8.);
                                         if this.logs.ui(ui, &mut this.client.send_session_logs) { this.client.save(); }
                                     }

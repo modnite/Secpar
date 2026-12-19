@@ -195,10 +195,24 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         linked?.let { Text("Linked devices", color = c.text, style = MaterialTheme.typography.bodyMedium,
                             modifier = Modifier.padding(top = 6.dp)); it() }
                     }
-                    GroupText("Updates and help") {
-                        SettingRow(com.pcremote.BuildConfig.VERSION_NAME.replace('-', ' ')) {
-                            if (updateReady) PrimaryButton("Install", updates, compact = true)
-                            else GhostButton("Check now", updates, compact = true)
+                    GroupText("About") {
+                        // As on the desktop: the logo, the version, where updates stand, and one button.
+                        val update by com.pcremote.update.Updater.state.collectAsState()
+                        Row(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    com.pcremote.ui.components.SecparWordmark(Modifier.width(100.dp).height(24.dp))
+                                    Text(com.pcremote.BuildConfig.VERSION_NAME.replace('-', ' '), color = c.text,
+                                        style = com.pcremote.ui.theme.displayStyle(16))
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (update.busy) CircularProgressIndicator(Modifier.size(11.dp), color = c.textDim, strokeWidth = 1.5.dp)
+                                    Text(update.line(), color = when { update.failed -> c.warn; update.release != null -> c.accent; else -> c.textDim },
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                            if (updateReady) PrimaryButton("Install ${update.release?.version?.replace('-', ' ').orEmpty()}", updates, compact = true)
+                            else GhostButton("Check now", { com.pcremote.update.Updater.checkNow(ctx) }, compact = true, enabled = !update.busy)
                         }
                         LinkRow(R.string.pcr_help) { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HELP_URL))) }
                         LinkRow(R.string.pcr_source) { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(REPO_URL))) }
