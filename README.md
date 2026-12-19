@@ -25,15 +25,16 @@ Each package is one app. On Windows and Linux the same app hosts this computer a
 - Files and clipboard: browse a computer's files and copy them either way, from its card or beside the stream. Drop files on the stream to send them. Copied text is shared while you are connected.
 - Screens: switch between a computer's screens from the stream bar, or open another screen in its own window. On Windows, a virtual display adds a screen for a computer with no monitor, at the size you pick in Settings › Host.
 - Microphone and camera: send this device's microphone or camera to the computer you stream from. Apps there see Secpar Microphone and Secpar Camera.
-- Games: on a Windows host with NVIDIA graphics, Cap games while streaming in Settings › Host holds games to the stream's frame rate.
-- Full colour: Full colour (4:4:4) in Settings › Client keeps coloured text sharp, for about twice the video.
+- Games: on a Windows host with NVIDIA graphics, Cap games while streaming in Settings › Host holds games to the stream's frame rate. It is on unless you turn it off. When a game locks the mouse, Ctrl+Alt+E frees it.
+- Stream bar: Quality changes resolution, frame rate, bitrate and decoder during a stream. More has Ctrl+Alt+Del, the Windows key, Full colour (4:4:4) and Send logs. Full colour keeps coloured text sharp, for about twice the video.
 - Relay: when a network blocks the relay's usual UDP traffic, Secpar reaches it over TLS on port 443.
 - Lock screen: you can sign in at a locked Windows or Linux computer from your own devices. Friends cannot.
 - Sound and controllers: the computer's sound plays on the connecting device, and controllers attached to that device work on the computer.
 - Power: lock, sleep, sign out, restart or shut down your computers from Android or another computer.
 - Privacy: turn off previews and no device or friend gets a still of your screen.
 - Account: two-step sign-in, Linked devices to remove a lost device, and Sign out everywhere, all in Settings › General.
-- Logs: Send and View in Settings › General, and an opt-in switch that sends logs after each session.
+- Logs: Send and View in Settings › General, and Auto-send logs, which sends them after each session.
+- Updates: the Updates button at the top of the app shows when an update is ready and checks when you select it.
 - Tray: hosting runs while Secpar is open or in the tray. Quitting Secpar from the tray ends hosting.
 
 The [help page](https://secpar.win/help/) covers setup, the stream menu, settings and common problems.
