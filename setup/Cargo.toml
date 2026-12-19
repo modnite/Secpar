@@ -1,6 +1,6 @@
 [package]
 name = "secpar-setup"
-version = "4.2.15"
+version = "4.2.16"
 edition = "2021"
 license = "GPL-3.0"
 description = "Secpar Setup: installs, updates and removes Secpar on Windows, in the app's look"
