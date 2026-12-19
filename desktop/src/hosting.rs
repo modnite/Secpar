@@ -195,7 +195,7 @@ impl Panel {
             } else {
                 Vec::new()
             },
-            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"allow_mic":false,"allow_cam":false,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080","cap_games":std::env::var_os("SECPAR_REVIEW_CAP_GAMES_OFF").is_none(),"relay_for_others":true,"relay_upload_mbps":10,"relay_monthly_gb":100},"relay":{"state":"on","relaying":2,"month_bytes":3_400_000_000u64},"vdd":true,"displays":[],"encoders":[{"id":"nvenc","name":"NVIDIA NVENC","available":true},{"id":"ffmpeg-amf","name":"AMD AMF","available":false,"reason":"Not available on this GPU"},{"id":"ffmpeg-qsv","name":"Intel Quick Sync","available":false,"reason":"Not available on this GPU"}],"pad":{"ok":true,"text":"Gamepad ready"},"mic":{"ok":true,"text":"Apps see it as Secpar Microphone"},"cam":{"ok":true,"text":"Apps see it as Secpar Camera"}}),
+            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"allow_mic":false,"allow_cam":false,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080","cap_games":std::env::var_os("SECPAR_REVIEW_CAP_GAMES_OFF").is_none(),"relay_for_others":true,"relay_upload_mbps":10,"relay_monthly_gb":100},"relay":{"state":"on","relaying":2,"month_bytes":3_400_000_000u64},"vdd":true,"displays":[],"encoders":review_encoders(),"pad":{"ok":true,"text":"Gamepad ready"},"mic":{"ok":true,"text":"Apps see it as Secpar Microphone"},"cam":{"ok":true,"text":"Apps see it as Secpar Camera"}}),
             error: String::new(),
             busy: false,
             refreshing: false,
@@ -626,7 +626,7 @@ impl Panel {
     fn encoder_ui(&mut self, ui:&mut egui::Ui, config:&Value) {
         let choices=self.settings["encoders"].as_array().cloned().unwrap_or_default();
         if choices.is_empty() {return;}
-        let mut backend=config["encoder"]["backend"].as_str().unwrap_or("auto").replace("ffmpeg-nvenc","nvenc");
+        let mut backend=config["encoder"]["backend"].as_str().unwrap_or("auto").replace("ffmpeg-nvenc","nvenc").replace("ffmpeg-amf","amf").replace("ffmpeg-qsv","qsv");
         let mut preset=config["encoder"]["preset"].as_str().unwrap_or("fast").to_string();
         let old=(backend.clone(),preset.clone());
         let width=design::value_width(ui);
@@ -649,8 +649,8 @@ impl Panel {
             });
         }));
         let effective=if backend=="auto" {choices.iter().find(|c|c["available"].as_bool()==Some(true)).and_then(|c|c["id"].as_str()).unwrap_or("")}else{&backend};
-        if cfg!(windows) && effective=="nvenc" {
-            // NVIDIA's own encoder offers its whole preset range.
+        if (cfg!(windows)||review_windows_host()) && (effective=="nvenc"||effective=="qsv") {
+            // NVIDIA's and Intel's encoders each have seven presets.
             let current=match preset.as_str(){"balanced"=>"p4".to_string(),"quality"=>"p7".to_string(),"fast"=>"p1".to_string(),p=>p.to_string()};
             let label=|id:&str| match id {"p1"=>"P1 · fastest".to_string(),"p7"=>"P7 · best quality".to_string(),p=>p.to_uppercase()};
             let ids=["p1","p2","p3","p4","p5","p6","p7"];
@@ -658,9 +658,14 @@ impl Panel {
             let at=ids.iter().position(|id|*id==current).unwrap_or(usize::MAX);
             let _=label;
             if let Some(i)=design::tip(ui,TIP_PRESET,|ui|design::pills_row(ui,"Encoder preset",&names,at)) {preset=ids[i].to_string();}
+        } else if effective=="amf" {
+            // AMD's encoder has four.
+            let labels=["Speed","Balanced","Quality","High"];
+            let index=match preset.as_str(){"balanced"|"p3"|"p4"|"p5"=>1,"quality"|"p6"=>2,"high"|"p7"=>3,_=>0};
+            if let Some(i)=design::tip(ui,TIP_PRESET,|ui|design::pills_row(ui,"Encoder preset",&labels,index)) {preset=["fast","balanced","quality","high"][i].into();}
         } else if effective!="media-foundation" {
-            let labels=if effective.contains("qsv") {["Very fast","Medium","Slow"]}else{["Fastest","Balanced","Quality"]};
-            let index=match preset.as_str(){"balanced"|"p3"|"p4"|"p5"=>1,"quality"|"p6"|"p7"=>2,_=>0};
+            let labels=["Fastest","Balanced","Quality"];
+            let index=match preset.as_str(){"balanced"|"p3"|"p4"|"p5"=>1,"quality"|"high"|"p6"|"p7"=>2,_=>0};
             if let Some(i)=design::tip(ui,TIP_PRESET,|ui|design::pills_row(ui,"Encoder preset",&labels,index)) {preset=["fast","balanced","quality"][i].into();}
         }
         if old!=(backend.clone(),preset.clone()) {self.send(Command::Patch(json!({"encoder":{"backend":backend,"preset":preset}})));}
@@ -834,6 +839,15 @@ fn relay_status(v: &Value) -> Option<(bool, String)> {
     })
 }
 const TIP_UPNP: &str = "Asks your router to open a port, so devices outside your network can connect directly.";
+/// Review samples: the GPU in SECPAR_REVIEW_ENCODER (nvenc, amf or qsv) is the one available.
+fn review_encoders() -> Value {
+    let gpu = std::env::var("SECPAR_REVIEW_ENCODER").unwrap_or_else(|_| "nvenc".into());
+    Value::Array([("nvenc", "NVIDIA NVENC"), ("amf", "AMD AMF"), ("qsv", "Intel Quick Sync")].into_iter().map(|(id, name)| {
+        if id == gpu { json!({"id": id, "name": name, "available": true}) }
+        else { json!({"id": id, "name": name, "available": false, "reason": "Not available on this GPU"}) }
+    }).collect())
+}
+
 /// Layout review on Linux: the Windows host's settings (SECPAR_REVIEW_WINDOWS_HOST).
 fn review_windows_host() -> bool {
     cfg!(feature = "ui-review") && std::env::var_os("SECPAR_REVIEW_WINDOWS_HOST").is_some()

@@ -1,22 +1,33 @@
 # Hardware encoding
 
-The Windows host's FFmpeg-enabled build selects native NVENC on NVIDIA, FFmpeg
-AMF on AMD, and FFmpeg Quick Sync on Intel. Media Foundation encoding is excluded
-from that build. The client chooses a codec it can decode; the host tries those
-codecs with the selected encoder. An explicit encoder choice never falls back to
-Media Foundation.
+The Windows host encodes natively on every GPU vendor: NVENC on NVIDIA, AMF on AMD
+and Quick Sync (oneVPL) on Intel. Each bridge takes the converter's NV12 D3D11
+texture; nothing goes through system memory. FFmpeg's AMF and Quick Sync encoders
+stay in the build as a fallback when the native one does not open, and an older
+saved choice (`ffmpeg-amf`, `ffmpeg-qsv`) now means the native encoder. Media
+Foundation encoding is excluded from that build.
 
 Host settings save the encoder and its preset. Changes apply to new connections.
-NVIDIA presets map to P1, P4 and P7; AMF uses speed, balanced and quality; Quick
-Sync uses veryfast, medium and slow. All retain low-delay settings, no B frames,
-requested keyframes and BT.709 limited-range output. Resolution and frame rate
-remain separate controls. A preset that exceeds the GPU's frame budget can still
-cause stutter.
+NVENC and Quick Sync show all seven presets (P1 fastest to P7 best quality; Quick
+Sync's target usage 7 to 1). AMF shows its four: speed, balanced, quality and high
+quality. All keep low-delay rate control, no B frames, key frames only on request
+and BT.709 limited-range output.
+
+Bitrate changes apply to the running encoder on all three. FFmpeg's AMF encoder
+only read the bitrate when it opened, so before the native bridge an AMD host
+never lowered its bitrate on a bad connection.
+
+Quick Sync heals a lost H.264 frame with one vertical intra-refresh sweep, started
+on request through a parameter reset, like NVENC's. GPUs without the fixed-function
+(low power) encoder open without it, with two frames in flight. AMF recovers with
+key frames.
 
 The implementation follows the pinned the reference host revision recorded in
 `scripts/encoder-deps.lock.json`, including its Windows hardware-frame setup and
 the matching build-deps patches. FFmpeg links into the host through avcodec and
-avutil. No FFmpeg command-line program is launched. The Intel dispatcher loads
+avutil. The native Quick Sync bridge links Intel's static oneVPL dispatcher from the
+same prefix, and the native AMF bridge uses the AMF headers there; the AMF runtime
+itself comes with AMD's driver. No FFmpeg command-line program is launched. The Intel dispatcher loads
 the installed GPU runtime. Hardware frames remain on the GPU; the bridge does
 not download pixels to the CPU.
 
@@ -39,8 +50,9 @@ compiler tools are not packaged.
 
 The NVIDIA tests exercise native NVENC and FFmpeg NVENC on an RTX 2060: H.264 and
 HEVC headers, forced keyframes, bitrate changes and all three presets. These
-checks do not establish presentation pacing on a remote device. AMD and Intel
-backends compile but still require hardware validation. Availability probes open
+checks do not establish presentation pacing on a remote device. `native_intel_and_amd_encoders` runs the
+native Quick Sync and AMF bridges on any Intel or AMD GPU in the PC, display or not:
+key frames, parameter sets, bitrate changes, every preset and the refresh sweep. Availability probes open
 a small H.264 session on the capture adapter; successful probing does not guarantee
 every resolution or concurrent-session count.
 

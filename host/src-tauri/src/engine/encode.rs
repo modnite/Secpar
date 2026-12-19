@@ -17,8 +17,12 @@ mod settings;
 pub use settings::{Settings,Choice,choices};
 #[cfg(feature="ffmpeg")]
 mod ffmpeg;
+#[cfg(feature="ffmpeg")]
+mod qsv;
+#[cfg(feature="ffmpeg")]
+mod amf;
 
-enum Backend { #[cfg(not(feature="ffmpeg"))] MediaFoundation(MfEncoder), Nvenc(nvenc::Encoder), #[cfg(feature="ffmpeg")] Ffmpeg(ffmpeg::Encoder) }
+enum Backend { #[cfg(not(feature="ffmpeg"))] MediaFoundation(MfEncoder), Nvenc(nvenc::Encoder), #[cfg(feature="ffmpeg")] Ffmpeg(ffmpeg::Encoder), #[cfg(feature="ffmpeg")] Qsv(qsv::Encoder), #[cfg(feature="ffmpeg")] Amf(amf::Encoder) }
 
 /// Hardware encoder selected by the saved host settings. FFmpeg builds exclude the legacy MFT path.
 pub struct Encoder { backend: Backend, codec: Codec, pub size: (u32, u32) }
@@ -30,7 +34,7 @@ impl Encoder {
         settings.validate().map_err(|message|windows::core::Error::new(windows::core::HRESULT(0x80070057u32 as i32),message))?;
         let configured=if settings.backend=="auto" {
             if cfg!(feature="ffmpeg") {settings::automatic(dev)} else {"media-foundation"}
-        } else if settings.backend=="ffmpeg-nvenc" {"nvenc"} else {settings.backend.as_str()};
+        } else {settings::native(&settings.backend)};
         let choice=std::env::var("SECPAR_WINDOWS_ENCODER").unwrap_or_else(|_|configured.into());
         let quality=settings.quality();
         let backend=match choice.as_str() {
@@ -38,13 +42,29 @@ impl Encoder {
             #[cfg(not(feature="ffmpeg"))]
             "media-foundation"=>Backend::MediaFoundation(MfEncoder::new(dev,luid,codec,size,fps,kbps)?),
             #[cfg(feature="ffmpeg")]
+            "qsv"=>match qsv::Encoder::new(dev,codec,size,fps,kbps,settings.nvenc_preset(),!settings.no_refresh) {
+                Ok(e)=>Backend::Qsv(e),
+                Err(error)=>{
+                    crate::log::line(&format!("stream: native Quick Sync did not open {codec:?} ({}); trying FFmpeg's",error.message()));
+                    Backend::Ffmpeg(ffmpeg::Encoder::new(dev,codec,size,fps,kbps,"qsv",quality,false)?)
+                }
+            },
+            #[cfg(feature="ffmpeg")]
+            "amf"=>match amf::Encoder::new(dev,codec,size,fps,kbps,settings.amf_quality()) {
+                Ok(e)=>Backend::Amf(e),
+                Err(error)=>{
+                    crate::log::line(&format!("stream: native AMF did not open {codec:?} ({}); trying FFmpeg's",error.message()));
+                    Backend::Ffmpeg(ffmpeg::Encoder::new(dev,codec,size,fps,kbps,"amf",quality,false)?)
+                }
+            },
+            #[cfg(feature="ffmpeg")]
             "ffmpeg-amf"|"ffmpeg-qsv"=>Backend::Ffmpeg(ffmpeg::Encoder::new(dev,codec,size,fps,kbps,&choice[7..],quality,false)?),
             _=>return Err(windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32),format!("Encoder '{choice}' is unavailable in this build or on this GPU"))),
         };
-        let slow={#[cfg(feature="ffmpeg")] {matches!(&backend,Backend::Ffmpeg(e) if !e.fast())} #[cfg(not(feature="ffmpeg"))] {false}};
+        let slow={#[cfg(feature="ffmpeg")] {matches!(&backend,Backend::Ffmpeg(e) if !e.fast()) || matches!(&backend,Backend::Qsv(e) if !e.fast())} #[cfg(not(feature="ffmpeg"))] {false}};
         // Two frames in flight: each with its own input surface, or sharing one (a frame could
         // then show parts of two pictures).
-        let slots={#[cfg(feature="ffmpeg")] {match &backend {Backend::Ffmpeg(e)=>e.slots(),_=>1}} #[cfg(not(feature="ffmpeg"))] {1}};
+        let slots={#[cfg(feature="ffmpeg")] {match &backend {Backend::Ffmpeg(e)=>e.slots(),Backend::Qsv(e)=>e.slots(),_=>1}} #[cfg(not(feature="ffmpeg"))] {1}};
         let note=match (slow,slots) {
             (false,_)=>"",
             (true,2)=>" (no low-power mode on this GPU; two frames in flight, two input surfaces)",
@@ -67,6 +87,8 @@ impl Encoder {
     pub fn stages(&self)->Option<[u64;6]> {
         match &self.backend {
             Backend::Nvenc(e)=>Some(e.stages()),
+            #[cfg(feature="ffmpeg")] Backend::Qsv(e)=>Some(e.stages()),
+            #[cfg(feature="ffmpeg")] Backend::Amf(e)=>Some(e.stages()),
             #[allow(unreachable_patterns)] _=>None,
         }
     }
@@ -74,6 +96,7 @@ impl Encoder {
     pub fn recover(&mut self)->bool {
         match &mut self.backend {
             Backend::Nvenc(e)=>e.recover(),
+            #[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.recover(),
             #[allow(unreachable_patterns)] _=>false,
         }
     }
@@ -82,6 +105,7 @@ impl Encoder {
         match &self.backend {
             Backend::Nvenc(e)=>e.refreshing(),
             #[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.refreshing(),
+            #[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.refreshing(),
             #[allow(unreachable_patterns)] _=>false,
         }
     }
@@ -89,12 +113,14 @@ impl Encoder {
     pub fn fast(&self)->bool {
         #[cfg(feature="ffmpeg")]
         if let Backend::Ffmpeg(e)=&self.backend {return e.fast()}
+        #[cfg(feature="ffmpeg")]
+        if let Backend::Qsv(e)=&self.backend {return e.fast()}
         true
     }
-    pub fn set_bitrate(&self,kbps:u32)->windows::core::Result<()> {match &self.backend {Backend::Nvenc(e)=>e.set_bitrate(kbps),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.set_bitrate(kbps)}}
-    pub fn bitrate(&self)->Option<u32> {match &self.backend {Backend::Nvenc(e)=>Some(e.bitrate()),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.bitrate(),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>Some(e.bitrate())}}
+    pub fn set_bitrate(&self,kbps:u32)->windows::core::Result<()> {match &self.backend {Backend::Nvenc(e)=>e.set_bitrate(kbps),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>e.set_bitrate(kbps)}}
+    pub fn bitrate(&self)->Option<u32> {match &self.backend {Backend::Nvenc(e)=>Some(e.bitrate()),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.bitrate(),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>Some(e.bitrate()),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>Some(e.bitrate()),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>Some(e.bitrate())}}
     pub fn encode(&mut self,tex:&ID3D11Texture2D,capture_us:u64,force_idr:bool)->windows::core::Result<Vec<Encoded>> {
-        match &mut self.backend {Backend::Nvenc(e)=>e.encode(tex,capture_us,force_idr),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.encode(tex,capture_us,force_idr),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.encode(tex,capture_us,force_idr)}
+        match &mut self.backend {Backend::Nvenc(e)=>e.encode(tex,capture_us,force_idr),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.encode(tex,capture_us,force_idr),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.encode(tex,capture_us,force_idr),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.encode(tex,capture_us,force_idr),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>e.encode(tex,capture_us,force_idr)}
     }
 }
 
@@ -507,6 +533,60 @@ mod tests {
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
+    /// Native Quick Sync (Intel) and AMF (AMD) on whichever such GPU this PC has, display or not:
+    /// key frame first with parameter sets, key frames on request only, live bitrate changes and
+    /// every preset. Skips a vendor this PC lacks.
+    #[cfg(feature="ffmpeg")]
+    #[test]
+    fn native_intel_and_amd_encoders() {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        let _com = crate::engine::Com::init();
+        // SAFETY: plain DXGI enumeration.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
+        for (vendor, id, presets) in [(0x8086u32, "qsv", &["p1","p2","p3","p4","p5","p6","p7"][..]), (0x1002, "amf", &["fast","balanced","quality","high"][..])] {
+            let adapter = (0..).map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok())
+                .find(|a| unsafe { a.GetDesc1() }.is_ok_and(|d| d.VendorId == vendor));
+            let Some(adapter) = adapter else { eprintln!("{id}: no such GPU here"); continue };
+            let (dev, ctx) = capture::device_on(&adapter).expect("device on the GPU");
+            let src = bgra(&dev, 1280, 720);
+            let mut conv = Convert::new(&dev, &ctx, (1280, 720), (1280, 720)).unwrap();
+            for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+                for preset in presets {
+                    let settings = Settings { backend: id.into(), preset: (*preset).into(), ..Default::default() };
+                    let mut enc = match Encoder::selected(&dev, 0, codec, (1280, 720), 60, 8000, &settings) {
+                        Ok(enc) => enc,
+                        Err(e) if codec != Codec::H264 => { eprintln!("{id} {codec:?}: {}", e.message()); break }
+                        Err(e) => panic!("{id} {codec:?} {preset}: {}", e.message()),
+                    };
+                    assert!(matches!(enc.backend, Backend::Qsv(_) | Backend::Amf(_)), "{id} {codec:?}: the native encoder opened, not FFmpeg's");
+                    let mut got = Vec::new();
+                    for i in 0..12u64 {
+                        let nv12 = conv.convert(&src).unwrap();
+                        if i == 6 { enc.set_bitrate(4000).unwrap(); }
+                        got.extend(enc.encode(&nv12, 1000 + i, i == 9).unwrap());
+                    }
+                    assert!(got.len() >= 10, "{id} {codec:?} {preset}: one output per input, got {}", got.len());
+                    assert!(got[0].key && got[0].capture_us == 1000, "{id} {codec:?} {preset}: key frame first");
+                    if codec != Codec::Av1 { assert!(start_code(&got[0].data) && has_param_sets(codec, &got[0].data), "{id} {codec:?}: Annex B with parameter sets"); }
+                    assert_eq!(enc.bitrate(), Some(4000));
+                    let keys: Vec<u64> = got.iter().filter(|e| e.key).map(|e| e.capture_us).collect();
+                    assert_eq!(keys, [1000, 1009], "{id} {codec:?} {preset}: key frames only when asked");
+                    eprintln!("{id} {codec:?} {preset}: {} frames, fast {}, refresh {}", got.len(), enc.fast(), enc.refreshing());
+                    if enc.refreshing() {
+                        assert!(enc.recover());
+                        let mut swept = Vec::new();
+                        for i in 0..12u64 {
+                            let nv12 = conv.convert(&src).unwrap();
+                            swept.extend(enc.encode(&nv12, 2000 + i, false).unwrap());
+                        }
+                        assert!(swept.iter().all(|e| !e.key), "{id} {codec:?}: a sweep heals without key frames");
+                        assert!(swept.iter().any(|e| recovery_point(codec, &e.data)), "{id} {codec:?}: the sweep is marked");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn param_set_detection() {
         assert!(has_param_sets(Codec::H264, &[0, 0, 0, 1, 0x67, 1, 2]));
@@ -541,7 +621,7 @@ mod tests {
         let device=capture::device("");
         if std::env::var_os("SECPAR_WINDOWS_ENCODER").is_some() {assert!(device.is_some(),"explicit encoder test needs a real GPU device");}
         let (dev, ctx, _, luid) = device?;
-        if !std::env::var("SECPAR_WINDOWS_ENCODER").is_ok_and(|s|s=="nvenc"||s.starts_with("ffmpeg-")) && !codecs_available(luid).contains(&codec) {
+        if !std::env::var("SECPAR_WINDOWS_ENCODER").is_ok_and(|s|s=="nvenc"||s=="qsv"||s=="amf"||s.starts_with("ffmpeg-")) && !codecs_available(luid).contains(&codec) {
             eprintln!("no hardware {codec:?} encoder on this PC");
             return None;
         }

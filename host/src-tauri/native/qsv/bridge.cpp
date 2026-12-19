@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Native Intel Quick Sync through oneVPL. Intel's dispatcher loads whichever GPU runtime is
+// installed: oneVPL on Gen12 and newer, Media SDK on older GPUs. Frames stay in D3D11 memory.
+// The vpl headers carry their own MIT license.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <Windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <vpl/mfx.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <new>
+#include <vector>
+
+namespace {
+
+/// One input surface and the bitstream its frame is written to.
+struct Slot {
+    ID3D11Texture2D* texture = nullptr;
+    mfxFrameSurface1 surface{};
+    mfxBitstream bits{};
+    std::vector<mfxU8> buffer;
+    mfxSyncPoint sync = nullptr;
+    uint64_t stamp = 0;
+};
+
+// The runtime asks for its own (reconstruction, bitstream) frames through the allocator as well.
+// Declining them makes it allocate those itself; input surfaces are ours and only need a handle.
+mfxStatus MFX_CDECL alloc(mfxHDL, mfxFrameAllocRequest*, mfxFrameAllocResponse*) { return MFX_ERR_UNSUPPORTED; }
+mfxStatus MFX_CDECL lock(mfxHDL, mfxMemId, mfxFrameData*) { return MFX_ERR_UNSUPPORTED; }
+mfxStatus MFX_CDECL unlock(mfxHDL, mfxMemId, mfxFrameData*) { return MFX_ERR_UNSUPPORTED; }
+mfxStatus MFX_CDECL handle(mfxHDL, mfxMemId mid, mfxHDL* out) {
+    if (!mid || !out) return MFX_ERR_INVALID_HANDLE;
+    // D3D11: the texture and its array index.
+    auto* pair = reinterpret_cast<mfxHDLPair*>(out);
+    pair->first = static_cast<Slot*>(mid)->texture;
+    pair->second = nullptr;
+    return MFX_ERR_NONE;
+}
+mfxStatus MFX_CDECL release(mfxHDL, mfxFrameAllocResponse*) { return MFX_ERR_NONE; }
+
+mfxU16 align(unsigned v, unsigned a) { return static_cast<mfxU16>((v + a - 1) / a * a); }
+
+struct Encoder {
+    mfxLoader loader = nullptr;
+    mfxSession session = nullptr;
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* context = nullptr;
+    mfxFrameAllocator allocator{};
+    mfxVideoParam par{};
+    mfxExtCodingOption co{};
+    mfxExtCodingOption2 co2{};
+    mfxExtCodingOption3 co3{};
+    mfxExtVideoSignalInfo signal{};
+    mfxExtBuffer* ext[5]{}; // four from params(), and the reset option in reset()
+    Slot slots[2];
+    unsigned count = 1, next = 0;
+    std::deque<unsigned> queued;
+    std::vector<unsigned char> bytes;
+    unsigned codec = 1, w = 0, h = 0, fps = 60;
+    /// Fixed-function (VDENC) encoding. Older GPUs without it are much slower.
+    bool low_power = true;
+    /// Refresh on request (H.264): after a loss one intra band sweeps the picture, then stops.
+    bool refresh = false;
+    bool sweep_wanted = false;
+    unsigned sweep_left = 0;
+
+    ~Encoder() {
+        if (session) {
+            MFXVideoENCODE_Close(session);
+            MFXClose(session);
+        }
+        if (loader) MFXUnload(loader);
+        for (auto& slot : slots) if (slot.texture) slot.texture->Release();
+        if (context) context->Release();
+        if (device) device->Release();
+    }
+
+    mfxStatus select(ID3D11Device* dev) {
+        IDXGIDevice* dxgi = nullptr;
+        IDXGIAdapter* adapter = nullptr;
+        DXGI_ADAPTER_DESC desc{};
+        HRESULT hr = dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi));
+        if (SUCCEEDED(hr)) { hr = dxgi->GetAdapter(&adapter); dxgi->Release(); }
+        if (SUCCEEDED(hr)) { hr = adapter->GetDesc(&desc); adapter->Release(); }
+        if (FAILED(hr)) return MFX_ERR_DEVICE_FAILED;
+        if (desc.VendorId != 0x8086) return MFX_ERR_UNSUPPORTED;
+        loader = MFXLoad();
+        if (!loader) return MFX_ERR_NOT_FOUND;
+        auto filter = [&](const char* name, mfxU32 value) {
+            mfxConfig config = MFXCreateConfig(loader);
+            if (!config) return MFX_ERR_NULL_PTR;
+            mfxVariant v{}; v.Version.Version = MFX_VARIANT_VERSION; v.Type = MFX_VARIANT_TYPE_U32; v.Data.U32 = value;
+            return MFXSetConfigFilterProperty(config, reinterpret_cast<const mfxU8*>(name), v);
+        };
+        mfxStatus status = filter("mfxImplDescription.Impl", MFX_IMPL_TYPE_HARDWARE);
+        if (status == MFX_ERR_NONE) status = filter("mfxImplDescription.AccelerationMode", MFX_ACCEL_MODE_VIA_D3D11);
+        if (status == MFX_ERR_NONE) status = filter("mfxImplDescription.VendorID", 0x8086);
+        if (status != MFX_ERR_NONE) return status;
+        // The capture GPU's runtime: matched by LUID where the runtime reports one (oneVPL);
+        // Media SDK runtimes don't, so the first of those stands in.
+        int chosen = -1, unknown = -1;
+        for (mfxU32 i = 0; chosen < 0; i++) {
+            mfxHDL info = nullptr;
+            const mfxStatus found = MFXEnumImplementations(loader, i, MFX_IMPLCAPS_DEVICE_ID_EXTENDED, &info);
+            if (found == MFX_ERR_NOT_FOUND) break;
+            if (found != MFX_ERR_NONE || !info) {
+                mfxHDL plain = nullptr;
+                if (MFXEnumImplementations(loader, i, MFX_IMPLCAPS_IMPLDESCSTRUCTURE, &plain) != MFX_ERR_NONE) break;
+                MFXDispReleaseImplDescription(loader, plain);
+                if (unknown < 0) unknown = static_cast<int>(i);
+                continue;
+            }
+            const auto* id = static_cast<mfxExtendedDeviceId*>(info);
+            if (id->LUIDValid && std::memcmp(id->DeviceLUID, &desc.AdapterLuid, sizeof(LUID)) == 0) chosen = static_cast<int>(i);
+            else if (!id->LUIDValid && unknown < 0) unknown = static_cast<int>(i);
+            MFXDispReleaseImplDescription(loader, info);
+        }
+        if (chosen < 0) chosen = unknown;
+        if (chosen < 0) return MFX_ERR_NOT_FOUND;
+        status = MFXCreateSession(loader, static_cast<mfxU32>(chosen), &session);
+        if (status != MFX_ERR_NONE) return status;
+        status = MFXVideoCORE_SetHandle(session, MFX_HANDLE_D3D11_DEVICE, dev);
+        if (status != MFX_ERR_NONE) return status;
+        allocator.pthis = this;
+        allocator.Alloc = alloc; allocator.Lock = lock; allocator.Unlock = unlock;
+        allocator.GetHDL = handle; allocator.Free = release;
+        return MFXVideoCORE_SetFrameAllocator(session, &allocator);
+    }
+
+    /// Bitrates above 65535 kbps need the multiplier (the fields are 16 bits).
+    void rate(unsigned kbps) {
+        const unsigned buffer_kb = std::max(kbps * 2 / fps / 8, 3u); // two frames, as with NVENC
+        const unsigned largest = std::max(kbps, buffer_kb);
+        const mfxU16 multiplier = static_cast<mfxU16>(largest / 65536 + 1);
+        par.mfx.BRCParamMultiplier = multiplier;
+        par.mfx.TargetKbps = par.mfx.MaxKbps = static_cast<mfxU16>(kbps / multiplier);
+        par.mfx.BufferSizeInKB = par.mfx.InitialDelayInKB = static_cast<mfxU16>(buffer_kb / multiplier);
+    }
+
+    void params(unsigned kbps, unsigned target_usage, bool with_refresh) {
+        par = {};
+        par.AsyncDepth = static_cast<mfxU16>(count);
+        par.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
+        par.mfx.CodecId = codec == 1 ? MFX_CODEC_AVC : codec == 2 ? MFX_CODEC_HEVC : MFX_CODEC_AV1;
+        par.mfx.CodecProfile = codec == 1 ? MFX_PROFILE_AVC_HIGH : codec == 2 ? MFX_PROFILE_HEVC_MAIN : MFX_PROFILE_AV1_MAIN;
+        par.mfx.TargetUsage = static_cast<mfxU16>(target_usage);
+        par.mfx.LowPower = low_power ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
+        par.mfx.RateControlMethod = MFX_RATECONTROL_CBR;
+        par.mfx.GopPicSize = 0xFFFF; par.mfx.GopRefDist = 1; par.mfx.IdrInterval = 0;
+        par.mfx.GopOptFlag = MFX_GOP_CLOSED; par.mfx.NumRefFrame = 1; par.mfx.NumSlice = 1;
+        rate(kbps);
+        auto& info = par.mfx.FrameInfo;
+        info.FourCC = MFX_FOURCC_NV12; info.ChromaFormat = MFX_CHROMAFORMAT_YUV420; info.PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
+        const unsigned a = codec == 1 ? 16 : 32;
+        info.Width = align(w, a); info.Height = align(h, a);
+        info.CropW = static_cast<mfxU16>(w); info.CropH = static_cast<mfxU16>(h);
+        info.FrameRateExtN = fps; info.FrameRateExtD = 1;
+        unsigned n = 0;
+        co = {}; co.Header.BufferId = MFX_EXTBUFF_CODING_OPTION; co.Header.BufferSz = sizeof(co);
+        co.NalHrdConformance = MFX_CODINGOPTION_OFF; co.AUDelimiter = MFX_CODINGOPTION_OFF;
+        if (codec == 1) {
+            co.PicTimingSEI = MFX_CODINGOPTION_OFF; co.VuiNalHrdParameters = MFX_CODINGOPTION_OFF;
+            co.MaxDecFrameBuffering = 1;
+            co.RecoveryPointSEI = with_refresh ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
+        }
+        ext[n++] = &co.Header;
+        co2 = {}; co2.Header.BufferId = MFX_EXTBUFF_CODING_OPTION2; co2.Header.BufferSz = sizeof(co2);
+        co2.RepeatPPS = MFX_CODINGOPTION_OFF;
+        if (sweep_left) {
+            co2.IntRefType = MFX_REFRESH_VERTICAL; co2.IntRefCycleSize = static_cast<mfxU16>(sweep_left);
+        }
+        ext[n++] = &co2.Header;
+        co3 = {}; co3.Header.BufferId = MFX_EXTBUFF_CODING_OPTION3; co3.Header.BufferSz = sizeof(co3);
+        co3.LowDelayBRC = MFX_CODINGOPTION_ON; co3.ScenarioInfo = MFX_SCENARIO_REMOTE_GAMING;
+        ext[n++] = &co3.Header;
+        signal = {}; signal.Header.BufferId = MFX_EXTBUFF_VIDEO_SIGNAL_INFO; signal.Header.BufferSz = sizeof(signal);
+        signal.VideoFormat = 5; signal.VideoFullRange = 0; signal.ColourDescriptionPresent = 1;
+        signal.ColourPrimaries = 1; signal.TransferCharacteristics = 1; signal.MatrixCoefficients = 1;
+        ext[n++] = &signal.Header;
+        par.ExtParam = ext; par.NumExtParam = static_cast<mfxU16>(n);
+    }
+
+    unsigned target_usage = MFX_TARGETUSAGE_BEST_SPEED;
+    unsigned kbps_now = 0;
+
+    /// Whether this runtime takes a vertical intra refresh band for this stream.
+    bool refresh_supported(unsigned kbps) {
+        sweep_left = std::max(fps / 10, 4u);
+        params(kbps, target_usage, true);
+        mfxVideoParam out = par;
+        mfxExtCodingOption2 co2_out = co2;
+        mfxExtCodingOption co_out = co;
+        mfxExtCodingOption3 co3_out = co3;
+        mfxExtVideoSignalInfo signal_out = signal;
+        mfxExtBuffer* out_ext[4] = {&co_out.Header, &co2_out.Header, &co3_out.Header, &signal_out.Header};
+        out.ExtParam = out_ext;
+        const mfxStatus status = MFXVideoENCODE_Query(session, &par, &out);
+        sweep_left = 0;
+        return status >= MFX_ERR_NONE && co2_out.IntRefType == MFX_REFRESH_VERTICAL && co2_out.IntRefCycleSize > 0;
+    }
+
+    mfxStatus texture(Slot& slot) {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = par.mfx.FrameInfo.Width; d.Height = par.mfx.FrameInfo.Height;
+        d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_NV12; d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_DECODER;
+        if (FAILED(device->CreateTexture2D(&d, nullptr, &slot.texture))) {
+            d.BindFlags = D3D11_BIND_RENDER_TARGET;
+            if (FAILED(device->CreateTexture2D(&d, nullptr, &slot.texture))) return MFX_ERR_MEMORY_ALLOC;
+        }
+        slot.surface.Info = par.mfx.FrameInfo;
+        slot.surface.Data.MemId = &slot;
+        const size_t size = std::max<size_t>(static_cast<size_t>(par.mfx.BufferSizeInKB) * par.mfx.BRCParamMultiplier * 1000 * 4,
+                                             static_cast<size_t>(w) * h * 3 / 2);
+        slot.buffer.resize(size);
+        slot.bits.Data = slot.buffer.data(); slot.bits.MaxLength = static_cast<mfxU32>(size);
+        return MFX_ERR_NONE;
+    }
+
+    mfxStatus open(ID3D11Device* dev, unsigned kind, unsigned width, unsigned height, unsigned rate_fps, unsigned kbps,
+                   unsigned preset, bool want_refresh, bool fallback) {
+        if (kind < 1 || kind > 3 || !width || !height || !rate_fps || !kbps) return MFX_ERR_INVALID_VIDEO_PARAM;
+        codec = kind; w = width; h = height; fps = rate_fps; kbps_now = kbps;
+        // P1 (fastest) to P7 (best quality); oneVPL counts the other way, 7 fastest.
+        target_usage = 8 - std::min(std::max(preset, 1u), 7u);
+        // Without low power, two frames in flight let the GPU start the next while it finishes
+        // the last (about 35-50 fps instead of 25-30 on GPUs that lack it), for one frame more delay.
+        low_power = !fallback;
+        count = fallback ? 2 : 1;
+        mfxStatus status = select(dev);
+        if (status != MFX_ERR_NONE) return status;
+        device = dev; device->AddRef();
+        device->GetImmediateContext(&context);
+        refresh = want_refresh && codec == 1 && refresh_supported(kbps);
+        params(kbps, target_usage, refresh);
+        status = MFXVideoENCODE_Query(session, &par, &par);
+        if (status < MFX_ERR_NONE) return status;
+        // Query may drop what the runtime can't do; low power must stay what was asked for.
+        if ((par.mfx.LowPower == MFX_CODINGOPTION_ON) != low_power && par.mfx.LowPower != MFX_CODINGOPTION_UNKNOWN) return MFX_ERR_UNSUPPORTED;
+        status = MFXVideoENCODE_Init(session, &par);
+        if (status < MFX_ERR_NONE) return status;
+        mfxVideoParam actual{};
+        if (MFXVideoENCODE_GetVideoParam(session, &actual) == MFX_ERR_NONE) {
+            par.mfx.BufferSizeInKB = actual.mfx.BufferSizeInKB;
+            par.mfx.BRCParamMultiplier = std::max<mfxU16>(actual.mfx.BRCParamMultiplier, 1);
+        }
+        for (unsigned i = 0; i < count; i++) {
+            status = texture(slots[i]);
+            if (status != MFX_ERR_NONE) return status;
+        }
+        return MFX_ERR_NONE;
+    }
+
+    /// Reapplies the parameters without a new sequence (bitrate, start or end of a sweep).
+    mfxStatus reset(unsigned kbps) {
+        params(kbps, target_usage, refresh);
+        // Init already validated these; Reset keeps the same session, so the picture stays.
+        mfxExtEncoderResetOption keep{}; keep.Header.BufferId = MFX_EXTBUFF_ENCODER_RESET_OPTION; keep.Header.BufferSz = sizeof(keep);
+        keep.StartNewSequence = MFX_CODINGOPTION_OFF;
+        ext[par.NumExtParam] = &keep.Header; par.NumExtParam++;
+        const mfxStatus status = MFXVideoENCODE_Reset(session, &par);
+        par.NumExtParam--;
+        return status;
+    }
+
+    mfxStatus bitrate(unsigned kbps) {
+        if (!kbps) return MFX_ERR_INVALID_VIDEO_PARAM;
+        // Waiting frames finish under the old rate first.
+        const mfxStatus status = reset(kbps);
+        if (status >= MFX_ERR_NONE) kbps_now = kbps;
+        return status;
+    }
+
+    /// Takes the oldest frame in flight: waits for it and copies its bytes.
+    mfxStatus drain(uint64_t* stamp, bool* key, uint64_t* timings) {
+        const unsigned index = queued.front();
+        queued.pop_front();
+        Slot& slot = slots[index];
+        auto before = std::chrono::steady_clock::now();
+        mfxStatus status = MFXVideoCORE_SyncOperation(session, slot.sync, 1000);
+        slot.sync = nullptr;
+        if (timings) timings[2] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
+        if (status != MFX_ERR_NONE) return status < MFX_ERR_NONE ? status : MFX_ERR_ABORTED;
+        before = std::chrono::steady_clock::now();
+        try { bytes.assign(slot.bits.Data + slot.bits.DataOffset, slot.bits.Data + slot.bits.DataOffset + slot.bits.DataLength); }
+        catch (...) { return MFX_ERR_MEMORY_ALLOC; }
+        if (timings) timings[4] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
+        *key = (slot.bits.FrameType & (MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_I)) != 0;
+        *stamp = slot.stamp;
+        slot.bits.DataOffset = slot.bits.DataLength = 0;
+        return MFX_ERR_NONE;
+    }
+
+    /// `mode`: 0 a normal frame, 1 a key frame, 2 start a refresh sweep. 1 when a frame came out,
+    /// 0 when it is still in flight (two frames in flight), below 0 on error.
+    int encode(ID3D11Texture2D* source, uint64_t stamp, unsigned mode, uint64_t* out_stamp, bool* key, uint64_t* timings) {
+        if (!source) return MFX_ERR_NULL_PTR;
+        // A slot whose frame is still out has to come back first.
+        if (queued.size() == count) {
+            const mfxStatus status = drain(out_stamp, key, timings);
+            if (status != MFX_ERR_NONE) return status;
+            // Frame came out, the new one goes in below and stays queued.
+            const int got = 1;
+            const mfxStatus sent = submit(source, stamp, mode, timings);
+            return sent < MFX_ERR_NONE ? sent : got;
+        }
+        const mfxStatus sent = submit(source, stamp, mode, timings);
+        if (sent < MFX_ERR_NONE) return sent;
+        if (queued.size() < count) return 0;
+        const mfxStatus status = drain(out_stamp, key, timings);
+        return status == MFX_ERR_NONE ? 1 : status;
+    }
+
+    mfxStatus submit(ID3D11Texture2D* source, uint64_t stamp, unsigned mode, uint64_t* timings) {
+        if (mode == 2 && refresh && !sweep_left) {
+            // The sweep heals a client's loss in about a tenth of a second; the client keeps its
+            // last good picture up meanwhile.
+            sweep_left = std::max(fps / 10, 4u);
+            const mfxStatus status = reset(kbps_now);
+            if (status < MFX_ERR_NONE) { sweep_left = 0; refresh = false; return status; }
+        } else if (sweep_left && --sweep_left == 0) {
+            // The band has crossed the picture: stop, so a still desktop doesn't show it passing.
+            const mfxStatus status = reset(kbps_now);
+            if (status < MFX_ERR_NONE) { refresh = false; return status; }
+        }
+        Slot& slot = slots[next];
+        auto before = std::chrono::steady_clock::now();
+        D3D11_BOX box{0, 0, 0, w, h, 1};
+        context->CopySubresourceRegion(slot.texture, 0, 0, 0, 0, source, 0, &box);
+        if (timings) timings[0] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
+        slot.surface.Data.TimeStamp = stamp;
+        slot.stamp = stamp;
+        mfxEncodeCtrl control{};
+        if (mode == 1) control.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
+        before = std::chrono::steady_clock::now();
+        mfxStatus status;
+        for (int tries = 0;; tries++) {
+            status = MFXVideoENCODE_EncodeFrameAsync(session, mode == 1 ? &control : nullptr, &slot.surface, &slot.bits, &slot.sync);
+            if (status != MFX_WRN_DEVICE_BUSY || tries == 100) break;
+            Sleep(1);
+        }
+        if (timings) timings[1] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
+        if (status < MFX_ERR_NONE) return status;
+        if (!slot.sync) return MFX_ERR_ABORTED;
+        queued.push_back(next);
+        next = (next + 1) % count;
+        return MFX_ERR_NONE;
+    }
+};
+
+} // namespace
+
+extern "C" {
+/// `preset` is 1 (fastest) to 7 (best quality). Low power first, then (H.264/HEVC) without it on
+/// older GPUs that lack the fixed-function encoder; refresh first within each.
+void* secpar_qsv_open(ID3D11Device* dev, unsigned codec, unsigned w, unsigned h, unsigned fps, unsigned kbps,
+                      unsigned preset, bool allow_refresh, int* status) noexcept {
+    try {
+        for (bool fallback : {false, true}) {
+            if (fallback && codec == 3) break;
+            auto encoder = std::make_unique<Encoder>();
+            *status = encoder->open(dev, codec, w, h, fps, kbps, preset, allow_refresh, fallback);
+            if (*status >= MFX_ERR_NONE) return encoder.release();
+            if (*status == MFX_ERR_UNSUPPORTED && !encoder->session) return nullptr; // not an Intel GPU
+        }
+        return nullptr;
+    } catch (...) { *status = MFX_ERR_MEMORY_ALLOC; return nullptr; }
+}
+int secpar_qsv_encode(void* ptr, ID3D11Texture2D* tex, uint64_t stamp, unsigned mode, const unsigned char** data,
+                      unsigned* size, uint64_t* out_stamp, bool* key, uint64_t* timings) noexcept {
+    try {
+        auto* enc = static_cast<Encoder*>(ptr);
+        const int got = enc->encode(tex, stamp, mode, out_stamp, key, timings);
+        if (got == 1) { *data = enc->bytes.data(); *size = static_cast<unsigned>(enc->bytes.size()); }
+        return got;
+    } catch (...) { return MFX_ERR_MEMORY_ALLOC; }
+}
+int secpar_qsv_bitrate(void* ptr, unsigned kbps) noexcept {
+    try { return static_cast<Encoder*>(ptr)->bitrate(kbps); } catch (...) { return MFX_ERR_MEMORY_ALLOC; }
+}
+bool secpar_qsv_refresh(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->refresh; }
+bool secpar_qsv_low_power(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->low_power; }
+unsigned secpar_qsv_slots(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->count; }
+void secpar_qsv_close(void* ptr) noexcept { delete static_cast<Encoder*>(ptr); }
+}
