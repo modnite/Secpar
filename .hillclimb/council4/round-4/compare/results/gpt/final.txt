@@ -1,0 +1,35 @@
+```json
+{
+  "better": {
+    "hierarchy": "B",
+    "fit": "A",
+    "consistency": "A",
+    "clarity": "B",
+    "polish": "A",
+    "overall": "A"
+  },
+  "why": "A narrowly wins because its compact Computers card preserves a useful preview and better matches the proportions of the full-size layout while keeping Connect easy to find. B makes the action and latency easier to read, but sacrifices too much preview space. The other 44 image pairs are identical.",
+  "regressions": [
+    {
+      "worse_in": "B",
+      "evidence": "B/desktop/owned-preview-sample-640x400.png — upper portion of the selected computer card",
+      "what": "The preview shrinks from roughly 160 to 109 pixels tall at the same width, leaving a shallow, heavily cropped strip. The resolution and Files controls consume a larger share of the visible preview."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "B/desktop/owned-preview-sample-640x400.png — lower portion of the selected computer card",
+      "what": "The oversized footer occupies more than half the card, with a conspicuous gap between the computer name and latency row. The balance between preview and controls departs substantially from the 1280×720 layout."
+    },
+    {
+      "worse_in": "A",
+      "evidence": "A/desktop/owned-preview-sample-640x400.png — bottom-right Connect button",
+      "what": "Connect shrinks from approximately 136×48 to 105×36 pixels, reducing the prominence and click target of the main action."
+    },
+    {
+      "worse_in": "A",
+      "evidence": "A/desktop/owned-preview-sample-640x400.png — computer name, ping bars and latency at the bottom-left of the selected card",
+      "what": "The smaller heading, bars and latency value are packed closer together, making the connection details less readable at a glance."
+    }
+  ]
+}
+```

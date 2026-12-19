@@ -1,0 +1,22 @@
+{
+  "better": {
+    "hierarchy": "B",
+    "fit": "A",
+    "consistency": "A",
+    "clarity": "same",
+    "polish": "A",
+    "overall": "A"
+  },
+  "why": "Every capture is pixel-identical except the 640x400 Computers screen, where A keeps a balanced 160px preview above a compact footer. B enlarges the title and Connect pill so much that the footer takes over half the card and the preview becomes a shallow 108px strip, breaking the proportions and small-window control scale used elsewhere.",
+  "regressions": [
+    {
+      "worse_in": "B",
+      "evidence": "B/desktop/owned-preview-sample-640x400.png — the computer card's lower info panel and bottom-right Connect pill (panel y≈189–306, button ≈136x48; in A panel ≈77px high and button ≈105x36, preview ≈160px vs B ≈108px)",
+      "what": "An oversized footer and 48px Connect pill squeeze the preview into a thin letterboxed band and introduce a control much taller than the 640px primary buttons on Files and Friends, leaving excessive empty space in the card."
+    }
+  ],
+  "mapping": {
+    "A": "new",
+    "B": "kept"
+  }
+}

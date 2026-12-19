@@ -1,0 +1,102 @@
+{
+  "verdict": "A bold, cohesive and unusually well-adapted visual system is held back by concrete usability gaps: the add-friend action is missing, the unreachable-server state still looks live, Android loses navigation and security controls, and several key touch targets are too small.",
+  "scores": {
+    "hierarchy": 7,
+    "fit": 7,
+    "consistency": 6,
+    "clarity": 6,
+    "polish": 8,
+    "overall": 7
+  },
+  "findings": [
+    {
+      "criterion": "hierarchy",
+      "severity": "high",
+      "evidence": "desktop/friends-mock-sample-1280x720.png and friends-mock-sample-640x400.png (top 'Add a friend' card); android/friends-phone.png, friends-land.png, friends-dex.png and friends-small.png (top card)",
+      "defect": "The 'Add a friend' field has no visible Add or Send control; desktop shows only the passive 'You are @Player' hint at the far right, so the primary task has no clear completion action.",
+      "fix": "Add a trailing primary 'Add' pill inside or beside the field, disabled until a username is entered, with Enter as an optional shortcut."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "high",
+      "evidence": "android/computers-error-phone.png, computers-error-land.png and computers-error-dex.png (error banner above the hero card)",
+      "defect": "While the banner says 'Can't reach Secpar', the computer card underneath still shows a green online dot, live '15 ms' ping bars and an enabled mint Connect button, so the screen simultaneously reads as offline and fully online.",
+      "fix": "When the server is unreachable, switch affected computers to an unavailable treatment (neutral status dot, no latency value, disabled Connect) while keeping Retry, and restore live status only after a successful refresh."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "high",
+      "evidence": "desktop/settings-general-sample-1280x720.png (Security card) versus android/settings-general-phone.png, settings-general-land.png and settings-general-dex.png (General page)",
+      "defect": "General is not the same page across platforms: desktop includes Two-step sign-in, Linked devices, Pairing history and Sign out everywhere but no Appearance, while Android includes Appearance and 'Notify me of requests' but omits the entire Security and linked-devices section.",
+      "fix": "Give both platforms the same General sections in the same order: account, Security with two-step sign-in, linked devices and sign-out-everywhere, Updates and help, Logs; add Appearance to desktop as well or remove it from Android."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "high",
+      "evidence": "android/settings-land.png (top tab bar) and android/settings-small.png (bottom tab bar), compared with android/settings-phone.png, settings-general-land.png and settings-general-dex.png",
+      "defect": "The Friends tab disappears from the navigation bar on the landscape Client settings screen and the small-phone Client settings screen, leaving only Computers and Settings and removing access to Friends from those layouts.",
+      "fix": "Keep all three signed-in tabs, Computers, Friends and Settings, in the same order at every size and orientation."
+    },
+    {
+      "criterion": "fit",
+      "severity": "high",
+      "evidence": "android/computers-signedin-phone.png, computers-signedin-land.png, computers-signedin-dex.png and computers-signedin-small.png (five chips under Connect); android/settings-phone.png and settings-dex.png (Resolution and Frame rate pills)",
+      "defect": "Key Android controls are only about 34 to 36dp tall: the Trackpad, Media, Slides, Gamepad and Files chips, and the Resolution, Frame rate and Appearance segmented pills, below the comfortable 48dp touch-target size.",
+      "fix": "Raise these controls to at least 48dp height with 8dp separating gaps, using wrapping, horizontal scrolling or a different compact arrangement where the width is tight."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/friends-dex.png and android/friends-many-dex.png (entire content column in the 1280x720 window)",
+      "defect": "Friends on DeX is a narrow 640px column centered in the window, leaving roughly 320px empty on each side, while Computers and Settings on DeX use much wider frames and fill the tablet window.",
+      "fix": "Widen the Friends frame to roughly 960px on tablet and DeX widths, or use a two-pane friends list and detail layout."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-640x400.png (lower half under 'Transfers 2 running, scan 0042.pdf failed')",
+      "defect": "At the small desktop window the Transfers panel collapses to a single status line with no transfer rows, progress bars or retry control, while Clear and Cancel downloads remain, so the failed item is hidden and unactionable.",
+      "fix": "Keep a compact, scrollable or collapsible transfer list at this size, including a visible failed row with a Retry action, instead of replacing it with a text summary."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-640x400.png (breadcrumb row above the file table)",
+      "defect": "The breadcrumb collapses to '... > home > player > Documents', hiding the 'Linux laptop' root, so the user cannot see whose files they are browsing.",
+      "fix": "Preserve the computer/root segment and truncate the middle of the path instead, or show the full path on hover or via an overflow menu."
+    },
+    {
+      "criterion": "polish",
+      "severity": "low",
+      "evidence": "android/computers-signedin-phone.png, computers-signedin-land.png, computers-signedin-dex.png and computers-signedin-small.png (left of the '15 ms' ping bars); android/stream-bar-land.png and stream-bar-dex.png (left of the '6 ms' bars)",
+      "defect": "Android ping bars begin with five detached 4px grey dashes at the baseline that read as an ellipsis or loading dots rather than as part of the bar cluster, and they do not match the continuous bar cluster on desktop.",
+      "fix": "Draw the Android ping bars as one continuous cluster like desktop; if the low bars encode weak samples, give them the same bar width and enough height and a muted mint colour so they read as bars."
+    },
+    {
+      "criterion": "polish",
+      "severity": "low",
+      "evidence": "desktop/owned-preview-sample-1280x720.png and owned-preview-sample-640x400.png (bottom-left of preview under '15 ms'); desktop/stream-stats-1280x720.png (top-left ping bars beside '6 ms')",
+      "defect": "One short amber bar is mixed into the mint ping bars beside excellent 15 ms and 6 ms readings, introducing orange outside the logo and header rule and reading like an unexplained warning.",
+      "fix": "Keep good-latency bars uniformly mint; if colour is meant to encode latency, use it only for genuinely degraded readings and keep the bar palette within the Signal rules."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "low",
+      "evidence": "android/settings-small.png (Resolution label in the Picture card) compared with android/settings-phone.png and desktop/settings-sample-640x400.png",
+      "defect": "On the small phone the 'Resolution' label is rendered in muted grey beside an active dropdown, while every other setting label is white and the same dropdown on the 640px desktop keeps a white label; it looks disabled.",
+      "fix": "Use the same primary label colour token for Resolution as for Frame rate, Bitrate and the desktop dropdown variant."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "android/computers-empty-phone.png, computers-empty-land.png and computers-empty-dex.png (whole screen)",
+      "defect": "All three captures labelled as the no-computers state actually show the signed-out 'Sign in to Secpar' form and the two-tab signed-out navigation, so no signed-in empty-computers state is shown or distinguishable from being signed out.",
+      "fix": "Provide a distinct signed-in empty state for Computers with a clear prompt to add or receive a shared computer, and capture that state for phone, landscape and DeX."
+    }
+  ],
+  "strengths": [
+    "The Computers hero card is genuinely responsive: the two-column landscape layout and large portrait preview solve the 'slit' problem while keeping Connect unmistakable.",
+    "The Signal direction is executed with real cohesion across desktop and Android: near-black surfaces, mint pills, bold geometric headings and consistent card language feel like one product.",
+    "The dense desktop screens, especially Files and Settings, have clean grouping, strong typographic hierarchy and thoughtful compact-window adaptations such as the icon tab bar and Resolution dropdown."
+  ]
+}
