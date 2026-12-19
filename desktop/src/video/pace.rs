@@ -12,11 +12,11 @@ use eframe::egui::Context;
 use std::time::{Duration, Instant};
 
 /// A held picture this long (in refreshes) means the stream runs a frame behind: skip one.
-/// It was 30 (half a second), and on a laptop on Wi-Fi (2026-12-19) jitter kept one picture waiting
-/// most of the time, so a picture was thrown away about every two seconds: a visible hitch each
-/// time. One waiting picture is the cushion that absorbs the next late one, so it stays unless it
-/// lasts for seconds, which only a host clock running faster than the display does.
-const BEHIND_LIMIT: u32 = 180;
+/// One waiting picture is the cushion that absorbs the next late one, so it gets a few refreshes
+/// to drain on its own, but never more than about 100 ms at 60 Hz: the stream is meant to have no
+/// standing delay. (It was 30; with no display clock on Windows, jitter kept a picture waiting
+/// so often that one was thrown away every second or two on a laptop on Wi-Fi, 2026-12-19.)
+const BEHIND_LIMIT: u32 = 6;
 
 pub struct Pacer {
     #[cfg(target_os = "macos")]
