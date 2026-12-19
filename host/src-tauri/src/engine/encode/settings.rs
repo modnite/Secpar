@@ -13,21 +13,28 @@ pub struct Settings {
 impl Default for Settings {fn default()->Self {Self{backend:"auto".into(),preset:"fast".into(),no_refresh:false}}}
 impl Settings {
     pub fn validate(&self)->Result<(),String> {
-        if !["auto","nvenc","ffmpeg-nvenc","ffmpeg-amf","ffmpeg-qsv","media-foundation"].contains(&self.backend.as_str()) {
+        if !["auto","nvenc","amf","qsv","ffmpeg-nvenc","ffmpeg-amf","ffmpeg-qsv","media-foundation"].contains(&self.backend.as_str()) {
             return Err("Unknown video encoder".into())
         }
-        if !["fast","balanced","quality","p1","p2","p3","p4","p5","p6","p7"].contains(&self.preset.as_str()) {return Err("Unknown encoder preset".into())}
+        if !["fast","balanced","quality","high","p1","p2","p3","p4","p5","p6","p7"].contains(&self.preset.as_str()) {return Err("Unknown encoder preset".into())}
         Ok(())
     }
-    /// Three levels for the FFmpeg encoders; NVENC's own presets fold into them.
-    pub fn quality(&self)->u32 {match self.preset.as_str(){"balanced"|"p3"|"p4"|"p5"=>1,"quality"|"p6"|"p7"=>2,_=>0}}
-    /// NVENC preset P1 (fastest) to P7 (best quality). The three named levels are P1, P4 and P7.
+    /// Three levels for the FFmpeg encoders; the seven-step presets fold into them.
+    pub fn quality(&self)->u32 {match self.preset.as_str(){"balanced"|"p3"|"p4"|"p5"=>1,"quality"|"high"|"p6"|"p7"=>2,_=>0}}
+    /// AMF's own presets: 0 speed, 1 balanced, 2 quality, 3 high quality.
+    pub fn amf_quality(&self)->u32 {match self.preset.as_str(){"balanced"|"p3"|"p4"|"p5"=>1,"quality"|"p6"=>2,"high"|"p7"=>3,_=>0}}
+    /// NVENC and Quick Sync preset P1 (fastest) to P7 (best quality). The named levels are P1,
+    /// P4 and P7.
     pub fn nvenc_preset(&self)->u32 {
         match self.preset.as_str() {
-            "balanced"=>4, "quality"=>7,
+            "balanced"=>4, "quality"|"high"=>7,
             p=>p.strip_prefix('p').and_then(|n|n.parse().ok()).filter(|n|(1..=7).contains(n)).unwrap_or(1),
         }
     }
+}
+/// Saved choices from before the native AMF and Quick Sync encoders name the same GPUs.
+pub fn native(backend:&str)->&str {
+    match backend {"ffmpeg-nvenc"=>"nvenc","ffmpeg-amf"=>"amf","ffmpeg-qsv"=>"qsv",other=>other}
 }
 pub fn automatic(dev:&ID3D11Device)->&'static str {
     // SAFETY: the live D3D device retains its DXGI adapter; no raw pointer ownership changes.
@@ -35,7 +42,7 @@ pub fn automatic(dev:&ID3D11Device)->&'static str {
     backend_for_vendor(vendor)
 }
 fn backend_for_vendor(vendor: u32) -> &'static str {
-    match vendor {0x10de=>"nvenc",0x1002=>"ffmpeg-amf",0x8086=>"ffmpeg-qsv",_=>"unsupported"}
+    match vendor {0x10de=>"nvenc",0x1002=>"amf",0x8086=>"qsv",_=>"unsupported"}
 }
 #[derive(Clone,Serialize)]
 pub struct Choice {pub id:&'static str,pub name:&'static str,pub available:bool,pub reason:String}
@@ -50,8 +57,8 @@ fn choices_for_vendor(vendor: u32) -> Vec<Choice> {
     let mut options=vec![];
     for (id,name,matching) in [
         ("nvenc","NVIDIA NVENC",native=="nvenc"),
-        ("ffmpeg-amf","AMD AMF",native=="ffmpeg-amf"&&cfg!(feature="ffmpeg")),
-        ("ffmpeg-qsv","Intel Quick Sync",native=="ffmpeg-qsv"&&cfg!(feature="ffmpeg")),
+        ("amf","AMD AMF",native=="amf"&&cfg!(feature="ffmpeg")),
+        ("qsv","Intel Quick Sync",native=="qsv"&&cfg!(feature="ffmpeg")),
     ] {
         let reason = if matching { "Checked when a stream starts" } else { "Unavailable on this GPU or build" };
         options.push(Choice { id, name, available: matching, reason: reason.into() });
@@ -69,8 +76,9 @@ fn choices_for_vendor(vendor: u32) -> Vec<Choice> {
             .any(|choice| choice.id == id && choice.available);
         assert!(available(0x10de, "nvenc"));
         assert!(!available(0x8086, "nvenc"));
-        assert_eq!(available(0x1002, "ffmpeg-amf"), cfg!(feature = "ffmpeg"));
-        assert_eq!(available(0x8086, "ffmpeg-qsv"), cfg!(feature = "ffmpeg"));
+        assert_eq!(available(0x1002, "amf"), cfg!(feature = "ffmpeg"));
+        assert_eq!(available(0x8086, "qsv"), cfg!(feature = "ffmpeg"));
+        assert!(!available(0x1002, "qsv"));
     }
     #[test]fn legacy_configs_get_safe_defaults_and_round_trip_explicit_choices() {
         assert_eq!(serde_json::from_str::<Settings>("{}").unwrap(),Settings::default());
@@ -79,5 +87,16 @@ fn choices_for_vendor(vendor: u32) -> Vec<Choice> {
         assert!(s.validate().is_ok());
         assert!(Settings{backend:"mystery".into(),..Default::default()}.validate().is_err());
         assert!(Settings{preset:"mystery".into(),..Default::default()}.validate().is_err());
+        assert_eq!(native("ffmpeg-qsv"),"qsv");
+        assert_eq!(native("ffmpeg-amf"),"amf");
+        assert_eq!(native("auto"),"auto");
+    }
+    #[test]fn presets_reach_every_level() {
+        let at=|p:&str|Settings{preset:p.into(),..Default::default()};
+        let steps:Vec<u32>=["p1","p2","p3","p4","p5","p6","p7"].iter().map(|p|at(p).nvenc_preset()).collect();
+        assert_eq!(steps,[1,2,3,4,5,6,7]);
+        let amf:Vec<u32>=["fast","balanced","quality","high"].iter().map(|p|at(p).amf_quality()).collect();
+        assert_eq!(amf,[0,1,2,3]);
+        assert_eq!(at("quality").nvenc_preset(),7);
     }
 }
