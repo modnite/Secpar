@@ -567,7 +567,8 @@ impl App {
             // A review run shows the banner with a sample friend.
             #[cfg(any(windows, target_os = "linux"))]
             viewer_note: (cfg!(feature = "ui-review") && std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("viewer-note")))
-                .then(|| tray_status::Notice { key: "on:review".into(), title: "Connected", body: "@sam (friend)".into() }),
+                .then(|| tray_status::Notice { key: "on:review".into(), id: "review".into(), title: "Connected",
+                    body: std::env::var("SECPAR_REVIEW_VIEWER").unwrap_or_else(|_| "@sam (friend)".into()) }),
             // A review run can show the connection notice with a sample message.
             connection_error: if cfg!(feature = "ui-review") { std::env::var("SECPAR_REVIEW_ERROR").ok() } else { None },
             texture: None,
@@ -2215,7 +2216,8 @@ impl App {
                             #[cfg(any(windows, target_os = "linux"))]
                             if let Some(note) = self.viewer_note.clone() {
                                 // Paired with the system popup: OK takes both away.
-                                let text = format!("{} {}", note.body, note.title.to_lowercase());
+                                // The state first, so a long name cut short still says what happened.
+                                let text = format!("{}: {}", note.title, note.body);
                                 design::banner(ui, icons::Icon::Users, egui::RichText::new(text).size(13.), |ui| {
                                     if ui.add(design::pill("OK", false)).clicked() {
                                         alerts::clear(&note.key);

@@ -54,15 +54,82 @@ pub fn picture(brand: &DynamicImage) -> RgbaImage {
     out
 }
 
+/// Whose avatar a popup shows, from its label: "@bob (friend)" is bob, "che on Pixel" is che.
+/// None when the label names no account (a device seen without its owner, "A friend").
+pub fn avatar_name(label: &str) -> Option<String> {
+    let name = match label.strip_prefix('@') {
+        Some(rest) => rest.split(' ').next()?,
+        None => label.split_once(" on ")?.0,
+    };
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// A person's Secpar avatar as the app draws it (design::avatar): their colour, their initial.
+pub fn avatar(name: &str, size: u32) -> RgbaImage {
+    use ab_glyph::{Font, FontRef, ScaleFont};
+    let tint = crate::design::avatar_tint(name);
+    let ink = crate::design::ON_ACCENT;
+    let r = size as f32 / 2.0;
+    let mut out = RgbaImage::from_fn(size, size, |x, y| {
+        // Edge coverage for a smooth circle.
+        let d = (x as f32 + 0.5 - r).hypot(y as f32 + 0.5 - r);
+        let a = (r - d + 0.5).clamp(0.0, 1.0);
+        Rgba([tint.r(), tint.g(), tint.b(), (a * 255.0) as u8])
+    });
+    let initial: String = name.trim_start_matches('@').chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    let Ok(font) = FontRef::try_from_slice(include_bytes!("../../assets/fonts/SpaceGrotesk-Bold.ttf")) else { return out };
+    let Some(scale) = font.pt_to_px_scale(size as f32 * 0.44) else { return out };
+    let scaled = font.as_scaled(scale);
+    let glyphs: Vec<_> = initial.chars().map(|c| scaled.scaled_glyph(c)).collect();
+    let width: f32 = glyphs.iter().map(|g| scaled.h_advance(g.id)).sum();
+    let mut x = r - width / 2.0;
+    for mut glyph in glyphs {
+        let advance = scaled.h_advance(glyph.id);
+        glyph.position = ab_glyph::point(x, 0.0);
+        if let Some(outline) = scaled.outline_glyph(glyph) {
+            let b = outline.px_bounds();
+            // Centre the ink itself, as egui's CENTER_CENTER does with the text's box.
+            let dy = r - (b.min.y + b.max.y) / 2.0;
+            outline.draw(|gx, gy, c| {
+                let (px, py) = ((b.min.x + gx as f32) as i32, (b.min.y + dy + gy as f32) as i32);
+                if px < 0 || py < 0 || px >= size as i32 || py >= size as i32 { return; }
+                let p = out.get_pixel_mut(px as u32, py as u32);
+                let mix = |bg: u8, fg: u8| (bg as f32 + (fg as f32 - bg as f32) * c).round() as u8;
+                *p = Rgba([mix(p[0], ink.r()), mix(p[1], ink.g()), mix(p[2], ink.b()), p[3]]);
+            });
+        }
+        x += advance;
+    }
+    out
+}
+
+/// [avatar] as a file for a popup, one per name.
+pub fn avatar_file(name: &str) -> Option<std::path::PathBuf> {
+    let mut png = Vec::new();
+    avatar(name, 192).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+    let key: String = name.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(40).collect();
+    let path = cache_folder()?.join(format!("avatar-{key}.png"));
+    if std::fs::read(&path).ok().as_deref() != Some(&png[..]) {
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        std::fs::write(&path, &png).ok()?;
+    }
+    Some(path)
+}
+
+fn cache_folder() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    let folder = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Secpar");
+    #[cfg(not(windows))]
+    let folder = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?.join("secpar");
+    Some(folder)
+}
+
 /// [picture] as a file the notification service can read. Rewritten only when it differs.
 pub fn picture_file() -> Option<std::path::PathBuf> {
     static FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     FILE.get_or_init(|| {
-        #[cfg(windows)]
-        let folder = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Secpar");
-        #[cfg(not(windows))]
-        let folder = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?.join("secpar");
+        let folder = cache_folder()?;
         let brand = image::load_from_memory(include_bytes!("../../assets/branding/secpar-icon.png")).ok()?;
         let mut png = Vec::new();
         picture(&brand).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
@@ -79,6 +146,8 @@ pub fn picture_file() -> Option<std::path::PathBuf> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
     pub key: String,
+    /// The friend's or device's session id, for the popup's Disconnect button.
+    pub id: String,
     pub title: &'static str,
     pub body: String,
 }
@@ -109,7 +178,7 @@ impl ViewerWatch {
         for (id, label) in viewers {
             // Back before the grace ran out: nothing to say.
             if self.leaving.remove(id).is_none() && !on.contains_key(id) {
-                out.push(Notice { key: format!("on:{id}"), title: "Connected", body: label.clone() });
+                out.push(Notice { key: format!("on:{id}"), id: id.clone(), title: "Connected", body: label.clone() });
             }
         }
         for (id, label) in on.iter() {
@@ -122,7 +191,7 @@ impl ViewerWatch {
             .map(|(id, _)| id.clone()).collect();
         for id in gone {
             if let Some((label, _)) = self.leaving.remove(&id) {
-                out.push(Notice { key: format!("off:{id}"), title: "Disconnected", body: label });
+                out.push(Notice { key: format!("off:{id}"), id, title: "Disconnected", body: label });
             }
         }
         *on = current;
@@ -167,13 +236,30 @@ mod tests {
     }
 
     #[test]
+    fn popups_show_the_persons_own_avatar() {
+        assert_eq!(avatar_name("@bob (friend)").as_deref(), Some("bob"));
+        assert_eq!(avatar_name("che on Pixel 8").as_deref(), Some("che"));
+        assert_eq!(avatar_name("Pixel 8"), None);
+        assert_eq!(avatar_name("A friend (friend)"), None);
+        let a = avatar("sam", 192);
+        let tint = crate::design::avatar_tint("sam");
+        assert_eq!(a.get_pixel(0, 0)[3], 0, "round, not square");
+        assert_eq!(a.get_pixel(96, 20), &Rgba([tint.r(), tint.g(), tint.b(), 255]));
+        // The initial is drawn in the dark ink at the centre.
+        assert!((70..122).any(|y| (70..122).any(|x| a.get_pixel(x, y)[0] < 60)));
+        if let Ok(dir) = std::env::var("SECPAR_PICTURE_DIR") {
+            for n in ["sam", "che", "riley", "jamie"] { avatar(n, 192).save(format!("{dir}/avatar-{n}.png")).unwrap(); }
+        }
+    }
+
+    #[test]
     fn joins_and_leaves_are_announced_once_and_quick_reconnects_are_not() {
         let t = Instant::now();
         let mut w = ViewerWatch::default();
         // Already on when Secpar started: quiet.
         assert!(w.update(&list(&[("d1", "che on Pixel")]), t).is_empty());
         let joined = w.update(&list(&[("d1", "che on Pixel"), ("f1", "@bob (friend)")]), t);
-        assert_eq!(joined, vec![Notice { key: "on:f1".into(), title: "Connected", body: "@bob (friend)".into() }]);
+        assert_eq!(joined, vec![Notice { key: "on:f1".into(), id: "f1".into(), title: "Connected", body: "@bob (friend)".into() }]);
         assert!(w.update(&list(&[("d1", "che on Pixel"), ("f1", "@bob (friend)")]), t).is_empty());
         // Bob drops and comes back within the grace: nothing.
         assert!(w.update(&list(&[("d1", "che on Pixel")]), t + Duration::from_secs(1)).is_empty());
@@ -183,7 +269,7 @@ mod tests {
         assert!(w.update(&list(&[("f1", "@bob (friend)")]), t + Duration::from_secs(3)).is_empty());
         assert!(w.pending());
         let left = w.update(&list(&[("f1", "@bob (friend)")]), t + Duration::from_secs(8));
-        assert_eq!(left, vec![Notice { key: "off:d1".into(), title: "Disconnected", body: "che on Pixel".into() }]);
+        assert_eq!(left, vec![Notice { key: "off:d1".into(), id: "d1".into(), title: "Disconnected", body: "che on Pixel".into() }]);
         assert!(!w.pending());
         // A host that stops answering starts over without announcing everyone again.
         w.forget();

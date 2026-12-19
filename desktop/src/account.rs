@@ -2053,6 +2053,13 @@ pub fn answer_link(uri: &str) -> Result<String, String> {
     // This process skips the window's start-up, so TLS needs its provider here or the first request aborts.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let key = crate::alerts::key().ok_or("Secure storage is unavailable")?;
+    // Disconnect on a Connected popup: this computer's own host ends the session. The tray's
+    // Disconnected popup follows, so nothing else is said here.
+    if let Some(id) = crate::alerts::verify_kick(&key, uri) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Could not start networking")?;
+        runtime.block_on(crate::local_host::call("disconnect_friend", serde_json::json!({"id": id})))?;
+        return Ok(String::new());
+    }
     let (answer, id) = crate::alerts::verify(&key, uri).ok_or("This link is not valid")?;
     let token = vault::load(CREDENTIAL)?.ok_or("Sign in to Secpar first")?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Could not start networking")?;
