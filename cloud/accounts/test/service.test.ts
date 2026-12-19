@@ -1258,6 +1258,14 @@ describe("linked devices", () => {
     expect((await call("/v1/me")).status).toBe(200);
     // The computers the laptop paired with forget it.
     expect((await (await machine("/v1/host/heartbeat", host.credential, "POST")).json()).removed_pairings).toEqual([pair]);
+    // A computer that shares its name with another one (an old entry after a reinstall) signs nobody out.
+    const fresh = await pairedLaptop();
+    const old = crypto.randomUUID(), again = crypto.randomUUID();
+    db.db.prepare("INSERT INTO computers(id,owner,name,platform,created) VALUES(?,?,?,?,?)").run(old, "alice", "Old laptop", "windows", 1);
+    db.db.prepare("INSERT INTO computers(id,owner,name,platform,created) VALUES(?,?,?,?,?)").run(again, "alice", "old laptop", "windows", 2);
+    expect(await (await call(`/v1/computers/${old}`, "alice", "DELETE")).json()).toEqual({ removed: true, signed_out: 0 });
+    expect((await call("/v1/me", null, "GET", undefined, fresh.as)).status).toBe(200);
+    db.db.prepare("DELETE FROM computers WHERE id=?").run(again);
     // Removing the computer this app runs on never signs this app out.
     const own = await call(`/v1/computers/${host.computer}`, "alice", "DELETE");
     expect(own.status).toBe(200);

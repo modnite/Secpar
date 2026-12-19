@@ -99,7 +99,9 @@ export async function removeFromHost(env: LinkedEnv, owner: string, pairing: unk
 export async function removeComputer(env: LinkedEnv, owner: string, computer: string, mine: string): Promise<{ signedOut: number } | null> {
   const row = await q(env, "SELECT name FROM computers WHERE id=? AND owner=?", computer, owner).first<{ name: string }>();
   if (!row) return null;
-  const sessions = (await q(env, "SELECT hash FROM sessions WHERE user_id=? AND device<>'' AND lower(device)=lower(?) AND hash<>?", owner, row.name, mine).all<{ hash: string }>()).results.slice(0, 8);
+  // Another computer of the owner under the same name (a reinstall) may be the one signed in: leave it.
+  const twin = await q(env, "SELECT 1 FROM computers WHERE owner=? AND id<>? AND lower(name)=lower(?)", owner, computer, row.name).first();
+  const sessions = twin ? [] : (await q(env, "SELECT hash FROM sessions WHERE user_id=? AND device<>'' AND lower(device)=lower(?) AND hash<>?", owner, row.name, mine).all<{ hash: string }>()).results.slice(0, 8);
   for (const { hash } of sessions) await env.DB.batch(endSession(env, hash, "removed"));
   await env.DB.batch([
     q(env, "UPDATE session_pairings SET removed=? WHERE computer=? AND removed=0", now(), computer),
