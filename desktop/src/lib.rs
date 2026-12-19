@@ -4,6 +4,7 @@ mod signin;
 mod security;
 mod friend_previews;
 mod alerts;
+mod avatars;
 #[cfg(windows)]
 mod win_native;
 #[cfg(any(windows, test))]
@@ -357,6 +358,11 @@ struct App {
     notice: Option<String>,
     /// "Secpar closed unexpectedly last time…", once its crash report has gone out.
     crash_note: Option<String>,
+    /// Joins and leaves on this computer, for the popups and the banner paired with them.
+    #[cfg(any(windows, target_os = "linux"))]
+    viewer_watch: tray_status::ViewerWatch,
+    #[cfg(any(windows, target_os = "linux"))]
+    viewer_note: Option<tray_status::Notice>,
     connection_error: Option<String>,
     texture: Option<TextureHandle>,
     gpu: Option<gpu::Handle>,
@@ -557,6 +563,13 @@ impl App {
             clipboard: None,
             notice: None,
             crash_note: None,
+            #[cfg(any(windows, target_os = "linux"))]
+            viewer_watch: Default::default(),
+            // A review run shows the banner with a sample friend.
+            #[cfg(any(windows, target_os = "linux"))]
+            viewer_note: (cfg!(feature = "ui-review") && std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("viewer-note")))
+                .then(|| tray_status::Notice { key: "on:review".into(), id: "review".into(), title: "Connected",
+                    body: std::env::var("SECPAR_REVIEW_VIEWER").unwrap_or_else(|_| "@sam (friend)".into()) }),
             // A review run can show the connection notice with a sample message.
             connection_error: if cfg!(feature = "ui-review") { std::env::var("SECPAR_REVIEW_ERROR").ok() } else { None },
             texture: None,
@@ -1758,6 +1771,14 @@ impl App {
             // Who is connected to this computer, kept current while the window is hidden.
             self.hosting.tick(ctx);
             let viewers = self.hosting.viewers(self.account.user.as_ref().map(|u| u.handle.as_str()));
+            let known = self.hosting.available().then_some(viewers.as_slice());
+            if let Some(note) = tray_status::announce(&mut self.viewer_watch, known).pop() {
+                // One banner, the latest; the popup it replaces stays in the notification list.
+                self.viewer_note = Some(note);
+                ctx.request_repaint();
+            }
+            // Someone who left is announced after a short grace, so look again then.
+            if self.viewer_watch.pending() { ctx.request_repaint_after(std::time::Duration::from_secs(1)); }
             self.host_session.watch(viewers.len());
             tray.set_viewers(viewers);
             for id in tray.take_kicks() { self.hosting.disconnect(id); }
@@ -2188,8 +2209,23 @@ impl App {
                             if let Some(note) = crash::take_note() { self.crash_note = Some(note); }
                             if let Some(note) = self.crash_note.clone() {
                                 // The same banner and system notice pair as "Logs sent".
+                                let expired = design::notice_expired(ui, &note);
                                 design::banner(ui, icons::Icon::Check, egui::RichText::new(note).size(13.), |ui| {
-                                    if ui.add(design::pill("OK", false)).clicked() { self.crash_note = None; }
+                                    if ui.add(design::pill("OK", false)).clicked() || expired { self.crash_note = None; }
+                                });
+                                ui.add_space(8.);
+                            }
+                            #[cfg(any(windows, target_os = "linux"))]
+                            if let Some(note) = self.viewer_note.clone() {
+                                // Paired with the system popup: OK takes both away.
+                                // The state first, so a long name cut short still says what happened.
+                                let text = format!("{}: {}", note.title, note.body);
+                                let expired = !cfg!(feature = "ui-review") && design::notice_expired(ui, &text);
+                                design::banner(ui, icons::Icon::Users, egui::RichText::new(text).size(13.), |ui| {
+                                    if ui.add(design::pill("OK", false)).clicked() || expired {
+                                        alerts::clear(&note.key);
+                                        self.viewer_note = None;
+                                    }
                                 });
                                 ui.add_space(8.);
                             }

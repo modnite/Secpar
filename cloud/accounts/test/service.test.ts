@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { generateKeyPair, exportJWK, importJWK, jwtVerify, SignJWT, importPKCS8, importX509, compactVerify } from "jose";
 import { handle, hash, type Env } from "../src/index";
 import { totp } from "../src/security";
+import { sniff } from "../src/avatars";
 
 class Statement {
   constructor(
@@ -57,6 +58,7 @@ class Database {
     this.db.exec(readFileSync(new URL("../migrations/0017_two_step.sql", import.meta.url), "utf8"));
     this.db.exec(readFileSync(new URL("../migrations/0018_linked_devices.sql", import.meta.url), "utf8"));
     this.db.exec(readFileSync(new URL("../migrations/0019_friend_cam.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0020_avatars.sql", import.meta.url), "utf8"));
   }
   prepare(sql: string) {
     return new Statement(this.db, sql);
@@ -748,7 +750,7 @@ describe("user directory", () => {
     await show("bob");
     const rows = await list("");
     expect(JSON.stringify(rows)).not.toContain("mallory");
-    expect(Object.keys(rows[0]).sort()).toEqual(["cursor", "handle", "name", "relation"]);
+    expect(Object.keys(rows[0]).sort()).toEqual(["avatar", "cursor", "handle", "name", "relation"]);
   });
 });
 
@@ -1517,5 +1519,89 @@ describe("Secpar 4 access list with the device's own key", () => {
     expect((await request("a")).status).toBe(200);
     expect((await call(`/v1/devices/${host.id}`, "alice", "DELETE")).status).toBe(204);
     expect((await request("a")).status).toBe(404);
+  });
+});
+
+describe("profile photos", () => {
+  // A 32x32 PNG header is all the service reads; the bytes after it are kept as sent.
+  function png(width = 32, height = 32, size = 200) {
+    const b = new Uint8Array(size);
+    b.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+    new DataView(b.buffer).setUint32(16, width);
+    new DataView(b.buffer).setUint32(20, height);
+    return b;
+  }
+  function jpeg(width = 64, height = 48) {
+    // SOI, an APP0 segment, then a baseline frame header.
+    return new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8, height >> 8, height & 255, width >> 8, width & 255, 1, 1, 0x11, 0, 0xff, 0xd9]);
+  }
+  async function upload(actor: keyof typeof tokens, bytes: Uint8Array, type = "image/png") {
+    return handle(new Request(base + "/v1/me/avatar", { method: "PUT", headers: { authorization: `Bearer ${tokens[actor]}`, "content-type": type }, body: bytes }), env);
+  }
+  it("reads the size of PNG, JPEG and WebP and refuses anything else", () => {
+    expect(sniff(png(40, 30))).toEqual({ type: "image/png", width: 40, height: 30 });
+    expect(sniff(jpeg(64, 48))).toEqual({ type: "image/jpeg", width: 64, height: 48 });
+    const webp = new Uint8Array(40);
+    webp.set(new TextEncoder().encode("RIFF\0\0\0\0WEBPVP8X"));
+    webp.set([127, 0, 0, 63, 0, 0], 24);
+    expect(sniff(webp)).toEqual({ type: "image/webp", width: 128, height: 64 });
+    expect(sniff(new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'/>"))).toBeNull();
+    expect(sniff(new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]))).toBeNull();
+  });
+  it("keeps one photo per account, shows its version in every list and serves it to friends", async () => {
+    await friendship();
+    const put = await upload("alice", png());
+    expect(put.status).toBe(200);
+    const { avatar } = await put.json();
+    expect(avatar).toMatch(/^[a-f0-9]{12}$/);
+    expect((await (await call("/v1/me")).json()).avatar).toBe(avatar);
+    const friends = await (await call("/v1/friends", "bob")).json();
+    expect(friends.find((f: { handle: string }) => f.handle === "alice").avatar).toBe(avatar);
+    const got = await call(`/v1/avatars/alice/${avatar}`, "bob");
+    expect(got.status).toBe(200);
+    expect(got.headers.get("content-type")).toBe("image/png");
+    expect(got.headers.get("cache-control")).toContain("immutable");
+    expect(new Uint8Array(await got.arrayBuffer())).toEqual(png());
+    // A new photo has a new version; the old address stops working.
+    const next = (await (await upload("alice", jpeg(), "image/jpeg")).json()).avatar;
+    expect(next).not.toBe(avatar);
+    expect((await call(`/v1/avatars/alice/${avatar}`, "bob")).status).toBe(404);
+    expect((await call(`/v1/avatars/alice/${next}`, "bob")).headers.get("content-type")).toBe("image/jpeg");
+  });
+  it("removes a photo and hides it from strangers and across blocks", async () => {
+    const avatar = (await (await upload("alice", png())).json()).avatar;
+    expect((await call(`/v1/avatars/alice/${avatar}`, "alice")).status).toBe(200);
+    expect((await call(`/v1/avatars/alice/${avatar}`, "mallory")).status).toBe(404);
+    expect((await call(`/v1/avatars/alice/${avatar}`, null)).status).toBe(401);
+    await call("/v1/me/visibility", "alice", "PUT", { visible: true });
+    expect((await call(`/v1/avatars/alice/${avatar}`, "mallory")).status).toBe(200);
+    const found = await (await call("/v1/directory?q=ali", "mallory")).json();
+    expect(found[0].avatar).toBe(avatar);
+    await call("/v1/blocks/mallory", "alice", "PUT");
+    expect((await call(`/v1/avatars/alice/${avatar}`, "mallory")).status).toBe(404);
+    expect((await call("/v1/me/avatar", "alice", "DELETE")).status).toBe(200);
+    expect((await (await call("/v1/me")).json()).avatar).toBeNull();
+    expect((await call(`/v1/avatars/alice/${avatar}`, "alice")).status).toBe(404);
+  });
+  it("refuses large, tiny, mislabelled and non-image uploads", async () => {
+    expect((await upload("alice", png(32, 32, 256 * 1024 + 1))).status).toBe(413);
+    expect((await upload("alice", png(8, 8))).status).toBe(400);
+    expect((await upload("alice", png(4096, 4096))).status).toBe(400);
+    expect((await upload("alice", png(), "image/jpeg")).status).toBe(415);
+    expect((await upload("alice", new TextEncoder().encode("<svg/>"), "image/svg+xml")).status).toBe(415);
+    expect((await (await call("/v1/me")).json()).avatar).toBeNull();
+  });
+  it("names the guest's and owner's photos on connection requests and friends' computers", async () => {
+    await friendship();
+    const host = await computer();
+    const bob = (await (await upload("bob", png())).json()).avatar;
+    const alice = (await (await upload("alice", jpeg(), "image/jpeg")).json()).avatar;
+    await invitation(host);
+    const rows = await (await call("/v1/requests", "alice")).json();
+    expect(rows[0].guest_avatar).toBe(bob);
+    expect(rows[0].owner_avatar).toBe(alice);
+    db.db.prepare("UPDATE host_keys SET sharing=1").run();
+    const shared = await (await call("/v1/friend-computers", "bob")).json();
+    expect(shared[0].owner_avatar).toBe(alice);
   });
 });

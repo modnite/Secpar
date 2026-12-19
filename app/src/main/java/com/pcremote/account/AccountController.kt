@@ -32,6 +32,9 @@ data class AccountUi(
     val guest: GuestProgress? = null,
 )
 
+/** How long an in-app notice stays before it clears itself (desktop uses the same). */
+const val NOTICE_MS = 8_000L
+
 /** Wording shared with the desktop client. */
 object AccountText {
     const val SIGNED_OUT_OFFLINE = "Signed out here only"
@@ -231,6 +234,7 @@ class AccountController(
         guestGeneration++; guestJob?.cancel()
         stopPreviews()
         session = null; api = null
+        Avatars.clear()
         mutable.value = AccountUi(ready = true, busy = true)
         changes.value++
         scope.launch {
@@ -263,14 +267,16 @@ class AccountController(
         refreshJob = scope.launch {
             try {
                 // All five at once: the lists show after one round trip, not five.
-                val (computers, friends, blocked, requests, shared) = kotlinx.coroutines.coroutineScope {
+                val (computers, friends, blocked, requests, shared, me) = kotlinx.coroutines.coroutineScope {
                     fun <T> optional(call: suspend () -> T) = async { runCatching { call() }.onFailure { if (it is CancellationException) throw it }.getOrNull() }
                     val computers = async { service.computers() }
                     val friends = optional { service.friends() }
                     val blocked = optional { service.blocks() }
                     val requests = optional { service.requests() }
                     val shared = optional { service.friendComputers() }
-                    Refreshed(computers.await(), friends.await(), blocked.await(), requests.await(), shared.await())
+                    // The profile too, so a photo set on another device shows here.
+                    val me = optional { service.me() }
+                    Refreshed(computers.await(), friends.await(), blocked.await(), requests.await(), shared.await(), me.await())
                 }
                 if (epoch != generation) return@launch
                 val removed = withContext(io) {
@@ -280,10 +286,12 @@ class AccountController(
                 }
                 if (epoch != generation) return@launch
                 mutable.value = state.value.copy(computers = computers, error = null,
+                    user = me?.takeIf { it.id == state.value.user?.id } ?: state.value.user,
                     friends = friends ?: state.value.friends, blocked = blocked ?: state.value.blocked,
                     requests = requests ?: state.value.requests, friendComputers = shared ?: state.value.friendComputers)
                 if (removed) changes.value++
                 if (shared != null) syncPreviews(service, shared)
+                Avatars.fetchMissing(scope, service)
                 if (refreshAgain) { refreshAgain = false; scope.launch { refresh() } }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -461,7 +469,16 @@ class AccountController(
 
     fun showError(text: String) { mutable.value = state.value.copy(error = text) }
 
-    fun showNote(text: String) { mutable.value = state.value.copy(note = text) }
+    fun showNote(text: String) { mutable.value = state.value.copy(note = text); fadeNote() }
+
+    /** Notes clear themselves after a while, like the other in-app notices. */
+    private fun fadeNote() {
+        val note = state.value.note ?: return
+        scope.launch {
+            delay(NOTICE_MS)
+            if (state.value.note == note) mutable.value = state.value.copy(note = null)
+        }
+    }
 
     /** Add by username, accept a request, or change the lists. Refreshes the lists afterwards. */
     fun friendAction(action: FriendAction, rawId: String) {
@@ -479,6 +496,7 @@ class AccountController(
                 if (epoch != generation) return@launch
                 mutable.value = state.value.copy(friends = friends, blocked = blocked, working = false,
                     note = when (action) { FriendAction.INVITE -> AccountText.REQUEST_SENT; FriendAction.BLOCK -> AccountText.BLOCKED; else -> null })
+                fadeNote()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch
@@ -521,7 +539,7 @@ class AccountController(
         scope.launch {
             try {
                 val people = service.directory(query)
-                if (epoch == generation) mutable.value = state.value.copy(people = people)
+                if (epoch == generation) { mutable.value = state.value.copy(people = people); Avatars.fetchMissing(scope, service) }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch
@@ -544,6 +562,31 @@ class AccountController(
                 if (epoch != generation) return@launch
                 if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
                 else mutable.value = state.value.copy(user = state.value.user?.copy(visible = !visible), error = message(e))
+            }
+        }
+    }
+
+    /** Sets the profile photo: [jpeg] from Avatars.prepare, or null to remove it. [done] gets null or the words to show. */
+    fun setPhoto(jpeg: ByteArray?, done: (String?) -> Unit = {}) {
+        val service = api ?: return
+        val user = state.value.user ?: return
+        if (session == null) return
+        val epoch = generation
+        mutable.value = state.value.copy(working = true, error = null)
+        scope.launch {
+            try {
+                val version = if (jpeg == null) { service.removePhoto(); null } else service.setPhoto(jpeg)
+                if (epoch != generation) return@launch
+                // Kept at once, so it shows without a download.
+                if (jpeg != null && version != null) withContext(io) { Avatars.store(user.handle, version, jpeg) }
+                Avatars.note(user.handle, version)
+                mutable.value = state.value.copy(user = state.value.user?.copy(avatar = version), working = false)
+                done(null)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (epoch != generation) return@launch
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
+                else { mutable.value = state.value.copy(working = false); done(message(e)) }
             }
         }
     }
@@ -713,4 +756,4 @@ class AccountController(
         ?: "Connection failed"
 }
 
-private data class Refreshed(val computers: List<OwnedComputer>, val friends: List<Friend>?, val blocked: List<AccountUser>?, val requests: List<ConnectionRequest>?, val shared: List<FriendComputer>?)
+private data class Refreshed(val computers: List<OwnedComputer>, val friends: List<Friend>?, val blocked: List<AccountUser>?, val requests: List<ConnectionRequest>?, val shared: List<FriendComputer>?, val me: AccountUser?)

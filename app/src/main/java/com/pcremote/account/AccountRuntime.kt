@@ -24,6 +24,7 @@ class AccountRuntime private constructor(ctx: Context) {
             check(prefs.edit().putString(key, value).commit()) { "Could not save account access" }
         }
     }, KeystoreBox)
+    init { Avatars.dir = java.io.File(ctx.applicationContext.filesDir, "avatars") }
     val controller = AccountController(store, scope, "Secpar Android (${Build.MODEL})", pair = { uri ->
         val pin = "%04d".format(java.util.Locale.ROOT, SecureRandom().nextInt(10_000))
         val paired = agentPair(scope, uri, Build.MODEL, pin, preferLan = true).getOrThrow()

@@ -86,6 +86,22 @@ class ScreensRenderTest {
     private val friendsMany = signedIn.copy(
         friends = listOf(Friend(id(11), "jamie", "accepted", owner)) + (40..52).map { Friend(id(it), "friend$it", "accepted", owner) },
         friendComputers = (1..7).map { FriendComputer(id(60 + it), "Jamie's PC $it", "windows", id(11), "jamie") })
+    /** Made-up profile photos for the sample people: a gradient with a lighter round face. */
+    private fun photos(): AccountUi {
+        com.pcremote.account.Avatars.dir = java.io.File(System.getProperty("java.io.tmpdir"), "secpar-review-avatars").apply { mkdirs() }
+        listOf(Triple("player", 0xFFFF783C.toInt(), 0xFF7828A0.toInt()), Triple("jamie", 0xFF2878C8.toInt(), 0xFF14C8A0.toInt()),
+            Triple("rook", 0xFF5A5A6E.toInt(), 0xFFC8AA5A.toInt())).forEachIndexed { i, (who, a, b) ->
+            val bmp = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(bmp)
+            canvas.drawPaint(android.graphics.Paint().apply { shader = android.graphics.LinearGradient(0f, 0f, 256f, 256f, a, b, android.graphics.Shader.TileMode.CLAMP) })
+            val face = android.graphics.Paint().apply { color = 0x80FFFFFF.toInt(); isAntiAlias = true }
+            canvas.drawCircle(128f, 110f, 55f, face); canvas.drawOval(-24f, 200f, 280f, 420f, face)
+            val out = java.io.ByteArrayOutputStream(); bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            val v = "00000000000$i"
+            com.pcremote.account.Avatars.store(who, v, out.toByteArray()); com.pcremote.account.Avatars.note(who, v)
+        }
+        return friendsFull.copy(user = user.copy(avatar = "000000000000"))
+    }
     private val noop = HomeActions({ _, _ -> }, {}, {}, { _, _ -> }, {})
 
     private val upToDate = com.pcremote.update.UpdateState(checkedAt = System.currentTimeMillis() - 4 * 60_000L)
@@ -141,6 +157,10 @@ class ScreensRenderTest {
         "friends-empty" to home(HomeTab.FRIENDS, cards, signedIn),
         "friends" to home(HomeTab.FRIENDS, cards, friendsFull.copy(note = AccountText.REQUEST_SENT)),
         "friends-many" to home(HomeTab.FRIENDS, cards, friendsMany),
+        "photo-settings-general" to { com.pcremote.settings.SettingsNav.section = 1; home(HomeTab.SETTINGS, cards, photos())() },
+        "photo-settings-none" to { com.pcremote.account.Avatars.note("player", null); com.pcremote.settings.SettingsNav.section = 1; home(HomeTab.SETTINGS, cards, signedIn)() },
+        "photo-friends" to { home(HomeTab.FRIENDS, cards, photos())() },
+        "photo-computers" to { home(HomeTab.COMPUTERS, cards.take(2), photos())() },
         "settings" to { com.pcremote.settings.SettingsNav.section = 0; home(HomeTab.SETTINGS, cards, AccountUi(ready = true))() },
         "settings-hint" to { com.pcremote.settings.SettingsNav.section = 0; com.pcremote.ui.components.ReviewHint.open = "Bitrate"; home(HomeTab.SETTINGS, cards, AccountUi(ready = true))() },
         "settings-general-hint" to { com.pcremote.settings.SettingsNav.section = 1; com.pcremote.ui.components.ReviewHint.open = "Auto-send logs"; home(HomeTab.SETTINGS, cards, signedIn, update = true)() },

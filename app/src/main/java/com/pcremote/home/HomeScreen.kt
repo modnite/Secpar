@@ -270,6 +270,8 @@ private fun TabBar(selected: HomeTab, tabs: List<HomeTab>, counts: Map<HomeTab, 
 @Composable
 private fun NoticeBar(message: String, dismiss: () -> Unit) {
     val c = LocalMidnight.current
+    // Clears itself after a while, as OK would (Ché, 2026-12-19).
+    LaunchedEffect(message) { kotlinx.coroutines.delay(com.pcremote.account.NOTICE_MS); dismiss() }
     Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Icon(painterResource(R.drawable.lucide_check), null, tint = c.accent, modifier = Modifier.size(16.dp))
@@ -367,9 +369,13 @@ private fun WideComputersPage(
                     val part = if (row is ComputerRow.Friends) "@" + row.computer.ownerHandle.trimStart('@') else "Yours"
                     if (both && heading != part) {
                         heading = part
+                        val owner = (row as? ComputerRow.Friends)?.computer?.ownerHandle
                         item("h:$part") {
-                            Text(part.uppercase(), color = c.textDim, style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.padding(start = 12.dp, top = 10.dp, bottom = 4.dp))
+                            Row(Modifier.padding(start = 12.dp, top = 10.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (owner != null) com.pcremote.account.Avatar(owner, 16)
+                                Text(part.uppercase(), color = c.textDim, style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
                     item(row.key) { ListRow(row, thumbs, row.key == hero.key, { chosenKey = row.key }) { connectRow(row, cards, a, acts) } }
@@ -643,8 +649,11 @@ private fun FriendCard(computer: FriendComputer, thumb: ImageBitmap?, account: A
         } }) {
         CardTitle(computer.name, ComputerList.platform(computer.platform), ComputerStatus.ONLINE)
         HeroPing(computer.id)
-        Text(FriendsConnect.owner(computer.ownerHandle), color = c.textDim,
-            style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            com.pcremote.account.Avatar(computer.ownerHandle, 16)
+            Text(FriendsConnect.owner(computer.ownerHandle), color = c.textDim,
+                style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         if (progress == null && LocalHero.current) PrimaryButton(stringResource(R.string.pcr_connect),
             { acts.connectFriend(computer, ComputerList.connectPermissions(computer), Mode.SCREEN) }, Modifier.fillMaxWidth().height(52.dp), enabled = ready, icon = R.drawable.lucide_play)
         if (progress != null) {

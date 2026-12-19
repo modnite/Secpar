@@ -3842,6 +3842,7 @@ dependencies = [
 name = "secpar-desktop"
 version = "4.2.17"
 dependencies = [
+ "ab_glyph",
  "base64",
  "bytemuck",
  "cpal",
@@ -4711,8 +4712,6 @@ dependencies = [
 [[package]]
 name = "tray-icon"
 version = "0.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2b9c52859a94554803ccd4a24b98f74148ebc73b90676d783f3490b1bff9d72"
 dependencies = [
  "crossbeam-channel",
  "muda",
@@ -4724,7 +4723,7 @@ dependencies = [
  "once_cell",
  "png",
  "thiserror 2.0.21",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
