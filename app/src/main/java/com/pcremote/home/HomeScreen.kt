@@ -313,10 +313,10 @@ private fun ComputersPage(
         if (account.user == null) item("sign-in", span = { GridItemSpan(maxLineSpan) }) { com.pcremote.account.SignInForm(acts, account.busy) }
         // Computers come from the account: signed out, the sign-in form is the whole page.
         if (rows.isEmpty() && account.user != null) item("empty", span = { GridItemSpan(maxLineSpan) }) { EmptyState() }
-        if (hero != null) item(hero.key, span = { GridItemSpan(maxLineSpan) }) {
+        if (hero != null && account.user != null) item(hero.key, span = { GridItemSpan(maxLineSpan) }) {
             CompositionLocalProvider(LocalHero provides true) { FullCard(hero, cards, thumbs, implemented, a, account, acts) }
         }
-        items(others, key = { it.key }) { row ->
+        if (account.user != null) items(others, key = { it.key }) { row ->
             MiniTile(row, thumbs, account) { chosenKey = row.key }
         }
     }
