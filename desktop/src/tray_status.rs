@@ -105,6 +105,8 @@ pub fn avatar(name: &str, size: u32) -> RgbaImage {
 
 /// [avatar] as a file for a popup, one per name.
 pub fn avatar_file(name: &str) -> Option<std::path::PathBuf> {
+    // Their profile photo when this computer has it, else the initial.
+    if let Some(photo) = crate::avatars::file_for(name) { return Some(photo); }
     let mut png = Vec::new();
     avatar(name, 192).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
     let key: String = name.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(40).collect();

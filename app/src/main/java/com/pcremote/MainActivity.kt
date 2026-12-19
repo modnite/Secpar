@@ -300,7 +300,7 @@ class MainActivity : ComponentActivity() {
                                 removeComputer = account::removeComputer,
                                 dismissError = { account.dismissError() },
                                 friend = account::friendAction, note = account::showNote,
-                                search = account::search, setVisible = account::setVisible,
+                                search = account::search, setVisible = account::setVisible, setPhoto = account::setPhoto,
                                 friendSetting = account::friendSetting, friendInput = account::friendInput, friendBrowse = account::friendBrowse, friendMic = account::friendMic, friendCam = account::friendCam, answer = account::answerRequest,
                                 connectFriend = { computer, permissions, mode ->
                                     account.connectFriend(computer, permissions) { route -> nav.navigate(Routes.mode(route, mode)) }

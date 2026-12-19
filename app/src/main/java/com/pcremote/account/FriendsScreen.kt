@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import com.pcremote.R
 import com.pcremote.ui.components.*
 import com.pcremote.ui.theme.LocalMidnight
+import kotlinx.coroutines.launch
 
 
 /** Friends: people only. Their computers are on Computers; a friend's count opens them there. */
@@ -144,12 +145,40 @@ fun AccountGroup(state: AccountUi, acts: AccountActions, alertsOn: Boolean, sign
             }
             return@Column
         }
+        // The system photo picker: no permission needed. The picture is squared and shrunk off the main thread.
+        val scope = rememberCoroutineScope()
+        var photoNote by remember { mutableStateOf<String?>(null) }
+        var preparing by remember { mutableStateOf(false) }
+        val picker = androidx.activity.compose.rememberLauncherForActivityResult(
+            androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia()) { uri ->
+            if (uri == null) return@rememberLauncherForActivityResult
+            preparing = true; photoNote = null
+            scope.launch {
+                val jpeg = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching { loadPhoto(ctx, uri) }.getOrNull() }
+                if (jpeg == null) { preparing = false; photoNote = "Can't use that picture"; return@launch }
+                acts.setPhoto(jpeg) { preparing = false; photoNote = it }
+            }
+        }
+        val pick = { if (!preparing && !state.working) picker.launch(androidx.activity.result.PickVisualMediaRequest(
+            androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly)) }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Avatar(user.handle, 40)
-            Text("@${user.handle}", color = c.text, style = com.pcremote.ui.theme.displayStyle(18), maxLines = 1,
-                overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Avatar(user.handle, 40, Modifier.clip(androidx.compose.foundation.shape.CircleShape)
+                .clickable(onClickLabel = if (user.avatar != null) "Change photo" else "Add photo") { pick() })
+            Column(Modifier.weight(1f)) {
+                Text("@${user.handle}", color = c.text, style = com.pcremote.ui.theme.displayStyle(18), maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+                // On a narrow phone Remove drops under Change photo rather than breaking up.
+                @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Text(maxLines = 1, softWrap = false, text = if (preparing) "Opening…" else if (user.avatar != null) "Change photo" else "Add photo", color = c.accent,
+                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.clickable(enabled = !preparing && !state.working) { pick() }.padding(vertical = 4.dp))
+                    if (user.avatar != null) Text("Remove", maxLines = 1, softWrap = false, color = c.textDim, style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.clickable(enabled = !preparing && !state.working) { preparing = true; photoNote = null; acts.setPhoto(null) { preparing = false; photoNote = it } }.padding(vertical = 4.dp))
+                }
+            }
             GhostButton("Sign out", { if (!state.busy) acts.signOut() }, compact = true, enabled = !state.busy)
         }
+        photoNote?.let { Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall) }
         SwitchRow(FriendsModel.SHOW_ME, user.visible) { acts.setVisible(it) }
         SwitchRow(FriendsModel.NOTIFY, alertsOn) { on ->
             if (!on) acts.setAlerts(false)
@@ -179,11 +208,17 @@ private fun FriendGlyph(@androidx.annotation.DrawableRes icon: Int, label: Strin
     }
 }
 
-/** A round initial on the person's own colour, as on the desktop: a solid tint picked from the name, a dark letter. */
+/** Their profile photo, or a round initial on the person's own colour, as on the desktop. */
 @Composable
-private fun Avatar(handle: String, size: Int = 40) {
+fun Avatar(handle: String, size: Int = 40, modifier: Modifier = Modifier) {
+    val photo = rememberAvatar(handle)
+    if (photo != null) {
+        androidx.compose.foundation.Image(photo, null, modifier.size(size.dp).clip(androidx.compose.foundation.shape.CircleShape),
+            contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+        return
+    }
     val tint = Color(FriendsModel.avatarTint(handle))
-    Box(Modifier.size(size.dp).clip(RoundedCornerShape((size / 2).dp)).background(tint), contentAlignment = Alignment.Center) {
+    Box(modifier.size(size.dp).clip(RoundedCornerShape((size / 2).dp)).background(tint), contentAlignment = Alignment.Center) {
         Text(FriendsModel.initial(handle), color = Color(0xFF04110C), style = com.pcremote.ui.theme.displayStyle(size * 2 / 5 + 2))
     }
 }
@@ -275,4 +310,28 @@ private fun BlockedList(blocked: List<AccountUser>, working: Boolean, acts: Acco
             GhostButton(FriendsModel.UNBLOCK, { acts.friend(FriendAction.UNBLOCK, person.id) }, compact = true, enabled = !working)
         }
     }
+}
+
+/** Reads a picked picture, scaled down while decoding, upright, and makes the photo to upload. */
+private fun loadPhoto(ctx: android.content.Context, uri: Uri): ByteArray? {
+    if (android.os.Build.VERSION.SDK_INT >= 28) {
+        // ImageDecoder applies the photo's EXIF turn, so a face taken sideways comes out upright.
+        val source = android.graphics.ImageDecoder.createSource(ctx.contentResolver, uri)
+        val bitmap = android.graphics.ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            val edge = minOf(info.size.width, info.size.height)
+            var sample = 1
+            while (edge / (sample * 2) >= Avatars.UPLOAD_SIDE) sample *= 2
+            decoder.setTargetSampleSize(sample)
+            decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+        }
+        return Avatars.prepare(bitmap)
+    }
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    ctx.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (minOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= Avatars.UPLOAD_SIDE) sample *= 2
+    val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+    val bitmap = ctx.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, opts) } ?: return null
+    return Avatars.prepare(bitmap)
 }

@@ -235,6 +235,37 @@ class AccountApiTest {
 
     private val friendId = "00000000-0000-4000-8000-0000000000f1"
 
+    @Test fun `profile photo versions are read from every list, junk ones left out`() = runBlocking {
+        val v = "0123456789ab"
+        val f = Fake().apply {
+            reply("""{"id":"$id","handle":"me_1","visible":true,"avatar":"$v"}""")
+            reply("""[{"id":"$friendId","handle":"river","state":"accepted","requester":"$id","avatar":"../../etc"}]""")
+            reply("""[{"handle":"river","cursor":"river","relation":"friend","avatar":"$v"}]""")
+        }
+        val api = AccountApi(token, f)
+        assertEquals(v, api.me().avatar)
+        assertNull(api.friends().single().avatar)
+        assertEquals(v, api.directory("riv").single().avatar)
+    }
+
+    @Test fun `a photo is sent as a JPEG body and fetched only by clean name and version`() = runBlocking {
+        val f = Fake().apply { reply("""{"avatar":"0123456789ab"}"""); reply("{}"); reply("jpeg bytes") }
+        val api = AccountApi(token, f)
+        val jpeg = byteArrayOf(-1, -40, -1, 1, 2, 3)
+        assertEquals("0123456789ab", api.setPhoto(jpeg))
+        assertEquals("PUT https://accounts.secpar.win/v1/me/avatar", f.requests[0].method + " " + f.requests[0].url)
+        assertArrayEquals(jpeg, f.requests[0].image)
+        api.removePhoto()
+        assertEquals("DELETE https://accounts.secpar.win/v1/me/avatar", f.requests[1].method + " " + f.requests[1].url)
+        assertArrayEquals("jpeg bytes".toByteArray(), api.photo("river", "0123456789ab"))
+        assertEquals("https://accounts.secpar.win/v1/avatars/river/0123456789ab", f.requests[2].url)
+        rejects(AccountError.INVALID_ARGUMENT) { api.photo("../x", "0123456789ab") }
+        rejects(AccountError.INVALID_ARGUMENT) { api.photo("river", "nope") }
+        assertEquals(3, f.requests.size)
+        assertTrue(transportAllows("https://accounts.secpar.win/v1/avatars/river/0123456789ab"))
+        assertFalse(transportAllows("https://accounts.secpar.win/v1/avatars/river/0123456789ab/x"))
+    }
+
     @Test fun `friend list and block list parse and use the account session`() = runBlocking {
         val f = Fake().apply {
             reply("""[{"id":"$friendId","handle":"river","state":"accepted","requester":"$id"}]""")
