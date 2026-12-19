@@ -195,6 +195,7 @@
     <string name="pcr_dismiss">Dismiss</string>
     <string name="pcr_connect">Connect</string>
     <string name="pcr_forget_device">Forget on this device</string>
+    <string name="pcr_remove_computer">Remove</string>
     <string name="pcr_host_update_required">Host update required</string>
     <string name="pcr_updates_installed">Installed: %1$s</string>
     <string name="pcr_updates_download">Download update</string>

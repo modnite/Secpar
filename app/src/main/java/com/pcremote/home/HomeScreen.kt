@@ -600,6 +600,10 @@ private fun AccountCard(computer: OwnedComputer, thumb: ImageBitmap?, connecting
     val wakeLabel = stringResource(R.string.pcr_wake)
     val powerLabel = stringResource(R.string.pcr_power)
     var power by remember { mutableStateOf(false) }
+    // Screenshots open this card's menu, and its Remove at "Tap again", by the computer's name.
+    val review = com.pcremote.ui.components.ReviewHint.open
+    val menuOpen = remember { mutableStateOf(review == "menu:" + computer.name || review == "remove:" + computer.name) }
+    var confirmRemove by remember { mutableStateOf(review == "remove:" + computer.name) }
     if (power) com.pcremote.modes.PowerSheet(computer.name, { acts.power(computer, it) }) { power = false }
     // Power for your own Windows and Linux computers; the host still checks it is you.
     val canPower = computer.online && computer.linked && connecting == null &&
@@ -607,10 +611,16 @@ private fun AccountCard(computer: OwnedComputer, thumb: ImageBitmap?, connecting
     val items = buildList {
         if (canPower) add(MenuItem(R.drawable.lucide_power, powerLabel) { power = true })
         wake?.let { add(MenuItem(R.drawable.lucide_zap, wakeLabel, onClick = it)) }
+        // A computer that is gone (uninstalled, wiped, sold) comes off the account. Asks once more first.
+        if (!computer.online && connecting == null) add(MenuItem(R.drawable.lucide_trash_2,
+            stringResource(if (confirmRemove) R.string.pcr_pw_tap_again else R.string.pcr_remove_computer),
+            destructive = true, keepOpen = !confirmRemove) {
+            if (confirmRemove) acts.removeComputer(computer) else confirmRemove = true
+        })
     }
     CardFrame({ Screen(thumb, ready, stringResource(R.string.pcr_connect) + " " + computer.name) { acts.connect(computer) } }) {
         CardTitle(computer.name, ComputerList.platform(computer.platform), status, menu = items.takeIf { it.isNotEmpty() }?.let { list -> { m: Modifier ->
-            AnchoredMenu(stringResource(R.string.pcr_more), list, m)
+            AnchoredMenu(stringResource(R.string.pcr_more), list, m, menuOpen)
         } })
         HeroPing(computer.id)
         // Who is on it now.

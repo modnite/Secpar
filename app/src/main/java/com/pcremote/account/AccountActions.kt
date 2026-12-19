@@ -12,6 +12,8 @@ class AccountActions(
     val signOut: () -> Unit = {},
     val refresh: () -> Unit = {},
     val connect: (OwnedComputer) -> Unit = {},
+    /** Takes a computer that is gone off the account. */
+    val removeComputer: (OwnedComputer) -> Unit = {},
     /** Lock, sleep, restart and the like; connects through the account first when needed. */
     val power: (OwnedComputer, com.pcremote.agent.Msg) -> Unit = { _, _ -> },
     val cancelConnect: () -> Unit = {},

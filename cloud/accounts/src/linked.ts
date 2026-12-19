@@ -93,6 +93,24 @@ export async function removeFromHost(env: LinkedEnv, owner: string, pairing: unk
   return Math.min(hashes.length, 8);
 }
 
+/** The owner removes a computer of theirs for good. Its record goes, with what hangs off it, and the
+ * app signed in under the computer's name (the same machine) is signed out, never the caller's own.
+ * Answers null when the computer isn't the owner's. */
+export async function removeComputer(env: LinkedEnv, owner: string, computer: string, mine: string): Promise<{ signedOut: number } | null> {
+  const row = await q(env, "SELECT name FROM computers WHERE id=? AND owner=?", computer, owner).first<{ name: string }>();
+  if (!row) return null;
+  const sessions = (await q(env, "SELECT hash FROM sessions WHERE user_id=? AND device<>'' AND lower(device)=lower(?) AND hash<>?", owner, row.name, mine).all<{ hash: string }>()).results.slice(0, 8);
+  for (const { hash } of sessions) await env.DB.batch(endSession(env, hash, "removed"));
+  await env.DB.batch([
+    q(env, "UPDATE session_pairings SET removed=? WHERE computer=? AND removed=0", now(), computer),
+    q(env, "DELETE FROM connection_requests WHERE computer=?", computer),
+    q(env, "DELETE FROM owner_pairings WHERE computer=?", computer),
+    q(env, "DELETE FROM host_keys WHERE computer=?", computer),
+    q(env, "DELETE FROM computers WHERE id=? AND owner=?", computer, owner),
+  ]);
+  return { signedOut: sessions.length };
+}
+
 export async function linkedRoutes(request: Request, env: LinkedEnv, me: Me, api: Helpers): Promise<Response | null> {
   const path = new URL(request.url).pathname, method = request.method;
   if (!path.startsWith("/v1/me/devices")) return null;

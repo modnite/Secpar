@@ -274,6 +274,8 @@ pub fn remote_computers<'a>(computers: &'a [OwnedComputer], local: Option<&str>)
 pub fn pairing_with(name: &str) -> String { format!("Pairing with {name}…") }
 /// Power actions in a computer card's menu, with the host's names for them.
 const POWER_ACTIONS: [(&str, &str); 5] = [("lock", "Lock"), ("sleep", "Sleep"), ("signout", "Sign out"), ("restart", "Restart"), ("shutdown", "Shut down")];
+/// The card menu's Remove, kept with the power actions so it asks first the same way.
+const REMOVE: &str = "remove";
 fn power_label(action: &str) -> &'static str { POWER_ACTIONS.iter().find(|(a, _)| *a == action).map_or("Power", |(_, l)| l) }
 /// How a power action went, and a credential to keep if the computer had to be paired first.
 pub struct PowerDone { note: String, paired: Option<(String, String, Computer)> }
@@ -374,6 +376,8 @@ pub enum Command {
     RequestGuest { computer: FriendComputer, permissions: Vec<String> },
     CancelGuest,
     ForgetOwned { owner: String, id: String },
+    /// Takes a computer that is gone (uninstalled, wiped, sold) off the account for good.
+    RemoveComputer(String),
     /// Two-step sign-in and Sign out everywhere, from Settings.
     Security(crate::security::Call),
 }
@@ -502,7 +506,9 @@ impl Panel {
                     owned_connection: None,
                     files_wanted: false,
                     power_wanted: None,
-                    power_pick: None,
+                    // owned-remove-sample: Remove on the offline computer, asking first.
+                    power_pick: std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("remove"))
+                        .then(|| ("00000000-0000-4000-8000-000000000012".to_string(), "Workshop".to_string(), REMOVE)),
                     power_done: None,
                     files_connection: None,
                     signed_out: false,
@@ -588,7 +594,7 @@ impl Panel {
                     } else {
                         Vec::new()
                     },
-                                        selected: None, show_computers: false, friend_selected: std::env::var("SECPAR_REVIEW_PAGE").ok().filter(|p| p.contains("friend-open")).map(|p| if p.contains("offline") { "00000000-0000-4000-8000-000000000104".into() } else { "00000000-0000-4000-8000-000000000101".into() }), computer_filter: String::new(), last_computer: String::new(),
+                                        selected: std::env::var("SECPAR_REVIEW_PAGE").ok().filter(|p| p.contains("offline-owned")).map(|_| "00000000-0000-4000-8000-000000000012".into()), show_computers: false, friend_selected: std::env::var("SECPAR_REVIEW_PAGE").ok().filter(|p| p.contains("friend-open")).map(|p| if p.contains("offline") { "00000000-0000-4000-8000-000000000104".into() } else { "00000000-0000-4000-8000-000000000101".into() }), computer_filter: String::new(), last_computer: String::new(),
                     guest_choice: None,
                     guest_waiting: None,
                     session_open: false,
@@ -790,7 +796,7 @@ impl Panel {
             let shown = remote_computers(&self.computers,self.local_id());
             // Your computers first, then friends' computers you are paired with,
             // all as tiles with their screens.
-            struct Tile { name: String, status: String, color: egui::Color32, platform: &'static str, preview: Option<previews::Pic>, connect: bool, files: bool, friend: Option<usize>, id: String, power: bool }
+            struct Tile { name: String, status: String, color: egui::Color32, platform: &'static str, preview: Option<previews::Pic>, connect: bool, files: bool, friend: Option<usize>, id: String, power: bool, removable: bool }
             let platform_name = |p: &str| match p { "windows" => "Windows", "linux" => "Linux", "macos" => "macOS", _ => "" };
             let mut tiles: Vec<Tile> = shown.iter().map(|computer| {
                 let presence = if computer.online == 1 { Presence::Online } else { Presence::Offline };
@@ -807,6 +813,8 @@ impl Panel {
                     friend: None, id: computer.id.clone(),
                     // Windows and Linux hosts take power actions from their owner's devices.
                     power: !self.busy && computer.linked == 1 && computer.online == 1 && matches!(computer.platform.as_str(), "windows" | "linux"),
+                    // A computer that is gone (uninstalled, wiped, sold) can be taken off the account.
+                    removable: !self.busy && computer.online != 1,
                 }
             }).collect();
             if !waiting {
@@ -819,7 +827,7 @@ impl Panel {
                     tiles.push(Tile {
                         name: computer.name.clone(), status: computer.access(), color: design::OK,
                         platform: platform_name(&computer.platform), preview: self.textures.get(&computer.id).cloned(),
-                        connect: enabled, files: enabled, friend: Some(index), id: computer.id.clone(), power: false,
+                        connect: enabled, files: enabled, friend: Some(index), id: computer.id.clone(), power: false, removable: false,
                     });
                 }
             }
@@ -864,15 +872,18 @@ impl Panel {
                         let tile = &tiles[chosen];
                         let mut menu = |ui: &mut egui::Ui| {
                             ui.menu_button("…", |ui| {
-                                for (action, label) in POWER_ACTIONS {
-                                    if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
+                                if tile.power {
+                                    for (action, label) in POWER_ACTIONS {
+                                        if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
+                                    }
                                 }
+                                if tile.removable && ui.button("Remove").clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), REMOVE)); ui.close(); }
                             });
                         };
                         let card = crate::card::Card {
                             name: &tile.name, status: Some((tile.status.as_str(), tile.color)), platform: tile.platform, preview: tile.preview.as_ref(),
                             connect: Some(tile.connect), files: Some(tile.files),
-                            menu: if tile.power { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
+                            menu: if tile.power || tile.removable { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
                         };
                         let last = !self.last_computer.is_empty() && tile.id == self.last_computer;
                         let pings = self.previews.pings(&tile.id);
@@ -889,15 +900,18 @@ impl Panel {
                     for tile in row {
                         let mut menu = |ui: &mut egui::Ui| {
                             ui.menu_button("…", |ui| {
-                                for (action, label) in POWER_ACTIONS {
-                                    if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
+                                if tile.power {
+                                    for (action, label) in POWER_ACTIONS {
+                                        if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
+                                    }
                                 }
+                                if tile.removable && ui.button("Remove").clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), REMOVE)); ui.close(); }
                             });
                         };
                         let card = crate::card::Card {
                             name: &tile.name, status: Some((tile.status.as_str(), tile.color)), platform: tile.platform, preview: tile.preview.as_ref(),
                             connect: Some(tile.connect), files: Some(tile.files),
-                            menu: if tile.power { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
+                            menu: if tile.power || tile.removable { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
                         };
                         actions.push((tile.friend, tile.id.clone(), crate::card::tile(ui, card, width)));
                     }
@@ -939,13 +953,20 @@ impl Panel {
                 None => {}
             }
             if let Some((id, name, action)) = self.power_pick.clone() {
-                let label = power_label(action);
+                let label = if action == REMOVE { "Remove" } else { power_label(action) };
                 egui::Modal::new(egui::Id::new("power-confirm")).show(ui.ctx(), |ui| {
                     ui.heading(format!("{label} {name}?"));
                     ui.add_space(8.);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() { self.power_pick = None; }
-                        if ui.add(crate::design::primary(label)).clicked() {
+                        if action == REMOVE {
+                            if ui.add(crate::design::danger_pill(label)).clicked() {
+                                self.power_pick = None;
+                                if self.selected.as_deref() == Some(id.as_str()) { self.selected = None; }
+                                self.computers.retain(|c| c.id != id);
+                                self.send(Command::RemoveComputer(id.clone()));
+                            }
+                        } else if ui.add(crate::design::primary(label)).clicked() {
                             self.power_pick = None;
                             self.start_power(ui.ctx(), id.clone(), name.clone(), action);
                         }
@@ -2322,6 +2343,17 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                         Command::ForgetOwned{owner,id}=>{
                             if signed_owner.as_deref()==Some(&owner) { if let Ok(key)=owned_key(&owner,&id) { let _=vault::forget(&key); } }
                             Ok(String::new())
+                        }
+                        Command::RemoveComputer(id)=>{
+                            match path_id(&id) {
+                                Err(note)=>Err((StatusCode::BAD_REQUEST,note)),
+                                Ok(_)=>api.call(Method::DELETE,&format!("/v1/computers/{id}"),None).await.map(|_| {
+                                    if let Some(owner)=signed_owner.as_deref() { if let Ok(key)=owned_key(owner,&id) { let _=vault::forget(&key); } }
+                                    known.retain(|c| c.id!=id);
+                                    next_friend_computers=Instant::now();
+                                    String::new()
+                                }),
+                            }
                         }
                         Command::ConnectOwned(id)=>{
                             // Withdrawing an old request is not on the way to the new connection.
