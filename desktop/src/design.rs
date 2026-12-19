@@ -456,9 +456,11 @@ pub fn pills_row(ui: &mut egui::Ui, label: &str, options: &[&str], chosen: usize
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), CONTROL + 12.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         row_label(ui, egui::Label::new(label));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Right to left: lay the pills out in a left-to-right child at the far right.
-            let font = egui::FontId::proportional(12.5);
-            let w: f32 = options.iter().map(|o| ui.fonts_mut(|f| f.layout_no_wrap((*o).into(), font.clone(), TEXT).size().x) + 25.).sum::<f32>() + 6.;
+            // Right to left: lay the pills out in a left-to-right child at the far right. The child is
+            // exactly as wide as the pills draw, so their right edge lines up with the switches below.
+            let font = egui::FontId::proportional(12.);
+            let w: f32 = options.iter().enumerate().map(|(i, o)| ui.fonts_mut(|f| f.layout_no_wrap((*o).into(), if i == chosen { bold(12.) } else { font.clone() }, TEXT).size().x) + 20.).sum::<f32>()
+                + 6. + 3. * (options.len() as f32 - 1.);
             ui.allocate_ui_with_layout(egui::vec2(w, CONTROL + 6.), egui::Layout::left_to_right(egui::Align::Center), |ui| pills(ui, options, chosen)).inner
         }).inner
     }).inner
