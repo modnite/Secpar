@@ -11,7 +11,10 @@
 - Accounts can use two-step sign-in with an authenticator app.
 - Settings › General › Linked devices lists every device signed in to the account, and Remove signs one out for good.
 - Windows hosts with NVIDIA graphics can hold games to the stream's frame rate while streaming.
-- Secpar connects directly when it can and goes through Secpar's relay when a direct route is blocked.
+- Secpar connects directly when it can and goes through a relay when a direct route is blocked: a nearby community relay if there is one, otherwise Secpar's. Windows and Linux computers can opt in to relay for others, with limits.
+- Anyone can run their own Secpar account server and relays with Docker. People on different servers can be friends as name@server.
+- On the same network, Computers nearby connects without an account.
+- Windows hosts encode with NVIDIA NVENC, Intel Quick Sync or AMD AMF directly.
 
 ## Pages
 

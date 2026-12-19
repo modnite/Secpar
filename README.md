@@ -20,14 +20,17 @@ Each package is one app. On Windows and Linux the same app hosts this computer a
 
 ## What it does
 
-- Computers: every computer signed in to your account, with a still of its screen and its ping. Your computers come first, then each friend's computers under their username. Connect directly on your network or across the internet, or through Secpar's relay when a direct route is blocked. Up to three devices can stream from one computer at once.
-- Friends: add people by username. For each friend, choose Ask first or Any time, and allow keyboard, mouse, files, microphone and camera separately. Changes reach a connected friend within seconds, and their stream says what changed. Friends are kept on your account, so they follow you to every device.
+- Computers: every computer signed in to your account, with a still of its screen and its ping. Your computers come first, then each friend's computers under their username. Connect directly on your network or across the internet, or through a relay when a direct route is blocked: a nearby community relay if there is one, otherwise Secpar's. Up to three devices can stream from one computer at once.
+- Friends: add people by username, or as name@server on another Secpar server. Add a profile photo in Settings › General. For each friend, choose Ask first or Any time, and allow keyboard, mouse, files, microphone and camera separately. Changes reach a connected friend within seconds, and their stream says what changed. Friends are kept on your account, so they follow you to every device.
 - Files and clipboard: browse a computer's files and copy them either way, from its card or beside the stream. Drop files on the stream to send them. Copied text is shared while you are connected.
 - Screens: switch between a computer's screens from the stream bar, or open another screen in its own window. On Windows, a virtual display adds a screen for a computer with no monitor, at the size you pick in Settings › Host.
 - Microphone and camera: send this device's microphone or camera to the computer you stream from. Apps there see Secpar Microphone and Secpar Camera.
 - Games: on a Windows host with NVIDIA graphics, Cap games while streaming in Settings › Host holds games to the stream's frame rate. It is on unless you turn it off. When a game locks the mouse, Ctrl+Alt+E frees it.
 - Stream bar: Quality changes resolution, frame rate, bitrate and decoder during a stream. More has Ctrl+Alt+Del, the Windows key, Full colour (4:4:4) and Send logs. Full colour keeps coloured text sharp, for about twice the video.
 - Relay: when a network blocks the relay's usual UDP traffic, Secpar reaches it over TLS on port 443.
+- Relay for others: Windows and Linux computers can lend upload to other people's streams, with upload and monthly limits, from Settings › Host. Relays only forward encrypted packets. See [docs/community-relays.md](docs/community-relays.md).
+- Your own server: run the account server and relays yourself with Docker, and pick it on the sign-in screen. Friends on other servers are name@server. See [docs/self-hosting.md](docs/self-hosting.md) and [docs/federation.md](docs/federation.md).
+- No account: on the same network, Computers nearby on the sign-in screen connects without signing in.
 - Lock screen: you can sign in at a locked Windows or Linux computer from your own devices. Friends cannot.
 - Sound and controllers: the computer's sound plays on the connecting device, and controllers attached to that device work on the computer.
 - Power: lock, sleep, sign out, restart or shut down your computers from Android or another computer.
