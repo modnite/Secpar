@@ -20,7 +20,7 @@ fn main() -> eframe::Result {
             Ok(done) => done,
             Err(error) => format!("Could not answer: {error}"),
         };
-        secpar_desktop::notice("Secpar", &note);
+        if !note.is_empty() { secpar_desktop::notice("Secpar", &note); }
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("--send") {

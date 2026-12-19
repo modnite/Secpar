@@ -67,6 +67,22 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 fn mac(key: &hmac::Key, answer: Answer, id: &str) -> String {
     hex(&hmac::sign(key, format!("{}/{id}", answer.code()).as_bytes()).as_ref()[..16])
 }
+/// The link behind a connect popup's Disconnect button, signed like the answer links.
+pub fn kick_link(key: &hmac::Key, id: &str) -> String {
+    format!("{SCHEME}:kick/{id}/{}", hex(&hmac::sign(key, format!("kick/{id}").as_bytes()).as_ref()[..16]))
+}
+/// The session to end, if the Disconnect link is ours.
+pub fn verify_kick(key: &hmac::Key, uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix(SCHEME)?.strip_prefix(":kick/")?.trim_end_matches('/');
+    let (id, tag) = rest.split_once('/')?;
+    if id.is_empty() || tag.contains('/') {
+        return None;
+    }
+    let expected = unhex(tag).filter(|t| t.len() == 16)?;
+    let ours = unhex(kick_link(key, id).rsplit('/').next()?)?;
+    ring::constant_time::verify_slices_are_equal(&ours, &expected).ok()?;
+    Some(id.to_string())
+}
 pub fn link(key: &hmac::Key, answer: Answer, id: &str) -> String {
     format!("{SCHEME}:{}/{id}/{}", answer.code(), mac(key, answer, id))
 }
@@ -113,19 +129,24 @@ pub fn toast_xml(alert: &Alert, key: &hmac::Key) -> String {
     )
 }
 
+/// The toast's buttons open secpar-alert: links, which start this program to answer.
+#[cfg(windows)]
+fn register_link_handler() {
+    use crate::win_native::set_user_string;
+    let Ok(exe) = std::env::current_exe() else { return };
+    let root = format!("Software\\Classes\\{SCHEME}");
+    set_user_string(&root, None, "URL:Secpar answer");
+    set_user_string(&root, Some("URL Protocol"), "");
+    set_user_string(&format!("{root}\\shell\\open\\command"), None, &format!("\"{}\" \"%1\"", exe.display()));
+}
 #[cfg(windows)]
 pub fn show(alert: Alert, _answers: tokio::sync::mpsc::Sender<crate::account::Command>) {
-    use crate::win_native::{register_app_id, set_user_string, show_toast};
+    use crate::win_native::{register_app_id, show_toast};
     use std::sync::OnceLock;
     static REGISTERED: OnceLock<()> = OnceLock::new();
     let Some(key) = key() else { return };
     REGISTERED.get_or_init(|| {
-        let Ok(exe) = std::env::current_exe() else { return };
-        // The toast's buttons open secpar-alert: links, which start this program to answer.
-        let root = format!("Software\\Classes\\{SCHEME}");
-        set_user_string(&root, None, "URL:Secpar answer");
-        set_user_string(&root, Some("URL Protocol"), "");
-        set_user_string(&format!("{root}\\shell\\open\\command"), None, &format!("\"{}\" \"%1\"", exe.display()));
+        register_link_handler();
         register_app_id();
     });
     let xml = toast_xml(&alert, &key);
@@ -138,7 +159,7 @@ pub fn show(alert: Alert, _answers: tokio::sync::mpsc::Sender<crate::account::Co
 /// Arguments for `notify-send`. Actions need libnotify 0.8 or later.
 #[cfg(any(target_os = "linux", test))]
 pub fn notify_send_args(alert: &Alert, actions: bool) -> Vec<String> {
-    let mut args: Vec<String> = ["-a", "Secpar", "-t", "300000"].map(String::from).into();
+    let mut args: Vec<String> = ["-a", "Secpar", "-i", "com.secpar.desktop", "-h", "string:desktop-entry:com.secpar.desktop", "-t", "300000"].map(String::from).into();
     if actions {
         for a in [alert.yes, alert.no] {
             args.push("-A".into());
@@ -246,25 +267,95 @@ pub fn take_answered() -> bool { false }
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn show(_alert: Alert, _answers: tokio::sync::mpsc::Sender<crate::account::Command>) {}
 
-/// A plain notice with no buttons. Windows hosts toast from the tray, so only Linux needs this.
-#[cfg(target_os = "linux")]
-pub fn info(title: &str, body: &str) {
-    let (title, body) = (title.to_owned(), body.to_owned());
+/// A popup about someone joining or leaving this computer, paired with the window's banner:
+/// [clear] with the same key takes it away when the banner is dismissed.
+#[cfg(windows)]
+pub fn viewer_notice(notice: &crate::tray_status::Notice) {
+    // The person's avatar, round, beside the text; the Secpar picture when the label names no one.
+    let avatar = crate::tray_status::avatar_name(&notice.body).and_then(|n| crate::tray_status::avatar_file(&n));
+    let picture = avatar.map(Picture::Avatar).or_else(|| crate::tray_status::picture_file().map(Picture::Hero));
+    // Connected popups get Disconnect, which starts this program with a signed link.
+    let kick = (notice.title == "Connected").then(key).flatten().map(|key| kick_link(&key, &notice.id));
+    let (xml, tag) = (picture_xml(notice.title, &notice.body, picture.as_ref(), kick.as_deref()), toast_tag(&notice.key));
     std::thread::spawn(move || {
-        let _ = std::process::Command::new("notify-send")
-            .args(["-a", "Secpar", "--", &title, &body])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        register_link_handler();
+        crate::win_native::register_app_id();
+        let _ = crate::win_native::show_toast(&xml, Some(&tag));
     });
+}
+#[cfg(target_os = "linux")]
+pub fn viewer_notice(notice: &crate::tray_status::Notice) {
+    use std::process::{Command, Stdio};
+    let notice = notice.clone();
+    std::thread::spawn(move || {
+        // --print-id (libnotify 0.7.10) lets the banner take the popup away again.
+        let ids = Command::new("notify-send").arg("--help").output()
+            .is_ok_and(|h| String::from_utf8_lossy(&h.stdout).contains("print-id"));
+        // Line buffered, so the id arrives while the popup waits for its button.
+        let line_buffered = Command::new("stdbuf").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        let mut command = if line_buffered { let mut c = Command::new("stdbuf"); c.args(["-oL", "notify-send"]); c } else { Command::new("notify-send") };
+        if ids { command.arg("-p"); }
+        // Connected popups get Disconnect where notify-send can wait for a button (libnotify 0.8).
+        let kick = notice.title == "Connected" && String::from_utf8_lossy(&Command::new("notify-send").arg("--help").output().map(|h| h.stdout).unwrap_or_default()).contains("--action");
+        if kick { command.args(["-A", "kick=Disconnect", "--wait"]); }
+        // KDE shows this as the popup's picture; GNOME as its icon. The person's avatar first.
+        let avatar = crate::tray_status::avatar_name(&notice.body).and_then(|n| crate::tray_status::avatar_file(&n));
+        if let Some(picture) = avatar.or_else(crate::tray_status::picture_file) {
+            command.arg("-h").arg(format!("string:image-path:{}", picture.display()));
+        }
+        let Ok(mut child) = command.args(notice_send_args(notice.title, &notice.body))
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return };
+        let Some(stdout) = child.stdout.take() else { return };
+        let mut chosen = false;
+        for line in std::io::BufRead::lines(std::io::BufReader::new(stdout)).map_while(Result::ok) {
+            match line.trim() {
+                "kick" => chosen = true,
+                line => if let Ok(number) = line.parse::<u32>() {
+                    open_notifications().lock().unwrap().insert(notice.key.clone(), number);
+                },
+            }
+        }
+        let _ = child.wait();
+        open_notifications().lock().unwrap().remove(&notice.key);
+        if chosen {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                let _ = rt.block_on(crate::local_host::call("disconnect_friend", serde_json::json!({"id": notice.id})));
+            }
+        }
+    });
+}
+/// `notify-send` arguments for a plain notice, under Secpar's name and icon.
+#[cfg(any(not(windows), test))]
+fn notice_send_args(title: &str, body: &str) -> Vec<String> {
+    ["-a", "Secpar", "-i", "com.secpar.desktop", "-h", "string:desktop-entry:com.secpar.desktop", "--", title, body]
+        .map(String::from).into()
+}
+
+#[cfg(any(windows, test))]
+enum Picture {
+    /// A person's avatar, cropped round beside the text.
+    Avatar(std::path::PathBuf),
+    /// The Secpar picture across the top.
+    Hero(std::path::PathBuf),
+}
+/// A notice with a picture and, for Connected, a Disconnect button.
+#[cfg(any(windows, test))]
+fn picture_xml(title: &str, body: &str, picture: Option<&Picture>, kick: Option<&str>) -> String {
+    let uri = |p: &std::path::Path| xml_escape(&format!("file:///{}", p.to_string_lossy().replace('\\', "/").trim_start_matches('/').replace(' ', "%20")));
+    let image = match picture {
+        Some(Picture::Avatar(p)) => format!("<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"{}\"/>", uri(p)),
+        Some(Picture::Hero(p)) => format!("<image placement=\"hero\" src=\"{}\"/>", uri(p)),
+        None => String::new(),
+    };
+    let actions = kick.map(|link| format!("<actions><action content=\"Disconnect\" arguments=\"{}\" activationType=\"protocol\"/></actions>", xml_escape(link))).unwrap_or_default();
+    format!("<toast><visual><binding template=\"ToastGeneric\">{image}<text>{}</text><text>{}</text></binding></visual>{actions}</toast>",
+        xml_escape(title), xml_escape(body))
 }
 
 #[cfg(any(windows,test))]
 fn notice_xml(title:&str,body:&str)->String {
     format!("<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",xml_escape(title),xml_escape(body))
 }
-#[cfg(not(target_os="linux"))]
-pub fn info(_title:&str,_body:&str) {}
 /// A notice that is on screen before this returns, for a process that exits straight after.
 #[cfg(windows)]
 pub fn notice_now(title:&str,body:&str) {
@@ -274,7 +365,7 @@ pub fn notice_now(title:&str,body:&str) {
 #[cfg(not(windows))]
 pub fn notice_now(title:&str,body:&str) {
     // notify-send runs in the background on Linux, so this one is waited for.
-    let _=std::process::Command::new("notify-send").args(["-a","Secpar","--",title,body]).status();
+    let _=std::process::Command::new("notify-send").args(notice_send_args(title,body)).status();
 }
 
 #[cfg(test)]
@@ -298,6 +389,29 @@ mod tests {
         let xml=notice_xml("Secpar <update>","1 & 2");
         assert!(xml.contains("Secpar &lt;update&gt;"));
         assert!(xml.contains("1 &amp; 2"));assert!(!xml.contains("<actions"));
+    }
+    #[test]
+    fn a_connect_notice_carries_the_secpar_picture() {
+        let hero = Picture::Hero(r"C:\Users\a b\AppData\Local\Secpar\notification-picture.png".into());
+        let xml = picture_xml("Connected", "@bob <x> (friend)", Some(&hero), Some(&kick_link(&key(), ID)));
+        assert!(xml.contains(r#"<image placement="hero" src="file:///C:/Users/a%20b/AppData/Local/Secpar/notification-picture.png"/>"#), "{xml}");
+        assert!(xml.contains("@bob &lt;x&gt; (friend)"));
+        assert!(xml.contains("content=\"Disconnect\"") && xml.contains(&kick_link(&key(), ID)));
+        assert_eq!(picture_xml("Connected", "b", None, None), notice_xml("Connected", "b"));
+        let avatar = picture_xml("Disconnected", "@bob (friend)", Some(&Picture::Avatar("/c/avatar-bob.png".into())), None);
+        assert!(avatar.contains(r#"<image placement="appLogoOverride" hint-crop="circle" src="file:///c/avatar-bob.png"/>"#), "{avatar}");
+        assert!(!avatar.contains("<actions"), "nothing to disconnect");
+    }
+    #[test]
+    fn a_disconnect_link_round_trips_and_forgeries_are_refused() {
+        let l = kick_link(&key(), ID);
+        assert_eq!(verify_kick(&key(), &l), Some(ID.to_string()));
+        assert_eq!(verify(&key(), &l), None, "not an answer");
+        let other = hmac::Key::new(hmac::HMAC_SHA256, &[8u8; 32]);
+        assert_eq!(verify_kick(&other, &l), None);
+        assert_eq!(verify_kick(&key(), &l.replace("5555", "5556")), None);
+        assert_eq!(verify_kick(&key(), &format!("{l}/x")), None);
+        assert_eq!(verify_kick(&key(), &link(&key(), Answer::AllowConnection, ID)), None);
     }
     #[test]
     fn a_signed_link_round_trips() {

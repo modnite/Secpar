@@ -15,6 +15,8 @@ eframe = { version = "0.33.3", default-features = false, features = ["default_fo
 # The host's pointer as the window's own cursor (vendor/egui-winit/SECPAR.md).
 egui-winit = { version = "0.33.3", default-features = false, features = ["clipboard", "links"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+# Draws friends' avatars into connect popups with the app's own font.
+ab_glyph = "0.2.32"
 openh264 = "0.9.8"
 cpal = "0.17"
 opus = "0.4.0"
@@ -65,6 +67,8 @@ opt-level = 3
 
 [patch.crates-io]
 egui-winit = { path = "vendor/egui-winit" }
+# Tooltip updates on an icon with a fixed id (vendor/tray-icon/SECPAR.md).
+tray-icon = { path = "vendor/tray-icon" }
 
 [build-dependencies]
 tauri-winres = "0.3.6"

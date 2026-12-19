@@ -617,6 +617,24 @@ pub fn side_nav(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], chosen:
 }
 
 /// An in-app banner: a glyph, a line of text and its buttons at the right, on one surface.
+/// How long an in-app notice stays on screen before it clears itself (Android uses the same).
+pub const NOTICE_SECS: f64 = 8.0;
+/// True once the notice `text` has been on screen for [NOTICE_SECS]: the caller then clears it as
+/// its OK would. Until then it asks for the frame that ends it.
+pub fn notice_expired(ui: &egui::Ui, text: &str) -> bool {
+    let id = egui::Id::new(("notice-shown", text));
+    let now = ui.ctx().input(|i| i.time);
+    let since = ui.ctx().data_mut(|d| *d.get_temp_mut_or(id, now));
+    let left = NOTICE_SECS - (now - since);
+    if left <= 0.0 {
+        ui.ctx().data_mut(|d| d.remove::<f64>(id));
+        true
+    } else {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+        false
+    }
+}
+
 pub fn banner<R>(ui: &mut egui::Ui, icon: crate::icons::Icon, text: impl Into<egui::WidgetText>, buttons: impl FnOnce(&mut egui::Ui) -> R) -> R {
     surface().inner_margin(egui::Margin { left: 14, right: 8, top: 6, bottom: 6 }).show(ui, |ui| {
         ui.set_width(ui.available_width());

@@ -82,13 +82,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::GuestConnected { guest, handle } => {
                     let who = if handle.is_empty() { "A friend".to_string() } else { format!("@{handle}") };
-                    names.lock().unwrap().insert(guest.clone(), who.clone());
-                    crate::notify::show("Friend connected", &format!("{who} is using this PC. Open Secpar to disconnect them."));
+                    // The app's tray shows the Connected and Disconnected popups from get_state.
+                    names.lock().unwrap().insert(guest.clone(), who);
                 }
                 Event::GuestDisconnected { guest } => {
-                    if let Some(who) = names.lock().unwrap().remove(guest) {
-                        crate::notify::show("Friend disconnected", &who);
-                    }
+                    names.lock().unwrap().remove(guest);
                 }
                 _ => {}
             }
