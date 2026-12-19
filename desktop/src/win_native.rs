@@ -37,7 +37,27 @@ pub fn clear_toast(tag: &str) -> windows::core::Result<()> {
 
 /// The name Windows shows above Secpar's toasts.
 pub fn register_app_id() {
-    set_user_string(&format!(r"Software\Classes\AppUserModelId\{APP_ID}"), Some("DisplayName"), "Secpar");
+    let key = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
+    set_user_string(&key, Some("DisplayName"), "Secpar");
+    // The Secpar triangle beside the name, instead of a blank square.
+    if let Some(icon) = icon_file() {
+        set_user_string(&key, Some("IconUri"), &icon.to_string_lossy());
+    }
+}
+
+/// The Secpar triangle as a file, for toasts. Rewritten only when it differs.
+pub fn icon_file() -> Option<std::path::PathBuf> {
+    static ICON: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let bytes: &[u8] = include_bytes!("../../assets/branding/secpar-icon.png");
+        let folder = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Secpar");
+        let path = folder.join("notification-icon.png");
+        if std::fs::read(&path).ok().as_deref() != Some(bytes) {
+            std::fs::create_dir_all(&folder).ok()?;
+            std::fs::write(&path, bytes).ok()?;
+        }
+        Some(path)
+    }).clone()
 }
 
 /// Sets a text value under HKEY_CURRENT_USER, creating the key; `None` is the key's default value.

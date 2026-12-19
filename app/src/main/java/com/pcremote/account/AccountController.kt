@@ -32,6 +32,9 @@ data class AccountUi(
     val guest: GuestProgress? = null,
 )
 
+/** How long an in-app notice stays before it clears itself (desktop uses the same). */
+const val NOTICE_MS = 8_000L
+
 /** Wording shared with the desktop client. */
 object AccountText {
     const val SIGNED_OUT_OFFLINE = "Signed out here only"
@@ -449,7 +452,16 @@ class AccountController(
 
     fun showError(text: String) { mutable.value = state.value.copy(error = text) }
 
-    fun showNote(text: String) { mutable.value = state.value.copy(note = text) }
+    fun showNote(text: String) { mutable.value = state.value.copy(note = text); fadeNote() }
+
+    /** Notes clear themselves after a while, like the other in-app notices. */
+    private fun fadeNote() {
+        val note = state.value.note ?: return
+        scope.launch {
+            delay(NOTICE_MS)
+            if (state.value.note == note) mutable.value = state.value.copy(note = null)
+        }
+    }
 
     /** Add by username, accept a request, or change the lists. Refreshes the lists afterwards. */
     fun friendAction(action: FriendAction, rawId: String) {
@@ -467,6 +479,7 @@ class AccountController(
                 if (epoch != generation) return@launch
                 mutable.value = state.value.copy(friends = friends, blocked = blocked, working = false,
                     note = when (action) { FriendAction.INVITE -> AccountText.REQUEST_SENT; FriendAction.BLOCK -> AccountText.BLOCKED; else -> null })
+                fadeNote()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch

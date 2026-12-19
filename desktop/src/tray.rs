@@ -256,7 +256,7 @@ pub fn run_cold(activation: usize) -> bool {
                     let _ = crate::local_host::call_for("disconnect_friend", serde_json::json!({"id": id}), 2).await;
                 }
                 let viewers = crate::local_host::call_for("get_state", serde_json::Value::Null, 2).await
-                    .ok().map(|state| cold_viewers(&state)).unwrap_or_default();
+                    .ok().map(|state| cold_viewers(&state));
                 if matches!(state_tx.try_send(viewers), Err(mpsc::TrySendError::Disconnected(_))) {
                     break;
                 }
@@ -264,6 +264,7 @@ pub fn run_cold(activation: usize) -> bool {
             }
         });
     });
+    let mut watch = crate::tray_status::ViewerWatch::default();
     let handle = activation as HANDLE;
     // SAFETY: the instance owns the event handle. Tray windows and menus belong to this thread.
     unsafe {
@@ -276,7 +277,10 @@ pub fn run_cold(activation: usize) -> bool {
             }
             if exit.load(Ordering::Acquire) { return false; }
             if open.load(Ordering::Acquire) { return true; }
-            while let Ok(viewers) = state_rx.try_recv() { tray.set_viewers(viewers); }
+            while let Ok(viewers) = state_rx.try_recv() {
+                crate::tray_status::announce(&mut watch, viewers.as_deref());
+                tray.set_viewers(viewers.unwrap_or_default());
+            }
             for id in tray.take_kicks() { let _ = kick_tx.send(id); }
             if MsgWaitForMultipleObjectsEx(1, &handle, 200, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 {
                 return true;
@@ -289,7 +293,10 @@ fn cold_viewers(state: &serde_json::Value) -> Vec<(String, String)> {
     ["friends", "devices"].into_iter().flat_map(|kind| {
         state[kind].as_array().into_iter().flatten().filter_map(move |entry| {
             if kind == "devices" && entry["connected"].as_bool() != Some(true) { return None; }
-            Some((entry["id"].as_str()?.to_owned(), entry["name"].as_str()?.to_owned()))
+            let name = entry["name"].as_str()?;
+            // The same labels as the window's (hosting.rs), less the owner's name it has no copy of.
+            let label = if kind == "friends" { format!("{name} (friend)") } else { name.to_owned() };
+            Some((entry["id"].as_str()?.to_owned(), label))
         })
     }).collect()
 }
