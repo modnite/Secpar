@@ -1321,8 +1321,9 @@ impl Panel {
             // banner as the other in-app news. It sat under the scrolling list before, out of sight.
             if !self.note.is_empty() {
                 let note = self.note.clone();
+                let expired = design::notice_expired(ui, &note);
                 crate::design::banner(ui, crate::icons::Icon::Users, egui::RichText::new(note).size(13.), |ui| {
-                    if ui.add(design::pill("OK", false)).clicked() { self.note.clear(); }
+                    if ui.add(design::pill("OK", false)).clicked() || expired { self.note.clear(); }
                 });
             }
             top(self, ui);

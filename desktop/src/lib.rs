@@ -2208,8 +2208,9 @@ impl App {
                             if let Some(note) = crash::take_note() { self.crash_note = Some(note); }
                             if let Some(note) = self.crash_note.clone() {
                                 // The same banner and system notice pair as "Logs sent".
+                                let expired = design::notice_expired(ui, &note);
                                 design::banner(ui, icons::Icon::Check, egui::RichText::new(note).size(13.), |ui| {
-                                    if ui.add(design::pill("OK", false)).clicked() { self.crash_note = None; }
+                                    if ui.add(design::pill("OK", false)).clicked() || expired { self.crash_note = None; }
                                 });
                                 ui.add_space(8.);
                             }
@@ -2218,8 +2219,9 @@ impl App {
                                 // Paired with the system popup: OK takes both away.
                                 // The state first, so a long name cut short still says what happened.
                                 let text = format!("{}: {}", note.title, note.body);
+                                let expired = !cfg!(feature = "ui-review") && design::notice_expired(ui, &text);
                                 design::banner(ui, icons::Icon::Users, egui::RichText::new(text).size(13.), |ui| {
-                                    if ui.add(design::pill("OK", false)).clicked() {
+                                    if ui.add(design::pill("OK", false)).clicked() || expired {
                                         alerts::clear(&note.key);
                                         self.viewer_note = None;
                                     }

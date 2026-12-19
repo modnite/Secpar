@@ -270,6 +270,8 @@ private fun TabBar(selected: HomeTab, tabs: List<HomeTab>, counts: Map<HomeTab, 
 @Composable
 private fun NoticeBar(message: String, dismiss: () -> Unit) {
     val c = LocalMidnight.current
+    // Clears itself after a while, as OK would (Ché, 2026-12-19).
+    LaunchedEffect(message) { kotlinx.coroutines.delay(com.pcremote.account.NOTICE_MS); dismiss() }
     Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Icon(painterResource(R.drawable.lucide_check), null, tint = c.accent, modifier = Modifier.size(16.dp))
