@@ -1763,9 +1763,16 @@ impl Api {
                 Ok(v) => {
                     let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
                     let turn = (|| Some(secpar_client::session::GuestTurn { server: text("server")?, user: text("username")?, pass: text("credential")? }))();
-                    if turn.is_some() {
+                    if let Some(turn) = turn {
                         connlog::note("account", "guest_turn", &format!("relay credentials on try {attempt}"), ms(started));
-                        return turn;
+                        let community = community_relays(&v);
+                        if community.is_empty() {
+                            return Some(turn);
+                        }
+                        let count = community.len();
+                        let chosen = tokio::task::spawn_blocking(move || nearest_relay(turn, community)).await.ok()?;
+                        connlog::note("account", "guest_turn", &format!("relay {} of {} community relays and Secpar's", if chosen.1 { "a community" } else { "Secpar's" }, count), ms(started));
+                        return Some(chosen.0);
                     }
                     connlog::note("account", "guest_turn", &format!("try {attempt}: answer not understood"), ms(started));
                 }
@@ -1846,6 +1853,29 @@ fn path_id(value: &str) -> Result<&str, String> {
 pub const USERNAME_ERROR: &str = "Enter a username, or username@server for someone on another server.";
 /// The line that tells people which name to give their friends.
 pub fn you_are(handle: &str) -> String { format!("You are @{handle}") }
+/// Community relays the account server listed beside Secpar's: `ip:port` only, at most eight.
+fn community_relays(v: &serde_json::Value) -> Vec<secpar_client::session::GuestTurn> {
+    let Some(list) = v["relays"].as_array() else { return vec![] };
+    list.iter()
+        .take(8)
+        .filter_map(|r| {
+            let text = |k: &str| r[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
+            let server = text("server").filter(|s| s.parse::<std::net::SocketAddrV4>().is_ok())?;
+            Some(secpar_client::session::GuestTurn { server, user: text("username")?, pass: text("credential")? })
+        })
+        .collect()
+}
+/// Secpar's relay or a community one, by ping; true when it is a community relay. Blocking.
+fn nearest_relay(secpar: secpar_client::session::GuestTurn, community: Vec<secpar_client::session::GuestTurn>) -> (secpar_client::session::GuestTurn, bool) {
+    use std::net::ToSocketAddrs;
+    let Some(addr) = secpar.server.to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4())) else { return (secpar, false) };
+    let mut all = vec![(addr, false)];
+    all.extend(community.iter().filter_map(|t| t.server.parse().ok().map(|a| (a, true))));
+    match secpar_network::relay_pick::pick(&all, std::time::Duration::from_millis(600)) {
+        Some(i) if i > 0 => (community.into_iter().nth(i - 1).unwrap_or(secpar.clone()), true),
+        _ => (secpar, false),
+    }
+}
 /// A username as the server expects it: trimmed, one leading @ removed, lower case. Only letters,
 /// digits and underscore survive, so the result is safe to place in a URL path.
 /// Someone on another Secpar server is `name@server`; the `@` goes into the path as `%40`.
@@ -2740,6 +2770,19 @@ mod tests {
             assert!(path_id(code).is_err());
         }
     }
+    #[test]
+    fn community_relays_are_plain_addresses_with_credentials() {
+        let v = serde_json::json!({"server": "turn.example.com:3478", "relays": [
+            {"server": "203.0.113.9:3478", "username": "1:secpar", "credential": "c"},
+            {"server": "evil.example.com:3478", "username": "1:secpar", "credential": "c"},
+            {"server": "198.51.100.2:3478", "username": "1:secpar"}
+        ]});
+        let r = community_relays(&v);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].server, "203.0.113.9:3478");
+        assert!(community_relays(&serde_json::json!({})).is_empty());
+    }
+
     #[test]
     fn usernames_are_cleaned_before_they_reach_a_path() {
         assert_eq!(clean_username("  @River_2\n").unwrap(), "river_2");

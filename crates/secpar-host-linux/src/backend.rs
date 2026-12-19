@@ -168,7 +168,19 @@ impl Backend {
         // An account failure must not interrupt existing manually paired devices.
         let account = crate::account::open(&directory, &identity.fingerprint());
         if let Ok(account) = &account { tokio::spawn(account.clone().run()); }
-        let host = Self::new(directory, store, identity, account);
+        let host = Self::new(directory.clone(), store, identity, account);
+        if let Ok(account) = &host.account {
+            let (s, active) = (host.store.clone(), host.active.clone());
+            tokio::spawn(secpar_host_core::community_relay::run(
+                account.clone(),
+                directory,
+                move || {
+                    let c = s.lock().unwrap().config();
+                    secpar_host_core::community_relay::Limits { on: c.relay_for_others, upload_mbps: c.relay_upload_mbps, monthly_gb: c.relay_monthly_gb }
+                },
+                move || active.count() > 0,
+            ));
+        }
         // The first look at the GStreamer plugin registry takes a while. Every `welcome` lists the
         // host's capabilities, so without this the first device to connect waits for it.
         tokio::task::spawn_blocking(|| { let _ = thumb::available(); });
@@ -345,7 +357,7 @@ impl Backend {
                 };
                 let mic = if crate::mic::available() { json!({"ok":true}) } else { json!({"ok":false,"text":crate::mic::missing()}) };
                 let cam = if crate::cam::available() { json!({"ok":true}) } else { json!({"ok":false,"text":crate::cam::missing()}) };
-                Ok(json!({"config":self.store.lock().unwrap().config(),"displays":[],"encoders":encoders,"pad":pad,"mic":mic,"cam":cam}))
+                Ok(json!({"config":self.store.lock().unwrap().config(),"displays":[],"encoders":encoders,"pad":pad,"mic":mic,"cam":cam,"relay":secpar_host_core::community_relay::status()}))
             }
             "set_config" => {
                 let config: Config = serde_json::from_value(args["config"].clone())

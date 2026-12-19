@@ -1,0 +1,15 @@
+[package]
+name = "secpar-relay"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+description = "Secpar's TURN relay for self-hosted servers"
+publish = false
+
+[dependencies]
+secpar-network = { path = "../secpar-network" }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

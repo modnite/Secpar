@@ -86,13 +86,54 @@ pub async fn fetch_turn(url: &str) -> Result<TurnServer, String> {
     parse_turn_reply(&body).ok_or_else(|| "no UDP TURN server in the reply".to_string())
 }
 
-/// [`fetch_turn`] for callers on a plain thread (never on an async worker thread).
+/// [`fetch_turn`] for callers on a plain thread (never on an async worker thread), then the
+/// relay to use: Secpar's, or a community relay that answers about as fast.
 pub fn fetch_turn_blocking(url: &str) -> Result<TurnServer, String> {
-    tokio::runtime::Builder::new_current_thread()
+    let secpar = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?
-        .block_on(fetch_turn(url))
+        .block_on(fetch_turn(url));
+    nearest(secpar, community())
+}
+
+static COMMUNITY: std::sync::Mutex<Vec<TurnServer>> = std::sync::Mutex::new(Vec::new());
+
+/// Community relays near this computer, as its account server last listed them.
+pub fn set_community(relays: Vec<TurnServer>) {
+    *COMMUNITY.lock().unwrap() = relays;
+}
+pub fn community() -> Vec<TurnServer> {
+    COMMUNITY.lock().unwrap().clone()
+}
+
+/// The account server's `{"relays":[{"server":"ip:port","username":..,"credential":..}]}`.
+pub fn parse_community(body: &serde_json::Value) -> Vec<TurnServer> {
+    let Some(list) = body["relays"].as_array() else { return vec![] };
+    list.iter()
+        .take(8)
+        .filter_map(|r| {
+            let addr: SocketAddr = r["server"].as_str()?.parse().ok()?;
+            let text = |k: &str| r[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
+            addr.is_ipv4().then(|| Some(TurnServer { addr, user: text("username")?, pass: text("credential")?, tls: None }))?
+        })
+        .collect()
+}
+
+/// Pings Secpar's relay and the community ones and keeps the one [`secpar_network::relay_pick`] picks.
+pub fn nearest(secpar: Result<TurnServer, String>, community: Vec<TurnServer>) -> Result<TurnServer, String> {
+    if community.is_empty() {
+        return secpar;
+    }
+    let mut all: Vec<(TurnServer, bool)> = community.into_iter().map(|t| (t, true)).collect();
+    if let Ok(s) = &secpar {
+        all.insert(0, (s.clone(), false));
+    }
+    let candidates: Vec<(SocketAddr, bool)> = all.iter().map(|(t, c)| (t.addr, *c)).collect();
+    match secpar_network::relay_pick::pick(&candidates, Duration::from_millis(600)) {
+        Some(i) => Ok(all.swap_remove(i).0),
+        None => secpar,
+    }
 }
 
 #[cfg(test)]
@@ -134,5 +175,26 @@ mod tests {
         assert_eq!(fetch_turn(&url).await.unwrap().addr, "127.0.0.1:3478".parse().unwrap());
         let bad = turn_url(&server.uri(), "other", 1, "sig");
         assert!(fetch_turn(&bad).await.unwrap_err().contains("refused"));
+    }
+
+    #[test]
+    fn community_relays_come_from_the_account_server_answer() {
+        let body = serde_json::json!({"relays": [
+            {"server": "203.0.113.9:3478", "username": "1:secpar", "credential": "x"},
+            {"server": "relay.example.com:3478", "username": "1:secpar", "credential": "x"},
+            {"server": "[2001:db8::1]:3478", "username": "1:secpar", "credential": "x"},
+            {"server": "198.51.100.2:3478", "username": "", "credential": "x"}
+        ]});
+        let r = parse_community(&body);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].addr, "203.0.113.9:3478".parse().unwrap());
+        assert!(parse_community(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn without_community_relays_secpar_s_is_used_unchanged() {
+        let s = TurnServer { addr: "192.0.2.1:3478".parse().unwrap(), user: "u".into(), pass: "p".into(), tls: None };
+        assert_eq!(nearest(Ok(s.clone()), vec![]), Ok(s));
+        assert!(nearest(Err("down".into()), vec![]).is_err());
     }
 }

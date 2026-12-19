@@ -24,18 +24,14 @@ services:
       - ./caddy:/data
     depends_on: [secpar]
 
-  # The video relay for connections that can't go direct. Optional; set TURN_SECRET and TURN_URLS
-  # in .env to use it. Uses host networking for its UDP port range.
-  coturn:
-    image: coturn/coturn:4
+  # The video relay for connections that can't go direct (Secpar's own TURN relay, crates/secpar-relay).
+  # Optional; set TURN_SECRET and TURN_URLS in .env to use it. Host networking for its UDP ports.
+  relay:
+    build: { context: ../.., dockerfile: crates/secpar-relay/Dockerfile }
     restart: unless-stopped
     network_mode: host
     profiles: [relay]
-    command: >
-      -n --log-file=stdout --use-auth-secret --static-auth-secret=${TURN_SECRET:-}
-      --realm=secpar --listening-port=3478 --min-port=49160 --max-port=49260
-      --no-cli --no-tcp-relay --fingerprint
-      --denied-peer-ip=0.0.0.0-0.255.255.255 --denied-peer-ip=10.0.0.0-10.255.255.255
-      --denied-peer-ip=100.64.0.0-100.127.255.255 --denied-peer-ip=127.0.0.0-127.255.255.255
-      --denied-peer-ip=169.254.0.0-169.254.255.255 --denied-peer-ip=172.16.0.0-172.31.255.255
-      --denied-peer-ip=192.168.0.0-192.168.255.255 --denied-peer-ip=::1 --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+    environment:
+      SECPAR_RELAY_SECRET: ${TURN_SECRET:-}
+      # This machine's public IPv4 address; found with STUN when empty.
+      SECPAR_RELAY_IP: ${TURN_IP:-}

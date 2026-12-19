@@ -259,8 +259,36 @@ impl Account {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, (StatusCode, String)> {
-        let request = self
-            .client
+        self.send(&self.client, registration, method, path, body).await
+    }
+    /// A call for this computer's community relay. It goes over IPv4, because the service takes the
+    /// relay's address from where the call comes from and relays are IPv4 only.
+    pub async fn relay_call(&self, method: Method, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value, (StatusCode, String)> {
+        static V4: std::sync::OnceLock<Option<Client>> = std::sync::OnceLock::new();
+        let client = V4
+            .get_or_init(|| {
+                Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(12))
+                    .connect_timeout(Duration::from_secs(5))
+                    .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+                    .build()
+                    .ok()
+            })
+            .clone()
+            .ok_or((StatusCode::SERVICE_UNAVAILABLE, "Could not start host networking".to_string()))?;
+        let registration = self.inner.lock().await.registration.clone().ok_or((StatusCode::UNAUTHORIZED, "Not linked".to_string()))?;
+        self.send(&client, &registration, method, path, body).await
+    }
+    async fn send(
+        &self,
+        client: &Client,
+        registration: &Registration,
+        method: Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, (StatusCode, String)> {
+        let request = client
             .request(method, format!("{}{path}", self.base(registration)))
             .bearer_auth(&registration.credential);
         let request = if let Some(body) = body { request.json(&body) } else { request };
@@ -480,13 +508,27 @@ impl Account {
     pub async fn run(self: Arc<Self>) {
         let mut timer = tokio::time::interval(Duration::from_secs(30));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut beats = 0u32;
         loop {
             tokio::select! {
                 _ = timer.tick() => {}
                 _ = self.changed.notified() => {}
             }
             self.heartbeat().await;
+            // Community relays near this computer, every five minutes.
+            if beats % 10 == 0 {
+                self.refresh_relays().await;
+            }
+            beats = beats.wrapping_add(1);
         }
+    }
+    async fn refresh_relays(&self) {
+        let registration = self.inner.lock().await.registration.clone();
+        let relays = match registration {
+            Some(r) => self.request(&r, Method::GET, "/v1/host/relays").await.map(|v| crate::relay::parse_community(&v)).unwrap_or_default(),
+            None => vec![],
+        };
+        crate::relay::set_community(relays);
     }
 }
 /// The notice a host shows when a device pairs with it: the owner hears about every new device,

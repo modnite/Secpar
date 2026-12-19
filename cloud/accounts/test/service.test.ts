@@ -60,6 +60,7 @@ class Database {
     this.db.exec(readFileSync(new URL("../migrations/0019_friend_cam.sql", import.meta.url), "utf8"));
     this.db.exec(readFileSync(new URL("../migrations/0020_avatars.sql", import.meta.url), "utf8"));
     this.db.exec(readFileSync(new URL("../migrations/0021_federation.sql", import.meta.url), "utf8"));
+    this.db.exec(readFileSync(new URL("../migrations/0022_relays.sql", import.meta.url), "utf8"));
   }
   prepare(sql: string) {
     return new Statement(this.db, sql);

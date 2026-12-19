@@ -54,6 +54,11 @@ pub struct Config {
     /// The owner switched `cap_games` themselves. Until then it is on, also in a store saved when
     /// it was opt-in and off by default.
     pub cap_games_chosen: bool,
+    /// "Relay for others": lend spare upload to the community relay network. Off by default.
+    pub relay_for_others: bool,
+    /// Its upload limit in Mbps and monthly limit in GB (0: none).
+    pub relay_upload_mbps: u32,
+    pub relay_monthly_gb: u32,
 }
 
 impl Default for Config {
@@ -77,6 +82,9 @@ impl Default for Config {
             virtual_size: "1920x1080".into(),
             cap_games: true,
             cap_games_chosen: false,
+            relay_for_others: false,
+            relay_upload_mbps: 10,
+            relay_monthly_gb: 100,
         }
     }
 }

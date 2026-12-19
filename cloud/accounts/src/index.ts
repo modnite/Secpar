@@ -1,5 +1,6 @@
 import { friendComputers, hostRoutes } from "./hosts";
 import * as federation from "./federation";
+import * as relays from "./relays";
 import { deviceKeyRoutes, deviceRoutes } from "./devices";
 import { EFFECTIVE, flags, friendSettings, saveSettings } from "./settings";
 import { passwordRoutes } from "./passwords";
@@ -20,6 +21,8 @@ export interface Env {
   FEDERATION?: string;
   /** Servers (host[:port]) this one refuses to federate with, separated by commas. */
   FEDERATION_BLOCK?: string;
+  /** "off" hides community relays and refuses new ones. */
+  COMMUNITY_RELAYS?: string;
   EMAIL_FROM?: string;
   RELAY?: { credentials(): Promise<string> };
   EVENTS?: DurableObjectNamespace;
@@ -372,6 +375,8 @@ export async function handle(
     if (linkedResponse) return linkedResponse;
     const avatarResponse = await avatarRoutes(request, env, me, hostApi);
     if (avatarResponse) return avatarResponse;
+    const relayResponse = await relays.relayRoutes(request, env, me, hostApi);
+    if (relayResponse) return relayResponse;
     const ownerHostResponse=await hostRoutes(request,env,me,hostApi);
     if(ownerHostResponse)return ownerHostResponse;
     const deviceResponse = await deviceRoutes(request, env, me, { ...hostApi, signing: () => signing(env) });
@@ -747,6 +752,7 @@ export async function cleanup(env: Env) {
     q(env, "DELETE FROM connection_requests WHERE expires<?", now - 86400),
     q(env, "DELETE FROM diagnostics WHERE created<?", now - 30 * 86400),
     ...federation.cleanupStatements(env),
+    ...relays.cleanupStatements(env),
   ]);
   await cleanupLinked(env);
 }

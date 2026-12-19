@@ -12,6 +12,7 @@ pub mod lanes;
 pub mod limits;
 pub mod media;
 pub mod cam;
+pub mod community_relay;
 pub mod mic;
 pub mod pad;
 pub mod pairing_codes;

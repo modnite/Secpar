@@ -142,6 +142,11 @@ pub struct Config {
     /// Your own devices may send their camera here, through a v4l2loopback device. Off until the
     /// owner turns it on. Friends never can (the account service has no camera permission yet).
     pub allow_cam: bool,
+    /// "Relay for others": lend spare upload to the community relay network. Off by default.
+    pub relay_for_others: bool,
+    /// Its upload limit in Mbps and monthly limit in GB (0: none).
+    pub relay_upload_mbps: u32,
+    pub relay_monthly_gb: u32,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -160,6 +165,9 @@ impl Default for Config {
             pointer_in_picture: true,
             allow_mic: false,
             allow_cam: false,
+            relay_for_others: false,
+            relay_upload_mbps: 10,
+            relay_monthly_gb: 100,
         }
     }
 }

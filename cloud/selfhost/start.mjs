@@ -40,6 +40,7 @@ vars("/srv/accounts/.dev.vars", {
   // Without an email provider, sign-up and reset codes go to this container's log.
   MAIL_LOG: process.env.RESEND_API_KEY ? "" : "1",
   FEDERATION: process.env.FEDERATION,
+  COMMUNITY_RELAYS: process.env.COMMUNITY_RELAYS,
   FEDERATION_BLOCK: process.env.FEDERATION_BLOCK,
 });
 vars("/srv/rendezvous/.dev.vars", {
@@ -88,8 +89,17 @@ for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { children.
 // The relay answers its four paths; everything else is the account service.
 const RELAY = new Set(["/v1/host", "/v1/phone", "/v1/guest", "/v1/turn"]);
 const target = (path) => (RELAY.has(path.split("?")[0]) ? 8788 : 8789);
+// Who is asking, as the services expect it from Cloudflare: Caddy's X-Forwarded-For when the
+// request came through Caddy on this machine's network, else the connection's own address.
+const local = (ip) => /^(::ffff:)?(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)|^::1$/.test(ip ?? "");
+function stamp(req) {
+  const peer = req.socket.remoteAddress ?? "";
+  const forwarded = String(req.headers["x-forwarded-for"] ?? "").split(",")[0].trim();
+  req.headers["cf-connecting-ip"] = (local(peer) && forwarded ? forwarded : peer).replace(/^::ffff:/, "");
+}
 const server = http.createServer((req, res) => {
   if ((req.url ?? "").startsWith("/__scheduled")) { res.writeHead(404).end(); return; }
+  stamp(req);
   const up = http.request({ host: "127.0.0.1", port: target(req.url ?? "/"), method: req.method, path: req.url, headers: req.headers }, (r) => {
     res.writeHead(r.statusCode ?? 502, r.headers);
     r.pipe(res);
@@ -99,6 +109,7 @@ const server = http.createServer((req, res) => {
 });
 // WebSockets (apps' live updates, hosts and devices on the relay) pass straight through.
 server.on("upgrade", (req, socket, head) => {
+  stamp(req);
   const up = net.connect(target(req.url ?? "/"), "127.0.0.1", () => {
     up.write(`${req.method} ${req.url} HTTP/1.1\r\n` + Object.entries(req.headers).map(([k, v]) => `${k}: ${v}`).join("\r\n") + "\r\n\r\n");
     up.write(head);

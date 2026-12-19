@@ -13,6 +13,8 @@ pub mod wlan;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod relay_auth;
+pub mod relay_pick;
+pub mod relay_server;
 fn random<const N: usize>() -> [u8; N] {
     use ring::rand::SecureRandom;
     let mut out = [0; N];

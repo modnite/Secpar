@@ -16,6 +16,7 @@ import java.util.concurrent.TimeUnit
 /** Only the account server in use ([AccountServer]) receives the account session. No redirects or custom trust manager. */
 private const val MAX_BODY = 256 * 1024
 private val HEX64 = Regex("[a-f0-9]{64}")
+private val IPV4_PORT = Regex("((?:\\d{1,3}\\.){3}\\d{1,3}):(\\d{1,5})")
 private val DIRECTORY_QUERY = Regex("q=[a-z0-9_]{1,30}")
 private val UUID = Regex("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
 private const val UUID_PATTERN = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"
@@ -561,7 +562,12 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
                 val port = server.substringAfterLast(':', "").toIntOrNull()?.takeIf { it in 1..65535 }
                 if (port != null) {
                     if (attempt > 1) note("guest relay credentials on try $attempt")
-                    return com.pcremote.remote.TurnServer(host, port, t.text("username"), t.text("credential"), host, 443)
+                    val secpar = com.pcremote.remote.TurnServer(host, port, t.text("username"), t.text("credential"), host, 443)
+                    val community = communityRelays(t)
+                    if (community.isEmpty()) return secpar
+                    val chosen = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.pcremote.remote.RelayPick.pick(secpar, community) }
+                    note(if (chosen === secpar) "Secpar's relay, ${community.size} community relays slower" else "a community relay of ${community.size}")
+                    return chosen
                 }
                 note("guest relay try $attempt: answer not understood")
             } catch (e: CancellationException) {
@@ -574,6 +580,18 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
         note("no relay credentials, joining without the relay")
         return null
     }
+
+    /** Community relays listed beside Secpar's: a plain `a.b.c.d:port` and credentials, at most eight. */
+    internal fun communityRelays(t: JsonObject): List<com.pcremote.remote.TurnServer> =
+        (t["relays"] as? kotlinx.serialization.json.JsonArray).orEmpty().take(8).mapNotNull { e ->
+            val r = e as? JsonObject ?: return@mapNotNull null
+            fun text(k: String) = (r[k] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotEmpty() && it.length <= 512 }
+            val server = text("server") ?: return@mapNotNull null
+            val m = IPV4_PORT.matchEntire(server) ?: return@mapNotNull null
+            val port = m.groupValues[2].toInt().takeIf { it in 1..65535 } ?: return@mapNotNull null
+            if (m.groupValues[1].split('.').any { it.toInt() > 255 }) return@mapNotNull null
+            com.pcremote.remote.TurnServer(m.groupValues[1], port, text("username") ?: return@mapNotNull null, text("credential") ?: return@mapNotNull null)
+        }
 
     /** A line in the app log, which Send logs includes. Unit tests have no Android log. */
     private fun note(line: String) { runCatching { android.util.Log.w("SecparAccount", line) } }

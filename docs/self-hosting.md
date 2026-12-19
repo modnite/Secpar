@@ -18,7 +18,7 @@ From the repository's `cloud/selfhost` folder:
 ```sh
 cp .env.example .env      # then fill it in
 docker compose up -d      # account service, relay and HTTPS
-docker compose --profile relay up -d   # also the video relay (coturn)
+docker compose --profile relay up -d   # also the video relay
 ```
 
 `.env`:
@@ -50,7 +50,7 @@ your server reports to your server and is reached through its relay.
   relay; every other path is the account service.
 - Video goes direct between devices first. The video relay is only used when that fails, and it
   only ever sees encrypted packets (AES-256-GCM, a fresh key per stream that the relay never gets).
-- The coturn settings refuse to relay into private addresses, so the relay can't be used to reach
+- The video relay (crates/secpar-relay) refuses to relay into private addresses, so it can't be used to reach
   machines on your network.
 
 ## Friends on other servers

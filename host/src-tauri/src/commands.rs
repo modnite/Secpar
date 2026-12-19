@@ -126,6 +126,8 @@ pub struct ConfigView {
     encoders: Vec<crate::engine::encode::Choice>,
     /// This installation carries the virtual display driver.
     vdd: bool,
+    /// "Relay for others" as it runs now (secpar_host_core::community_relay::status).
+    relay: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -142,7 +144,7 @@ fn get_config(app: &App) -> ConfigView {
     let encoders=crate::engine::encode::choices(&config.display);
     let (mic_ok, mic_text) = crate::mic::status();
     let (cam_ok, cam_text) = crate::cam::status();
-    ConfigView { config, encoders, displays: crate::engine::capture::displays(), pad: PadView { ok, text }, mic: PadView { ok: mic_ok, text: mic_text }, cam: PadView { ok: cam_ok, text: cam_text }, vdd: crate::win::vdd::available() }
+    ConfigView { config, encoders, displays: crate::engine::capture::displays(), pad: PadView { ok, text }, mic: PadView { ok: mic_ok, text: mic_text }, cam: PadView { ok: cam_ok, text: cam_text }, vdd: crate::win::vdd::available(), relay: secpar_host_core::community_relay::status() }
 }
 
 async fn set_config(app: &App, config: Config) -> Result<(), String> {

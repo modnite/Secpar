@@ -107,7 +107,19 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // The virtual display exists only while a device streams: remove one left behind.
     tokio::task::spawn_blocking(crate::win::vdd::clear);
 
-    if let Ok(account) = &account { tokio::spawn(account.clone().run()); }
+    if let Ok(account) = &account {
+        tokio::spawn(account.clone().run());
+        let (s, a) = (store.clone(), agent.clone());
+        tokio::spawn(secpar_host_core::community_relay::run(
+            account.clone(),
+            dir.clone(),
+            move || {
+                let c = s.lock().unwrap().config().clone();
+                secpar_host_core::community_relay::Limits { on: c.relay_for_others, upload_mbps: c.relay_upload_mbps, monthly_gb: c.relay_monthly_gb }
+            },
+            move || !a.connected().is_empty(),
+        ));
+    }
     let app = Arc::new(App { store, agent, fp: identity.fingerprint_hex.clone(), identity, account, outgoing, net, friends });
     let weak = Arc::downgrade(&app);
     if let Ok(account) = &app.account {

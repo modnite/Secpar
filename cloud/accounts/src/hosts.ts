@@ -1,9 +1,10 @@
 import { removeComputer, removedFor, removeFromHost } from "./linked";
 import { importX509, exportJWK, calculateJwkThumbprint, jwtVerify, type JWTPayload } from "jose";
 import { ownerRoutes } from "./ownership";
+import { hostRelayRoutes, nearby } from "./relays";
 import { EFFECTIVE, flags, friendSettings, saveSettings } from "./settings";
 
-interface Environment { DB: D1Database; PUBLIC_ORIGIN: string; GRANT_PRIVATE_JWK: string }
+interface Environment { DB: D1Database; PUBLIC_ORIGIN: string; GRANT_PRIVATE_JWK: string; COMMUNITY_RELAYS?: string }
 interface Owner { id: string }
 interface Helpers {
   body(request: Request): Promise<Record<string, unknown>>;
@@ -33,11 +34,15 @@ export async function hostRoutes(request: Request, env: Environment, me: Owner|n
     if(!token) api.fail(401,"host_auth_required");
     const machine=await q(env,"SELECT k.computer,c.owner,k.certificate_fp,c.name,c.platform,k.credential_hash FROM host_keys k JOIN computers c ON c.id=k.computer WHERE k.credential_hash=?",await api.hash(token)).first<Machine>();
     if(!machine) api.fail(401,"host_credential_revoked");
-    if(method!=="GET"&&path!=="/v1/host/heartbeat") api.changed?.(machine.owner);
+    if(method!=="GET"&&path!=="/v1/host/heartbeat"&&!path.startsWith("/v1/host/relay")) api.changed?.(machine.owner);
     const ownerResponse = await ownerRoutes(request, env, null, machine, api);
     if(ownerResponse) return ownerResponse;
     const {credential_hash: _credentialHash, ...publicMachine} = machine;
     if(path==="/v1/host/status" && method==="GET") return json(publicMachine);
+    const relayResponse = await hostRelayRoutes(request, env, machine, api);
+    if(relayResponse) return relayResponse;
+    // Community relays near this computer, for when nobody can reach it directly.
+    if(path==="/v1/host/relays" && method==="GET") return json({relays: await nearby(env, request)});
     if(path==="/v1/host/heartbeat" && method==="POST") {
       await api.limit(request,env,"host_heartbeat",120);
       // Old hosts send nothing, which means not sharing. A host sharing with friends says so
