@@ -37,11 +37,7 @@ pub struct Incoming {
     pub guest_handle: String,
     #[serde(default)]
     pub computer_name: Option<String>,
-    pub requested: String,
     pub state: String,
-    /// A friend's app watching the computer's card thumbnail (1), not using the computer.
-    #[serde(default)]
-    pub preview: u8,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Answer { AllowConnection, DenyConnection, AcceptFriend, DeclineFriend }
@@ -2013,7 +2009,7 @@ async fn next_wake(rx: &mut mpsc::Receiver<Command>, tick: Duration, sync_fut: &
     })
 }
 #[derive(Default)]
-struct Seen { friends: std::collections::HashSet<String>, requests: std::collections::HashSet<String>, primed: bool, connected: std::collections::HashSet<String>, connected_primed: bool,
+struct Seen { friends: std::collections::HashSet<String>, requests: std::collections::HashSet<String>, primed: bool,
     /// Requests with a notification on screen, so it goes once the request is answered anywhere.
     shown: std::collections::HashSet<String> }
 /// Ids of the requests still waiting for this account's answer.
@@ -2050,19 +2046,6 @@ fn new_alerts(me: &str, friends: &[Friend], requests: &[Incoming], seen: &mut Se
             });
         }
     }
-    out
-}
-/// One notice per friend who started using one of this account's computers, whether they were let
-/// in at any time or approved. Sessions already running when the app started are not announced.
-fn new_connections(me: &str, requests: &[Incoming], seen: &mut Seen) -> Vec<String> {
-    let mut out = vec![];
-    for r in requests.iter().filter(|r| r.owner == me && r.state == "claimed") {
-        // Thumbnail sessions come again after every reconnect and use nothing.
-        if seen.connected.insert(r.id.clone()) && seen.connected_primed && r.preview == 0 {
-            out.push(format!("@{} is using {}.", r.guest_handle, r.computer_name.as_deref().unwrap_or("your computer")));
-        }
-    }
-    seen.connected_primed = true;
     out
 }
 /// Runs when a toast button starts this program with a signed link. It answers and exits.
@@ -2495,7 +2478,6 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                             // Answered here, in a notification or on another device: its notification goes too.
                             let waiting=waiting_ids(&me,&friends,&requests);
                             seen.shown.retain(|id| { let keep=waiting.contains(id); if !keep { crate::alerts::clear(id); } keep });
-                            for note in new_connections(&me,&requests,&mut seen) { crate::alerts::info("Friend connected",&note); }
                             let _=events.send(Event::Live{friends,requests}).await;
                         }
                         Err((StatusCode::UNAUTHORIZED,note))=>{api.token=None;signed_owner=None;pending_pair=None;let _=vault::forget(CREDENTIAL);let _=events.send(Event::SignedOut(note)).await;}
@@ -2630,22 +2612,8 @@ mod tests {
     fn friend(id: &str, state: &str, requester: &str) -> Friend {
         Friend { id: id.into(), handle: id.into(), state: state.into(), requester: requester.into(), input: "view".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None, mic: None, cam: None }
     }
-    #[test]
-    fn a_friend_who_connects_is_announced_once_and_not_on_start() {
-        let mut seen = Seen::default();
-        assert!(new_connections("me", &[incoming("old", "me", "claimed")], &mut seen).is_empty(), "already running at start");
-        let mut using = incoming("new", "me", "claimed");
-        using.requested = "[\"view\",\"keyboard\",\"mouse\"]".into();
-        let got = new_connections("me", &[incoming("old", "me", "claimed"), using.clone(), incoming("pending", "me", "pending"), incoming("theirs", "other", "claimed")], &mut seen);
-        assert_eq!(got, vec!["@bob is using Studio.".to_string()]);
-        assert!(new_connections("me", &[using], &mut seen).is_empty(), "only once");
-        let mut thumbnail = incoming("thumbnail", "me", "claimed");
-        thumbnail.preview = 1;
-        assert!(new_connections("me", &[thumbnail], &mut seen).is_empty(), "a card thumbnail");
-        assert_eq!(new_connections("me", &[incoming("viewer", "me", "claimed")], &mut seen).len(), 1, "a view-only friend is announced");
-    }
     fn incoming(id: &str, owner: &str, state: &str) -> Incoming {
-        Incoming { id: id.into(), owner: owner.into(), guest_handle: "bob".into(), computer_name: Some("Studio".into()), requested: "[\"view\"]".into(), state: state.into(), preview: 0 }
+        Incoming { id: id.into(), owner: owner.into(), guest_handle: "bob".into(), computer_name: Some("Studio".into()), state: state.into() }
     }
     #[test]
     fn alerts_fire_once_and_skip_requests_that_were_waiting_at_start() {

@@ -127,8 +127,16 @@ impl GuestState {
     pub fn has(&self, guest: &str) -> bool {
         self.sessions.lock().unwrap().iter().any(|(g, _)| g == guest)
     }
+    /// Friends using this computer, once each. A card thumbnail is not using it, so it doesn't count
+    /// (it lit the tray's dot and would announce a join every time a friend's app drew the card).
     pub fn ids(&self) -> Vec<String> {
-        self.sessions.lock().unwrap().iter().map(|(g, _)| g.clone()).collect()
+        let mut ids: Vec<String> = Vec::new();
+        for (g, gate) in self.sessions.lock().unwrap().iter() {
+            if !gate.is_preview() && !ids.contains(g) {
+                ids.push(g.clone());
+            }
+        }
+        ids
     }
     pub fn close_all(&self, reason: &'static str) {
         for (_, gate) in self.sessions.lock().unwrap().iter() {
@@ -431,6 +439,15 @@ mod tests {
         ] {
             assert!(matches!(verdict(&m, &g), Verdict::Deny), "{}", m.t());
         }
+    }
+
+    #[test]
+    fn card_previews_are_not_listed_as_friends_using_the_computer() {
+        let state = GuestState::default();
+        let (preview, stream, other) = (gate(&["view"], "view"), gate(&["view"], "view"), gate(&["view", "audio"], "view"));
+        stream.mark_streaming();
+        state.sessions.lock().unwrap().extend([("a".to_string(), preview), ("b".to_string(), stream.clone()), ("b".to_string(), stream), ("c".to_string(), other)]);
+        assert_eq!(state.ids(), vec!["b".to_string(), "c".to_string()]);
     }
 
     #[test]

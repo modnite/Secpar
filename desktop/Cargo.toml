@@ -65,6 +65,8 @@ opt-level = 3
 
 [patch.crates-io]
 egui-winit = { path = "vendor/egui-winit" }
+# Tooltip updates on an icon with a fixed id (vendor/tray-icon/SECPAR.md).
+tray-icon = { path = "vendor/tray-icon" }
 
 [build-dependencies]
 tauri-winres = "0.3.6"

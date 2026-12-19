@@ -138,7 +138,7 @@ pub fn show(alert: Alert, _answers: tokio::sync::mpsc::Sender<crate::account::Co
 /// Arguments for `notify-send`. Actions need libnotify 0.8 or later.
 #[cfg(any(target_os = "linux", test))]
 pub fn notify_send_args(alert: &Alert, actions: bool) -> Vec<String> {
-    let mut args: Vec<String> = ["-a", "Secpar", "-t", "300000"].map(String::from).into();
+    let mut args: Vec<String> = ["-a", "Secpar", "-i", "com.secpar.desktop", "-h", "string:desktop-entry:com.secpar.desktop", "-t", "300000"].map(String::from).into();
     if actions {
         for a in [alert.yes, alert.no] {
             args.push("-A".into());
@@ -246,25 +246,58 @@ pub fn take_answered() -> bool { false }
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn show(_alert: Alert, _answers: tokio::sync::mpsc::Sender<crate::account::Command>) {}
 
-/// A plain notice with no buttons. Windows hosts toast from the tray, so only Linux needs this.
-#[cfg(target_os = "linux")]
-pub fn info(title: &str, body: &str) {
-    let (title, body) = (title.to_owned(), body.to_owned());
+/// A popup about someone joining or leaving this computer, paired with the window's banner:
+/// [clear] with the same key takes it away when the banner is dismissed.
+#[cfg(windows)]
+pub fn viewer_notice(notice: &crate::tray_status::Notice) {
+    let picture = crate::tray_status::picture_file();
+    let (xml, tag) = (picture_xml(notice.title, &notice.body, picture.as_deref()), toast_tag(&notice.key));
     std::thread::spawn(move || {
-        let _ = std::process::Command::new("notify-send")
-            .args(["-a", "Secpar", "--", &title, &body])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        crate::win_native::register_app_id();
+        let _ = crate::win_native::show_toast(&xml, Some(&tag));
     });
+}
+#[cfg(target_os = "linux")]
+pub fn viewer_notice(notice: &crate::tray_status::Notice) {
+    use std::process::{Command, Stdio};
+    let notice = notice.clone();
+    std::thread::spawn(move || {
+        // --print-id (libnotify 0.7.10) lets the banner take the popup away again.
+        let ids = Command::new("notify-send").arg("--help").output()
+            .is_ok_and(|h| String::from_utf8_lossy(&h.stdout).contains("print-id"));
+        let mut command = Command::new("notify-send");
+        if ids { command.arg("-p"); }
+        // KDE shows this as the popup's picture; GNOME as its icon.
+        if let Some(picture) = crate::tray_status::picture_file() {
+            command.arg("-h").arg(format!("string:image-path:{}", picture.display()));
+        }
+        let Ok(out) = command.args(notice_send_args(notice.title, &notice.body))
+            .stdin(Stdio::null()).stderr(Stdio::null()).output() else { return };
+        if let Ok(number) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
+            open_notifications().lock().unwrap().insert(notice.key, number);
+        }
+    });
+}
+/// `notify-send` arguments for a plain notice, under Secpar's name and icon.
+#[cfg(any(not(windows), test))]
+fn notice_send_args(title: &str, body: &str) -> Vec<String> {
+    ["-a", "Secpar", "-i", "com.secpar.desktop", "-h", "string:desktop-entry:com.secpar.desktop", "--", title, body]
+        .map(String::from).into()
+}
+
+/// A notice with the Secpar picture across its top.
+#[cfg(any(windows, test))]
+fn picture_xml(title: &str, body: &str, picture: Option<&std::path::Path>) -> String {
+    let Some(picture) = picture else { return notice_xml(title, body) };
+    let uri = format!("file:///{}", picture.to_string_lossy().replace('\\', "/").trim_start_matches('/').replace(' ', "%20"));
+    format!("<toast><visual><binding template=\"ToastGeneric\"><image placement=\"hero\" src=\"{}\"/><text>{}</text><text>{}</text></binding></visual></toast>",
+        xml_escape(&uri), xml_escape(title), xml_escape(body))
 }
 
 #[cfg(any(windows,test))]
 fn notice_xml(title:&str,body:&str)->String {
     format!("<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",xml_escape(title),xml_escape(body))
 }
-#[cfg(not(target_os="linux"))]
-pub fn info(_title:&str,_body:&str) {}
 /// A notice that is on screen before this returns, for a process that exits straight after.
 #[cfg(windows)]
 pub fn notice_now(title:&str,body:&str) {
@@ -274,7 +307,7 @@ pub fn notice_now(title:&str,body:&str) {
 #[cfg(not(windows))]
 pub fn notice_now(title:&str,body:&str) {
     // notify-send runs in the background on Linux, so this one is waited for.
-    let _=std::process::Command::new("notify-send").args(["-a","Secpar","--",title,body]).status();
+    let _=std::process::Command::new("notify-send").args(notice_send_args(title,body)).status();
 }
 
 #[cfg(test)]
@@ -298,6 +331,13 @@ mod tests {
         let xml=notice_xml("Secpar <update>","1 & 2");
         assert!(xml.contains("Secpar &lt;update&gt;"));
         assert!(xml.contains("1 &amp; 2"));assert!(!xml.contains("<actions"));
+    }
+    #[test]
+    fn a_connect_notice_carries_the_secpar_picture() {
+        let xml = picture_xml("Connected", "@bob <x> (friend)", Some(std::path::Path::new(r"C:\Users\a b\AppData\Local\Secpar\notification-picture.png")));
+        assert!(xml.contains(r#"<image placement="hero" src="file:///C:/Users/a%20b/AppData/Local/Secpar/notification-picture.png"/>"#), "{xml}");
+        assert!(xml.contains("@bob &lt;x&gt; (friend)"));
+        assert_eq!(picture_xml("Connected", "b", None), notice_xml("Connected", "b"));
     }
     #[test]
     fn a_signed_link_round_trips() {
