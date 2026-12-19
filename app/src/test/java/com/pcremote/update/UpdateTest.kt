@@ -32,6 +32,6 @@ class UpdateTest {
         assertEquals("Up to date · 2 h ago", UpdateState(checkedAt = 0).line(now = 2 * 3_600_000L))
         assertEquals(CHECK_FAILED, UpdateState(message = CHECK_FAILED, failed = true, checkedAt = 0).line())
         assertEquals(CHECKING, UpdateState(message = CHECKING, busy = true).line())
-        assertEquals("4.2.17 ready", UpdateState(Release("4.2.17", "u")).line())
+        assertEquals("Update ready", UpdateState(Release("4.2.17", "u")).line())
     }
 }

@@ -42,7 +42,7 @@ data class UpdateState(val release: Release? = null, val message: String = "", v
     /** One line for where updates stand, said the same way in Settings and on the updates screen. */
     fun line(now: Long = System.currentTimeMillis()): String = when {
         busy || failed -> message
-        release != null -> "${release.version.replace('-', ' ')} ready"
+        release != null -> "Update ready"
         checkedAt != null -> "Up to date · " + ago(now - checkedAt)
         else -> "Not checked yet"
     }

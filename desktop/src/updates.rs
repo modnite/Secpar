@@ -579,7 +579,7 @@ impl Panel {
         use crate::design;
         if self.busy { return (self.message.clone(), design::MUTED, true); }
         if self.failed { return (self.message.clone(), design::WARN, false); }
-        if let Some(r) = &self.release { return (format!("{} ready", shown(&r.tag)), design::ACCENT, false); }
+        if self.release.is_some() { return ("Update ready".into(), design::ACCENT, false); }
         match self.checked {
             Some(at) => (format!("Up to date · {}", ago(at.elapsed())), design::MUTED, false),
             None => ("Not checked yet".into(), design::MUTED, false),
