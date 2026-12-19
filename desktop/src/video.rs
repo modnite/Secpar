@@ -285,6 +285,8 @@ impl Worker {
         if let Some(pacer) = &pacer {
             secpar_client::connlog::note("video", "pacing", if pacer.paced_by_display() {"one picture per display refresh (display link)"} else {"one picture per refresh (timed)"}, 0);
         }
+        // Paced pictures may wait a refresh, so a pair arriving meanwhile must not push one out.
+        let keep: usize = if pacer.is_some() { 3 } else { 2 };
         let pacer = pacer.map(Mutex::new);
         let shared = state.clone();
         let thread = std::thread::spawn(move || {
@@ -415,7 +417,7 @@ impl Worker {
                 };
                 let mut state = lock.lock().unwrap();
                 if generation == state.generation && !state.stopped {
-                    if let Some(image) = image.filter(|_| !conceal) { #[cfg(windows)] let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>2 {state.images.pop_front();} state.decoded += 1;
+                    if let Some(image) = image.filter(|_| !conceal) { #[cfg(windows)] let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
                         #[cfg(not(windows))] let on_gpu=false;
                         state.backend=Some(if slow_fallback {"H.264 · software (hardware too slow)"} else if on_gpu {"H.264 · Hardware (D3D11, drawn from the GPU)"} else {decoder.label(codec)}); }
                 }
