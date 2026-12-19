@@ -55,7 +55,7 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
 - Chromecast 4:4:4 (HEVC 1920×2160, GPU reads the decoder output directly, one pass): the
   GPU needed 12–21 ms of the 16.7 ms frame; half-precision colour maths brought it to
   12–15 ms. The too-slow fallback and the stats now count frames actually drawn.
-- Laptop 4:4:4: drops with ping spikes after a few minutes. The X250 is on Wi-Fi with
+- Laptop 4:4:4: drops with ping spikes after a few minutes. The Linux laptop is on Wi-Fi with
   power saving on; unconfirmed whether that is the cause.
 - Chromecast audio trailed its picture: AudioTrack there goes through the mixer's 2048-frame
   blocks (about 130 ms). Stream audio now plays through AAudio (app/src/main/cpp), which reaches
@@ -95,7 +95,7 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   Linux hosts drop the extra downs because the compositor repeats). Windows builds carry FFmpeg
   (`-Features 'ffmpeg,gpu-isolation'`, `SECPAR_FFMPEG_DIR`), so hosts offer Quick Sync and AMF and
   no longer Media Foundation. Unconfirmed by the owner.
-- Open from the owner's T480 (Windows 11 client) report, 2026-11-26: no keyboard reaches the host
+- Open from the owner's Windows laptop (Windows 11 client) report, 2026-11-26: no keyboard reaches the host
   and Win opens the local Start menu; choppy picture and sound with macroblock pulses to the main PC
   (NVENC host, so client or network side); about one second of delay to a friend's PC. The friend's second PC is
   unreachable on the LAN since r7; its ufw allows only KDE Connect and 22 (needs 48999/tcp).
@@ -104,64 +104,64 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   forwards keys the hook let through; hook trips log a `keys` line. Linux hosts follow the client's
   REPORTs with the Windows host's controller (now `secpar-host-core::bitrate`). The owner clarified:
   the one-second delay was to the friend's Windows desktop, its ufw is off, and the friend's second PC has not
-  connected at all since r7 (control connects, no stream packets, no `turn:` lines). Next: the T480's
+  connected at all since r7 (control connects, no stream packets, no `turn:` lines). Next: the Windows laptop's
   stream stats (decoder, decoded/drawn fps, ping, loss, bitrate) to the main PC.
-- r9 on the T480 (owner, 2026-11-27): letters type, Shift and combinations did not, and Fn functions
+- r9 on the Windows laptop (owner, 2026-11-27): letters type, Shift and combinations did not, and Fn functions
   went to the host. So the hook was tripping, not meeting injected keys. 4.2.0-r10: the hook's focus
   check accepts any window of this process; the window path sends modifiers and copy/paste too;
   injected keys stay local again. The service read `-rN` versions as unparsable and refused every
   revision, so the app opened the interactive installer; fixed (hosts on r9 or older still get it
-  once). Hardware decode falls back only after two slow seconds (T480 4:4:4 1080p60 fell to software
+  once). Hardware decode falls back only after two slow seconds (Windows laptop 4:4:4 1080p60 fell to software
   at 6-14 fps). Android's input is the standard for all clients (owner).
 - 4.2.0-r11: the Windows client draws D3D11-decoded frames from the GPU (video/dxgl.rs splits NV12
   into R8/RG8 textures; gpu.rs samples them through WGL_NV_DX_interop2; copy-back stays as fallback).
-  Seen working on the main PC (NVIDIA) streaming the T480 at 1080p 4:4:4: stats read "drawn from the
-  GPU". Not yet tried on the T480's Intel graphics. Found: the main PC streaming the T480 at work drops
+  Seen working on the main PC (NVIDIA) streaming the Windows laptop at 1080p 4:4:4: stats read "drawn from the
+  GPU". Not yet tried on the Windows laptop's Intel graphics. Found: the main PC streaming the Windows laptop at work drops
   after about 2 s of direct video; the client allocates a relay and sends stream.cand, but the
-  T480's host never answers with its relayed address, so the stream ends after 15 s. r11's Windows
-  host logs each relay step; read the T480's host log next. The Windows host has no TURN-over-TLS
+  Windows laptop's host never answers with its relayed address, so the stream ends after 15 s. r11's Windows
+  host logs each relay step; read the Windows laptop's host log next. The Windows host has no TURN-over-TLS
   fallback (the client and Linux host only try UDP to the relay too on the host side).
 - 4.2.0-r12/r13: Settings has one General tab (Account, About, Logs). Save logs copies connect.log and
   the hosting log (Windows: service command `host_log`, newest 360 KB; Linux: Secpar lines from the
   user journal) into "Secpar logs <time> UTC" in Downloads. Owner used it on the main PC. Next: the same
-  from the T480 after a stream from the main PC dies.
-- T480 host log (owner, 2026-11-27): every relay attempt "turn: allocation failed" from 141.101.90.1:3478;
+  from the Windows laptop after a stream from the main PC dies.
+- Windows laptop host log (owner, 2026-11-27): every relay attempt "turn: allocation failed" from 141.101.90.1:3478;
   the office blocks UDP to the relay. 4.2.0-r14: Windows and Linux hosts fall back to the same relay
   over TLS (turns: entry, port 443); the TLS link moved to secpar-network (feature "tls"), frames reach
   the stream socket through loopback. Checked against Cloudflare over TLS; not yet tried at the office.
-- r14 on the T480 at the office: "trying TLS" then "turn: allocation failed" within a second, no
+- r14 on the Windows laptop at the office: "trying TLS" then "turn: allocation failed" within a second, no
   request error, so no answer reached the request through the loopback hand-off (works on the main PC).
   4.2.0-r15: the relay's answers go straight to the waiting request (client's way); only relayed
   stream packets use loopback. Logs "TLS connected to", and "N frames came back over TLS" on failure.
-- r15 on the T480: "TLS connected", then 0 frames. A PowerShell probe on the T480 at the office got
+- r15 on the Windows laptop: "TLS connected", then 0 frames. A PowerShell probe on the Windows laptop at the office got
   answers from the relay over UDP 3478, TCP 3478 and TLS 443/5349: the office blocks nothing. Real
   cause: the device's first PROBE arrived directly, then its direct path died; the host ends a stream
   after 5 s of silence once the peer is known, and the device's relay candidate arrives about 3 s in,
   so the host's relay setup ran into the shutdown (and the stopped stream dropped the TLS link).
   4.2.0-r16: `Link::searching()` (a candidate inside the punch window, or a relay setup running) keeps
   the Windows and Linux receive loops open. Not yet tried at the office.
-- r16 on the T480, even on the home LAN: same pattern, and the main PC's own host allocates its relay
+- r16 on the Windows laptop, even on the home LAN: same pattern, and the main PC's own host allocates its relay
   every time. Since r8, Intel hosts encode with FFmpeg Quick Sync (never confirmed working). QSV
   keeps each input surface until the next frame is sent, but the frame pool had one surface, so the
   next frame's buffer failed, and `encode(..) else { break }` ended the stream silently (which also
   stopped the receive loop: no relay answers, 0 TLS frames). 4.2.0-r17: QSV pool of 4; encode
   errors are logged and the encoder reopened (stream ends after 4 in a row, logged); the chosen
-  encoder is logged at each open. Not yet tried on the T480.
-- r17 on the T480: "FFmpeg: Unknown error occurred (-1313558101)" at connect: QSV refuses a pool of 4.
+  encoder is logged at each open. Not yet tried on the Windows laptop.
+- r17 on the Windows laptop: "FFmpeg: Unknown error occurred (-1313558101)" at connect: QSV refuses a pool of 4.
   4.2.0-r18: pool of 1 again, and the one hardware frame is taken once and sent for every picture
   (Sunshine's way), so QSV's held reference no longer blocks the next frame. Loopback test passed on
   the main PC with ffmpeg-nvenc (same bridge code). Owner rejects Media Foundation as an encoder, even as
-  a fallback. Owner confirmed r18 streams from the T480 (the main PC client, LAN).
-- r18 T480 stream: occasional black flicker; host log shows no encode failures, but the client
+  a fallback. Owner confirmed r18 streams from the Windows laptop (the main PC client, LAN).
+- r18 Windows laptop stream: occasional black flicker; host log shows no encode failures, but the client
   reports 12-29% loss on the LAN (rtt 2-16 ms). Cause of the flicker not found yet.
 - 4.2.0-r19: stream menu on desktop and Android: Mute audio at the top (desktop: under the window
   toggle), Share clipboard only in Settings, Stream stats opens a page with Show stats bar and the
   audio details (the old Audio page). Desktop: closing the window during a stream disconnects it.
-- T480 is on Wi-Fi; the main PC and Android both receive about 30 fps from it, with 12-29% loss. The main PC
+- Windows laptop is on Wi-Fi; the main PC and Android both receive about 30 fps from it, with 12-29% loss. The main PC
   shows a black flicker, Android does not (so the the main PC client's GPU draw path is the suspect).
 - 4.2.0-r20: Windows host and client hold Wi-Fi media streaming mode during a stream (no background
   scans; `secpar_network::wlan`), Android holds a low-latency Wi-Fi lock on the stream screen. Linux
-  needs root to change Wi-Fi power save, so nothing there. Not yet measured on the T480.
+  needs root to change Wi-Fi power save, so nothing there. Not yet measured on the Windows laptop.
 - Next, owner asked (2026-11-27), from the Pulsar comparison: (1) NACK retransmission and recovery
   from an earlier frame instead of a full keyframe; (2) delay-based bitrate cuts before loss;
   (3) pick the faster of direct and relay, NAT-PMP port mapping; (4) Direct3D drawing on Windows.
@@ -179,31 +179,31 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   prs/QueueDelay.kt) and send it in REPORT bytes 12-13. `Bitrate::on_report_queue`: two reports
   at or above 25 ms count as congestion (cut x0.85, as for queueing RTT) and a report above the line
   holds off raises. Hosts log it in the bitrate line. Stream menu labels elide and its scroll bar
-  sits beside the rows (the Displays page overflowed in a 375x400 window on the X250 host).
+  sits beside the rows (the Displays page overflowed in a 375x400 window on the Linux laptop host).
 - 4.2.0-r23 (item 3, first half): NAT-PMP (`secpar_network::natpmp`, RFC 6886) when no UPnP
   router answers: Windows host maps its agent and stream ports through it (renewed hourly, 2 h
   lifetime), per-stream hosts (Linux, `reach::gather`) map the stream port (4 h, removed at the
   end). Gateway from GetBestRoute / /proc/net/route. The main PC's router (192.168.100.1) does not speak
   NAT-PMP, so only the fake-router test covers the mapping. Still to do: time direct vs relay and
   keep the faster path (item 3b), Direct3D drawing (item 4), the main PC black flicker.
-- T480 log, r23, Android client (Hevc 4:4:4 packed, encoder 1280x1440 QSV): resent 37 packets in
-  10 s, media streaming mode on, no bitrate cuts; still 20-40 fps received and drawn, so the T480
+- Windows laptop log, r23, Android client (Hevc 4:4:4 packed, encoder 1280x1440 QSV): resent 37 packets in
+  10 s, media streaming mode on, no bitrate cuts; still 20-40 fps received and drawn, so the Windows laptop
   produces too few frames. 4.2.0-r24 logs every 10 s per stream: captured/sent/repeats per second
-  and convert/encode avg and max ms (`Pace` in host session.rs). Next: read that line from the T480.
+  and convert/encode avg and max ms (`Pace` in host session.rs). Next: read that line from the Windows laptop.
 - 4.2.0-r24 (item 3b): `PATH_TEST` PROBE flag (header.rs) and `pathprobe` cap on both hosts (guest
   filter passes it with view): hosts answer a test probe to its sender without moving the stream.
   The desktop client, against such hosts, starts its relay 8 s into a direct stream without
   announcing it, sends a test probe on the other path every second, and switches when five
   samples each show the other path 30 % and 20 ms faster (`PathTimes`); after a switch it ignores
   the old path for 2 s and tests again after 10 s. Android has no path tests yet. Not tried live.
-- r24 Pace lines: T480 (UHD 620, QSV Hevc 4:4:4 packed 1280x1440): encode 30 ms avg, so ~30 fps;
+- r24 Pace lines: Windows laptop (UHD 620, QSV Hevc 4:4:4 packed 1280x1440): encode 30 ms avg, so ~30 fps;
   at notch 1 (960x1080) 18 ms and ~48 fps. Convert <0.5 ms. The main PC (NVENC): encode ~6 ms, but
   DXGI delivers only 0-35 new frames/s (repeats fill to 60) with 25-37 ms convert/encode spikes:
   the main PC itself is loaded (OpenCode desktop since 2026-11-14, ~30 processes, ~56% CPU; old
   esbuild watchers), outside Secpar. 4.2.0-r25: QSV reports whether it opened in low-power
   (VDENC) mode; a host skips a client codec the GPU can only run in its slow mode when a later
   one opens fast (HEVC on pre-Ice-Lake Intel), and logs "(no low-power mode on this GPU)".
-- r25 confirmed by the owner (2026-11-28): the T480 picks H.264 in low-power mode, ~10 ms per
+- r25 confirmed by the owner (2026-11-28): the Windows laptop picks H.264 in low-power mode, ~10 ms per
   720p 4:4:4 frame, 60 fps to one or two viewers. With three viewers each had its own encoder:
   15-16 ms per frame and 40-50 fps. 4.2.0-r26 (Windows hosts): viewers of the same display share
   one capture and one encoder when they decode its codec (and 4:4:4 if packed). The encoder runs
@@ -223,7 +223,7 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   - The secpar-network relay test waits on the fake server's log instead of fixed sleeps.
 - Windows client draws with Direct3D 12 (wgpu) from r27; Linux keeps OpenGL. Decoded frames are
   shared from the D3D11 decoder through NT handles and a shared fence, and the last three shown
-  frames are held. Verified on the main PC with a release build (2026-11-28): T480 at 1920x1080,
+  frames are held. Verified on the main PC with a release build (2026-11-28): Windows laptop at 1920x1080,
   60 decoded and 60 drawn fps, "drawn from the GPU". `SECPAR_RENDERER=opengl` brings back
   OpenGL; a PC with no hardware Direct3D 12 adapter uses OpenGL. Whether the main PC's black flicker
   is gone is for the owner to judge.
@@ -246,7 +246,7 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   An install under /usr updates from that package: it quits, `pkexec pacman -U`, and reopens.
   Not yet installed on a real Arch desktop. Released in r29 with an Arch Linux row on the site;
   the site's downloads come from `cloud/site/generate-downloads.mjs`, which now lists it.
-- Smearing that builds up and clears after a while (owner, 2026-11-28, T480 streaming the main PC, on
+- Smearing that builds up and clears after a while (owner, 2026-11-28, Windows laptop streaming the main PC, on
   every client): the clients only waited for frames they had seen a packet of. A frame that sent
   nothing (lost whole, or skipped by the shared encoder when a viewer's send queue was full) went
   unnoticed and the next frame decoded against it until a key frame. Next release: desktop and
@@ -274,8 +274,8 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   (33-39 ms) includes the host's own encode time (20-30 ms, spikes to 300 ms, packed 4:4:4 at
   1920x1608). Next release: hosts measure their own capture-to-send delay above its recent
   minimum (HostDelay) and take it off the client's queueing before judging congestion.
-- Pulsing still on a LAN (T480 to the main PC, r31, 2026-11-29). The main PC's log: packed 4:4:4
-  (1920x2160) at the T480's 10 Mbps cap, and one Wi-Fi hiccup (queue 187 ms at rtt 7 ms) cost six
+- Pulsing still on a LAN (Windows laptop to the main PC, r31, 2026-11-29). The main PC's log: packed 4:4:4
+  (1920x2160) at the Windows laptop's 10 Mbps cap, and one Wi-Fi hiccup (queue 187 ms at rtt 7 ms) cost six
   encoder restarts in 76 s (notch down 3, up 3), each a key frame. r33: full colour only when
   `full_colour_fits` (about 0.07 bits per packed pixel: 17 Mbps at 1080p60), at stream start
   (Windows and Linux) and, on Windows, a one-way switch to 4:2:0 after 5 s below it; notch down
@@ -289,7 +289,7 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
 - r34 on the friend's host (2026-11-29): refresh dropped within 2 s, yet QSV still took 22-33 ms a
   frame and "captured" stayed at 33-45/s: capture waits for encoding in the same loop, so encode
   time caps the frame rate (its GPU looked busy; one 10 s window did 63 captured at 15 ms).
-  the main PC hosting the T480 at the same time: 60/60 at 3-4 ms. r35: the Windows host steps one size
+  the main PC hosting the Windows laptop at the same time: 60/60 at 3-4 ms. r35: the Windows host steps one size
   down when encoding averages over 80% of the frame interval for 3 s, and back up after 30 s
   under 40% (logged).
 - r35 on the friend's host (2026-11-29): stepping down made encoding slower, not faster (36 ms at
@@ -304,7 +304,7 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   client writes a "stats" line every 10 s (fps received, Mbps, rtt, frames lost, key frame and
   resend requests). Android: its own logcat. The developer's fetch tool is local (see
   HANDOVER.local.md).
-- First Send logs (2026-11-29): T480 from the main PC over the LAN had 0 frames lost, 0 key frame and
+- First Send logs (2026-11-29): Windows laptop from the main PC over the LAN had 0 frames lost, 0 key frame and
   resend requests, yet pulsed: the periodic refresh band (every half second) shows as a soft
   strip passing over a still desktop at 4-5 Mbps. r38: refresh on request. Direct NVENC (H.264)
   keeps refresh enabled with a huge period and starts one sweep via
@@ -313,7 +313,7 @@ engines. The third-party engines embedded in 4.0.0 were removed in 4.0.9.
   ignore the body and send a key frame). FFmpeg encoders (QSV, AMF, FFmpeg NVENC) and HEVC no
   longer refresh at all and recover with key frames. Verified on the main PC: a decode started mid
   stream heals to the identical picture after the requested sweep.
-- r38 confirmed by the owner (2026-11-29): no pulsing on the LAN (T480 from the main PC). Send logs from
+- r38 confirmed by the owner (2026-11-29): no pulsing on the LAN (Windows laptop from the main PC). Send logs from
   both: 0 frames lost, 0 key frame and resend requests; NVENC 3-6 ms a frame.
 - The main PC's machine PATH holds `C:\Program Files\WSL"` (a stray quote): Gradle's unit-test JVM
   fails to start ("Could not find or load main class Files\MPV"). Run the tests with that entry
@@ -353,7 +353,7 @@ See delivery-status.md for the system GPU sample and installer checks.
 - r39 (2026-12-03): owner confirms the in-app updater reopened Secpar after updating, and latency
   stays low on the desktop (a game not yet tested).
 - 4.2.0-r47 (2026-12-04): Win, Alt+Tab, Ctrl+Esc and Win+letter reach the host from Windows clients
-  again. Cause, measured on the main PC and in the T480's log: while the window in front is registered
+  again. Cause, measured on the main PC and in the Windows laptop's log: while the window in front is registered
   for raw keyboard input (winit registers Secpar's), Windows calls no low-level keyboard hook at all,
   Secpar's or any other program's, so the hook saw 0 events during streams. The hook now lifts the
   window's raw keyboard registration while it is up and restores it after. Test:
@@ -384,10 +384,10 @@ See delivery-status.md for the system GPU sample and installer checks.
   captured and sent a second for two viewers, encode up to 14 ms, the S23 presenting 59.5-59.9 fps.
 - 4.2.0-r51 (2026-12-05): Linux hosting settings offer Set up controllers when /dev/uinput or
   /dev/uhid can't be written; it installs the package's udev rule and module list through pkexec.
-  The X250 got the rule by hand first and uhid_pads_bind passed there as the normal user. The button
-  itself is untested on a real system: the X250's uhid is held by Bluetooth, so it couldn't be
+  The Linux laptop got the rule by hand first and uhid_pads_bind passed there as the normal user. The button
+  itself is untested on a real system: the Linux laptop's uhid is held by Bluetooth, so it couldn't be
   returned to the unset state.
-- 2026-12-05: the owner confirmed the Windows key reaches the host from the T480 and the main PC (r51).
+- 2026-12-05: the owner confirmed the Windows key reaches the host from the Windows laptop and the main PC (r51).
 - 4.2.0-r52 (2026-12-05): a device or friend counts as connected only after its first message
   other than previews, network, controller kind or clipboard subscription (test
   previews_and_settings_never_count_as_connected); checked on the main PC with the S23 on its list, then
@@ -395,7 +395,7 @@ See delivery-status.md for the system GPU sample and installer checks.
 - 4.2.0-r53 (2026-12-05): desktop Computers has Requests at the top (connection and friend
   requests, Allow/Deny) and three folded lines at the bottom: Connected to this computer, Friends
   and Paired devices. The Friends tab is gone on desktop; Android keeps its own. One row per
-  connected person: the X250 hosting the main PC and the S23 showed "modnite  the main PC, SM-S911B" with one
+  connected person: the Linux laptop hosting the main PC and the S23 showed "modnite  the main PC, SM-S911B" with one
   Disconnect. Answered requests close their notification (Windows toast by tag, Linux by id).
 - 4.2.0-r54 (2026-12-05, Windows and Linux; Android stays r53): a toast's Allow/Deny never
   registered because answer mode skipped the rustls provider and aborted (0xC0000409) on its first
@@ -408,23 +408,23 @@ See delivery-status.md for the system GPU sample and installer checks.
   with the footer closed; the open-and-scrolled case is not yet checked on screen.
 - 4.2.0-r56 (2026-12-05, all): the desktop "…" menu on owned Windows/Linux computers has Lock,
   Sleep, Sign out, Restart and Shut down (all but Lock confirm first). Lock and Sleep were seen
-  working on the X250 from the main PC. Stream shortcuts in client settings are listed one per row.
+  working on the Linux laptop from the main PC. Stream shortcuts in client settings are listed one per row.
   Android's card menu sits on the name row.
 - 4.2.0-r57 (2026-12-05, all): Linux hosts report their network card MACs, Android refreshes
-  saved MACs on connect, and the offline X250 card offered Wake. Linux Hosting settings gained
+  saved MACs on connect, and the offline Linux laptop card offered Wake. Linux Hosting settings gained
   Wake on LAN: Set up (pkexec), with the same files in the Arch package.
-- 2026-12-05: with Wi-Fi wake on (WoWLAN magic packet, Intel 7260), the X250 froze in deep sleep
+- 2026-12-05: with Wi-Fi wake on (WoWLAN magic packet, Intel 7260), the Linux laptop froze in deep sleep
   and needed a hard reset; magic packets did not wake it. The owner removed the r57 wake files.
 - 4.2.0-r58 (2026-12-05, all): wake is for wired cards only; Set up turns Wi-Fi wake off and an
   older Wi-Fi rule counts as not set up. Android account cards offer Wake when this phone's paired
-  copy of the computer is offline. Wired wake has not been tested (no cable on the X250).
+  copy of the computer is offline. Wired wake has not been tested (no cable on the Linux laptop).
 - 4.2.0-r59 (2026-12-05, Android; desktop stays r58): account cards of your own online Windows and
   Linux computers have Power in their "…" menu. It pairs through the account when this phone has no
-  credential yet, then sends the action. Seen: after forgetting the X250 on the phone, Power › Lock
-  on its account card paired, the X250 reported locked, and the card came back as a paired card.
+  credential yet, then sends the action. Seen: after forgetting the Linux laptop on the phone, Power › Lock
+  on its account card paired, the Linux laptop reported locked, and the card came back as a paired card.
 - 4.2.0-r60 (2026-12-05, Linux; Windows stays r58, Android r59): hosts without an NVIDIA encoder take
   copied frames first and convert and scale them on up to four CPU threads, instead of converting
-  DMA-BUF frames with OpenGL on the integrated GPU that also draws and encodes. X250 with a WebGL
+  DMA-BUF frames with OpenGL on the integrated GPU that also draws and encodes. Linux laptop with a WebGL
   globe page in Firefox: 5 to 9 fps before, 15 fps after (the GPU stays at its top clock). Static
   page with a constant redraw: 60 fps at 24 Mbps, Secpar about one CPU core, CPU half idle.
 - 4.2.0-r61 (2026-12-05, all): clients judge frame queueing against the smallest delay of the
@@ -438,7 +438,7 @@ See delivery-status.md for the system GPU sample and installer checks.
   the GPU starts the next while it finishes the last, for one frame more delay (owner's choice).
   A still screen pushes the held picture out at the next slot. Other encoders are unchanged.
 - 4.2.0-r63 (2026-12-10, Windows; Linux and Android stay r61): stream pulsing on a clean 6 GHz
-  Wi-Fi link (T480 to the main PC). The main PC's host log showed the client's loss figure swinging
+  Wi-Fi link (Windows laptop to the main PC). The main PC's host log showed the client's loss figure swinging
   0-500‰ at 2-10 ms RTT and no queue, and the rate cut by a quarter (FEC to 50%) every few
   seconds: a still screen sends a few packets per 100 ms report, so one lost packet read as
   10-50% loss. Clients now send each report's packet count and the host judges loss over a
@@ -452,7 +452,7 @@ See delivery-status.md for the system GPU sample and installer checks.
   NACKs per frame, and the decode queue is given up for a key frame at 8 frames, not 3 (a repaired
   frame releases the ones behind it at once).
 - 4.2.0-r64 (2026-12-10, Windows; Linux and Android stay r61): video inside a window (a camera
-  feed on the main PC watched from the T480 on 6 GHz Wi-Fi) broke into blocky smears now and then
+  feed on the main PC watched from the Windows laptop on 6 GHz Wi-Fi) broke into blocky smears now and then
   while the rest of the desktop stayed clean. The link lost 2-4% of packets at 8-20 Mbps and a few
   frames every 10 s for good. On a refreshing stream the client kept decoding after a lost frame,
   so moving areas stayed broken until the host's refresh sweep (30 frames, half a second) passed.
@@ -462,12 +462,12 @@ See delivery-status.md for the system GPU sample and installer checks.
   counts hidden frames. Not tested on the Wi-Fi link before release.
 - 4.2.0-r65 (2026-12-10, Windows; Linux and Android stay r61): released with r64's change (r64 was
   not released on its own). Owner's bar: the stream rides through Wi-Fi hiccups without visible
-  artifacts. A frame that sent no packet at all (a small frame is one or two packets; the T480
+  artifacts. A frame that sent no packet at all (a small frame is one or two packets; the Windows laptop
   lost 31 frames in 10 s during one burst) is now asked for whole: a NACK with no fragment list,
   and the host resends every packet it kept for that frame (older hosts ignore it). The real
   RTX 2060 test confirms a heal sweep's recovery mark says 6 frames at 60 fps.
 - 4.2.0-r66 (2026-12-10, Windows; Linux and Android stay r61): after a Wi-Fi hiccup a broken
-  patch stayed on the T480's picture (under a still text box) until another window was opened.
+  patch stayed on the Windows laptop's picture (under a still text box) until another window was opened.
   The sweep request, or the sweep itself, was lost in the same hiccup, or the host's 250 ms gate
   dropped a retry that jitter brought in early, and nothing asked again. The client now asks
   every 300 ms until a sweep that began after the loss has completed (or a key frame arrives);
@@ -480,7 +480,7 @@ See delivery-status.md for the system GPU sample and installer checks.
   its client has the r63-r66 receiver changes too. The Android report test now checks the
   packet-count field added in r63.
 - 4.2.0-r67 (2026-12-10, Windows): The main PC is also the build PC. While builds ran on all cores the
-  host's conversion stalled for up to 430 ms and the T480 saw resends jump to about 15%, which was
+  host's conversion stalled for up to 430 ms and the Windows laptop saw resends jump to about 15%, which was
   most of the day's Wi-Fi hiccups. The host's packet sender and control thread (NACKs, reports,
   key requests) now get the video thread's MMCSS "Games" scheduling and the 1 ms timer.
 - 4.2.0-r68 (2026-12-10, Windows and Linux clients): when the host goes away mid-stream (restarted

@@ -2,7 +2,7 @@
 
 Remote desktop for Windows, macOS, Linux and Android. Sign in with the same account on each device and your computers appear in the app, ready to connect. Secpar started as a fork of [PC Remote](https://github.com/SadikTD/pc-remote).
 
-![Secpar Computers page with a tile for each computer, showing its screen, name and state](cloud/site/public/assets/desktop-preview.png)
+![Secpar Computers page: your computers and friends' computers down the left, and the picked one on the right with a still of its screen, its ping and Connect](cloud/site/public/assets/desktop-preview.png)
 
 ## Download
 
@@ -12,25 +12,29 @@ Remote desktop for Windows, macOS, Linux and Android. Sign in with the same acco
 |---|---|---|
 | Windows 10 and 11 | `Secpar-Windows-x64-setup.exe` | Host and client |
 | Linux x86-64 | `Secpar-Linux-x64.AppImage` | Host and client |
-| macOS 10.15+ on Intel (preview) | `Secpar-macOS-Intel.tar.gz` | Client, experimental host |
-| macOS 11+ on Apple Silicon (preview) | `Secpar-macOS-AppleSilicon.tar.gz` | Client, experimental host |
+| macOS 10.15+ on Intel | `Secpar-macOS-Intel.tar.gz` | Client, experimental host |
+| macOS 11+ on Apple Silicon | `Secpar-macOS-AppleSilicon.tar.gz` | Client, experimental host |
 | Android and Android TV | `Secpar.apk` | Client |
 
-Each package is one app. On Windows and Linux the same app hosts this computer and connects to others. The apps check for updates and install them when you choose to. The macOS builds are a [preview release](https://github.com/modnite/Secpar/releases/tag/v4.2.0-mac-preview.2): they are not signed or notarized (right-click the app and choose Open the first time) and do not update themselves.
+Each package is one app. On Windows and Linux the same app hosts this computer and connects to others. The apps check for updates and install them when you choose to. The Mac app is not signed or notarized yet: right-click it and choose Open the first time.
 
 ## What it does
 
-- **Computers.** Every computer signed in to your account, with a still of its screen and who is using it. Below them on a desktop: who is connected now (one line per person), your friends, and paired devices, each folded into one line until you open it. Requests to connect or to be friends wait at the top of Computers, and answering one in a notification clears it everywhere. Connect directly on your network or across the internet, or through Secpar's relay when a direct route is blocked. Up to three devices can stream from one computer at once.
-- **Friends.** Add people by username and select their computers to connect. For each friend, choose Ask first or Any time, and allow keyboard, mouse and file browsing separately; Ask first needs one approval, from the notification or the app. Keyboard and mouse changes reach a connected friend within seconds. Friends are kept on your account, so they follow you to every device.
-- **Files and clipboard.** Browse a computer's files and copy them either way. Copied text is shared while you are connected.
-- **Screens.** Switch between a computer's screens from the stream menu, or open another screen in its own window. On Windows, a virtual display adds a screen for a computer with no monitor, at the size you pick in Settings › This computer.
-- **Full colour.** Full colour (4:4:4) in Settings › Streaming keeps coloured text sharp, for about twice the video.
-- **Relay.** When a network blocks the relay's usual UDP traffic, Secpar reaches it over TLS on port 443.
-- **Lock screen.** You can sign in at a locked Windows or Linux computer from your own devices. Friends cannot.
-- **Sound and controllers.** The computer's sound plays on the connecting device, and controllers attached to that device work on the computer.
-- **Power.** Lock, sleep, sign out, restart or shut down your computers from Android or another computer.
-- **Privacy.** Turn off previews and no device or friend gets a still of your screen.
-- **Tray.** Hosting runs while Secpar is open or in the tray. Quitting Secpar from the tray ends hosting.
+- Computers: every computer signed in to your account, with a still of its screen and its ping. Your computers come first, then each friend's computers under their username. Connect directly on your network or across the internet, or through Secpar's relay when a direct route is blocked. Up to three devices can stream from one computer at once.
+- Friends: add people by username. For each friend, choose Ask first or Any time, and allow keyboard, mouse, files, microphone and camera separately. Changes reach a connected friend within seconds, and their stream says what changed. Friends are kept on your account, so they follow you to every device.
+- Files and clipboard: browse a computer's files and copy them either way, from its card or beside the stream. Drop files on the stream to send them. Copied text is shared while you are connected.
+- Screens: switch between a computer's screens from the stream bar, or open another screen in its own window. On Windows, a virtual display adds a screen for a computer with no monitor, at the size you pick in Settings › Host.
+- Microphone and camera: send this device's microphone or camera to the computer you stream from. Apps there see Secpar Microphone and Secpar Camera.
+- Games: on a Windows host with NVIDIA graphics, Cap games while streaming in Settings › Host holds games to the stream's frame rate.
+- Full colour: Full colour (4:4:4) in Settings › Client keeps coloured text sharp, for about twice the video.
+- Relay: when a network blocks the relay's usual UDP traffic, Secpar reaches it over TLS on port 443.
+- Lock screen: you can sign in at a locked Windows or Linux computer from your own devices. Friends cannot.
+- Sound and controllers: the computer's sound plays on the connecting device, and controllers attached to that device work on the computer.
+- Power: lock, sleep, sign out, restart or shut down your computers from Android or another computer.
+- Privacy: turn off previews and no device or friend gets a still of your screen.
+- Account: two-step sign-in, Linked devices to remove a lost device, and Sign out everywhere, all in Settings › General.
+- Logs: Send and View in Settings › General, and an opt-in switch that sends logs after each session.
+- Tray: hosting runs while Secpar is open or in the tray. Quitting Secpar from the tray ends hosting.
 
 The [help page](https://secpar.win/help/) covers setup, the stream menu, settings and common problems.
 
@@ -38,9 +42,9 @@ The [help page](https://secpar.win/help/) covers setup, the stream menu, setting
 
 - Linux hosting needs a signed-in desktop session. It is tested on KDE Plasma (Wayland). The desktop asks once for permission to share the screen. Typing at the Linux lock screen needs write access to `/dev/uinput`.
 - The virtual display is available on Windows only.
-- Router ports (UPnP) are available on Windows only.
+- UPnP is available on Windows only.
 - Android connects to computers; it does not host. The same APK runs on phones, tablets, Android TV and Chromecast with Google TV.
-- macOS is a preview. Hosting a Mac is experimental and off unless Secpar is started with `SECPAR_MACOS_HOST=1`; it captures with ScreenCaptureKit on macOS 12.3 and later and the older display stream on 10.15 to 12.2. Sound is sent only from macOS 13. See the [help page](https://secpar.win/help/#mac-preview).
+- Hosting a Mac is experimental and off unless Secpar is started with `SECPAR_MACOS_HOST=1`; it captures with ScreenCaptureKit on macOS 12.3 and later and the older display stream on 10.15 to 12.2. Sound is sent only from macOS 13. See the [help page](https://secpar.win/help/#mac-preview).
 - iOS is not supported.
 
 ## Build

@@ -15,7 +15,7 @@ pub fn status() -> (bool, &'static str) {
     if crate::pad::mic_available() {
         (true, "Apps see it as Secpar Microphone")
     } else {
-        (false, "Microphones from devices need the virtual device driver. Update or reinstall Secpar.")
+        (false, "Microphones need the virtual device driver. Update or reinstall Secpar.")
     }
 }
 

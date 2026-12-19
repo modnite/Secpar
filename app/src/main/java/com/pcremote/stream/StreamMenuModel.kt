@@ -1,7 +1,7 @@
 package com.pcremote.stream
 
 /** Pages of the stream menu. */
-enum class MenuPage { MAIN, DISPLAYS, RESOLUTION, STATS, MIC_SOURCE, CAM_SOURCE, AUDIO }
+enum class MenuPage { MAIN, DISPLAYS, RESOLUTION, STATS, MIC_SOURCE, CAM_SOURCE, AUDIO, MORE }
 
 /** Rows of the main page, in the order they are shown. */
 enum class MenuRow(val label: String) {
@@ -52,6 +52,7 @@ object StreamMenuModel {
         MenuPage.MIC_SOURCE -> "Microphone to send"
         MenuPage.CAM_SOURCE -> "Camera to send"
         MenuPage.AUDIO -> "Sound"
+        MenuPage.MORE -> "More"
     }
 
     /** Where Back goes. */

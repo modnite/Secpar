@@ -48,8 +48,12 @@ pub struct Config {
     /// Its size, `WIDTHxHEIGHT`, one of win::vdd::SIZES.
     pub virtual_size: String,
     /// While a device streams, NVIDIA's global Max Frame Rate is the stream's rate, so a game
-    /// leaves the GPU room to encode (win::framecap). Off: local play runs capped while watched.
+    /// leaves the GPU room to encode (win::framecap). On unless the owner turned it off
+    /// (owner, 2026-12-18: opt-out, not opt-in).
     pub cap_games: bool,
+    /// The owner switched `cap_games` themselves. Until then it is on, also in a store saved when
+    /// it was opt-in and off by default.
+    pub cap_games_chosen: bool,
 }
 
 impl Default for Config {
@@ -71,7 +75,8 @@ impl Default for Config {
             previews: true,
             virtual_display: false,
             virtual_size: "1920x1080".into(),
-            cap_games: false,
+            cap_games: true,
+            cap_games_chosen: false,
         }
     }
 }
@@ -145,6 +150,9 @@ impl Store {
             Err(e) => return Err(e),
         };
         let mut s = Store { path, data, codes: Default::default(), account_owner: None, trust_epoch: None };
+        if !s.data.config.cap_games_chosen {
+            s.data.config.cap_games = true;
+        }
         if s.data.relay_key.is_empty() {
             s.data.relay_key = b64url(&random::<32>());
         }
@@ -342,7 +350,10 @@ impl Store {
         &self.data.config
     }
 
-    pub fn set_config(&mut self, c: Config) -> std::io::Result<()> {
+    pub fn set_config(&mut self, mut c: Config) -> std::io::Result<()> {
+        if c.cap_games != self.data.config.cap_games {
+            c.cap_games_chosen = true;
+        }
         self.data.config = c;
         self.save()
     }
@@ -351,6 +362,24 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cap_games_is_on_until_the_owner_turns_it_off() {
+        let d = tmp("capgames");
+        std::fs::create_dir_all(&d).unwrap();
+        // A store saved while the setting was opt-in and off.
+        let mut old = serde_json::to_value(Config::default()).unwrap();
+        old["cap_games"] = false.into();
+        old.as_object_mut().unwrap().remove("cap_games_chosen");
+        std::fs::write(d.join("store.json"), serde_json::json!({"pc_id":"x","config":old}).to_string()).unwrap();
+        let mut s = Store::open(&d).unwrap();
+        assert!(s.config().cap_games);
+        let mut c = s.config().clone();
+        c.cap_games = false;
+        s.set_config(c).unwrap();
+        assert!(!Store::open(&d).unwrap().config().cap_games);
+        let _ = std::fs::remove_dir_all(&d);
+    }
     use std::time::{Duration, Instant};
 
     fn tmp(name: &str) -> std::path::PathBuf {

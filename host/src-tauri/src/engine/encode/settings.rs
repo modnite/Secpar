@@ -50,7 +50,6 @@ fn choices_for_vendor(vendor: u32) -> Vec<Choice> {
     let mut options=vec![];
     for (id,name,matching) in [
         ("nvenc","NVIDIA NVENC",native=="nvenc"),
-        ("ffmpeg-nvenc","NVIDIA NVENC (FFmpeg)",native=="nvenc"&&cfg!(feature="ffmpeg")),
         ("ffmpeg-amf","AMD AMF",native=="ffmpeg-amf"&&cfg!(feature="ffmpeg")),
         ("ffmpeg-qsv","Intel Quick Sync",native=="ffmpeg-qsv"&&cfg!(feature="ffmpeg")),
     ] {
@@ -72,11 +71,10 @@ fn choices_for_vendor(vendor: u32) -> Vec<Choice> {
         assert!(!available(0x8086, "nvenc"));
         assert_eq!(available(0x1002, "ffmpeg-amf"), cfg!(feature = "ffmpeg"));
         assert_eq!(available(0x8086, "ffmpeg-qsv"), cfg!(feature = "ffmpeg"));
-        assert!(!available(0, "ffmpeg-nvenc"));
     }
     #[test]fn legacy_configs_get_safe_defaults_and_round_trip_explicit_choices() {
         assert_eq!(serde_json::from_str::<Settings>("{}").unwrap(),Settings::default());
-        let s=Settings{backend:"ffmpeg-nvenc".into(),preset:"balanced".into(),..Default::default()};
+        let s=Settings{backend:"ffmpeg-qsv".into(),preset:"balanced".into(),..Default::default()};
         assert_eq!(serde_json::from_str::<Settings>(&serde_json::to_string(&s).unwrap()).unwrap(),s);
         assert!(s.validate().is_ok());
         assert!(Settings{backend:"mystery".into(),..Default::default()}.validate().is_err());

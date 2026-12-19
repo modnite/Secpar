@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit
 /**
  * "Send logs": this app's own entries in the Android log, sent to the Secpar account service with
  * the signed-in session, where the developer reads them (kept 30 days). Android lets an app read
- * only its own log lines. With "Send logs after each session" on (opt-in), they go by themselves
+ * only its own log lines. With "Auto-send logs" on (opt-in), they go by themselves
  * when a stream ends, with a short session.txt saying so. "View logs" saves a copy in
  * Download/Secpar/logs and shows it in the app.
  */
@@ -93,7 +93,7 @@ object Diagnostics {
         kotlinx.coroutines.GlobalScope.launch(Dispatchers.IO) {
             // Let the stream's last lines reach the log first.
             kotlinx.coroutines.delay(2_000)
-            val text = "Sent by itself after a session ended (Settings, General, Send logs after each session).\n$what\n" +
+            val text = "Sent by itself after a session ended (Settings, General, Auto-send logs).\n$what\n" +
                 "Secpar ${com.pcremote.BuildConfig.VERSION_NAME} on Android ${Build.VERSION.RELEASE}, ${deviceName()}\n"
             val result = send(app, text)
             android.util.Log.i("SecparLogs", if (result == "Logs sent.") "session log sent" else "session log not sent: $result")

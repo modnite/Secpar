@@ -153,10 +153,19 @@ impl Panel {
             events: rx,
             state: sample.then(|| State {
                 name: "Studio PC".into(),
-                devices: vec![
-                    Device { id: "sample".into(), name: "Pixel 8".into(), connected: true },
-                    Device { id: "laptop".into(), name: "Laptop".into(), connected: std::env::var_os("SECPAR_REVIEW_CONNECTED_OPEN").is_some() },
-                ],
+                devices: {
+                    let mut devices = vec![
+                        Device { id: "sample".into(), name: "Pixel 8".into(), connected: true },
+                        Device { id: "laptop".into(), name: "Laptop".into(), connected: std::env::var_os("SECPAR_REVIEW_CONNECTED_OPEN").is_some() },
+                    ];
+                    // A long list, for spacing and scrolling.
+                    if std::env::var_os("SECPAR_REVIEW_MANY_DEVICES").is_some() {
+                        for (i, name) in ["Galaxy Tab S9", "MacBook Air", "Office desktop with a very long name for truncation", "Steam Deck", "iPad", "Living room TV"].iter().enumerate() {
+                            devices.push(Device { id: format!("d{i}"), name: (*name).into(), connected: i == 1 });
+                        }
+                    }
+                    devices
+                },
                 friends: Vec::new(),
                 locked: false,
             }),
@@ -168,7 +177,7 @@ impl Panel {
             } else {
                 Vec::new()
             },
-            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"allow_mic":false,"allow_cam":false,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080","cap_games":std::env::var_os("SECPAR_REVIEW_CAP_GAMES").is_some()},"vdd":true,"displays":[],"encoders":[{"id":"nvenc","name":"NVIDIA NVENC","available":true},{"id":"ffmpeg-nvenc","name":"NVIDIA NVENC (FFmpeg)","available":true},{"id":"ffmpeg-amf","name":"AMD AMF","available":false,"reason":"Not available on this GPU"},{"id":"ffmpeg-qsv","name":"Intel Quick Sync","available":false,"reason":"Not available on this GPU"}],"pad":{"ok":true,"text":"Gamepad ready"},"mic":{"ok":true,"text":"Apps see it as Secpar Microphone"},"cam":{"ok":true,"text":"Apps see it as Secpar Camera"}}),
+            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"allow_mic":false,"allow_cam":false,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080","cap_games":std::env::var_os("SECPAR_REVIEW_CAP_GAMES_OFF").is_none()},"vdd":true,"displays":[],"encoders":[{"id":"nvenc","name":"NVIDIA NVENC","available":true},{"id":"ffmpeg-amf","name":"AMD AMF","available":false,"reason":"Not available on this GPU"},{"id":"ffmpeg-qsv","name":"Intel Quick Sync","available":false,"reason":"Not available on this GPU"}],"pad":{"ok":true,"text":"Gamepad ready"},"mic":{"ok":true,"text":"Apps see it as Secpar Microphone"},"cam":{"ok":true,"text":"Apps see it as Secpar Camera"}}),
             error: String::new(),
             busy: false,
             refreshing: false,
@@ -305,25 +314,6 @@ impl Panel {
                     });
                 });
             });
-            // Who is on this PC now, then every device that may connect: each list has one home, here.
-            if let Some(state) = self.state.clone() {
-                design::group(ui, "Connected now", |ui| {
-                    let owner = account.user.as_ref().map(|u| u.handle.clone());
-                    self.connected_list_ui(ui, owner.as_deref());
-                    let people = self.connected_rows(owner.as_deref()).len();
-                    let everyone: Vec<String> = state.devices.iter().filter(|d| d.connected).map(|d| d.id.clone())
-                        .chain(state.friends.iter().map(|f| f.id.clone())).collect();
-                    if people > 1 {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add_enabled_ui(!self.busy, |ui| design::confirm_button(ui, egui::Id::new("host-disconnect-all"), "Disconnect all", "Disconnect all?")).inner {
-                                self.send(Command::DisconnectAll(everyone));
-                            }
-                        });
-                    }
-                });
-                let count = state.devices.len();
-                design::group(ui, &format!("Devices with access ({count})"), |ui| self.paired_list_ui(ui));
-            }
         } else {
         ui.horizontal(|ui| {
             back=design::back_button(ui);
@@ -451,29 +441,20 @@ impl Panel {
                 self.quality_ui(ui, &config);
                 self.encoder_ui(ui, &config);
                 egui::CollapsingHeader::new(egui::RichText::new("Advanced").size(13.).color(design::MUTED)).id_salt("host-picture-advanced").show(ui, |ui| {
-                    self.setting_toggle(ui, &config, "pointer_in_picture", "Draw cursor into the video", "");
+                    self.setting_toggle(ui, &config, "pointer_in_picture", "Draw cursor into the video", "Draws the pointer into the picture instead of sending it apart. Turn on if the cursor is missing.");
                 });
             });
             design::group(ui, "What devices can do", |ui| {
-                self.setting_toggle(ui, &config, "allow_files", "Receive and browse files", "");
+                self.setting_toggle(ui, &config, "allow_files", "Receive and browse files", TIP_FILES);
                 if config["allow_files"].as_bool() == Some(true) && config.get("allow_file_edits").is_some() {
-                    self.setting_toggle(ui, &config, "allow_file_edits", "Change files", "");
+                    self.setting_toggle(ui, &config, "allow_file_edits", "Change files", TIP_FILE_EDITS);
                 }
-                self.setting_toggle(ui, &config, "allow_clip", "Share clipboard", "");
-                self.setting_toggle(ui, &config, "allow_mic", "Microphones from devices", "");
-                if config["allow_mic"].as_bool() == Some(true) && self.settings["mic"]["ok"].as_bool() == Some(false) {
-                    ui.label(egui::RichText::new(self.settings["mic"]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
-                }
-                if config.get("allow_cam").is_some() {
-                    self.setting_toggle(ui, &config, "allow_cam", "Cameras from devices", "");
-                    if config["allow_cam"].as_bool() == Some(true) && self.settings["cam"]["ok"].as_bool() == Some(false) {
-                        ui.label(egui::RichText::new(self.settings["cam"]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
-                    }
-                }
-                self.setting_toggle(ui, &config, "previews", "Show a preview", "");
+                self.setting_toggle(ui, &config, "allow_clip", "Share clipboard", TIP_CLIP);
+                self.devices_ui(ui, &config);
+                self.setting_toggle(ui, &config, "previews", "Desktop preview", TIP_PREVIEW);
             });
             design::group(ui, "Startup", |ui| {
-                self.setting_toggle(ui, &config, "autostart", "Start in tray", "");
+                self.setting_toggle(ui, &config, "autostart", "Start in tray", TIP_TRAY);
                 if !pad_ok {ui.horizontal(|ui| {
                     design::dot(ui,design::MUTED);
                     ui.label(egui::RichText::new(pad_text).size(12.).color(design::MUTED));
@@ -488,12 +469,12 @@ impl Panel {
                 let ready = *self.wake_ready.get_or_insert_with(wake_ready);
                 #[cfg(not(target_os = "linux"))]
                 let ready = self.wake_ready.unwrap_or(true);
-                design::row(ui, "Wake on LAN", |ui| {
+                design::tip(ui, "Wakes this computer from sleep when a device connects.", |ui| design::row(ui, "Wake on LAN", |ui| {
                     if ready {
                         ui.label(egui::RichText::new("On").color(design::MUTED));
                     } else if ui.add(egui::Button::new("Set up").min_size(egui::vec2(0., design::CONTROL)))
                         .clicked() { self.send(Command::SetupWake); }
-                });
+                }));
             });
         });
     }
@@ -507,7 +488,7 @@ impl Panel {
         let short = ["No limit", "720p", "1080p", "1440p", "4K"];
         let chosen = choices.iter().position(|(value, _)| *value == quality).unwrap_or(usize::MAX);
         let _ = width;
-        if let Some(i) = design::choice_row(ui, "host-quality", "Quality limit", &short, chosen) { quality = choices[i].0.into(); }
+        if let Some(i) = design::tip(ui, "The highest resolution a device can ask this computer for.", |ui| design::choice_row(ui, "host-quality", "Quality limit", &short, chosen)) { quality = choices[i].0.into(); }
         if quality != old { self.send(Command::Patch(json!({"max_quality": quality}))); }
     }
     /// Computers › Paired devices: who may use this computer and who is on it now. Each row is the
@@ -557,6 +538,8 @@ impl Panel {
     }
 
     pub fn connected_list_ui(&mut self, ui: &mut egui::Ui, owner: Option<&str>) {
+        // Room between rows, so one row's buttons never touch the next row's (owner, 2026-12-18).
+        ui.spacing_mut().item_spacing.y = 10.;
         let rows = self.connected_rows(owner);
         if rows.is_empty() {
             ui.label(egui::RichText::new("No one").color(design::MUTED));
@@ -596,6 +579,7 @@ impl Panel {
     }
 
     pub fn paired_list_ui(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.y = 10.;
         match self.state.clone() {
             Some(state) => {
                 if state.devices.is_empty() {
@@ -615,14 +599,14 @@ impl Panel {
     fn encoder_ui(&mut self, ui:&mut egui::Ui, config:&Value) {
         let choices=self.settings["encoders"].as_array().cloned().unwrap_or_default();
         if choices.is_empty() {return;}
-        let mut backend=config["encoder"]["backend"].as_str().unwrap_or("auto").to_string();
+        let mut backend=config["encoder"]["backend"].as_str().unwrap_or("auto").replace("ffmpeg-nvenc","nvenc");
         let mut preset=config["encoder"]["preset"].as_str().unwrap_or("fast").to_string();
         let old=(backend.clone(),preset.clone());
         let width=design::value_width(ui);
         let selected=if backend=="auto" {"Automatic"} else {
             choices.iter().find(|c|c["id"].as_str()==Some(&backend)).and_then(|c|c["name"].as_str()).unwrap_or("Encoder unavailable")
         };
-        design::row(ui,"Encoder",|ui| {
+        design::tip(ui,"The GPU encoder that compresses the picture. Applies to the next connection.",|ui| design::row(ui,"Encoder",|ui| {
             egui::ComboBox::from_id_salt("host-encoder").icon(design::chevron).width(design::fit(ui,width,&(selected).to_string())).selected_text(selected).show_ui(ui,|ui| {
                 ui.selectable_value(&mut backend,"auto".into(),"Automatic");
                 for choice in &choices {
@@ -635,8 +619,8 @@ impl Panel {
                         response.on_hover_text(reason);
                     }
                 }
-            }).response.on_hover_text("Applies to the next connection.");
-        });
+            });
+        }));
         let effective=if backend=="auto" {choices.iter().find(|c|c["available"].as_bool()==Some(true)).and_then(|c|c["id"].as_str()).unwrap_or("")}else{&backend};
         if cfg!(windows) && effective=="nvenc" {
             // NVIDIA's own encoder offers its whole preset range.
@@ -646,11 +630,11 @@ impl Panel {
             let names=["P1","P2","P3","P4","P5","P6","P7"];
             let at=ids.iter().position(|id|*id==current).unwrap_or(usize::MAX);
             let _=label;
-            if let Some(i)=design::pills_row(ui,"Encoder preset",&names,at) {preset=ids[i].to_string();}
+            if let Some(i)=design::tip(ui,TIP_PRESET,|ui|design::pills_row(ui,"Encoder preset",&names,at)) {preset=ids[i].to_string();}
         } else if effective!="media-foundation" {
             let labels=if effective.contains("qsv") {["Very fast","Medium","Slow"]}else{["Fastest","Balanced","Quality"]};
             let index=match preset.as_str(){"balanced"|"p3"|"p4"|"p5"=>1,"quality"|"p6"|"p7"=>2,_=>0};
-            if let Some(i)=design::pills_row(ui,"Encoder preset",&labels,index) {preset=["fast","balanced","quality"][i].into();}
+            if let Some(i)=design::tip(ui,TIP_PRESET,|ui|design::pills_row(ui,"Encoder preset",&labels,index)) {preset=["fast","balanced","quality"][i].into();}
         }
         if old!=(backend.clone(),preset.clone()) {self.send(Command::Patch(json!({"encoder":{"backend":backend,"preset":preset}})));}
     }
@@ -673,7 +657,7 @@ impl Panel {
                         .and_then(|d| d["name"].as_str()).unwrap_or("Display unavailable").to_string()
                 };
                 let displays = self.settings["displays"].clone();
-                design::row(ui, "Display", |ui| {
+                design::tip(ui, "The screen devices see when they connect.", |ui| design::row(ui, "Display", |ui| {
                     egui::ComboBox::from_id_salt("host-display").icon(design::chevron).width(design::fit(ui,width,&(selected).to_string())).selected_text(selected).show_ui(ui, |ui| {
                         ui.selectable_value(&mut display, String::new(), "Primary display");
                         for d in displays.as_array().into_iter().flatten() {
@@ -682,20 +666,20 @@ impl Panel {
                             }
                         }
                     });
-                });
+                }));
                 if display != old { self.send(Command::Patch(json!({"display":display}))); }
                 if self.settings["vdd"].as_bool() == Some(true) {
-                    self.setting_toggle(ui, &config, "virtual_display", "Virtual display while streaming", "");
+                    self.setting_toggle(ui, &config, "virtual_display", "Virtual display while streaming", "Adds a screen that exists only while a device streams.");
                     if config["virtual_display"].as_bool() == Some(true) {
                         let mut size = config["virtual_size"].as_str().unwrap_or("1920x1080").to_string();
                         let old = size.clone();
-                        design::row(ui, "Virtual display size", |ui| {
+                        design::tip(ui, "The size of the streaming-only screen.", |ui| design::row(ui, "Virtual display size", |ui| {
                             egui::ComboBox::from_id_salt("virtual-size").icon(design::chevron).width(design::fit(ui,width,&(size.replace('x', " × ")).to_string())).selected_text(size.replace('x', " × ")).show_ui(ui, |ui| {
                                 for (w, h) in [(1280, 720), (1366, 768), (1600, 900), (1920, 1080), (1920, 1200), (2560, 1440), (2560, 1600), (3840, 2160)] {
                                     ui.selectable_value(&mut size, format!("{w}x{h}"), format!("{w} × {h}"));
                                 }
                             });
-                        });
+                        }));
                         if size != old { self.send(Command::Patch(json!({"virtual_size": size}))); }
                     }
                 }
@@ -703,29 +687,17 @@ impl Panel {
                 self.cap_games_ui(ui, &config);
             });
             design::group(ui, "What devices can do", |ui| {
-                self.setting_toggle(ui,&config,"allow_files","Receive files","");
+                self.setting_toggle(ui,&config,"allow_files","Receive files",TIP_FILES);
                 if config["allow_files"].as_bool() == Some(true) && config.get("allow_file_edits").is_some() {
-                    self.setting_toggle(ui,&config,"allow_file_edits","Change files","");
+                    self.setting_toggle(ui,&config,"allow_file_edits","Change files",TIP_FILE_EDITS);
                 }
-                self.setting_toggle(ui,&config,"allow_clip","Share clipboard","");
-                // An older host service has no such setting: the row stays hidden.
-                if config.get("allow_mic").is_some() {
-                    self.setting_toggle(ui,&config,"allow_mic","Microphones from devices","");
-                    if config["allow_mic"].as_bool() == Some(true) && self.settings["mic"]["ok"].as_bool() == Some(false) {
-                        ui.label(egui::RichText::new(self.settings["mic"]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
-                    }
-                }
-                if config.get("allow_cam").is_some() {
-                    self.setting_toggle(ui,&config,"allow_cam","Cameras from devices","");
-                    if config["allow_cam"].as_bool() == Some(true) && self.settings["cam"]["ok"].as_bool() == Some(false) {
-                        ui.label(egui::RichText::new(self.settings["cam"]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
-                    }
-                }
-                self.setting_toggle(ui,&config,"previews","Show a preview","");
+                self.setting_toggle(ui,&config,"allow_clip","Share clipboard",TIP_CLIP);
+                self.devices_ui(ui, &config);
+                self.setting_toggle(ui,&config,"previews","Desktop preview",TIP_PREVIEW);
             });
             design::group(ui, "Startup", |ui| {
-                self.setting_toggle(ui,&config,"autostart","Start in tray","");
-                self.setting_toggle(ui,&config,"anywhere","Router ports","");
+                self.setting_toggle(ui,&config,"autostart","Start in tray",TIP_TRAY);
+                self.setting_toggle(ui,&config,"anywhere","UPnP",TIP_UPNP);
                 if let Some(ok @ false) = self.settings["pad"]["ok"].as_bool() {
                     let setup = self.settings["pad"]["setup"].as_bool() == Some(true);
                     ui.horizontal(|ui| {
@@ -754,7 +726,7 @@ impl Panel {
         if !(cfg!(windows) || review_windows_host()) || !nvidia || config.get("cap_games").is_none() {
             return;
         }
-        self.setting_toggle(ui, config, "cap_games", "Cap games while streaming", "");
+        self.setting_toggle(ui, config, "cap_games", "Cap games while streaming", "Holds games to the stream's frame rate while a device is connected, so the GPU has room to encode.");
     }
     fn setting_toggle(
         &mut self,
@@ -765,13 +737,37 @@ impl Panel {
         help: &str,
     ) {
         let mut value = config[key].as_bool().unwrap_or(false);
-        let changed = design::row(ui, label, |ui| design::switch(ui, &mut value, label));
+        let changed = design::tip(ui, help, |ui| design::row(ui, label, |ui| design::switch(ui, &mut value, label)));
         if changed {
             self.send(Command::Patch(json!({ key: value })));
         }
-        let _ = help;
+    }
+    /// Microphones and cameras from devices: one switch for both (owner, 2026-12-18). It shows on
+    /// when either is on, and sets both. An older host service without them hides the row.
+    fn devices_ui(&mut self, ui: &mut egui::Ui, config: &Value) {
+        if config.get("allow_mic").is_none() && config.get("allow_cam").is_none() { return; }
+        let mut value = config["allow_mic"].as_bool() == Some(true) || config["allow_cam"].as_bool() == Some(true);
+        let label = "Microphones and cameras";
+        if design::tip(ui, TIP_DEVICES, |ui| design::row(ui, label, |ui| design::switch(ui, &mut value, label))) {
+            self.send(Command::Patch(json!({ "allow_mic": value, "allow_cam": value })));
+        }
+        if value {
+            for kind in ["mic", "cam"] {
+                if self.settings[kind]["ok"].as_bool() == Some(false) {
+                    ui.label(egui::RichText::new(self.settings[kind]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
+                }
+            }
+        }
     }
 }
+const TIP_PRESET: &str = "Faster presets add less delay. Slower ones look sharper.";
+const TIP_FILES: &str = "Devices can send files here and browse this computer's files.";
+const TIP_FILE_EDITS: &str = "Your own devices can make folders, rename, move and delete files here. Friends never can.";
+const TIP_CLIP: &str = "Copy on one computer, paste on the other.";
+const TIP_DEVICES: &str = "Devices can send their microphone and camera here. Apps see them as Secpar Microphone and Secpar Camera.";
+const TIP_PREVIEW: &str = "Your devices and friends see a still of this desktop in their Computers list.";
+const TIP_TRAY: &str = "Secpar starts with this computer and waits in the tray.";
+const TIP_UPNP: &str = "Asks your router to open a port, so devices outside your network can connect directly.";
 /// Layout review on Linux: the Windows host's settings (SECPAR_REVIEW_WINDOWS_HOST).
 fn review_windows_host() -> bool {
     cfg!(feature = "ui-review") && std::env::var_os("SECPAR_REVIEW_WINDOWS_HOST").is_some()
@@ -835,7 +831,7 @@ fn setup_controllers() -> Result<(), String> {
 
 /// Wake on LAN, kept across restarts: a udev rule turns on magic-packet wake for wired cards (ethtool)
 /// as they appear, and NetworkManager is told to keep it. The same files the Arch package installs.
-/// Wi-Fi is left alone: with Wi-Fi wake on, the X250 (Intel 7265) froze going into deep sleep and
+/// Wi-Fi is left alone: with Wi-Fi wake on, the Linux laptop (Intel 7265) froze going into deep sleep and
 /// needed a hard restart, where three sleeps earlier in the same boot had resumed normally.
 #[cfg(any(target_os = "linux", test))]
 const WAKE_RULE: &str = r#"ACTION=="add", SUBSYSTEM=="net", KERNEL=="e*", RUN+="/bin/sh -c 'command -v ethtool >/dev/null && ethtool -s %k wol g || true'""#;

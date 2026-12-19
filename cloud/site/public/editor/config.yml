@@ -32,6 +32,7 @@ collections:
     fields:
       - { label: Title, name: title, widget: string }
       - { label: Date, name: date, widget: datetime, format: 'YYYY-MM-DD', date_format: 'D MMMM YYYY', time_format: false, picker_utc: true, default: '{{now}}' }
+      - { label: Author, name: author, widget: string, default: 'modnite' }
       - { label: Draft, name: draft, widget: boolean, default: false, required: false, hint: 'Drafts are saved but not shown on the blog.' }
       - { label: Summary, name: summary, widget: text, required: false, hint: 'Optional. Shown in the post list and feed; the first paragraph is used otherwise.' }
       - { label: Text, name: body, widget: markdown }

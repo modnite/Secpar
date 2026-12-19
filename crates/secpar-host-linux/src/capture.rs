@@ -184,7 +184,7 @@ fn description(
     // GPU frames (DMA-BUF) are imported by OpenGL (EGL) and colour-converted on the GPU, then read back as
     // the encoder's format, for any encoder. System-memory frames convert on the CPU. The last caps filter
     // is named "size": changing its caps resizes the running stream (see `Capture::set_size`).
-    // CPU conversion and scaling use up to four threads: one thread held an X250 to about 27 frames a second.
+    // CPU conversion and scaling use up to four threads: one thread held a Linux laptop to about 27 frames a second.
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
     let (convert, scale) = (format!("videoconvert n-threads={threads}"), format!("videoscale n-threads={threads}"));
     let convert = if source.contains("memory:DMABuf") { "glupload ! glcolorconvert ! gldownload".to_string() } else { convert.clone() };
@@ -194,7 +194,7 @@ fn description(
         // plane: the layout clients unpack. rawvideoparse reads the same bytes as that NV12 frame, in
         // new buffers. Relabelling the caps instead left Y444 video metadata on the buffers, which
         // encoders on GStreamer 1.28 refuse (the stream never started). The VA encoders read
-        // rawvideoparse's buffers in the wrong layout (scrambled colours on an X250); passing them
+        // rawvideoparse's buffers in the wrong layout (scrambled colours on a Linux laptop); passing them
         // through videoconvert first gives them frames they read correctly, and costs others nothing.
         let (w, h) = packed_size(native, options);
         format!("{convert} ! {scale} ! videorate drop-only=true ! capsfilter name=size caps=video/x-raw,format=Y444,colorimetry=bt709,framerate={fps}/1,width={w},height={h} ! rawvideoparse use-sink-caps=false format=nv12 width={w} height={} framerate={fps}/1 colorimetry=bt709 ! videoconvert n-threads={threads} ! video/x-raw,format=NV12", h * 2)
@@ -223,12 +223,12 @@ struct Lane {
 }
 /// The portal's stream as plain system-memory frames. KDE offers GPU buffers with tiling modifiers that
 /// the GStreamer plugins can't always import ("error alloc buffers", "Invalid caps ... DMABuf"). On
-/// an X250 the VA import of its DMA-BUF frames also fails on a driver size mismatch, and converting
+/// a Linux laptop the VA import of its DMA-BUF frames also fails on a driver size mismatch, and converting
 /// system frames on the GPU measured slower than on the CPU, so frames are copied. `keepalive-time`
 /// resends the last frame while the screen is still: Wayland only sends frames when something changes.
 ///
 /// `gpu_first` puts GPU (DMA-BUF) frames first. That suits a separate graphics card. On integrated graphics
-/// the same chip draws the desktop, converts the frames and encodes them: an X250 showing a WebGL page
+/// the same chip draws the desktop, converts the frames and encodes them: a Linux laptop showing a WebGL page
 /// streamed 5 to 9 frames a second converting on the GPU and 9 to 13 copying, so copies come first there.
 fn source_variants(base: &str, fps: u32, native: (u32, u32), gpu_first: bool) -> Vec<String> {
     let keepalive = (2000 / fps.max(1)).max(10);

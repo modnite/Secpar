@@ -29,6 +29,9 @@ pub enum Command {
     /// switch for a running stream, so this stops it and starts it again on the same route, as the
     /// Android client does when full colour is too slow.
     FullColour(bool),
+    /// Ask for the same stream again at another frame rate and bitrate ceiling (kb/s, 0 = the
+    /// host's own ceiling). A restart on the same route, as for full colour.
+    Rate(u32,u32),
     Clipboard(String),
     ClipboardSharing(bool),
     /// Start or stop sending this device's microphone (hosts that list `mic`).
@@ -584,10 +587,11 @@ pub async fn run_with(
     .map_err(|_| "Stream socket setup failed")??;
     let (peer, mut packets) = Peer::new(socket);
     let mut peer = peer;
-    let start_message=|w:u32,h:u32,display:&str,chroma444:bool|json!({"t":"stream.start","w":w,"h":h,"fps":options.fps,"maxKbps":options.max_kbps,"codecs":["h264"],"audio":options.audio,"cands":cands,"display":display,"chroma":if chroma444 {"444"} else {""}});
-    control::send(&mut conn.socket,start_message(options.width,options.height,&options.display,options.chroma444)).await?;
-    // What the stream is now, so a restart for full colour keeps the size and display picked since.
+    let start_message=|w:u32,h:u32,display:&str,chroma444:bool,fps:u32,kbps:u32|json!({"t":"stream.start","w":w,"h":h,"fps":fps,"maxKbps":kbps,"codecs":["h264"],"audio":options.audio,"cands":cands,"display":display,"chroma":if chroma444 {"444"} else {""}});
+    control::send(&mut conn.socket,start_message(options.width,options.height,&options.display,options.chroma444,options.fps,options.max_kbps)).await?;
+    // What the stream is now, so a restart for full colour or a new rate keeps what was picked since.
     let (mut now_size,mut now_display)=((options.width,options.height),options.display.clone());
+    let (mut now_chroma,mut now_rate)=(options.chroma444,(options.fps,options.max_kbps));
     if let Some(kind)=pad_kind_message(&options.pad_kind,&conn.caps) {control::send(&mut conn.socket,kind).await?;}
     let mut clipboard_enabled=options.clipboard;
     if clipboard_enabled {control::send(&mut conn.socket,json!({"t":"clip.sub","on":true})).await?;}
@@ -651,9 +655,16 @@ pub async fn run_with(
                 Some(Command::FullColour(on))=>if control_down.is_none() {
                     // The new stream.ready carries a new session, which resets the receiver.
                     ctl(&mut conn.socket,false,json!({"t":"stream.stop"})).await?;
-                    ctl(&mut conn.socket,false,start_message(now_size.0,now_size.1,&now_display,on)).await?;
+                    now_chroma=on;
+                    ctl(&mut conn.socket,false,start_message(now_size.0,now_size.1,&now_display,on,now_rate.0,now_rate.1)).await?;
                     // The old session is over from here: its goodbye, which can beat the new
                     // stream.ready here, must not end the stream (owner, 2026-12-13).
+                    receiver=None;session_id=None;high_seq=None;restart_at=Some(Instant::now());
+                },
+                Some(Command::Rate(fps,kbps))=>if control_down.is_none() && now_rate!=(fps,kbps) {
+                    now_rate=(fps,kbps);
+                    ctl(&mut conn.socket,false,json!({"t":"stream.stop"})).await?;
+                    ctl(&mut conn.socket,false,start_message(now_size.0,now_size.1,&now_display,now_chroma,fps,kbps)).await?;
                     receiver=None;session_id=None;high_seq=None;restart_at=Some(Instant::now());
                 },
                 Some(Command::Keyframe)=>if let Some(r)=receiver.as_mut(){emit(r,&peer,Type::Idr,&[])?;},

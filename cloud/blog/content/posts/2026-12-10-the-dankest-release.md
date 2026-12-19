@@ -1,6 +1,7 @@
 ---
 title: "4.2.0 r69: the Dankest Release"
 date: 2026-12-10
+author: modnite
 draft: false
 ---
 
@@ -18,7 +19,7 @@ After this we go back to boring numbers: 4.2.1 and up. Enjoy it while it lasts.
 
 ## The journey, real quick
 
-- **Week one:** the fork becomes Secpar. Pairing through a relay so you can connect from anywhere, accounts with verified email, friends, and guest access you have to actually approve.
+- **Week one:** the fork becomes Secpar. A relay so you can reach your PC from anywhere, accounts with verified email, friends, and guest access you have to actually approve.
 - **Week one, still:** a Linux host. Wayland, KDE Plasma, PipeWire capture, gamepads, file transfer. Linux got the same features as Windows.
 - **4.0:** one desktop app that both hosts and connects, plus the Android client, all streaming to each other. In 4.0.9 the third-party streaming engines got ripped out. **Every device now streams with Secpar's own engine.**
 - **The 4.2.0 revisions:** this is where it went from "works" to "feels good". Frame pacing, latency, full colour (4:4:4) on devices that can handle it, Android TV and Chromecast, a stats bar, a whole lot of polish.
@@ -79,4 +80,4 @@ To everyone who sent logs (mostly me, from my laptop, lol), and to the robots wh
 
 Stay dank. ✌️
 
-— che
+— modnite

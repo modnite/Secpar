@@ -93,10 +93,14 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             sizeW = settings.resolution.first; sizeH = settings.resolution.second
             this.shareClipboard = settings.shareClipboard; audioOn = settings.playHostAudio
             fullColour = settings.fullColour
+            decoder = settings.decoder
+            fps = settings.frameRate; bitrateMbps = settings.bitrateMbps
+            com.pcremote.prs.CodecPicker.preference = settings.decoder
+            softwareDecoder = runCatching { com.pcremote.prs.CodecPicker.hasSoftware() }.getOrDefault(false)
         }
     }
 
-    // Leaving the stream ends the session: with "Send logs after each session" on, the log goes.
+    // Leaving the stream ends the session: with "Auto-send logs" on, the log goes.
     DisposableEffect(Unit) {
         val began = System.currentTimeMillis()
         onDispose {
@@ -153,7 +157,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 } },
                 guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
                 pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true)
-            created.setMuted(toolbar.muted)
+            created.setMuted(toolbar.muted); created.setVolume(toolbar.volume)
             pipe = created
             moving.set(false)
             created
@@ -433,6 +437,20 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
                 currentController.setFullColour(on)
             }
+            override fun setDecoder(preference: String) {
+                settings.decoder = preference
+                com.pcremote.prs.CodecPicker.preference = preference
+                moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
+                currentController.restart()
+            }
+            override fun setRate(fps: Int, bitrateMbps: Int) {
+                // Saved as the settings too, as the size is. The stream is asked for again.
+                settings.frameRate = fps; settings.bitrateMbps = bitrateMbps
+                val r = request(ctx, settings)
+                moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
+                currentController.setRate(r.fps, r.maxKbps)
+            }
+            override fun setVolume(v: Float) { pipe?.setVolume(v) }
             override fun selectSize(w: Int, h: Int) {
                 settings.resolution = w to h
                 currentController.selectSize(w, h); resize.asked(System.currentTimeMillis()); resizeTick++
@@ -445,6 +463,22 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     LaunchedEffect(box) { zoom.setContentSize(box.width.toFloat(), box.height.toFloat()) }
     Box(Modifier.fillMaxSize().background(Color.Black).onSizeChanged { box = it }) {
         val pic = streaming?.let { fit(box, it.w, it.h) }
+        // A captured mouse pushed past the picture's edge lets go into the black bar (LetterboxEscape).
+        val letterbox = remember { LetterboxEscape() }
+        val escapePic = rememberUpdatedState(pic); val escapeBox = rememberUpdatedState(box)
+        val escapeStream = rememberUpdatedState(streaming); val escapePipe = rememberUpdatedState(pipe)
+        fun escapes(event: android.view.MotionEvent): Boolean {
+            val p = escapePic.value ?: return false
+            val s = escapeStream.value ?: return false
+            val cur = escapePipe.value?.cursor?.value ?: return false
+            if (event.actionMasked != android.view.MotionEvent.ACTION_MOVE || !capture.hostRelative || cur.visible
+                || desktop.buttonsHeld || zoom.isZoomed || !event.isFromSource(android.view.InputDevice.SOURCE_MOUSE_RELATIVE)) { letterbox.reset(); return false }
+            var dx = event.getAxisValue(android.view.MotionEvent.AXIS_X); var dy = event.getAxisValue(android.view.MotionEvent.AXIS_Y)
+            for (i in 0 until event.historySize) {
+                dx += event.getHistoricalAxisValue(android.view.MotionEvent.AXIS_X, i); dy += event.getHistoricalAxisValue(android.view.MotionEvent.AXIS_Y, i)
+            }
+            return letterbox.moved(dx, dy, cur.x, cur.y, s.w, s.h, p.left, p.top, p.w, p.h, escapeBox.value.width, escapeBox.value.height)
+        }
         // the video surface, letterboxed to the stream's aspect
         AndroidView(
             factory = { context ->
@@ -452,7 +486,10 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                     captureView.set(this)
                     isFocusable = true
                     isFocusableInTouchMode = true
-                    setOnCapturedPointerListener { _, event -> capture.forwarding && desktop.mouse(event) }
+                    setOnCapturedPointerListener { _, event ->
+                        if (capture.forwarding && escapes(event)) { capture.escape(); true }
+                        else capture.forwarding && desktop.mouse(event)
+                    }
                     setOnGenericMotionListener { view, event ->
                         if (capture.relative && capture.forwarding && event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)) {
                             capture.refresh(); true
@@ -515,8 +552,10 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             val cursorKnown by remember(pipe) { pipe?.cursorKnown ?: MutableStateFlow(false) }.collectAsState()
             var cursorEverShown by remember(pipe) { mutableStateOf(false) }
             LaunchedEffect(hostCur.visible) { if (hostCur.visible) cursorEverShown = true }
-            LaunchedEffect(hostCur.visible, cursorKnown, cursorEverShown, hardwarePointerInView) {
-                if (hostCur.visible || !cursorKnown || !cursorEverShown) capture.setHostRelative(false)
+            // A pointer on another of the host's screens is hidden here, but no game asked for the mouse.
+            val elsewhere = LetterboxEscape.offScreen(hostCur.x, hostCur.y, streaming.w, streaming.h)
+            LaunchedEffect(hostCur.visible, cursorKnown, cursorEverShown, hardwarePointerInView, elsewhere) {
+                if (hostCur.visible || !cursorKnown || !cursorEverShown || elsewhere) capture.setHostRelative(false)
                 else if (hardwarePointerInView) {
                     delay(HostPointer.HIDDEN_MS)
                     // Not in the middle of a drag: capturing lets go of the held button. Windows
@@ -533,7 +572,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             val shapeNow = cursorShape
             val hoverIcon = when {
                 !hardwarePointerInView || !cursorKnown -> androidx.compose.ui.input.pointer.PointerIcon.Default
-                !hostCur.visible && !cursorEverShown -> androidx.compose.ui.input.pointer.PointerIcon.Default
+                !hostCur.visible && (!cursorEverShown || elsewhere) -> androidx.compose.ui.input.pointer.PointerIcon.Default
                 !hostCur.visible -> androidx.compose.ui.input.pointer.PointerIcon(
                     android.view.PointerIcon.getSystemIcon(ctx, android.view.PointerIcon.TYPE_NULL))
                 // "This device's look": the system's own pointer of the same kind.
@@ -545,7 +584,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             }
             Box(Modifier.fillMaxSize().pointerHoverIcon(hoverIcon).freeMouse(
                 androidx.compose.ui.geometry.Rect(pic.left.toFloat(),pic.top.toFloat(),(pic.left+pic.w).toFloat(),(pic.top+pic.h).toFloat()),
-                zoom,desktop,{capture.forwarding},{hardwarePointerInView=it}
+                zoom,desktop,{capture.forwarding},{hardwarePointerInView=it;capture.pointerInPicture(it)}
             ).pointerInput(toolbar.trackpad, pic) {
                 kotlinx.coroutines.coroutineScope {
                     val gestures = this

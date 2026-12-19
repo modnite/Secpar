@@ -100,7 +100,7 @@ unacceptable. Keep device focus/release safety. Remove website prose/fluff and
 model its writing as well as layout on Parsec. Linux client video/cursor performance
 is poor during playback; current desktop software OpenH264 decoder is a clear
 limitation. Add real hardware decoding with capability-based client choices and
-verify on the user's ThinkPad X250/CachyOS KDE Wayland. Detect actual hardware and
+verify on the user's Linux laptop (CachyOS, KDE Wayland). Detect actual hardware and
 driver support; do not pretend a decoder is accelerated because a plugin exists.
 
 Latest validation: Windows 3.6.0 is installed (UI and service). User confirms two

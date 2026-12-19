@@ -38,6 +38,8 @@ pub enum Ev {
     HWheel(i32),
     Key { vk: u16, down: bool },
     Unicode { unit: u16, down: bool },
+    /// Ctrl+Alt+Del. Windows ignores it from SendInput, so it goes through SendSAS instead.
+    Sas,
 }
 
 pub trait Emitter {
@@ -65,6 +67,11 @@ impl HeldSet {
     }
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty() && self.buttons.is_empty()
+    }
+    /// Ctrl and Alt both held, either side.
+    pub fn ctrl_alt(&self) -> bool {
+        let any = |vks: [u16; 3]| vks.iter().any(|v| self.keys.contains(v));
+        any([0x11, 0xA2, 0xA3]) && any([0x12, 0xA4, 0xA5])
     }
 }
 
@@ -218,6 +225,11 @@ impl<E: Emitter + Send + 'static> Input<E> {
             ClientMsg::Key { vk, down } => {
                 let vk = u16::try_from(*vk).ok().filter(|v| (1..=254).contains(v)).ok_or("bad_request")?;
                 if *down {
+                    // Delete with Ctrl and Alt held: the secure attention sequence, not a key.
+                    if vk == 0x2E && self.held.ctrl_alt() {
+                        self.e.emit(&[Ev::Sas]);
+                        return Ok(());
+                    }
                     // The client's own repeat of a held key: this computer repeats it already.
                     if !self.held.press_key(vk) {
                         return Ok(());
@@ -226,7 +238,10 @@ impl<E: Emitter + Send + 'static> Input<E> {
                     // Only the last key pressed repeats, as on a real keyboard.
                     self.typematic.set(repeats(vk).then_some(vk), self.delay);
                 } else {
-                    self.held.release_key(vk);
+                    // A Delete that went out as Ctrl+Alt+Del was never pressed here.
+                    if !self.held.release_key(vk) && vk == 0x2E {
+                        return Ok(());
+                    }
                     if self.typematic.current() == Some(vk) {
                         self.typematic.set(None, self.delay);
                     }
@@ -307,7 +322,13 @@ impl Emitter for SendInputEmitter {
         // the lock screen and UAC prompts live on another desktop: inject where the user sees
         crate::win::desk::follow();
         crate::win::desk::keep_awake();
-        let inputs: Vec<INPUT> = evs.iter().map(to_input).collect();
+        if evs.contains(&Ev::Sas) {
+            send_sas();
+        }
+        let inputs: Vec<INPUT> = evs.iter().filter(|e| **e != Ev::Sas).map(to_input).collect();
+        if inputs.is_empty() {
+            return;
+        }
         // SAFETY: `inputs` is a valid slice of initialised INPUT structs.
         let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent as usize != inputs.len() {
@@ -317,6 +338,40 @@ impl Emitter for SendInputEmitter {
             }
         }
     }
+}
+
+/// Ctrl+Alt+Del on this computer: SendSAS from sas.dll. The host runs as SYSTEM; the
+/// SoftwareSASGeneration policy must allow services (1 or 3), so it is set once when unset.
+fn send_sas() {
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    static POLICY: std::sync::Once = std::sync::Once::new();
+    POLICY.call_once(|| {
+        let key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+        let set = std::process::Command::new("reg")
+            .args(["query", key, "/v", "SoftwareSASGeneration"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !set {
+            let _ = std::process::Command::new("reg")
+                .args(["add", key, "/v", "SoftwareSASGeneration", "/t", "REG_DWORD", "/d", "3", "/f"])
+                .output();
+        }
+    });
+    // SAFETY: sas.dll's SendSAS takes one BOOL (FALSE: called by a service, not an app).
+    unsafe {
+        let Ok(lib) = LoadLibraryW(w!("sas.dll")) else {
+            crate::log::line("input: Ctrl+Alt+Del: sas.dll not found");
+            return;
+        };
+        let Some(f) = GetProcAddress(lib, s!("SendSAS")) else {
+            crate::log::line("input: Ctrl+Alt+Del: no SendSAS");
+            return;
+        };
+        let send: unsafe extern "system" fn(i32) = std::mem::transmute(f);
+        send(0);
+    }
+    crate::log::line("input: Ctrl+Alt+Del sent");
 }
 
 fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -368,6 +423,7 @@ fn to_input(ev: &Ev) -> INPUT {
             key(vk, scan, f)
         }
         Ev::Unicode { unit, down } => key(0, unit, if down { KEYEVENTF_UNICODE } else { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP }),
+        Ev::Sas => unreachable!("Ctrl+Alt+Del goes through SendSAS"),
     }
 }
 
@@ -433,6 +489,24 @@ mod tests {
         let got = keys(&rec);
         assert!(!got[3..].contains(&(0x41, true)), "only the last key pressed repeats: {got:?}");
         assert!(got.iter().filter(|k| **k == (0x42, true)).count() >= 3);
+    }
+
+    #[test]
+    fn ctrl_alt_del_goes_out_as_the_secure_attention_sequence() {
+        let rec = Rec::default();
+        let mut i = Input::with_timing(rec.clone(), Rect::default(), Duration::from_secs(5), Duration::from_secs(5));
+        for (vk, down) in [(0xA2, true), (0xA4, true), (0x2E, true), (0x2E, false), (0xA4, false), (0xA2, false)] {
+            i.handle(&ClientMsg::Key { vk, down }).unwrap();
+        }
+        let got = rec.0.lock().unwrap().clone();
+        assert!(got.contains(&Ev::Sas), "{got:?}");
+        assert!(!keys(&rec).iter().any(|k| k.0 == 0x2E), "Delete itself never reaches this computer");
+        // Delete alone is still Delete.
+        let rec = Rec::default();
+        let mut i = Input::with_timing(rec.clone(), Rect::default(), Duration::from_secs(5), Duration::from_secs(5));
+        i.handle(&ClientMsg::Key { vk: 0x2E, down: true }).unwrap();
+        i.handle(&ClientMsg::Key { vk: 0x2E, down: false }).unwrap();
+        assert_eq!(keys(&rec), vec![(0x2E, true), (0x2E, false)]);
     }
 
     #[test]

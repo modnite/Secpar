@@ -77,21 +77,20 @@ Browsing or changing the host's disks (`fs.list`, `fs.get`, `fs.mkdir`, `fs.rena
 
 ## Friends page controls
 
-Sign in and sign out on Computers. On Windows and Linux, friends are a folded section at
-the bottom of Computers, next to Connected to this computer and Paired devices. Friend and
-connection requests wait at the top of Computers. A notification's Allow or Deny answers in
-its own process, then signals the open window to refresh; the window closes the
-notification of any request answered elsewhere. Android keeps a Friends tab with Refresh
-and separates friend requests, connection requests and accepted friends. Search has its own expandable
-section. Visibility and notification switches are in Friend settings.
+Friends is its own tab on desktop and Android. It has an Add a friend field, one Requests
+card with Accept and Decline (the tab shows how many are waiting), and one row per friend.
+"N computers ›" on a friend opens their computers on Computers, where they are listed under
+the friend's username after your own computers. The gear on a friend sets Allow to connect
+(Ask first or Any time), Use the keyboard, Use the mouse, Browse your files, Use their
+microphone and Use their camera. The … menu has Remove, which asks again before it acts,
+and Block, which moves the person to Blocked. Connection requests wait on Computers and in
+a notification; answering one clears the other on every device.
 
-The glyphs beside an accepted friend's name show keyboard access, mouse access and
-connection policy. Accent means allowed; muted means blocked or approval required.
-A check means connect any time. A question mark means ask first. Hover or long-press
-for a label. The permission menu keeps the existing controls and server checks.
+When the owner changes a connected friend's keyboard, mouse, microphone or camera, the host
+sends an `access` message and the friend's stream shows a line such as "Keyboard access off".
 
 Windows, Linux and Android read the same `/v1/friend-computers` directory. Desktop
 refreshes it every20 seconds and Android every30 seconds while the home UI is active.
 A host must send the sharing, relay and computer identity fields introduced after
-3.16.8. Pairing by link does not create that account directory entry. Discovery still
+3.16.8. Discovery still
 requires an accepted friendship, an online host and sharing enabled.

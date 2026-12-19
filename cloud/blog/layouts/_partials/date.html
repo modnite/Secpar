@@ -1,1 +1,1 @@
-<time datetime="{{ .Date.Format "2006-01-02" }}">{{ .Date.Format "2 January 2006" }}</time>
+<p class="byline"><time datetime="{{ .Date.Format "2006-01-02" }}">{{ .Date.Format "2 January 2006" }}</time>{{ with .Params.author }} · <a class="author" href="https://github.com/{{ . }}">{{ . }}</a>{{ end }}</p>

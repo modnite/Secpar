@@ -13,13 +13,30 @@ class DesktopCapture(private val releaseInput: () -> Unit, private val nativeCap
     var hostRelative = false; private set
     private var hostReleased = false
     /** A mouse sends movements, captured: chosen by the person, or asked for by the host. */
-    val relative get() = !freePointer || (hostRelative && !hostReleased)
+    val relative get() = !freePointer || (hostRelative && !hostReleased && !escaped)
+    /** The mouse pushed past the picture into a black bar (LetterboxEscape): free until it has
+     * left the picture and comes back over it. */
+    var escaped = false; private set
+    private var leftPicture = false
 
     fun setHostRelative(on: Boolean) {
         if (on == hostRelative) return
         hostRelative = on
-        if (!on) hostReleased = false
+        if (!on) { hostReleased = false; escaped = false }
         refresh()
+    }
+    /** Let go into a black bar, so the stream bar there can be reached. */
+    fun escape() {
+        if (!hostRelative || hostReleased || escaped) return
+        escaped = true
+        leftPicture = false
+        refresh()
+    }
+    /** Where the free mouse is: back over the picture after leaving it, the host gets it again. */
+    fun pointerInPicture(inside: Boolean) {
+        if (!escaped) return
+        if (!inside) leftPicture = true
+        else if (leftPicture) { escaped = false; refresh() }
     }
     /** The capture shortcut while the host holds the mouse: back to a free pointer until the host shows its own again. */
     fun releaseHost() {

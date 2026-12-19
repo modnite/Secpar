@@ -69,8 +69,8 @@ Wayland itself for older hosts.
 - Win+L may not be blockable by a hook on every Windows version. Not verified.
 - Linux on Wayland: the client asks the compositor to pass its shortcuts with the
   `keyboard-shortcuts-inhibit` protocol (`desktop/src/wayland_keys.rs`) while the stream has
-  the keyboard. On KDE Plasma 6.8 (the X250) Super reaches the host and the launcher stays
-  closed; checked 2026-12-04 by streaming the X250's client into the main PC. On X11 the client grabs the keyboard for its own window instead
+  the keyboard. On KDE Plasma 6.8 (the Linux laptop) Super reaches the host and the launcher stays
+  closed; checked 2026-12-04 by streaming the Linux laptop's client into the main PC. On X11 the client grabs the keyboard for its own window instead
   (`desktop/src/x11_keys.rs`, 4.2.0-r69), on a connection of its own, with XKB detectable
   auto-repeat so held keys repeat on the host. While the grab is up, volume and media keys go
   to the host too.

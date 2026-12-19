@@ -82,6 +82,8 @@ impl Buffer {
 }
 /// Stream audio muted on this computer only. Silence still plays, so unmuting is instant and in sync.
 pub static MUTED: AtomicBool = AtomicBool::new(false);
+/// Stream volume on this computer, 0 to 100. Applied to the decoded sound before it plays.
+pub static VOLUME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 pub struct Audio {
     decoder: opus::Decoder,
     buffer: Arc<Mutex<Buffer>>,
@@ -197,6 +199,10 @@ impl Audio {
         let mut pcm = [0f32; 5760 * 2];
         if let Ok(n) = self.decoder.decode_float(packet, &mut pcm, false) {
             if MUTED.load(Ordering::Relaxed) { pcm[..n * 2].fill(0.); }
+            else {
+                let v = VOLUME.load(Ordering::Relaxed).min(100);
+                if v < 100 { let g = (v as f32 / 100.).powi(2); pcm[..n * 2].iter_mut().for_each(|s| *s *= g); }
+            }
             #[cfg(target_os = "linux")]
             if let Some(pulse) = self.pulse.as_mut() { pulse.packet(&pcm[..n*2]); return; }
             self.buffer.lock().unwrap().push(&pcm[..n * 2]);

@@ -28,7 +28,9 @@ private fun modifierBit(vk: Int): Int = when (vk) {
 /** Keys are pressed in order and released in reverse order. Windows virtual-key codes. */
 enum class Shortcut(private vararg val vks: Int) {
     WIN(VK_LWIN), ALT_TAB(VK_MENU, 0x09), COPY(VK_CONTROL, 0x43), PASTE(VK_CONTROL, 0x56), ESC(0x1B),
-    PLAY_PAUSE(0xB3), PREV(0xB1), NEXT(0xB0), VOL_DOWN(0xAE), VOL_UP(0xAF), MUTE(0xAD);
+    PLAY_PAUSE(0xB3), PREV(0xB1), NEXT(0xB0), VOL_DOWN(0xAE), VOL_UP(0xAF), MUTE(0xAD),
+    // The host turns Delete with Ctrl and Alt held into the secure attention sequence.
+    CTRL_ALT_DEL(VK_CONTROL, VK_MENU, 0x2E);
 
     fun events(): List<KeyEvt> = chord(vks.toList())
 

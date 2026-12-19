@@ -73,7 +73,7 @@ enum DecodeError { Invalid, Dimensions, Device, Backpressure }
 enum AsyncFault { Device, Slow }
 /// Hardware decoding gives way to software only when it is slow for most of two seconds. Three slow
 /// frames in a row used to be enough: a laptop's GPU clocking up under the first large keyframes
-/// tripped it, and software then managed a fraction of the frames (6 to 14 of 60 on a ThinkPad T480).
+/// tripped it, and software then managed a fraction of the frames (6 to 14 of 60 on a Windows laptop).
 struct DecodeBudget { limit:Duration, recent:VecDeque<bool>, window:usize, warmup:u32 }
 impl DecodeBudget {
     fn new(fps:u32)->Self {

@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix="secpar-archpkg-") as temp:
         'KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"\n')
     (work/"secpar-uhid.conf").write_text("uhid\n")
     # Wake on LAN: magic-packet wake for wired cards (ethtool) as they appear, kept by NetworkManager.
-    # Not Wi-Fi: Wi-Fi wake froze an X250 going into deep sleep. The window's Wake on LAN setup writes
+    # Not Wi-Fi: Wi-Fi wake froze a Linux laptop going into deep sleep. The window's Wake on LAN setup writes
     # the same files on AppImage installs.
     (work/"60-secpar-wake.rules").write_text(
         r"""ACTION=="add", SUBSYSTEM=="net", KERNEL=="e*", RUN+="/bin/sh -c 'command -v ethtool >/dev/null && ethtool -s %k wol g || true'"

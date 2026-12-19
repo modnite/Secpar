@@ -97,9 +97,9 @@ impl Settings {
     pub(crate) fn quality_rows(&mut self,ui:&mut egui::Ui) {
         let chosen=SIZES.iter().position(|(_,s)|*s==(self.width,self.height)).unwrap_or(1);
         let labels:Vec<&str>=SIZES.iter().map(|(l,_)|*l).collect();
-        if let Some(i)=design::choice_row(ui,"client-resolution","Resolution",&labels,chosen) {(self.width,self.height)=SIZES[i].1;}
+        if let Some(i)=design::tip(ui,"The size of the picture asked for. Native is the host's own screen size.",|ui|design::choice_row(ui,"client-resolution","Resolution",&labels,chosen)) {(self.width,self.height)=SIZES[i].1;}
         let rates=["60","90","120"];
-        if let Some(i)=design::choice_row(ui,"client-fps","Frame rate",&rates,RATES.iter().position(|r|*r==self.fps).unwrap_or(0)) {self.fps=RATES[i];}
+        if let Some(i)=design::tip(ui,"Frames per second asked for. Higher is smoother and uses more bandwidth.",|ui|design::choice_row(ui,"client-fps","Frame rate",&rates,RATES.iter().position(|r|*r==self.fps).unwrap_or(0))) {self.fps=RATES[i];}
     }
     pub fn ui(&mut self,ui:&mut egui::Ui)->bool {
         let old=self.clone();
@@ -108,23 +108,23 @@ impl Settings {
             let width=design::value_width(ui);
             self.quality_rows(ui);
             let near=if self.kbps==0 {0} else {BITRATES.iter().enumerate().skip(1).min_by_key(|(_,k)|k.abs_diff(self.kbps)).map(|(i,_)|i).unwrap_or(4)};
-            if let Some(i)=design::steps_row(ui,"Bitrate",&BITRATE_LABELS,near) {self.kbps=BITRATES[i];}
-            design::switch_row(ui,&mut self.full_colour,"Full colour (4:4:4)");
+            if let Some(i)=design::tip(ui,"The most video data per second. Automatic picks it from the size and frame rate and lowers it on a weak network.",|ui|design::steps_row(ui,"Bitrate",&BITRATE_LABELS,near)) {self.kbps=BITRATES[i];}
+            design::tip(ui,"Sharper coloured text, at about twice the bandwidth.",|ui|design::switch_row(ui,&mut self.full_colour,"Full colour (4:4:4)"));
             let hardware=video::hardware_available();
             egui::CollapsingHeader::new("Advanced").id_salt("client-advanced").show(ui,|ui| {
-                design::row(ui,"Decoder",|ui| {
+                design::tip(ui,"How this computer turns the stream back into a picture. Automatic tries the GPU first.",|ui|design::row(ui,"Decoder",|ui| {
                     egui::ComboBox::from_id_salt("client-decoder").icon(design::chevron).width(design::fit(ui,width,&(self.decoder.label()).to_string())).selected_text(self.decoder.label()).show_ui(ui,|ui| {
                         ui.selectable_value(&mut self.decoder,video::Preference::Automatic,video::Preference::Automatic.label());
                         if hardware!=Some(false) {ui.selectable_value(&mut self.decoder,video::Preference::HARDWARE,video::Preference::HARDWARE.label());}
                         ui.selectable_value(&mut self.decoder,video::Preference::Software,video::Preference::Software.label());
                     });
-                });
+                }));
                 if let Some(active)=&self.active_decoder {ui.label(egui::RichText::new(active).size(12.).color(design::MUTED));}
             });
         });
         design::group(ui,"Sound and clipboard",|ui| {
-            design::switch_row(ui,&mut self.audio,"Play sound here");
-            design::switch_row(ui,&mut self.clipboard,"Share clipboard");
+            design::tip(ui,"Plays the other computer's sound on this one.",|ui|design::switch_row(ui,&mut self.audio,"Play sound here"));
+            design::tip(ui,"Copy on one computer, paste on the other.",|ui|design::switch_row(ui,&mut self.clipboard,"Share clipboard"));
         });
         design::group(ui,"Microphone and camera",|ui| {
             // What the stream bar's microphone and camera send. The bar can change them too.
@@ -134,24 +134,25 @@ impl Settings {
                 ("client-cam","Camera",crate::sources::FIRST_CAMERA,&mut self.cam_source,crate::sources::cameras(Some(ui.ctx()))),
             ] {
                 let shown=crate::sources::label(chosen,default);
-                design::row(ui,label,|ui| {
+                let tip=if id=="client-mic" {"The microphone sent when you turn it on in the stream bar."} else {"The camera sent when you turn it on in the stream bar."};
+                design::tip(ui,tip,|ui|design::row(ui,label,|ui| {
                     egui::ComboBox::from_id_salt(id).icon(design::chevron).width(design::fit(ui,width,&shown)).selected_text(shown.clone()).show_ui(ui,|ui| {
                         if ui.selectable_label(chosen.is_empty(),default).clicked(){chosen.clear();}
                         for name in &names {
                             if ui.selectable_label(chosen==name,name).clicked(){*chosen=name.clone();}
                         }
                     });
-                });
+                }));
             }
         });
         design::group(ui,"Keyboard and mouse",|ui| {
-            design::switch_row(ui,&mut self.system_keys,"Send system shortcuts");
+            design::tip(ui,"Win, Alt+Tab, Alt+F4 and the like go to the other computer while you stream.",|ui|design::switch_row(ui,&mut self.system_keys,"Send system shortcuts"));
             let width=design::value_width(ui);
-            design::row(ui,"Release keys",|ui| {
+            design::tip(ui,"Hold these to get your keyboard and mouse back during a stream.",|ui|design::row(ui,"Release keys",|ui| {
                 egui::ComboBox::from_id_salt("client-escape").icon(design::chevron).width(design::fit(ui,width,&(self.escape.label()).to_string())).selected_text(self.escape.label()).show_ui(ui,|ui| {
                     for keys in keys::EscapeKeys::ALL {ui.selectable_value(&mut self.escape,keys,keys.label());}
                 });
-            });
+            }));
             // The release keys combine with a letter for the other stream shortcuts.
             let full=ui.available_width();
             let value=design::value_width(ui);
@@ -166,17 +167,17 @@ impl Settings {
                 });
             }
             // Text, hand and resize cursors from the host: its picture of them, or this computer's own.
-            if let Some(i)=design::pills_row(ui,"Cursor",&["Host's arrow","My arrow"],self.device_cursors as usize) {self.device_cursors=i==1;}
+            if let Some(i)=design::tip(ui,"Text, hand and resize pointers as the other computer draws them, or as this one does.",|ui|design::pills_row(ui,"Cursor",&["Host's arrow","My arrow"],self.device_cursors as usize)) {self.device_cursors=i==1;}
         });
         design::group(ui,"Controllers",|ui| {
             let width=design::value_width(ui);
-            design::row(ui,"Appears as",|ui| {
+            design::tip(ui,"The controller the other computer sees when you plug one in here.",|ui|design::row(ui,"Appears as",|ui| {
                 egui::ComboBox::from_id_salt("client-controller").icon(design::chevron).width(design::fit(ui,width,&(controller_label(&self.controller)).to_string())).selected_text(controller_label(&self.controller)).show_ui(ui,|ui| {
                     for (kind,label) in CONTROLLERS {
                         if ui.selectable_label(self.controller==kind,label).clicked(){self.controller=kind.into();}
                     }
                 });
-            });
+            }));
         });
         if !self.note.is_empty(){ui.label(&self.note);}
         *self!=old

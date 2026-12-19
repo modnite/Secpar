@@ -2,7 +2,7 @@
 //! R8 luma and an RG8 chroma texture by two tiny pixel shaders. The window's Direct3D 12 renderer
 //! opens those textures through shared handles and waits on a shared fence before reading them;
 //! the OpenGL fallback samples them through WGL_NV_DX_interop2 (gpu.rs). Nothing goes back to system memory, which on
-//! integrated graphics cost more than the decoding itself (a ThinkPad T480 fell back to the
+//! integrated graphics cost more than the decoding itself (a Windows laptop fell back to the
 //! software decoder at 1080p 4:4:4).
 //!
 //! The textures form a small ring. A slot is written only while no `GpuFrame` refers to it, so

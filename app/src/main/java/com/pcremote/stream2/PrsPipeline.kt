@@ -172,6 +172,7 @@ class PrsPipeline(
     fun audioDetails() = audio.details()
     fun reopenAudio() = audio.reopen()
     fun setMuted(on: Boolean) = audio.setMuted(on)
+    fun setVolume(v: Float) { audio.volume = v }
     fun sendMic(number: Int, payload: ByteArray) { if (!closed) receiver.sendMic(number, payload) }
     fun sendCam(number: Int, payload: ByteArray) { if (!closed) receiver.sendCam(number, payload) }
     val cursor: StateFlow<Cursor> get() = receiver.cursor

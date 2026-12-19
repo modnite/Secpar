@@ -102,7 +102,7 @@ fn key(vk: u16, down: bool) -> Value {
     json!({"t":"key","vk":vk,"down":down})
 }
 /// Whether the keyboard is still this app's. Any window of this process counts: comparing with the
-/// one window handle tripped the hook on a T480 at every key, which then reached the window path
+/// one window handle tripped the hook on a Windows laptop at every key, which then reached the window path
 /// without Shift or Ctrl.
 fn is_foreground(hwnd: usize) -> bool {
     // SAFETY: plain queries.
@@ -140,7 +140,7 @@ fn handle(message: u32, info: &KBDLLHOOKSTRUCT) -> bool {
     // Input injected by other software stays here: a laptop's Fn functions (brightness, airplane mode,
     // settings) arrive as injected keys, as do on-screen keyboards and remote tools. The window path
     // still sends injected typing to the host. The Windows key is the exception: some laptops' drivers
-    // (the T480's) re-inject every physical key, and Windows opens Start before any window sees an
+    // (the Windows laptop's) re-inject every physical key, and Windows opens Start before any window sees an
     // injected Win, so it goes to the host here. Keys a Secpar host on this computer injected for its
     // own remote user are never taken.
     if info.flags & LLKHF_INJECTED != 0 {
