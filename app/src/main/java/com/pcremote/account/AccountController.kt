@@ -219,6 +219,7 @@ class AccountController(
         guestGeneration++; guestJob?.cancel()
         stopPreviews()
         session = null; api = null
+        Avatars.clear()
         mutable.value = AccountUi(ready = true, busy = true)
         changes.value++
         scope.launch {
@@ -251,14 +252,16 @@ class AccountController(
         refreshJob = scope.launch {
             try {
                 // All five at once: the lists show after one round trip, not five.
-                val (computers, friends, blocked, requests, shared) = kotlinx.coroutines.coroutineScope {
+                val (computers, friends, blocked, requests, shared, me) = kotlinx.coroutines.coroutineScope {
                     fun <T> optional(call: suspend () -> T) = async { runCatching { call() }.onFailure { if (it is CancellationException) throw it }.getOrNull() }
                     val computers = async { service.computers() }
                     val friends = optional { service.friends() }
                     val blocked = optional { service.blocks() }
                     val requests = optional { service.requests() }
                     val shared = optional { service.friendComputers() }
-                    Refreshed(computers.await(), friends.await(), blocked.await(), requests.await(), shared.await())
+                    // The profile too, so a photo set on another device shows here.
+                    val me = optional { service.me() }
+                    Refreshed(computers.await(), friends.await(), blocked.await(), requests.await(), shared.await(), me.await())
                 }
                 if (epoch != generation) return@launch
                 val removed = withContext(io) {
@@ -268,10 +271,12 @@ class AccountController(
                 }
                 if (epoch != generation) return@launch
                 mutable.value = state.value.copy(computers = computers, error = null,
+                    user = me?.takeIf { it.id == state.value.user?.id } ?: state.value.user,
                     friends = friends ?: state.value.friends, blocked = blocked ?: state.value.blocked,
                     requests = requests ?: state.value.requests, friendComputers = shared ?: state.value.friendComputers)
                 if (removed) changes.value++
                 if (shared != null) syncPreviews(service, shared)
+                Avatars.fetchMissing(scope, service)
                 if (refreshAgain) { refreshAgain = false; scope.launch { refresh() } }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -509,7 +514,7 @@ class AccountController(
         scope.launch {
             try {
                 val people = service.directory(query)
-                if (epoch == generation) mutable.value = state.value.copy(people = people)
+                if (epoch == generation) { mutable.value = state.value.copy(people = people); Avatars.fetchMissing(scope, service) }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch
@@ -532,6 +537,31 @@ class AccountController(
                 if (epoch != generation) return@launch
                 if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
                 else mutable.value = state.value.copy(user = state.value.user?.copy(visible = !visible), error = message(e))
+            }
+        }
+    }
+
+    /** Sets the profile photo: [jpeg] from Avatars.prepare, or null to remove it. [done] gets null or the words to show. */
+    fun setPhoto(jpeg: ByteArray?, done: (String?) -> Unit = {}) {
+        val service = api ?: return
+        val user = state.value.user ?: return
+        if (session == null) return
+        val epoch = generation
+        mutable.value = state.value.copy(working = true, error = null)
+        scope.launch {
+            try {
+                val version = if (jpeg == null) { service.removePhoto(); null } else service.setPhoto(jpeg)
+                if (epoch != generation) return@launch
+                // Kept at once, so it shows without a download.
+                if (jpeg != null && version != null) withContext(io) { Avatars.store(user.handle, version, jpeg) }
+                Avatars.note(user.handle, version)
+                mutable.value = state.value.copy(user = state.value.user?.copy(avatar = version), working = false)
+                done(null)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (epoch != generation) return@launch
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
+                else { mutable.value = state.value.copy(working = false); done(message(e)) }
             }
         }
     }
@@ -701,4 +731,4 @@ class AccountController(
         ?: "Connection failed"
 }
 
-private data class Refreshed(val computers: List<OwnedComputer>, val friends: List<Friend>?, val blocked: List<AccountUser>?, val requests: List<ConnectionRequest>?, val shared: List<FriendComputer>?)
+private data class Refreshed(val computers: List<OwnedComputer>, val friends: List<Friend>?, val blocked: List<AccountUser>?, val requests: List<ConnectionRequest>?, val shared: List<FriendComputer>?, val me: AccountUser?)

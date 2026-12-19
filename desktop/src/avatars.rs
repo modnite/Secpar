@@ -210,7 +210,11 @@ mod tests {
 #[cfg(feature = "ui-review")]
 pub fn review_photos() -> Option<String> {
     let page = std::env::var("SECPAR_REVIEW_PAGE").unwrap_or_default();
-    if !page.contains("photo") { return None; }
+    if !page.contains("photo") {
+        // As the service would say: no photos, so none left from an earlier review run shows.
+        for h in ["player", "jamie", "rook", "sasha"] { note(h, None); }
+        return None;
+    }
     // A soft two-colour gradient with a lighter round "face", different per person.
     let make = |a: [u8; 3], b: [u8; 3]| {
         let side = 256u32;

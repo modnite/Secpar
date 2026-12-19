@@ -83,7 +83,10 @@ fun AvatarButton(handle: String, label: String, onClick: () -> Unit, modifier: M
         .clip(androidx.compose.foundation.shape.CircleShape)
         .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label, onClick = onClick)
         .semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
-        Box(Modifier.size(32.dp).clip(androidx.compose.foundation.shape.CircleShape).background(c.accent), contentAlignment = Alignment.Center) {
+        val photo = com.pcremote.account.rememberAvatar(handle)
+        if (photo != null) androidx.compose.foundation.Image(photo, null, Modifier.size(32.dp).clip(androidx.compose.foundation.shape.CircleShape),
+            contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+        else Box(Modifier.size(32.dp).clip(androidx.compose.foundation.shape.CircleShape).background(c.accent), contentAlignment = Alignment.Center) {
             Text(initial, color = c.onAccent, style = MaterialTheme.typography.labelLarge)
         }
     }

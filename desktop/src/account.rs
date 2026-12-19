@@ -455,6 +455,8 @@ pub struct Panel {
     security: crate::security::Panel,
     /// A photo being picked and shrunk on its own thread: the JPEG, None when cancelled, or why not.
     photo_pick: Option<std::sync::mpsc::Receiver<Result<Option<Vec<u8>>, String>>>,
+    /// The last note came from a photo change, so Settings shows it under the account.
+    photo_note: bool,
     /// Pictures from friends' previews waiting to become textures.
     friend_frames: Vec<(String, Option<previews::Picture>)>,
     note: String,
@@ -588,7 +590,7 @@ impl Panel {
                         vec![]
                     },
                     blocked: vec![],
-                    form: Default::default(), security: crate::security::Panel::review(), photo_pick: None,
+                    form: Default::default(), security: crate::security::Panel::review(), photo_pick: None, photo_note: false,
                     friend_frames: Vec::new(),
                     note: if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("blocked-note")) { BLOCKED_NOTE.into() } else { String::new() },
                     query: String::new(),
@@ -641,7 +643,7 @@ impl Panel {
             user: None,
             friends: vec![],
             blocked: vec![],
-            form: Default::default(), security: Default::default(), photo_pick: None,
+            form: Default::default(), security: Default::default(), photo_pick: None, photo_note: false,
             friend_frames: Vec::new(),
             note: String::new(),
             query: String::new(),
@@ -672,9 +674,9 @@ impl Panel {
                     if let Some(done) = self.photo_pick.as_ref().and_then(|rx| rx.try_recv().ok()) {
                         self.photo_pick = None;
                         match done {
-                            Ok(Some(jpeg)) => self.send(Command::SetPhoto(jpeg)),
+                            Ok(Some(jpeg)) => { self.note.clear(); self.photo_note = true; self.send(Command::SetPhoto(jpeg)) }
                             Ok(None) => {}
-                            Err(note) => self.note = note,
+                            Err(note) => { self.note = note; self.photo_note = true; }
                         }
                     }
                     let picking = self.photo_pick.is_some();
@@ -694,14 +696,17 @@ impl Panel {
                                 if ui.add_enabled(enabled, egui::Label::new(egui::RichText::new(label).size(12.5).color(design::ACCENT)).sense(egui::Sense::click()))
                                     .on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { pick = true; }
                                 if has_photo && ui.add_enabled(enabled, egui::Label::new(egui::RichText::new("Remove").size(12.5).color(design::MUTED)).sense(egui::Sense::click()))
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.send(Command::RemovePhoto); }
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.note.clear(); self.photo_note = true; self.send(Command::RemovePhoto); }
                             });
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add_enabled(!self.busy, design::pill("Sign out", false).min_size(egui::vec2(96., design::CONTROL))).clicked() { self.send(Command::SignOut); }
                         });
                     });
-                    if pick && !self.busy && !picking { self.pick_photo(ui.ctx().clone()); }
+                    if pick && !self.busy && !picking { self.photo_note = false; self.pick_photo(ui.ctx().clone()); }
+                    if self.photo_note && !self.note.is_empty() {
+                        ui.label(egui::RichText::new(&self.note).size(12.5).color(design::MUTED));
+                    }
                     ui.add_space(6.);
                     let mut visible = user.visible;
                     let changed = ui.add_enabled_ui(!self.busy, |ui| design::switch_row(ui, &mut visible, "Show me in search")).inner;

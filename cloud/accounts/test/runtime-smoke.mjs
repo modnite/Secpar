@@ -50,6 +50,14 @@ assert.equal((await call('/v1/me',finish.data.credential)).status,401);
 assert.equal((await call('/v1/host-enrollment/finish',account,'POST',{certificate:cert,proof})).status,409);
 assert.equal((await call('/v1/host/link',finish.data.credential,'DELETE')).status,200);
 assert.equal((await call('/v1/host/status',finish.data.credential)).status,401);
-console.log('Cloudflare local runtime: certificate proof, D1 enrollment, heartbeat, scope, encrypted owner pairing, one-use consumption, linked devices, replay and revocation PASS');
+// A profile photo through D1 and back, byte for byte.
+const photo=new Uint8Array(4000);photo.set([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0,0,0,13,0x49,0x48,0x44,0x52,0,0,1,0,0,0,1,0]);for(let i=24;i<photo.length;i++)photo[i]=(i*37)&255;
+const put=await runtime.dispatchFetch(base+'/v1/me/avatar',{method:'PUT',headers:{authorization:`Bearer ${account}`,'content-type':'image/png'},body:photo});
+assert.equal(put.status,200);const {avatar}=await put.json();assert.match(avatar,/^[a-f0-9]{12}$/);
+assert.equal((await call('/v1/me')).data.avatar,avatar);
+const got=await runtime.dispatchFetch(base+`/v1/avatars/fixture/${avatar}`,{headers:{authorization:`Bearer ${account}`}});
+assert.equal(got.status,200);assert.equal(got.headers.get('content-type'),'image/png');assert.deepEqual(new Uint8Array(await got.arrayBuffer()),photo);
+assert.equal((await call('/v1/me/avatar',account,'DELETE')).status,200);assert.equal((await call('/v1/me')).data.avatar,null);
+console.log('Cloudflare local runtime: certificate proof, D1 enrollment, heartbeat, scope, encrypted owner pairing, one-use consumption, linked devices, replay, revocation and profile photos PASS');
 
 } finally { await runtime.dispose(); }

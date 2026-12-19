@@ -32,7 +32,9 @@ private val ALLOWED_PATHS = listOf(
     Regex("/v1/me/(security|sign-out-everywhere|two-step/(setup|enable|disable|backup-codes))"),
     // Linked devices: the list and removing one, from Settings.
     Regex("/v1/me/devices(/[a-f0-9]{32})?"),
-    Regex("/v1/(me|me/visibility|computers|friends|blocks|directory|requests|friend-computers|owner-pairings)"),
+    Regex("/v1/(me|me/visibility|me/avatar|computers|friends|blocks|directory|requests|friend-computers|owner-pairings)"),
+    // One profile photo, by username and version.
+    Regex("/v1/avatars/[a-z0-9_]{3,30}/[a-f0-9]{12}"),
     Regex("/v1/friends/by-username/[a-z0-9_]{3,30}"),
     Regex("/v1/friends/$UUID_PATTERN(/accept|/settings)?"),
     Regex("/v1/blocks/$UUID_PATTERN"),
@@ -94,7 +96,9 @@ data class SecurityStatus(val twoStep: Boolean, val backupCodes: Int)
 class TwoStepSetup(val secret: String, val uri: String) { override fun toString() = "TwoStepSetup(redacted)" }
 
 /** Transport seam for JVM tests. Request/response string representations never include payloads. */
-class AccountRequest(val method: String, val url: String, val bearer: String?, val body: String?) {
+class AccountRequest(val method: String, val url: String, val bearer: String?, val body: String?,
+    /** A JPEG profile photo instead of a JSON body. */
+    val image: ByteArray? = null) {
     override fun toString() = "AccountRequest($method, redacted)"
 }
 class AccountResponse(val status: Int, val body: ByteArray) {
@@ -117,7 +121,7 @@ class OkHttpAccountTransport : AccountTransport {
                 // Names this phone in the account's Linked devices, kept current on every call.
                 header("X-Secpar-Device", deviceHeader("Secpar Android (${android.os.Build.MODEL})"))
                 header("X-Secpar-Platform", "android") } }
-            .method(request.method, requestBody(request.method, request.body)).build()
+            .method(request.method, request.image?.toRequestBody("image/jpeg".toMediaType()) ?: requestBody(request.method, request.body)).build()
         return client.newCall(req).execute().use { response ->
             val body = response.body ?: throw AccountException(AccountError.INVALID_RESPONSE)
             if (body.contentLength() > MAX_BODY) throw AccountException(AccountError.INVALID_RESPONSE)
@@ -137,7 +141,9 @@ class OkHttpAccountTransport : AccountTransport {
     }
 }
 
-data class AccountUser(val id: String, val handle: String, val visible: Boolean = false)
+data class AccountUser(val id: String, val handle: String, val visible: Boolean = false,
+    /** The version of their profile photo, or null for the initial. */
+    val avatar: String? = null)
 /** [input] is "view" or "full" and [connect] is "ask" or "always": what this friend may do on the computers you host. */
 data class Friend(val id: String, val handle: String, val state: String, val requester: String,
     val input: String = "view", val connect: String = "ask",
@@ -148,15 +154,16 @@ data class Friend(val id: String, val handle: String, val state: String, val req
     /** Whether this friend may send their microphone to your computers. Null: an older service, so no switch. */
     val mic: Boolean? = null,
     /** The same for their camera. */
-    val cam: Boolean? = null) {
+    val cam: Boolean? = null,
+    val avatar: String? = null) {
     val accepted get() = state == "accepted"
     val pending get() = state == "pending"
 }
 /** One registered user who chose to appear in search. [relation] is none, requested, incoming or friend. */
-data class DirectoryEntry(val handle: String, val cursor: String, val relation: String)
+data class DirectoryEntry(val handle: String, val cursor: String, val relation: String, val avatar: String? = null)
 /** A connection request waiting for this account's answer. */
 data class ConnectionRequest(val id: String, val owner: String, val guestHandle: String, val computerName: String?,
-    val requested: List<String>, val state: String)
+    val requested: List<String>, val state: String, val guestAvatar: String? = null)
 enum class Answer { ALLOW_CONNECTION, DENY_CONNECTION, ACCEPT_FRIEND, DECLINE_FRIEND }
 data class OwnedComputer(val id: String, val name: String, val platform: String, val certificateFp: String?, val linked: Boolean, val online: Boolean,
     /** Who is using it now, as its host reported. An older service leaves this out. */
@@ -170,7 +177,8 @@ data class FriendComputer(val id: String, val name: String, val platform: String
     /** Whether the owner lets you send your microphone there. */
     val mic: Boolean = false,
     /** The same for your camera. */
-    val cam: Boolean = false)
+    val cam: Boolean = false,
+    val ownerAvatar: String? = null)
 /** A request to use a friend's computer. [expires] is a Unix second. [permissions] is what the Worker kept. */
 data class AccessRequest(val id: String, val state: String, val expires: Long, val permissions: List<String>) {
     val approved get() = state == "approved"
@@ -245,6 +253,11 @@ interface AccountService {
     suspend fun accessStatus(id: String): AccessRequest = throw AccountException(AccountError.UNAVAILABLE)
     suspend fun claimAccess(id: String): GuestGrant = throw AccountException(AccountError.UNAVAILABLE)
     suspend fun cancelAccess(id: String) {}
+    /** Sets the profile photo (a square JPEG, see Avatars.prepare). Answers its version. */
+    suspend fun setPhoto(jpeg: ByteArray): String = throw AccountException(AccountError.UNAVAILABLE)
+    suspend fun removePhoto() { throw AccountException(AccountError.UNAVAILABLE) }
+    /** One person's profile photo, by username and the version a list named. */
+    suspend fun photo(handle: String, version: String): ByteArray = throw AccountException(AccountError.UNAVAILABLE)
 }
 
 /** The calls the Friends page makes. Paths and verbs match the desktop client. */
@@ -347,7 +360,9 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
     override suspend fun me(): AccountUser {
         val o = call("GET", "/v1/me").objectValue()
         val visible = (o["visible"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false
-        return AccountUser(o.text("id").also { valid(UUID.matches(it)) }, o.text("handle").also { valid(safeText(it, 80)) }, visible)
+        val user = AccountUser(o.text("id").also { valid(UUID.matches(it)) }, o.text("handle").also { valid(safeText(it, 80)) }, visible, o.avatar("avatar"))
+        Avatars.note(user.handle, user.avatar)
+        return user
     }
 
     override suspend fun computers(): List<OwnedComputer> {
@@ -380,8 +395,8 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
                 input, o.optionalChoice("connect", "ask", "always"), flag("keyboard"), flag("mouse"),
                 (o["browse"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
                 (o["mic"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull,
-                (o["cam"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull)
-        }
+                (o["cam"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull, o.avatar("avatar"))
+        }.onEach { Avatars.note(it.handle, it.avatar) }
     }
 
     override suspend fun directory(query: String): List<DirectoryEntry> {
@@ -392,8 +407,8 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
         return rows.map { row ->
             val o = row.objectValue()
             DirectoryEntry(o.text("handle").also { valid(safeText(it, 80)) }, o.text("cursor").also { valid(safeText(it, 80)) },
-                o.text("relation").also { valid(it in setOf("none", "requested", "incoming", "friend")) })
-        }
+                o.text("relation").also { valid(it in setOf("none", "requested", "incoming", "friend")) }, o.avatar("avatar"))
+        }.onEach { Avatars.note(it.handle, it.avatar) }
     }
 
     override suspend fun setVisible(visible: Boolean) {
@@ -444,8 +459,8 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
             val name = (o["computer_name"] as? JsonPrimitive)?.takeIf { it.isString }?.content
             ConnectionRequest(o.text("id").also { valid(UUID.matches(it)) }, o.text("owner").also { valid(UUID.matches(it)) },
                 o.text("guest_handle").also { valid(safeText(it, 80)) }, name?.takeIf { safeText(it, 320) },
-                requested.map { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content ?: invalid() }, o.text("state"))
-        }
+                requested.map { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content ?: invalid() }, o.text("state"), o.avatar("guest_avatar"))
+        }.onEach { Avatars.note(it.guestHandle, it.guestAvatar) }
     }
 
     override suspend fun answer(answer: Answer, id: String) {
@@ -477,8 +492,24 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
                 (o["mouse"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
                 (o["browse"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
                 (o["mic"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false,
-                (o["cam"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false)
-        }.getOrNull() }
+                (o["cam"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: false, o.avatar("owner_avatar"))
+        }.getOrNull() }.onEach { Avatars.note(it.ownerHandle, it.ownerAvatar) }
+    }
+
+    override suspend fun setPhoto(jpeg: ByteArray): String {
+        argument(jpeg.size in 1..Avatars.MAX_UPLOAD)
+        return call("PUT", "/v1/me/avatar", image = jpeg).objectValue().text("avatar").also { valid(Avatars.VERSION.matches(it)) }
+    }
+
+    override suspend fun removePhoto() { call("DELETE", "/v1/me/avatar") }
+
+    override suspend fun photo(handle: String, version: String): ByteArray = withContext(Dispatchers.IO) {
+        argument(AccountText.cleanUsername(handle) == handle && Avatars.VERSION.matches(version))
+        val token = bearer ?: throw AccountException(AccountError.SIGN_IN_REQUIRED)
+        val response = try { transport.execute(AccountRequest("GET", "$ORIGIN/v1/avatars/$handle/$version", token, null)) }
+            catch (e: AccountException) { throw e } catch (_: java.io.IOException) { throw AccountException(AccountError.NETWORK) }
+        if (response.status !in 200..299 || response.body.isEmpty() || response.body.size > Avatars.MAX_UPLOAD) throw AccountException(AccountError.REQUEST_FAILED)
+        response.body
     }
 
     override suspend fun requestAccess(computer: String, permissions: List<String>, preview: Boolean): AccessRequest {
@@ -598,10 +629,10 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
         finally { bearer = null }
     }
 
-    private suspend fun call(method: String, path: String, body: JsonObject? = null, authenticated: Boolean = true, plain: Boolean = false): JsonElement = withContext(Dispatchers.IO) {
+    private suspend fun call(method: String, path: String, body: JsonObject? = null, authenticated: Boolean = true, plain: Boolean = false, image: ByteArray? = null): JsonElement = withContext(Dispatchers.IO) {
         val token = if (authenticated) bearer ?: throw AccountException(AccountError.SIGN_IN_REQUIRED) else null
         try {
-            val response = transport.execute(AccountRequest(method, ORIGIN + path, token, body?.toString()))
+            val response = transport.execute(AccountRequest(method, ORIGIN + path, token, body?.toString(), image))
             valid(response.body.size <= MAX_BODY)
             val data = if (response.body.isEmpty()) JsonNull else Json.parseToJsonElement(response.body.decodeToString(throwOnInvalidSequence = true))
             if (response.status !in 200..299) {
@@ -615,6 +646,8 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
                     "two_step_already_on" -> throw AccountException(AccountError.REQUEST_FAILED, "Two-step sign-in is already on.")
                     "two_step_off" -> throw AccountException(AccountError.REQUEST_FAILED, "Two-step sign-in is off.")
                     "two_step_not_set_up" -> throw AccountException(AccountError.REQUEST_FAILED, "Start again with Turn on.")
+                    "unsupported_image", "invalid_image_size" -> throw AccountException(AccountError.REQUEST_FAILED, "Can't use that picture")
+                    "request_too_large" -> throw AccountException(AccountError.REQUEST_FAILED, "That picture is too large")
                 }
                 // The sign-in forms get the service's own plain words when they are short and safe to show.
                 val words = (data as? JsonObject)?.get("message")?.let { it as? JsonPrimitive }?.takeIf { it.isString }?.content
@@ -660,6 +693,8 @@ private fun inputName(value: String, max: Int) = argument(safeText(value, max))
 private fun JsonElement.objectValue() = this as? JsonObject ?: invalid()
 private fun JsonObject.text(key: String) = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content ?: invalid()
 private fun JsonObject.positive(key: String) = (get(key) as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull?.takeIf { it > 0 } ?: invalid()
+/** A photo version, or null for none. Anything else is left out rather than failing the list. */
+private fun JsonObject.avatar(key: String) = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { Avatars.VERSION.matches(it) }
 private fun JsonObject.optionalPositive(key: String) = (get(key) as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull?.takeIf { it > 0 }
 private fun JsonObject.optionalChoice(key: String, default: String, other: String): String {
     val value = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return default
