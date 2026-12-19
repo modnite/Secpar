@@ -543,7 +543,7 @@ impl App {
             logs: logs::Panel::default(),
             host_session: logs::HostSession::default(),
             hosting: hosting::Panel::new(ctx.clone()),
-            nearby: nearby::Page::default(),
+            nearby: nearby::Page::new(),
             nearby_session: None,
             nearby_asks: Vec::new(),
             account: account::Panel::new(ctx.clone()),

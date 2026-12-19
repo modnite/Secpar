@@ -82,6 +82,26 @@ pub struct Page {
 }
 
 impl Page {
+    /// Layout review (SECPAR_REVIEW_PAGE=nearby, or nearby-empty): sample computers, no network.
+    pub fn new() -> Self {
+        let mut page = Self::default();
+        if cfg!(feature = "ui-review") && std::env::var_os("SECPAR_REVIEW_SCREENSHOT_TO").is_some() {
+            let kind = std::env::var("SECPAR_REVIEW_PAGE").unwrap_or_default();
+            if kind.starts_with("nearby") {
+                page.open = true;
+                page.looked = true;
+                page.last = Some(Instant::now() + Duration::from_secs(3600));
+                if kind == "nearby" {
+                    let fp = Some("ab".repeat(32));
+                    page.found = vec![
+                        Found { id: "a".into(), name: "Studio PC".into(), hosts: vec!["192.168.1.20".into()], port: 47999, fingerprint: fp.clone() },
+                        Found { id: "b".into(), name: "Living room media center with a long name".into(), hosts: vec!["192.168.1.21".into()], port: 47999, fingerprint: fp },
+                    ];
+                }
+            }
+        }
+        page
+    }
     fn look(&mut self, ctx: &egui::Context) {
         if self.rx.is_some() || self.last.is_some_and(|at| at.elapsed() < AGAIN) {
             return;

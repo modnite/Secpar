@@ -89,7 +89,6 @@ suspend fun nearbyPair(scope: CoroutineScope, lan: LanPc, device: String, factor
 /** Computers on this network, from the sign-in screen: streaming here needs no account. */
 @Composable
 fun NearbyPage(onBack: () -> Unit, open: (String) -> Unit) {
-    val c = LocalMidnight.current
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val found = remember { mutableStateListOf<LanPc>() }
@@ -101,30 +100,37 @@ fun NearbyPage(onBack: () -> Unit, open: (String) -> Unit) {
         onDispose { lan.stop() }
     }
     val store = AccountRuntime.get(ctx).store
+    val saved = remember(found.size, waiting) { store.nearby() }
+    val rows = found.sortedBy { it.name.lowercase() }.mapNotNull { lan -> NearbyPicks.pick(lan, saved)?.let { lan to it } }
+    NearbyList(rows, waiting, error, onBack) { lan, pick ->
+        error = ""
+        when (pick) {
+            is NearbyPick.Saved -> { store.saveNearby(pick.pc); open(PcStore.NEARBY_PREFIX + pick.pc.id) }
+            is NearbyPick.Ask -> {
+                waiting = lan.id
+                scope.launch {
+                    nearbyPair(scope, pick.lan, Build.MODEL).onSuccess { pc ->
+                        store.saveNearby(pc)
+                        open(PcStore.NEARBY_PREFIX + pc.id)
+                    }.onFailure { e -> error = NearbyPicks.failure((e as? AgentPairException)?.reason) }
+                    waiting = null
+                }
+            }
+        }
+    }
+}
+
+/** The list itself: each computer with Connect, the one being asked shows Waiting. */
+@Composable
+fun NearbyList(rows: List<Pair<LanPc, NearbyPick>>, waiting: String?, error: String, onBack: () -> Unit, connect: (LanPc, NearbyPick) -> Unit) {
+    val c = LocalMidnight.current
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Computers nearby", color = c.text, style = MaterialTheme.typography.headlineSmall)
-        val saved = remember(found.size, waiting) { store.nearby() }
-        val rows = found.sortedBy { it.name.lowercase() }.mapNotNull { lan -> NearbyPicks.pick(lan, saved)?.let { lan to it } }
         if (rows.isEmpty()) Text("Looking…", color = c.textDim, style = MaterialTheme.typography.bodyMedium)
         rows.forEach { (lan, pick) ->
             Row(Modifier.fillMaxWidth().glass().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(lan.name.ifBlank { "PC" }, color = c.text, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                PrimaryButton(if (waiting == lan.id) "Waiting…" else "Connect", enabled = waiting == null, compact = true, onClick = {
-                    error = ""
-                    when (pick) {
-                        is NearbyPick.Saved -> { store.saveNearby(pick.pc); open(PcStore.NEARBY_PREFIX + pick.pc.id) }
-                        is NearbyPick.Ask -> {
-                            waiting = lan.id
-                            scope.launch {
-                                nearbyPair(scope, pick.lan, Build.MODEL).onSuccess { pc ->
-                                    store.saveNearby(pc)
-                                    open(PcStore.NEARBY_PREFIX + pc.id)
-                                }.onFailure { e -> error = NearbyPicks.failure((e as? AgentPairException)?.reason) }
-                                waiting = null
-                            }
-                        }
-                    }
-                })
+                PrimaryButton(if (waiting == lan.id) "Waiting…" else "Connect", enabled = waiting == null, compact = true, onClick = { connect(lan, pick) })
             }
         }
         if (error.isNotEmpty()) Text(error, color = c.bad, style = MaterialTheme.typography.bodySmall)

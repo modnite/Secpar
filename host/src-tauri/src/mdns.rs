@@ -104,13 +104,13 @@ mod tests {
     #[test]
     #[ignore = "manual: keeps the advert up for 8 s for an outside mDNS query"]
     fn advertises_for_a_while() {
-        let _a = Advert::start("test-id", "Secpar test").unwrap();
+        let _a = Advert::start("test-id", "Secpar test", &"ab".repeat(32)).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(8));
     }
 
     #[test]
     fn registers_on_this_pc() {
-        let a = Advert::start("test-id", "Secpar test");
+        let a = Advert::start("test-id", "Secpar test", &"ab".repeat(32));
         assert!(a.is_some(), "DnsServiceRegister refused");
         drop(a);
     }

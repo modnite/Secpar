@@ -7,6 +7,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -125,6 +127,15 @@ class ScreensRenderTest {
             pings = mapOf("a" to listOf(14, 15, 13, 16, 15, 14, 22, 15), "c" to listOf(31, 30, 33)))
     }
 
+    private fun nearby(waiting: String?, error: String): @Composable () -> Unit = {
+        val fp = "ab".repeat(32)
+        val rows = listOf(
+            com.pcremote.discovery.LanPc("n1", "Studio computer", "192.168.1.20", 2, 47999, fp),
+            com.pcremote.discovery.LanPc("n2", "Living room media center with a very long name", "192.168.1.21", 2, 47999, fp),
+        ).map { it to (NearbyPick.Ask(it) as NearbyPick) }
+        Box(Modifier.fillMaxSize().background(com.pcremote.ui.theme.LocalMidnight.current.bg).padding(20.dp)) { NearbyList(rows, waiting, error, {}) { _, _ -> } }
+    }
+
     private fun overlay(menu: Boolean, perf: Boolean, open: com.pcremote.stream.MenuPage? = null, x: Int = 0): @Composable () -> Unit = {
         val state = ToolbarState().apply {
             connected = true; pcName = "Studio computer"; showPerf = perf
@@ -154,6 +165,11 @@ class ScreensRenderTest {
         "computers-gone-online" to { com.pcremote.ui.components.ReviewHint.open = "menu:Studio computer"; home(HomeTab.COMPUTERS, emptyList(), signedIn)() },
         "computers-empty" to home(HomeTab.COMPUTERS, emptyList(), AccountUi(ready = true)),
         "friends-signedout" to home(HomeTab.FRIENDS, cards, AccountUi(ready = true)),
+        "nearby" to nearby(null, ""),
+        "nearby-waiting" to nearby("n2", ""),
+        "nearby-denied" to nearby(null, "Not allowed on that computer"),
+        "nearby-empty" to { Box(Modifier.fillMaxSize().background(com.pcremote.ui.theme.LocalMidnight.current.bg).padding(20.dp)) { NearbyList(emptyList(), null, "", {}) { _, _ -> } } },
+        "nearby-ask" to { com.pcremote.modes.NearbyAsks.take(com.pcremote.agent.Msg.NearbyAsk("r1", "Kitchen laptop")); Box(Modifier.fillMaxSize()) { overlay(menu = false, perf = true)(); com.pcremote.modes.NearbyAskBanner(null, Modifier.align(androidx.compose.ui.Alignment.TopCenter).padding(top = 56.dp, start = 12.dp, end = 12.dp)) } },
         "friends-empty" to home(HomeTab.FRIENDS, cards, signedIn),
         "friends" to home(HomeTab.FRIENDS, cards, friendsFull.copy(note = AccountText.REQUEST_SENT)),
         "friends-many" to home(HomeTab.FRIENDS, cards, friendsMany),
