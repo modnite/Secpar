@@ -3,6 +3,7 @@ import { deviceKeyRoutes, deviceRoutes } from "./devices";
 import { EFFECTIVE, flags, friendSettings, saveSettings } from "./settings";
 import { passwordRoutes } from "./passwords";
 import { securityRoutes } from "./security";
+import { avatarRoutes } from "./avatars";
 import { cleanupLinked, deviceName, endSession, linkedRoutes, platformOf, touch } from "./linked";
 import { Events, connect, poke, related } from "./events";
 export { Events };
@@ -19,7 +20,7 @@ export interface Env {
 }
 /** Accounts whose apps should look again after this request: `spread` also tells their friends. */
 export type Touched = { direct: Set<string>; spread: Set<string> };
-type Account = { id: string; handle: string; name: string; visible: number };
+type Account = { id: string; handle: string; name: string; visible: number; avatar: string | null };
 type Grant = {
   id: string;
   computer: string;
@@ -154,7 +155,7 @@ async function user(request: Request, env: Env): Promise<Account> {
   if (!token) deny(401, "sign_in_required");
   const row = await q(
     env,
-    "SELECT a.id,a.handle,a.name,a.visible FROM sessions s JOIN accounts a ON a.id=s.user_id WHERE s.hash=? AND s.expires>?",
+    "SELECT a.id,a.handle,a.name,a.visible,a.avatar FROM sessions s JOIN accounts a ON a.id=s.user_id WHERE s.hash=? AND s.expires>?",
     await hash(token),
     seconds(),
   ).first<Account>();
@@ -266,6 +267,8 @@ export async function handle(
     if (securityResponse) return securityResponse;
     const linkedResponse = await linkedRoutes(request, env, me, hostApi);
     if (linkedResponse) return linkedResponse;
+    const avatarResponse = await avatarRoutes(request, env, me, hostApi);
+    if (avatarResponse) return avatarResponse;
     const ownerHostResponse=await hostRoutes(request,env,me,hostApi);
     if(ownerHostResponse)return ownerHostResponse;
     const deviceResponse = await deviceRoutes(request, env, me, { ...hostApi, signing: () => signing(env) });
@@ -289,7 +292,7 @@ export async function handle(
         return response([]);
       const rows = await q(
         env,
-        "SELECT x.id,x.handle,x.name,x.handle_lower AS lower,f.state,f.requester FROM accounts x LEFT JOIN friends f ON f.a=MIN(x.id,?) AND f.b=MAX(x.id,?) WHERE x.visible=1 AND x.id<>? AND x.handle_lower LIKE ? ESCAPE '!' AND x.handle_lower>? AND NOT EXISTS(SELECT 1 FROM blocks z WHERE (z.owner=? AND z.blocked=x.id) OR (z.owner=x.id AND z.blocked=?)) ORDER BY x.handle_lower LIMIT 20",
+        "SELECT x.id,x.handle,x.name,x.avatar,x.handle_lower AS lower,f.state,f.requester FROM accounts x LEFT JOIN friends f ON f.a=MIN(x.id,?) AND f.b=MAX(x.id,?) WHERE x.visible=1 AND x.id<>? AND x.handle_lower LIKE ? ESCAPE '!' AND x.handle_lower>? AND NOT EXISTS(SELECT 1 FROM blocks z WHERE (z.owner=? AND z.blocked=x.id) OR (z.owner=x.id AND z.blocked=?)) ORDER BY x.handle_lower LIMIT 20",
         me.id,
         me.id,
         me.id,
@@ -297,11 +300,12 @@ export async function handle(
         after,
         me.id,
         me.id,
-      ).all<{ id: string; handle: string; name: string; lower: string; state: string | null; requester: string | null }>();
+      ).all<{ id: string; handle: string; name: string; lower: string; state: string | null; requester: string | null; avatar: string | null }>();
       return response(
         rows.results.map((r) => ({
           handle: r.handle,
           name: r.name,
+          avatar: r.avatar,
           cursor: r.lower,
           relation: !r.state ? "none" : r.state === "accepted" ? "friend" : r.requester === me.id ? "requested" : "incoming",
         })),
@@ -316,7 +320,7 @@ export async function handle(
     if (path === "/v1/friends" && method === "GET") {
       const rows = await q(
         env,
-        "SELECT x.id,x.handle,x.name,f.state,f.requester,COALESCE(s.input,'view') AS input,COALESCE(s.connect,'ask') AS connect,"+EFFECTIVE+" FROM friends f JOIN accounts x ON x.id=CASE WHEN f.a=? THEN f.b ELSE f.a END LEFT JOIN friend_settings s ON s.owner=? AND s.friend=x.id WHERE (f.a=? OR f.b=?) AND NOT EXISTS(SELECT 1 FROM blocks z WHERE (z.owner=? AND z.blocked=x.id) OR (z.owner=x.id AND z.blocked=?))",
+        "SELECT x.id,x.handle,x.name,x.avatar,f.state,f.requester,COALESCE(s.input,'view') AS input,COALESCE(s.connect,'ask') AS connect,"+EFFECTIVE+" FROM friends f JOIN accounts x ON x.id=CASE WHEN f.a=? THEN f.b ELSE f.a END LEFT JOIN friend_settings s ON s.owner=? AND s.friend=x.id WHERE (f.a=? OR f.b=?) AND NOT EXISTS(SELECT 1 FROM blocks z WHERE (z.owner=? AND z.blocked=x.id) OR (z.owner=x.id AND z.blocked=?))",
         me.id,
         me.id,
         me.id,
@@ -557,7 +561,7 @@ export async function handle(
         (
           await q(
             env,
-            "SELECT r.*,g.handle AS guest_handle,c.name AS computer_name FROM connection_requests r JOIN accounts g ON g.id=r.guest LEFT JOIN computers c ON c.id=r.computer WHERE (r.owner=? OR r.guest=?) AND r.expires>? ORDER BY r.expires",
+            "SELECT r.*,g.handle AS guest_handle,g.avatar AS guest_avatar,o.handle AS owner_handle,o.avatar AS owner_avatar,c.name AS computer_name FROM connection_requests r JOIN accounts g ON g.id=r.guest JOIN accounts o ON o.id=r.owner LEFT JOIN computers c ON c.id=r.computer WHERE (r.owner=? OR r.guest=?) AND r.expires>? ORDER BY r.expires",
             me.id,
             me.id,
             seconds(),

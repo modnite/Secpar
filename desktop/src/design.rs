@@ -532,7 +532,7 @@ pub fn steps_row(ui: &mut egui::Ui, label: &str, steps: &[&str], chosen: usize) 
     }).inner
 }
 
-/// A round initial, for the account and for friends.
+/// A round photo or initial, for the account and for friends.
 /// Avatar colours: eight light tints that read on the dark page, never the logo's orange.
 pub const AVATAR_TINTS: [Color32; 8] = [
     ACCENT,
@@ -552,6 +552,12 @@ pub fn avatar_tint(name: &str) -> Color32 {
 
 pub fn avatar(ui: &mut egui::Ui, name: &str, size: f32, sense: egui::Sense) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), sense);
+    // Their profile photo when they set one, else the initial.
+    if let Some(photo) = crate::avatars::texture(ui.ctx(), name) {
+        egui::Image::new((photo.id(), rect.size())).corner_radius(size / 2.).paint_at(ui, rect);
+        if response.hovered() && sense.senses_click() { ui.painter().circle_filled(rect.center(), size / 2., Color32::from_white_alpha(40)); }
+        return response;
+    }
     // Each person keeps one colour, picked from their name.
     let mut fill = avatar_tint(name);
     if response.hovered() && sense.senses_click() { fill = fill.lerp_to_gamma(Color32::WHITE, 0.2); }
@@ -562,10 +568,16 @@ pub fn avatar(ui: &mut egui::Ui, name: &str, size: f32, sense: egui::Sense) -> e
 }
 
 /// A small upper-case heading over a part of a list, such as Yours or Friends.
-pub fn list_heading(ui: &mut egui::Ui, text: &str) {
+pub fn list_heading(ui: &mut egui::Ui, text: &str) { list_heading_for(ui, text, None) }
+/// The same, led by a person's small round photo or initial, over their computers.
+pub fn list_heading_for(ui: &mut egui::Ui, text: &str, person: Option<&str>) {
     ui.add_space(6.);
     ui.horizontal(|ui| {
         ui.add_space(10.);
+        if let Some(person) = person {
+            avatar(ui, person, 16., egui::Sense::hover());
+            ui.add_space(2.);
+        }
         ui.label(RichText::new(text.to_uppercase()).size(11.).strong().color(MUTED).extra_letter_spacing(0.6));
     });
     ui.add_space(2.);

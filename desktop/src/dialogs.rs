@@ -11,6 +11,10 @@ pub const UNAVAILABLE: &str = "No file picker is available here. Drop files on t
 pub fn pick_files() -> Result<Vec<PathBuf>, String> {
     imp::pick_files()
 }
+/// One picture for a profile photo. `None` when the dialog was cancelled.
+pub fn pick_image() -> Result<Option<PathBuf>, String> {
+    imp::pick_image()
+}
 /// A folder to save into. `None` when the dialog was cancelled.
 pub fn pick_folder(start: &Path) -> Result<Option<PathBuf>, String> {
     imp::pick_folder(start)
@@ -48,6 +52,30 @@ mod imp {
             return Ok(vec![]);
         }
         Ok(split_selection(&buffer))
+    }
+
+    pub fn pick_image() -> Result<Option<PathBuf>, String> {
+        let mut buffer = vec![0u16; 4096];
+        let title = wide("Choose a photo");
+        // Filter pairs end with an extra NUL: the name, then the patterns.
+        let mut filter: Vec<u16> = "Images\0*.png;*.jpg;*.jpeg;*.webp\0".encode_utf16().collect();
+        filter.push(0);
+        // SAFETY: as in pick_files.
+        let ok = unsafe {
+            let mut dialog: OPENFILENAMEW = std::mem::zeroed();
+            dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            dialog.hwndOwner = GetForegroundWindow();
+            dialog.lpstrFile = buffer.as_mut_ptr();
+            dialog.nMaxFile = buffer.len() as u32;
+            dialog.lpstrFilter = filter.as_ptr();
+            dialog.lpstrTitle = title.as_ptr();
+            dialog.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+            GetOpenFileNameW(&mut dialog) != 0
+        };
+        if !ok {
+            return Ok(None);
+        }
+        Ok(split_selection(&buffer).into_iter().next())
     }
 
     /// One selected file is a full path. Several are the folder, then each name, all separated
@@ -143,6 +171,15 @@ mod imp {
         Ok(text.map(|t| lines(&t)).unwrap_or_default())
     }
 
+    pub fn pick_image() -> Result<Option<PathBuf>, String> {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+        let text = run(&[
+            ("kdialog", vec!["--title".into(), "Choose a photo".into(), "--getopenfilename".into(), home, "Images (*.png *.jpg *.jpeg *.webp)".into()]),
+            ("zenity", vec!["--file-selection".into(), "--title=Choose a photo".into(), "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.PNG *.JPG *.JPEG *.WEBP".into()]),
+        ])?;
+        Ok(text.and_then(|t| lines(&t).into_iter().next()))
+    }
+
     pub fn pick_folder(start: &Path) -> Result<Option<PathBuf>, String> {
         let start = start.to_string_lossy().into_owned();
         let text = run(&[
@@ -163,9 +200,32 @@ mod imp {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
 mod imp {
     use super::*;
+    pub fn pick_files() -> Result<Vec<PathBuf>, String> {
+        Err(UNAVAILABLE.into())
+    }
+    pub fn pick_folder(_start: &Path) -> Result<Option<PathBuf>, String> {
+        Err(UNAVAILABLE.into())
+    }
+    /// The standard open panel, through AppleScript. Cancel ends osascript with status 1.
+    pub fn pick_image() -> Result<Option<PathBuf>, String> {
+        let script = r#"POSIX path of (choose file with prompt "Choose a photo" of type {"public.image"})"#;
+        match std::process::Command::new("osascript").args(["-e", script]).output() {
+            Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).lines().next().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from)),
+            Ok(_) => Ok(None),
+            Err(_) => Err("No file picker is available here.".into()),
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+mod imp {
+    use super::*;
+    pub fn pick_image() -> Result<Option<PathBuf>, String> {
+        Err(UNAVAILABLE.into())
+    }
     pub fn pick_files() -> Result<Vec<PathBuf>, String> {
         Err(UNAVAILABLE.into())
     }

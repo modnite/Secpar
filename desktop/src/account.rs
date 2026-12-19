@@ -21,6 +21,9 @@ pub struct User {
     pub handle: String,
     #[serde(default)]
     pub visible: bool,
+    /// The version of their profile photo, or None for the initial.
+    #[serde(default)]
+    pub avatar: Option<String>,
 }
 /// One registered user who chose to appear in search.
 #[derive(Clone, Deserialize)]
@@ -28,6 +31,8 @@ pub struct Person {
     pub handle: String,
     pub cursor: String,
     pub relation: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
 }
 /// A connection request waiting for this account's answer.
 #[derive(Clone, Deserialize)]
@@ -35,6 +40,8 @@ pub struct Incoming {
     pub id: String,
     pub owner: String,
     pub guest_handle: String,
+    #[serde(default)]
+    pub guest_avatar: Option<String>,
     #[serde(default)]
     pub computer_name: Option<String>,
     pub requested: String,
@@ -72,6 +79,8 @@ pub struct Friend {
     /// The same for their camera.
     #[serde(default)]
     pub cam: Option<bool>,
+    #[serde(default)]
+    pub avatar: Option<String>,
 }
 impl Friend {
     pub fn keyboard(&self) -> bool { self.keyboard.unwrap_or(self.input == "full") }
@@ -138,6 +147,8 @@ pub struct FriendComputer {
     #[serde(default)]
     pub platform: String,
     pub owner_handle: String,
+    #[serde(default)]
+    pub owner_avatar: Option<String>,
     /// What the owner lets this account do there. An older service leaves these out.
     #[serde(default = "default_connect")]
     pub connect: String,
@@ -372,6 +383,9 @@ pub enum Command {
     RememberOwned { owner: String, id: String, computer: Computer },
     Search(String),
     SetVisible(bool),
+    /// A new profile photo, already squared and shrunk (see avatars::prepare).
+    SetPhoto(Vec<u8>),
+    RemovePhoto,
     Answer(Answer, String),
     RequestGuest { computer: FriendComputer, permissions: Vec<String> },
     CancelGuest,
@@ -439,6 +453,8 @@ pub struct Panel {
     form: crate::signin::Form,
     /// Settings > General > Security: two-step sign-in and Sign out everywhere.
     security: crate::security::Panel,
+    /// A photo being picked and shrunk on its own thread: the JPEG, None when cancelled, or why not.
+    photo_pick: Option<std::sync::mpsc::Receiver<Result<Option<Vec<u8>>, String>>>,
     /// Pictures from friends' previews waiting to become textures.
     friend_frames: Vec<(String, Option<previews::Picture>)>,
     note: String,
@@ -522,11 +538,12 @@ impl Panel {
                         id: own.clone(),
                         handle: "Player".into(),
                         visible: true,
+                        avatar: crate::avatars::review_photos(),
                     }),
                     friends: if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("friends-mock")) {
                         // The Friends mock's people: three online, two offline, one asking.
                         let f = |n: u8, handle: &str, state: &str| Friend { id: format!("00000000-0000-4000-8000-0000000001{n:02}"), handle: handle.into(), state: state.into(),
-                            requester: if state == "pending" { "someone".into() } else { own.clone() }, input: "full".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None, mic: Some(false), cam: Some(true) };
+                            requester: if state == "pending" { "someone".into() } else { own.clone() }, input: "full".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None, mic: Some(false), cam: Some(true), avatar: None };
                         vec![f(1, "Jamie", "accepted"), f(2, "Rook", "accepted"), f(3, "Sasha", "accepted"), f(4, "Dee", "accepted"), f(5, "Kofi", "accepted"), f(6, "Milo", "pending")]
                     } else if sample {
                         vec![
@@ -540,7 +557,7 @@ impl Panel {
                                 keyboard: None,
                                 mouse: None,
                                 browse: None,
-                                mic: None, cam: None,
+                                mic: None, cam: None, avatar: None,
                             },
                             Friend {
                                 id: "00000000-0000-4000-8000-000000000003".into(),
@@ -552,7 +569,7 @@ impl Panel {
                                 keyboard: None,
                                 mouse: None,
                                 browse: None,
-                                mic: None, cam: None,
+                                mic: None, cam: None, avatar: None,
                             },
                             Friend {
                                 id: "00000000-0000-4000-8000-000000000004".into(),
@@ -564,14 +581,14 @@ impl Panel {
                                 keyboard: None,
                                 mouse: None,
                                 browse: None,
-                                mic: None, cam: None,
+                                mic: None, cam: None, avatar: None,
                             },
                         ]
                     } else {
                         vec![]
                     },
                     blocked: vec![],
-                    form: Default::default(), security: crate::security::Panel::review(),
+                    form: Default::default(), security: crate::security::Panel::review(), photo_pick: None,
                     friend_frames: Vec::new(),
                     note: if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("blocked-note")) { BLOCKED_NOTE.into() } else { String::new() },
                     query: String::new(),
@@ -582,15 +599,15 @@ impl Panel {
                     busy: false,
                     friend_computers: if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("owned")) {
                         vec![
-                            FriendComputer { id: "00000000-0000-4000-8000-000000000020".into(), name: "Jamie's desktop".into(), platform: "windows".into(), owner_handle: "Jamie".into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false, cam: false },
-                            FriendComputer { id: "00000000-0000-4000-8000-000000000021".into(), name: "Riley's laptop".into(), platform: "linux".into(), owner_handle: "Riley".into(), connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: false, cam: false },
+                            FriendComputer { id: "00000000-0000-4000-8000-000000000020".into(), name: "Jamie's desktop".into(), platform: "windows".into(), owner_handle: "Jamie".into(), owner_avatar: None, connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false, cam: false },
+                            FriendComputer { id: "00000000-0000-4000-8000-000000000021".into(), name: "Riley's laptop".into(), platform: "linux".into(), owner_handle: "Riley".into(), owner_avatar: None, connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: false, cam: false },
                         ]
                     } else if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("friends-mock")) {
                         [("GAMER-PC", "Jamie", 40), ("Office", "Jamie", 41), ("Laptop", "Jamie", 42), ("ROOK-RIG", "Rook", 43), ("HTPC", "Rook", 44), ("STUDIO", "Sasha", 45)].iter()
-                            .map(|(name, owner, n)| FriendComputer { id: format!("00000000-0000-4000-8000-0000000000{n}"), name: (*name).into(), platform: "windows".into(), owner_handle: (*owner).into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false, cam: false }).collect()
+                            .map(|(name, owner, n)| FriendComputer { id: format!("00000000-0000-4000-8000-0000000000{n}"), name: (*name).into(), platform: "windows".into(), owner_handle: (*owner).into(), owner_avatar: None, connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false, cam: false }).collect()
                     } else if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("friends-many")) {
                         // A friend with more computers than fit, to check the page scrolls.
-                        (0..7).map(|i| FriendComputer { id: format!("00000000-0000-4000-8000-0000000000{:02}", 30 + i), name: format!("Jamie's PC {}", i + 1), platform: "windows".into(), owner_handle: "Jamie".into(), connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false, cam: false }).collect()
+                        (0..7).map(|i| FriendComputer { id: format!("00000000-0000-4000-8000-0000000000{:02}", 30 + i), name: format!("Jamie's PC {}", i + 1), platform: "windows".into(), owner_handle: "Jamie".into(), owner_avatar: None, connect: "always".into(), keyboard: true, mouse: true, browse: false, mic: false, cam: false }).collect()
                     } else {
                         Vec::new()
                     },
@@ -624,7 +641,7 @@ impl Panel {
             user: None,
             friends: vec![],
             blocked: vec![],
-            form: Default::default(), security: Default::default(),
+            form: Default::default(), security: Default::default(), photo_pick: None,
             friend_frames: Vec::new(),
             note: String::new(),
             query: String::new(),
@@ -652,17 +669,39 @@ impl Panel {
                 // Who you are on one card, as in the mock: avatar, name, what the account holds, Sign out.
                 design::surface().inner_margin(egui::Margin { left: 16, right: 16, top: 14, bottom: 10 }).show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    if let Some(done) = self.photo_pick.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                        self.photo_pick = None;
+                        match done {
+                            Ok(Some(jpeg)) => self.send(Command::SetPhoto(jpeg)),
+                            Ok(None) => {}
+                            Err(note) => self.note = note,
+                        }
+                    }
+                    let picking = self.photo_pick.is_some();
+                    let has_photo = user.avatar.is_some();
+                    let mut pick = false;
                     ui.horizontal(|ui| {
-                        design::avatar(ui, &user.handle, 44., egui::Sense::hover());
+                        let face = design::avatar(ui, &user.handle, 44., if self.busy || picking { egui::Sense::hover() } else { egui::Sense::click() });
+                        if face.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Change photo").clicked() { pick = true; }
                         ui.add_space(4.);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.;
                             ui.label(egui::RichText::new(format!("@{}", user.handle)).font(design::display(20.)));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.;
+                                let enabled = !self.busy && !picking;
+                                let label = if picking { "Opening…" } else if has_photo { "Change photo" } else { "Add photo" };
+                                if ui.add_enabled(enabled, egui::Label::new(egui::RichText::new(label).size(12.5).color(design::ACCENT)).sense(egui::Sense::click()))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { pick = true; }
+                                if has_photo && ui.add_enabled(enabled, egui::Label::new(egui::RichText::new("Remove").size(12.5).color(design::MUTED)).sense(egui::Sense::click()))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.send(Command::RemovePhoto); }
+                            });
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add_enabled(!self.busy, design::pill("Sign out", false).min_size(egui::vec2(96., design::CONTROL))).clicked() { self.send(Command::SignOut); }
                         });
                     });
+                    if pick && !self.busy && !picking { self.pick_photo(ui.ctx().clone()); }
                     ui.add_space(6.);
                     let mut visible = user.visible;
                     let changed = ui.add_enabled_ui(!self.busy, |ui| design::switch_row(ui, &mut visible, "Show me in search")).inner;
@@ -679,6 +718,17 @@ impl Panel {
                 });
             }),
         }
+    }
+    /// The system picker on its own thread, then the picture squared and shrunk there too.
+    fn pick_photo(&mut self, ctx: eframe::egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.photo_pick = Some(rx);
+        self.note.clear();
+        std::thread::spawn(move || {
+            let result = crate::dialogs::pick_image().and_then(|path| path.map(|p| crate::avatars::prepare(&p)).transpose());
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
     }
     pub fn refresh(&mut self) { if self.user.is_some() { self.send(Command::Refresh); } }
     pub fn sign_out(&mut self) { self.send(Command::SignOut); }
@@ -857,8 +907,9 @@ impl Panel {
                         for (index, tile) in tiles.iter().enumerate() {
                             if tiles.len() >= 5 && !filter.is_empty() && !tile.name.to_lowercase().contains(&filter) { continue; }
                             // Yours first, then each friend's computers under their name.
-                            let part = match tile.friend.and_then(|i| self.friend_computers.get(i)) { Some(c) => format!("@{}", c.owner_handle), None => "Yours".into() };
-                            if both && heading.as_deref() != Some(part.as_str()) { design::list_heading(ui, &part); heading = Some(part); }
+                            let owner = tile.friend.and_then(|i| self.friend_computers.get(i)).map(|c| c.owner_handle.as_str());
+                            let part = match owner { Some(handle) => format!("@{handle}"), None => "Yours".into() };
+                            if both && heading.as_deref() != Some(part.as_str()) { design::list_heading_for(ui, &part, owner); heading = Some(part); }
                             let ping = self.previews.pings(&tile.id).iter().rev().flatten().next().copied();
                             let response = crate::card::row(ui, &tile.name, &tile.status, tile.color, tile.preview.as_ref(), index == chosen, tile.connect, ping);
                             if response.clicked() { pick = Some(tile.id.clone()); }
@@ -1018,6 +1069,7 @@ impl Panel {
                     self.blocked.clear();
                     self.form.reset();
                     self.security.reset();
+                    crate::avatars::clear();
                     self.note = note;
                 }
                 Event::Auth { route, result } => {
@@ -1452,6 +1504,29 @@ impl Api {
         path: &str,
         value: Option<Value>,
     ) -> Result<Value, (StatusCode, String)> {
+        self.call_with(method, path, value, None).await
+    }
+    /// A profile photo: its bytes, at most the size the service keeps.
+    async fn photo(&self, handle: &str, version: &str) -> Result<Vec<u8>, String> {
+        let token = self.token.as_ref().ok_or("Signed out")?;
+        let mut result = self.client.get(format!("{}/v1/avatars/{handle}/{version}", self.base)).bearer_auth(token)
+            .header("x-secpar-device", crate::device_name_header()).header("x-secpar-platform", crate::security::PLATFORM)
+            .send().await.map_err(|_| "Can't reach Secpar".to_string())?;
+        if !result.status().is_success() { return Err(format!("photo {}", result.status())); }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = result.chunk().await.map_err(|_| "Incomplete photo".to_string())? {
+            if bytes.len() + chunk.len() > crate::avatars::MAX_UPLOAD { return Err("Photo too large".into()); }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+    async fn call_with(
+        &self,
+        method: Method,
+        path: &str,
+        value: Option<Value>,
+        image: Option<Vec<u8>>,
+    ) -> Result<Value, (StatusCode, String)> {
         let mut request = self.client.request(method, format!("{}{path}", self.base));
         if let Some(token) = &self.token {
             // Names this app in the account's Linked devices, kept current on every call.
@@ -1459,6 +1534,9 @@ impl Api {
         }
         if let Some(value) = value {
             request = request.json(&value);
+        }
+        if let Some(image) = image {
+            request = request.header("content-type", "image/jpeg").body(image);
         }
         let result = request.send().await.map_err(|_| {
             (
@@ -1524,6 +1602,8 @@ impl Api {
                 "intended_guest_required" => "This request belongs to someone else.",
                 "invalid_permissions" => "Choose what you want to do first.",
                 "wrong_code" => "Wrong code",
+                "unsupported_image" | "invalid_image_size" => "Can't use that picture",
+                "request_too_large" => "That picture is too large",
                 _ => "Account request failed",
             };
             return Err((status, message.into()));
@@ -1610,11 +1690,13 @@ impl Api {
             return Err(bad());
         }
         // A computer this app cannot read is left out; the others still show.
-        Ok(rows
+        let list: Vec<FriendComputer> = rows
             .into_iter()
             .filter_map(|row| serde_json::from_value::<FriendComputer>(row).ok())
             .filter(|c| path_id(&c.id).is_ok() && c.name.len() <= 320 && c.platform.len() <= 16 && valid_handle(&c.owner_handle))
-            .collect())
+            .collect();
+        for c in &list { crate::avatars::note(&c.owner_handle, c.owner_avatar.as_deref()); }
+        Ok(list)
     }
     /// Ask a friend for access. Answers the request id, its state and the permissions the service kept.
     pub(crate) async fn request_access(&self, computer: &str, permissions: &[String]) -> Result<(String, String, u64, Vec<String>), (StatusCode, String)> {
@@ -1679,10 +1761,11 @@ impl Api {
         None
     }
     async fn live(&self) -> Result<(Vec<Friend>, Vec<Incoming>), (StatusCode, String)> {
-        let friends = serde_json::from_value(self.call(Method::GET, "/v1/friends", None).await?)
+        let friends: Vec<Friend> = serde_json::from_value(self.call(Method::GET, "/v1/friends", None).await?)
             .map_err(|_| (StatusCode::BAD_GATEWAY, "Invalid friend list".into()))?;
-        let requests = serde_json::from_value(self.call(Method::GET, "/v1/requests", None).await?)
+        let requests: Vec<Incoming> = serde_json::from_value(self.call(Method::GET, "/v1/requests", None).await?)
             .map_err(|_| (StatusCode::BAD_GATEWAY, "Invalid request list".into()))?;
+        note_photos(None, &friends, &requests);
         Ok((friends, requests))
     }
     async fn search(&self, query: &str) -> Result<Vec<Person>, (StatusCode, String)> {
@@ -1691,8 +1774,10 @@ impl Api {
             return Ok(vec![]);
         }
         let path = if name.is_empty() { "/v1/directory".to_string() } else { format!("/v1/directory?q={name}") };
-        serde_json::from_value(self.call(Method::GET, &path, None).await?)
-            .map_err(|_| (StatusCode::BAD_GATEWAY, "Invalid search response".into()))
+        let people: Vec<Person> = serde_json::from_value(self.call(Method::GET, &path, None).await?)
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "Invalid search response".into()))?;
+        for p in &people { crate::avatars::note(&p.handle, p.avatar.as_deref()); }
+        Ok(people)
     }
     /// Answer a friend request or a connection request. Ids come from the account service or a signed link.
     async fn answer(&self, answer: Answer, id: &str) -> Result<(), (StatusCode, String)> {
@@ -1711,14 +1796,21 @@ impl Api {
         Ok(())
     }
     async fn snapshot(&self) -> Result<(User, Vec<Friend>, Vec<User>), (StatusCode, String)> {
-        let user = serde_json::from_value(self.call(Method::GET, "/v1/me", None).await?)
+        let user: User = serde_json::from_value(self.call(Method::GET, "/v1/me", None).await?)
             .map_err(|_| (StatusCode::BAD_GATEWAY, "Invalid account profile".into()))?;
-        let friends = serde_json::from_value(self.call(Method::GET, "/v1/friends", None).await?)
+        let friends: Vec<Friend> = serde_json::from_value(self.call(Method::GET, "/v1/friends", None).await?)
             .map_err(|_| (StatusCode::BAD_GATEWAY, "Invalid friend list".into()))?;
         let blocked = serde_json::from_value(self.call(Method::GET, "/v1/blocks", None).await?)
             .map_err(|_| (StatusCode::BAD_GATEWAY, "Invalid blocked list".into()))?;
+        note_photos(Some(&user), &friends, &[]);
         Ok((user, friends, blocked))
     }
+}
+/// Tells the photo cache which photo each person has now, so the worker fetches new ones.
+fn note_photos(user: Option<&User>, friends: &[Friend], requests: &[Incoming]) {
+    if let Some(user) = user { crate::avatars::note(&user.handle, user.avatar.as_deref()); }
+    for f in friends { crate::avatars::note(&f.handle, f.avatar.as_deref()); }
+    for r in requests { crate::avatars::note(&r.guest_handle, r.guest_avatar.as_deref()); }
 }
 fn path_id(value: &str) -> Result<&str, String> {
     let value = value.trim();
@@ -2133,6 +2225,8 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
             // The signed-in account, and the last account and computer list written to disk.
             let mut me: Option<User> = None;
             let mut known_saved = String::new();
+            // Photo downloads started, by username and version, so a failing one waits before another try.
+            let mut photo_tried: HashMap<String, Instant> = HashMap::new();
             if api.token.is_some() {
                 // The profile and the computer list are independent: one round trip, not two.
                 let started = Instant::now();
@@ -2374,6 +2468,17 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                         Command::RequestGuest{..}|Command::CancelGuest=>Ok(String::new()),
                         Command::Search(_)=>Ok(String::new()),
                         Command::SetVisible(visible)=>api.call(Method::PUT,"/v1/me/visibility",Some(json!({"visible":visible}))).await.map(|_| String::new()),
+                        Command::SetPhoto(bytes)=>api.call_with(Method::PUT,"/v1/me/avatar",None,Some(bytes.clone())).await.map(|v| {
+                            // Kept here at once, so it shows without a download.
+                            if let (Some(user),Some(version))=(&me,v["avatar"].as_str()) {
+                                if crate::avatars::store(&user.handle,version,&bytes).is_ok() { crate::avatars::note(&user.handle,Some(version)); }
+                            }
+                            String::new()
+                        }),
+                        Command::RemovePhoto=>api.call(Method::DELETE,"/v1/me/avatar",None).await.map(|_| {
+                            if let Some(user)=&me { crate::avatars::note(&user.handle,None); }
+                            String::new()
+                        }),
                         Command::Answer(answer,id)=>api.answer(answer,&id).await.map(|_| {
                             // Its notification closes and every list catches up now, not at the next poll.
                             crate::alerts::clear(&id); seen.shown.remove(&id); next_alerts=Instant::now();
@@ -2504,6 +2609,21 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                     ctx.request_repaint();
                 }
                 if api.token.is_none() { seen=Seen::default(); }
+                // Photos the lists named that are not on disk yet, a few at a time in the background.
+                if signed_owner.is_some() && api.token.is_some() {
+                    for (handle,version) in crate::avatars::missing() {
+                        let key=format!("{handle}-{version}");
+                        if photo_tried.get(&key).is_some_and(|at| at.elapsed()<Duration::from_secs(300)) || photo_tried.len()>512 { continue; }
+                        photo_tried.insert(key,Instant::now());
+                        let (api,ctx)=(api.clone(),ctx.clone());
+                        tokio::spawn(async move {
+                            match api.photo(&handle,&version).await.and_then(|bytes| crate::avatars::store(&handle,&version,&bytes)) {
+                                Ok(())=>ctx.request_repaint(),
+                                Err(note)=>connlog::note("account","photo",&format!("@{handle}: {note}"),0),
+                            }
+                        });
+                    }
+                }
                 if pending_pair.as_ref().is_some_and(|p|Instant::now()>=p.next) {
                     let p=pending_pair.as_mut().unwrap();
                     if Instant::now()>=p.expires {
@@ -2628,7 +2748,7 @@ mod tests {
         assert!(!u.visible);
     }
     fn friend(id: &str, state: &str, requester: &str) -> Friend {
-        Friend { id: id.into(), handle: id.into(), state: state.into(), requester: requester.into(), input: "view".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None, mic: None, cam: None }
+        Friend { id: id.into(), handle: id.into(), state: state.into(), requester: requester.into(), input: "view".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None, mic: None, cam: None, avatar: None }
     }
     #[test]
     fn a_friend_who_connects_is_announced_once_and_not_on_start() {
@@ -2645,7 +2765,7 @@ mod tests {
         assert_eq!(new_connections("me", &[incoming("viewer", "me", "claimed")], &mut seen).len(), 1, "a view-only friend is announced");
     }
     fn incoming(id: &str, owner: &str, state: &str) -> Incoming {
-        Incoming { id: id.into(), owner: owner.into(), guest_handle: "bob".into(), computer_name: Some("Studio".into()), requested: "[\"view\"]".into(), state: state.into(), preview: 0 }
+        Incoming { id: id.into(), owner: owner.into(), guest_handle: "bob".into(), computer_name: Some("Studio".into()), requested: "[\"view\"]".into(), state: state.into(), preview: 0, guest_avatar: None }
     }
     #[test]
     fn alerts_fire_once_and_skip_requests_that_were_waiting_at_start() {
@@ -3041,7 +3161,7 @@ mod mic_tests {
 
     #[test]
     fn the_microphone_is_asked_for_only_where_the_owner_allows_it() {
-        let mut computer = FriendComputer { id: "c".into(), name: "PC".into(), platform: "linux".into(), owner_handle: "o".into(), connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: false, cam: false };
+        let mut computer = FriendComputer { id: "c".into(), name: "PC".into(), platform: "linux".into(), owner_handle: "o".into(), owner_avatar: None, connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: false, cam: false, owner_avatar: None };
         assert!(!connect_permissions(&computer).contains(&"mic".to_string()));
         computer.mic = true;
         assert!(connect_permissions(&computer).contains(&"mic".to_string()));
@@ -3053,7 +3173,7 @@ mod mic_tests {
 
     #[test]
     fn the_camera_is_asked_for_only_where_the_owner_allows_it() {
-        let mut computer = FriendComputer { id: "c".into(), name: "PC".into(), platform: "linux".into(), owner_handle: "o".into(), connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: true, cam: false };
+        let mut computer = FriendComputer { id: "c".into(), name: "PC".into(), platform: "linux".into(), owner_handle: "o".into(), owner_avatar: None, connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: true, cam: false, owner_avatar: None };
         assert!(!connect_permissions(&computer).contains(&"cam".to_string()), "the microphone doesn't carry the camera");
         computer.cam = true;
         assert!(connect_permissions(&computer).contains(&"cam".to_string()));

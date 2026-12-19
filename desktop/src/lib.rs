@@ -4,6 +4,7 @@ mod signin;
 mod security;
 mod friend_previews;
 mod alerts;
+mod avatars;
 #[cfg(windows)]
 mod win_native;
 #[cfg(any(windows, test))]
