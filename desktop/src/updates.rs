@@ -420,8 +420,6 @@ pub struct Panel {
     /// once this is old, so an update shows without waiting for the hourly check or a restart.
     attempted: std::time::Instant,
     focused: bool,
-    /// The app icon for About, drawn at the screen's pixel density.
-    icon: Option<(f32, egui::TextureHandle)>,
     pub open: bool,
 }
 impl Drop for Panel {
@@ -444,7 +442,6 @@ impl Panel {
             checked: None,
             attempted: std::time::Instant::now(),
             focused: true,
-            icon: None,
             open: false,
         };
         // Review captures: an updates-<state>-sample page opens the dialog in that state;
@@ -585,27 +582,12 @@ impl Panel {
         if self.release.is_some() { return ("Update ready".into(), design::ACCENT, false); }
         if self.checked.is_some() { ("Up to date".into(), design::MUTED, false) } else { ("Not checked yet".into(), design::MUTED, false) }
     }
-    fn icon(&mut self, ctx: &egui::Context) -> egui::TextureId {
-        let scale = ctx.pixels_per_point();
-        if self.icon.as_ref().is_none_or(|(s, _)| *s != scale) {
-            let px = (52. * scale).round().max(1.) as u32;
-            let image = image::load_from_memory(include_bytes!("../../assets/branding/secpar-icon.png"))
-                .expect("Secpar icon").resize_exact(px, px, image::imageops::FilterType::Lanczos3).to_rgba8();
-            let texture = ctx.load_texture("Secpar icon", egui::ColorImage::from_rgba_unmultiplied(
-                [image.width() as usize, image.height() as usize], image.as_raw()), egui::TextureOptions::LINEAR);
-            self.icon = Some((scale, texture));
-        }
-        self.icon.as_ref().map(|(_, t)| t.id()).unwrap()
-    }
-    /// Settings, General, About: the icon and logo, the version, the update check and help.
+    /// Settings, General, About: the logo, the version, the update check and help.
     pub fn about_ui(&mut self, ui: &mut egui::Ui, wordmark: egui::TextureId) {
         use crate::design;
         let (state, colour, spinning) = self.state();
-        let icon = self.icon(ui.ctx());
         design::group(ui, "About", |ui| {
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 64.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.image((icon, egui::vec2(52., 52.)));
-                ui.add_space(6.);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.;
                     ui.horizontal(|ui| {

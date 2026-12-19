@@ -196,12 +196,9 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                             modifier = Modifier.padding(top = 6.dp)); it() }
                     }
                     GroupText("About") {
-                        // As on the desktop: the icon and logo, the version, where updates stand, and one button.
+                        // As on the desktop: the logo, the version, where updates stand, and one button.
                         val update by com.pcremote.update.Updater.state.collectAsState()
                         Row(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
-                            androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(R.drawable.secpar_mark), null,
-                                Modifier.height(40.dp).width(26.dp))
-                            Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f).padding(end = 8.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     com.pcremote.ui.components.SecparWordmark(Modifier.width(100.dp).height(24.dp))
