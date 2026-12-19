@@ -252,9 +252,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                 body()
             } }
         }
-    // A phone on its side keeps the page to a readable column instead of stretching each row.
-    } else Column(modifier.fillMaxSize().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 640.dp).fillMaxWidth()
-        .padding(start = 20.dp, end = 20.dp, top = 8.dp)) {
+    } else Column(modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, top = 8.dp)) {
         SegmentedControl(sections, section.coerceIn(0, 1)) { section = it }
         Spacer(Modifier.height(10.dp))
         body()
