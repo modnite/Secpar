@@ -12,11 +12,17 @@ use eframe::egui::Context;
 use std::time::{Duration, Instant};
 
 /// A held picture this long (in refreshes) means the stream runs a frame behind: skip one.
-const BEHIND_LIMIT: u32 = 30;
+/// It was 30 (half a second), and on a laptop on Wi-Fi (2026-12-19) jitter kept one picture waiting
+/// most of the time, so a picture was thrown away about every two seconds: a visible hitch each
+/// time. One waiting picture is the cushion that absorbs the next late one, so it stays unless it
+/// lasts for seconds, which only a host clock running faster than the display does.
+const BEHIND_LIMIT: u32 = 180;
 
 pub struct Pacer {
     #[cfg(target_os = "macos")]
     link: Option<mac::Link>,
+    #[cfg(windows)]
+    clock: Option<win::Clock>,
     last_tick: u64,
     released_at: Option<Instant>,
     /// Refreshes in a row that ended with another picture still waiting.
@@ -39,6 +45,8 @@ impl Pacer {
         Some(Self {
             #[cfg(target_os = "macos")]
             link: mac::Link::start(ctx.clone()),
+            #[cfg(windows)]
+            clock: win::Clock::start(),
             last_tick: 0,
             released_at: None,
             behind: 0,
@@ -48,13 +56,17 @@ impl Pacer {
     pub fn paced_by_display(&self) -> bool {
         #[cfg(target_os = "macos")]
         { self.link.is_some() }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        { self.clock.is_some() }
+        #[cfg(not(any(target_os = "macos", windows)))]
         { false }
     }
 
-    fn tick(&self) -> Option<u64> {
+    fn tick(&mut self) -> Option<u64> {
         #[cfg(target_os = "macos")]
         if let Some(link) = &self.link { return Some(link.ticks()); }
+        #[cfg(windows)]
+        if let Some(clock) = &mut self.clock { return Some(clock.ticks()); }
         None
     }
 
@@ -62,6 +74,8 @@ impl Pacer {
     fn period(&self, fps: u32) -> Duration {
         #[cfg(target_os = "macos")]
         if let Some(period) = self.link.as_ref().and_then(mac::Link::period) { return period; }
+        #[cfg(windows)]
+        if let Some(clock) = &self.clock { return clock.period(); }
         Duration::from_secs_f64(1.0 / fps.clamp(24, 240) as f64)
     }
 
@@ -82,6 +96,9 @@ impl Pacer {
         if !fresh_refresh {
             #[cfg(target_os = "macos")]
             if let Some(link) = &self.link { link.wake(true); return Release::Later(None); }
+            // Windows: wake just after the next refresh starts.
+            #[cfg(windows)]
+            if let Some(clock) = &self.clock { return Release::Later(Some(clock.until_next() + Duration::from_micros(500))); }
             let wait = self.period(fps).mul_f32(0.9).saturating_sub(self.released_at.map_or(Duration::ZERO, |at| now.duration_since(at)));
             return Release::Later(Some(wait.max(Duration::from_millis(1))));
         }
@@ -108,6 +125,105 @@ fn needed() -> bool {
     { crate::gpu::direct3d() }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     { false }
+}
+
+#[cfg(windows)]
+mod win {
+    //! The display's refresh clock on Windows, from the desktop compositor's timing: the time of the
+    //! last vertical blank and the refresh period. The window presents in mailbox mode (present.rs),
+    //! so the compositor shows only the newest picture at each refresh. Pacing by a timer of 0.9
+    //! refresh, as before, could still put two pictures into one refresh when they arrived near its
+    //! edge: one was never shown and the next refresh repeated the other, a doubled frame (a laptop
+    //! client, 2026-12-19). Counting real refreshes, as the Mac display link does, keeps one per
+    //! refresh.
+    use std::time::{Duration, Instant};
+
+    /// DWM_TIMING_INFO (dwmapi.h, packed): only the leading fields are read.
+    #[repr(C, packed)]
+    struct TimingInfo {
+        size: u32,
+        rate_refresh: [u32; 2],
+        refresh_period: u64,
+        rate_compose: [u32; 2],
+        vblank: u64,
+        refresh: u64,
+        rest: [u8; 248],
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetCompositionTimingInfo(hwnd: isize, info: *mut TimingInfo) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryPerformanceCounter(count: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
+    }
+
+    fn qpc() -> u64 {
+        let mut now = 0i64;
+        // SAFETY: plain out-parameter call.
+        unsafe { QueryPerformanceCounter(&mut now) };
+        now as u64
+    }
+
+    pub struct Clock { freq: u64, period: u64, vblank: u64, refresh: u64, fetched: Instant }
+
+    impl Clock {
+        pub fn start() -> Option<Self> {
+            let mut freq = 0i64;
+            // SAFETY: plain out-parameter call.
+            if unsafe { QueryPerformanceFrequency(&mut freq) } == 0 || freq <= 0 { return None; }
+            let mut clock = Self { freq: freq as u64, period: 0, vblank: 0, refresh: 0, fetched: Instant::now() };
+            if !clock.fetch() {
+                eprintln!("video_pacing compositor timing unavailable, pacing by time");
+                return None;
+            }
+            eprintln!("video_pacing display clock from the compositor, {:.2} Hz", clock.freq as f64 / clock.period as f64);
+            Some(clock)
+        }
+
+        fn fetch(&mut self) -> bool {
+            // SAFETY: the struct is zeroed plain data with its size set, as the call requires.
+            let mut info: TimingInfo = unsafe { std::mem::zeroed() };
+            info.size = std::mem::size_of::<TimingInfo>() as u32;
+            if unsafe { DwmGetCompositionTimingInfo(0, &mut info) } != 0 { return false; }
+            let (period, vblank, refresh) = (info.refresh_period, info.vblank, info.refresh);
+            // A refresh between 24 and 500 Hz, or the reading is no use.
+            if period < self.freq / 500 || period > self.freq / 24 { return false; }
+            self.period = period;
+            self.vblank = vblank;
+            self.refresh = refresh;
+            self.fetched = Instant::now();
+            true
+        }
+
+        /// Refreshes counted on the display; read afresh every second (the period and phase drift
+        /// slowly, and the window may move to a screen with another refresh rate).
+        pub fn ticks(&mut self) -> u64 {
+            if self.fetched.elapsed() >= Duration::from_secs(1) { self.fetch(); }
+            let now = qpc();
+            self.refresh + now.saturating_sub(self.vblank) / self.period
+        }
+
+        pub fn period(&self) -> Duration {
+            Duration::from_secs_f64(self.period as f64 / self.freq as f64)
+        }
+
+        /// Time until the next refresh starts.
+        pub fn until_next(&self) -> Duration {
+            let into = qpc().saturating_sub(self.vblank) % self.period;
+            Duration::from_secs_f64((self.period - into) as f64 / self.freq as f64)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn timing_info_has_the_size_dwmapi_expects() {
+            assert_eq!(std::mem::size_of::<super::TimingInfo>(), 292);
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -192,6 +308,8 @@ mod tests {
         Pacer {
             #[cfg(target_os = "macos")]
             link: None,
+            #[cfg(windows)]
+            clock: None,
             last_tick: 0, released_at: None, behind: 0,
         }
     }
