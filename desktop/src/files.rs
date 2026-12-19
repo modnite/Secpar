@@ -536,6 +536,8 @@ impl Panel {
                     v.transfers = (0..8).map(|i| t(&format!("folder-{i}"), &format!("Photos from the coast/photo-{i:03}.jpg"), false, 8_388_608, if i == 0 { 2_097_152 } else { 0 }, if i == 0 { Phase::Active } else { Phase::Queued }, "", "")).collect();
                     v.transfers.push(t("upload", "notes.txt", true, 812, 400, Phase::Active, "", ""));
                 }
+                // The page as most people see it: nothing moving.
+                if page.contains("idle") { v.transfers.clear(); }
                 v.edit = true;
                 if page.contains("picked") || page == "files-delete" {
                     v.selected = ["Invoices 2026", "budget.xlsx", "scan 0042.pdf"].iter().map(|n| format!("/home/player/Documents/{n}")).collect();
@@ -984,10 +986,25 @@ impl Panel {
         // half-height limit otherwise clips cancellation while the file list takes its minimum.
         let more_line = if self.view.transfers.len() > rows { 20. } else { 0. };
         let bottom_height = if self.view.transfers.is_empty() { 78. } else if rows == 0 { 102. } else { 98. + rows as f32 * 76. + more_line };
-        egui::TopBottomPanel::bottom("files-bottom").exact_height(bottom_height).frame(egui::Frame::new()).show_separator_line(false).show_inside(ui, |ui| {
+        // The estimate above can fall short (an error line, other fonts, a scaled display), which
+        // cut the buttons' bottom edges off. The panel takes the height its content really used
+        // last frame when that is more, and keeps 2 points spare at the right and bottom so the
+        // buttons' rounded edges are never clipped.
+        let used_id = egui::Id::new("files-bottom-used");
+        let used: f32 = ui.ctx().data(|d| d.get_temp(used_id)).unwrap_or(0.);
+        let bottom_height = bottom_height.max(used);
+        egui::TopBottomPanel::bottom("files-bottom").exact_height(bottom_height)
+            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 2, top: 0, bottom: 2 }))
+            .show_separator_line(false).show_inside(ui, |ui| {
+            let top = ui.cursor().top();
             ui.add_space(6.);
             self.transfers(ui, &mut requests, rows);
             self.bottom_bar(ui);
+            let needed = (ui.min_rect().bottom() - top + 2.).ceil();
+            if (needed - used).abs() > 0.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(used_id, needed));
+                if needed > bottom_height { ui.ctx().request_repaint(); }
+            }
         });
         self.navigation(ui, &mut requests);
         self.selection_bar(ui, &mut requests);
@@ -1276,7 +1293,9 @@ impl Panel {
             // The narrow panel over a stream leaves the count out rather than crowd the buttons.
             if going > 0 && !(self.in_stream && ui.available_width() < 330.) { ui.label(RichText::new(format!("{going} going")).size(SMALL).color(design::MUTED)); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(design::pill("Cancel downloads", false)).clicked() {
+                // Only while something is coming down: idle, it was a button that did nothing.
+                let downloading = self.view.transfers.iter().any(|t| !t.upload && !t.finished());
+                if downloading && ui.add(design::pill("Cancel downloads", false)).clicked() {
                     requests.push(Request::CancelDownloads);
                 }
                 let uploads: Vec<String> = self.view.transfers.iter().filter(|t| t.upload && !t.finished()).map(|t| t.id.clone()).collect();
@@ -1352,6 +1371,7 @@ impl Panel {
                     self.pick_as(2);
                 }
                 if ui.add_enabled(self.dialog.is_none(), egui::Button::new("Change")).on_hover_text("Choose the download folder").clicked() { self.pick(true); }
+                if icons::button(ui, Icon::Folder, "Open download folder", true) { let _ = open::that_detached(&self.save_dir); }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let text = self.save_dir.to_string_lossy();
                     let label = ui.add(egui::Label::new(RichText::new(format!("Save to {text}")).size(SMALL).color(design::MUTED)).truncate().sense(egui::Sense::click()))
@@ -1386,8 +1406,9 @@ impl Columns {
     fn button_x(&self) -> f32 {
         self.right() - self.button
     }
+    /// The size column ends left of the row's two glyphs, "…" and download.
     fn size_right(&self) -> f32 {
-        self.button_x() - 12.
+        self.button_x() - self.button - 12.
     }
     fn date_x(&self) -> f32 {
         self.size_right() - self.size - 12. - self.date
@@ -1470,20 +1491,21 @@ fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry, selected: bool, edit: bool) ->
     }
     icons::paint(ui, if e.dir { Icon::Folder } else { Icon::File }, egui::Rect::from_center_size(egui::pos2(rect.left() + PAD + CHECK + 4., y), egui::vec2(16., 16.)), design::MUTED);
     response.widget_info(|| egui::WidgetInfo::selected(if e.dir { egui::WidgetType::Button } else { egui::WidgetType::Checkbox }, true, selected, &e.name));
-    // Right-click: what can be done to this one row.
-    response.context_menu(|ui| {
+    // What can be done to this one row: on right-click, and behind the row's own "…" button.
+    let menu = |ui: &mut egui::Ui, action: &mut RowAction| {
         let item = |ui: &mut egui::Ui, icon: Icon, label: &str| {
             let r = ui.add(egui::Button::new(format!("      {label}")).frame(false).min_size(egui::vec2(150., 26.)));
             icons::paint(ui, icon, egui::Rect::from_center_size(egui::pos2(r.rect.left() + 12., r.rect.center().y), egui::vec2(14., 14.)), design::MUTED);
             r.clicked()
         };
-        if item(ui, Icon::Download, "Download") { action = RowAction::Download; }
+        if item(ui, Icon::Download, "Download") { *action = RowAction::Download; }
         if edit {
-            if item(ui, Icon::Rename, "Rename") { action = RowAction::Rename; }
-            if item(ui, Icon::Move, "Move") { action = RowAction::Move; }
-            if item(ui, Icon::Delete, "Delete") { action = RowAction::Delete; }
+            if item(ui, Icon::Rename, "Rename") { *action = RowAction::Rename; }
+            if item(ui, Icon::Move, "Move") { *action = RowAction::Move; }
+            if item(ui, Icon::Delete, "Delete") { *action = RowAction::Delete; }
         }
-    });
+    };
+    response.context_menu(|ui| menu(ui, &mut action));
     response.on_hover_text(&e.name);
     let name_left = rect.left() + PAD + CHECK + 18.;
     let max = (rect.left() + c.name_right() - name_left).max(40.);
@@ -1509,6 +1531,16 @@ fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry, selected: bool, edit: bool) ->
     icons::paint(ui, Icon::Download, egui::Rect::from_center_size(button.center(), egui::vec2(16., 16.)), if hit.hovered() || response_hovered { design::TEXT } else { design::MUTED });
     if hit.clicked() {
         action = RowAction::Download;
+    }
+    // Rename, Move and Delete stay one click away on every row, as on Android, not only on right-click.
+    if edit {
+        let more = egui::Rect::from_center_size(button.center() - egui::vec2(c.button, 0.), egui::vec2(28., 28.));
+        let label = format!("More for {}", e.name);
+        let hit = ui.interact(more, ui.id().with(("more", &e.path)), egui::Sense::click()).on_hover_text("Rename, move, delete");
+        hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+        if hit.hovered() { ui.painter().rect_filled(more, 6, Color32::from_rgb(44, 54, 70)); }
+        icons::paint(ui, Icon::More, egui::Rect::from_center_size(more.center(), egui::vec2(16., 16.)), if hit.hovered() || response_hovered { design::TEXT } else { design::MUTED });
+        egui::Popup::menu(&hit).show(|ui| menu(ui, &mut action));
     }
     action
 }

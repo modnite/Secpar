@@ -136,14 +136,14 @@ fun AccountGroup(state: AccountUi, acts: AccountActions, alertsOn: Boolean, sign
                 overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             GhostButton("Sign out", { if (!state.busy) acts.signOut() }, compact = true, enabled = !state.busy)
         }
-        FlatCheckbox(user.visible, FriendsModel.SHOW_ME, { acts.setVisible(it) })
-        FlatCheckbox(alertsOn, FriendsModel.NOTIFY, { on ->
+        SwitchRow(FriendsModel.SHOW_ME, user.visible) { acts.setVisible(it) }
+        SwitchRow(FriendsModel.NOTIFY, alertsOn) { on ->
             if (!on) acts.setAlerts(false)
             else if (android.os.Build.VERSION.SDK_INT >= 33 &&
                 androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.POST_NOTIFICATIONS) !=
                 android.content.pm.PackageManager.PERMISSION_GRANTED) permission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
             else acts.setAlerts(true)
-        })
+        }
     }
 }
 

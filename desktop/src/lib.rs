@@ -2208,7 +2208,9 @@ impl App {
                             let mut quality = |ui: &mut egui::Ui| {
                                 // One chip with the size and frame rate; it opens the same list as Settings › Client.
                                 let label = client_settings::quality_label(client.width, client.height, client.fps);
-                                let chip = ui.add(design::pill(&label, false).min_size(egui::vec2(0., 30.)));
+                                // Room on the right for a chevron, so the chip reads as a list and not a label.
+                                let chip = ui.add(design::pill(&format!("{label}     "), false).min_size(egui::vec2(0., 30.))).on_hover_text("Stream quality");
+                                icons::paint(ui, icons::Icon::ChevronDown, egui::Rect::from_center_size(egui::pos2(chip.rect.right() - 16., chip.rect.center().y), egui::vec2(12., 12.)), design::MUTED);
                                 egui::Popup::menu(&chip).show(|ui| {
                                     ui.set_min_width(300.);
                                     let before = (client.width, client.height, client.fps);
