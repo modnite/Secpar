@@ -27,9 +27,7 @@ class UpdateTest {
 
     @Test fun theStateLineOnlySaysUpToDateAfterACheckAnswered() {
         assertEquals("Not checked yet", UpdateState().line())
-        assertEquals("Up to date · just now", UpdateState(checkedAt = 1_000).line(now = 20_000))
-        assertEquals("Up to date · 4 min ago", UpdateState(checkedAt = 0).line(now = 4 * 60_000L + 5))
-        assertEquals("Up to date · 2 h ago", UpdateState(checkedAt = 0).line(now = 2 * 3_600_000L))
+        assertEquals("Up to date", UpdateState(checkedAt = 1_000).line())
         assertEquals(CHECK_FAILED, UpdateState(message = CHECK_FAILED, failed = true, checkedAt = 0).line())
         assertEquals(CHECKING, UpdateState(message = CHECKING, busy = true).line())
         assertEquals("Update ready", UpdateState(Release("4.2.17", "u")).line())

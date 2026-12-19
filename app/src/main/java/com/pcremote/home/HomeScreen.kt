@@ -227,9 +227,8 @@ private fun Header(update: com.pcremote.update.UpdateState, onUpdates: () -> Uni
     tabs: (@Composable () -> Unit)? = null) {
     val c = LocalMidnight.current
     Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        // The version lives in Settings, so the header carries only the wordmark and its actions.
-        SecparWordmark(Modifier.width(112.dp).height(27.dp))
-        if (tabs != null) { Spacer(Modifier.width(20.dp)); tabs() }
+        // The logo and version live in Settings, General, About: the header keeps only tabs and actions.
+        if (tabs != null) tabs()
         Spacer(Modifier.weight(1f))
         UpdatesPill(update, onUpdates)
         Spacer(Modifier.width(4.dp))

@@ -40,21 +40,11 @@ const val RATE_LIMITED = "Too many checks, try later"
 data class UpdateState(val release: Release? = null, val message: String = "", val busy: Boolean = false,
     val failed: Boolean = false, val checkedAt: Long? = null) {
     /** One line for where updates stand, said the same way in Settings and on the updates screen. */
-    fun line(now: Long = System.currentTimeMillis()): String = when {
+    fun line(): String = when {
         busy || failed -> message
         release != null -> "Update ready"
-        checkedAt != null -> "Up to date · " + ago(now - checkedAt)
+        checkedAt != null -> "Up to date"
         else -> "Not checked yet"
-    }
-}
-
-/** How long ago a check answered, as short as the state line needs. */
-internal fun ago(ms: Long): String {
-    val m = ms / 60_000
-    return when {
-        m < 1 -> "just now"
-        m < 60 -> "$m min ago"
-        else -> "${m / 60} h ago"
     }
 }
 

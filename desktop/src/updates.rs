@@ -420,6 +420,8 @@ pub struct Panel {
     /// once this is old, so an update shows without waiting for the hourly check or a restart.
     attempted: std::time::Instant,
     focused: bool,
+    /// The app icon for About, drawn at the screen's pixel density.
+    icon: Option<(f32, egui::TextureHandle)>,
     pub open: bool,
 }
 impl Drop for Panel {
@@ -442,6 +444,7 @@ impl Panel {
             checked: None,
             attempted: std::time::Instant::now(),
             focused: true,
+            icon: None,
             open: false,
         };
         // Review captures: an updates-<state>-sample page opens the dialog in that state;
@@ -458,7 +461,7 @@ impl Panel {
                 "checking" => { panel.busy = true; panel.message = "Checking…".into(); }
                 "failed" => { panel.failed = true; panel.message = "Couldn't check for updates".into(); }
                 "limit" => { panel.failed = true; panel.message = "Too many checks, try later".into(); }
-                _ => panel.release = Some(Release { tag: "v4.2.17".into(), url: String::new(), hash: String::new(), size: 100 }),
+                _ => panel.release = Some(Release { tag: "v4.2.18".into(), url: String::new(), hash: String::new(), size: 100 }),
             }
         }
         if !cfg!(feature="ui-review") {
@@ -580,20 +583,35 @@ impl Panel {
         if self.busy { return (self.message.clone(), design::MUTED, true); }
         if self.failed { return (self.message.clone(), design::WARN, false); }
         if self.release.is_some() { return ("Update ready".into(), design::ACCENT, false); }
-        match self.checked {
-            Some(at) => (format!("Up to date · {}", ago(at.elapsed())), design::MUTED, false),
-            None => ("Not checked yet".into(), design::MUTED, false),
-        }
+        if self.checked.is_some() { ("Up to date".into(), design::MUTED, false) } else { ("Not checked yet".into(), design::MUTED, false) }
     }
-    /// Settings, General: the version, the update check and help.
-    pub fn about_ui(&mut self, ui: &mut egui::Ui) {
+    fn icon(&mut self, ctx: &egui::Context) -> egui::TextureId {
+        let scale = ctx.pixels_per_point();
+        if self.icon.as_ref().is_none_or(|(s, _)| *s != scale) {
+            let px = (52. * scale).round().max(1.) as u32;
+            let image = image::load_from_memory(include_bytes!("../../assets/branding/secpar-icon.png"))
+                .expect("Secpar icon").resize_exact(px, px, image::imageops::FilterType::Lanczos3).to_rgba8();
+            let texture = ctx.load_texture("Secpar icon", egui::ColorImage::from_rgba_unmultiplied(
+                [image.width() as usize, image.height() as usize], image.as_raw()), egui::TextureOptions::LINEAR);
+            self.icon = Some((scale, texture));
+        }
+        self.icon.as_ref().map(|(_, t)| t.id()).unwrap()
+    }
+    /// Settings, General, About: the icon and logo, the version, the update check and help.
+    pub fn about_ui(&mut self, ui: &mut egui::Ui, wordmark: egui::TextureId) {
         use crate::design;
         let (state, colour, spinning) = self.state();
-        design::group(ui, "Updates and help", |ui| {
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 52.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        let icon = self.icon(ui.ctx());
+        design::group(ui, "About", |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 64.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.image((icon, egui::vec2(52., 52.)));
+                ui.add_space(6.);
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.;
-                    ui.label(egui::RichText::new(shown(CURRENT)).font(design::display(22.)).color(design::TEXT));
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    ui.horizontal(|ui| {
+                        ui.image((wordmark, egui::vec2(112., 27.)));
+                        ui.label(egui::RichText::new(shown(CURRENT)).font(design::display(18.)).color(design::TEXT));
+                    });
                     ui.horizontal(|ui| {
                         if spinning { ui.add(egui::Spinner::new().size(11.)); }
                         ui.label(egui::RichText::new(state).size(12.).color(colour));
@@ -734,14 +752,6 @@ impl Panel {
         }
         if check { self.start_check(ctx); }
         if close || (modal.should_close() && !self.busy) { self.open = false; }
-    }
-}
-/// How long ago a check answered, as short as the state line needs.
-fn ago(d: Duration) -> String {
-    match d.as_secs() / 60 {
-        0 => "just now".into(),
-        m if m < 60 => format!("{m} min ago"),
-        m => format!("{} h ago", m / 60),
     }
 }
 /// A release tag as people read it: "v4.2.8" is "4.2.8", "v4.2.0-r69" is "4.2.0 r69".
