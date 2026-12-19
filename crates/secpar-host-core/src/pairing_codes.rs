@@ -10,6 +10,10 @@ const MAX_OWNER: usize = 8;
 pub struct PairingCodes {
     owner: Vec<(String, String, String, Instant)>,
 }
+/// A random id for a nearby device's ask: not secret, only unique.
+pub(crate) fn random_id() -> String {
+    random_code()
+}
 fn random_code() -> String {
     let mut bytes = [0; 16];
     SystemRandom::new().fill(&mut bytes).expect("OS random source");

@@ -28,6 +28,14 @@ struct State {
     #[serde(default)]
     friends: Vec<Device>,
     locked: bool,
+    /// Devices on this network waiting for Allow or Deny.
+    #[serde(default)]
+    nearby: Vec<Nearby>,
+}
+#[derive(Clone, Default, Deserialize)]
+struct Nearby {
+    id: String,
+    name: String,
 }
 enum Command {
     Refresh,
@@ -37,6 +45,8 @@ enum Command {
     Disconnect(String),
     /// Several sessions at once, in one command, so none is lost to a full queue.
     DisconnectAll(Vec<String>),
+    /// Allow or deny a device on this network: its request id.
+    Nearby(String, bool),
     Friend { id: String, keyboard: Option<bool>, mouse: Option<bool>, connect: Option<&'static str> },
     /// Linux: the udev rule and modules for virtual controllers, after the system password prompt.
     SetupControllers,
@@ -119,6 +129,12 @@ impl Panel {
                                 Ok(ready) => Event::Wake(ready),
                                 Err(e) => Event::Error(e),
                             },
+                            Command::Nearby(id, allow) => {
+                                match local_host::call("nearby_answer", json!({"id":id,"allow":allow})).await {
+                                    Ok(_) => Event::State(snapshot().await),
+                                    Err(e) => Event::Error(e),
+                                }
+                            }
                             Command::Disconnect(id) => {
                                 match local_host::call("disconnect_friend", json!({"id":id})).await {
                                     Ok(_) => Event::State(snapshot().await),
@@ -166,6 +182,8 @@ impl Panel {
                     }
                     devices
                 },
+                // A device on this network asking to connect (SECPAR_REVIEW_NEARBY_ASK).
+                nearby: std::env::var_os("SECPAR_REVIEW_NEARBY_ASK").map(|_| vec![Nearby { id: "n1".into(), name: "Kitchen laptop".into() }]).unwrap_or_default(),
                 friends: Vec::new(),
                 locked: false,
             }),
@@ -235,6 +253,14 @@ impl Panel {
     }
     /// Ends that friend's or device's session on this computer.
     pub fn disconnect(&mut self, id: String) {self.send(Command::Disconnect(id));}
+    /// Devices on this network asking to connect: (request id, name).
+    pub fn nearby_asks(&self) -> Vec<(String, String)> {
+        self.state.as_ref().map(|s| s.nearby.iter().map(|n| (n.id.clone(), n.name.clone())).collect()).unwrap_or_default()
+    }
+    pub fn answer_nearby(&mut self, id: String, allow: bool) {
+        if let Some(state) = self.state.as_mut() { state.nearby.retain(|n| n.id != id); }
+        self.send(Command::Nearby(id, allow));
+    }
     fn send(&mut self, command: Command) {
         if self.sample {
             return;

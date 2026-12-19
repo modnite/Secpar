@@ -45,11 +45,18 @@ pub enum Command {
     /// Where the camera's frames come from once the host made its camera ready ([Event::Cam] on):
     /// (frame number, `captureUs` u64 then one 1280x720 JPEG). Dropping the sender ends the feed.
     CamFeed(mpsc::Receiver<(u32, Vec<u8>)>),
+    /// Allow or deny a device on the host's network that asked to connect ([Event::NearbyAsk]).
+    NearbyAnswer(String, bool),
 }
 /// Plaintext bytes in one CAM packet: the same as a video shard (docs/stream-protocol.md, Camera).
 pub const CAM_PIECE: usize = 1152;
 pub enum Event {
     Paired(Computer),
+    /// A device on the host's network asks to connect: (request id, its name). Any trusted
+    /// device may answer with [Command::NearbyAnswer].
+    NearbyAsk(String, String),
+    /// That request was answered or ran out.
+    NearbyDone(String),
     Status(String),
     Video(VideoFrame),
     Audio {packet:Vec<u8>,received_at:Instant},
@@ -675,6 +682,7 @@ pub async fn run_with(
                 Some(Command::MicFeed(feed))=>mic_feed=Some(feed),
                 Some(Command::Cam(on))=>ctl(&mut conn.socket,control_down.is_some(),json!({"t":if on {"dev.start"} else {"dev.stop"},"kind":"cam"})).await?,
                 Some(Command::CamFeed(feed))=>cam_feed=Some(feed),
+                Some(Command::NearbyAnswer(id,allow))=>ctl(&mut conn.socket,control_down.is_some(),json!({"t":"nearby.answer","id":id,"allow":allow})).await?,
                 Some(Command::ClipboardSharing(on))=>{
                     clipboard_enabled=on;
                     ctl(&mut conn.socket,control_down.is_some(),json!({"t":"clip.sub","on":on})).await?;
@@ -747,6 +755,11 @@ pub async fn run_with(
                     Err(e)=>return Err(e),
                 };
                 match v["t"].as_str().unwrap_or(""){
+                    "nearby.ask"=>if let (Some(id),Some(device))=(v["id"].as_str(),v["device"].as_str()) {
+                        let device:String=device.chars().filter(|c|!c.is_control()).take(64).collect();
+                        events.emit(Event::NearbyAsk(id.chars().take(64).collect(),device))?;
+                    },
+                    "nearby.done"=>if let Some(id)=v["id"].as_str() {events.emit(Event::NearbyDone(id.chars().take(64).collect()))?;},
                     "stream.ready"=>{
                         if v["codec"]!="h264"{return Err("Host did not negotiate H.264".into());}
                         events.emit(Event::FullColour(v["chroma"]=="444"))?;

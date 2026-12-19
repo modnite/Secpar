@@ -50,8 +50,13 @@ fun rememberAgentSession(pcId: String): AgentSession? {
     DisposableEffect(session) {
         val hello = scope.launch { session.conn.hello(pc.token, Build.MODEL) }
         // PC → phone files are received in the background, whichever screen is open
-        val incoming = scope.launch { session.conn.incoming.collect { if (it is Msg.FileOffer) com.pcremote.modes.TransferHub.get(ctx, pcId).offer(it) } }
-        onDispose { hello.cancel(); incoming.cancel(); session.conn.close() }
+        val incoming = scope.launch { session.conn.incoming.collect {
+            if (it is Msg.FileOffer) com.pcremote.modes.TransferHub.get(ctx, pcId).offer(it)
+            // A device on that computer's network asking to connect: the banner and the system popup.
+            else if (NearbyAsks.take(it) && it is Msg.NearbyAsk) com.pcremote.account.AlertService.nearby(ctx, it.id, it.device, pc.name)
+            else if (it is Msg.NearbyDone) com.pcremote.account.AlertService.nearbyDone(ctx, it.id)
+        } }
+        onDispose { hello.cancel(); incoming.cancel(); session.conn.close(); NearbyAsks.clear() }
     }
     return session
 }
@@ -163,6 +168,7 @@ fun ModeScaffold(
                     }
                 }
             }
+            if (session != null) NearbyAskBanner(session.conn, Modifier.align(Alignment.CenterHorizontally).padding(horizontal = 16.dp, vertical = 4.dp))
             if (session == null) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(stringResource(R.string.pcr_conn_unknown_pc), color = c.textDim)

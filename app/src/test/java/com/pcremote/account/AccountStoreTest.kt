@@ -29,6 +29,22 @@ class AccountStoreTest {
         47999, "f".repeat(64), "private-device-token", listOf("00:11:22:33:44:55"), "example.test",
         RelayInfo("wss://relay.example", "host-id", "device-id", ByteArray(32) { 3 })))
 
+    @Test fun `computers nearby are sealed, kept across sign-out and forgotten one by one`() {
+        val kv = Memory()
+        val store = AccountStore(kv, Box) { 1000 }
+        val pc = PairedPc("pc1", "Den", listOf("192.168.1.9"), 47990, "f".repeat(64), "near-token", emptyList())
+        store.saveNearby(pc)
+        store.saveNearby(pc.copy(id = "pc2"))
+        assertFalse("sealed", kv.values.values.any { it.contains("near-token") })
+        store.clearSavedSession()
+        assertEquals(listOf("pc1", "pc2"), AccountStore(kv, Box) { 1000 }.nearby().map { it.id })
+        store.saveNearby(pc.copy(hosts = listOf("192.168.1.20")))
+        assertEquals(listOf("192.168.1.20"), store.nearby().first { it.id == "pc1" }.hosts)
+        store.forgetNearby("pc1")
+        assertEquals(listOf("pc2"), store.nearby().map { it.id })
+        assertEquals("pc2", PcStore(Memory(), OwnedPcAccess(store)).find(PcStore.NEARBY_PREFIX + "pc2")?.id)
+    }
+
     @Test fun `session and computer credentials are sealed and recover across restart`() {
         val kv = Memory()
         val store = AccountStore(kv, Box) { 1000 }

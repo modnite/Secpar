@@ -11,6 +11,7 @@ log = "0.4"
 tokio = { version = "1.53.3", features = ["rt", "net", "io-util", "sync", "time", "macros"], optional = true }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 webpki-roots = { version = "0.26", optional = true }
+mdns-sd = { version = "0.23.1", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 get_if_addrs = "0.5.3"
@@ -20,3 +21,5 @@ get_if_addrs = "0.5.3"
 testing = []
 # TURN over TLS on 443, for networks that block UDP to the relay
 tls = ["dep:tokio", "dep:tokio-rustls", "dep:webpki-roots"]
+# Finding hosts on the same network (mDNS), and a Linux host announcing itself
+mdns = ["dep:mdns-sd"]

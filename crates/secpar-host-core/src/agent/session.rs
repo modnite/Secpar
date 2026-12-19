@@ -72,6 +72,8 @@ fn ws_config() -> WebSocketConfig {
 }
 
 pub(crate) async fn run(tcp: TcpStream, acceptor: tokio_rustls::TlsAcceptor, ctx: Arc<Ctx>) {
+    // Only a device on this computer's own network may ask to be trusted without an account.
+    let local = tcp.peer_addr().is_ok_and(|a| same_network(a.ip()));
     let Ok(Ok(tls)) = timeout(ctx.idle, acceptor.accept(tcp)).await else {
         return;
     };
@@ -98,11 +100,24 @@ pub(crate) async fn run(tcp: TcpStream, acceptor: tokio_rustls::TlsAcceptor, ctx
     let rx = rx
         .take_while(|r| std::future::ready(r.is_ok()))
         .filter_map(|r| std::future::ready(r.ok()));
-    serve(rx, tx, ctx).await
+    serve(rx, tx, ctx, local).await
 }
 
-/// The agent protocol over any connection; returns when it ends.
-pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>) {
+/// Private, link-local and loopback addresses: a direct connection from the same network.
+pub(crate) fn same_network(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => same_network(std::net::IpAddr::V4(v4)),
+            // fc00::/7 unique local, fe80::/10 link-local
+            None => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+        },
+    }
+}
+
+/// The agent protocol over any connection; returns when it ends. `local`: a direct connection
+/// from the same network (never a relayed one).
+pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, local: bool) {
     let first = loop {
         match next_frame(&mut inc, ctx.idle).await {
             None => return,
@@ -122,6 +137,40 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>) {
                 Err("bad_otp") => return fail(&mut ws, "bad_otp", "code is wrong or expired").await,
                 Err(_) => return fail(&mut ws, "internal", "could not save the device").await,
             };
+            let _ = ctx.events.send(Event::Paired { device: id.clone() });
+            let pc = ctx.handlers.pc_info().await;
+            if !send(&mut ws, &ServerMsg::Paired { token, pc }).await {
+                return;
+            }
+            if let Some(m) = remote(&ctx, &id) {
+                let _ = send(&mut ws, &m).await;
+            }
+            id
+        }
+        Some(ClientMsg::Nearby { device }) => {
+            if !local {
+                return fail(&mut ws, "not_nearby", "Only on the same network").await;
+            }
+            let device: String = device.trim().chars().filter(|c| !c.is_control()).take(40).collect();
+            let device = if device.is_empty() { "Device".to_string() } else { device };
+            let open = ctx.store.lock().unwrap().nearby_open();
+            if !open {
+                if !send(&mut ws, &ServerMsg::NearbyWaiting).await {
+                    return;
+                }
+                if !ctx.ask_nearby(&device).await {
+                    return fail(&mut ws, "denied", "Not allowed").await;
+                }
+            }
+            let added = {
+                let mut store = ctx.store.lock().unwrap();
+                let added = store.add_device(&device);
+                if added.is_ok() {
+                    store.close_nearby();
+                }
+                added
+            };
+            let Ok((id, token)) = added else { return fail(&mut ws, "internal", "could not save the device").await };
             let _ = ctx.events.send(Event::Paired { device: id.clone() });
             let pc = ctx.handlers.pc_info().await;
             if !send(&mut ws, &ServerMsg::Paired { token, pc }).await {
@@ -182,7 +231,7 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>) {
             return fail(
                 &mut ws,
                 "unauthorized",
-                "first message must be pair, hello or guest",
+                "first message must be pair, hello, nearby or guest",
             )
             .await
         }
@@ -245,7 +294,12 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>) {
                     // Unknown types and malformed messages are ignored, per protocol.
                     Some(Frame::Text(t)) => match serde_json::from_str::<ClientMsg>(&t) {
                         Ok(ClientMsg::Ping) => Some(ServerMsg::Pong),
-                        Ok(m @ (ClientMsg::Pair { .. } | ClientMsg::Hello { .. })) => {
+                        // Only the owner's trusted devices answer, never a friend.
+                        Ok(ClientMsg::NearbyAnswer { id, allow }) if gate.is_none() => {
+                            ctx.answer_nearby(&id, allow);
+                            None
+                        }
+                        Ok(m @ (ClientMsg::Pair { .. } | ClientMsg::Hello { .. } | ClientMsg::Nearby { .. } | ClientMsg::NearbyAnswer { .. })) => {
                             Some(ServerMsg::error("bad_request", "already authenticated", Some(m.t())))
                         }
                         Ok(m) => {
@@ -442,6 +496,7 @@ mod guest_tests {
             next_id: AtomicU64::new(0),
             relay: Mutex::default(),
             guest: Default::default(),
+            nearby: Mutex::default(),
         });
         Rig { host, ctx, server }
     }
@@ -487,7 +542,7 @@ mod guest_tests {
         let writer = Box::pin(futures_util::sink::unfold(out_tx, |out, m| async move {
             out.send(m).await.map(|_| out).map_err(|_| ())
         }));
-        tokio::spawn(serve(incoming, writer, ctx.clone()));
+        tokio::spawn(serve(incoming, writer, ctx.clone(), true));
         Conn { tx, rx }
     }
     impl Conn {
@@ -799,5 +854,170 @@ mod guest_tests {
         assert_ne!(f.on_msg(start()).and_then(|m| serde_json::to_value(m).ok()).and_then(|v| v["code"].as_str().map(str::to_string)).as_deref(), Some("busy"));
         drop(owner);
         assert_eq!(r.ctx.guest.owner_streams.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod nearby_tests {
+    use super::*;
+    use crate::agent::{BoxFut, Event, Handlers};
+    use crate::proto::PcInfo;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct Store {
+        open: bool,
+        devices: Vec<(String, String)>,
+    }
+    impl crate::PairingStore for Store {
+        fn take_otp(&mut self, _: &str) -> bool { false }
+        fn add_device(&mut self, name: &str) -> std::io::Result<(String, String)> {
+            let id = format!("dev{}", self.devices.len());
+            self.devices.push((id.clone(), name.to_string()));
+            Ok((id.clone(), format!("token-{id}")))
+        }
+        fn auth(&self, token: &str) -> Result<String, &'static str> {
+            self.devices.iter().find(|(id, _)| format!("token-{id}") == token).map(|d| d.0.clone()).ok_or("unauthorized")
+        }
+        fn revoke(&mut self, _: &str) -> std::io::Result<()> { Ok(()) }
+        fn ticket(&self, _: &str) -> [u8; 32] { [0; 32] }
+        fn nearby_open(&self) -> bool { self.open }
+        fn close_nearby(&mut self) { self.open = false; }
+    }
+    struct Quiet;
+    impl Session for Quiet {
+        fn on_msg(&mut self, _: ClientMsg) -> Option<ServerMsg> { None }
+    }
+    struct Host;
+    impl Handlers for Host {
+        fn pc_info(&self) -> BoxFut<PcInfo> {
+            Box::pin(async { PcInfo { id: "pc".into(), name: "Studio".into(), user: "owner".into(), macs: vec![], os: "test".into() } })
+        }
+        fn caps(&self) -> Vec<String> { vec![] }
+        fn session(&self, _: &str, _: Outbox) -> Box<dyn Session> { Box::new(Quiet) }
+        fn locked(&self) -> bool { false }
+    }
+    fn ctx(open: bool) -> (Arc<Ctx>, Arc<Mutex<Store>>) {
+        let store = Arc::new(Mutex::new(Store { open, ..Default::default() }));
+        let ctx = Arc::new(Ctx {
+            store: store.clone(),
+            relay_url: None,
+            handlers: Arc::new(Host),
+            idle: Duration::from_secs(5),
+            sessions: Mutex::default(),
+            in_use: Mutex::default(),
+            events: tokio::sync::broadcast::channel(32).0,
+            next_id: AtomicU64::new(0),
+            relay: Mutex::default(),
+            guest: Default::default(),
+            nearby: Mutex::default(),
+        });
+        (ctx, store)
+    }
+    struct Conn {
+        tx: mpsc::Sender<Message>,
+        rx: mpsc::Receiver<Message>,
+    }
+    fn connect(ctx: &Arc<Ctx>, local: bool) -> Conn {
+        let (tx, mut in_rx) = mpsc::channel::<Message>(64);
+        let (out_tx, rx) = mpsc::channel::<Message>(64);
+        let incoming = futures_util::stream::poll_fn(move |cx| in_rx.poll_recv(cx));
+        let writer = Box::pin(futures_util::sink::unfold(out_tx, |out, m| async move { out.send(m).await.map(|_| out).map_err(|_| ()) }));
+        tokio::spawn(serve(incoming, writer, ctx.clone(), local));
+        Conn { tx, rx }
+    }
+    impl Conn {
+        async fn say(&self, m: serde_json::Value) {
+            self.tx.send(Message::text(m.to_string())).await.unwrap();
+        }
+        async fn next(&mut self) -> Option<serde_json::Value> {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(3), self.rx.recv()).await {
+                    Ok(Some(Message::Text(t))) => return serde_json::from_str(&t).ok(),
+                    Ok(Some(_)) => continue,
+                    _ => return None,
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_private_link_local_and_loopback_count_as_the_same_network() {
+        for ip in ["192.168.1.2", "10.0.0.5", "172.20.1.1", "127.0.0.1", "169.254.3.4", "::1", "fd00::1", "fe80::1", "::ffff:192.168.1.2"] {
+            assert!(same_network(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "100.64.0.1", "2001:db8::1", "::ffff:8.8.8.8"] {
+            assert!(!same_network(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_device_after_setup_is_trusted_then_the_window_closes() {
+        let (ctx, store) = ctx(true);
+        let mut c = connect(&ctx, true);
+        c.say(serde_json::json!({"t":"nearby","device":"Living room TV"})).await;
+        let m = c.next().await.unwrap();
+        assert_eq!(m["t"], "paired");
+        assert_eq!(m["token"], "token-dev0");
+        assert!(!store.lock().unwrap().open, "one device only");
+        // The second waits for an answer.
+        let mut second = connect(&ctx, true);
+        second.say(serde_json::json!({"t":"nearby","device":"Phone"})).await;
+        assert_eq!(second.next().await.unwrap()["t"], "nearby.waiting");
+    }
+
+    #[tokio::test]
+    async fn a_relayed_connection_never_asks() {
+        let (ctx, store) = ctx(true);
+        let mut c = connect(&ctx, false);
+        c.say(serde_json::json!({"t":"nearby","device":"Phone"})).await;
+        let m = c.next().await.unwrap();
+        assert_eq!((m["t"].as_str(), m["code"].as_str()), (Some("error"), Some("not_nearby")));
+        assert!(store.lock().unwrap().devices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_trusted_device_lets_a_new_one_in_and_the_host_sees_it() {
+        let (ctx, store) = ctx(false);
+        store.lock().unwrap().devices.push(("dev9".into(), "Laptop".into()));
+        let mut events = ctx.events.subscribe();
+        let mut trusted = connect(&ctx, true);
+        trusted.say(serde_json::json!({"t":"hello","v":1,"token":"token-dev9","device":"Laptop"})).await;
+        assert_eq!(trusted.next().await.unwrap()["t"], "welcome");
+        let mut new = connect(&ctx, true);
+        new.say(serde_json::json!({"t":"nearby","device":"Phone"})).await;
+        assert_eq!(new.next().await.unwrap()["t"], "nearby.waiting");
+        let ask = loop {
+            let m = trusted.next().await.unwrap();
+            if m["t"] == "nearby.ask" { break m; }
+        };
+        assert_eq!(ask["device"], "Phone");
+        let id = ask["id"].as_str().unwrap().to_string();
+        assert!(matches!(events.recv().await, Ok(Event::NearbyAsk { device, .. }) if device == "Phone"));
+        trusted.say(serde_json::json!({"t":"nearby.answer","id":id,"allow":true})).await;
+        assert_eq!(new.next().await.unwrap()["t"], "paired");
+        assert_eq!(store.lock().unwrap().devices.len(), 2);
+        let done = loop {
+            let m = trusted.next().await.unwrap();
+            if m["t"] == "nearby.done" { break m; }
+        };
+        assert_eq!(done["id"].as_str(), Some(id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn the_host_can_say_no() {
+        let (ctx, store) = ctx(false);
+        let mut events = ctx.events.subscribe();
+        let mut new = connect(&ctx, true);
+        new.say(serde_json::json!({"t":"nearby","device":"Phone"})).await;
+        assert_eq!(new.next().await.unwrap()["t"], "nearby.waiting");
+        let Ok(Event::NearbyAsk { id, .. }) = events.recv().await else { panic!("no ask") };
+        assert!(ctx.answer_nearby(&id, false));
+        assert!(!ctx.answer_nearby(&id, true), "answered once");
+        let m = new.next().await.unwrap();
+        assert_eq!((m["t"].as_str(), m["code"].as_str()), (Some("error"), Some("denied")));
+        assert!(store.lock().unwrap().devices.is_empty());
     }
 }

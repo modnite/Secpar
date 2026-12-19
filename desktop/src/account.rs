@@ -825,6 +825,8 @@ impl Panel {
             self.note = "Still working…".into();
         }
     }
+    /// "Computers nearby" was pressed on the sign-in screen.
+    pub fn take_nearby(&mut self) -> bool { std::mem::take(&mut self.form.nearby) }
     /// The sign in, sign up and recovery form.
     pub fn sign_in_ui(&mut self, ui: &mut eframe::egui::Ui) {
         // One narrow column in the middle of the page, like the other apps' sign in.

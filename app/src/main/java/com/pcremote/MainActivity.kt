@@ -315,6 +315,7 @@ class MainActivity : ComponentActivity() {
                         val shown = accountState
                         HomeScreen(cards, thumbs + friendThumbs, IMPLEMENTED_MODES, HomeActions(
                             open = { card, mode -> nav.navigate(Routes.mode(card.id, mode)) },
+                            openRoute = { route -> nav.navigate(Routes.mode(route, Mode.SCREEN)) },
                             primary = { card ->
                                 when (card.primary) {
                                     PrimaryAction.OPEN -> {

@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 sha2 = "0.10.9"
 secpar-client = { path = "../crates/secpar-client" }
-secpar-network = { path = "../crates/secpar-network" }
+secpar-network = { path = "../crates/secpar-network", features = ["mdns"] }
 secpar-stream = { path = "../crates/secpar-stream" }
 secpar-clipboard = { path = "../crates/secpar-clipboard" }
 base64 = "0.23.1"

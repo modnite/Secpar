@@ -205,6 +205,10 @@ struct Data {
     /// later connections leave out `register`.
     #[serde(default)]
     relay_registered: bool,
+    /// Until when (Unix seconds) the first device on the same network is trusted without
+    /// asking. Set once, when this computer is set up; 0 once a device is trusted.
+    #[serde(default)]
+    nearby_until: u64,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct SavedScreen {
@@ -234,6 +238,7 @@ impl Store {
                 portal_restore: None,
                 portal_screens: Vec::new(),
                 relay_registered: false,
+                nearby_until: unix_now() + secpar_host_core::NEARBY_WINDOW.as_secs(),
             },
             Err(e) => return Err(e),
         };
@@ -399,6 +404,13 @@ impl PairingStore for Store {
         self.take_at(otp, Instant::now())
     }
     fn add_device(&mut self, name: &str) -> io::Result<(String,String)> { self.add_device_owned(name,None) }
+    fn nearby_open(&self) -> bool {
+        unix_now() < self.data.nearby_until && self.devices().is_empty()
+    }
+    fn close_nearby(&mut self) {
+        self.data.nearby_until = 0;
+        let _ = self.save();
+    }
     fn pair_device(&mut self, otp: &str, name: &str) -> Result<(String,String), &'static str> {
         let origin = self.codes.consume(otp, Instant::now()).ok_or("bad_otp")?;
         let (owner, request) = origin;
@@ -481,6 +493,26 @@ mod tests {
         assert_eq!((RelaySource::pc_id(&s), s.relay_key()), (pc, key), "created once");
         assert!(RelaySource::relay_registered(&s));
         assert_eq!(RelaySource::revoked(&s), vec![id]);
+    }
+    #[test]
+    fn a_new_computer_trusts_one_nearby_device_and_an_old_one_none() {
+        use secpar_host_core::PairingStore;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        assert!(s.nearby_open(), "just set up");
+        s.add_device("Phone").unwrap();
+        assert!(!s.nearby_open(), "someone is already trusted");
+        s.close_nearby();
+        drop(s);
+        assert!(!Store::open(dir.path()).unwrap().nearby_open());
+        // A store from before this version has no window at all.
+        let old = tempfile::tempdir().unwrap();
+        drop(Store::open(old.path()).unwrap());
+        let file = old.path().join("owner-devices.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("nearby_until");
+        write_private(&file, &serde_json::to_vec(&v).unwrap()).unwrap();
+        assert!(!Store::open(old.path()).unwrap().nearby_open());
     }
     #[test]
     fn clipboard_support_migration_runs_once_and_preserves_later_opt_out() {
@@ -633,4 +665,8 @@ mod tests {
         symlink(dir.path().join("owner-devices.json"), &target).unwrap();
         assert!(read_private(&target).is_err());
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }

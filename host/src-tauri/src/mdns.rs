@@ -9,8 +9,9 @@ use windows::Win32::NetworkManagement::Dns::*;
 pub const PORT: u16 = crate::commands::PORT;
 const SERVICE: &str = "_pcremote._udp.local";
 
-pub fn txt(id: &str, name: &str) -> Vec<(&'static str, String)> {
-    vec![("id", id.to_string()), ("v", "2".into()), ("name", name.to_string())]
+/// `fp` is the certificate fingerprint, so a device nearby without an account can pin it.
+pub fn txt(id: &str, name: &str, fp: &str) -> Vec<(&'static str, String)> {
+    vec![("id", id.to_string()), ("v", "2".into()), ("name", name.to_string()), ("fp", fp.to_string())]
 }
 
 /// `<pc name>._pcremote._udp.local`; the instance label can't hold dots and is ≤ 63 bytes.
@@ -40,10 +41,10 @@ unsafe extern "system" fn done(_status: u32, _ctx: *const core::ffi::c_void, _in
 
 impl Advert {
     /// Starts advertising; None when this Windows has no DNS-SD API or refused.
-    pub fn start(id: &str, name: &str) -> Option<Advert> {
+    pub fn start(id: &str, name: &str, fp: &str) -> Option<Advert> {
         let host = HSTRING::from(format!("{}.local", crate::win::sys::pc_name()));
         let inst_name = HSTRING::from(instance(&format!("Secpar-{name}")));
-        let pairs = txt(id, name);
+        let pairs = txt(id, name, fp);
         let keys: Vec<HSTRING> = pairs.iter().map(|(k, _)| HSTRING::from(*k)).collect();
         let vals: Vec<HSTRING> = pairs.iter().map(|(_, v)| HSTRING::from(v.as_str())).collect();
         let (kp, vp): (Vec<PCWSTR>, Vec<PCWSTR>) = keys.iter().zip(&vals).map(|(k, v)| (PCWSTR(k.as_ptr()), PCWSTR(v.as_ptr()))).unzip();
@@ -88,7 +89,7 @@ mod tests {
 
     #[test]
     fn txt_contents() {
-        assert_eq!(txt("abc123", "DESKTOP-1"), vec![("id", "abc123".into()), ("v", "2".into()), ("name", "DESKTOP-1".into())]);
+        assert_eq!(txt("abc123", "DESKTOP-1", "ff"), vec![("id", "abc123".into()), ("v", "2".into()), ("name", "DESKTOP-1".into()), ("fp", "ff".into())]);
         assert_eq!(PORT, 48999);
     }
 

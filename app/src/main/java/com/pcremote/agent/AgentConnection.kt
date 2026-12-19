@@ -26,7 +26,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /** [DISCONNECTED]: the computer's owner ended this device's session on purpose; no reconnecting by itself. */
-enum class FailReason { UNREACHABLE, UNAUTHORIZED, REVOKED, BAD_OTP, PIN_TIMEOUT, CERT_MISMATCH, DISCONNECTED }
+enum class FailReason { UNREACHABLE, UNAUTHORIZED, REVOKED, BAD_OTP, PIN_TIMEOUT, CERT_MISMATCH, DISCONNECTED, DENIED, NO_ANSWER }
 
 sealed interface AgentState {
     data object Connecting : AgentState
@@ -332,6 +332,8 @@ class AgentConnection(
                 "revoked" -> FailReason.REVOKED
                 "bad_otp" -> FailReason.BAD_OTP
                 "pin_timeout" -> FailReason.PIN_TIMEOUT
+                "denied", "not_nearby" -> FailReason.DENIED
+                "no_answer" -> FailReason.NO_ANSWER
                 null -> FailReason.UNREACHABLE
                 else -> FailReason.UNAUTHORIZED
             }
@@ -407,6 +409,30 @@ class AgentConnection(
         }
     }
 
+    /**
+     * Asks a computer on the same network to trust this device. The first device after setup is
+     * trusted at once; later ones wait while a trusted device or the computer's owner answers.
+     */
+    suspend fun nearby(device: String, wait: Long = NEARBY_WAIT_MS): Result<String> {
+        closed = false
+        this.device = device
+        _state.value = AgentState.Connecting
+        val s = connectAny() ?: return Result.failure(IllegalStateException((_state.value as? AgentState.Failed)?.reason?.name))
+        var r = exchange(s, Msg.Nearby(device))
+        if (r is Msg.NearbyWaiting) r = answer(wait)
+        return when (r) {
+            is Msg.Paired -> { token = r.token; online(r.pc, emptySet()); Result.success(r.token) }
+            is Msg.Error -> { fail(r.code, s); Result.failure(IllegalStateException(r.code)) }
+            else -> { fail("no_answer", s); Result.failure(IllegalStateException("no_answer")) }
+        }
+    }
+
+    private suspend fun answer(ms: Long): Msg? {
+        val hs = CompletableDeferred<Msg>()
+        handshake = hs
+        return withTimeoutOrNull(ms) { hs.await() }.also { handshake = null }
+    }
+
     fun send(m: Msg): Boolean = ws?.send(Wire.encode(m)) ?: false
 
     private val probeAt = java.util.concurrent.atomic.AtomicLong(0L)
@@ -459,5 +485,7 @@ class AgentConnection(
         private const val PING_MS = 10_000L
         private const val STAGGER_MS = 200L
         private const val HANDSHAKE_TIMEOUT_MS = 8_000L
+        /** The host waits two minutes for its owner; a little longer here. */
+        const val NEARBY_WAIT_MS = 125_000L
     }
 }

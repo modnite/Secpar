@@ -129,6 +129,17 @@ class AlertService : Service() {
             nm.createNotificationChannel(NotificationChannel(CHANNEL_REQUESTS, "Requests", NotificationManager.IMPORTANCE_HIGH))
         }
 
+        /** A device on a streamed computer's network asks to connect. The banner in the app answers it. */
+        fun nearby(ctx: Context, id: String, device: String, computer: String) = runCatching {
+            val nm = ctx.getSystemService(NotificationManager::class.java)
+            channels(nm)
+            val n = Notification.Builder(ctx, CHANNEL_REQUESTS).setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setContentTitle("${device.ifBlank { "A device" }} wants to connect").setContentText(computer).setAutoCancel(true).build()
+            nm.notify("nearby:$id", 1, n)
+        }
+
+        fun nearbyDone(ctx: Context, id: String) = runCatching { ctx.getSystemService(NotificationManager::class.java).cancel("nearby:$id", 1) }
+
         /** Starts or stops the watcher. Start it from a visible screen, because Android blocks it from the background. */
         fun sync(ctx: Context, on: Boolean) {
             val intent = Intent(ctx, AlertService::class.java)

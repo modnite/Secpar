@@ -274,7 +274,7 @@ pub fn verdict(m: &ClientMsg, gate: &Gate) -> Verdict {
         // Changing files on the host: owner devices only. No friend grant carries it yet.
         FsMkdir { .. } | FsRename { .. } | FsMove { .. } | FsDelete { .. } => Deny,
         // Owner only, whatever the grant says.
-        Pair { .. } | Hello { .. } | Guest { .. } | MediaSub { .. }
+        Pair { .. } | Hello { .. } | Guest { .. } | Nearby { .. } | NearbyAnswer { .. } | MediaSub { .. }
         | MediaCmd { .. } | Power { .. } | Net | Unlock { .. } => Deny,
     }
 }
@@ -298,7 +298,7 @@ pub fn out_allowed(m: &ServerMsg, gate: &Gate) -> bool {
         StreamReady { .. } | StreamError { .. } | StreamDisplays { .. } | CursorShape { .. } | StreamCand { .. } => {
             gate.view()
         }
-        Paired { .. } | Media { .. }
+        Paired { .. } | NearbyWaiting | NearbyAsk { .. } | NearbyDone { .. } | Media { .. }
         | Net { .. } | Remote { .. } | UnlockResult { .. } => false,
         FsList { .. } => gate.has("browse") && gate.has("files"),
         FsDone { .. } => false,

@@ -51,7 +51,7 @@ object SignInRules {
 
 /** Sign in, create an account and recover a password, all inside the app. Shared by Computers and Friends. */
 @Composable
-fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifier) {
+fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifier, nearby: (() -> Unit)? = null) {
     val c = LocalMidnight.current
     var step by rememberSaveable { mutableStateOf(SignInStep.SIGN_IN) }
     var reset by rememberSaveable { mutableStateOf(false) }
@@ -174,10 +174,15 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
         }
         if (step == SignInStep.SIGN_IN) {
             val label = custom?.let { "Server: " + it.substringAfter("://") } ?: "Other server"
-            Text(label, color = c.textDim, style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.heightIn(min = 48.dp).wrapContentHeight(androidx.compose.ui.Alignment.CenterVertically).clickable {
-                    server = custom?.removePrefix("https://").orEmpty(); go(SignInStep.SERVER)
-                })
+            androidx.compose.foundation.layout.Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(20.dp)) {
+                Text(label, color = c.textDim, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.heightIn(min = 48.dp).wrapContentHeight(androidx.compose.ui.Alignment.CenterVertically).clickable {
+                        server = custom?.removePrefix("https://").orEmpty(); go(SignInStep.SERVER)
+                    })
+                // Streaming on the same network needs no account.
+                if (nearby != null) Text("Computers nearby", color = c.textDim, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.heightIn(min = 48.dp).wrapContentHeight(androidx.compose.ui.Alignment.CenterVertically).clickable { nearby() })
+            }
         }
     }
 }

@@ -76,10 +76,12 @@ pub struct Form {
     pub server: Option<String>,
     /// What is typed on the server step.
     server_text: String,
+    /// "Computers nearby" was pressed.
+    pub nearby: bool,
 }
 impl Default for Form {
     fn default() -> Self {
-        Self { step: Step::SignIn, email: String::new(), password: String::new(), handle: String::new(), code: String::new(), ticket: String::new(), error: String::new(), info: String::new(), server: saved_server(), server_text: String::new() }
+        Self { step: Step::SignIn, email: String::new(), password: String::new(), handle: String::new(), code: String::new(), ticket: String::new(), error: String::new(), info: String::new(), server: saved_server(), server_text: String::new(), nearby: false }
     }
 }
 /// The self-hosted account server from client settings, or None for Secpar's.
@@ -299,10 +301,17 @@ impl Form {
                 Some(origin) => format!("Server: {}", origin.split_once("://").map_or(origin.as_str(), |(_, h)| h)),
                 None => "Other server".into(),
             };
-            if ui.add(egui::Label::new(RichText::new(label).size(12.).color(design::MUTED)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                self.server_text = self.server.as_deref().map(|o| o.strip_prefix("https://").unwrap_or(o).to_string()).unwrap_or_default();
-                self.go(Step::Server);
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.;
+                if ui.add(egui::Label::new(RichText::new(label).size(12.).color(design::MUTED)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.server_text = self.server.as_deref().map(|o| o.strip_prefix("https://").unwrap_or(o).to_string()).unwrap_or_default();
+                    self.go(Step::Server);
+                }
+                // Streaming on the same network needs no account.
+                if ui.add(egui::Label::new(RichText::new("Computers nearby").size(12.).color(design::MUTED)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.nearby = true;
+                }
+            });
         }
         send
     }

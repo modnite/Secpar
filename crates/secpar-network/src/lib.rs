@@ -1,5 +1,7 @@
 //! Platform-independent STUN discovery and TURN relay, shared by hosts and clients.
 pub mod iface;
+#[cfg(feature = "mdns")]
+pub mod lan;
 pub mod server;
 pub mod link;
 pub mod natpmp;

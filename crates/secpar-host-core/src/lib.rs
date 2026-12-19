@@ -53,6 +53,15 @@ pub trait PairingStore: Send {
     /// A paired device says its name when it connects. Stores replace only the generic name older
     /// Mac and Linux apps sent ("Secpar Desktop"), never a name the owner chose.
     fn adopt_name(&mut self, _device: &str, _name: &str) {}
+    /// The first device on the same network is trusted without asking while this is true: the
+    /// minutes after the host was set up, until a device is trusted. Stores that predate it say no.
+    fn nearby_open(&self) -> bool {
+        false
+    }
+    /// A device was trusted: the window closes for good.
+    fn close_nearby(&mut self) {}
 }
+/// How long after a host is set up the first device on its network is trusted without asking.
+pub const NEARBY_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
 /// The name older desktop apps sent when they could not read the computer's own name.
 pub const GENERIC_DEVICE_NAME: &str = "Secpar Desktop";

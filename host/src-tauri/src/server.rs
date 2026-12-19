@@ -71,7 +71,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             Err(_) => {}
         }
     }
-    let _mdns = mdns::Advert::start(store.lock().unwrap().pc_id(), &win::sys::pc_name());
+    let _mdns = mdns::Advert::start(store.lock().unwrap().pc_id(), &win::sys::pc_name(), &identity.fingerprint_hex);
     crate::log::line(&format!("server: up in session {}", win::session::current()));
 
     let ui = broadcast::channel::<Value>(32).0;
@@ -97,6 +97,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 Event::GuestDisconnected { guest } => {
                     names.lock().unwrap().remove(guest);
                 }
+                Event::NearbyAsk { device, .. } => crate::notify::show(&format!("{device} wants to connect"), "Allow or deny it in Secpar."),
                 _ => {}
             }
             let _ = tx.send(json!({"ev": if matches!(e, Event::Paired { .. }) { "paired" } else { "devices" }}));
