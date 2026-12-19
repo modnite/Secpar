@@ -1,0 +1,42 @@
+{
+  "better": {
+    "hierarchy": "same",
+    "fit": "B",
+    "consistency": "B",
+    "clarity": "B",
+    "polish": "B",
+    "overall": "B"
+  },
+  "why": "B makes settings easier to scan by bringing controls closer to their labels and aligning their right edges. Its DeX shortcuts also match the phone layouts more closely. The advantage is modest because 36 of the 45 image pairs are identical.",
+  "regressions": [
+    {
+      "worse_in": "A",
+      "evidence": "desktop/settings-sample-1280x720.png, desktop/settings-host-sample-1280x720.png, desktop/settings-general-sample-1280x720.png — settings cards, especially the permission switches and linked-device Remove buttons",
+      "what": "The cards stretch almost to the window edge, separating labels from their controls by an extra 218 pixels. Following a row across to the correct switch or device action takes more effort."
+    },
+    {
+      "worse_in": "A",
+      "evidence": "desktop/settings-sample-1280x720.png, desktop/settings-sample-640x400.png, desktop/settings-host-sample-1280x720.png, desktop/settings-host-sample-640x400.png — Picture controls",
+      "what": "The segmented selectors end at inconsistent horizontal positions. Resolution, frame rate, quality limit and encoder preset sit visibly inset from the neighbouring dropdowns and switches. B gives them a common right edge."
+    },
+    {
+      "worse_in": "A",
+      "evidence": "android/settings-land.png and android/settings-general-land.png — section tabs, Picture card and account switches",
+      "what": "The wider settings column leaves excessive empty space beside the picture choices and pushes the account switches farther from their labels. The oversized active section pill also consumes more visual space without exposing additional content."
+    },
+    {
+      "worse_in": "A",
+      "evidence": "android/computers-signedin-dex.png and android/computers-error-dex.png — five shortcuts beneath Connect",
+      "what": "The fully rounded shortcuts change shape on DeX compared with the same icon-and-label controls on Android phones and landscape. B preserves the rounded-rectangle treatment across those layouts."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "desktop/settings-sample-1280x720.png, desktop/settings-host-sample-1280x720.png, desktop/settings-general-sample-1280x720.png — right side of the settings column",
+      "what": "The narrower cards leave roughly 226 pixels of uninterrupted empty space before the scrollbar. The settings layout looks left-heavy compared with A, even though the shorter rows are easier to read."
+    }
+  ],
+  "mapping": {
+    "A": "kept",
+    "B": "new"
+  }
+}

@@ -1,0 +1,109 @@
+{
+  "verdict": "A cohesive, genuinely handsome Signal-direction UI with a clear Connect path and a much better phone-landscape preview, but small-window desktop breakages, a stale-looking Android error state and a handful of component inconsistencies keep it short of high-end finish.",
+  "scores": {
+    "hierarchy": 8,
+    "fit": 7,
+    "consistency": 8,
+    "clarity": 7,
+    "polish": 8,
+    "overall": 7
+  },
+  "findings": [
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "desktop/owned-preview-sample-640x400.png, left rail: 'Linux lapt...', 'Jamie's des...' and 'Any time · Keyb...'",
+      "defect": "At the 640x400 window the computer list is squeezed to roughly 180px and truncates every name and subtitle mid-word, so unselected computers cannot be told apart.",
+      "fix": "Give the list more width at small sizes (or allow the name to wrap to two lines and drop the subtitle before ellipsizing the name)."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-640x400.png, Transfers block vs desktop/files-sample-1280x720.png",
+      "defect": "At 640x400 the Transfers section keeps its heading, 'Clear' and 'Cancel downloads' buttons but the active transfer rows and progress bars vanish entirely, so download progress is invisible.",
+      "fix": "Reserve a minimum height for at least one compact transfer row with its progress bar instead of letting the transfer list collapse to zero."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/settings-dex.png, Picture card: Resolution/Frame rate controls at left (x~372-635), Bitrate slider spanning to the right, Full colour toggle at far right",
+      "defect": "In the 1280px DeX window Android Settings > Client keeps the phone stacked layout: two controls hug the left of an ~820px card leaving half of it blank, while other rows span or right-align, so the card looks misaligned and under-uses the window.",
+      "fix": "At DeX width use the desktop two-column row pattern (label left, control right) already used by the DeX sidebar and desktop Client settings."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "android/settings-phone.png, android/settings-land.png, android/settings-small.png top-right header (download icon only) vs android/settings-general-phone.png, settings-general-land.png and android/friends-phone.png (download + avatar 'P')",
+      "defect": "The avatar 'P' disappears from the Android header on Settings > Client on three layouts while every other Android screen and Settings > General shows it.",
+      "fix": "Render the same right-side header cluster (download + avatar) on every Android tab and sub-tab, or define one consistent header rule for all screens."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "android/computers-error-phone.png, computers-error-land.png, computers-error-dex.png: 'Can't reach Secpar' banner above the main card",
+      "defect": "While the error banner says the server is unreachable, the main card still shows a green online dot, '15 ms' latency and an enabled mint Connect button with all five action chips, so the error state contradicts the live-looking data.",
+      "fix": "In the unreachable state mute/remove the latency and online indicators, disable Connect and the action chips, and show only Retry (or clearly mark the card as cached/offline)."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "desktop/settings-host-sample-1280x720.png and desktop/settings-host-sample-640x400.png, top element 'Studio PC'",
+      "defect": "'Studio PC' is set in large bold text inside a mint-outlined rounded box that looks exactly like a focused editable input, with no label, edit icon or chevron, so it is unclear whether it is a title, the host name, an editable field or a selector.",
+      "fix": "Give it an explicit label (e.g. 'Host name') and style it either as a plain heading or as a clearly editable field/selector with an edit or dropdown affordance."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "medium",
+      "evidence": "android/settings-phone.png, settings-general-phone.png, settings-land.png, settings-general-land.png, Client/General selector under the header",
+      "defect": "The active sub-tab is a solid mint pill stretched to half the screen width (and in landscape a very wide slab), making it the largest and brightest element on the Settings screen and louder than the settings content and than the content-sized active pills in the header.",
+      "fix": "Keep the Client/General pills content-sized (or use a compact tonal segmented control) so the mint fill highlights the tab without dominating the page."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "desktop/settings-general-sample-1280x720.png and desktop/settings-general-sample-640x400.png, Security card under Linked devices",
+      "defect": "'Pairing history' is a pill button stranded at the left with no row label, breaking the label-left/action-right pattern of every other security row ('Two-step sign-in ... Turn on', 'Remove', 'Sign out everywhere'), so its role is unclear.",
+      "fix": "Make it a proper labelled row ('Pairing history') with a chevron or right-aligned button, or place it as an action on the Linked devices header row."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "low",
+      "evidence": "desktop/settings-sample-1280x720.png, settings-host-sample-1280x720.png, settings-general-sample-1280x720.png (section cards nearly touching, ~2-4px) vs android/settings-phone.png (~14px gaps) and desktop/friends-mock-sample-1280x720.png (~18px gaps)",
+      "defect": "Desktop Settings stacks its section cards with almost no gap, so they read as one slab, while Android Settings and the Friends cards use a generous gap; the spacing rhythm differs by platform and screen.",
+      "fix": "Use one shared card-stack gap token (e.g. 12-16px) across desktop Settings and all other card lists."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "low",
+      "evidence": "android/computers-signedin-phone.png, computers-signedin-land.png, computers-signedin-dex.png, stream-bar-land.png, stream-bar-dex.png (grey dots to the left of the mint bars) vs desktop/owned-preview-sample-1280x720.png and stream-stats-1280x720.png (mint bars only)",
+      "defect": "Android's latency meter adds a leading row of small grey dots before the filled bars, which reads as a stray ellipsis rather than part of the meter and does not exist in the desktop ping bars.",
+      "fix": "Use one ping-bars component on both platforms; if showing unfilled scale slots, render them as aligned bars in a dim track identical on desktop and Android."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "low",
+      "evidence": "desktop/stream-stats-640x400.png and desktop/stream-stats-menu-sample-640x400.png vs the 1280x720 stream captures",
+      "defect": "At 640x400 the stream bar loses the ping bars completely (only '6 ms' remains) and the display and quality selectors reduce to icon + chevron with no current value, so the signature latency element and the stream state labels disappear in the small window.",
+      "fix": "Keep a compressed ping meter (e.g. 6 bars) and abbreviated value labels ('Display 1', '720p60') at the small width, collapsing other buttons first."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "desktop/signin-1280x720.png and desktop/signin-640x400.png, header 'Hosting' pill and bottom 'Connected now (1) / Devices with access (2)'",
+      "defect": "The signed-out sign-in screen still carries signed-in-style chrome: the 'Hosting' status pill, the active 'Computers' tab and live-looking 'Connected now (1)' / 'Devices with access (2)' footer, all unexplained while the user is signed out.",
+      "fix": "Hide connected-session and device-access readouts until signed in (or explicitly label what still works signed out) and let the sign-in state own the chrome."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "low",
+      "evidence": "desktop/friends-mock-sample-1280x720.png and desktop/friends-mock-sample-640x400.png, 'Offline' card at the bottom",
+      "defect": "Offline friends (Dee, Kofi) are rendered as 20px avatars with 11px names and no gear or overflow actions, while every online friend is a 40px-avatar row with gear and '...', so the same entity uses two unrelated row designs and offline friends have no visible way to be managed.",
+      "fix": "Reuse the standard friend row for offline friends (dimmed, with the same gear and overflow actions) or give the compact offline list the same action affordances."
+    }
+  ],
+  "strengths": [
+    "Computers home across desktop and Android puts the preview, computer name, ping bars and a dominant mint Connect button in one clear card; the phone-landscape layout now gives the preview a large, properly proportioned frame instead of a slit.",
+    "The Signal direction is executed consistently across platforms: near-black surfaces, a disciplined mint accent for primary actions and active states, bold geometric headings, pill buttons and chips, and the thin mint/orange header line.",
+    "Core task screens (Friends requests with mint Accept, Sign in, Files transfers/upload, Android bottom/top tab switch and toggles) have obvious primary actions, terse labels and readable active states."
+  ]
+}

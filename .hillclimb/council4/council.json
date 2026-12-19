@@ -1,0 +1,27 @@
+{
+  "roster": {
+    "gpt": {
+      "implementer": "codex",
+      "model": "gpt-6.3-astra",
+      "readOnly": true,
+      "source": "global"
+    },
+    "deepseek": {
+      "implementer": "opencode",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "readOnly": true,
+      "source": "global"
+    }
+  },
+  "criteria": [
+    "clarity",
+    "consistency",
+    "fit",
+    "hierarchy",
+    "polish"
+  ],
+  "briefs": {
+    "score": "b133f1cdd9c925e93ca4a8816b2e6fb296e980ff781c2233a672809ed7b04eb6",
+    "compare": "b0a071791ced15f70e8ddb9f12d3ef8da43fd25be75561b03cbc40666b952162"
+  }
+}

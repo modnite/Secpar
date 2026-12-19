@@ -1,0 +1,58 @@
+{
+  "mode": "compare",
+  "round": "3s",
+  "judges": {
+    "deepseek": {
+      "better": {
+        "hierarchy": "same",
+        "fit": "kept",
+        "consistency": "new",
+        "clarity": "same",
+        "polish": "new",
+        "overall": "kept"
+      },
+      "why": "B uses the 1280 desktop window and Android landscape width properly, while A leaves a ~220 px dead band on every desktop Settings screen and 135 dp side margins in Android landscape; A is cleaner on control alignment. B's fuller, better-fitted layout matters more to the user than its slightly ragged segmented-control right edges.",
+      "saw": {
+        "A": "new",
+        "B": "kept"
+      },
+      "regressionsInNew": 2
+    },
+    "gpt": {
+      "better": {
+        "hierarchy": "same",
+        "fit": "new",
+        "consistency": "new",
+        "clarity": "new",
+        "polish": "new",
+        "overall": "new"
+      },
+      "why": "A keeps settings labels and controls closer together and maintains a cleaner right-hand alignment, making settings easier to scan. The difference is modest because 36 of the 45 capture pairs are identical.",
+      "saw": {
+        "A": "new",
+        "B": "kept"
+      },
+      "regressionsInNew": 0
+    }
+  },
+  "noVerdict": {},
+  "regressionsInNew": [
+    {
+      "judge": "deepseek",
+      "evidence": "desktop/settings-sample-1280x720.png, desktop/settings-host-sample-1280x720.png, desktop/settings-general-sample-1280x720.png — cards end at x=1041 with ~220 px empty band before the scrollbar (B reaches x=1259)",
+      "what": "Content column is capped and left-anchored at 1280 wide, stranding a large empty right gutter on every Settings section"
+    },
+    {
+      "judge": "deepseek",
+      "evidence": "android/settings-land.png and android/settings-general-land.png — card spans x=378–2176 (1798 px, ≈135 dp side margins); B spans x=198–2356 (2158 px, ≈71 dp margins)",
+      "what": "Landscape layout wastes width with oversized side margins"
+    }
+  ],
+  "picks": {
+    "new": 1,
+    "kept": 1,
+    "same": 0
+  },
+  "complete": true,
+  "preferred": "no majority"
+}

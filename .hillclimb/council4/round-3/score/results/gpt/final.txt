@@ -1,0 +1,160 @@
+```json
+{
+  "verdict": "Secpar has a distinctive, polished identity and a genuinely useful landscape phone preview, but cramped desktop layouts and uneven treatment of secondary information keep it from feeling fully finished.",
+  "scores": {
+    "hierarchy": 8,
+    "fit": 7,
+    "consistency": 8,
+    "clarity": 7,
+    "polish": 8,
+    "overall": 8
+  },
+  "findings": [
+    {
+      "criterion": "fit",
+      "severity": "high",
+      "evidence": "desktop/owned-preview-sample-640x400.png, selected computer preview",
+      "defect": "The preview is approximately 380 pixels wide and only 109 pixels tall. Its unusually shallow frame leaves little visible desktop beneath the overlaid controls.",
+      "fix": "Reserve a 16:9 preview frame at this size, compact the information beneath it and move the connection disclosures into a smaller footer."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "desktop/owned-preview-sample-640x400.png, left computer list",
+      "defect": "Even ordinary names such as Linux laptop and Jamie’s desktop are truncated. Jamie’s access permissions are also cut off at 'Any time · Keyb…'.",
+      "fix": "Shrink the thumbnail column in compact mode and allow the access description to wrap onto a second line."
+    },
+    {
+      "criterion": "fit",
+      "severity": "high",
+      "evidence": "desktop/files-sample-640x400.png, file browser between the breadcrumb and Transfers",
+      "defect": "Only two complete directory rows fit in the browser. The surrounding toolbars and transfer controls consume most of the available height.",
+      "fix": "Combine the title and navigation controls into one compact toolbar and collapse Transfers into an expandable status row to recover space for the file list."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/friends-many-land.png and android/friends-land.png, main list",
+      "defect": "The landscape layout stretches individual friend cards across most of the screen while showing only two complete friends in the long list and one when a request is present.",
+      "fix": "Use two columns of friend cards in phone landscape, with the request spanning both columns and a more compact add-friend field."
+    },
+    {
+      "criterion": "fit",
+      "severity": "medium",
+      "evidence": "android/settings-land.png, Picture card",
+      "defect": "Resolution and frame rate are stacked beneath their labels despite substantial unused horizontal space. Only three picture settings fit in the first viewport.",
+      "fix": "Place labels and segmented controls on the same row in landscape and align the controls to the right."
+    },
+    {
+      "criterion": "fit",
+      "severity": "low",
+      "evidence": "android/computers-signedin-small.png, shortcut row beneath Connect",
+      "defect": "Trackpad and Gamepad nearly touch their button edges. The five equal-width shortcuts leave especially little breathing room around the longer labels.",
+      "fix": "Reduce the card's horizontal inset at this breakpoint and allocate slightly more width to the longer shortcut labels."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-640x400.png, transfer summary above the destination row",
+      "defect": "The failed transfer is buried in the same small muted text as the running count, while Clear and Cancel downloads receive prominent outlined buttons.",
+      "fix": "Give the failed filename a distinct error treatment and an adjacent Retry action, keeping queue maintenance controls secondary."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "medium",
+      "evidence": "android/friends-many-phone.png and android/friends-many-dex.png, offline friend rows",
+      "defect": "Offline friends receive the same large cards, bright avatars and bold names as the sole online friend. The repeated offline rows dominate the list visually.",
+      "fix": "Group offline friends under a compact Offline disclosure and retain the full cards for friends with available computers."
+    },
+    {
+      "criterion": "hierarchy",
+      "severity": "low",
+      "evidence": "android/settings-land.png and android/settings-general-land.png, top navigation and section selector",
+      "defect": "The selected settings section forms a very large mint pill directly beneath the already prominent mint Settings tab. Navigation commands more attention than the settings themselves.",
+      "fix": "Use a compact, content-width section selector with a subdued selected surface and mint text."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "desktop/settings-sample-1280x720.png and android/settings-dex.png, Picture and Microphone controls",
+      "defect": "At the same window size, desktop uses compact right-aligned controls while DeX retains vertically stacked controls and an almost full-width microphone dropdown. The shared settings have markedly different density and alignment.",
+      "fix": "Use the desktop label-and-control grid on DeX, preserving the stacked arrangement for narrow phones."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "medium",
+      "evidence": "desktop/friends-mock-sample-1280x720.png and android/friends-dex.png, offline friends",
+      "defect": "Desktop presents offline friends as small entries in a shared group, while Android gives them full individual cards with management actions. The same state has two different visual and interaction patterns.",
+      "fix": "Adopt a shared compact offline group with an expandable row for each person's management actions."
+    },
+    {
+      "criterion": "consistency",
+      "severity": "low",
+      "evidence": "desktop/settings-general-sample-1280x720.png and android/settings-general-dex.png, General navigation item",
+      "defect": "General uses a people icon on desktop and a gear on DeX, where the gear already represents Settings in the main navigation.",
+      "fix": "Choose one General icon and use it consistently in both settings sidebars."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "android/computers-signedin-phone.png and android/computers-signedin-dex.png, Travel laptop and Old host cards or rows",
+      "defect": "The grey and yellow status dots repeat the explicit Offline and Host update required labels. The offline entry is additionally dimmed.",
+      "fix": "Keep the written status for unavailable computers and remove the redundant trailing dots."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "android/computers-error-phone.png, android/computers-error-land.png and android/computers-error-dex.png, error banner and selected computer",
+      "defect": "The app reports that it cannot reach Secpar while displaying an apparently live 15 ms reading, an online dot and a fully active Connect button. The user cannot tell which information is current.",
+      "fix": "Identify the affected service in the banner and distinguish any cached computer information from a verified live connection."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "medium",
+      "evidence": "desktop/files-sample-1280x720.png, Transfers panel",
+      "defect": "The summary says '2 going', the second visible transfer says 'Waiting', and the footer says 'and 2 more'. The actual number of active, queued and completed transfers is unclear.",
+      "fix": "Use explicit per-state counts and make the additional transfers available through a labelled expansion control."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "desktop/friends-mock-sample-1280x720.png and android/friends-phone.png, incoming request",
+      "defect": "The Requests heading and the Friend request subtitle beneath Milo communicate the same information.",
+      "fix": "Remove the subtitle and vertically centre the requester's name alongside the response buttons."
+    },
+    {
+      "criterion": "clarity",
+      "severity": "low",
+      "evidence": "desktop/settings-general-sample-1280x720.png, bottom of Security card",
+      "defect": "The label 'Every device' merely repeats the scope already expressed by 'Sign out everywhere'.",
+      "fix": "Remove the redundant label and place the sign-out action on a clearly separated final row."
+    },
+    {
+      "criterion": "polish",
+      "severity": "medium",
+      "evidence": "desktop/stream-stats-menu-sample-1280x720.png and desktop/stream-stats-menu-sample-640x400.png, statistics popup",
+      "defect": "The statistics appear as a tightly packed stack of small, uneven-length text lines. The shortcut and version footer are particularly difficult to read.",
+      "fix": "Use aligned metric and value columns, slightly larger text, tabular numerals and more separation between metric groups."
+    },
+    {
+      "criterion": "polish",
+      "severity": "medium",
+      "evidence": "desktop/owned-preview-sample-1280x720.png and desktop/files-sample-1280x720.png, computer metadata and row action icons",
+      "defect": "The tiny computer permission text and faint download glyphs have considerably less visual definition than the surrounding names and buttons.",
+      "fix": "Increase secondary text by one size step and give row action icons a brighter stroke and a slightly larger optical size."
+    },
+    {
+      "criterion": "polish",
+      "severity": "low",
+      "evidence": "android/computers-signedin-phone.png, two secondary computer cards",
+      "defect": "The adjacent cards end at different heights because the longer name wraps, leaving an uneven bottom edge in an otherwise carefully aligned grid.",
+      "fix": "Give cards in the same row a shared height and align their status labels along the bottom."
+    }
+  ],
+  "strengths": [
+    "The landscape phone preview uses a generous 16:9 frame beside the connection controls and retains its proportions even with the error banner visible.",
+    "The mint Connect button, geometric computer names and distinctive latency bars establish a strong, immediately recognisable connection experience.",
+    "The slim landscape stream bars and shared segmented controls, switches and dark surfaces give desktop and Android a convincing common identity."
+  ]
+}
+```
