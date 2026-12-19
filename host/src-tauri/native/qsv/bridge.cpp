@@ -57,7 +57,7 @@ struct Encoder {
     mfxExtCodingOption2 co2{};
     mfxExtCodingOption3 co3{};
     mfxExtVideoSignalInfo signal{};
-    mfxExtBuffer* ext[4]{};
+    mfxExtBuffer* ext[5]{}; // four from params(), and the reset option in reset()
     Slot slots[2];
     unsigned count = 1, next = 0;
     std::deque<unsigned> queued;
