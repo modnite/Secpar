@@ -1,0 +1,42 @@
+{
+  "better": {
+    "hierarchy": "same",
+    "fit": "B",
+    "consistency": "B",
+    "clarity": "same",
+    "polish": "B",
+    "overall": "B"
+  },
+  "why": "B fixes the ragged right edge of the settings controls: every segmented group now aligns with the switches and dropdowns at both desktop sizes without clipping. B also brings the Android DeX action tiles' corner radius closer to the same tiles on phone and landscape.",
+  "regressions": [
+    {
+      "worse_in": "A",
+      "evidence": "A/desktop/settings-sample-1280x720.png — Resolution and Frame rate pill groups (right column, y≈158–235) end at x≈1221 and x≈1232 while the toggles/dropdowns end at x≈1244; in B both end at x≈1243.",
+      "what": "The right edge of the settings column is ragged instead of sharing one alignment line."
+    },
+    {
+      "worse_in": "A",
+      "evidence": "A/desktop/settings-sample-640x400.png — Frame rate pill group (y≈194–227) ends at x≈592 while the Resolution dropdown and other controls end at x≈603; B ends at x≈603.",
+      "what": "The narrow-window settings column is misaligned."
+    },
+    {
+      "worse_in": "A",
+      "evidence": "A/desktop/settings-host-sample-1280x720.png — Quality limit and Encoder preset pill groups (y≈215–328) end at x≈1226 and x≈1232 versus the Encoder dropdown/toggles at x≈1244; in B both end at x≈1243.",
+      "what": "Host settings have the same ragged right edge."
+    },
+    {
+      "worse_in": "A",
+      "evidence": "A/desktop/settings-host-sample-640x400.png — Encoder preset pill group (y≈287–321) ends at x≈591 while the Encoder dropdown ends at x≈603; B ends at x≈603.",
+      "what": "Narrow-window Host settings misalign the segmented control with the control column."
+    },
+    {
+      "worse_in": "A",
+      "evidence": "A/android/computers-signedin-dex.png and A/android/computers-error-dex.png — Trackpad/Media/Slides/Gamepad/Files action tiles (y≈612–666) have a ~21px corner radius, nearly pill-shaped; the identical phone/landscape tiles have a ~11dp radius, and B uses ~9–10px.",
+      "what": "The DeX tiles are over-rounded relative to the same component on phone and landscape, weakening cross-device consistency."
+    }
+  ],
+  "mapping": {
+    "A": "kept",
+    "B": "new"
+  }
+}

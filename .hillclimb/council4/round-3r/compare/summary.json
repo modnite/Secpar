@@ -1,0 +1,47 @@
+{
+  "mode": "compare",
+  "round": "3r",
+  "judges": {
+    "deepseek": {
+      "better": {
+        "hierarchy": "same",
+        "fit": "new",
+        "consistency": "new",
+        "clarity": "same",
+        "polish": "new",
+        "overall": "new"
+      },
+      "why": "B fixes the ragged right edge of the settings controls: every segmented group now aligns with the switches and dropdowns at both desktop sizes without clipping. B also brings the Android DeX action tiles' corner radius closer to the same tiles on phone and landscape.",
+      "saw": {
+        "A": "kept",
+        "B": "new"
+      },
+      "regressionsInNew": 0
+    },
+    "gpt": {
+      "better": {
+        "hierarchy": "same",
+        "fit": "same",
+        "consistency": "new",
+        "clarity": "same",
+        "polish": "new",
+        "overall": "new"
+      },
+      "why": "A wins narrowly through cleaner right alignment in desktop Settings and more consistent shortcut shapes across Android screen sizes. The main tasks, readability and usable space are effectively unchanged, with 39 of 45 image pairs identical.",
+      "saw": {
+        "A": "new",
+        "B": "kept"
+      },
+      "regressionsInNew": 0
+    }
+  },
+  "noVerdict": {},
+  "regressionsInNew": [],
+  "picks": {
+    "new": 2,
+    "kept": 0,
+    "same": 0
+  },
+  "complete": true,
+  "preferred": "new"
+}
