@@ -80,7 +80,8 @@ object AccountServer {
         return secure || localHost(host.lowercase(java.util.Locale.ROOT))
     }
 
-    private fun localHost(host: String): Boolean {
+    /** Loopback, private ranges and local names: where a self-hosted server may use plain http. */
+    fun localHost(host: String): Boolean {
         if (host == "localhost" || host == "[::1]" || listOf(".local", ".lan", ".home.arpa", ".internal").any { host.endsWith(it) }) return true
         val parts = host.split('.')
         if (parts.size != 4) return false

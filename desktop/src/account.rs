@@ -224,8 +224,13 @@ pub fn guest_permissions(flags: [bool; 5]) -> Vec<String> {
     }
     list
 }
+/// A username, or `name@server` for someone on another Secpar server.
 fn valid_handle(handle: &str) -> bool {
-    (1..=30).contains(&handle.len()) && handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    let (user, server) = match handle.split_once('@') {
+        Some((user, server)) => (user, Some(server)),
+        None => (handle, None),
+    };
+    (1..=30).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && server.is_none_or(|s| server_name(&s.to_ascii_lowercase()))
 }
 /// The permission list from a request row. The service stores lists as JSON text.
 fn permission_list(value: &Value) -> Option<Vec<String>> {
@@ -1838,19 +1843,33 @@ fn path_id(value: &str) -> Result<&str, String> {
     }
     Ok(value)
 }
-pub const USERNAME_ERROR: &str = "Enter a username of 3 to 30 letters, numbers or underscores.";
+pub const USERNAME_ERROR: &str = "Enter a username, or username@server for someone on another server.";
 /// The line that tells people which name to give their friends.
 pub fn you_are(handle: &str) -> String { format!("You are @{handle}") }
 /// A username as the server expects it: trimmed, one leading @ removed, lower case. Only letters,
 /// digits and underscore survive, so the result is safe to place in a URL path.
+/// Someone on another Secpar server is `name@server`; the `@` goes into the path as `%40`.
 fn clean_username(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     let name = name.strip_prefix('@').unwrap_or(name).to_ascii_lowercase();
-    if (3..=30).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
-        Ok(name)
+    let (user, server) = match name.split_once('@') {
+        Some((user, server)) => (user, Some(server)),
+        None => (name.as_str(), None),
+    };
+    let user_ok = (3..=30).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let server_ok = server.is_none_or(server_name);
+    if user_ok && server_ok {
+        Ok(match server { Some(server) => format!("{user}%40{server}"), None => user.to_string() })
     } else {
         Err(USERNAME_ERROR.into())
     }
+}
+/// A Secpar server as it follows the `@` in a name: `example.net`, `nas.local:8787`.
+fn server_name(server: &str) -> bool {
+    (3..=253).contains(&server.len())
+        && server.contains('.') | server.starts_with("localhost")
+        && server.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b':'))
+        && !server.starts_with(['.', '-', ':'])
 }
 /// The verb and path for one friend or block change. Invite takes a username, the rest take account ids.
 fn action_request(action: &Action) -> Result<(Method, String), String> {
@@ -2737,6 +2756,8 @@ mod tests {
         let id = "d0d12c4d-13f1-4fbc-b113-a89d901ac34b";
         let line = |a: Action| action_request(&a).map(|(m, p)| format!("{m} {p}"));
         assert_eq!(line(Action::Invite(" @Bob_Smith ".into())).unwrap(), "PUT /v1/friends/by-username/bob_smith");
+        assert_eq!(line(Action::Invite("Sam@Secpar.Example.net".into())).unwrap(), "PUT /v1/friends/by-username/sam%40secpar.example.net");
+        assert!(line(Action::Invite("sam@evil/path".into())).is_err());
         assert_eq!(line(Action::Accept(id.into())).unwrap(), format!("POST /v1/friends/{id}/accept"));
         assert_eq!(line(Action::Remove(id.into())).unwrap(), format!("DELETE /v1/friends/{id}"));
         assert_eq!(line(Action::Block(id.into())).unwrap(), format!("PUT /v1/blocks/{id}"));
@@ -2862,6 +2883,7 @@ mod tests {
         assert!(permission_list(&json!("[\"root\"]")).is_none());
         assert!(permission_list(&Value::Null).is_none());
         assert!(valid_handle("river_2") && !valid_handle("a/b") && !valid_handle("") && !valid_handle(&"x".repeat(31)));
+        assert!(valid_handle("sam@secpar.example.net") && valid_handle("sam@nas.local:8787") && !valid_handle("sam@a/b") && !valid_handle("sam@") && !valid_handle("sam@x"));
     }
     #[test]
     fn the_friend_flow_calls_the_request_routes_in_order() {

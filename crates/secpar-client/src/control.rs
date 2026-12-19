@@ -782,7 +782,9 @@ pub fn guest_url(relay: &str, pc: &str) -> Result<String, String> {
         return Err("The computer gave an invalid identifier".into());
     }
     let mut url = url::Url::parse(relay).map_err(|_| bad())?;
-    if url.scheme() != "https"
+    // Plain http only for a self-hosted server on the local network.
+    let local_http = url.scheme() == "http" && secpar_network::server::valid_origin(relay.trim_end_matches('/'));
+    if (url.scheme() != "https" && !local_http)
         || url.host_str().is_none_or(str::is_empty)
         || !url.username().is_empty()
         || url.password().is_some()
@@ -792,7 +794,7 @@ pub fn guest_url(relay: &str, pc: &str) -> Result<String, String> {
     {
         return Err(bad());
     }
-    url.set_scheme("wss").map_err(|_| bad())?;
+    url.set_scheme(if local_http { "ws" } else { "wss" }).map_err(|_| bad())?;
     url.set_path("/v1/guest");
     url.query_pairs_mut().append_pair("pc", pc);
     Ok(url.to_string())
@@ -1087,7 +1089,7 @@ mod tests {
     }
     #[tokio::test]
     async fn guest_to_a_bad_relay_never_opens_a_socket() {
-        let e = Connected::guest("http://127.0.0.1:9", "pc1", "g", "F").await.err().unwrap();
+        let e = Connected::guest("http://relay.example.com", "pc1", "g", "F").await.err().unwrap();
         assert_eq!(e, "The computer gave an invalid relay address");
     }
 }
@@ -1173,3 +1175,15 @@ mod integration;
 #[cfg(test)]
 #[path = "route_tests.rs"]
 mod route_tests;
+
+#[cfg(test)]
+mod self_hosted_relay_tests {
+    use super::guest_url;
+    #[test]
+    fn plain_http_relays_only_on_the_local_network() {
+        assert_eq!(guest_url("https://relay.secpar.win", "pc1").unwrap(), "wss://relay.secpar.win/v1/guest?pc=pc1");
+        assert_eq!(guest_url("http://192.168.1.20:8787", "pc1").unwrap(), "ws://192.168.1.20:8787/v1/guest?pc=pc1");
+        assert!(guest_url("http://relay.example.com", "pc1").is_err());
+        assert!(guest_url("http://8.8.8.8", "pc1").is_err());
+    }
+}

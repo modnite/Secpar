@@ -34,7 +34,7 @@ private val ALLOWED_PATHS = listOf(
     Regex("/v1/(me|me/visibility|me/avatar|computers|friends|blocks|directory|requests|friend-computers|owner-pairings)"),
     // One profile photo, by username and version.
     Regex("/v1/avatars/[a-z0-9_]{3,30}/[a-f0-9]{12}"),
-    Regex("/v1/friends/by-username/[a-z0-9_]{3,30}"),
+    Regex("/v1/friends/by-username/[a-z0-9_]{3,30}(%40[a-z0-9.:-]{3,253})?"),
     Regex("/v1/friends/$UUID_PATTERN(/accept|/settings)?"),
     Regex("/v1/blocks/$UUID_PATTERN"),
     Regex("/v1/requests/$UUID_PATTERN(/approve|/claim|/revoke)?"),
@@ -67,7 +67,7 @@ open class AccountException(val kind: AccountError, detail: String? = null) : Ex
     AccountError.RATE_LIMITED -> "Too many attempts. Please wait and try again."
     AccountError.FRIEND_UNAVAILABLE -> "No one with that username can be added."
     AccountError.REQUEST_GONE -> "This friend request is no longer available."
-    AccountError.BAD_NAME -> "Enter a username of 3 to 30 letters, numbers or underscores."
+    AccountError.BAD_NAME -> "Enter a username, or username@server for someone on another server."
     AccountError.INPUT_NOT_ALLOWED -> "This friend may not use the keyboard or mouse."
     AccountError.REQUEST_ANSWERED -> "Request already answered"
     AccountError.HOST_NOT_SHARING -> "That computer is offline, or it needs the latest Secpar."
@@ -594,7 +594,7 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
 
     override suspend fun friendAction(action: FriendAction, id: String) {
         // The value goes into the URL path, so only a clean username or an account id gets through.
-        val clean = if (action == FriendAction.INVITE) AccountText.cleanUsername(id) == id else UUID.matches(id)
+        val clean = if (action == FriendAction.INVITE) AccountText.cleanUsername(id.replace("%40", "@")) == id else UUID.matches(id)
         if (!clean) throw AccountException(AccountError.BAD_NAME)
         call(action.method, action.path(id))
     }
@@ -721,7 +721,7 @@ private fun checkedPair(link: String, fp: String): PairUri {
         valid(pair.hosts.size <= 16 && pair.hosts.all(::numericIp))
         pair.relayUrl?.let { relay ->
             val u = URI(relay)
-            valid(u.scheme == "wss" && !u.host.isNullOrEmpty() && u.userInfo == null && u.fragment == null && u.path == "/v1/phone")
+            valid((u.scheme == "wss" || u.scheme == "ws" && AccountServer.localHost(u.host.orEmpty().lowercase())) && !u.host.isNullOrEmpty() && u.userInfo == null && u.fragment == null && u.path == "/v1/phone")
             valid(!pair.pcId.isNullOrBlank() && query(u.rawQuery ?: invalid())["pc"] == pair.pcId)
         }
         pair

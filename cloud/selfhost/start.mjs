@@ -39,6 +39,8 @@ vars("/srv/accounts/.dev.vars", {
   EMAIL_FROM: process.env.EMAIL_FROM,
   // Without an email provider, sign-up and reset codes go to this container's log.
   MAIL_LOG: process.env.RESEND_API_KEY ? "" : "1",
+  FEDERATION: process.env.FEDERATION,
+  FEDERATION_BLOCK: process.env.FEDERATION_BLOCK,
 });
 vars("/srv/rendezvous/.dev.vars", {
   TURN_SECRET: process.env.TURN_SECRET,

@@ -61,6 +61,14 @@ class FriendsModelTest {
         assertNull(AccountText.cleanUsername(""))
     }
 
+    @Test fun `someone on another server is name at server`() {
+        assertEquals("river%40example.net", AccountText.cleanUsername("@River@Example.net"))
+        assertEquals("river%40nas.local:8787", AccountText.cleanUsername("river@nas.local:8787"))
+        assertEquals("river%40localhost:8787", AccountText.cleanUsername("river@localhost:8787"))
+        for (bad in listOf("river@", "river@x", "river@nohost", "river@.example.net", "river@a/b.net", "river@a@b.net", "river@ex ample.net", "ab@example.net"))
+            assertNull(bad, AccountText.cleanUsername(bad))
+    }
+
     @Test fun `your own name is shown with an at sign`() {
         assertEquals("You are @river", FriendsModel.youAre("river"))
     }

@@ -28,6 +28,12 @@ class GuestRelayTest {
         assertEquals("wss://relay.example.com:8443/v1/guest?pc=abc", GuestRelay.socketUrl("https://relay.example.com:8443/", "abc"))
     }
 
+    @Test fun `a self-hosted relay on the local network may be plain`() {
+        assertEquals("ws://192.168.1.20:8787/v1/guest?pc=abc", GuestRelay.socketUrl("http://192.168.1.20:8787", "abc"))
+        assertEquals("ws://nas.local/v1/guest?pc=abc", GuestRelay.socketUrl("http://nas.local", "abc"))
+        assertNull(GuestRelay.socketUrl("http://8.8.8.8", "abc"))
+    }
+
     @Test fun `anything besides scheme host and port is refused`() {
         for (relay in listOf("http://relay.example.com", "wss://relay.example.com", "https://relay.example.com/v1/phone", "https://relay.example.com?x=1",
             "https://user@relay.example.com", "https://relay.example.com#a", "https://relay.example.com:99999", "https://relay.example.com:0",

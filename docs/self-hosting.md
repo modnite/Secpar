@@ -29,6 +29,7 @@ docker compose --profile relay up -d   # also the video relay (coturn)
 | `SECPAR_DOMAIN` | The domain Caddy gets a certificate for (leave Caddy out on a LAN and publish port 8787) |
 | `RESEND_API_KEY`, `EMAIL_FROM` | Email for sign-up and reset codes. Without them the codes go to the server log: `docker compose logs secpar \| grep "Secpar code"` |
 | `TURN_SECRET`, `TURN_URLS` | The video relay's shared secret and its address, such as `turn:secpar.example.com:3478?transport=udp` |
+| `FEDERATION`, `FEDERATION_BLOCK` | Friends on other servers; see [federation.md](federation.md) |
 
 Plain `http://` works only for addresses that can't leave the local network (private and
 Tailscale ranges, `.local`, `.lan`, `.home.arpa`). Anything reachable from the internet needs HTTPS.
@@ -51,3 +52,8 @@ your server reports to your server and is reached through its relay.
   only ever sees encrypted packets (AES-256-GCM, a fresh key per stream that the relay never gets).
 - The coturn settings refuse to relay into private addresses, so the relay can't be used to reach
   machines on your network.
+
+## Friends on other servers
+
+People on your server can add people on any other Secpar server as `name@server`. See
+[federation.md](federation.md).
