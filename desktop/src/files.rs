@@ -536,6 +536,8 @@ impl Panel {
                     v.transfers = (0..8).map(|i| t(&format!("folder-{i}"), &format!("Photos from the coast/photo-{i:03}.jpg"), false, 8_388_608, if i == 0 { 2_097_152 } else { 0 }, if i == 0 { Phase::Active } else { Phase::Queued }, "", "")).collect();
                     v.transfers.push(t("upload", "notes.txt", true, 812, 400, Phase::Active, "", ""));
                 }
+                // The page as most people see it: nothing moving.
+                if page.contains("idle") { v.transfers.clear(); }
                 v.edit = true;
                 if page.contains("picked") || page == "files-delete" {
                     v.selected = ["Invoices 2026", "budget.xlsx", "scan 0042.pdf"].iter().map(|n| format!("/home/player/Documents/{n}")).collect();
@@ -1291,7 +1293,9 @@ impl Panel {
             // The narrow panel over a stream leaves the count out rather than crowd the buttons.
             if going > 0 && !(self.in_stream && ui.available_width() < 330.) { ui.label(RichText::new(format!("{going} going")).size(SMALL).color(design::MUTED)); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(design::pill("Cancel downloads", false)).clicked() {
+                // Only while something is coming down: idle, it was a button that did nothing.
+                let downloading = self.view.transfers.iter().any(|t| !t.upload && !t.finished());
+                if downloading && ui.add(design::pill("Cancel downloads", false)).clicked() {
                     requests.push(Request::CancelDownloads);
                 }
                 let uploads: Vec<String> = self.view.transfers.iter().filter(|t| t.upload && !t.finished()).map(|t| t.id.clone()).collect();
