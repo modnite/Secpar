@@ -137,6 +137,8 @@ impl Settings {
                 let tip=if id=="client-mic" {"The microphone sent when you turn it on in the stream bar."} else {"The camera sent when you turn it on in the stream bar."};
                 design::tip(ui,tip,|ui|design::row(ui,label,|ui| {
                     egui::ComboBox::from_id_salt(id).icon(design::chevron).width(design::fit(ui,width,&shown)).selected_text(shown.clone()).show_ui(ui,|ui| {
+                        // Whole device names: the part after "Microphone" is what tells them apart.
+                        ui.style_mut().wrap_mode=Some(egui::TextWrapMode::Extend);
                         if ui.selectable_label(chosen.is_empty(),default).clicked(){chosen.clear();}
                         for name in &names {
                             if ui.selectable_label(chosen==name,name).clicked(){*chosen=name.clone();}

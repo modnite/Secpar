@@ -1,6 +1,6 @@
 //! This device's camera, sent to the host while the stream runs (docs/stream-protocol.md, Camera):
 //! the camera chosen in Settings or the stream bar, else the first found (through SDL: Media Foundation on Windows, AVFoundation on macOS; through
-//! GStreamer's V4L2 source on Linux), cropped to 16:9, scaled to 1280x720 and sent as JPEG, up to
+//! GStreamer's V4L2 source on Linux; DirectShow for Windows' virtual cameras, which Media Foundation never lists), cropped to 16:9, scaled to 1280x720 and sent as JPEG, up to
 //! 30 a second. The host's virtual camera takes MJPEG as it is, so it never re-encodes.
 #[cfg(not(target_os = "linux"))]
 use sdl3_sys::{camera::*, init::*, pixels::*, surface::*};
@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+#[cfg(windows)]
+mod dshow;
 
 pub const WIDTH: u32 = 1280;
 pub const HEIGHT: u32 = 720;
@@ -131,17 +134,39 @@ fn listed() -> Vec<(SDL_CameraID, String)> {
     out
 }
 
-/// The cameras here, by name.
+/// The cameras here, by name. On Windows, cameras only DirectShow has (OBS Virtual Camera, NVIDIA
+/// Broadcast) follow the ones Media Foundation lists.
 #[cfg(not(target_os = "linux"))]
 pub fn cameras() -> Vec<String> {
-    let Ok(_sdl) = Sdl::init() else { return Vec::new() };
-    listed().into_iter().map(|(_, name)| name).collect()
+    #[allow(unused_mut)]
+    let mut names: Vec<String> = match Sdl::init() {
+        Ok(_sdl) => listed().into_iter().map(|(_, name)| name).collect(),
+        Err(_) => Vec::new(),
+    };
+    #[cfg(windows)]
+    for name in dshow::cameras() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 #[cfg(not(target_os = "linux"))]
 fn run(feed: &mpsc::Sender<(u32, Vec<u8>)>, source: &str, stop: &AtomicBool) -> Result<(), String> {
     let _sdl = Sdl::init()?;
     let found = listed();
+    #[cfg(windows)]
+    if !found.iter().any(|(_, name)| !source.is_empty() && name == source) {
+        // A virtual camera only DirectShow has; or, with none chosen and none in Media Foundation,
+        // the first DirectShow one.
+        let virtual_ones = dshow::cameras();
+        let pick = if source.is_empty() { found.is_empty().then(|| virtual_ones.first().cloned()).flatten() } else { virtual_ones.iter().find(|n| *n == source).cloned() };
+        if let Some(name) = pick {
+            drop(_sdl);
+            return dshow::run(&name, feed, stop);
+        }
+    }
     let first = match found.iter().find(|(_, name)| !source.is_empty() && name == source) {
         Some((id, _)) => *id,
         None => {

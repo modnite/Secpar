@@ -2,7 +2,10 @@ package com.pcremote.stream2
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.YuvImage
 import android.hardware.camera2.CameraCaptureSession
@@ -15,6 +18,7 @@ import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Range
+import android.util.Size
 import android.view.Surface
 import android.view.WindowManager
 import java.io.ByteArrayOutputStream
@@ -23,7 +27,8 @@ import java.nio.ByteBuffer
 /**
  * This device's camera, sent to the host while the stream runs, as the desktop client does
  * (desktop/src/cam.rs; docs/stream-protocol.md, Camera): the chosen camera (the front one by
- * default) at 1280x720, each
+ * default) at 1280x720 (a camera without that size, such as many USB webcams, is read at its
+ * nearest size, cropped to 16:9 and scaled), each
  * picture a JPEG of quality 70, at most 30 a second. The host shows it as "Secpar Camera".
  *
  * [send] gets (frame number, captureUs u64 big-endian then the JPEG). [failed] gets a short reason
@@ -80,7 +85,8 @@ class CamCapture(
         val display = (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.rotation * 90
         val turn = if (front) (sensor + display) % 360 else (sensor - display + 360) % 360
         upsideDown = turn == 180
-        val images = ImageReader.newInstance(WIDTH, HEIGHT, ImageFormat.YUV_420_888, 3)
+        val size = size(manager, id) ?: return fail("This device has no camera Secpar can use")
+        val images = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 3)
         reader = images
         images.setOnImageAvailableListener({ r -> r.acquireLatestImage()?.use { picture(it) } }, handler)
         try {
@@ -111,7 +117,7 @@ class CamCapture(
                     }.build()
                     runCatching { s.setRepeatingRequest(request, null, handler) }.onFailure { fail("This device's camera stopped") }
                 }
-                override fun onConfigureFailed(s: CameraCaptureSession) { fail("This device's camera can't send 1280x720") }
+                override fun onConfigureFailed(s: CameraCaptureSession) { fail("This device's camera could not start") }
             }, handler)
         } catch (e: Exception) {
             fail("This device's camera could not be opened")
@@ -124,9 +130,26 @@ class CamCapture(
         if (nowUs - lastUs < 30_000) return // at most about 30 a second
         lastUs = nowUs
         val nv21 = nv21(image)
-        if (upsideDown) turn(nv21)
+        val w = image.width; val h = image.height
         val jpeg = ByteArrayOutputStream(96 * 1024)
-        if (!YuvImage(nv21, ImageFormat.NV21, WIDTH, HEIGHT, null).compressToJpeg(Rect(0, 0, WIDTH, HEIGHT), 70, jpeg)) return
+        if (w == WIDTH && h == HEIGHT) {
+            if (upsideDown) turn(nv21)
+            if (!YuvImage(nv21, ImageFormat.NV21, WIDTH, HEIGHT, null).compressToJpeg(Rect(0, 0, WIDTH, HEIGHT), 70, jpeg)) return
+        } else {
+            // The middle 16:9, scaled to 1280x720 (and turned when needed).
+            val whole = ByteArrayOutputStream(w * h / 4)
+            if (!YuvImage(nv21, ImageFormat.NV21, w, h, null).compressToJpeg(crop(w, h), 90, whole)) return
+            val part = BitmapFactory.decodeByteArray(whole.toByteArray(), 0, whole.size()) ?: return
+            val matrix = Matrix().apply {
+                setScale(WIDTH.toFloat() / part.width, HEIGHT.toFloat() / part.height)
+                if (upsideDown) postRotate(180f, WIDTH / 2f, HEIGHT / 2f)
+            }
+            val scaled = Bitmap.createBitmap(part, 0, 0, part.width, part.height, matrix, true)
+            part.recycle()
+            val ok = scaled.compress(Bitmap.CompressFormat.JPEG, 70, jpeg)
+            scaled.recycle()
+            if (!ok) return
+        }
         val bytes = jpeg.toByteArray()
         val captureUs = System.currentTimeMillis() * 1000
         send(number++, ByteBuffer.allocate(8 + bytes.size).putLong(captureUs).put(bytes).array())
@@ -136,13 +159,32 @@ class CamCapture(
         const val WIDTH = 1280
         const val HEIGHT = 720
 
-        /** Whether camera [id] is there and can give 1280x720. */
-        fun usable(manager: CameraManager, id: String): Boolean = runCatching {
-            val map = manager.getCameraCharacteristics(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            map?.getOutputSizes(ImageFormat.YUV_420_888)?.any { it.width == WIDTH && it.height == HEIGHT } == true
-        }.getOrDefault(false)
+        /** Whether camera [id] is there and gives pictures Secpar can send. */
+        fun usable(manager: CameraManager, id: String): Boolean = size(manager, id) != null
 
-        /** The front camera if it can give 1280x720, else any that can. */
+        /**
+         * The size to read camera [id] at: 1280x720 when it has it, else the smallest that is at
+         * least that big, else its biggest. Null when it gives no YUV pictures at all.
+         */
+        fun size(manager: CameraManager, id: String): Size? = runCatching {
+            val map = manager.getCameraCharacteristics(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            pickSize(map?.getOutputSizes(ImageFormat.YUV_420_888)?.map { it.width to it.height }.orEmpty())?.let { Size(it.first, it.second) }
+        }.getOrNull()
+
+        /** [size] over plain (width, height) pairs. */
+        fun pickSize(sizes: List<Pair<Int, Int>>): Pair<Int, Int>? =
+            sizes.firstOrNull { it.first == WIDTH && it.second == HEIGHT }
+                ?: sizes.filter { it.first >= WIDTH && it.second >= HEIGHT }.minByOrNull { it.first.toLong() * it.second }
+                ?: sizes.maxByOrNull { it.first.toLong() * it.second }
+
+        /** The middle 16:9 of a [w] x [h] picture, on even pixels as NV21 needs. */
+        fun crop(w: Int, h: Int): Rect {
+            val (cw, ch) = if (w * 9 > h * 16) (h * 16 / 9) to h else w to (w * 9 / 16)
+            val x = ((w - cw) / 2) and 1.inv(); val y = ((h - ch) / 2) and 1.inv()
+            return Rect(x, y, x + (cw and 1.inv()), y + (ch and 1.inv()))
+        }
+
+        /** The front camera, else any that Secpar can send. */
         fun pick(manager: CameraManager): String? = runCatching {
             val usable = manager.cameraIdList.filter { id -> usable(manager, id) }
             usable.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT }

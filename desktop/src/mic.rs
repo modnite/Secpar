@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
+#[cfg(target_os = "linux")]
+mod sound_service;
+
 /// Samples in one 20 ms packet at 48 kHz.
 const FRAME: usize = 960;
 
@@ -84,24 +87,63 @@ impl Drop for Capture {
 }
 
 /// The microphones here, by name. Secpar's own virtual microphone (on a computer that also hosts)
-/// is left out: sending it back would loop.
+/// is left out: sending it back would loop. Virtual microphones (NVIDIA Broadcast, OBS, VoiceMeeter)
+/// are listed like any other. On Linux the sound service's own list comes first: virtual sources
+/// made in PipeWire or PulseAudio never show up as ALSA devices.
 pub fn inputs() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let names: Vec<String> = sound_service::sources().into_iter().map(|(name, _)| name).collect();
+        if !names.is_empty() {
+            return names;
+        }
+    }
     let Ok(devices) = cpal::default_host().input_devices() else { return Vec::new() };
-    let mut names: Vec<String> = devices
-        .filter_map(|d| d.description().ok().map(|n| n.name().to_string()))
-        .filter(|n| !n.is_empty() && !n.contains("Secpar Microphone"))
-        .collect();
-    names.dedup();
-    names
+    unique(devices.filter_map(|d| label(&d)).collect()).into_iter().filter(|n| !n.is_empty()).collect()
 }
 
-/// The chosen microphone when it is there, else the system's default.
+/// What a person calls an input. Windows names every endpoint "Microphone" and keeps the part that
+/// tells them apart ("Microphone (NVIDIA Broadcast)") in its friendly name, so that one is used.
+fn label(device: &cpal::Device) -> Option<String> {
+    let description = device.description().ok()?;
+    let name = description.extended().first().map(String::as_str).filter(|n| !n.trim().is_empty()).unwrap_or(description.name());
+    let name = name.trim();
+    (!name.is_empty() && !name.contains("Secpar Microphone")).then(|| name.to_string())
+}
+
+/// Names that repeat get a number, so every input stays listed and can be picked. ALSA lists one
+/// card several times over (hw, plughw, sysdefault) under one name, so there a repeat is the same
+/// input and is left out.
+fn unique(names: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        if cfg!(target_os = "linux") && out.contains(&name) {
+            out.push(String::new());
+            continue;
+        }
+        let mut label = name.clone();
+        let mut n = 1;
+        while out.contains(&label) {
+            n += 1;
+            label = format!("{name} {n}");
+        }
+        out.push(label);
+    }
+    out
+}
+
+/// The chosen microphone when it is there, else the system's default. Names saved before inputs
+/// got their full name still find the first input of that name.
 fn open(source: &str) -> Option<cpal::Device> {
     let host = cpal::default_host();
     if !source.is_empty() {
-        let found = host.input_devices().ok().and_then(|mut d| d.find(|d| d.description().is_ok_and(|n| n.name() == source)));
-        if found.is_some() {
-            return found;
+        if let Ok(devices) = host.input_devices() {
+            let devices: Vec<cpal::Device> = devices.collect();
+            let labels = unique(devices.iter().map(|d| label(d).unwrap_or_default()).collect());
+            let at = labels.iter().position(|l| l == source).or_else(|| devices.iter().position(|d| d.description().is_ok_and(|n| n.name() == source)));
+            if let Some(at) = at {
+                return devices.into_iter().nth(at);
+            }
         }
         secpar_client::connlog::note("mic", "client", &format!("{source} is not here; using the default microphone"), 0);
     }
@@ -109,11 +151,18 @@ fn open(source: &str) -> Option<cpal::Device> {
 }
 
 fn run(feed: mpsc::Sender<(u32, Vec<u8>)>, source: &str, stop: &AtomicBool) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(64);
+    let failed = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    if !source.is_empty() {
+        if let Some((_, device)) = sound_service::sources().into_iter().find(|(name, _)| name == source) {
+            let _input = sound_service::Input::start(&device, tx, failed.clone())?;
+            return send(&feed, sound_service::RATE, &rx, &failed, stop);
+        }
+    }
     let device = open(source).ok_or("No microphone found on this device")?;
     let config = device.default_input_config().map_err(|_| "The microphone could not be opened")?;
     let (rate, channels) = (config.sample_rate(), config.channels().max(1) as usize);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(64);
-    let failed = Arc::new(AtomicBool::new(false));
     let on_error = {
         let failed = failed.clone();
         move |_| failed.store(true, Ordering::Relaxed)
@@ -145,6 +194,11 @@ fn run(feed: mpsc::Sender<(u32, Vec<u8>)>, source: &str, stop: &AtomicBool) -> R
     .map_err(|_| "The microphone could not be opened. Check that this app may use it.")?;
     drop(tx);
     stream.play().map_err(|_| "The microphone could not start")?;
+    send(&feed, rate, &rx, &failed, stop)
+}
+
+/// Opus packets from one-channel samples at `rate`, until `stop` or the feed closes.
+fn send(feed: &mpsc::Sender<(u32, Vec<u8>)>, rate: u32, rx: &std::sync::mpsc::Receiver<Vec<f32>>, failed: &AtomicBool, stop: &AtomicBool) -> Result<(), String> {
     let mut encoder = opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip).map_err(|_| "Could not start the Opus encoder")?;
     let _ = encoder.set_bitrate(opus::Bitrate::Bits(32_000));
     let _ = encoder.set_inband_fec(true);
@@ -205,5 +259,34 @@ mod tests {
         let tone: Vec<f32> = (0..44_100).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 44_100.0).sin() * 0.5).collect();
         framer.push(44_100, &tone, |f| peak = f.iter().fold(peak, |m, s| m.max(s.abs())));
         assert!((0.45..=0.5).contains(&peak), "peak {peak}");
+    }
+
+    /// Repeated names stay pickable on Windows and macOS; ALSA's repeats of one card fold away.
+    #[test]
+    fn repeated_names_stay_apart() {
+        let names = unique(vec!["Microphone".into(), "Microphone".into(), "Headset".into()]);
+        if cfg!(target_os = "linux") {
+            assert_eq!(names, ["Microphone", "", "Headset"]);
+        } else {
+            assert_eq!(names, ["Microphone", "Microphone 2", "Headset"]);
+        }
+    }
+
+    /// With a sound service running (e.g. `pactl load-module module-remap-source
+    /// source_name=virtmic master=<sink>.monitor source_properties=device.description=VirtualMic`),
+    /// its virtual source is listed and records. Needs a live sound service, so not run by default.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn sound_service_virtual_source_is_listed_and_records() {
+        let names = inputs();
+        eprintln!("inputs: {names:?}");
+        assert!(names.iter().any(|n| n == "VirtualMic"), "{names:?}");
+        assert!(!names.iter().any(|n| n.contains("Monitor of")), "speaker monitors must stay out: {names:?}");
+        let (tx, mut rx) = mpsc::channel(64);
+        let capture = Capture::start(tx, "VirtualMic".into());
+        let packet = rx.blocking_recv().expect("an Opus packet");
+        assert!(packet.1.len() > 8);
+        assert!(capture.problem().is_none());
     }
 }
