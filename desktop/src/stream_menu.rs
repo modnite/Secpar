@@ -447,7 +447,14 @@ impl App {
         }
         let mut chosen=None;
         let page=self.menu_page;
-        let w=if page==3 || page==4 {300.} else if page>=5 {260.} else {240.};
+        let mut w=if page==3 || page==4 {300.} else if page>=5 {260.} else {240.};
+        if page==5 || page==6 {
+            // Wide enough for the longest device name, so "Microphone (NVIDIA Broadcast)" is not cut
+            // to the part every microphone shares; past the window's width, names still truncate.
+            let names=if page==6 {crate::sources::cameras(Some(ctx))} else {crate::sources::microphones(Some(ctx))};
+            let longest=names.into_iter().map(|n|ctx.fonts_mut(|f|f.layout_no_wrap(n,FontId::proportional(14.),TEXT).size().x)).fold(0.,f32::max);
+            w=(longest+100.).clamp(260.,(ctx.content_rect().width()-40.).max(260.));
+        }
         let at=egui::pos2(at.x.min(ctx.content_rect().width()-w-28.).max(12.),at.y);
         let panel=egui::Area::new(egui::Id::new("stream-menu-panel")).order(egui::Order::Foreground)
             .fixed_pos(at).show(ctx,|ui|{

@@ -97,7 +97,8 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06"], opt
 bytemuck = { version = "1", optional = true }
 # The Direct3D 12 types wgpu-hal is built on, to open the decoder's shared textures.
 windows-d3d12 = { package = "windows", version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12"] }
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_OpenGL", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Registry", "Foundation", "Data_Xml_Dom", "UI_Notifications"] }
+windows-core = "0.62"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_OpenGL", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_DirectShow", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_Registry", "Foundation", "Data_Xml_Dom", "UI_Notifications"] }
 # Reads the portable zip when a portable copy updates itself (src/unzip.rs).
 miniz_oxide = "0.8"
 tray-icon = { version = "0.25.1", default-features = false }

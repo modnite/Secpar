@@ -13,7 +13,9 @@ data class Source(val id: String, val label: String)
 /**
  * The microphones: the device's own choice for calls (usually the earpiece microphone), the
  * speakerphone (the microphone and echo cancelling Android uses on speaker calls), then each input
- * Android lists: every built-in microphone by where it sits, a headset, USB or Bluetooth.
+ * Android lists: every built-in microphone by where it sits, a headset, USB, Bluetooth, line in,
+ * HDMI, a dock, and any other input that has a name. Radio and TV tuners, call audio and the
+ * system's own loopbacks are not microphones and are left out.
  */
 object MicSources {
     const val AUTOMATIC = ""
@@ -33,6 +35,9 @@ object MicSources {
 
     fun label(ctx: Context, id: String): String = list(ctx).firstOrNull { it.id == id }?.label ?: "Automatic (earpiece)"
 
+    /** AudioDeviceInfo.TYPE_ECHO_REFERENCE (Android 11): what the speaker plays, for echo cancelling. */
+    private const val ECHO_REFERENCE = 28
+
     private fun id(d: AudioDeviceInfo) = "dev:${d.type}:${d.address}:${d.productName}"
 
     /** What a person would call it; null for inputs that are not a microphone (radio, calls). */
@@ -51,8 +56,18 @@ object MicSources {
             AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_ACCESSORY ->
                 if (name.isNotEmpty()) "USB: $name" else "USB microphone"
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> if (name.isNotEmpty()) "Bluetooth: $name" else "Bluetooth headset"
-            else -> if (Build.VERSION.SDK_INT >= 31 && d.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
-                (if (name.isNotEmpty()) "Bluetooth: $name" else "Bluetooth headset") else null
+            AudioDeviceInfo.TYPE_LINE_ANALOG -> if (name.isNotEmpty()) "Line in: $name" else "Line in"
+            AudioDeviceInfo.TYPE_LINE_DIGITAL -> if (name.isNotEmpty()) "Digital in: $name" else "Digital in"
+            AudioDeviceInfo.TYPE_HDMI -> if (name.isNotEmpty()) "HDMI: $name" else "HDMI"
+            AudioDeviceInfo.TYPE_DOCK -> if (name.isNotEmpty()) "Dock: $name" else "Dock microphone"
+            AudioDeviceInfo.TYPE_FM_TUNER, AudioDeviceInfo.TYPE_TV_TUNER, AudioDeviceInfo.TYPE_TELEPHONY,
+            AudioDeviceInfo.TYPE_REMOTE_SUBMIX, ECHO_REFERENCE -> null
+            else -> when {
+                Build.VERSION.SDK_INT >= 31 && d.type == AudioDeviceInfo.TYPE_BLE_HEADSET ->
+                    if (name.isNotEmpty()) "Bluetooth: $name" else "Bluetooth headset"
+                name.isNotEmpty() -> name
+                else -> null
+            }
         }
     }
 
@@ -64,7 +79,7 @@ object MicSources {
     }
 }
 
-/** The cameras that can give 1280x720: front first (the default), then back, then external ones. */
+/** The cameras Secpar can send: front first (the default), then back, then external ones (USB webcams). */
 object CamSources {
     const val AUTOMATIC = ""
 

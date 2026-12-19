@@ -40,7 +40,9 @@ fn list(found: &'static Mutex<Found>, ask: fn() -> Vec<String>, ctx: Option<&efr
 pub fn microphones(ctx: Option<&eframe::egui::Context>) -> Vec<String> {
     #[cfg(feature = "ui-review")]
     if std::env::var_os("SECPAR_REVIEW_SCREENSHOT_TO").is_some() {
-        return vec!["Headset Microphone".into(), "Microphone Array (Realtek Audio)".into()];
+        return ["Microphone Array (Realtek(R) Audio)", "Microphone (NVIDIA Broadcast)", "Headset Microphone (Arctis Nova 7 Wireless)", "Microphone (Steam Streaming Microphone)", "CABLE Output (VB-Audio Virtual Cable)"]
+            .map(String::from)
+            .to_vec();
     }
     list(&MICS, crate::mic::inputs, ctx)
 }
@@ -49,7 +51,7 @@ pub fn microphones(ctx: Option<&eframe::egui::Context>) -> Vec<String> {
 pub fn cameras(ctx: Option<&eframe::egui::Context>) -> Vec<String> {
     #[cfg(feature = "ui-review")]
     if std::env::var_os("SECPAR_REVIEW_SCREENSHOT_TO").is_some() {
-        return vec!["Integrated Camera".into(), "USB Webcam".into()];
+        return ["Integrated Camera", "Logi C920 HD Pro Webcam", "OBS Virtual Camera", "Camera (NVIDIA Broadcast)"].map(String::from).to_vec();
     }
     list(&CAMERAS, crate::cam::cameras, ctx)
 }

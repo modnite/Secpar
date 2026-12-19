@@ -658,6 +658,7 @@ impl App {
             app.files_panel_open=std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("files"));
             // The microphone's source list open under its chevron.
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("mic-sources")) {app.stream_menu_open=true;app.menu_page=5;app.mic_asked=true;}
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("cam-sources")) {app.stream_menu_open=true;app.menu_page=6;}
             app.show_stream_stats=std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("stats"));
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("resolution")) {app.menu_page=4;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("audio")) {app.menu_page=3;}
