@@ -25,6 +25,12 @@ class DesktopCapture(private val releaseInput: () -> Unit, private val nativeCap
         if (!on) { hostReleased = false; escaped = false }
         refresh()
     }
+    /** A click on the picture after the shortcut let go: the host gets the mouse back. */
+    fun pictureClicked() {
+        if (!hostReleased) return
+        hostReleased = false
+        refresh()
+    }
     /** Let go into a black bar, so the stream bar there can be reached. */
     fun escape() {
         if (!hostRelative || hostReleased || escaped) return
@@ -68,11 +74,12 @@ class DesktopCapture(private val releaseInput: () -> Unit, private val nativeCap
 }
 
 enum class CaptureShortcut(val label: String) {
-    CTRL_ALT_G("Ctrl+Alt+G"), CTRL_SHIFT_G("Ctrl+Shift+G"), CTRL_ALT_Z("Ctrl+Alt+Z"),
+    CTRL_ALT_E("Ctrl+Alt+E"), CTRL_ALT_G("Ctrl+Alt+G"), CTRL_SHIFT_G("Ctrl+Shift+G"), CTRL_ALT_Z("Ctrl+Alt+Z"),
     CTRL_F12("Ctrl+F12"), CTRL_SHIFT_F12("Ctrl+Shift+F12"), CTRL_ALT_SHIFT_Z("Ctrl+Alt+Shift+Z");
     fun matches(key: Int, ctrl: Boolean, alt: Boolean, shift: Boolean, meta: Boolean): Boolean {
         if (!ctrl || meta) return false
         return when (this) {
+            CTRL_ALT_E -> key == 33 && alt && !shift
             CTRL_ALT_G -> key == 35 && alt && !shift
             CTRL_SHIFT_G -> key == 35 && shift && !alt
             CTRL_ALT_Z -> key == 54 && alt && !shift

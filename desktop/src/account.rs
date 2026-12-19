@@ -588,7 +588,7 @@ impl Panel {
                     } else {
                         Vec::new()
                     },
-                                        selected: None, show_computers: false, friend_selected: std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("friend-open")).then(|| "00000000-0000-4000-8000-000000000101".into()), computer_filter: String::new(), last_computer: String::new(),
+                                        selected: None, show_computers: false, friend_selected: std::env::var("SECPAR_REVIEW_PAGE").ok().filter(|p| p.contains("friend-open")).map(|p| if p.contains("offline") { "00000000-0000-4000-8000-000000000104".into() } else { "00000000-0000-4000-8000-000000000101".into() }), computer_filter: String::new(), last_computer: String::new(),
                     guest_choice: None,
                     guest_waiting: None,
                     session_open: false,
@@ -1173,25 +1173,33 @@ impl Panel {
         };
         let bottom = |this: &mut Self, ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing.y = 10.;
-            // Friends with nothing online: a quiet row of names. Click one for their settings.
-            let offline: Vec<&Friend> = accepted.iter().filter(|f| !this.friend_computers.iter().any(|c| c.owner_handle == f.handle)).collect();
+            // Friends with nothing online: one row each, with the same "…" menu and settings gear as the
+            // cards above. Their settings open under the row.
+            let offline: Vec<Friend> = accepted.iter().filter(|f| !this.friend_computers.iter().any(|c| c.owner_handle == f.handle)).cloned().collect();
             if !offline.is_empty() {
-                design::surface().inner_margin(14).show(ui, |ui| {
+                design::surface().inner_margin(egui::Margin { left: 16, right: 12, top: 12, bottom: 12 }).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 8.;
                     ui.label(egui::RichText::new("Offline").font(design::display(15.)));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(16., 8.);
-                        for friend in offline {
-                            let hit = ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.;
-                                design::avatar(ui, &friend.handle, 22., egui::Sense::hover());
-                                ui.label(egui::RichText::new(&friend.handle).size(12.5).color(design::MUTED));
-                            }).response.interact(egui::Sense::click())
-                                .on_hover_text("What they can do on your computers").on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if hit.clicked() { side_pick.set(Some(if open.as_deref() == Some(friend.id.as_str()) { None } else { Some(friend.id.clone()) })); }
+                    for friend in &offline {
+                        let is_open = open.as_deref() == Some(friend.id.as_str());
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(30.);
+                            ui.spacing_mut().item_spacing.x = 8.;
+                            design::avatar(ui, &friend.handle, 26., egui::Sense::hover());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if this.friend_actions_ui(ui, friend, is_open) { side_pick.set(Some(if is_open { None } else { Some(friend.id.clone()) })); }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(egui::RichText::new(&friend.handle).size(13.5).color(design::MUTED)).truncate());
+                                });
+                            });
+                        });
+                        if is_open {
+                            ui.separator();
+                            this.friend_settings_ui(ui, friend);
+                            ui.separator();
                         }
-                    });
+                    }
                 });
             }
             if !sent.is_empty() {
@@ -1244,8 +1252,8 @@ impl Panel {
             }
             for friend in &accepted {
                 let theirs: Vec<FriendComputer> = this.friend_computers.iter().filter(|c| c.owner_handle == friend.handle).cloned().collect();
-                // Offline friends live in the side list; a card shows only while their settings are open.
-                if theirs.is_empty() && open.as_deref() != Some(friend.id.as_str()) { continue; }
+                // Offline friends have their own rows further down, with the same buttons.
+                if theirs.is_empty() { continue; }
                 // A friend on one of your computers right now.
                 let watching = this.computers.iter().find(|c| c.viewers.iter().any(|v| v.trim_start_matches('@').eq_ignore_ascii_case(&friend.handle))).map(|c| c.name.clone());
                 let is_open = open.as_deref() == Some(friend.id.as_str());
@@ -1270,12 +1278,7 @@ impl Panel {
                             }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.menu_button("…", |ui| {
-                                if design::confirm_button(ui, egui::Id::new(("remove-friend", &friend.id)), "Remove friend", "Remove?") { this.send(Command::Action(Action::Remove(friend.id.clone()))); ui.close(); }
-                                if ui.button("Block").clicked() { this.send(Command::Action(Action::Block(friend.id.clone()))); ui.close(); }
-                            });
-                            let gear = crate::icons::button(ui, crate::icons::Icon::Settings, if is_open { "Close settings" } else { "What they can do on your computers" }, true);
-                            if gear { pick = Some(if is_open { None } else { Some(friend.id.clone()) }); }
+                            if this.friend_actions_ui(ui, friend, is_open) { pick = Some(if is_open { None } else { Some(friend.id.clone()) }); }
                             if let Some(name) = &watching {
                                 let text = format!("On your {name}");
                                 let g = ui.fonts_mut(|f| f.layout_no_wrap(text, egui::FontId::proportional(11.), design::ACCENT));
@@ -1288,40 +1291,7 @@ impl Panel {
                     });
                     if is_open {
                         ui.separator();
-                        ui.label(egui::RichText::new("What they can do on your computers").font(design::display(14.)).color(design::MUTED));
-                        design::row(ui, "Allow to connect", |ui| {
-                            let chosen = if friend.connect == "always" { 1 } else { 0 };
-                            ui.allocate_ui(egui::vec2(design::value_width(ui), design::CONTROL + 4.), |ui| {
-                                if let Some(picked) = design::segmented(ui, &["Ask first", "Any time"], chosen) {
-                                    let value = if picked == 1 { "always" } else { "ask" };
-                                    this.send(Command::Action(Action::Setting { id: friend.id.clone(), input: None, connect: Some(value) }));
-                                }
-                            });
-                        });
-                        let mut keyboard = friend.keyboard();
-                        if ui.add_enabled_ui(!this.busy, |ui| design::switch_row(ui, &mut keyboard, "Use the keyboard")).inner {
-                            this.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: Some(keyboard), mouse: None, browse: None }));
-                        }
-                        let mut mouse = friend.mouse();
-                        if ui.add_enabled_ui(!this.busy, |ui| design::switch_row(ui, &mut mouse, "Use the mouse")).inner {
-                            this.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: None, mouse: Some(mouse), browse: None }));
-                        }
-                        let mut browse = friend.browse();
-                        if ui.add_enabled_ui(!this.busy, |ui| design::switch_row(ui, &mut browse, "Browse your files")).inner {
-                            this.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: None, mouse: None, browse: Some(browse) }));
-                        }
-                        if friend.mic.is_some() {
-                            let mut mic = friend.mic();
-                            if ui.add_enabled_ui(!this.busy, |ui| design::switch_row(ui, &mut mic, "Use their microphone")).inner {
-                                this.send(Command::Action(Action::Mic { id: friend.id.clone(), on: mic }));
-                            }
-                        }
-                        if friend.cam.is_some() {
-                            let mut cam = friend.cam();
-                            if ui.add_enabled_ui(!this.busy, |ui| design::switch_row(ui, &mut cam, "Use their camera")).inner {
-                                this.send(Command::Action(Action::Cam { id: friend.id.clone(), on: cam }));
-                            }
-                        }
+                        this.friend_settings_ui(ui, friend);
                     }
                 });
             }
@@ -1343,6 +1313,56 @@ impl Panel {
             bottom(self, ui);
         }));
         if let Some(id) = pick.or(side_pick.take()) { self.friend_selected = id; }
+    }
+    /// What a friend can do on your computers. The same rows whether the friend is online or not.
+    fn friend_settings_ui(&mut self, ui: &mut eframe::egui::Ui, friend: &Friend) {
+        use crate::design;
+        use eframe::egui;
+        let this = self;
+        ui.label(egui::RichText::new("What they can do on your computers").font(design::display(14.)).color(design::MUTED));
+        design::row(ui, "Allow to connect", |ui| {
+            let chosen = if friend.connect == "always" { 1 } else { 0 };
+            ui.allocate_ui(egui::vec2(design::value_width(ui), design::CONTROL + 4.), |ui| {
+                if let Some(picked) = design::segmented(ui, &["Ask first", "Any time"], chosen) {
+                    let value = if picked == 1 { "always" } else { "ask" };
+                    this.send(Command::Action(Action::Setting { id: friend.id.clone(), input: None, connect: Some(value) }));
+                }
+            });
+        });
+        let mut keyboard = friend.keyboard();
+        if ui.add_enabled_ui(!this.busy, |ui| design::switch_row(ui, &mut keyboard, "Use the keyboard")).inner {
+            this.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: Some(keyboard), mouse: None, browse: None }));
+        }
+        let mut mouse = friend.mouse();
+        if ui.add_enabled_ui(!this.busy, |ui| design::switch_row(ui, &mut mouse, "Use the mouse")).inner {
+            this.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: None, mouse: Some(mouse), browse: None }));
+        }
+        let mut browse = friend.browse();
+        if ui.add_enabled_ui(!this.busy, |ui| design::switch_row(ui, &mut browse, "Browse your files")).inner {
+            this.send(Command::Action(Action::Input { id: friend.id.clone(), keyboard: None, mouse: None, browse: Some(browse) }));
+        }
+        if friend.mic.is_some() {
+            let mut mic = friend.mic();
+            if ui.add_enabled_ui(!this.busy, |ui| design::switch_row(ui, &mut mic, "Use their microphone")).inner {
+                this.send(Command::Action(Action::Mic { id: friend.id.clone(), on: mic }));
+            }
+        }
+        if friend.cam.is_some() {
+            let mut cam = friend.cam();
+            if ui.add_enabled_ui(!this.busy, |ui| design::switch_row(ui, &mut cam, "Use their camera")).inner {
+                this.send(Command::Action(Action::Cam { id: friend.id.clone(), on: cam }));
+            }
+        }
+    }
+    /// The "…" menu and the settings gear on a friend's row, right to left. True when the gear was clicked.
+    fn friend_actions_ui(&mut self, ui: &mut eframe::egui::Ui, friend: &Friend, is_open: bool) -> bool {
+        use crate::design;
+        use eframe::egui;
+        ui.menu_button("…", |ui| {
+            if design::confirm_button(ui, egui::Id::new(("remove-friend", &friend.id)), "Remove friend", "Remove?") { self.send(Command::Action(Action::Remove(friend.id.clone()))); ui.close(); }
+            if ui.button("Block").clicked() { self.send(Command::Action(Action::Block(friend.id.clone()))); ui.close(); }
+        });
+        crate::icons::button(ui, crate::icons::Icon::Settings, if is_open { "Close settings" } else { "What they can do on your computers" }, true)
     }
     /// Answers a request at once: it leaves the lists now rather than at the next refresh.
     fn answer(&mut self, answer: Answer, id: String) {

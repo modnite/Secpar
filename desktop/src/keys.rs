@@ -63,6 +63,8 @@ pub enum Escape {
     Fullscreen,
     Disconnect,
     MenuButton,
+    /// Lets go of a mouse locked by a game until the host shows its pointer again.
+    Release,
 }
 impl Escape {
     pub fn letter(self) -> char {
@@ -70,6 +72,7 @@ impl Escape {
             Self::Fullscreen => 'W',
             Self::Disconnect => 'Q',
             Self::MenuButton => 'S',
+            Self::Release => 'E',
         }
     }
     pub fn from_vk(vk: u16) -> Option<Self> {
@@ -77,6 +80,7 @@ impl Escape {
             0x57 => Some(Self::Fullscreen),
             0x51 => Some(Self::Disconnect),
             0x53 => Some(Self::MenuButton),
+            0x45 => Some(Self::Release),
             _ => None,
         }
     }
@@ -409,7 +413,7 @@ mod tests {
             (EscapeKeys::CtrlShift, vec![VK_RCONTROL, VK_RSHIFT]),
             (EscapeKeys::CtrlAlt, vec![CTRL, VK_RMENU]),
         ] {
-            for (vk, action) in [(0x57, Escape::Fullscreen), (0x51, Escape::Disconnect), (0x53, Escape::MenuButton)] {
+            for (vk, action) in [(0x57, Escape::Fullscreen), (0x51, Escape::Disconnect), (0x53, Escape::MenuButton), (0x45, Escape::Release)] {
                 let mut f = Filter::new(keys, true, []);
                 for m in &mods {
                     f.key(*m, true);

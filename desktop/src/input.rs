@@ -9,6 +9,7 @@ pub enum Shortcut {
     Fullscreen,
     Disconnect,
     MenuButton,
+    Release,
 }
 
 pub fn shortcut(event: &Event, escape: crate::keys::EscapeKeys) -> Option<(Shortcut, Key)> {
@@ -20,6 +21,7 @@ pub fn shortcut(event: &Event, escape: crate::keys::EscapeKeys) -> Option<(Short
         Key::W => Shortcut::Fullscreen,
         Key::Q => Shortcut::Disconnect,
         Key::S => Shortcut::MenuButton,
+        Key::E => Shortcut::Release,
         _ => return None,
     };
     Some((found, *key))
@@ -383,6 +385,7 @@ mod tests {
         assert_eq!(shortcut(&key(Key::W,mods(true,true,true),false),default).map(|s|s.0),Some(Shortcut::Fullscreen));
         assert_eq!(shortcut(&key(Key::Q,mods(true,true,true),false),default).map(|s|s.0),Some(Shortcut::Disconnect));
         assert_eq!(shortcut(&key(Key::S,mods(true,true,true),false),default).map(|s|s.0),Some(Shortcut::MenuButton));
+        assert_eq!(shortcut(&key(Key::E,mods(true,true,true),false),default).map(|s|s.0),Some(Shortcut::Release));
         for letter in [Key::W,Key::Q,Key::S] {
             assert!(shortcut(&key(letter,mods(true,true,false),false),default).is_none(),"plain Ctrl+Alt belongs to host programs with the Ctrl+Alt+Shift chord");
         }
