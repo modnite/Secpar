@@ -476,6 +476,31 @@ class AccountController(
         }
     }
 
+    /** Takes a computer that is gone (uninstalled, wiped, sold) off the account, and its saved access here with it. */
+    fun removeComputer(computer: OwnedComputer) {
+        val service = api ?: return
+        val saved = session ?: return
+        if (state.value.working || !AccountText.UUID_ID.matches(computer.id)) return
+        val epoch = generation
+        mutable.value = state.value.copy(working = true, error = null, note = null,
+            computers = state.value.computers.filterNot { it.id == computer.id })
+        scope.launch {
+            try {
+                service.removeComputer(computer.id)
+                withContext(io) { store.forgetOwned(saved, computer.id) }
+                if (epoch != generation) return@launch
+                mutable.value = state.value.copy(working = false)
+                changes.value++
+                refresh()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (epoch != generation) return@launch
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
+                else { mutable.value = state.value.copy(working = false, error = message(e)); refresh() }
+            }
+        }
+    }
+
     /** The directory of users who chose to appear. An empty [query] lists the first names. */
     fun search(query: String) {
         val service = api ?: return

@@ -1242,6 +1242,29 @@ describe("linked devices", () => {
     expect(after.history[0]).toMatchObject({ device: "Old laptop", event: "removed" });
     expect((await call("/v1/me")).status).toBe(200);
   });
+  it("removing a computer that is gone takes it off the list and signs its app out", async () => {
+    const { host, pair, as } = await pairedLaptop();
+    // The laptop hosted too: the account knows it as a computer under the same name.
+    const laptop = crypto.randomUUID();
+    db.db.prepare("INSERT INTO computers(id,owner,name,platform,created) VALUES(?,?,?,?,?)").run(laptop, "alice", "OLD LAPTOP", "windows", 1);
+    db.db.prepare("INSERT INTO owner_pairings(id,computer,owner,requester_hash,host_key_hash,certificate_fp,device_name,expires,sealed) SELECT ?,?,owner,requester_hash,host_key_hash,certificate_fp,device_name,expires,sealed FROM owner_pairings LIMIT 1").run(crypto.randomUUID(), laptop);
+    expect((await call(`/v1/computers/${laptop}`, "bob", "DELETE")).status).toBe(404);
+    const r = await call(`/v1/computers/${laptop}`, "alice", "DELETE");
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ removed: true, signed_out: 1 });
+    const list = await (await call("/v1/computers")).json();
+    expect(list.map((c: { id: string }) => c.id)).toEqual([host.computer]);
+    expect((await call("/v1/me", null, "GET", undefined, as)).status).toBe(401);
+    expect((await call("/v1/me")).status).toBe(200);
+    // The computers the laptop paired with forget it.
+    expect((await (await machine("/v1/host/heartbeat", host.credential, "POST")).json()).removed_pairings).toEqual([pair]);
+    // Removing the computer this app runs on never signs this app out.
+    const own = await call(`/v1/computers/${host.computer}`, "alice", "DELETE");
+    expect(own.status).toBe(200);
+    expect((await call("/v1/me")).status).toBe(200);
+    expect(await (await call("/v1/computers")).json()).toEqual([]);
+    expect((await call(`/v1/computers/${host.computer}`, "alice", "DELETE")).status).toBe(404);
+  });
   it("Remove on a computer's own list signs that device out of the account too", async () => {
     const { host, pair, as } = await pairedLaptop();
     expect(await (await machine("/v1/host/devices/remove", host.credential, "POST", { pairing: pair, name: "whatever" })).json()).toEqual({ signed_out: 1 });

@@ -297,6 +297,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 cancelConnect = account::cancelConnection,
+                                removeComputer = account::removeComputer,
                                 dismissError = { account.dismissError() },
                                 friend = account::friendAction, note = account::showNote,
                                 search = account::search, setVisible = account::setVisible,

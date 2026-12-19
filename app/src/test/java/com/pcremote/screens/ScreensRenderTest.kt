@@ -65,6 +65,10 @@ class ScreensRenderTest {
     private val signedIn = AccountUi(ready = true, user = user, computers = listOf(
         OwnedComputer(id(1), "Studio computer", "windows", "b".repeat(64), true, true),
         OwnedComputer(id(2), "Old host", "linux", null, false, false)))
+    /** Computers that are gone: one uninstalled or wiped, one whose host never updated. */
+    private val gone = signedIn.copy(computers = listOf(
+        OwnedComputer(id(3), "Old laptop", "windows", "c".repeat(64), true, false),
+        OwnedComputer(id(2), "Old host", "linux", null, false, false)))
     private val friendsFull = signedIn.copy(
         friends = listOf(
             Friend(id(11), "jamie", "accepted", owner, input = "full", mic = false, cam = true),
@@ -128,6 +132,10 @@ class ScreensRenderTest {
         "computers" to home(HomeTab.COMPUTERS, cards, AccountUi(ready = true)),
         "computers-signedin" to home(HomeTab.COMPUTERS, cards.take(2), signedIn, update = true),
         "computers-error" to home(HomeTab.COMPUTERS, cards.take(1), signedIn.copy(error = "Can't reach Secpar")),
+        "computers-gone-menu" to { com.pcremote.ui.components.ReviewHint.open = "menu:Old laptop"; home(HomeTab.COMPUTERS, emptyList(), gone)() },
+        "computers-gone-remove" to { com.pcremote.ui.components.ReviewHint.open = "remove:Old laptop"; home(HomeTab.COMPUTERS, emptyList(), gone)() },
+        // Online: no Remove in its menu.
+        "computers-gone-online" to { com.pcremote.ui.components.ReviewHint.open = "menu:Studio computer"; home(HomeTab.COMPUTERS, emptyList(), signedIn)() },
         "computers-empty" to home(HomeTab.COMPUTERS, emptyList(), AccountUi(ready = true)),
         "friends-signedout" to home(HomeTab.FRIENDS, cards, AccountUi(ready = true)),
         "friends-empty" to home(HomeTab.FRIENDS, cards, signedIn),

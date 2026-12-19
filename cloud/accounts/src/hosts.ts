@@ -1,4 +1,4 @@
-import { removedFor, removeFromHost } from "./linked";
+import { removeComputer, removedFor, removeFromHost } from "./linked";
 import { importX509, exportJWK, calculateJwkThumbprint, jwtVerify, type JWTPayload } from "jose";
 import { ownerRoutes } from "./ownership";
 import { EFFECTIVE, flags, friendSettings, saveSettings } from "./settings";
@@ -166,6 +166,17 @@ export async function hostRoutes(request: Request, env: Environment, me: Owner|n
     if(!await q(env,"SELECT 1 FROM computers WHERE id=? AND owner=?",link[1],me.id).first()) api.fail(404,"computer_not_found");
     await unlink(env,link[1]);
     return json({unlinked:true});
+  }
+  // The owner removes one of their computers that is gone (uninstalled, wiped, sold): the account
+  // forgets it, and the app it ran is signed out, so every other computer forgets it too.
+  const gone=path.match(/^\/v1\/computers\/([a-f0-9-]{36})$/);
+  if(gone&&method==="DELETE") {
+    await api.limit(request,env,"remove_computer",30);
+    const token=request.headers.get("authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
+    const removed=await removeComputer(env,me.id,gone[1],token?await api.hash(token):"");
+    if(!removed) api.fail(404,"computer_not_found");
+    api.changed?.(me.id);
+    return json({removed:true,signed_out:removed.signedOut});
   }
   if(path==="/v1/friend-computers"&&method==="GET") {
     const rows=await q(env,"SELECT c.id,c.name,c.platform,c.owner,o.handle AS owner_handle,COALESCE(s.connect,'ask') AS connect,"+EFFECTIVE+" FROM computers c JOIN accounts o ON o.id=c.owner JOIN host_keys k ON k.computer=c.id JOIN friends f ON (f.a=? AND f.b=c.owner) OR (f.b=? AND f.a=c.owner) LEFT JOIN friend_settings s ON s.owner=c.owner AND s.friend=? WHERE f.state='accepted' AND k.sharing=1 AND k.last_seen>? AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.owner=? AND b.blocked=c.owner) OR (b.owner=c.owner AND b.blocked=?))",me.id,me.id,me.id,now()-90,me.id,me.id).all();

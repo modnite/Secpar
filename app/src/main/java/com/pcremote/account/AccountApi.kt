@@ -38,6 +38,7 @@ private val ALLOWED_PATHS = listOf(
     Regex("/v1/blocks/$UUID_PATTERN"),
     Regex("/v1/requests/$UUID_PATTERN(/approve|/claim|/revoke)?"),
     Regex("/v1/owner-pairings/$UUID_PATTERN"),
+    Regex("/v1/computers/$UUID_PATTERN"),
     // Relay credentials for a friend's computer, which has no relay key to ask with.
     Regex("/v1/devices/relay"),
 )
@@ -214,6 +215,8 @@ interface AccountService {
     suspend fun linkedDevices(): LinkedDevices = throw AccountException(AccountError.UNAVAILABLE)
     /** Signs one other device out; the account's computers forget it at their next check. */
     suspend fun removeDevice(id: String) { throw AccountException(AccountError.UNAVAILABLE) }
+    /** Takes a computer that is gone (uninstalled, wiped, sold) off the account for good. */
+    suspend fun removeComputer(id: String) { throw AccountException(AccountError.UNAVAILABLE) }
     /** The other forms: register, resend, verify, forgot and reset. Throws with a plain message on a refusal. */
     suspend fun appAuth(route: String, body: Map<String, String>)
     suspend fun me(): AccountUser
@@ -321,6 +324,11 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
     override suspend fun removeDevice(id: String) {
         argument(HEX32.matches(id))
         call("DELETE", "/v1/me/devices/$id")
+    }
+
+    override suspend fun removeComputer(id: String) {
+        argument(UUID.matches(id))
+        call("DELETE", "/v1/computers/$id")
     }
 
     private fun session(o: JsonObject): SignInPoll.Authorized {
