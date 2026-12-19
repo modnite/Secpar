@@ -21,6 +21,10 @@ struct State {
     current: HashMap<String, String>,
     /// (username, version) pairs that are on disk.
     ready: HashSet<(String, String)>,
+    /// Usernames the service says have no photo.
+    none: HashSet<String>,
+    /// What a look on disk found for usernames the service said nothing about yet.
+    disk: HashMap<String, Option<PathBuf>>,
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -48,25 +52,67 @@ pub fn note(handle: &str, version: Option<&str>) {
     let Some(h) = key(handle) else { return };
     let version = version.filter(|v| valid_version(v)).map(str::to_string);
     let on_disk = version.as_ref().and_then(|v| Some(file_in(&dir()?, &h, v).is_file())).unwrap_or(false);
-    with(|s| {
+    let newly_none = with(|s| {
+        let was_none = s.none.contains(&h);
         match &version {
             Some(v) => {
                 if on_disk { s.ready.insert((h.clone(), v.clone())); }
-                s.current.insert(h, v.clone());
+                s.current.insert(h.clone(), v.clone());
             }
             None => { s.current.remove(&h); }
         }
+        if version.is_some() { s.none.remove(&h); } else { s.none.insert(h.clone()); }
+        s.disk.remove(&h);
+        version.is_none() && !was_none
     });
+    // A removed photo leaves this computer too, so a process without the lists (the tray) stops showing it.
+    if newly_none { if let Some(dir) = dir() { remove_older(&dir, &h, None); } }
+}
+/// Deletes this person's photo files, except `keep`.
+fn remove_older(dir: &Path, h: &str, keep: Option<&Path>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let prefix = format!("{h}-");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) && name.ends_with(".png") && Some(entry.path().as_path()) != keep && valid_version(&name[prefix.len()..name.len() - 4]) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+/// The photo on disk for this username, whatever its version: one file per person is kept.
+fn on_disk(dir: &Path, h: &str) -> Option<PathBuf> {
+    let prefix = format!("{h}-");
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".png") && valid_version(&n[prefix.len()..n.len() - 4]))
+    })
 }
 /// Forgets every person, as on sign out. Files stay on disk for the next sign in.
 pub fn clear() {
-    with(|s| s.current.clear());
+    with(|s| { s.current.clear(); s.none.clear(); s.disk.clear(); });
 }
-/// The photo to show for this username, when there is one on disk.
+/// The photo to show for this username, when there is one on disk. Works without a session too
+/// (the tray process on Windows): a person this process heard nothing about gets the file on disk.
 pub fn file_for(handle: &str) -> Option<PathBuf> {
     let h = key(handle)?;
-    let v = with(|s| s.current.get(&h).filter(|v| s.ready.contains(&(h.clone(), (*v).clone()))).cloned())?;
-    Some(file_in(&dir()?, &h, &v))
+    let dir = dir()?;
+    enum Known { Ready(String), Waiting, NoPhoto, Unknown }
+    let known = with(|s| match s.current.get(&h) {
+        Some(v) if s.ready.contains(&(h.clone(), v.clone())) => Known::Ready(v.clone()),
+        Some(_) => Known::Waiting,
+        None if s.none.contains(&h) => Known::NoPhoto,
+        None => Known::Unknown,
+    });
+    match known {
+        Known::Ready(v) => Some(file_in(&dir, &h, &v)),
+        Known::NoPhoto => None,
+        // A new photo still downloading: the older one until it arrives.
+        Known::Waiting | Known::Unknown => {
+            if let Some(found) = with(|s| s.disk.get(&h).cloned()) { return found; }
+            let found = on_disk(&dir, &h);
+            with(|s| s.disk.insert(h, found.clone()));
+            found
+        }
+    }
 }
 /// Photos the service named that are not on disk yet: (username, version).
 pub fn missing() -> Vec<(String, String)> {
@@ -93,16 +139,8 @@ pub fn store(handle: &str, version: &str, bytes: &[u8]) -> Result<(), String> {
     small.save_with_format(&part, image::ImageFormat::Png).map_err(|e| e.to_string())?;
     std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
     // Older photos of this person go.
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        let prefix = format!("{h}-");
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(&prefix) && name.ends_with(".png") && entry.path() != path && valid_version(&name[prefix.len()..name.len() - 4]) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-    with(|s| { s.ready.insert((h, version.to_string())); });
+    remove_older(&dir, &h, Some(&path));
+    with(|s| { s.disk.remove(&h); s.ready.insert((h, version.to_string())); });
     Ok(())
 }
 

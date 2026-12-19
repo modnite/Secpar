@@ -3161,7 +3161,7 @@ mod mic_tests {
 
     #[test]
     fn the_microphone_is_asked_for_only_where_the_owner_allows_it() {
-        let mut computer = FriendComputer { id: "c".into(), name: "PC".into(), platform: "linux".into(), owner_handle: "o".into(), owner_avatar: None, connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: false, cam: false, owner_avatar: None };
+        let mut computer = FriendComputer { id: "c".into(), name: "PC".into(), platform: "linux".into(), owner_handle: "o".into(), owner_avatar: None, connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: false, cam: false };
         assert!(!connect_permissions(&computer).contains(&"mic".to_string()));
         computer.mic = true;
         assert!(connect_permissions(&computer).contains(&"mic".to_string()));
@@ -3173,7 +3173,7 @@ mod mic_tests {
 
     #[test]
     fn the_camera_is_asked_for_only_where_the_owner_allows_it() {
-        let mut computer = FriendComputer { id: "c".into(), name: "PC".into(), platform: "linux".into(), owner_handle: "o".into(), owner_avatar: None, connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: true, cam: false, owner_avatar: None };
+        let mut computer = FriendComputer { id: "c".into(), name: "PC".into(), platform: "linux".into(), owner_handle: "o".into(), owner_avatar: None, connect: "ask".into(), keyboard: false, mouse: false, browse: false, mic: true, cam: false };
         assert!(!connect_permissions(&computer).contains(&"cam".to_string()), "the microphone doesn't carry the camera");
         computer.cam = true;
         assert!(connect_permissions(&computer).contains(&"cam".to_string()));
