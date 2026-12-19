@@ -8,6 +8,9 @@ export interface PasswordEnv {
   DB: D1Database;
   PUBLIC_ORIGIN: string;
   RESEND_API_KEY?: string;
+  /** A self-hosted server with no email provider: codes go to the server's log instead
+   * (docs/self-hosting.md). Never set on Secpar's own server. */
+  MAIL_LOG?: string;
   EMAIL_FROM?: string;
   GRANT_PRIVATE_JWK: string;
 }
@@ -138,6 +141,7 @@ async function rate(
   }
 }
 function mailReady(env: PasswordEnv) {
+  if (env.MAIL_LOG === "1" && !env.RESEND_API_KEY) return;
   if (!env.RESEND_API_KEY || !env.EMAIL_FROM)
     fail(
       503,
@@ -162,6 +166,10 @@ async function send(
   sendFetch: typeof fetch,
 ) {
   const action = purpose === "verify" ? "Confirm your email" : "Reset your password";
+  if (env.MAIL_LOG === "1" && !env.RESEND_API_KEY) {
+    console.log(`Secpar code for ${to} (${purpose}): ${code}`);
+    return;
+  }
   const result = await sendFetch("https://api.resend.com/emails", {
     method: "POST",
     signal: AbortSignal.timeout(10000),

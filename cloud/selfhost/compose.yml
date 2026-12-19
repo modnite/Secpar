@@ -1,0 +1,41 @@
+# A self-hosted Secpar server. Copy .env.example to .env, fill it in, then: docker compose up -d
+# Run it from the repository's cloud/selfhost folder. docs/self-hosting.md explains each part.
+services:
+  secpar:
+    build:
+      context: ..
+      dockerfile: selfhost/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/data
+    # Behind Caddy below. Without a domain, publish it straight instead: ports: ["8787:8787"]
+    expose: ["8787"]
+
+  # HTTPS with a free certificate for SECPAR_DOMAIN. Leave out for a LAN-only server.
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      SECPAR_DOMAIN: ${SECPAR_DOMAIN:-}
+    command: caddy reverse-proxy --from ${SECPAR_DOMAIN:-localhost} --to secpar:8787
+    volumes:
+      - ./caddy:/data
+    depends_on: [secpar]
+
+  # The video relay for connections that can't go direct. Optional; set TURN_SECRET and TURN_URLS
+  # in .env to use it. Uses host networking for its UDP port range.
+  coturn:
+    image: coturn/coturn:4
+    restart: unless-stopped
+    network_mode: host
+    profiles: [relay]
+    command: >
+      -n --log-file=stdout --use-auth-secret --static-auth-secret=${TURN_SECRET:-}
+      --realm=secpar --listening-port=3478 --min-port=49160 --max-port=49260
+      --no-cli --no-tcp-relay --fingerprint
+      --denied-peer-ip=0.0.0.0-0.255.255.255 --denied-peer-ip=10.0.0.0-10.255.255.255
+      --denied-peer-ip=100.64.0.0-100.127.255.255 --denied-peer-ip=127.0.0.0-127.255.255.255
+      --denied-peer-ip=169.254.0.0-169.254.255.255 --denied-peer-ip=172.16.0.0-172.31.255.255
+      --denied-peer-ip=192.168.0.0-192.168.255.255 --denied-peer-ip=::1 --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff

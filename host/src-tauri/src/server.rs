@@ -57,9 +57,18 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let agent = crate::agent::Agent::start(&identity, store.clone(), host, "0.0.0.0:48999".parse()?, Duration::from_secs(30)).await?;
     if let Some(url) = remote::url() {
         tokio::spawn(remote::rendezvous::run(agent.clone(), store.clone(), url.into()));
-        // Friends connect through Secpar's own relay.
-        if url != secpar_host_core::rendezvous::FRIENDS_URL {
-            tokio::spawn(remote::rendezvous::run(agent.clone(), store.clone(), secpar_host_core::rendezvous::FRIENDS_URL.into()));
+        // Friends connect through the account server's relay: Secpar's own, or a self-hosted one.
+        match &account {
+            Ok(account) => {
+                let (agent, store) = (agent.clone(), store.clone());
+                tokio::spawn(secpar_host_core::rendezvous::follow_account(account.clone(), Some(url.to_string()), move |base| {
+                    tokio::spawn(remote::rendezvous::run(agent.clone(), store.clone(), base))
+                }));
+            }
+            Err(_) if url != secpar_host_core::rendezvous::FRIENDS_URL => {
+                tokio::spawn(remote::rendezvous::run(agent.clone(), store.clone(), secpar_host_core::rendezvous::FRIENDS_URL.into()));
+            }
+            Err(_) => {}
         }
     }
     let _mdns = mdns::Advert::start(store.lock().unwrap().pc_id(), &win::sys::pc_name());
@@ -128,8 +137,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                     names.dedup();
                     names
                 };
+                let relay = secpar_host_core::rendezvous::relay_for(&account.origin().await);
                 let store = app.store.lock().unwrap();
-                secpar_host_core::account::Presence::new(true, store.pc_id(), Some(secpar_host_core::rendezvous::FRIENDS_URL))
+                secpar_host_core::account::Presence::new(true, store.pc_id(), Some(&relay))
                     .with_viewers(viewers)
             };
             account.set_presence(presence).await;

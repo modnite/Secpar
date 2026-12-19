@@ -13,6 +13,7 @@ export interface Env {
   PUBLIC_ORIGIN: string;
   GRANT_PRIVATE_JWK: string;
   RESEND_API_KEY?: string;
+  MAIL_LOG?: string;
   EMAIL_FROM?: string;
   RELAY?: { credentials(): Promise<string> };
   EVENTS?: DurableObjectNamespace;
@@ -71,10 +72,18 @@ class ApiError extends Error {
 const q = (env: Env, sql: string, ...values: (string | number | null)[]) =>
   env.DB.prepare(sql).bind(...values);
 const pair = (a: string, b: string) => (a < b ? [a, b] : [b, a]);
+/** A name or address that can't leave the local network: a self-hosted server there may use plain http. */
+export function localHost(host: string): boolean {
+  const h = host.toLowerCase();
+  if (h === "localhost" || h === "[::1]" || [".local", ".lan", ".home.arpa", ".internal"].some((s) => h.endsWith(s))) return true;
+  const o = h.split(".").map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : NaN));
+  if (o.length !== 4 || o.some((n) => !(n >= 0 && n <= 255))) return false;
+  return o[0] === 127 || o[0] === 10 || (o[0] === 172 && o[1] >= 16 && o[1] <= 31) || (o[0] === 192 && o[1] === 168) || (o[0] === 100 && o[1] >= 64 && o[1] <= 127);
+}
 function origin(env: Env): string {
   const url = new URL(env.PUBLIC_ORIGIN);
   if (
-    url.protocol !== "https:" ||
+    (url.protocol !== "https:" && !(url.protocol === "http:" && localHost(url.hostname))) ||
     url.hostname.endsWith(".invalid") ||
     url.username ||
     url.password ||

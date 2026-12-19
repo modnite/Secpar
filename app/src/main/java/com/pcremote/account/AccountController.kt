@@ -201,6 +201,18 @@ class AccountController(
         }
     }
 
+    /** Use another account server (null: Secpar's). It is saved only once it answers like one. */
+    fun setServer(server: String?, done: (String?) -> Unit) {
+        if (!state.value.ready || state.value.busy || session != null) return
+        mutable.value = state.value.copy(busy = true, error = null)
+        scope.launch {
+            val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { serverAnswers(server ?: AccountServer.DEFAULT) }
+            if (ok) AccountServer.use(server)
+            mutable.value = state.value.copy(busy = false)
+            done(if (ok) null else "Can't reach that server.")
+        }
+    }
+
     fun cancelSignIn() {
         if (session != null) return
         generation++

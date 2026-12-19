@@ -98,8 +98,9 @@ fn send_with(session: Option<String>) -> Result<String, String> {
     let body = serde_json::json!({"device": crate::device_name(), "platform": std::env::consts::OS, "version": env!("CARGO_PKG_VERSION"), "files": files});
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(async {
-        let client = reqwest::Client::builder().https_only(true).timeout(std::time::Duration::from_secs(60)).build().map_err(|_| "Could not start secure networking".to_string())?;
-        let reply = client.post("https://accounts.secpar.win/v1/diagnostics").bearer_auth(token).json(&body).send().await.map_err(|_| "Could not reach the Secpar account service".to_string())?;
+        let base = crate::account::origin();
+        let client = crate::account::http(&base).timeout(std::time::Duration::from_secs(60)).build().map_err(|_| "Could not start secure networking".to_string())?;
+        let reply = client.post(format!("{base}/v1/diagnostics")).bearer_auth(token).json(&body).send().await.map_err(|_| "Could not reach the Secpar account service".to_string())?;
         match reply.status().as_u16() {
             201 => {
                 crate::crash::sent();

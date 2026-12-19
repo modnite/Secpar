@@ -178,9 +178,18 @@ impl Backend {
         let _ = std::fs::remove_dir_all(host.directory.join("engine"));
         if let Some(base) = crate::rendezvous::url() {
             crate::rendezvous::start(handle.clone(), host.store.clone(), base.into());
-            // Friends connect through Secpar's own relay.
-            if base != secpar_host_core::rendezvous::FRIENDS_URL {
-                crate::rendezvous::start(handle.clone(), host.store.clone(), secpar_host_core::rendezvous::FRIENDS_URL.into());
+            // Friends connect through the account server's relay: Secpar's own, or a self-hosted one.
+            match &host.account {
+                Ok(account) => {
+                    let (agent, store) = (handle.clone(), host.store.clone());
+                    tokio::spawn(secpar_host_core::rendezvous::follow_account(account.clone(), Some(base.to_string()), move |url| {
+                        crate::rendezvous::start(agent.clone(), store.clone(), url)
+                    }));
+                }
+                Err(_) if base != secpar_host_core::rendezvous::FRIENDS_URL => {
+                    crate::rendezvous::start(handle.clone(), host.store.clone(), secpar_host_core::rendezvous::FRIENDS_URL.into());
+                }
+                Err(_) => {}
             }
         }
         let mut events = handle.events();
@@ -223,6 +232,7 @@ impl Backend {
                 let Ok(account) = &host.account else { continue };
                 let account_state = account.state().await;
                 let owner = account_state.owner;
+                let relay = secpar_host_core::rendezvous::relay_for(&account.origin().await);
                 let presence = {
                     let (connected, guests) = host.agent.lock().unwrap().as_ref()
                         .map(|a| (a.connected(), a.guests())).unwrap_or_default();
@@ -233,7 +243,7 @@ impl Backend {
                     let mut viewers: Vec<String> = store.devices().into_iter().filter(|d| connected.contains(&d.id)).map(|d| mine.clone().unwrap_or(d.name))
                         .chain(guests.iter().map(|id| names.get(id).cloned().unwrap_or_else(|| "A friend".into()))).collect();
                     viewers.dedup();
-                    secpar_host_core::account::Presence::new(true, store.id(), Some(secpar_host_core::rendezvous::FRIENDS_URL))
+                    secpar_host_core::account::Presence::new(true, store.id(), Some(&relay))
                         .with_viewers(viewers)
                 };
                 account.set_presence(presence).await;

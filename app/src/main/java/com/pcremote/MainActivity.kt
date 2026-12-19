@@ -278,7 +278,7 @@ class MainActivity : ComponentActivity() {
                         val accountActions = remember(account) {
                             com.pcremote.account.AccountActions(
                                 signIn = account::signIn, twoStep = account::twoStep, cancelSignIn = account::cancelSignIn, signOut = account::signOut,
-                                refresh = account::refresh, auth = account::auth,
+                                refresh = account::refresh, auth = account::auth, setServer = account::setServer,
                                 connect = { computer ->
                                     account.connect(computer) { id ->
                                         prefs.edit().putBoolean(PREF_ONBOARDED, true).apply()

@@ -20,7 +20,6 @@ import java.util.concurrent.TimeUnit
  * changes, and [onChanged] fetches the lists again. Polling stays as the fallback.
  */
 object AccountEvents {
-    private const val URL = "wss://accounts.secpar.win/v1/events"
 
     /** True while the channel is connected: background polling then waits ten minutes. */
     @Volatile var live = false; private set
@@ -35,7 +34,7 @@ object AccountEvents {
         while (isActive) {
             val opened = System.currentTimeMillis()
             val closed = CompletableDeferred<Unit>()
-            val socket = client.newWebSocket(Request.Builder().url(URL).header("Authorization", "Bearer $token").build(),
+            val socket = client.newWebSocket(Request.Builder().url(AccountServer.eventsUrl()).header("Authorization", "Bearer $token").build(),
                 object : WebSocketListener() {
                     // Anything missed while the channel was down.
                     override fun onOpen(webSocket: WebSocket, response: Response) { live = true; changes.incrementAndGet(); onChanged() }

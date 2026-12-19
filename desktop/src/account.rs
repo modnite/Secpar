@@ -12,7 +12,16 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-const ORIGIN: &str = "https://accounts.secpar.win";
+const ORIGIN: &str = secpar_network::server::DEFAULT_ORIGIN;
+/// The account server this app uses: a self-hosted one from Settings, or Secpar's.
+pub(crate) fn origin() -> String {
+    secpar_network::server::normalize(&crate::client_settings::Settings::load().server).ok().flatten().unwrap_or_else(|| ORIGIN.into())
+}
+/// The account service's client. Plain http is allowed only for a self-hosted server on the local
+/// network, which `secpar_network::server::normalize` checked when it was saved.
+pub(crate) fn http(base: &str) -> reqwest::ClientBuilder {
+    Client::builder().https_only(base.starts_with("https://")).redirect(reqwest::redirect::Policy::none())
+}
 const CREDENTIAL: &str = "account-session";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -2074,9 +2083,10 @@ pub fn answer_link(uri: &str) -> Result<String, String> {
     let token = vault::load(CREDENTIAL)?.ok_or("Sign in to Secpar first")?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Could not start networking")?;
     runtime.block_on(async {
-        let client = Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).build()
+        let base = origin();
+        let client = http(&base).timeout(Duration::from_secs(15)).build()
             .map_err(|_| "Could not start secure account networking".to_string())?;
-        let api = Api { client, token: Some(token), base: ORIGIN.into() };
+        let api = Api { client, token: Some(token), base };
         api.answer(answer, &id).await.map_err(|(_, note)| note)?;
         crate::alerts::signal_answered();
         Ok(match answer { Answer::AllowConnection => "Allowed", Answer::DenyConnection => "Denied", Answer::AcceptFriend => "Friend added", Answer::DeclineFriend => "Declined" }.into())
@@ -2101,11 +2111,12 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
             let _ = vault::forget("paired-computer");
             let token=match vault::load(CREDENTIAL) { Ok(t)=>t,Err(note)=>{let _=events.send(Event::Message(note)).await;None} };
             if token.is_none() { let _=events.send(Event::NothingToRestore).await; ctx.request_repaint(); }
-            let client=match Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).connect_timeout(Duration::from_secs(8)).build() { Ok(c)=>c,Err(_)=>{let _=events.send(Event::SignedOut("Could not start secure account networking".into())).await;ctx.request_repaint();return} };
+            let base=origin();
+            let client=match http(&base).timeout(Duration::from_secs(15)).connect_timeout(Duration::from_secs(8)).build() { Ok(c)=>c,Err(_)=>{let _=events.send(Event::SignedOut("Could not start secure account networking".into())).await;ctx.request_repaint();return} };
             // The local service may be slow to answer. Nothing else waits for it.
             { let host_events=events.clone(); let host_ctx=ctx.clone(); tokio::spawn(async move { let _=host_events.send(Event::Host(local_host::state().await)).await; host_ctx.request_repaint(); }); }
             ctx.request_repaint();
-            let mut api=Api{client,token,base:ORIGIN.into()};
+            let mut api=Api{client,token,base};
             let mut pending_pair: Option<PendingPair> = None;
             let mut pending_guest: Option<PendingGuest> = None;
             let mut friend_tasks = crate::friend_previews::Tasks::default();
@@ -2278,6 +2289,30 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                                 Ok(value)=>{suppressed_owner=signed_owner.clone();if let Some(owner)=&suppressed_owner {let _=vault::save("host-auto-link-disabled",owner);}let state=serde_json::from_value(value).map_err(|_|"Invalid host response".to_string());let _=events.send(Event::Host(state)).await;let _=events.send(Event::Message("Host unlinked".into())).await;Ok(String::new())},
                                 Err(e)=>Err((StatusCode::BAD_GATEWAY,e))
                             }
+                        },
+                        Command::Auth(crate::signin::Request::Server(origin))=>{
+                            // A server is saved only once it answers like a Secpar account server.
+                            let base=origin.clone().unwrap_or_else(||ORIGIN.into());
+                            let answer=match http(&base).timeout(Duration::from_secs(8)).build() {
+                                Ok(client)=>match client.get(format!("{base}/health")).send().await {
+                                    Ok(r) if r.status().is_success()=>r.json::<Value>().await.ok().filter(|v|v["service"]=="secpar-accounts").map(|_|client),
+                                    _=>None,
+                                },
+                                Err(_)=>None,
+                            };
+                            match answer {
+                                Some(_) => {
+                                    let mut settings=crate::client_settings::Settings::load();
+                                    settings.server=origin.clone().unwrap_or_default();
+                                    settings.save();
+                                    match http(&base).timeout(Duration::from_secs(15)).connect_timeout(Duration::from_secs(8)).build() {
+                                        Ok(client)=>{api.client=client;api.base=base;let _=events.send(Event::Auth{route:"server",result:Ok(())}).await;}
+                                        Err(_)=>{let _=events.send(Event::Auth{route:"server",result:Err("Could not start secure account networking".into())}).await;}
+                                    }
+                                }
+                                None=>{let _=events.send(Event::Auth{route:"server",result:Err("Can't reach that server.".into())}).await;}
+                            }
+                            Ok(String::new())
                         },
                         Command::Auth(request)=>{
                             let route=request.route();

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { generateKeyPair, exportJWK, importJWK, jwtVerify, SignJWT, importPKCS8, importX509, compactVerify } from "jose";
@@ -986,6 +986,19 @@ describe("in-app accounts", () => {
     expect((await (await me(body.token)).json()).handle).toBe("Friend_One");
     expect((await handle(new Request(base + "/auth/logout", { method: "POST", headers: { authorization: `Bearer ${body.token}` } }), env)).status).toBe(204);
     expect((await me(body.token)).status).toBe(401);
+  });
+  it("on a self-hosted server with no email provider, writes the code to the server log", async () => {
+    mailEnv = { ...env, MAIL_LOG: "1" };
+    const logged: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((line: string) => { logged.push(line); });
+    try {
+      expect((await app("register", user)).status).toBe(202);
+      expect(mail).toHaveLength(0);
+      const code = /: (\d{6})$/.exec(logged.at(-1) ?? "")![1];
+      expect((await app("verify", { email: user.email, code })).status).toBe(200);
+    } finally {
+      spy.mockRestore();
+    }
   });
   it("signs in with the username instead of the email, in any letter case", async () => {
     await signUp();

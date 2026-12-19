@@ -33,11 +33,13 @@ pub struct Settings {
     pub cam_source:String,
     /// Settings, General: send the logs to the developer by themselves after each session. Opt-in.
     pub send_session_logs:bool,
+    /// A self-hosted account server (docs/self-hosting.md). Empty: Secpar's own.
+    pub server:String,
     #[serde(skip)] pub active_decoder:Option<String>,
     #[serde(skip)] note:String,
 }
 impl Default for Settings {
-    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),send_session_logs:false,active_decoder:None,note:String::new()}}
+    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),send_session_logs:false,server:String::new(),active_decoder:None,note:String::new()}}
 }
 /// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
 pub(crate) const CONTROLLERS:[(&str,&str);3]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense")];

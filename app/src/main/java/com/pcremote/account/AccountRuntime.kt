@@ -14,7 +14,10 @@ import java.security.SecureRandom
 /** One process-wide account context. Preferences are excluded from backup/device transfer. */
 class AccountRuntime private constructor(ctx: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val prefs = ctx.applicationContext.getSharedPreferences("secpar_account", Context.MODE_PRIVATE)
+    private val prefs = ctx.applicationContext.getSharedPreferences("secpar_account", Context.MODE_PRIVATE).also { p ->
+        AccountServer.restore(p.getString("server", null))
+        AccountServer.persist = { server -> p.edit().putString("server", server).apply() }
+    }
     val store = AccountStore(object : KeyValue {
         override fun get(key: String) = prefs.getString(key, null)
         override fun put(key: String, value: String?) {

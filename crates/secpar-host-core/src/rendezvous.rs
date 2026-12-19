@@ -25,6 +25,41 @@ const DEFAULT_URL: &str = "wss://pcr-rendezvous.sadikhossain747.workers.dev";
 /// this one is where friends reach them.
 pub const FRIENDS_URL: &str = "wss://relay.secpar.win";
 
+/// Where friends (and, on a self-hosted server, every device) reach this host: Secpar's relay for
+/// Secpar's account server, otherwise the self-hosted server's own address, which serves the relay
+/// paths (`/v1/host`, `/v1/phone`, `/v1/guest`, `/v1/turn`) next to the account service.
+pub fn relay_for(account_origin: &str) -> String {
+    if account_origin == crate::account_link::ORIGIN {
+        return FRIENDS_URL.into();
+    }
+    match account_origin.split_once("://") {
+        Some(("https", rest)) => format!("wss://{rest}"),
+        Some(("http", rest)) => format!("ws://{rest}"),
+        _ => FRIENDS_URL.into(),
+    }
+}
+
+/// Keeps one relay connection open for friends at the account server's relay ([`relay_for`]),
+/// and moves it when the host is linked to another server. `start` opens a connection to the
+/// given base URL; `skip` is a base the host already keeps open for its own devices.
+pub async fn follow_account<F>(account: std::sync::Arc<crate::account::Account>, skip: Option<String>, start: F)
+where
+    F: Fn(String) -> tokio::task::JoinHandle<()>,
+{
+    let mut current: Option<(String, Option<tokio::task::JoinHandle<()>>)> = None;
+    loop {
+        let url = relay_for(&account.origin().await);
+        if current.as_ref().is_none_or(|(u, _)| *u != url) {
+            if let Some((_, Some(task))) = current.take() {
+                task.abort();
+            }
+            let task = (skip.as_deref() != Some(url.as_str())).then(|| start(url.clone()));
+            current = Some((url, task));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    }
+}
+
 /// The Worker's base URL, or None when remote access is built out.
 pub fn url() -> Option<&'static str> {
     let u = option_env!("PCR_RENDEZVOUS_URL").unwrap_or(DEFAULT_URL);

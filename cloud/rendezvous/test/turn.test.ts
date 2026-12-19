@@ -40,3 +40,20 @@ describe("TURN credentials", () => {
     expect((await turnCredentials({})).status).toBe(503);
   });
 });
+
+describe("self-hosted TURN with a shared secret", () => {
+  it("signs the expiry with HMAC-SHA1 the way coturn checks it", async () => {
+    const { sharedSecretCredentials } = await import("../src/turn");
+    const text = await sharedSecretCredentials("secret", "turn:relay.example.com:3478?transport=udp, turns:relay.example.com:5349?transport=tcp junk", () => 1_800_000_000_000);
+    const server = JSON.parse(text).iceServers[0];
+    expect(server.username).toBe(`${1_800_000_000 + 6 * 3600}:secpar`);
+    expect(server.urls).toEqual(["turn:relay.example.com:3478?transport=udp", "turns:relay.example.com:5349?transport=tcp"]);
+    const { createHmac } = await import("node:crypto");
+    expect(server.credential).toBe(createHmac("sha1", "secret").update(server.username).digest("base64"));
+  });
+  it("is used instead of the Cloudflare key when set", async () => {
+    const r = await turnCredentials({ TURN_SECRET: "s", TURN_URLS: "turn:a.example:3478?transport=udp" });
+    expect(r.status).toBe(200);
+    expect(JSON.parse(await r.text()).iceServers[0].urls).toEqual(["turn:a.example:3478?transport=udp"]);
+  });
+});

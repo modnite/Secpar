@@ -13,8 +13,7 @@ import java.net.URI
 import java.net.URLDecoder
 import java.util.concurrent.TimeUnit
 
-/** Only this fixed service receives the account session. No redirects or custom trust manager. */
-private const val ORIGIN = "https://accounts.secpar.win"
+/** Only the account server in use ([AccountServer]) receives the account session. No redirects or custom trust manager. */
 private const val MAX_BODY = 256 * 1024
 private val HEX64 = Regex("[a-f0-9]{64}")
 private val DIRECTORY_QUERY = Regex("q=[a-z0-9_]{1,30}")
@@ -43,12 +42,12 @@ private val ALLOWED_PATHS = listOf(
     Regex("/v1/devices/relay"),
 )
 
-/** True for an https URL on the account service with an allowed path, no fragment, and a query only on the directory. */
+/** True for a URL on the account server in use with an allowed path, no fragment, and a query only on the directory. */
 internal fun transportAllows(url: String): Boolean {
     val u = try { URI(url) } catch (_: Exception) { return false }
     val path = u.rawPath ?: return false
     val queryOk = u.rawQuery == null || (path == "/v1/directory" && DIRECTORY_QUERY.matches(u.rawQuery))
-    return u.scheme == "https" && u.rawAuthority == "accounts.secpar.win" && queryOk && u.rawFragment == null &&
+    return u.scheme == AccountServer.scheme() && u.rawAuthority == AccountServer.authority() && queryOk && u.rawFragment == null &&
         ALLOWED_PATHS.any { it.matches(path) }
 }
 
@@ -601,7 +600,7 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
     private suspend fun call(method: String, path: String, body: JsonObject? = null, authenticated: Boolean = true, plain: Boolean = false): JsonElement = withContext(Dispatchers.IO) {
         val token = if (authenticated) bearer ?: throw AccountException(AccountError.SIGN_IN_REQUIRED) else null
         try {
-            val response = transport.execute(AccountRequest(method, ORIGIN + path, token, body?.toString()))
+            val response = transport.execute(AccountRequest(method, AccountServer.origin + path, token, body?.toString()))
             valid(response.body.size <= MAX_BODY)
             val data = if (response.body.isEmpty()) JsonNull else Json.parseToJsonElement(response.body.decodeToString(throwOnInvalidSequence = true))
             if (response.status !in 200..299) {

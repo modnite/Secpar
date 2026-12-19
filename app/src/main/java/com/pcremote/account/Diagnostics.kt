@@ -64,7 +64,7 @@ object Diagnostics {
         }.toString()
         val client = OkHttpClient.Builder().followRedirects(false).connectTimeout(10, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
-        val request = Request.Builder().url("https://accounts.secpar.win/v1/diagnostics")
+        val request = Request.Builder().url(AccountServer.origin + "/v1/diagnostics")
             .header("Authorization", "Bearer $token")
             .post(body.toRequestBody("application/json".toMediaType())).build()
         runCatching { client.newCall(request).execute().use { it.code } }.fold(

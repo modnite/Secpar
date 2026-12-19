@@ -1931,6 +1931,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rustls-platform-verifier",
+ "secpar-network",
  "serde",
  "serde_json",
  "tokio",

@@ -2,7 +2,7 @@
 //! A friend is never an owner device. This module never touches the pairing store.
 use super::{Ctx, Event, Session};
 use crate::account::Account;
-use crate::guest_grant::{verify, ReplayGuard, VerifiedGrant};
+use crate::guest_grant::{verify_from, ReplayGuard, VerifiedGrant};
 use crate::guest_policy::{admit, Gate};
 use crate::proto::{ClientMsg, ServerMsg};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -56,7 +56,7 @@ impl GuestAdmission {
     pub async fn check(&self, token: &str) -> Result<Pass, String> {
         let computer = self.account.computer().await.ok_or("This PC is not linked to an account.")?;
         let keys = self.account.signing_keys().await?;
-        let grant = verify(token, &computer, &keys, now()).map_err(String::from)?;
+        let grant = verify_from(token, &computer, &keys, now(), &self.account.issuer().await).map_err(String::from)?;
         let (admission, handle) = self
             .account
             .admit_guest(grant.request(), grant.guest(), grant.permissions())

@@ -55,7 +55,8 @@ export async function hostRoutes(request: Request, env: Environment, me: Owner|n
         pc=presence.pc;
         try {
           const url=new URL(String(presence.relay));
-          if(url.protocol!=="https:"||url.username||url.password||url.search||url.hash||url.pathname!=="/") throw new Error("relay");
+          // Plain http only for a self-hosted server on the local network, whose relay is itself.
+          if((url.protocol!=="https:"&&!(url.protocol==="http:"&&url.origin===new URL(env.PUBLIC_ORIGIN).origin))||url.username||url.password||url.search||url.hash||url.pathname!=="/") throw new Error("relay");
           relay=url.origin;
         } catch { api.fail(400,"invalid_presence"); }
       }
