@@ -2,6 +2,22 @@
   "mode": "compare",
   "round": "2",
   "judges": {
+    "deepseek": {
+      "better": {
+        "hierarchy": "same",
+        "fit": "new",
+        "consistency": "new",
+        "clarity": "new",
+        "polish": "new",
+        "overall": "new"
+      },
+      "why": "A uses the window sizes cleanly and keeps its wording unambiguous, while B's Files 640x400 view clips the third row into the Transfers controls, drops which transfer failed, and its oversized two-line card title on the 640x1136 Android phone pushes the card against the nav bar and hides the next computer row. The rounded-vs-pill chip difference only follows the settled pill direction and was not weighed.",
+      "saw": {
+        "A": "new",
+        "B": "kept"
+      },
+      "regressionsInNew": 0
+    },
     "gpt": {
       "better": {
         "hierarchy": "new",
@@ -19,9 +35,7 @@
       "regressionsInNew": 2
     }
   },
-  "noVerdict": {
-    "deepseek": "the judge did not finish (status \"failed\")"
-  },
+  "noVerdict": {},
   "regressionsInNew": [
     {
       "judge": "gpt",
@@ -35,10 +49,10 @@
     }
   ],
   "picks": {
-    "new": 1,
+    "new": 2,
     "kept": 0,
     "same": 0
   },
-  "complete": false,
-  "preferred": "incomplete"
+  "complete": true,
+  "preferred": "new"
 }

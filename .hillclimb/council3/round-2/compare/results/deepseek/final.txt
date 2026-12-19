@@ -1,0 +1,67 @@
+I'll start by reading the manifest files to understand the captures.
+
+Both manifests list the same 44 screens. Let me compare them starting with the desktop home screen.
+
+These look very similar. Let me check whether the files differ at all at the byte level, then dig into details.
+
+Most files are byte-identical. Let me list exactly which ones differ.I can determine the differing files from the checksums: 8 pairs differ. Let me inspect each pair, starting with desktop settings-general and files-small.Now the 640x400 Settings > General and Files small variants.Let me compute the exact difference regions between A and B for the 8 differing files using an in-memory script (no files written).Only 8 of the 44 captures differ; the other 36 are pixel-identical. The differences fall into four edits:
+
+- **Desktop Settings > General (1280x720 and 640x400):** A reads "This PC in Computers · Not added · Add"; B reads "This PC · Not linked · Link". B's wording reuses "linked" for a different concept than the "Linked devices" card directly below, which lists this PC ("Desk PC … This device") as linked — it reads as self-contradictory. A names the destination and stays unambiguous.
+- **Desktop Files at 640x400:** B squeezes a third row (`budget.xlsx`) into the list card's bottom padding and hard-clips it at the card edge (glyphs reach y281 while the card background ends at y280; no bottom padding or divider). A ends the list cleanly after two rows. B's shorter status "2 running, 1 failed" is a terse-copy choice and not counted.
+- **Android Computer quick-action chips (phone, landscape, small, error-phone, error-land):** A uses rounded-rectangle chips, B full pills. This is purely the settled "pill-shaped chips" direction, so per the brief it is not a reason to prefer either.
+- **Android Computers small phone (640x1136):** B uses a title about 24% larger on this breakpoint, so "Studio computer" wraps to two lines, pushing Windows/ping/Connect/chips down ~83 px; the card bottom lands ~2 px above the bottom nav and the next-row computer cards that peek above the nav in A are pushed completely off-screen. A keeps the title on one line, proportional to its phone capture.
+
+Ahead on fit, clarity, consistency and polish; hierarchy unchanged.
+
+```json
+{
+  "better": {
+    "hierarchy": "same",
+    "fit": "A",
+    "consistency": "A",
+    "clarity": "A",
+    "polish": "A",
+    "overall": "A"
+  },
+  "why": "Only 8 of 44 captures differ, and B's edits trade cleanliness for compactness: its compact Files list clips a third row at the card edge, and its Android small-phone title wraps, shoving the card against the bottom nav and hiding the next-row preview; its terser General wording also clashes with the Linked devices section directly below. B's pill-shaped chips follow the settled direction and are not weighed, leaving A ahead on fit, clarity, consistency and polish.",
+  "regressions": [
+    {
+      "worse_in": "B",
+      "evidence": "B/desktop/files-sample-640x400.png - file list card bottom edge around y=280 (third row budget.xlsx at y=261-281)",
+      "what": "Third file row is hard-clipped at the list card's bottom edge with no bottom padding or row divider; its glyphs spill to y=281 past the card background ending at y=280. A ends the list cleanly after two rows with normal padding."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "B/android/computers-signedin-small.png - computer card title y=498-625 and card bottom y=990-996 vs bottom nav top border y=998",
+      "what": "The title 'Studio computer' wraps to two lines at an oversized small-breakpoint type size, pushing Windows, ping, Connect and the quick-action chips down about 83 px. The card bottom ends about 2 px above the bottom nav and the next row of computer cards visible peeking above the nav in A is pushed completely off-screen."
+    },
+    {
+      "worse_in": "B",
+      "evidence": "B/desktop/settings-general-sample-1280x720.png and B/desktop/settings-general-sample-640x400.png - account card row y=244-280 and Security 'Linked devices' card below",
+      "what": "Changing the row to 'This PC / Not linked / Link' reuses 'linked' with a different meaning from the 'Linked devices' section directly below, which lists this PC ('Desk PC ... This device') as linked; the screen reads as self-contradictory. A's 'This PC in Computers / Not added / Add' names the Computers destination and avoids the clash."
+    }
+  ]
+}
+```From the checksums, only 8 of the 44 captures differ; the rest are byte-identical. Let me examine the differing ones, starting with desktop Settings > General.Now the Android differing pairs.I have identified the 8 differing files. Let me inspect the identical reference screens to understand the design language and check the small-phone layout closely.**Summary of the comparison**
+
+36 of the 44 captures are byte-identical, so only the 8 differing files matter.
+
+- **The pill-chip difference is neutral.** On the Android Computers screens, B draws the quick-action chips as pills and A as rounded rectangles. That change only tracks the settled pill direction, so it is not counted for either side.
+- **Files at 640×400 (desktop):** B fits a third row (`budget.xlsx`), but the row is sliced by the list card's bottom edge — its glyph pixels reach y282 while the card background ends at y280 — and it crowds the Transfers controls just below. B also changes the status from "2 running, scan 0042.pdf failed" to "2 running, 1 failed", dropping which transfer failed. A ends cleanly after two rows with proper padding and names the failed file.
+- **Android Computers, 640×1136:** B sets "Studio computer" about 24% wider than A (and than the phone capture's proportional scale), so it wraps onto two lines and pushes Connect, chips and the card down ~85px. The card's mint bottom border lands at y~996 against the nav divider at y998, and the peek of the next computer row that A shows from y~932 disappears. A keeps the single-line, proportionally scaled title.
+- **Settings › General copy:** B's "This PC / Not linked / Link" sits immediately above Security's "Linked devices" list, which already contains "Desk PC … This device". That makes B's wording read like a contradiction. A's "This PC in Computers / Not added / Add" states where the PC is added without colliding with existing terminology.
+
+Net: A is the better capture — B's denser Files layout and smaller copy come with real clipping, a lost failure detail, a broken small-phone fit, and ambiguous wording.
+
+```json
+{
+  "better": { "hierarchy": "same", "fit": "A", "consistency": "A", "clarity": "A", "polish": "A", "overall": "A" },
+  "why": "A uses the window sizes cleanly and keeps its wording unambiguous, while B's Files 640x400 view clips the third row into the Transfers controls, drops which transfer failed, and its oversized two-line card title on the 640x1136 Android phone pushes the card against the nav bar and hides the next computer row. The rounded-vs-pill chip difference only follows the settled pill direction and was not weighed.",
+  "regressions": [
+    { "worse_in": "B", "evidence": "B/desktop/files-sample-640x400.png, list card bottom around y270-282 and Transfers buttons at y288", "what": "Third file row (budget.xlsx) is clipped at the list card's bottom edge: its text and download icon render to y282 while the card background ends at y280, leaving no bottom padding and only ~6px above Transfers; A shows two complete rows with clean padding." },
+    { "worse_in": "B", "evidence": "B/desktop/files-sample-640x400.png, status line under Transfers heading around y336-342", "what": "Status reads '2 running, 1 failed' and no longer names the failed transfer; A reads '2 running, scan 0042.pdf failed', so the state is readable at a glance." },
+    { "worse_in": "B", "evidence": "B/android/computers-signedin-small.png, card title around y502-625, Connect/chips y746-970, card bottom border y990-996 vs bottom nav divider y998", "what": "'Studio computer' is set larger than A and wraps to two lines, pushing Connect, the chips and the card bottom down ~85px: the card border nearly touches the bottom nav and the next row of computer cards (peeking in A from y~932) is pushed fully off-screen." },
+    { "worse_in": "B", "evidence": "B/desktop/settings-general-sample-1280x720.png and B/desktop/settings-general-sample-640x400.png, account card row at y250-270, above Security 'Linked devices' at y388-501", "what": "'This PC / Not linked / Link' conflicts with the Security 'Linked devices' list directly below, which already shows this PC as 'Desk PC ... This device'; A's 'This PC in Computers / Not added / Add' names the destination list instead of reusing 'linked'." }
+  ]
+}
+```
