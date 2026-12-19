@@ -1,0 +1,47 @@
+{
+  "mode": "compare",
+  "round": "3rs",
+  "judges": {
+    "deepseek": {
+      "better": {
+        "hierarchy": "same",
+        "fit": "same",
+        "consistency": "new",
+        "clarity": "same",
+        "polish": "new",
+        "overall": "new"
+      },
+      "why": "A keeps every segmented control flush with the card's right content edge on desktop Settings and keeps Android DeX action tiles shaped like the phone/landscape tiles. B drifts the segmented controls left by 11-22px (ragged right edges against dropdowns and toggles) and turns the DeX tiles into full pills, breaking cross-Android consistency.",
+      "saw": {
+        "A": "new",
+        "B": "kept"
+      },
+      "regressionsInNew": 0
+    },
+    "gpt": {
+      "better": {
+        "hierarchy": "same",
+        "fit": "same",
+        "consistency": "new",
+        "clarity": "same",
+        "polish": "new",
+        "overall": "new"
+      },
+      "why": "B wins narrowly. Its desktop Settings controls share a clean right edge, and its DeX shortcuts match the rounded tiles used on Android phones. The other 39 captures are identical.",
+      "saw": {
+        "A": "kept",
+        "B": "new"
+      },
+      "regressionsInNew": 0
+    }
+  },
+  "noVerdict": {},
+  "regressionsInNew": [],
+  "picks": {
+    "new": 2,
+    "kept": 0,
+    "same": 0
+  },
+  "complete": true,
+  "preferred": "new"
+}
