@@ -2182,8 +2182,9 @@ impl App {
                         ctx.data_mut(|d| d.insert_temp(key, section));
                     } else {
                         // Who is on this computer and who may connect, at a glance under the
-                        // computers (owner, 2026-12-18: not buried in Settings).
-                        if self.hosting.available() {
+                        // computers (owner, 2026-12-18: not buried in Settings). Signed out, the
+                        // sign-in form stands alone (owner, 2026-12-19).
+                        if self.hosting.available() && self.account.user.is_some() {
                             let max_list_height = (ui.available_height() * 0.45).max(44.);
                             egui::TopBottomPanel::bottom("this-computer-footer")
                                 .resizable(false)

@@ -128,16 +128,17 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                             SwitchRow("Share clipboard", clipboard) { clipboard = it; model.shareClipboard = it }
                         }
                     }
-                    GroupText("Microphone and camera") {
-                        // What the stream bar's microphone and camera send. The bar can change them too.
-                        val mics = remember { com.pcremote.stream2.MicSources.list(ctx) }
-                        val cams = remember { com.pcremote.stream2.CamSources.list(ctx) }
+                    // What the stream bar's microphone and camera send. The bar can change them too.
+                    // The heading names only what the card holds: no camera picker with a single camera.
+                    val mics = remember { com.pcremote.stream2.MicSources.list(ctx) }
+                    val cams = remember { com.pcremote.stream2.CamSources.list(ctx) }
+                    GroupText(if (cams.size > 1) "Microphone and camera" else "Microphone") {
                         Hint("The microphone sent when you turn it on in the stream bar.") {
-                            FlatDropdown("Microphone", mics.firstOrNull { it.id == micSource }?.label ?: mics.first().label, mics.map { it.label },
+                            FlatDropdown(if (cams.size > 1) "Microphone" else "", mics.firstOrNull { it.id == micSource }?.label ?: mics.first().label, mics.map { it.label },
                                 { i -> micSource = mics[i].id; model.micSource = micSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp))
                         }
-                        Hint("The camera sent when you turn it on in the stream bar.") {
-                            if (cams.size > 1) FlatDropdown("Camera", cams.firstOrNull { it.id == camSource }?.label ?: cams.first().label, cams.map { it.label },
+                        if (cams.size > 1) Hint("The camera sent when you turn it on in the stream bar.") {
+                            FlatDropdown("Camera", cams.firstOrNull { it.id == camSource }?.label ?: cams.first().label, cams.map { it.label },
                                 { i -> camSource = cams[i].id; model.camSource = camSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp))
                         }
                     }

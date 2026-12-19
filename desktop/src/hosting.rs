@@ -301,14 +301,15 @@ impl Panel {
                 None if cfg!(windows) => Some("Hosting service unavailable"),
                 None => Some("Not hosting"),
             };
-            let frame = design::surface().inner_margin(egui::Margin { left: 18, right: 14, top: 14, bottom: 14 });
-            let frame = if problem.is_none() { frame.stroke(egui::Stroke::new(2_f32, design::ACCENT)) } else { frame };
+            let frame = design::surface().inner_margin(egui::Margin { left: 16, right: 14, top: 10, bottom: 10 });
+            let frame = if problem.is_none() { frame.stroke(egui::Stroke::new(1.5_f32, design::ACCENT)) } else { frame };
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.;
-                        ui.add(egui::Label::new(egui::RichText::new(&name).font(design::display(28.))).truncate());
+                        // A heading, not a banner: the lists below are what this page is for.
+                        ui.add(egui::Label::new(egui::RichText::new(&name).font(design::display(20.))).truncate());
                         if let Some(problem) = problem { ui.label(egui::RichText::new(problem).size(12.).color(design::WARN)); }
                     });
                 });

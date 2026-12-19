@@ -279,12 +279,18 @@ impl View {
     /// One line for when there is no room for rows: what is running and what failed.
     pub fn summary(&self) -> String {
         let running = self.transfers.iter().filter(|t| !t.finished()).count();
-        let failed = self.transfers.iter().filter(|t| t.phase == Phase::Failed && t.error != "Cancelled").count();
-        match (running, failed) {
-            (0, 0) => format!("{} finished", self.transfers.len()),
-            (0, f) => format!("{f} failed"),
-            (r, 0) => format!("{r} running"),
-            (r, f) => format!("{r} running, {f} failed"),
+        let failed: Vec<&Transfer> = self.transfers.iter().filter(|t| t.phase == Phase::Failed && t.error != "Cancelled").collect();
+        // A single failure is named, so the line says which file needs another try.
+        let failed_text = match failed.as_slice() {
+            [] => String::new(),
+            [one] => format!("{} failed", one.name),
+            many => format!("{} failed", many.len()),
+        };
+        match (running, failed.is_empty()) {
+            (0, true) => format!("{} finished", self.transfers.len()),
+            (0, false) => failed_text,
+            (r, true) => format!("{r} running"),
+            (r, false) => format!("{r} running, {failed_text}"),
         }
     }
     pub fn clear_finished(&mut self) {
@@ -1188,7 +1194,10 @@ impl Panel {
             let mut toggle = None;
             let (mut menu, mut moving) = (None, None);
             let shown = self.view.shown();
-            design::scroll(ui, egui::ScrollArea::vertical().auto_shrink([false, false]).min_scrolled_height(0.).max_height((inner - heading_height).max(0.)), |ui| {
+            // A list longer than its box ends on a whole row; the scroll handle says there is more.
+            let room = (inner - heading_height).max(0.);
+            let room = if shown.len() as f32 * ROW > room && room >= ROW { (room / ROW).floor() * ROW } else { room };
+            design::scroll(ui, egui::ScrollArea::vertical().auto_shrink([false, false]).min_scrolled_height(0.).max_height(room), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 if shown.is_empty() {
                     ui.add_space(12.);
@@ -1291,7 +1300,8 @@ impl Panel {
             ui.label(RichText::new("Transfers").font(design::display(18.)).color(design::TEXT));
             let going = self.view.transfers.iter().filter(|t| !t.finished()).count();
             // The narrow panel over a stream leaves the count out rather than crowd the buttons.
-            if going > 0 && !(self.in_stream && ui.available_width() < 330.) { ui.label(RichText::new(format!("{going} going")).size(SMALL).color(design::MUTED)); }
+            // With no room for rows the summary line below says it instead, so the count isn't shown twice.
+            if going > 0 && max > 0 && !(self.in_stream && ui.available_width() < 330.) { ui.label(RichText::new(format!("{going} going")).size(SMALL).color(design::MUTED)); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Only while something is coming down: idle, it was a button that did nothing.
                 let downloading = self.view.transfers.iter().any(|t| !t.upload && !t.finished());
@@ -1728,7 +1738,7 @@ mod tests {
         for (id, phase) in [("a", Phase::Done), ("b", Phase::Failed), ("c", Phase::Active)] {
             v.apply(Notice::Transfer(transfer(id, phase)));
         }
-        assert_eq!(v.summary(), "1 running, 1 failed");
+        assert_eq!(v.summary(), "1 running, b failed");
         v.clear_finished();
         assert_eq!(v.summary(), "1 running");
         assert_eq!(v.visible(0).1, 1);

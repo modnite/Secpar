@@ -102,7 +102,8 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
     }
     val titles = mapOf(SignInStep.SIGN_IN to "Sign in to Secpar", SignInStep.SIGN_UP to "Create an account", SignInStep.FORGOT to "Reset your password",
         SignInStep.TWO_STEP to "Two-step sign-in")
-    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    // A readable width in landscape and wide windows instead of fields stretched edge to edge.
+    Column(modifier.fillMaxWidth().wrapContentWidth(androidx.compose.ui.Alignment.CenterHorizontally).widthIn(max = 440.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // As on the desktop: the title in the display face, and on the first step what an account is for.
         Text(if (step == SignInStep.CODE) (if (reset) "Choose a new password" else "Enter the code") else titles.getValue(step),
             color = c.text, style = com.pcremote.ui.theme.displayStyle(24))
@@ -131,7 +132,8 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
             reset -> "Save password"
             else -> "Confirm"
         }, ::submit, modifier = Modifier.fillMaxWidth(), enabled = !busy)
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        // Sign in's links sit at the button's two ends, so they never read as one phrase.
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = if (step == SignInStep.SIGN_IN) Arrangement.SpaceBetween else Arrangement.spacedBy(16.dp)) {
             fun link(text: String, onClick: () -> Unit) = @Composable {
                 Text(text, color = c.accent, style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.heightIn(min = 48.dp).wrapContentHeight(androidx.compose.ui.Alignment.CenterVertically).clickable(onClick = onClick))

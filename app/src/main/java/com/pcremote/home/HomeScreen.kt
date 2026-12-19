@@ -313,10 +313,10 @@ private fun ComputersPage(
         if (account.user == null) item("sign-in", span = { GridItemSpan(maxLineSpan) }) { com.pcremote.account.SignInForm(acts, account.busy) }
         // Computers come from the account: signed out, the sign-in form is the whole page.
         if (rows.isEmpty() && account.user != null) item("empty", span = { GridItemSpan(maxLineSpan) }) { EmptyState() }
-        if (hero != null) item(hero.key, span = { GridItemSpan(maxLineSpan) }) {
+        if (hero != null && account.user != null) item(hero.key, span = { GridItemSpan(maxLineSpan) }) {
             CompositionLocalProvider(LocalHero provides true) { FullCard(hero, cards, thumbs, implemented, a, account, acts) }
         }
-        items(others, key = { it.key }) { row ->
+        if (account.user != null) items(others, key = { it.key }) { row ->
             MiniTile(row, thumbs, account) { chosenKey = row.key }
         }
     }
@@ -563,7 +563,9 @@ private fun CardTitle(name: String, platform: String, status: ComputerStatus, me
         Box(Modifier.padding(top = if (LocalHero.current) 14.dp else 6.dp)) { StatusDot(statusColor(status)) }
         Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f)) {
-            Text(name, color = c.text, style = if (LocalHero.current) com.pcremote.ui.theme.displayStyle(30) else MaterialTheme.typography.titleSmall,
+            Text(name, color = c.text, // A small phone takes the hero name a size down so a two-word name stays on one line.
+                style = if (LocalHero.current) com.pcremote.ui.theme.displayStyle(
+                    if (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 360) 24 else 30) else MaterialTheme.typography.titleSmall,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             subline(status, platform).takeIf { it.isNotEmpty() }?.let { Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1) }
         }
@@ -730,9 +732,11 @@ private fun GlyphTile(@androidx.annotation.DrawableRes icon: Int, label: String,
     BoxWithConstraints(modifier) {
     // A 320 dp phone leaves each of five chips under 60 dp: the name gets a smaller size there.
     val small = maxWidth < 64.dp
-    Column(Modifier.fillMaxWidth().height(54.dp).clip(MidnightShapes.control).background(if (primary) c.accent else c.surfaceHigh)
-        .then(if (primary) Modifier else Modifier.border(1.dp, c.controlBorder, MidnightShapes.control))
-        .hoverSurface(MidnightShapes.control)
+    // A full pill is nearly a circle at these sizes and the name meets its edge, so chips are squared off a little everywhere.
+    val shape = RoundedCornerShape(14.dp)
+    Column(Modifier.fillMaxWidth().height(54.dp).clip(shape).background(if (primary) c.accent else c.surfaceHigh)
+        .then(if (primary) Modifier else Modifier.border(1.dp, c.controlBorder, shape))
+        .hoverSurface(shape)
         .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = label) { haptics.tick(); onClick() }
         .semantics { contentDescription = label }, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         Icon(painterResource(icon), null, tint = if (primary) c.onAccent else c.text, modifier = Modifier.size(20.dp))

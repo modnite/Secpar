@@ -219,12 +219,17 @@ impl Form {
         }
         ui.horizontal_wrapped(|ui| match self.step {
             Step::SignIn => {
-                if Self::link(ui, "Create an account") {
-                    self.go(Step::SignUp);
-                }
-                if Self::link(ui, "Forgot password") {
-                    self.go(Step::Forgot);
-                }
+                // The two links sit at the button's two ends, so they never read as one phrase.
+                ui.allocate_ui_with_layout(egui::vec2(width, 20.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if Self::link(ui, "Create an account") {
+                        self.go(Step::SignUp);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if Self::link(ui, "Forgot password") {
+                            self.go(Step::Forgot);
+                        }
+                    });
+                });
                 if self.error.contains("not confirmed") && email_ok(&self.email) && Self::link(ui, "Send a new code") {
                     send = Some(Request::Resend { email: self.email.trim().to_string() });
                 }

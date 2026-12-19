@@ -283,7 +283,7 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     // In a short window (640×400) the card shrinks to what is left, with a slimmer band, so
     // Connect stays on screen instead of under the status bar.
     let height = if room.is_finite() { (room - 16.).min(width * 0.95).max(150.) } else { (width * 9. / 16.).clamp(240., 420.) }.round();
-    let compact = height < 240.;
+    let compact = height < 280.;
     let sense = if can_connect { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
     const R: u8 = 20;
@@ -293,7 +293,7 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     match card.preview {
         Some(pic) => {
             // The screen fills the card above the band, as in the mock; the band sits below it, not over it.
-            let shot = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.bottom() - if compact { 92. } else { 130. }));
+            let shot = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.bottom() - if compact { 78. } else { 130. }));
             let texture = pic.fit(ui.ctx(), shot.width().max(shot.height() * 16. / 9.));
             let [w, h] = texture.size();
             let uv = crate::previews::cover_uv_for(w, h, shot.width() / shot.height());
@@ -303,13 +303,14 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
         None => {}
     }
     // The band: name, ping and Connect sit on the picture, so the screen stays the largest thing.
-    let band_h = if compact { 92. } else { 130. };
+    // A short window gives the picture the room: a slimmer band, a smaller name and button.
+    let band_h = if compact { 78. } else { 130. };
     let band = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - band_h), rect.max);
     let solid = Color32::from_rgb(9, 13, 18);
     ui.painter().rect_filled(band, egui::CornerRadius { nw: 0, ne: 0, sw: R, se: R }, solid);
     // Connect at the band's right.
-    let connect_h: f32 = if compact { 40. } else { 48. };
-    let pad = if compact { 14. } else { 20. };
+    let connect_h: f32 = if compact { 36. } else { 48. };
+    let pad = if compact { 12. } else { 20. };
     let mut connect_w = 0.;
     if let Some(enabled) = card.connect {
         let probe = ui.fonts_mut(|f| f.layout_no_wrap("Connect".into(), design::display((connect_h * 0.36).round()), design::ON_ACCENT)).size().x;
@@ -320,11 +321,11 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
         connect_w += 20.;
     }
     let text_w = band.width() - 40. - connect_w;
-    let name_top = band.top() + if compact { 8. } else { 14. };
+    let name_top = band.top() + if compact { 6. } else { 14. };
     let name_y = name_top + if last { 10. } else { 4. };
     let connect_top = band.bottom() - pad - connect_h;
     let fit_name = |ui: &egui::Ui, name_w: f32| {
-        let mut size: f32 = if compact { 30. } else { 44. };
+        let mut size: f32 = if compact { 26. } else { 44. };
         loop {
             let g = ui.fonts_mut(|f| f.layout_no_wrap(card.name.to_string(), design::display(size), design::TEXT));
             if g.size().x <= name_w || size <= 22. { break if g.size().x <= name_w { g } else { one_line_font(ui, card.name, design::display(size), design::TEXT, name_w) }; }
