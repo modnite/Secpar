@@ -11,6 +11,15 @@ struct Device {
     id: String,
     name: String,
     connected: bool,
+    /// For a friend: the device they connect from (empty from hosts before 4.3.2).
+    #[serde(default)]
+    device: String,
+}
+impl Device {
+    /// A friend in a list: their name, then the device they are on, or "friend" when it isn't known.
+    fn friend_label(&self) -> String {
+        format!("{} ({})", self.name, if self.device.is_empty() { "friend" } else { &self.device })
+    }
 }
 #[derive(Clone, Default, Deserialize)]
 struct FriendRow {
@@ -171,13 +180,13 @@ impl Panel {
                 name: "Studio PC".into(),
                 devices: {
                     let mut devices = vec![
-                        Device { id: "sample".into(), name: "Pixel 8".into(), connected: true },
-                        Device { id: "laptop".into(), name: "Laptop".into(), connected: std::env::var_os("SECPAR_REVIEW_CONNECTED_OPEN").is_some() },
+                        Device { id: "sample".into(), name: "Pixel 8".into(), connected: true, device: String::new() },
+                        Device { id: "laptop".into(), name: "Laptop".into(), connected: std::env::var_os("SECPAR_REVIEW_CONNECTED_OPEN").is_some(), device: String::new() },
                     ];
                     // A long list, for spacing and scrolling.
                     if std::env::var_os("SECPAR_REVIEW_MANY_DEVICES").is_some() {
                         for (i, name) in ["Galaxy Tab S9", "MacBook Air", "Office desktop with a very long name for truncation", "Steam Deck", "iPad", "Living room TV"].iter().enumerate() {
-                            devices.push(Device { id: format!("d{i}"), name: (*name).into(), connected: i == 1 });
+                            devices.push(Device { id: format!("d{i}"), name: (*name).into(), connected: i == 1, device: String::new() });
                         }
                     }
                     devices
@@ -244,7 +253,7 @@ impl Panel {
     /// devices by the owner's username and the device.
     pub fn viewers(&self, owner: Option<&str>) -> Vec<(String, String)> {
         let Some(state) = &self.state else { return Vec::new() };
-        state.friends.iter().map(|f| (f.id.clone(), format!("{} (friend)", f.name)))
+        state.friends.iter().map(|f| (f.id.clone(), f.friend_label()))
             .chain(state.devices.iter().filter(|d| d.connected).map(|d| (d.id.clone(), match owner {
                 Some(owner) => format!("{owner} on {}", d.name),
                 None => d.name.clone(),
@@ -404,7 +413,7 @@ impl Panel {
                 for friend in &state.friends {
                     ui.horizontal(|ui| {
                         design::dot(ui, design::ACCENT);
-                        ui.label(format!("{} (friend)", friend.name));
+                        ui.label(friend.friend_label());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add_enabled(!self.busy, egui::Button::new("Disconnect")).clicked() {
                                 self.send(Command::Disconnect(friend.id.clone()));
@@ -539,7 +548,7 @@ impl Panel {
     fn connected_rows(&self, owner: Option<&str>) -> Vec<(String, String, Vec<(String, String)>)> {
         let Some(state) = self.state.as_ref() else { return vec![] };
         let mut rows: Vec<(String, String, Vec<(String, String)>)> = state.friends.iter()
-            .map(|f| (f.name.clone(), "Friend".into(), vec![(f.id.clone(), f.name.clone())])).collect();
+            .map(|f| (f.name.clone(), if f.device.is_empty() { "Friend".into() } else { f.device.clone() }, vec![(f.id.clone(), f.name.clone())])).collect();
         let own: Vec<&Device> = state.devices.iter().filter(|d| d.connected).collect();
         if !own.is_empty() {
             let names = own.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ");

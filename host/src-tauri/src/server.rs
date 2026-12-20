@@ -18,8 +18,8 @@ pub struct App {
     pub account: Result<Arc<crate::host_account::Account>, String>,
     pub outgoing: files::Outgoing,
     pub net: Arc<Mutex<net::NetStatus>>,
-    /// Display names of friends with a running session, by account id.
-    pub friends: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    /// Display names of friends with a running session and the device each came from, by account id.
+    pub friends: Arc<Mutex<std::collections::HashMap<String, (String, String)>>>,
 }
 
 impl App {
@@ -79,7 +79,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     crate::notify::set_hook(Box::new(move |title, body| {
         let _ = tx.send(json!({"ev": "toast", "title": title, "body": body}));
     }));
-    let friends: Arc<Mutex<std::collections::HashMap<String, String>>> = Arc::default();
+    let friends: Arc<Mutex<std::collections::HashMap<String, (String, String)>>> = Arc::default();
     let (mut events, tx, names, devices) = (agent.events(), ui.clone(), friends.clone(), store.clone());
     tokio::spawn(async move {
         while let Ok(e) = events.recv().await {
@@ -89,10 +89,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                     let (title, body) = secpar_host_core::account::paired_notice(&name);
                     crate::notify::show(&title, &body);
                 }
-                Event::GuestConnected { guest, handle } => {
+                Event::GuestConnected { guest, handle, device } => {
                     let who = if handle.is_empty() { "A friend".to_string() } else { format!("@{handle}") };
                     // The app's tray shows the Connected and Disconnected popups from get_state.
-                    names.lock().unwrap().insert(guest.clone(), who);
+                    names.lock().unwrap().insert(guest.clone(), (who, device.clone()));
                 }
                 Event::GuestDisconnected { guest } => {
                     names.lock().unwrap().remove(guest);

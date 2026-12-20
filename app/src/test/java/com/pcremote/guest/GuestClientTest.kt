@@ -140,6 +140,7 @@ class GuestConnectorTest {
 
     @Test fun `the guest frame hides the grant in logs and encodes as the contract says`() {
         assertEquals("""{"t":"guest","grant":"x.y.z"}""", Wire.encode(Msg.Guest("x.y.z")))
+        assertEquals("""{"t":"guest","grant":"x.y.z","device":"Pixel 8"}""", Wire.encode(Msg.Guest("x.y.z", "Pixel 8")))
         assertFalse(Msg.Guest("x.y.z").toString().contains("x.y.z"))
         val w = Wire.decode("""{"t":"welcome","pc":{"id":"p","name":"n"},"caps":["pad"]}""") as Msg.Welcome
         assertEquals(listOf("pad"), w.caps)

@@ -57,6 +57,9 @@ pub(crate) struct DeviceView {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) connected: bool,
+    /// A friend's device name (what they connect from); empty for the owner's devices.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) device: String,
 }
 
 #[derive(Serialize)]
@@ -84,14 +87,17 @@ pub(crate) fn state(app: &App) -> StateView {
         .unwrap()
         .devices()
         .into_iter()
-        .map(|d| DeviceView { connected: connected.contains(&d.id), id: d.id, name: d.name })
+        .map(|d| DeviceView { connected: connected.contains(&d.id), id: d.id, name: d.name, device: String::new() })
         .collect();
     let names = app.friends.lock().unwrap();
     let friends = app
         .agent
         .guests()
         .into_iter()
-        .map(|id| DeviceView { name: names.get(&id).cloned().unwrap_or_else(|| "A friend".into()), connected: true, id })
+        .map(|id| {
+            let (name, device) = names.get(&id).cloned().unwrap_or_else(|| ("A friend".into(), String::new()));
+            DeviceView { name, device, connected: true, id }
+        })
         .collect();
     let nearby = app.agent.nearby_waiting().into_iter().map(|(id, name)| NearbyView { id, name }).collect();
     StateView { name: crate::win::sys::pc_name(), devices, friends, locked: crate::win::desk::is_locked(), nearby }

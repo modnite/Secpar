@@ -382,14 +382,15 @@ class AgentConnection(
     /**
      * Joins a friend's computer with a one-time [grant]: the first frame is `guest`, the host answers
      * `welcome` or `error`. Watch [state] for the result and read [lastError] when it fails.
+     * [device] is this phone's name, shown beside the friend's name on the host.
      */
-    suspend fun guest(grant: String) {
+    suspend fun guest(grant: String, device: String = android.os.Build.MODEL ?: "") {
         closed = false
         guestMode = true
         lastError = null
         _state.value = AgentState.Connecting
         val s = connectAny() ?: return
-        when (val r = exchange(s, Msg.Guest(grant))) {
+        when (val r = exchange(s, Msg.Guest(grant, device))) {
             is Msg.Welcome -> { _locked.value = r.locked; online(r.pc, r.caps.toSet()) }
             is Msg.Error -> fail(r.code, s, r.msg)
             else -> fail(null, s)

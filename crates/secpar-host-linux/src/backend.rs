@@ -150,8 +150,8 @@ struct Backend {
     guests: Option<Arc<GuestAdmission>>,
     /// One count of virtual controllers for the whole PC, owner and friends together.
     pad_budget: Arc<pad::Budget>,
-    /// Names of friends with a running session, by account id.
-    friends: Mutex<std::collections::HashMap<String, String>>,
+    /// Names of friends with a running session and the device each came from, by account id.
+    friends: Mutex<std::collections::HashMap<String, (String, String)>>,
     /// Files this PC offered to phones, by transfer id, until accepted or rejected.
     outgoing: Outgoing,
     /// Controllers kept for a few seconds after a phone drops, so a game does not lose them.
@@ -217,9 +217,9 @@ impl Backend {
             while let Ok(event) = events.recv().await {
                 let Some(host) = names.upgrade() else { break };
                 match event {
-                    Event::GuestConnected { guest, handle } => {
+                    Event::GuestConnected { guest, handle, device } => {
                         let who = if handle.is_empty() { "A friend".to_string() } else { format!("@{handle}") };
-                        host.friends.lock().unwrap().insert(guest, who);
+                        host.friends.lock().unwrap().insert(guest, (who, device));
                     }
                     Event::GuestDisconnected { guest } => {
                         host.friends.lock().unwrap().remove(&guest);
@@ -260,7 +260,7 @@ impl Backend {
                     // The owner's own devices go out under the owner's username, friends under theirs.
                     let mine = account_state.owner_handle.clone();
                     let mut viewers: Vec<String> = store.devices().into_iter().filter(|d| connected.contains(&d.id)).map(|d| mine.clone().unwrap_or(d.name))
-                        .chain(guests.iter().map(|id| names.get(id).cloned().unwrap_or_else(|| "A friend".into()))).collect();
+                        .chain(guests.iter().map(|id| names.get(id).map(|f| f.0.clone()).unwrap_or_else(|| "A friend".into()))).collect();
                     viewers.dedup();
                     secpar_host_core::account::Presence::new(true, store.id(), Some(&relay))
                         .with_viewers(viewers)
@@ -338,7 +338,10 @@ impl Backend {
                 let names = self.friends.lock().unwrap();
                 let friends: Vec<Value> = guests
                     .iter()
-                    .map(|id| json!({"id":id,"name":names.get(id).cloned().unwrap_or_else(|| "A friend".into()),"connected":true}))
+                    .map(|id| {
+                        let (name, device) = names.get(id).cloned().unwrap_or_else(|| ("A friend".into(), String::new()));
+                        json!({"id":id,"name":name,"device":device,"connected":true})
+                    })
                     .collect();
                 let store = self.store.lock().unwrap();
                 Ok(

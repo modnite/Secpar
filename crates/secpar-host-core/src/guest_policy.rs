@@ -127,6 +127,8 @@ struct GateState {
     /// The owner's live choices have been applied once (the first recheck after admission).
     checked: AtomicBool,
     handle: std::sync::Mutex<String>,
+    /// The name of the device the friend connects from, as it said in `guest`.
+    device: std::sync::Mutex<String>,
     closed: tokio::sync::Notify,
     reason: std::sync::Mutex<&'static str>,
 }
@@ -138,7 +140,7 @@ impl PartialEq for Gate {
 impl Eq for Gate {}
 impl Gate {
     fn new(permissions: BTreeSet<String>) -> Self {
-        Self(Arc::new(GateState { permissions, open: AtomicBool::new(true), keyboard_off: AtomicBool::new(false), mouse_off: AtomicBool::new(false), keyboard_on: AtomicBool::new(false), mouse_on: AtomicBool::new(false), mic_off: AtomicBool::new(false), cam_off: AtomicBool::new(false), streaming: AtomicBool::new(false), announced: AtomicBool::new(false), checked: AtomicBool::new(false), handle: std::sync::Mutex::new(String::new()), closed: tokio::sync::Notify::new(), reason: std::sync::Mutex::new("ended") }))
+        Self(Arc::new(GateState { permissions, open: AtomicBool::new(true), keyboard_off: AtomicBool::new(false), mouse_off: AtomicBool::new(false), keyboard_on: AtomicBool::new(false), mouse_on: AtomicBool::new(false), mic_off: AtomicBool::new(false), cam_off: AtomicBool::new(false), streaming: AtomicBool::new(false), announced: AtomicBool::new(false), checked: AtomicBool::new(false), handle: std::sync::Mutex::new(String::new()), device: std::sync::Mutex::new(String::new()), closed: tokio::sync::Notify::new(), reason: std::sync::Mutex::new("ended") }))
     }
     pub fn has(&self, permission: &str) -> bool {
         self.0.open.load(Ordering::SeqCst)
@@ -172,6 +174,13 @@ impl Gate {
     }
     pub fn handle(&self) -> String {
         self.0.handle.lock().unwrap().clone()
+    }
+    /// Keeps the device name a friend's app sent (trimmed, no control characters, 64 at most).
+    pub fn set_device(&self, name: &str) {
+        *self.0.device.lock().unwrap() = name.chars().filter(|c| !c.is_control()).take(64).collect::<String>().trim().to_string();
+    }
+    pub fn device(&self) -> String {
+        self.0.device.lock().unwrap().clone()
     }
     /// The friend started a stream, so this is more than a preview.
     pub fn mark_streaming(&self) {
