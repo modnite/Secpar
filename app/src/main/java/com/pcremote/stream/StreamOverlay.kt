@@ -126,7 +126,7 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, initialPage: 
         }
         // The list hangs under the control that opened it, kept inside the screen.
         val top = StreamMenuModel.panelTop(strip).dp
-        val width = if (page == MenuPage.STATS) 300.dp else if (page == MenuPage.RESOLUTION) 320.dp else if (page == MenuPage.MIC_SOURCE || page == MenuPage.CAM_SOURCE || page == MenuPage.MORE || page == MenuPage.AUDIO) 260.dp else 240.dp
+        val width = if (page == MenuPage.STATS) 300.dp else if (page == MenuPage.RESOLUTION) 320.dp else if (page == MenuPage.MIC_SOURCE || page == MenuPage.CAM_SOURCE) 280.dp else if (page == MenuPage.MORE || page == MenuPage.AUDIO) 260.dp else 240.dp
         val start = (MenuTokens.BUTTON_MARGIN.dp + pageX).coerceAtMost(maxWidth - width - 12.dp).coerceAtLeast(12.dp)
         val shown = page
         val listMax = (maxHeight - top - 12.dp).coerceAtLeast(120.dp)
@@ -399,8 +399,9 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
                     val chosen = remember(page) { if (camera) a.camSource() else a.micSource() }
                     Text(StreamMenuModel.backTitle(page), color = MenuColors.muted, fontSize = 12.sp,
                         modifier = Modifier.fillMaxWidth().padding(start = MenuTokens.ICON_X.dp, end = MenuTokens.ICON_X.dp, top = 6.dp, bottom = 4.dp))
+                    // Names only: the same icon on every row was noise, and long USB names need the room.
                     sources.forEach { source ->
-                        StreamMenuRow(if (camera) R.drawable.lucide_video else R.drawable.lucide_mic, source.label, checked = source.id == chosen) {
+                        com.pcremote.ui.components.DropdownOption(source.label, source.id == chosen, MenuTokens.ROW_HEIGHT.dp) {
                             if (camera) a.pickCam(source.id) else a.pickMic(source.id)
                             close()
                         }

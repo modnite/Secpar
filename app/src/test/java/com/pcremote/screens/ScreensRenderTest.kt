@@ -5,6 +5,9 @@ import android.graphics.Bitmap
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.unit.dp
@@ -153,8 +156,53 @@ class ScreensRenderTest {
             override fun disconnect() {}
             override fun keys(events: List<com.pcremote.stream.KeyEvt>) {}
             override fun selectDisplay(id: String) {}
+            override fun micSources() = MICS
+            override fun camSources() = CAMS
         }
         Box(Modifier.fillMaxSize().background(Color(0xFF26344F))) { StreamOverlay(state, acts, initialPage = open, initialX = androidx.compose.ui.unit.Dp(x.toFloat())) }
+    }
+
+    private val MICS = listOf("" to "Automatic (earpiece)", "speaker" to "Speakerphone", "b" to "Bottom microphone", "t" to "Top microphone",
+        "back" to "Back microphone", "h" to "Headset microphone", "u" to "USB: Blue Yeti Stereo Microphone", "bt" to "Bluetooth: WH-1000XM5")
+        .map { com.pcremote.stream2.Source(it.first, it.second) }
+    private val CAMS = listOf("" to "Automatic (front)", "0" to "Front camera", "1" to "Back camera", "2" to "Back camera 2", "3" to "External camera")
+        .map { com.pcremote.stream2.Source(it.first, it.second) }
+
+    /** Gives Settings the same microphones and cameras as [MICS] and [CAMS], through Android's own lists. */
+    private fun fakeDevices() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val am = ctx.getSystemService(android.media.AudioManager::class.java)
+        // Robolectric's builder has no address or product name, so these list by kind alone.
+        fun dev(type: Int) = org.robolectric.shadows.AudioDeviceInfoBuilder.newBuilder().setType(type).build()
+        org.robolectric.Shadows.shadowOf(am).setInputDevices(listOf(
+            dev(android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC), dev(android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET),
+            dev(android.media.AudioDeviceInfo.TYPE_USB_DEVICE), dev(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO)))
+        val cm = ctx.getSystemService(android.hardware.camera2.CameraManager::class.java)
+        val facings = listOf(android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT, android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK,
+            android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK, android.hardware.camera2.CameraCharacteristics.LENS_FACING_EXTERNAL)
+        facings.forEachIndexed { i, facing ->
+            val cc = org.robolectric.shadows.ShadowCameraCharacteristics.newCameraCharacteristics()
+            val shadow = org.robolectric.shadow.api.Shadow.extract<org.robolectric.shadows.ShadowCameraCharacteristics>(cc)
+            shadow.set(android.hardware.camera2.CameraCharacteristics.LENS_FACING, facing)
+            shadow.set(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP,
+                org.robolectric.shadows.StreamConfigurationMapBuilder.newBuilder()
+                    .addOutputSize(android.graphics.ImageFormat.YUV_420_888, android.util.Size(1280, 720)).build())
+            if ("$i" !in cm.cameraIdList) org.robolectric.Shadows.shadowOf(cm).addCamera("$i", cc)
+        }
+    }
+
+    private fun devicesOpen(which: String): @Composable () -> Unit = {
+        com.pcremote.settings.SettingsNav.section = 0; com.pcremote.ui.components.ReviewHint.open = "dropdown:$which"
+        home(HomeTab.SETTINGS, cards, AccountUi(ready = true))()
+    }
+
+    @Composable private fun devicesAlone(top: Boolean) {
+        com.pcremote.ui.components.ReviewHint.open = "dropdown:Microphone"
+        Column(Modifier.fillMaxSize().background(com.pcremote.ui.theme.LocalMidnight.current.bg).padding(20.dp)) {
+            if (!top) Spacer(Modifier.weight(1f))
+            com.pcremote.ui.components.FlatDropdown("Microphone", MICS[0].label, MICS.map { it.label }, {}, Modifier.fillMaxWidth())
+            com.pcremote.ui.components.FlatDropdown("Camera", CAMS[0].label, CAMS.map { it.label }, {}, Modifier.fillMaxWidth())
+        }
     }
 
     private val cases: Map<String, @Composable () -> Unit> by lazy { linkedMapOf(
@@ -201,6 +249,15 @@ class ScreensRenderTest {
         "stream-quality" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.RESOLUTION, x = 90),
         "stream-more" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.MORE, x = 400),
         "stream-sound" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.AUDIO, x = 200),
+        "dropdown-mic-settings" to devicesOpen("Microphone"),
+        "dropdown-cam-settings" to devicesOpen("Camera"),
+        "dropdown-mic-stream" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.MIC_SOURCE, x = 200),
+        "dropdown-cam-stream" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.CAM_SOURCE, x = 200),
+        // The pickers alone, so every size shows them whatever the page scroll: near the top (list below)
+        // and near the bottom (list above).
+        "dropdown-mic-top" to { devicesAlone(top = true) },
+        "dropdown-mic-bottom" to { devicesAlone(top = false) },
+        "dropdown-access-friends" to { com.pcremote.ui.components.ReviewHint.open = "dropdown:"; com.pcremote.ui.components.ReviewHint.friend = "jamie"; home(HomeTab.FRIENDS, cards, friendsFull)() },
     ) }
 
     private fun render(device: String, qualifiers: String) {
@@ -210,7 +267,8 @@ class ScreensRenderTest {
         val only = System.getenv("SECPAR_SCREENS_ONLY")?.split(',')
         for ((name, content) in cases) {
             if (only != null && only.none { name.startsWith(it) }) continue
-            com.pcremote.ui.components.ReviewHint.open = ""
+            com.pcremote.ui.components.ReviewHint.open = ""; com.pcremote.ui.components.ReviewHint.friend = ""
+            if (name.startsWith("dropdown")) fakeDevices()
             ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
                 scenario.onActivity { it.setContent { MidnightTheme(dark = true) { content() } } }
                 ShadowLooper.idleMainLooper()
