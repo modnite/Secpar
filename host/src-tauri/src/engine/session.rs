@@ -640,8 +640,10 @@ impl Video {
         // has been fast enough again. Capture waits for encoding, so a slow encoder caps the frame
         // rate (a friend's busy Intel GPU: 23 ms a frame, 40 fps); a smaller picture keeps 60.
         let (mut speed_notch, mut fast_since) = (0u8, None::<Instant>);
-        // Since when the bitrate has been too low for full colour (see below).
+        // Since when the bitrate has been too low for full colour (see below), whether that turned
+        // full colour off, and since when the bitrate has had room for it again.
         let mut thin_since: Option<Instant> = None;
+        let (mut thin_off, mut wide_since) = (false, None::<Instant>);
         let mut interval = stream_interval(self.fps, self.cap.refresh_rate());
         let mut budget = Budget::new(interval);
         let mut work_budget = budget.current;
@@ -835,23 +837,58 @@ impl Video {
                 } else if thin_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5) {
                     crate::log::line(&format!("stream: {} kbps is too little for full colour; switching to 4:2:0", thinnest));
                     self.packed = false;
+                    (thin_off, thin_since, wide_since) = (true, None, None);
+                    reopen = true;
+                }
+            } else if thin_off {
+                // A dip (a Wi-Fi hiccup) shouldn't cost full colour for the rest of the stream: once
+                // the bitrate has 10% to spare for 20 s, and every viewer still asks for it, it comes back.
+                let size = notch_size(self.base.0, self.base.1, notch);
+                let room = thinnest as u64 * 100 >= secpar_host_core::bitrate::full_colour_kbps(size, self.fps) as u64 * 110;
+                let wanted = lanes.iter().all(|l| l.members.iter().all(|m| m.p.chroma444));
+                if !room || !wanted || !can_pack(size) {
+                    wide_since = None;
+                } else if wide_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(20) {
+                    crate::log::line(&format!("stream: {} kbps has room for full colour again; switching back", thinnest));
+                    self.packed = true;
+                    (thin_off, wide_since) = (false, None);
                     reopen = true;
                 }
             }
             if reopen || notch != notch_applied {
                 let size = notch_size(self.base.0, self.base.1, notch);
-                self.frame = if self.packed { (size.0, size.1 * 2) } else { size };
-                for (l, t) in lanes.iter_mut().zip(&targets) {
-                    match self.encoder(t.kbps, &settings) {
-                        Ok(e) => {
-                            l.enc = e;
-                            l.reset();
+                // Full colour first when it's on; an encoder that won't take the taller frame now
+                // gets 4:2:0 rather than ending the stream.
+                let mut opened = Vec::with_capacity(targets.len());
+                loop {
+                    self.frame = if self.packed { (size.0, size.1 * 2) } else { size };
+                    opened.clear();
+                    let mut failed = None;
+                    for t in &targets {
+                        match self.encoder(t.kbps, &settings) {
+                            Ok(e) => opened.push(e),
+                            Err(e) => {
+                                failed = Some(e);
+                                break;
+                            }
                         }
-                        Err(e) => {
+                    }
+                    match failed {
+                        None => break,
+                        Some(e) if self.packed => {
+                            crate::log::line(&format!("stream: no full colour encoder at the new size ({}); using 4:2:0", e.message()));
+                            self.packed = false;
+                            thin_off = false;
+                        }
+                        Some(e) => {
                             crate::log::line(&format!("stream: no encoder at the new size: {}", e.message()));
                             break 'stream;
                         }
                     }
+                }
+                for (l, e) in lanes.iter_mut().zip(opened) {
+                    l.enc = e;
+                    l.reset();
                 }
                 self.retains = lanes[0].enc.retains_conversion_input();
                 notch_applied = notch;
@@ -1685,7 +1722,8 @@ impl StreamSession {
         let ready = ReadyInfo { codec: info.codec, fps: info.fps, port, session, key: STANDARD.encode(key), cands };
         let (w, h) = info.picture;
         let shared = if join.is_some() { " (shared encoder)" } else { "" };
-        crate::log::line(&format!("stream: ready {:?} {w}x{h} on {port}{shared}, host cands {:?}, phone cands {:?}", info.codec, ready.cands, p.cands));
+        let colour = match (info.packed, p.chroma444) { (true, _) => " full colour", (false, true) => " 4:2:0 (full colour asked)", _ => "" };
+        crate::log::line(&format!("stream: ready {:?} {w}x{h}{colour} on {port}{shared}, host cands {:?}, phone cands {:?}", info.codec, ready.cands, p.cands));
         // Its own thread paces this viewer's packets out, so a slow one never holds up the others.
         let (out, out_rx) = std::sync::mpsc::sync_channel::<Outgoing>(3);
         let member = Member { sh: sh.clone(), p: p.clone(), notify: notify.clone(), ready: ready.clone(), out, announced: Some((info.codec, info.picture, info.packed)), started: false, key_asked: false, cursor: None };
@@ -1704,6 +1742,10 @@ impl StreamSession {
         // No resolution notches: the controller adapts bitrate and FEC only, so the picture never
         // drops to a smaller size on its own (owner, 2026-12-04).
         let mut br = Bitrate::new(p.max_kbps, 0);
+        if info.packed {
+            br.start_at(secpar_host_core::bitrate::full_colour_kbps(info.picture, info.fps));
+            *sh.target.lock().unwrap() = br.target();
+        }
         let ssh = sh.clone();
         // The sender and the control thread (NACKs, reports, key requests) get the video thread's
         // scheduling too: on a busy host (a build on all cores) they were starved, packets went out

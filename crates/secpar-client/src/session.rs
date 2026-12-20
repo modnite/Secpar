@@ -776,6 +776,9 @@ pub async fn run_with(
                     "stream.ready"=>{
                         if v["codec"]!="h264"{return Err("Host did not negotiate H.264".into());}
                         events.emit(Event::FullColour(v["chroma"]=="444"))?;
+                        // Which colour the host actually sends: it can turn full colour down (too little
+                        // bitrate, an encoder too slow for the taller frame) and back up.
+                        crate::connlog::note("video","colour",match (v["chroma"]=="444",now_chroma) {(true,_)=>"full colour (4:4:4)",(false,true)=>"4:2:0, full colour asked",_=>"4:2:0"},0);
                         events.emit(Event::StreamInfo {
                             width:v["w"].as_u64().unwrap_or(options.width as u64).clamp(1,8192) as u32,
                             height:v["h"].as_u64().unwrap_or(options.height as u64).clamp(1,8192) as u32,
