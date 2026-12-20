@@ -201,9 +201,10 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         Row(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f).padding(end = 8.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    com.pcremote.ui.components.SecparWordmark(Modifier.width(100.dp).height(24.dp))
+                                    // On a small phone with Install showing, the logo gives way so the version stays on one line.
+                                    com.pcremote.ui.components.SecparWordmark(Modifier.weight(1f, fill = false).widthIn(max = 100.dp).height(24.dp))
                                     Text(com.pcremote.BuildConfig.VERSION_NAME.replace('-', ' '), color = c.text,
-                                        style = com.pcremote.ui.theme.displayStyle(16))
+                                        style = com.pcremote.ui.theme.displayStyle(16), maxLines = 1, softWrap = false)
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     if (update.busy) CircularProgressIndicator(Modifier.size(11.dp), color = c.textDim, strokeWidth = 1.5.dp)

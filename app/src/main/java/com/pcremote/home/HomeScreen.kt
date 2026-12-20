@@ -127,6 +127,8 @@ fun HomeScreen(
     // as on DeX, so the chosen computer's Connect stays on screen.
     val conf = androidx.compose.ui.platform.LocalConfiguration.current
     val headerTabs = wide || (conf.screenWidthDp > conf.screenHeightDp && conf.screenHeightDp < 480)
+    // An upright phone has the header to spare, so the logo comes back there; on its side, DeX and the desktop it stays in About.
+    val headerLogo = !wide && !headerTabs && conf.screenHeightDp > conf.screenWidthDp
     Column(Modifier.fillMaxSize().background(c.bg).safeDrawingPadding()
         .onPreviewKeyEvent { e ->
             // Ctrl+1, 2 and 3 switch tabs from a keyboard, as on the desktop.
@@ -140,7 +142,7 @@ fun HomeScreen(
             tab = to; true
         }) {
         Header(update, a.updates, account, { com.pcremote.settings.SettingsNav.section = 1; tab = HomeTab.SETTINGS },
-            tabs = if (headerTabs) ({ HeaderTabs(tab, tabs, counts) { tab = it } }) else null)
+            tabs = if (headerTabs) ({ HeaderTabs(tab, tabs, counts) { tab = it } }) else null, logo = headerLogo)
         BrandLine()
         if (tab != HomeTab.SETTINGS) account.error?.let { ErrorBar(it, { acts.dismissError(); acts.refresh() }, acts.dismissError) }
         notice?.let { NoticeBar(it, dismissNotice) }
@@ -226,10 +228,11 @@ private fun BrandLine() {
 
 @Composable
 private fun Header(update: com.pcremote.update.UpdateState, onUpdates: () -> Unit, account: AccountUi, openAccount: () -> Unit,
-    tabs: (@Composable () -> Unit)? = null) {
+    tabs: (@Composable () -> Unit)? = null, logo: Boolean = false) {
     val c = LocalMidnight.current
     Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        // The logo and version live in Settings, General, About: the header keeps only tabs and actions.
+        // The version lives in Settings, General, About. Upright phones also carry the logo here.
+        if (logo) SecparWordmark(Modifier.width(104.dp).height(25.dp))
         if (tabs != null) tabs()
         Spacer(Modifier.weight(1f))
         UpdatesPill(update, onUpdates)
