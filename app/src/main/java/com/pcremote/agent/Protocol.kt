@@ -33,7 +33,7 @@ sealed interface Msg {
     @Serializable @SerialName("nearby.done") data class NearbyDone(val id: String) : Msg
     @Serializable @SerialName("nearby.answer") data class NearbyAnswer(val id: String, val allow: Boolean) : Msg
     /** First frame of a friend's socket: the one-time grant from the account service. */
-    @Serializable @SerialName("guest") data class Guest(val grant: String, val device: String = "") : Msg {
+    @Serializable @SerialName("guest") data class Guest(val grant: String, val device: String? = null) : Msg {
         override fun toString() = "Guest(redacted)"
     }
     @Serializable @SerialName("welcome") data class Welcome(val v: Int = 1, val pc: PcInfo, val caps: List<String>, val locked: Boolean = false) : Msg

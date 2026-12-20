@@ -390,7 +390,7 @@ class AgentConnection(
         lastError = null
         _state.value = AgentState.Connecting
         val s = connectAny() ?: return
-        when (val r = exchange(s, Msg.Guest(grant, device))) {
+        when (val r = exchange(s, Msg.Guest(grant, device.takeIf { it.isNotBlank() }))) {
             is Msg.Welcome -> { _locked.value = r.locked; online(r.pc, r.caps.toSet()) }
             is Msg.Error -> fail(r.code, s, r.msg)
             else -> fail(null, s)
