@@ -70,7 +70,7 @@ async fn session(api: &Api, computer: &FriendComputer, events: &mpsc::Sender<Eve
         return true;
     }
     let Ok(grant) = api.claim(&id, computer, kept).await else { return false };
-    let Ok(mut conn) = Connected::guest(&grant.relay, &grant.pc, &grant.grant, &grant.name).await else { return false };
+    let Ok(mut conn) = Connected::guest(&grant.relay, &grant.pc, &grant.grant, &grant.name, &crate::device_name()).await else { return false };
     if !conn.caps.iter().any(|cap| cap == "thumb") {
         return true;
     }

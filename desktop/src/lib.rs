@@ -913,7 +913,7 @@ impl App {
                 let connection = if let Some(g) = guest {
                     // Which friend computer this was, by its id, so the log shows where a stream went.
                     let started = std::time::Instant::now();
-                    let joined = Connected::guest(&g.relay, &g.pc, &g.grant, &g.name).await;
+                    let joined = Connected::guest(&g.relay, &g.pc, &g.grant, &g.name, &crate::device_name()).await;
                     secpar_client::connlog::note(&secpar_client::connlog::short_label(&g.pc), "guest",
                         if joined.is_ok() { "joined" } else { "refused" }, started.elapsed().as_millis() as u64);
                     joined

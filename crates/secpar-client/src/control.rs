@@ -847,19 +847,20 @@ impl Connected {
     /// Connect to a friend's computer with a grant from the account service. The relay is a
     /// public service, so its certificate is checked normally and nothing is pinned. A friend has
     /// no relay ticket, so the returned computer has no TURN route of its own.
-    pub async fn guest(relay: &str, pc: &str, grant: &str, fallback_name: &str) -> Result<Self, String> {
+    /// `device` names this device to the host, which shows it beside the friend's name.
+    pub async fn guest(relay: &str, pc: &str, grant: &str, fallback_name: &str, device: &str) -> Result<Self, String> {
         let url = guest_url(relay, pc)?;
         let t = Timing::default();
         let ws = open_with(&url, None, t.relay_open, t.relay_open, None)
             .await
             .map_err(|_| "Could not reach the computer through the relay".to_string())?;
-        Self::guest_over(ws, pc, grant, fallback_name).await
+        Self::guest_over(ws, pc, grant, fallback_name, device).await
     }
-    async fn guest_over(mut ws: Socket, pc: &str, grant: &str, fallback_name: &str) -> Result<Self, String> {
+    async fn guest_over(mut ws: Socket, pc: &str, grant: &str, fallback_name: &str, device: &str) -> Result<Self, String> {
         if grant.is_empty() || grant.len() > 4096 {
             return Err("The connection grant is invalid".into());
         }
-        send(&mut ws, json!({"t":"guest","grant":grant})).await?;
+        send(&mut ws, json!({"t":"guest","grant":grant,"device":device})).await?;
         let welcome = tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 match ws.next().await {
@@ -1126,8 +1127,8 @@ mod tests {
     async fn guest_sends_the_grant_first_and_reads_the_welcome() {
         let (url, server) = guest_server(vec![json!({"t":"welcome","v":1,"pc":{"id":"pc1","name":"Friend PC"},"caps":["stream","input","pad"]})]).await;
         let ws = open(&url, None).await.unwrap();
-        let c = Connected::guest_over(ws, "pc1", "the-grant", "Fallback").await.unwrap();
-        assert_eq!(server.await.unwrap(), json!({"t":"guest","grant":"the-grant"}));
+        let c = Connected::guest_over(ws, "pc1", "the-grant", "Fallback", "Laptop").await.unwrap();
+        assert_eq!(server.await.unwrap(), json!({"t":"guest","grant":"the-grant","device":"Laptop"}));
         assert_eq!(c.computer.name, "Friend PC");
         assert_eq!(c.computer.id, "pc1");
         assert!(c.computer.relay.is_none() && c.direct_host.is_none() && c.computer.token.is_empty());
@@ -1137,18 +1138,18 @@ mod tests {
     async fn guest_surfaces_a_host_refusal_and_skips_unrelated_frames() {
         let (url, server) = guest_server(vec![json!({"t":"pong"}), json!({"t":"error","code":"locked","msg":"Locked"})]).await;
         let ws = open(&url, None).await.unwrap();
-        let e = Connected::guest_over(ws, "pc1", "g", "Fallback").await.err().unwrap();
+        let e = Connected::guest_over(ws, "pc1", "g", "Fallback", "Laptop").await.err().unwrap();
         assert_eq!(e, "This computer is locked.");
         server.await.unwrap();
         let (url, server) = guest_server(vec![]).await;
         let ws = open(&url, None).await.unwrap();
-        let e = Connected::guest_over(ws, "pc1", &"x".repeat(4097), "Fallback").await.err().unwrap();
+        let e = Connected::guest_over(ws, "pc1", &"x".repeat(4097), "Fallback", "Laptop").await.err().unwrap();
         assert_eq!(e, "The connection grant is invalid");
         server.abort();
     }
     #[tokio::test]
     async fn guest_to_a_bad_relay_never_opens_a_socket() {
-        let e = Connected::guest("http://relay.example.com", "pc1", "g", "F").await.err().unwrap();
+        let e = Connected::guest("http://relay.example.com", "pc1", "g", "F", "Laptop").await.err().unwrap();
         assert_eq!(e, "The computer gave an invalid relay address");
     }
 }

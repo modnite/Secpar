@@ -129,11 +129,29 @@ fn login_entry(on: bool) -> std::io::Result<()> {
 fn host_port() -> u16 {
     std::env::var("SECPAR_HOST_PORT").ok().and_then(|p| p.parse().ok()).filter(|p| *p != 0).unwrap_or(48999)
 }
+/// The host's own runtime. The desktop app calls in from single-threaded UI runtimes; run there,
+/// one blocking step anywhere (a screen-sharing pipeline stopping, a router that is slow to answer)
+/// held up rendezvous, check-ins and every friend's session with it, and the computer went offline
+/// for friends until Secpar restarted.
+static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_name("secpar-host")
+        .enable_all()
+        .build()
+        .expect("host runtime")
+});
 pub async fn call(command: &str, args: Value) -> Result<Value, String> {
-    let backend = HOST
-        .get_or_try_init(|| async { Backend::start(config_directory()?).await })
-        .await?;
-    backend.command(command, args).await
+    let command = command.to_string();
+    RUNTIME
+        .spawn(async move {
+            let backend = HOST
+                .get_or_try_init(|| async { Backend::start(config_directory()?).await })
+                .await?;
+            backend.command(&command, args).await
+        })
+        .await
+        .map_err(|_| "The hosting service stopped".to_string())?
 }
 struct Backend {
     store: Arc<Mutex<Store>>,
@@ -150,8 +168,8 @@ struct Backend {
     guests: Option<Arc<GuestAdmission>>,
     /// One count of virtual controllers for the whole PC, owner and friends together.
     pad_budget: Arc<pad::Budget>,
-    /// Names of friends with a running session, by account id.
-    friends: Mutex<std::collections::HashMap<String, String>>,
+    /// Names of friends with a running session and the device each came from, by account id.
+    friends: Mutex<std::collections::HashMap<String, (String, String)>>,
     /// Files this PC offered to phones, by transfer id, until accepted or rejected.
     outgoing: Outgoing,
     /// Controllers kept for a few seconds after a phone drops, so a game does not lose them.
@@ -217,9 +235,9 @@ impl Backend {
             while let Ok(event) = events.recv().await {
                 let Some(host) = names.upgrade() else { break };
                 match event {
-                    Event::GuestConnected { guest, handle } => {
+                    Event::GuestConnected { guest, handle, device } => {
                         let who = if handle.is_empty() { "A friend".to_string() } else { format!("@{handle}") };
-                        host.friends.lock().unwrap().insert(guest, who);
+                        host.friends.lock().unwrap().insert(guest, (who, device));
                     }
                     Event::GuestDisconnected { guest } => {
                         host.friends.lock().unwrap().remove(&guest);
@@ -260,7 +278,7 @@ impl Backend {
                     // The owner's own devices go out under the owner's username, friends under theirs.
                     let mine = account_state.owner_handle.clone();
                     let mut viewers: Vec<String> = store.devices().into_iter().filter(|d| connected.contains(&d.id)).map(|d| mine.clone().unwrap_or(d.name))
-                        .chain(guests.iter().map(|id| names.get(id).cloned().unwrap_or_else(|| "A friend".into()))).collect();
+                        .chain(guests.iter().map(|id| names.get(id).map(|f| f.0.clone()).unwrap_or_else(|| "A friend".into()))).collect();
                     viewers.dedup();
                     secpar_host_core::account::Presence::new(true, store.id(), Some(&relay))
                         .with_viewers(viewers)
@@ -338,7 +356,10 @@ impl Backend {
                 let names = self.friends.lock().unwrap();
                 let friends: Vec<Value> = guests
                     .iter()
-                    .map(|id| json!({"id":id,"name":names.get(id).cloned().unwrap_or_else(|| "A friend".into()),"connected":true}))
+                    .map(|id| {
+                        let (name, device) = names.get(id).cloned().unwrap_or_else(|| ("A friend".into(), String::new()));
+                        json!({"id":id,"name":name,"device":device,"connected":true})
+                    })
                     .collect();
                 let store = self.store.lock().unwrap();
                 Ok(
@@ -560,6 +581,18 @@ struct State {
     stream: Option<Stream>,
     starting: bool,
     generation: u64,
+    /// Candidates the device sent while the stream was still starting (portal, encoder, STUN can
+    /// take longer than the 3 s after which a client asks for a relay); given to the stream once it runs.
+    early: Vec<std::net::SocketAddr>,
+}
+impl State {
+    /// Keeps a candidate that came before the stream was running, for [Stream::add_candidate] once it
+    /// is (at most 32, each once). Ignored when no stream is starting.
+    fn hold_early(&mut self, peer: std::net::SocketAddr) {
+        if self.starting && self.early.len() < 32 && !self.early.contains(&peer) {
+            self.early.push(peer);
+        }
+    }
 }
 /// A running stream whose control connection dropped, kept by device.
 struct Parked {
@@ -676,6 +709,7 @@ impl OwnerSession {
             let mut s = state.lock().unwrap();
             s.generation += 1;
             s.starting = true;
+            s.early.clear();
             s.generation
         };
         tokio::spawn(async move {
@@ -715,8 +749,12 @@ impl OwnerSession {
             match result {
                 Ok((stream, ready)) => {
                     RUNNING.started(&device, stream.ender());
-                    s.stream = Some(stream);
                     out.send(ready);
+                    for peer in std::mem::take(&mut s.early) {
+                        eprintln!("secpar: stream: candidate {peer} from while starting");
+                        stream.add_candidate(peer);
+                    }
+                    s.stream = Some(stream);
                 }
                 Err(e) => {
                     eprintln!("secpar: the stream could not start: {e}");
@@ -974,8 +1012,11 @@ impl Session for OwnerSession {
             }
             ClientMsg::StreamCand { c } => {
                 if let Ok(peer) = c.parse() {
-                    if let Some(stream) = self.state.lock().unwrap().stream.as_ref() {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(stream) = state.stream.as_ref() {
                         stream.add_candidate(peer)
+                    } else {
+                        state.hold_early(peer);
                     }
                 }
                 None
@@ -1151,6 +1192,22 @@ impl Drop for OwnerSession {
 
 #[cfg(test)]
 mod tests {
+    use super::State;
+    #[test]
+    fn candidates_from_while_starting_are_kept_for_the_stream() {
+        let a: std::net::SocketAddr = "203.0.113.7:3478".parse().unwrap();
+        let mut s = State::default();
+        s.hold_early(a);
+        assert!(s.early.is_empty(), "no stream starting: nothing to keep it for");
+        s.starting = true;
+        s.hold_early(a);
+        s.hold_early(a);
+        assert_eq!(s.early, [a], "kept once");
+        for port in 0..100 {
+            s.hold_early(std::net::SocketAddr::from(([10, 0, 0, 1], port)));
+        }
+        assert_eq!(s.early.len(), 32, "bounded");
+    }
     #[test]
     fn macs_lists_network_cards_only() {
         let dir = std::env::temp_dir().join(format!("secpar-macs-{}", std::process::id()));

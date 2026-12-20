@@ -117,6 +117,12 @@ impl Backend {
     fn is_hardware(&self)->bool {
         match self {Self::Software(_)=>false,#[cfg(any(target_os="linux",windows,target_os="macos"))] Self::Hardware(_)=>true}
     }
+    /// A hardware decoder that has not shown its first picture yet (Linux VA-API start-up).
+    fn warming(&self)->bool {
+        #[cfg(target_os="linux")]
+        if let Self::Hardware(hardware)=self {return hardware.warming();}
+        false
+    }
     fn take_progress(&self)->bool {
         #[cfg(target_os="linux")]
         if let Self::Hardware(hardware)=self {return hardware.take_progress();}
@@ -389,14 +395,17 @@ impl Worker {
                     }
                     Err(error) => {
                         started=false;
-                        if matches!(error,DecodeError::Invalid|DecodeError::Backpressure) {bad_run+=1;}
-                        let pressure_failed=if error==DecodeError::Backpressure {
+                        // A full queue while the GPU decoder starts up asks for a key frame but
+                        // never counts toward giving up on it.
+                        let warming=error==DecodeError::Backpressure && decoder.warming();
+                        if matches!(error,DecodeError::Invalid|DecodeError::Backpressure) && !warming {bad_run+=1;}
+                        let pressure_failed=if error==DecodeError::Backpressure && !warming {
                             let now=Instant::now();
                             while pressure_attempts.front().is_some_and(|at|now.duration_since(*at)>Duration::from_secs(5)) {pressure_attempts.pop_front();}
                             pressure_attempts.push_back(now);
                             pressure_attempts.len()>=3
                         } else {false};
-                        let reset_failed=error==DecodeError::Backpressure && bad_run<3 && !pressure_failed && decoder.reset_hardware().is_err();
+                        let reset_failed=error==DecodeError::Backpressure && !warming && bad_run<3 && !pressure_failed && decoder.reset_hardware().is_err();
                         // Backpressure can recover on a keyframe. Repeated recovery without
                         // decoded output, a failed reset, or a device fault falls back.
                         if decoder.is_hardware() && (error==DecodeError::Device || bad_run>=3 || pressure_failed || reset_failed || (cfg!(target_os="linux") && error!=DecodeError::Backpressure)) {

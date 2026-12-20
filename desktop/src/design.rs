@@ -69,8 +69,8 @@ pub fn configure(ctx: &egui::Context) {
     // A plain bar in its own gutter. The default floating one is thin and lies over the controls.
     // Only the handle shows, no track, and it keeps clear of the frame's edge.
     style.spacing.scroll = egui::style::ScrollStyle::solid();
-    style.spacing.scroll.bar_width = 6.;
-    style.spacing.scroll.bar_inner_margin = 8.;
+    style.spacing.scroll.bar_width = 10.;
+    style.spacing.scroll.bar_inner_margin = 14.;
     style.spacing.scroll.bar_outer_margin = 3.;
     // The handle takes the text colour, faint until the pointer comes near, so it stands out on
     // every surface without a track.

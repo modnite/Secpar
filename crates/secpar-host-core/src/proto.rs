@@ -21,7 +21,8 @@ pub enum ClientMsg {
     },
     /// A friend's first message: the signed grant from `POST /v1/requests/:id/claim`.
     #[serde(rename = "guest")]
-    Guest { grant: String },
+    /// `device`: the name of the device the friend connects from (4.3.2 apps; older send none).
+    Guest { grant: String, #[serde(default)] device: String },
     /// A device on the same network, with no account, asks to be trusted. The first one in the
     /// minutes after the host is set up is; after that the host or a trusted device says yes.
     #[serde(rename = "nearby")]

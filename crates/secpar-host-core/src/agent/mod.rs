@@ -178,7 +178,8 @@ pub enum Event {
     Paired { device: DeviceId },
     Connected { device: DeviceId },
     Disconnected { device: DeviceId },
-    GuestConnected { guest: String, handle: String },
+    /// `device` is the name of the friend's device, empty when its app is older than 4.3.2.
+    GuestConnected { guest: String, handle: String, device: String },
     GuestDisconnected { guest: String },
     /// A device on the same network asks to be let in: show Allow and Deny, answer with
     /// [`AgentHandle::answer_nearby`].

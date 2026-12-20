@@ -180,7 +180,7 @@ impl Link {
         ctx.guest.sessions.lock().unwrap().push((pass.guest.clone(), pass.gate.clone()));
         pass.gate.set_handle(&pass.handle);
         if !pass.gate.is_preview() && pass.gate.announce_once() {
-            let _ = ctx.events.send(Event::GuestConnected { guest: pass.guest.clone(), handle: pass.handle.clone() });
+            let _ = ctx.events.send(Event::GuestConnected { guest: pass.guest.clone(), handle: pass.handle.clone(), device: pass.gate.device() });
         }
         let gate = pass.gate.clone();
         let watcher = tokio::spawn(watch(ctx.clone(), admission, Pass {
@@ -355,7 +355,7 @@ impl Session for Filtered {
             *audio = *audio && self.gate.has("audio");
             self.gate.mark_streaming();
             if self.gate.announce_once() {
-                let _ = self.ctx.events.send(Event::GuestConnected { guest: self.guest_id.clone(), handle: self.gate.handle() });
+                let _ = self.ctx.events.send(Event::GuestConnected { guest: self.guest_id.clone(), handle: self.gate.handle(), device: self.gate.device() });
             }
         }
         self.inner.on_msg(m)
