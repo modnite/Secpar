@@ -311,7 +311,9 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                         };
                         let l = &mut lanes[i];
                         let fh = FrameHeader { refresh: false, len: frame.data.len() as u32, capture_us: frame.capture_us, keyframe: frame.key, codec: info.codec };
-                        let packets: Packets = Arc::new(packetize(l.frame, &fh, &frame.data, 15));
+                        // The encoder's viewers share its packets, so they carry the most parity any of them needs.
+                        let fec = l.viewers.iter().map(|v| v.shared.fec.load(Ordering::Relaxed)).max().unwrap_or(15);
+                        let packets: Packets = Arc::new(packetize(l.frame, &fh, &frame.data, fec as usize));
                         for v in l.viewers.iter_mut().filter(|v| v.gate.as_ref().is_none_or(|g| g.view())) {
                             v.deliver(&packets, frame.key);
                         }
