@@ -560,6 +560,18 @@ struct State {
     stream: Option<Stream>,
     starting: bool,
     generation: u64,
+    /// Candidates the device sent while the stream was still starting (portal, encoder, STUN can
+    /// take longer than the 3 s after which a client asks for a relay); given to the stream once it runs.
+    early: Vec<std::net::SocketAddr>,
+}
+impl State {
+    /// Keeps a candidate that came before the stream was running, for [Stream::add_candidate] once it
+    /// is (at most 32, each once). Ignored when no stream is starting.
+    fn hold_early(&mut self, peer: std::net::SocketAddr) {
+        if self.starting && self.early.len() < 32 && !self.early.contains(&peer) {
+            self.early.push(peer);
+        }
+    }
 }
 /// A running stream whose control connection dropped, kept by device.
 struct Parked {
@@ -676,6 +688,7 @@ impl OwnerSession {
             let mut s = state.lock().unwrap();
             s.generation += 1;
             s.starting = true;
+            s.early.clear();
             s.generation
         };
         tokio::spawn(async move {
@@ -715,8 +728,12 @@ impl OwnerSession {
             match result {
                 Ok((stream, ready)) => {
                     RUNNING.started(&device, stream.ender());
-                    s.stream = Some(stream);
                     out.send(ready);
+                    for peer in std::mem::take(&mut s.early) {
+                        eprintln!("secpar: stream: candidate {peer} from while starting");
+                        stream.add_candidate(peer);
+                    }
+                    s.stream = Some(stream);
                 }
                 Err(e) => {
                     eprintln!("secpar: the stream could not start: {e}");
@@ -974,8 +991,11 @@ impl Session for OwnerSession {
             }
             ClientMsg::StreamCand { c } => {
                 if let Ok(peer) = c.parse() {
-                    if let Some(stream) = self.state.lock().unwrap().stream.as_ref() {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(stream) = state.stream.as_ref() {
                         stream.add_candidate(peer)
+                    } else {
+                        state.hold_early(peer);
                     }
                 }
                 None
@@ -1151,6 +1171,22 @@ impl Drop for OwnerSession {
 
 #[cfg(test)]
 mod tests {
+    use super::State;
+    #[test]
+    fn candidates_from_while_starting_are_kept_for_the_stream() {
+        let a: std::net::SocketAddr = "203.0.113.7:3478".parse().unwrap();
+        let mut s = State::default();
+        s.hold_early(a);
+        assert!(s.early.is_empty(), "no stream starting: nothing to keep it for");
+        s.starting = true;
+        s.hold_early(a);
+        s.hold_early(a);
+        assert_eq!(s.early, [a], "kept once");
+        for port in 0..100 {
+            s.hold_early(std::net::SocketAddr::from(([10, 0, 0, 1], port)));
+        }
+        assert_eq!(s.early.len(), 32, "bounded");
+    }
     #[test]
     fn macs_lists_network_cards_only() {
         let dir = std::env::temp_dir().join(format!("secpar-macs-{}", std::process::id()));
