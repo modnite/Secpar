@@ -52,8 +52,13 @@ impl FrameHeader {
 }
 
 /// Packets (headers with seq 0, filled in by the sender) and shard plaintexts for one frame.
+///
+/// From 20% FEC up (a lossy or far path), each frame also gets at least `fec_pct / 5` parity
+/// shards: loss comes in bursts, and a 10-packet frame at 20% had 2 parity shards against bursts
+/// of 4-8 lost packets (2026-12-19, 72 ms path). The frame's own `p` is raised to give them, so
+/// the layout is the one every client already computes from `k` and `p`.
 pub fn packetize(frame_id: u32, fh: &FrameHeader, data: &[u8], fec_pct: usize) -> Vec<(Header, Vec<u8>)> {
-    let p = fec_pct.clamp(5, 50);
+    let p = frame_fec(16 + data.len(), fec_pct);
     let mut payload = Vec::with_capacity(16 + data.len());
     payload.extend_from_slice(&fh.encode());
     payload.extend_from_slice(data);
@@ -70,6 +75,16 @@ pub fn packetize(frame_id: u32, fh: &FrameHeader, data: &[u8], fec_pct: usize) -
         }
     }
     out
+}
+
+/// The FEC percentage one frame of `payload` bytes is sent with (see [packetize]).
+pub fn frame_fec(payload: usize, fec_pct: usize) -> usize {
+    let p = fec_pct.clamp(5, 50);
+    if p < 20 {
+        return p;
+    }
+    let k = payload.div_ceil(SHARD).clamp(1, fec::BLOCK);
+    p.max((p / 5 * 100).div_ceil(k)).min(50)
 }
 
 /// Rebuilds a frame from its shards in layout order (`k`, `p` from any of its headers).
@@ -143,6 +158,20 @@ fn exp_golomb(b: &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn lossy_paths_get_parity_for_a_burst_in_every_frame() {
+        for p in [20usize, 25, 35] {
+            for k in 1..=64usize {
+                let fp = frame_fec(k * SHARD, p);
+                let m: usize = fec::layout(k, fp).iter().map(|b| b.1).sum();
+                assert!(m >= (p / 5).min(k.div_ceil(2)), "p {p} k {k}: {m} parity at {fp}%");
+                assert!(fp >= p && fp <= 50);
+            }
+        }
+        assert_eq!(frame_fec(10 * SHARD, 15), 15, "below 20% nothing changes");
+        assert_eq!(frame_fec(10 * SHARD, 20), 40);
+    }
 
     #[test]
     fn recovery_frame_counts_are_read_from_h264_and_hevc() {

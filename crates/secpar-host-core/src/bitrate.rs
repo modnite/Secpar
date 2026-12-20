@@ -231,7 +231,9 @@ impl Bitrate {
             self.last_wait = Some(now);
             if since(REPAIR_STEP_EVERY) {
                 let from = self.repair_fec.max(self.t.fec);
-                let to = from.saturating_add(5).min(REPAIR_MAX_FEC);
+                // Straight to 20% on the first step: from there every frame also carries parity
+                // for a burst (secpar_stream::frame::packetize).
+                let to = from.saturating_add(5).max(20).min(REPAIR_MAX_FEC);
                 if to != self.repair_fec {
                     self.repair_fec = to;
                     self.repair_changed = Some(now);
