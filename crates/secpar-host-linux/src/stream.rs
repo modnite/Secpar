@@ -23,7 +23,7 @@ use std::{
     collections::HashSet,
     net::{SocketAddr, UdpSocket},
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -58,6 +58,8 @@ struct Shared {
     idr: AtomicBool,
     /// Bitrate the client's reports allow, kbps; the video thread applies it to the encoder.
     kbps: AtomicU32,
+    /// FEC (% parity) the client's reports and resends call for; the video thread packs with it.
+    fec: AtomicU8,
     /// Phone candidates, punching window and our TURN allocation (shared with every host).
     link: Arc<Link>,
     /// Sealed video packets of the last frames, sent again when the client asks (`Type::Nack`).
@@ -330,6 +332,7 @@ impl Stream {
             stop: AtomicBool::new(false),
             idr: AtomicBool::new(true),
             kbps: AtomicU32::new(bitrate.target().kbps),
+            fec: AtomicU8::new(bitrate.target().fec),
             link: Arc::new(Link::new()),
             history: Mutex::default(),
             host_delay: Mutex::default(),
@@ -457,11 +460,13 @@ impl Stream {
                             bitrate.set_peer(from.ip());
                             if let Some(t) = bitrate.on_report_counted(begun.elapsed(), loss, rtt, queue, host, packets) {
                                 rx_shared.kbps.store(t.kbps, Ordering::Relaxed);
+                                rx_shared.fec.store(t.fec, Ordering::Relaxed);
                             }
                         }
                     }
                     Type::Nack => {
                         if let Some((frame_id, frags)) = secpar_stream::nack::decode(&p) {
+                            bitrate.on_nack(begun.elapsed(), frame_id);
                             rx_shared.resend(frame_id, &frags);
                         }
                     }
@@ -873,7 +878,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["plug 1", "update 1 4096 255", "unplug 1"], "id 9 is out of range and ignored");
     }
     fn synthetic_shared()->Arc<Shared> {
-        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default()})
+        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default()})
     }
     /// The receive loop's job for a relay: the TURN server's answers go to the link.
     fn serve_relay_answers(shared: &Arc<Shared>) {

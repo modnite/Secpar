@@ -413,6 +413,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
             }
             Type::Nack => {
                 if let Some((frame_id, frags)) = secpar_stream::nack::decode(&p) {
+                    br.on_nack(start.elapsed(), frame_id);
                     let sent = sh.resend(frame_id, &frags);
                     resent += sent as u64;
                     if resent_log.elapsed() >= Duration::from_secs(10) && resent > 0 {

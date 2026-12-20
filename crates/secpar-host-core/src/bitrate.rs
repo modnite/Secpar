@@ -31,6 +31,20 @@ const COUNTED_MIN_PACKETS: u32 = 200;
 /// and resends answer, and a lower rate wouldn't make it go away.
 pub const RANDOM_LOSS_CUT_PERMILLE: u32 = 100;
 
+/// Frames the client had to ask packets of again, over [`REPAIR_WINDOW`], that raise FEC on a far
+/// path. Each one held the picture a whole round trip (2026-12-19: 1 in 5 frames waited ~4 frames
+/// on a 72 ms direct path at 10% FEC, and the late ones came in a clump and were dropped).
+const REPAIR_FRAMES: usize = 3;
+const REPAIR_WINDOW: Duration = Duration::from_secs(2);
+/// Resends cost less than a frame below this round trip, so FEC isn't raised for them.
+const REPAIR_MIN_RTT: u16 = 20;
+/// FEC steps up by 5% at most this often while frames keep waiting, up to [`REPAIR_MAX_FEC`].
+const REPAIR_STEP_EVERY: Duration = Duration::from_secs(1);
+const REPAIR_MAX_FEC: u8 = 35;
+/// The raised FEC holds this long after the last frame that waited, then eases off 5% per step.
+const REPAIR_HOLD: Duration = Duration::from_secs(15);
+const REPAIR_EASE_EVERY: Duration = Duration::from_secs(5);
+
 /// Full colour (4:4:4) is sent as a frame twice the picture's height, so it needs about twice the
 /// bits for the same sharpness. Below about 0.07 bits per encoded pixel a 4:2:0 picture looks much
 /// better than a soupy 4:4:4 one (1080p at 60 fps: about 17 Mbps).
@@ -121,6 +135,15 @@ pub struct Bitrate {
     share: crate::uplink::Share,
     /// The client is outside the local network, so the stream uses the shared upload link.
     remote: bool,
+    /// When frames waited for a resend recently ([`Bitrate::on_nack`]), newest last.
+    nacked: std::collections::VecDeque<Duration>,
+    last_nacked_frame: Option<u32>,
+    /// The last time frames kept waiting on a far path (FEC raised or held).
+    last_wait: Option<Duration>,
+    /// FEC that resends asked for, kept apart from the loss-driven figure so a clean second
+    /// doesn't take it away while frames still wait.
+    repair_fec: u8,
+    repair_changed: Option<Duration>,
 }
 
 impl Bitrate {
@@ -145,6 +168,11 @@ impl Bitrate {
             window: Default::default(),
             share: crate::uplink::Uplink::global().join(),
             remote: false,
+            nacked: Default::default(),
+            last_nacked_frame: None,
+            last_wait: None,
+            repair_fec: 0,
+            repair_changed: None,
         }
     }
 
@@ -176,6 +204,49 @@ impl Bitrate {
     /// instead of a visible hitch. Judged by the smallest round trip, so jitter doesn't move it.
     pub fn fec_floor(&self) -> u8 {
         fec_floor_for(self.min_rtt)
+    }
+
+    /// The client asked for packets of `frame_id` again. Frames that keep waiting for a resend on a
+    /// far path raise FEC (applied at the next REPORT), so a lost packet is rebuilt on arrival
+    /// instead of holding the picture a round trip. No delay is added.
+    pub fn on_nack(&mut self, now: Duration, frame_id: u32) {
+        if self.last_nacked_frame == Some(frame_id) {
+            return; // a retry for the same frame
+        }
+        self.last_nacked_frame = Some(frame_id);
+        self.nacked.push_back(now);
+        while self.nacked.len() > 64 {
+            self.nacked.pop_front();
+        }
+    }
+
+    /// The FEC that recent resends call for (0: none), stepped as [`REPAIR_FRAMES`] describes.
+    fn repair(&mut self, now: Duration) -> u8 {
+        while self.nacked.front().is_some_and(|&t| now.saturating_sub(t) > REPAIR_WINDOW) {
+            self.nacked.pop_front();
+        }
+        let far = self.min_rtt != u16::MAX && self.min_rtt >= REPAIR_MIN_RTT;
+        let since = |every| self.repair_changed.is_none_or(|t| now.saturating_sub(t) >= every);
+        if far && self.nacked.len() >= REPAIR_FRAMES {
+            self.last_wait = Some(now);
+            if since(REPAIR_STEP_EVERY) {
+                let from = self.repair_fec.max(self.t.fec);
+                // Straight to 20% on the first step: from there every frame also carries parity
+                // for a burst (secpar_stream::frame::packetize).
+                let to = from.saturating_add(5).max(20).min(REPAIR_MAX_FEC);
+                if to != self.repair_fec {
+                    self.repair_fec = to;
+                    self.repair_changed = Some(now);
+                }
+            }
+        } else if self.repair_fec > 0 && since(REPAIR_EASE_EVERY) {
+            // Held REPAIR_HOLD after the last frame that waited, then eased off a step at a time.
+            if self.last_wait.is_none_or(|t| now.saturating_sub(t) >= REPAIR_HOLD) {
+                self.repair_fec = self.repair_fec.saturating_sub(5);
+                self.repair_changed = Some(now);
+            }
+        }
+        self.repair_fec
     }
 
     /// Feeds one REPORT (`now` is any monotonic time); returns the new target when it changed.
@@ -281,7 +352,8 @@ impl Bitrate {
                 self.clean_since = None;
             }
         }
-        self.t.fec = self.t.fec.max(self.fec_floor());
+        let repair = self.repair(now);
+        self.t.fec = self.t.fec.max(self.fec_floor()).max(repair);
         (self.t != before).then_some(self.t)
     }
 
@@ -359,7 +431,8 @@ impl Bitrate {
                 self.clean_since = None;
             }
         }
-        self.t.fec = self.t.fec.max(self.fec_floor());
+        let repair = self.repair(now);
+        self.t.fec = self.t.fec.max(self.fec_floor()).max(repair);
         (self.t != before).then_some(self.t)
     }
 
@@ -695,6 +768,45 @@ mod tests {
             b.on_report_counted(ms(t), 50, 4, 60, 0, 120);
         }
         assert_eq!(b.target().kbps, FLOOR_KBPS);
+    }
+
+    /// Frames that wait for resends on a far path raise FEC and keep it while they keep waiting,
+    /// even though the packet loss alone stays under the line that moves FEC (2026-12-19, 72 ms).
+    #[test]
+    fn resends_on_a_far_path_raise_fec() {
+        let run = |rtt: u16| {
+            let mut b = Bitrate::new(30_000, 0);
+            let (mut t, mut frame) = (0u64, 0u32);
+            let mut peak = 0;
+            for i in 0..300 {
+                t += 100;
+                // About 1 frame in 15 waits: 4 a second at 60 fps.
+                if i % 10 < 4 {
+                    frame += 15;
+                    b.on_nack(ms(t), frame);
+                    b.on_nack(ms(t), frame); // a retry doesn't count twice
+                }
+                b.on_report_counted(ms(t), 3, rtt, 0, 0, 300);
+                peak = peak.max(b.target().fec);
+            }
+            (peak, b.target().fec, b)
+        };
+        let (peak, now, _) = run(4);
+        assert_eq!((peak, now), (15, 5), "a LAN resend costs less than a frame: FEC only falls from its start");
+        let (_, now, mut b) = run(72);
+        assert_eq!(now, REPAIR_MAX_FEC, "raised while frames keep waiting");
+        // Quiet: held for a while, then eased back to the floor.
+        let mut t = 30_000;
+        for _ in 0..100 {
+            t += 100;
+            b.on_report_counted(ms(t), 0, 72, 0, 0, 300);
+        }
+        assert_eq!(b.target().fec, REPAIR_MAX_FEC, "held after the last wait");
+        for _ in 0..600 {
+            t += 100;
+            b.on_report_counted(ms(t), 0, 72, 0, 0, 300);
+        }
+        assert_eq!(b.target().fec, fec_floor_for(72));
     }
 
     #[test]

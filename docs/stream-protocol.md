@@ -97,7 +97,7 @@ All integers are big-endian.
 - **Parity:** computed per block with **Reed-Solomon over GF(2⁸)**, identical to Backblaze JavaReedSolomon and the Rust `reed-solomon-erasure` crate's `galois_8::ReedSolomon`:
   - polynomial `0x11D`, generator 2;
   - systematic encoding matrix = Vandermonde(n×k) × inverse(top k×k).
-- **FEC percentage:** `p` defaults to 15, and the host adapts it between 5 and 50.
+- **FEC percentage:** `p` defaults to 15, and the host adapts it between 5 and 50. On a path with a smallest round trip of 20 ms or more, three or more frames asking for resends (NACK) within 2 s raise `p` by 5 each second, up to 35; it holds for 15 s after the last such burst, then steps back down every 5 s. From 20% up, the host raises a frame's own `p` so it carries at least `p / 5` parity shards (loss comes in bursts that 1-2 parity shards of a small frame can't cover); clients need nothing new, since `p` travels in every header.
 - **Recovery:** any `k_b` of a block's `k_b + m_b` shards rebuild that block. If a frame can't be rebuilt within 50 ms of its first shard (or a later frame completes first), the phone drops it and keeps decoding.
 - **Keyframe on loss:** after a dropped frame the phone sends IDR, at most once per 250 ms, and the host answers with a keyframe. There are no periodic keyframes.
 
