@@ -193,7 +193,11 @@ impl Panel {
                 },
                 // A device on this network asking to connect (SECPAR_REVIEW_NEARBY_ASK).
                 nearby: std::env::var_os("SECPAR_REVIEW_NEARBY_ASK").map(|_| vec![Nearby { id: "n1".into(), name: "Kitchen laptop".into() }]).unwrap_or_default(),
-                friends: Vec::new(),
+                // Friends on this computer now (SECPAR_REVIEW_FRIENDS_ON): one app that names its device, one older.
+                friends: std::env::var_os("SECPAR_REVIEW_FRIENDS_ON").map(|_| vec![
+                    Device { id: "f1".into(), name: "@bryan".into(), connected: true, device: "Bed PC".into() },
+                    Device { id: "f2".into(), name: "@sam".into(), connected: true, device: String::new() },
+                ]).unwrap_or_default(),
                 locked: false,
             }),
             friend_rows: if sample {
