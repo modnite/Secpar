@@ -114,6 +114,16 @@ fun ModeScaffold(
     val locked by (session?.conn?.locked ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
     val unlock = rememberUnlocker(session?.pc?.id.orEmpty(), { m -> session?.send(m) == true }, session?.conn?.incoming)
     BackHandler(onBack = onBack)
+    // Disconnected on the computer by its owner while this page was open: back to Computers with a
+    // notice that clears itself, as a stream does. A page opened after that connects again instead.
+    var wasOnline by remember { mutableStateOf(false) }
+    LaunchedEffect(state) {
+        if (state is AgentState.Online) wasOnline = true
+        else if (wasOnline && (state as? AgentState.Failed)?.reason == FailReason.DISCONNECTED) {
+            com.pcremote.agent.HostEndedNotice.show(session?.pc?.name)
+            onBack()
+        }
+    }
     KeepScreenOn()
     Box(Modifier.fillMaxSize().background(c.bg)) {
         Aurora(intensity = 0.45f)
@@ -161,7 +171,7 @@ fun ModeScaffold(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(stringResource(msg), color = c.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                    if (state is AgentState.Failed && session != null) {
+                    if (state is AgentState.Failed && session != null && (state as AgentState.Failed).reason != FailReason.DISCONNECTED) {
                         GhostButton(stringResource(R.string.pcr_retry), {
                             scope.launch { session.conn.hello(session.pc.token, Build.MODEL) }
                         })

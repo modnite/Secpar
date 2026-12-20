@@ -139,6 +139,11 @@ pub(crate) fn friendly_error(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// What a device sees when the host ended its stream on purpose.
+fn kick_text(name: Option<&str>) -> String {
+    format!("Disconnected by {}", name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or("the host"))
+}
+
 fn connecting_text(name: Option<&str>) -> String {
     format!("Connecting to {}…", name.filter(|n| !n.is_empty()).unwrap_or("the computer"))
 }
@@ -146,6 +151,12 @@ fn connecting_text(name: Option<&str>) -> String {
 #[cfg(test)]
 mod text_tests {
     use super::*;
+    #[test]
+    fn a_kick_names_the_computer() {
+        assert_eq!(kick_text(Some("Studio")), "Disconnected by Studio");
+        assert_eq!(kick_text(Some("  ")), "Disconnected by the host");
+        assert_eq!(kick_text(None), "Disconnected by the host");
+    }
     #[test]
     fn maps_host_errors_to_plain_text() {
         assert!(friendly_error("Connection limit reached: 3 devices are already streaming. Disconnect a device and try again.").unwrap().contains("already streaming"));
@@ -371,6 +382,9 @@ struct App {
     #[cfg(any(windows, target_os = "linux"))]
     viewer_note: Option<tray_status::Notice>,
     connection_error: Option<String>,
+    /// The host ended the stream on purpose (its owner disconnected this device or a friend's
+    /// session): a notice that clears itself, with no Retry.
+    kick_note: Option<String>,
     texture: Option<TextureHandle>,
     gpu: Option<gpu::Handle>,
     gpu_live: bool,
@@ -582,6 +596,7 @@ impl App {
                     body: std::env::var("SECPAR_REVIEW_VIEWER").unwrap_or_else(|_| "@sam (friend)".into()) }),
             // A review run can show the connection notice with a sample message.
             connection_error: if cfg!(feature = "ui-review") { std::env::var("SECPAR_REVIEW_ERROR").ok() } else { None },
+            kick_note: if cfg!(feature = "ui-review") { std::env::var("SECPAR_REVIEW_KICK").ok().map(|name| kick_text(Some(&name))) } else { None },
             texture: None,
             gpu,
             gpu_live: false,
@@ -1440,12 +1455,15 @@ impl App {
                     secpar_client::connlog::note("stream","ended",&s,0);
                     logs::after_session(format!("This computer's stream from a host ended: {s}"));
                     self.mic=None;self.mic_asked=false;self.cam=None;self.cam_asked=false;self.host_caps.clear();
-                    self.guest_error=self.guest_session && s!="Disconnected";
+                    // Ended on purpose on the host: a notice that goes by itself, not an error to retry.
+                    let kicked=session::kicked(&s);
+                    self.kick_note=kicked.then(|| kick_text(self.computer.as_ref().map(|c| c.name.as_str())));
+                    self.guest_error=self.guest_session && s!="Disconnected" && !kicked;
                     self.guest_session=false;
                     self.managed_stream=false;
                     self.files.end_background();
                     self.files_panel_open=false;
-                    self.connection_error=if s=="Disconnected" {None}else{Some(s.clone())};
+                    self.connection_error=if s=="Disconnected" || kicked {None}else{Some(s.clone())};
                     self.clipboard=None;
                     self.session_account=None;
                     self.capture(ctx, false);
@@ -2069,6 +2087,19 @@ impl App {
                 });
         }
         if self.command.is_none() {
+            if let Some(note)=self.kick_note.clone() {
+                // The same banner as the other notices, fading out as it clears itself.
+                egui::TopBottomPanel::top("kick-note")
+                    .show_separator_line(false)
+                    .frame(egui::Frame::new().fill(design::BG).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 4 }))
+                    .show(ctx,|ui|{
+                        let left=if cfg!(feature = "ui-review") {design::NOTICE_SECS} else {design::notice_left(ui,&note)};
+                        ui.multiply_opacity((left/design::NOTICE_FADE_SECS).clamp(0.,1.) as f32);
+                        design::banner(ui, icons::Icon::Exit, egui::RichText::new(note).size(13.), |ui| {
+                            if ui.add(design::pill("OK", false)).clicked() || left<=0. { self.kick_note=None; }
+                        });
+                    });
+            }
             if let Some(error)=self.connection_error.clone() {
                 // A flat notice under the tabs: the message on the left, its actions on the right.
                 egui::TopBottomPanel::top("connection-error")

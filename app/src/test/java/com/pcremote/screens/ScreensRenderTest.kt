@@ -117,14 +117,15 @@ class ScreensRenderTest {
     )
 
     private fun home(tab: HomeTab, cards: List<PcCardUi>, acct: AccountUi, update: Boolean = false,
-        state: com.pcremote.update.UpdateState = if (update) updateStates.getValue("ready") else upToDate): @Composable () -> Unit = {
+        state: com.pcremote.update.UpdateState = if (update) updateStates.getValue("ready") else upToDate, kicked: String? = null): @Composable () -> Unit = {
         val acts = AccountActions()
         val ctx = LocalContext.current
         com.pcremote.update.Updater.showForReview(state)
         HomeScreen(cards, cards.associate { it.id to thumb() }.filterKeys { it == "a" || it == "c" }, Mode.entries.toSet(), noop, acct, acts, state, tab,
             friends = { FriendsPage(acct, acts) },
             settings = { SettingsPage(SettingsModel.get(ctx), {}, account = { com.pcremote.account.AccountGroup(acct, acts, false) {} }, updateReady = state.release != null) },
-            pings = mapOf("a" to listOf(14, 15, 13, 16, 15, 14, 22, 15), "c" to listOf(31, 30, 33)))
+            pings = mapOf("a" to listOf(14, 15, 13, 16, 15, 14, 22, 15), "c" to listOf(31, 30, 33)),
+            notice = kicked?.let { com.pcremote.agent.HostEndedNotice.message(it) }, noticeIcon = com.pcremote.R.drawable.lucide_log_out)
     }
 
     private fun nearby(waiting: String?, error: String): @Composable () -> Unit = {
@@ -163,6 +164,10 @@ class ScreensRenderTest {
         "computers-gone-remove" to { com.pcremote.ui.components.ReviewHint.open = "remove:Old laptop"; home(HomeTab.COMPUTERS, emptyList(), gone)() },
         // Online: no Remove in its menu.
         "computers-gone-online" to { com.pcremote.ui.components.ReviewHint.open = "menu:Studio computer"; home(HomeTab.COMPUTERS, emptyList(), signedIn)() },
+        // The host's owner ended the stream on purpose: a notice that clears itself, no Retry.
+        "kick-computers" to home(HomeTab.COMPUTERS, cards.take(2), signedIn, kicked = "Studio computer"),
+        "kick-computers-long" to home(HomeTab.COMPUTERS, cards.take(2), signedIn, kicked = "A really long computer name that goes on and on"),
+        "kick-friends" to home(HomeTab.FRIENDS, cards, friendsFull, kicked = "Sam's PC"),
         "computers-empty" to home(HomeTab.COMPUTERS, emptyList(), AccountUi(ready = true)),
         "friends-signedout" to home(HomeTab.FRIENDS, cards, AccountUi(ready = true)),
         "nearby" to nearby(null, ""),

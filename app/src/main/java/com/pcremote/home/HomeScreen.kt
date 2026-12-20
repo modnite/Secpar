@@ -108,6 +108,7 @@ fun HomeScreen(
     friends: @Composable () -> Unit = {}, settings: @Composable () -> Unit = {},
     pings: Map<String, List<Int>> = emptyMap(),
     notice: String? = null, dismissNotice: () -> Unit = {},
+    noticeIcon: Int = R.drawable.lucide_check,
 ) {
     val c = LocalMidnight.current
     var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
@@ -143,7 +144,10 @@ fun HomeScreen(
             tabs = if (headerTabs) ({ HeaderTabs(tab, tabs, counts) { tab = it } }) else null)
         BrandLine()
         if (tab != HomeTab.SETTINGS) account.error?.let { ErrorBar(it, { acts.dismissError(); acts.refresh() }, acts.dismissError) }
-        notice?.let { NoticeBar(it, dismissNotice) }
+        // Fades in and out; the text stays while it fades out.
+        var lastNotice by remember { mutableStateOf(notice) }
+        if (notice != null) lastNotice = notice
+        androidx.compose.animation.AnimatedVisibility(notice != null) { lastNotice?.let { NoticeBar(it, noticeIcon, dismissNotice) } }
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter) {
             Box(Modifier.widthIn(max = if (wide) 1280.dp else 760.dp).fillMaxSize()) {
                 CompositionLocalProvider(LocalWide provides wide) {
@@ -270,13 +274,13 @@ private fun TabBar(selected: HomeTab, tabs: List<HomeTab>, counts: Map<HomeTab, 
 /** The error text, Copy error and Dismiss. */
 /** A notice under the header, paired with its system notice (crash reports): OK clears both. */
 @Composable
-private fun NoticeBar(message: String, dismiss: () -> Unit) {
+private fun NoticeBar(message: String, icon: Int, dismiss: () -> Unit) {
     val c = LocalMidnight.current
     // Clears itself after a while, as OK would (Ché, 2026-12-19).
     LaunchedEffect(message) { kotlinx.coroutines.delay(com.pcremote.account.NOTICE_MS); dismiss() }
     Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Icon(painterResource(R.drawable.lucide_check), null, tint = c.accent, modifier = Modifier.size(16.dp))
+        Icon(painterResource(icon), null, tint = c.accent, modifier = Modifier.size(16.dp))
         Text(message, color = c.text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f).padding(vertical = 8.dp))
         GhostButton("OK", dismiss, compact = true)
     }

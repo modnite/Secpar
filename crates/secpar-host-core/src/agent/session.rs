@@ -332,6 +332,7 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
                 Some(Out::Close(code)) => {
                     // `disconnected`: the owner ended this device's session on the host on purpose.
                     // Clients must not reconnect by themselves after it. `revoked`: it was removed.
+                    // Clients match these words to tell a kick from a drop (secpar_client::session::kicked).
                     let msg = if code == "disconnected" { "Disconnected on the host PC" } else { "This device was removed on the host PC" };
                     fail(&mut ws, code, msg).await;
                     break
@@ -396,6 +397,7 @@ async fn admit_guest(ctx: &Arc<Ctx>, grant: &str) -> Result<(Arc<guest::GuestAdm
 
 fn guest_reason(reason: &str) -> &'static str {
     match reason {
+        // Clients match these words to tell a kick from a drop (secpar_client::session::kicked).
         "owner" => "The owner ended this session.",
         "locked" => "This PC was locked.",
         "offline" => "Lost contact with Secpar accounts.",
