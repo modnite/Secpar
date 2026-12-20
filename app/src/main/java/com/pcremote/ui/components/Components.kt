@@ -16,6 +16,11 @@ import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -212,38 +217,97 @@ fun FlatCheckbox(checked: Boolean, label: String, onChange: (Boolean) -> Unit, m
     }
 }
 
-/** A labelled drop-down: 12 MUTED label above a 32dp control, radius 5. */
+/**
+ * A labelled drop-down: 12 MUTED label above a 36dp pill, 48dp to touch. Its list is the app's menu
+ * panel (as the "…" menus and the stream bar use), as wide as the pill, under it when it fits and
+ * over it when it doesn't, scrolling when the list is longer than the screen allows.
+ */
 @Composable
 fun FlatDropdown(label: String, value: String, options: List<String>, onPick: (Int) -> Unit, modifier: Modifier = Modifier) {
     val c = LocalMidnight.current
-    var open by remember { mutableStateOf(false) }
+    val haptics = rememberHaptics()
+    // Layout review: the screen renders can show one list open.
+    var open by remember { mutableStateOf(ReviewHint.open == "dropdown:$label") }
+    var anchorWidth by remember { mutableStateOf(0) }
+    val density = androidx.compose.ui.platform.LocalDensity.current
     Column(modifier) {
         if (label.isNotEmpty()) {
             HintLabel(label, c.textDim, MaterialTheme.typography.bodySmall)
-            Spacer(Modifier.height(4.dp))
         }
-        Box {
+        Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).onSizeChanged { anchorWidth = it.width }
+            .clickable(role = Role.DropdownList, onClickLabel = label.ifEmpty { value }) { haptics.tick(); open = true },
+            contentAlignment = Alignment.CenterStart) {
             Row(
-                Modifier.fillMaxWidth().height(32.dp).clip(MidnightShapes.control).background(c.surfaceHigh)
-                    .border(1.dp, c.controlBorder, MidnightShapes.control).clickable(role = Role.DropdownList) { open = true }
-                    .padding(start = 10.dp, end = 8.dp),
+                Modifier.fillMaxWidth().height(36.dp).clip(MidnightShapes.control).background(c.surfaceHigh)
+                    .border(1.dp, if (open) c.accent else c.controlBorder, MidnightShapes.control)
+                    .padding(start = 14.dp, end = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(value, color = c.text, style = MaterialTheme.typography.bodyMedium, maxLines = 1, modifier = Modifier.weight(1f))
-                Icon(painterResource(com.pcremote.R.drawable.lucide_chevron_down), null, tint = c.textDim, modifier = Modifier.size(18.dp))
+                Text(value, color = c.text, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Icon(painterResource(if (open) com.pcremote.R.drawable.lucide_chevron_up else com.pcremote.R.drawable.lucide_chevron_down),
+                    null, tint = c.textDim, modifier = Modifier.size(18.dp))
             }
-            androidx.compose.material3.DropdownMenu(open, { open = false }, containerColor = c.surfaceHigh,
-                shape = MidnightShapes.control, tonalElevation = 0.dp, shadowElevation = 0.dp,
-                border = BorderStroke(1.dp, c.controlBorder)) {
-                options.forEachIndexed { i, text ->
-                    androidx.compose.material3.DropdownMenuItem(
-                        text = { Text(text, color = c.text, style = MaterialTheme.typography.bodyMedium) },
-                        onClick = { open = false; onPick(i) },
-                        trailingIcon = if (text == value) ({ Icon(painterResource(com.pcremote.R.drawable.lucide_check), null, tint = c.accent, modifier = Modifier.size(18.dp)) }) else null,
-                    )
+            if (open) {
+                val gap = with(density) { 4.dp.roundToPx() }
+                val edge = with(density) { 8.dp.roundToPx() }
+                androidx.compose.ui.window.Popup(DropdownPosition(gap, edge), { open = false },
+                    androidx.compose.ui.window.PopupProperties(focusable = true)) {
+                    val maxHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.6f).dp.coerceAtLeast(160.dp)
+                    val shape = RoundedCornerShape(com.pcremote.ui.theme.MenuTokens.PANEL_RADIUS.dp)
+                    Column(Modifier.width(with(density) { anchorWidth.toDp() }.coerceAtLeast(200.dp)).heightIn(max = maxHeight)
+                        .clip(shape).background(com.pcremote.ui.theme.MenuColors.fill.copy(alpha = 1f))
+                        .border(1.dp, Color(com.pcremote.ui.theme.MenuTokens.LINE), shape)
+                        .verticalScroll(rememberScrollState()).padding(com.pcremote.ui.theme.MenuTokens.PANEL_PADDING.dp)) {
+                        options.forEachIndexed { i, text ->
+                            DropdownOption(text, text == value) { open = false; if (text != value) { haptics.tick(); onPick(i) } }
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+/** One choice in a [FlatDropdown]'s list or the stream bar's source lists: the stream menu's row without an icon, a mint check on the chosen one. */
+@Composable
+internal fun DropdownOption(text: String, chosen: Boolean, minHeight: androidx.compose.ui.unit.Dp = 44.dp, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(com.pcremote.ui.theme.MenuTokens.ROW_RADIUS.dp)
+    val source = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val hovered by source.collectIsHoveredAsState()
+    val focused by source.collectIsFocusedAsState()
+    Row(Modifier.fillMaxWidth().heightIn(min = minHeight).clip(shape)
+        .background(if (pressed || hovered || focused) com.pcremote.ui.theme.MenuColors.rowPressed else Color.Transparent)
+        .then(if (focused) Modifier.border(2.dp, LocalMidnight.current.accent, shape) else Modifier)
+        .hoverable(source).clickable(source, null, role = Role.RadioButton, onClick = onClick)
+        .padding(start = 12.dp, end = 10.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(text, color = if (chosen) com.pcremote.ui.theme.MenuColors.check else com.pcremote.ui.theme.MenuColors.text,
+            fontSize = 14.sp, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(vertical = 6.dp))
+        if (chosen) Icon(painterResource(com.pcremote.R.drawable.lucide_check), null,
+            tint = com.pcremote.ui.theme.MenuColors.check, modifier = Modifier.padding(start = 8.dp).size(18.dp))
+    }
+}
+
+/** Under the anchor, left edges lined up, when the list fits there; over it when it fits there instead; else the roomier side. */
+private class DropdownPosition(val gap: Int, val edge: Int) : androidx.compose.ui.window.PopupPositionProvider {
+    override fun calculatePosition(anchorBounds: androidx.compose.ui.unit.IntRect, windowSize: androidx.compose.ui.unit.IntSize,
+        layoutDirection: androidx.compose.ui.unit.LayoutDirection, popupContentSize: androidx.compose.ui.unit.IntSize): androidx.compose.ui.unit.IntOffset {
+        val h = popupContentSize.height
+        val below = anchorBounds.bottom - edge + gap
+        val above = anchorBounds.top + edge - gap - h
+        val fitsBelow = below + h <= windowSize.height - edge
+        val fitsAbove = above >= edge
+        val y = when {
+            fitsBelow -> below
+            fitsAbove -> above
+            windowSize.height - anchorBounds.bottom >= anchorBounds.top -> (windowSize.height - edge - h).coerceAtLeast(edge)
+            else -> edge
+        }
+        val x = anchorBounds.left.coerceIn(edge, (windowSize.width - popupContentSize.width - edge).coerceAtLeast(edge))
+        return androidx.compose.ui.unit.IntOffset(x, y)
     }
 }
 
@@ -320,7 +384,7 @@ fun HintLabel(text: String, color: Color, style: androidx.compose.ui.text.TextSt
 }
 
 /** Which row's hint the screen renders show open; empty in the app. */
-object ReviewHint { var open = "" }
+object ReviewHint { var open = ""; var friend = "" }
 
 /** One settings row, as on the desktop: the label at the left, its control at the right. */
 @Composable

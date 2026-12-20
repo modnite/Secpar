@@ -122,7 +122,8 @@ private fun TransferRow(t: Transfer, hub: TransferHub) {
         Transfer.Status.PAUSED -> c.warn
         else -> c.accent
     }
-    Column(Modifier.fillMaxWidth().glass(MidnightShapes.control).padding(14.dp)) {
+    // A card, not a pill: with its progress bar it is ~80dp tall and a pill clipped the bar's ends.
+    Column(Modifier.fillMaxWidth().glass(MidnightShapes.card).padding(14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(38.dp).clip(MidnightShapes.pill).background(color.copy(alpha = 0.14f)), contentAlignment = Alignment.Center) {
                 Icon(

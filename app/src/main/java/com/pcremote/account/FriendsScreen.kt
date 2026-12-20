@@ -227,7 +227,7 @@ fun Avatar(handle: String, size: Int = 40, modifier: Modifier = Modifier) {
 private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: AccountActions, computers: List<FriendComputer> = emptyList()) {
     val c = LocalMidnight.current
     val label = FriendsModel.label(friend, ownId)
-    var settingsOpen by remember(friend.id) { mutableStateOf(false) }
+    var settingsOpen by remember(friend.id) { mutableStateOf(com.pcremote.ui.components.ReviewHint.friend == friend.handle) }
     var confirmRemove by remember(friend.id) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
