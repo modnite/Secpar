@@ -35,7 +35,12 @@ pub const RANDOM_LOSS_CUT_PERMILLE: u32 = 100;
 /// bits for the same sharpness. Below about 0.07 bits per encoded pixel a 4:2:0 picture looks much
 /// better than a soupy 4:4:4 one (1080p at 60 fps: about 17 Mbps).
 pub fn full_colour_fits(kbps: u32, (w, h): (u32, u32), fps: u32) -> bool {
-    kbps as u64 * 1000 * 100 >= w as u64 * h as u64 * 2 * fps.max(1) as u64 * 7
+    kbps >= full_colour_kbps((w, h), fps)
+}
+/// The least bitrate that carries full colour at this picture size and frame rate (see
+/// [full_colour_fits]).
+pub fn full_colour_kbps((w, h): (u32, u32), fps: u32) -> u32 {
+    (w as u64 * h as u64 * 2 * fps.max(1) as u64 * 7).div_ceil(100_000).min(u32::MAX as u64) as u32
 }
 /// Extra delay of video frames (ms above the smallest seen recently, measured by the client from
 /// capture to first packet) that means a queue is filling: two reports in a row cut the bitrate
@@ -141,6 +146,13 @@ impl Bitrate {
             share: crate::uplink::Uplink::global().join(),
             remote: false,
         }
+    }
+
+    /// Starts at `kbps` instead of [START_KBPS] when that is higher (still under the cap). A
+    /// full-colour stream starts at the rate it needs: climbing from 12 Mbps took longer than the
+    /// 5 s the host waits before giving up on full colour (1440p at 60 fps: about 10 s).
+    pub fn start_at(&mut self, kbps: u32) {
+        self.t.kbps = self.t.kbps.max(kbps).min(self.max);
     }
 
     /// Where the client is: a stream to an address outside the local network shares the host's
@@ -403,6 +415,30 @@ mod tests {
             }
             assert_eq!(b.target().fec, floor, "{rtt} ms path settles at {floor}% FEC");
         }
+    }
+
+    /// A full-colour stream at 1440p and 60 fps with Automatic bitrate (35.6 Mbps cap) on a clean
+    /// link: from 12 Mbps it fell below the 31 Mbps full colour needs for the host's whole 5 s
+    /// wait, so every such stream went to 4:2:0. Starting at what it needs keeps it.
+    #[test]
+    fn full_colour_starts_at_the_rate_it_needs() {
+        assert_eq!(full_colour_kbps((1920, 1080), 60), 17419);
+        assert!(full_colour_fits(17419, (1920, 1080), 60) && !full_colour_fits(17418, (1920, 1080), 60));
+        let need = full_colour_kbps((2560, 1440), 60);
+        let mut b = Bitrate::new(35556, 0);
+        assert!(!full_colour_fits(b.target().kbps, (2560, 1440), 60));
+        b.start_at(need);
+        assert_eq!(b.target().kbps, need);
+        for i in 1..=50u64 {
+            b.on_report_counted(Duration::from_millis(i * 100), 0, 2, 0, 0, 300);
+            assert!(full_colour_fits(b.target().kbps, (2560, 1440), 60), "{} kbps at {} ms", b.target().kbps, i * 100);
+        }
+        // Never above the client's cap, never below the usual start.
+        let mut small = Bitrate::new(20000, 0);
+        small.start_at(90000);
+        assert_eq!(small.target().kbps, 20000);
+        small.start_at(1000);
+        assert_eq!(small.target().kbps, 20000);
     }
 
     #[test]

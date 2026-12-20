@@ -268,13 +268,18 @@ impl Stream {
         let (displays, current_display) = (options.displays.clone(), options.display.clone());
         // Starts below the client's cap and follows its reports, like the Windows host: a fixed rate
         // above the path's upload queues up in the router and the picture falls seconds behind.
-        let bitrate = Bitrate::new(options.kbps, 0);
+        let mut bitrate = Bitrate::new(options.kbps, 0);
         // A screen already streaming to another viewer: join its capture and encoder.
         // Full colour only when the client's bitrate can carry the taller frame (see full_colour_fits).
         let full_colour = options.chroma444
             && secpar_host_core::bitrate::full_colour_fits(options.kbps, if options.width == 0 || options.height == 0 { (1920, 1080) } else { (options.width, options.height) }, options.fps);
         if options.chroma444 && !full_colour {
             eprintln!("secpar: full colour needs more than {} kbps at this size; using 4:2:0", options.kbps);
+        }
+        if full_colour {
+            // Start at the rate full colour needs, not 12 Mbps (see Bitrate::start_at).
+            let size = if options.width == 0 || options.height == 0 { (1920, 1080) } else { (options.width, options.height) };
+            bitrate.start_at(secpar_host_core::bitrate::full_colour_kbps(size, options.fps));
         }
         let join = group::find(&options.display, &options.codecs, full_colour);
         let (capture, info) = match &join {
@@ -487,8 +492,10 @@ impl Stream {
             rx_shared.stop.store(true, Ordering::Relaxed);
         });
         // `stream.ready` as sent now and again whenever the size changes mid-stream
+        eprintln!("secpar: stream colour {}", if info.packed { "full colour (4:4:4)" } else if options.chroma444 { "4:2:0, full colour asked" } else { "4:2:0" });
         let ready_template = ServerMsg::StreamReady {
             chroma: info.packed.then(|| "444".into()),
+            colour: (options.chroma444 && !info.packed).then(|| if full_colour { "encoder" } else { "bitrate" }.into()),
             codec: codec_name.clone(),
             w: width,
             h: height,

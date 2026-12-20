@@ -401,6 +401,8 @@ struct App {
     show_stream_stats: bool,
     /// Send logs from the stats strip: true while sending, then what came back and when.
     strip_logs: std::sync::Arc<std::sync::Mutex<(bool, Option<(String, std::time::Instant)>)>>,
+    /// Full colour turned off or back on by the host: a short line that fades, like "Logs sent".
+    colour_note: Option<(String, std::time::Instant)>,
     /// Held while a stream is connected: the screen must not dim or sleep.
     awake: Option<awake::KeepAwake>,
     awake_tried: bool,
@@ -613,6 +615,7 @@ impl App {
             menu_page: 0,
             show_stream_stats: false,
             strip_logs: Default::default(),
+            colour_note: None,
             awake: None,
             awake_tried: false,
             menu_button_hidden: false,
@@ -692,6 +695,7 @@ impl App {
             // A host that offers microphones and cameras, so the bar shows those buttons.
             app.host_caps=vec!["mic".into(),"cam".into()];
             app.computer=Some(secpar_client::control::Computer{id:"review".into(),name:"Studio PC".into(),hosts:vec![],port:0,fingerprint:[0;32],token:String::new(),relay:None});
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("colour")) {app.colour_note=Some((if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("colour-on")) {"Full colour on"} else {"Full colour off · bitrate too low"}.into(),std::time::Instant::now()));}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("logs")) {*app.strip_logs.lock().unwrap()=(false,Some(("Logs sent".into(),std::time::Instant::now())));}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("bars")) {
                 if let Some(handle)=&app.gpu {gpu::submit(handle,picture::Picture::bars(1280,720));app.gpu_live=true;}
@@ -1379,6 +1383,7 @@ impl App {
                 Event::ClipboardUnavailable(error)=>{self.clipboard=None;self.notice=Some(error);},
                 Event::Clipboard(text)=>{if let Some(bridge)=&self.clipboard {bridge.set(text);}},
                 Event::FullColour(on)=>self.full_colour=on,
+                Event::ColourNotice(line)=>self.colour_note=Some((line,std::time::Instant::now())),
                 Event::StreamInfo{width,height,fps}=>{
                     let first = self.before_stream.is_none();
                     self.dimensions=[width as usize,height as usize];self.stream_fps=fps;self.resize_wait=None;

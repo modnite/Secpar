@@ -141,6 +141,8 @@ impl App {
         self.stream_menu_button_bounds=Some(button.map_or(Rect::NOTHING,|b|b.response.rect));
         // Where the open dropdown hangs: under its own control, below the bar.
         let mut menu_at=egui::pos2(60.,64.);
+        // Where a fading line goes: under the bar (and its Send logs line) when it's open.
+        let (mut below,mut middle)=(12.0_f32,ctx.content_rect().center().x);
         if t>0. {
             // One row (owner, 2026-12-12): the logo, the ping bars and the latest round trip, then
             // Resolution, Display and Decoder as dropdowns, then glyph buttons for Files, mute,
@@ -334,6 +336,7 @@ impl App {
             }
             if clicks.2 {self.set_fullscreen(ctx,!self.fs.on);}
             if clicks.3 {secpar_client::connlog::note("stream","ended","Disconnect in the stream bar",0);self.capture(ctx,false);self.send(Command::Stop);self.stream_menu_open=false;}
+            (below,middle)=(bar.bottom()+8.+if answer.is_some() {36.} else {0.},bar.center().x);
             if let Some((text,at))=&answer {
                 // Full for the first second, then fades out by three.
                 let fade=(1.-(at.elapsed().as_secs_f32()-1.)/2.).clamp(0.,1.);
@@ -365,6 +368,27 @@ impl App {
             self.strip_send_bounds=None;
             self.stream_menu_open=false;
             self.stream_menu_bounds=None;
+        }
+        // Full colour turned off or back on: the same fading line, shown with the bar open or closed.
+        if let Some((text,at))=self.colour_note.clone().filter(|(_,at)|at.elapsed()<std::time::Duration::from_secs(3)) {
+            ctx.request_repaint();
+            let fade=(1.-(at.elapsed().as_secs_f32()-1.)/2.).clamp(0.,1.);
+            let on=!text.contains("off");
+            egui::Area::new(egui::Id::new("stream-colour-note")).order(egui::Order::Middle).interactable(false)
+                .pivot(Align2::CENTER_TOP).fixed_pos(egui::pos2(middle,below)).show(ctx,|ui|{
+                    ui.set_opacity(fade);
+                    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9,12,16,235)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57)))
+                        .corner_radius(13).inner_margin(egui::Margin::symmetric(12,5)).show(ui,|ui|{
+                            ui.horizontal(|ui|{
+                                ui.spacing_mut().item_spacing.x=6.;
+                                let (r,_)=ui.allocate_exact_size(Vec2::new(14.,14.),Sense::hover());
+                                icon(ui,Icon::Palette,r,if on {design::ACCENT} else {TEXT});
+                                ui.label(egui::RichText::new(&text).size(12.).color(TEXT));
+                            });
+                        });
+                });
+        } else if self.colour_note.is_some() {
+            self.colour_note=None;
         }
     }
 

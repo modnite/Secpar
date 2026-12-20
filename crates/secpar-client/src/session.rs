@@ -71,6 +71,8 @@ pub enum Event {
     StreamInfo {width:u32,height:u32,fps:u32},
     /// The frames carry 4:4:4 packed into twice the stream's height (sent before StreamInfo).
     FullColour(bool),
+    /// Full colour was asked for and the host turned it off or back on: a short line to show.
+    ColourNotice(String),
     Stats {rtt_ms:Option<u16>,mbps:f32,received_fps:f32},
     /// Latest rumble (large, small motor) the host asked for, per controller id 0..=3.
     Rumble([(u8,u8);4]),
@@ -427,6 +429,21 @@ impl PathTimes {
     }
 }
 
+/// The line to show when a stream.ready changes full colour that was asked for: off (with the
+/// host's reason) on the first ready or after it was on, back on after it was off.
+fn colour_notice(before:Option<bool>,now:bool,why:Option<&str>)->Option<String> {
+    match (before,now) {
+        (Some(false),true)=>Some("Full colour on".into()),
+        (None|Some(true),false)=>Some(match why {
+            Some("bitrate")=>"Full colour off · bitrate too low",
+            Some("encoder")=>"Full colour off · host encoder too slow",
+            Some("size")=>"Full colour off · resolution too high",
+            _=>"Full colour off",
+        }.into()),
+        _=>None,
+    }
+}
+
 #[cfg(test)]
 mod path_tests {
     use super::PathTimes;
@@ -612,6 +629,8 @@ pub async fn run_with(
     // What the stream is now, so a restart for full colour or a new rate keeps what was picked since.
     let (mut now_size,mut now_display)=((options.width,options.height),options.display.clone());
     let (mut now_chroma,mut now_rate)=(options.chroma444,(options.fps,options.max_kbps));
+    // Whether the last stream.ready since full colour was asked for carried it.
+    let mut colour_shown:Option<bool>=None;
     if let Some(kind)=pad_kind_message(&options.pad_kind,&conn.caps) {control::send(&mut conn.socket,kind).await?;}
     let mut clipboard_enabled=options.clipboard;
     if clipboard_enabled {control::send(&mut conn.socket,json!({"t":"clip.sub","on":true})).await?;}
@@ -675,7 +694,7 @@ pub async fn run_with(
                 Some(Command::FullColour(on))=>if control_down.is_none() {
                     // The new stream.ready carries a new session, which resets the receiver.
                     ctl(&mut conn.socket,false,json!({"t":"stream.stop"})).await?;
-                    now_chroma=on;
+                    now_chroma=on;colour_shown=None;
                     ctl(&mut conn.socket,false,start_message(now_size.0,now_size.1,&now_display,on,now_rate.0,now_rate.1)).await?;
                     // The old session is over from here: its goodbye, which can beat the new
                     // stream.ready here, must not end the stream (owner, 2026-12-13).
@@ -776,6 +795,14 @@ pub async fn run_with(
                     "stream.ready"=>{
                         if v["codec"]!="h264"{return Err("Host did not negotiate H.264".into());}
                         events.emit(Event::FullColour(v["chroma"]=="444"))?;
+                        let got=v["chroma"]=="444";
+                        if now_chroma {
+                            if let Some(line)=colour_notice(colour_shown,got,v["colour"].as_str()) {events.emit(Event::ColourNotice(line))?;}
+                            colour_shown=Some(got);
+                        }
+                        // Which colour the host actually sends: it can turn full colour down (too little
+                        // bitrate, an encoder too slow for the taller frame) and back up.
+                        crate::connlog::note("video","colour",match (v["chroma"]=="444",now_chroma) {(true,_)=>"full colour (4:4:4)",(false,true)=>"4:2:0, full colour asked",_=>"4:2:0"},0);
                         events.emit(Event::StreamInfo {
                             width:v["w"].as_u64().unwrap_or(options.width as u64).clamp(1,8192) as u32,
                             height:v["h"].as_u64().unwrap_or(options.height as u64).clamp(1,8192) as u32,
@@ -1014,5 +1041,20 @@ mod winmm {
     unsafe extern "system" {
         pub fn timeBeginPeriod(period: u32) -> u32;
         pub fn timeEndPeriod(period: u32) -> u32;
+    }
+}
+
+#[cfg(test)]
+mod colour_notice_tests {
+    use super::colour_notice;
+    #[test]
+    fn full_colour_lines_only_when_it_changes() {
+        assert_eq!(colour_notice(None,true,None),None);
+        assert_eq!(colour_notice(Some(true),true,None),None);
+        assert_eq!(colour_notice(Some(false),false,Some("bitrate")),None);
+        assert_eq!(colour_notice(None,false,Some("bitrate")).as_deref(),Some("Full colour off · bitrate too low"));
+        assert_eq!(colour_notice(Some(true),false,Some("encoder")).as_deref(),Some("Full colour off · host encoder too slow"));
+        assert_eq!(colour_notice(Some(true),false,None).as_deref(),Some("Full colour off"));
+        assert_eq!(colour_notice(Some(false),true,None).as_deref(),Some("Full colour on"));
     }
 }

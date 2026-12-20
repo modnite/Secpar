@@ -1052,6 +1052,67 @@ mod tests {
         let chroma = &buffer[w * 2 * h..];
         assert!(chroma.iter().take(w * h / 2).all(|c| near(*c, 240)), "Cr");
     }
+    /// Full colour keeps one-pixel colour detail through a real encoder and decoder: columns that
+    /// alternate red and blue every pixel come back alternating, where 4:2:0 averages them to one
+    /// purple. Measured as the share of the source's column-to-column Cr swing that survives,
+    /// after unpacking the way clients do (Cb below the picture, Cr pairs in the chroma planes).
+    #[test]
+    fn packed_frames_keep_one_pixel_colour_detail() {
+        gst::init().unwrap();
+        for needed in ["appsrc", "x264enc", "avdec_h264", "rawvideoparse"] {
+            if gst::ElementFactory::find(needed).is_none() {
+                return eprintln!("{needed} is not installed");
+            }
+        }
+        let (w, h) = (640usize, 360usize);
+        // BGRx: even columns red, odd columns blue.
+        let mut frame = vec![0u8; w * h * 4];
+        for (i, px) in frame.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(if i % 2 == 0 { &[0, 0, 255, 0] } else { &[255, 0, 0, 0] });
+        }
+        let run = |packed: bool| -> f64 {
+            let options = VideoOptions { width: w as u32, height: h as u32, fps: 30, kbps: 6000, codecs: vec!["h264".into()], encoder: "software".into(), preset: "fast".into(), chroma444: packed };
+            let encoder = candidates(&options).into_iter().find(|e| e.factory == "x264enc").unwrap();
+            let source = format!("appsrc name=src format=time caps=video/x-raw,format=BGRx,width={w},height={h},framerate=30/1");
+            let text = description(&source, &encoder, &options, (w as u32, h as u32), packed);
+            let text = text.replace("appsink name=output", "avdec_h264 ! video/x-raw,format=I420 ! appsink name=output");
+            let pipeline = gst::parse::launch(&text).unwrap().downcast::<gst::Pipeline>().unwrap();
+            let src = pipeline.by_name("src").unwrap().downcast::<gstreamer_app::AppSrc>().unwrap();
+            let sink = pipeline.by_name("output").unwrap().downcast::<AppSink>().unwrap();
+            pipeline.set_state(gst::State::Playing).unwrap();
+            for n in 0..10u64 {
+                let mut buffer = gst::Buffer::from_slice(frame.clone());
+                buffer.get_mut().unwrap().set_pts(gst::ClockTime::from_mseconds(n * 33));
+                src.push_buffer(buffer).unwrap();
+            }
+            let _ = src.end_of_stream();
+            let mut last = None;
+            while let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_seconds(5)) {
+                last = Some(sample);
+            }
+            let _ = pipeline.set_state(gst::State::Null);
+            let sample = last.expect("a decoded frame");
+            let b = sample.buffer().unwrap().map_readable().unwrap().to_vec();
+            // Cr per pixel of the middle row, unpacked as each layout is drawn.
+            let y = h / 2;
+            let cr: Vec<f64> = if packed {
+                // I420 of a w x 2h frame: Y (w*2h), U (w/2 * h), V (w/2 * h). Chroma row y holds
+                // Cr of picture row y: pixel 2k in U, 2k+1 in V.
+                let (u, v) = (w * 2 * h, w * 2 * h + w / 2 * h);
+                (0..w).map(|x| b[if x % 2 == 0 { u } else { v } + y * (w / 2) + x / 2] as f64).collect()
+            } else {
+                let v = w * h + w / 2 * (h / 2);
+                (0..w).map(|x| b[v + (y / 2) * (w / 2) + x / 2] as f64).collect()
+            };
+            // Red's Cr is 240 and blue's 118 (BT.709 limited): a swing of 122 per column.
+            let swing: f64 = cr[8..w - 8].windows(2).map(|p| (p[1] - p[0]).abs()).sum::<f64>() / (w - 17) as f64;
+            swing / 122.0
+        };
+        let (subsampled, full) = (run(false), run(true));
+        eprintln!("one-pixel colour detail kept: 4:2:0 {:.0}%, full colour {:.0}%", subsampled * 100., full * 100.);
+        assert!(subsampled < 0.1, "4:2:0 can't hold it: {subsampled}");
+        assert!(full > 0.9, "full colour lost it: {full}");
+    }
     #[test]
     fn synthetic_video_encodes_complete_annexb_frames_and_forces_idr() {
         gst::init().unwrap();

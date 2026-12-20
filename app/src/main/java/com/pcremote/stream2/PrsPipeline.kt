@@ -115,6 +115,7 @@ class PrsPipeline(
         // Full colour: the frames are twice the picture's height, decoded into the renderer.
         val renderer = if (r.chroma == "444") com.pcremote.prs.PackedRenderer(surface, r.w, r.h) { onDecoderFailed() } else null
         packed = renderer
+        Log.i(TAG, "colour ${if (renderer != null) "full colour (4:4:4)" else "4:2:0"} ${r.w}x${r.h}")
         // A renderer with its own input takes the decoder's output directly; otherwise frame by frame.
         val direct = renderer?.input
         return VideoDecoder(direct ?: surface, r.codec, r.w, if (renderer != null) r.h * 2 else r.h, r.fps, { onDecoderFailed() }, receiver::requestIdr, appVsyncOffsetNs,
