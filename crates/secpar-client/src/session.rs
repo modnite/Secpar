@@ -476,6 +476,13 @@ pub fn host_went_away(error: &str) -> bool {
     ["Host ended the stream", "Connection closed", "Stream packets stopped arriving"].iter().any(|e| error.starts_with(e))
 }
 
+/// The host ended the stream on purpose: its owner disconnected this device, or ended a friend's
+/// session. Nothing failed, so there is nothing to retry. Matches the host's own words
+/// (secpar-host-core agent/session.rs), which 4.3.0 hosts already send.
+pub fn kicked(error: &str) -> bool {
+    ["Disconnected on the host PC", "The owner ended this session", "The owner ended the session"].iter().any(|e| error.starts_with(e))
+}
+
 /// The host answered and said no (the device was removed, pairing refused): not worth retrying.
 pub fn refused(error: &str) -> bool {
     let e = error.to_ascii_lowercase();
@@ -501,6 +508,12 @@ mod reconnect_tests {
     #[test]
     fn a_host_restart_is_worth_reconnecting_but_a_refusal_is_not() {
         assert!(super::host_went_away("Host ended the stream"));
+        assert!(super::kicked("Disconnected on the host PC"));
+        assert!(super::kicked("The owner ended this session."));
+        assert!(super::kicked("The owner ended the session."));
+        assert!(!super::kicked("Host ended the stream"));
+        assert!(!super::kicked("This PC was locked."));
+        assert!(!super::kicked("This device was removed on the host PC"));
         assert!(super::host_went_away("Connection closed"));
         assert!(super::host_went_away("Stream packets stopped arriving for 15 seconds"));
         assert!(!super::host_went_away("Host did not negotiate H.264"));

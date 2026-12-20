@@ -179,10 +179,11 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     // 2026-12-11). A host that ends it anyway says goodbye, and that restarts it as before.
     // Twenty seconds at most (the host keeps a stream that long): a computer that is really gone
     // shows the failure with Retry and Back, as before.
-    // Disconnected on the computer by its owner: leave the stream, don't ask for it again.
+    // Disconnected on the computer by its owner: leave the stream, don't ask for it again. Computers
+    // shows a notice that clears itself, without Retry.
     LaunchedEffect(agent) {
         if ((agent as? AgentState.Failed)?.reason == com.pcremote.agent.FailReason.DISCONNECTED) {
-            android.widget.Toast.makeText(ctx, R.string.pcr_conn_disconnected, android.widget.Toast.LENGTH_LONG).show()
+            com.pcremote.agent.HostEndedNotice.show(session.pc.name)
             onBack()
         }
     }

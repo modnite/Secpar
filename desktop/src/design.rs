@@ -619,20 +619,29 @@ pub fn side_nav(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], chosen:
 /// An in-app banner: a glyph, a line of text and its buttons at the right, on one surface.
 /// How long an in-app notice stays on screen before it clears itself (Android uses the same).
 pub const NOTICE_SECS: f64 = 8.0;
+/// The last part of a notice's time, over which it fades out.
+pub const NOTICE_FADE_SECS: f64 = 0.6;
 /// True once the notice `text` has been on screen for [NOTICE_SECS]: the caller then clears it as
 /// its OK would. Until then it asks for the frame that ends it.
 pub fn notice_expired(ui: &egui::Ui, text: &str) -> bool {
+    notice_left(ui, text) <= 0.0
+}
+
+/// Seconds the notice `text` has left on screen; 0 or less once it should clear. Asks for the
+/// frames that fade it out and the one that ends it.
+pub fn notice_left(ui: &egui::Ui, text: &str) -> f64 {
     let id = egui::Id::new(("notice-shown", text));
     let now = ui.ctx().input(|i| i.time);
     let since = ui.ctx().data_mut(|d| *d.get_temp_mut_or(id, now));
     let left = NOTICE_SECS - (now - since);
     if left <= 0.0 {
         ui.ctx().data_mut(|d| d.remove::<f64>(id));
-        true
+    } else if left <= NOTICE_FADE_SECS {
+        ui.ctx().request_repaint();
     } else {
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
-        false
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left - NOTICE_FADE_SECS));
     }
+    left
 }
 
 pub fn banner<R>(ui: &mut egui::Ui, icon: crate::icons::Icon, text: impl Into<egui::WidgetText>, buttons: impl FnOnce(&mut egui::Ui) -> R) -> R {

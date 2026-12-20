@@ -275,6 +275,7 @@ class MainActivity : ComponentActivity() {
                         val accountState by account.state.collectAsState()
                         val friendThumbs by account.friendThumbs.collectAsState()
                         val update by com.pcremote.update.Updater.state.collectAsState()
+                        val hostEnded by com.pcremote.agent.HostEndedNotice.text.collectAsState()
                         val accountActions = remember(account) {
                             com.pcremote.account.AccountActions(
                                 signIn = account::signIn, twoStep = account::twoStep, cancelSignIn = account::cancelSignIn, signOut = account::signOut,
@@ -333,8 +334,12 @@ class MainActivity : ComponentActivity() {
                             connection = { card -> home.connection(card.id) },
                             updates = { startActivity(Intent(this@MainActivity, com.pcremote.update.UpdatesActivity::class.java)) },
                         ), shown, accountActions, update = update,
-                            notice = crashNote,
-                            dismissNotice = { crashNote = null; com.pcremote.account.CrashReports.clearNotice(applicationContext) },
+                            notice = crashNote ?: hostEnded,
+                            noticeIcon = if (crashNote == null && hostEnded != null) R.drawable.lucide_log_out else R.drawable.lucide_check,
+                            dismissNotice = {
+                                if (crashNote != null) { crashNote = null; com.pcremote.account.CrashReports.clearNotice(applicationContext) }
+                                else com.pcremote.agent.HostEndedNotice.text.value = null
+                            },
                             pings = pings,
                             friends = { com.pcremote.account.FriendsPage(shown, accountActions, alertsOn = alertsOn) },
                             settings = { com.pcremote.settings.SettingsPage(settings,
