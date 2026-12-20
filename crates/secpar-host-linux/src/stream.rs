@@ -392,6 +392,7 @@ impl Stream {
         let mut bitrate = bitrate;
         std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
+            let mut up = secpar_stream::uplink::Counter::default();
             let mut seen = None::<u64>;
             let mut last_rx = Instant::now();
             let begun = Instant::now();
@@ -431,6 +432,7 @@ impl Stream {
                     continue;
                 }
                 last_rx = Instant::now();
+                up.on_packet(h.seq, h.flags & secpar_stream::header::PATH_TEST != 0);
                 match h.typ {
                     Type::Probe if p.len() >= 16 && h.flags & secpar_stream::header::PATH_TEST != 0 => {
                         // A client timing another path: answer there, the stream stays put.
@@ -438,9 +440,11 @@ impl Stream {
                     }
                     Type::Probe if p.len() >= 16 => {
                         *rx_shared.peer.lock().unwrap() = Some(from);
-                        let mut reply = [0u8; 16];
+                        // Bytes 16-23: what reached us, for the client's loss on the way up.
+                        let mut reply = [0u8; 24];
                         reply[..8].copy_from_slice(&now_us().to_be_bytes());
-                        reply[8..].copy_from_slice(&p[..8]);
+                        reply[8..16].copy_from_slice(&p[..8]);
+                        reply[16..].copy_from_slice(&up.tail());
                         rx_shared.send(header(Type::Probe, 0), &reply);
                     }
                     Type::Input => {

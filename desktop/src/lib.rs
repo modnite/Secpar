@@ -425,6 +425,8 @@ struct App {
     video_log: (Instant, u64, u32),
 
     stream_stats: Option<(Option<u16>,f32,f32)>,
+    /// Packet loss in tenths of a percent: down (host to here), up (here to host, None from older hosts).
+    stream_loss: Option<(u16,Option<u16>)>,
     /// The stream's recent round trips, oldest first: the ping bars in the stats strip.
     rtt_history: std::collections::VecDeque<Option<u16>>,
     options: Options,
@@ -631,6 +633,7 @@ impl App {
             video_log: (Instant::now(), 0, 0),
 
             stream_stats: None,
+            stream_loss: None,
             rtt_history: Default::default(),
             options,
             displays: vec![],
@@ -690,7 +693,7 @@ impl App {
             app.texture=Some(ctx.load_texture("Stream sample",image,TextureOptions::LINEAR));
             app.client.device_cursors=std::env::var_os("SECPAR_REVIEW_DEVICE_CURSORS").is_some();
             app.dimensions=[1280,720];app.stream_fps=60;app.status="Direct".into();
-            app.client.active_decoder=Some("H.264 · software".into());app.stream_stats=Some((Some(6),18.4,60.));app.rtt_history=[6,7,6,8,7,6,31,7,8,7,6,7,8,7,6,6].map(Some).into_iter().collect();
+            app.client.active_decoder=Some("H.264 · software".into());app.stream_stats=Some((Some(6),18.4,60.));app.stream_loss=Some((4,Some(0)));app.rtt_history=[6,7,6,8,7,6,31,7,8,7,6,7,8,7,6,6].map(Some).into_iter().collect();
             app.displays=vec![("1".into(),"Display 1".into()),("2".into(),"Display 2".into())];app.display="1".into();
             // A host that offers microphones and cameras, so the bar shows those buttons.
             app.host_caps=vec!["mic".into(),"cam".into()];
@@ -866,7 +869,7 @@ impl App {
         let clipboard=self.client.clipboard && guest.as_ref().is_none_or(|g|g.allows("clipboard"));
         self.clipboard=clipboard.then(secpar_clipboard::Bridge::start);
         self.notice=None;self.connection_error=None;self.pad_unsupported=false;
-        self.stream_stats=None;self.rtt_history.clear();
+        self.stream_stats=None;self.stream_loss=None;self.rtt_history.clear();
         let options = Options {
             audio: self.client.audio && guest.as_ref().is_none_or(|g|g.allows("audio")),
             chroma444: self.client.full_colour,
@@ -1407,8 +1410,9 @@ impl App {
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(width as f32 / 2. / scale, height as f32 / 2. / scale)));
                     }
                 },
-                Event::Stats{rtt_ms,mbps,received_fps}=>{
+                Event::Stats{rtt_ms,mbps,received_fps,down_loss,up_loss}=>{
                     self.stream_stats=Some((rtt_ms,mbps,received_fps));
+                    self.stream_loss=Some((down_loss,up_loss));
                     if rtt_ms.is_some() {
                         self.rtt_history.push_back(rtt_ms);
                         while self.rtt_history.len()>previews::PING_HISTORY {self.rtt_history.pop_front();}

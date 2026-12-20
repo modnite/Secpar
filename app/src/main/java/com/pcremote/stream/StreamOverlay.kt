@@ -270,7 +270,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                 if (state.filesOffered) Glyph(R.drawable.lucide_folder, if (state.filesOpen) "Close Files" else "Files on this computer", on = state.filesOpen) {
                     closeMenu(); state.filesOpen = !state.filesOpen
                 }
-                // Colour, Send logs, Stream details, picture in picture and the special keys: one More menu.
+                // Colour, Send logs, Stats for nerds, picture in picture and the special keys: one More menu.
                 var moreX by remember { mutableStateOf(0f) }
                 Box(Modifier.onGloballyPositioned { moreX = it.positionInRoot().x }) {
                     Glyph(R.drawable.lucide_ellipsis, "More", on = openPage == MenuPage.MORE || openPage == MenuPage.STATS) {
@@ -351,7 +351,7 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
                     StreamMenuRow(R.drawable.lucide_palette, "Full colour (4:4:4)", checked = state.fullColour) {
                         state.fullColour = !state.fullColour; a.setFullColour(state.fullColour); close()
                     }
-                    StreamMenuRow(R.drawable.lucide_chart_no_axes_column_increasing, "Stream details", arrow = true) { open(MenuPage.STATS) }
+                    StreamMenuRow(R.drawable.lucide_chart_no_axes_column_increasing, MenuRow.STREAM_STATS.label, arrow = true) { open(MenuPage.STATS) }
                     if (state.canPip) StreamMenuRow(R.drawable.lucide_picture_in_picture_2, "Picture in picture") { close(); a.pictureInPicture() }
                     StreamMenuRow(R.drawable.lucide_file_up, if (state.sendingLogs) "Sending logs…" else "Send logs") {
                         if (!state.sendingLogs) {

@@ -73,7 +73,9 @@ pub enum Event {
     FullColour(bool),
     /// Full colour was asked for and the host turned it off or back on: a short line to show.
     ColourNotice(String),
-    Stats {rtt_ms:Option<u16>,mbps:f32,received_fps:f32},
+    /// Loss in tenths of a percent: `down_loss` host to this device, `up_loss` this device to the host
+    /// (None until a host that counts it has answered twice).
+    Stats {rtt_ms:Option<u16>,mbps:f32,received_fps:f32,down_loss:u16,up_loss:Option<u16>},
     /// Latest rumble (large, small motor) the host asked for, per controller id 0..=3.
     Rumble([(u8,u8);4]),
     /// Whether the host can create virtual controllers. Sent once, only when the host listed its abilities.
@@ -652,6 +654,9 @@ pub async fn run_with(
     );
     let (mut high_seq, mut report_base, mut received, mut last_frame, mut rtt) =
         (None::<u32>, 0u32, 0u32, 0u32, 0u16);
+    // Packets expected and missing since the last stats sample, and the host's counts of ours.
+    let (mut stats_expected, mut stats_missing) = (0u32, 0u32);
+    let mut up_loss = secpar_stream::uplink::Loss::default();
     let mut last_packet = Instant::now();
     let mut received_authenticated=false;
     let mut turn_started = false;
@@ -878,7 +883,7 @@ pub async fn run_with(
                         else{events.emit(Event::Audio{packet,received_at:Instant::now()})?;}
                     },
                     Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{paths.other(((now-echo)/1000).min(u16::MAX as u64) as u16);}},
-                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_window.add(now-echo);r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
+                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());up_loss.on_answer(&plain[16..]);let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_window.add(now-echo);r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
                     Type::Cursor if plain.len()>=5=>events.emit(Event::Cursor{x:i16::from_be_bytes(plain[..2].try_into().unwrap()),y:i16::from_be_bytes(plain[2..4].try_into().unwrap()),visible:plain[4]!=0})?,
                     // A stream this device just asked to restart (full colour, another screen) says goodbye
                     // on its way out; the new one follows on the control connection.
@@ -892,7 +897,9 @@ pub async fn run_with(
                 events.flush()?;
                 if stats_at.elapsed()>=Duration::from_millis(500) {
                     let seconds=stats_at.elapsed().as_secs_f32();
-                    events.emit(Event::Stats{rtt_ms:rtt_known.then_some(rtt),mbps:stats_bytes as f32*8./seconds/1_000_000.,received_fps:stats_frames as f32/seconds})?;
+                    let down_loss=if stats_expected==0 {0} else {(stats_missing as u64*1000/stats_expected as u64).min(1000) as u16};
+                    events.emit(Event::Stats{rtt_ms:rtt_known.then_some(rtt),mbps:stats_bytes as f32*8./seconds/1_000_000.,received_fps:stats_frames as f32/seconds,down_loss,up_loss:up_loss.permille()})?;
+                    (stats_expected,stats_missing)=(0,0);
                     log_bytes+=stats_bytes;log_frames+=stats_frames;
                     stats_at=Instant::now();stats_bytes=0;stats_frames=0;
                 }
@@ -932,7 +939,7 @@ pub async fn run_with(
                     if queue_route!=peer.confirmed {queue_route=peer.confirmed;queue.reset(Instant::now());}
                     for (capture_us,arrived) in r.assembler.arrivals.drain(..){queue.add(capture_us,arrived);}
                     if probe_at.elapsed()>Duration::from_millis(if peer.confirmed.is_some(){500}else{200}){probe_at=Instant::now();let mut body=(start.elapsed().as_micros() as u64).to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());emit(r,&peer,Type::Probe,&body)?;}
-                    if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};let mut body=[0;16];body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());body[12..14].copy_from_slice(&queue.take_ms().to_be_bytes());body[14..16].copy_from_slice(&(expected.min(u16::MAX as u32) as u16).to_be_bytes());emit(r,&peer,Type::Report,&body)?;report_base=high_seq.unwrap_or(0);received=0;}
+                    if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};stats_expected=stats_expected.saturating_add(expected);stats_missing=stats_missing.saturating_add(expected.saturating_sub(received));let mut body=[0;16];body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());body[12..14].copy_from_slice(&queue.take_ms().to_be_bytes());body[14..16].copy_from_slice(&(expected.min(u16::MAX as u32) as u16).to_be_bytes());emit(r,&peer,Type::Report,&body)?;report_base=high_seq.unwrap_or(0);received=0;}
                     if (r.assembler.needs_keyframe() || r.assembler.recover || events.needs_keyframe()) && idr_at.elapsed()>Duration::from_millis(250){idr_at=Instant::now();log_keys+=1;
                         // Only a lost frame on a refreshing stream: [1], a refresh sweep heals it. Anything else needs a key frame.
                         let sweep=!(r.assembler.needs_keyframe()||events.needs_keyframe());
@@ -945,7 +952,7 @@ pub async fn run_with(
                     if path_test && other_ok && test_at.elapsed()>Duration::from_secs(1) && switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(10)) {
                         test_at=Instant::now();
                         let mut body=(start.elapsed().as_micros() as u64).to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());
-                        if let Some(pkt)=r.seal_flags(Type::Probe,secpar_stream::header::PATH_TEST,&body){peer.send_on(&pkt,addr,!via);}
+                        up_loss.sent_test(r.next_seq());if let Some(pkt)=r.seal_flags(Type::Probe,secpar_stream::header::PATH_TEST,&body){peer.send_on(&pkt,addr,!via);}
                         if paths.other_faster() {
                             peer.confirmed=Some((addr,!via));switched_at=Some(Instant::now());paths=PathTimes::default();
                             crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if via{"switched_direct"}else{"switched_relay"},start.elapsed().as_millis() as u64);
