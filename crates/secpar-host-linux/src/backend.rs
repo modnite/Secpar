@@ -129,11 +129,29 @@ fn login_entry(on: bool) -> std::io::Result<()> {
 fn host_port() -> u16 {
     std::env::var("SECPAR_HOST_PORT").ok().and_then(|p| p.parse().ok()).filter(|p| *p != 0).unwrap_or(48999)
 }
+/// The host's own runtime. The desktop app calls in from single-threaded UI runtimes; run there,
+/// one blocking step anywhere (a screen-sharing pipeline stopping, a router that is slow to answer)
+/// held up rendezvous, check-ins and every friend's session with it, and the computer went offline
+/// for friends until Secpar restarted.
+static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_name("secpar-host")
+        .enable_all()
+        .build()
+        .expect("host runtime")
+});
 pub async fn call(command: &str, args: Value) -> Result<Value, String> {
-    let backend = HOST
-        .get_or_try_init(|| async { Backend::start(config_directory()?).await })
-        .await?;
-    backend.command(command, args).await
+    let command = command.to_string();
+    RUNTIME
+        .spawn(async move {
+            let backend = HOST
+                .get_or_try_init(|| async { Backend::start(config_directory()?).await })
+                .await?;
+            backend.command(&command, args).await
+        })
+        .await
+        .map_err(|_| "The hosting service stopped".to_string())?
 }
 struct Backend {
     store: Arc<Mutex<Store>>,

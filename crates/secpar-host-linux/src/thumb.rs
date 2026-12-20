@@ -133,7 +133,18 @@ impl<P: Push> Thumbs<P> {
 
     /// Closes the capture session, waiting for a grab in progress. Called before a stream starts.
     pub async fn release(&self) {
-        self.0.capture.lock().await.take();
+        // The stream opens its own screen sharing next: wait until this one is gone.
+        if let Some(capture) = self.0.capture.lock().await.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(capture)).await;
+        }
+    }
+}
+
+/// Ends a preview capture off the async threads: stopping a PipeWire pipeline can wait on the
+/// compositor for a long time, and nothing else on the host should wait with it.
+fn close<T: Send + 'static>(capture: Option<T>) {
+    if let Some(capture) = capture {
+        tokio::task::spawn_blocking(move || drop(capture));
     }
 }
 
@@ -155,14 +166,14 @@ async fn run<P: Push>(inner: Arc<Inner<P>>) {
                 _ = tokio::time::sleep_until(deadline) => break,
                 _ = inner.wake.notified() => {
                     if no_subscribers(&inner) {
-                        inner.capture.lock().await.take();
+                        close(inner.capture.lock().await.take());
                         return;
                     }
                 }
             }
         }
         if no_subscribers(&inner) {
-            inner.capture.lock().await.take();
+            close(inner.capture.lock().await.take());
             return;
         }
     }
@@ -170,7 +181,7 @@ async fn run<P: Push>(inner: Arc<Inner<P>>) {
 
 async fn tick<P: Push>(inner: &Arc<Inner<P>>) {
     if (inner.busy)() {
-        inner.capture.lock().await.take();
+        close(inner.capture.lock().await.take());
         return;
     }
     let mut slot = inner.capture.lock().await;
