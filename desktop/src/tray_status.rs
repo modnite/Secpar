@@ -155,7 +155,7 @@ pub struct Notice {
 }
 
 /// How long someone must be gone before "Disconnected": a quick reconnect shows nothing.
-const GONE_AFTER: Duration = Duration::from_secs(4);
+const GONE_AFTER: Duration = Duration::from_secs(2);
 
 /// Who joined and who left between calls. The first list only learns who is already on, so
 /// sessions running when Secpar starts are not announced.
@@ -199,10 +199,96 @@ impl ViewerWatch {
         *on = current;
         out
     }
-    /// True while someone who left may still be announced, so the caller checks again.
+    /// True while someone who left may still be announced.
+    #[cfg(test)]
     pub fn pending(&self) -> bool {
         !self.leaving.is_empty()
     }
+}
+
+/// How often the watcher asks the host who is connected.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+
+/// Who is connected, read from the host on a thread of its own, with the popups shown there.
+/// The window draws no frames while it is hidden in the tray, so a check tied to its frames
+/// held the popups back until something woke it, then showed them all at once.
+pub struct Watcher {
+    shared: std::sync::Arc<std::sync::Mutex<Shared>>,
+}
+#[derive(Default)]
+struct Shared {
+    owner: Option<String>,
+    viewers: Option<Vec<(String, String)>>,
+    notes: Vec<Notice>,
+}
+impl Watcher {
+    /// Starts watching; `wake` runs whenever the list changes or a popup was shown.
+    pub fn start(wake: impl Fn() + Send + 'static) -> Self {
+        let shared: std::sync::Arc<std::sync::Mutex<Shared>> = Default::default();
+        let mine = std::sync::Arc::downgrade(&shared);
+        let _ = std::thread::Builder::new().name("secpar-viewers".into()).spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            let mut watch = ViewerWatch::default();
+            loop {
+                // Ends with the window or tray that started it.
+                let Some(shared) = mine.upgrade() else { return };
+                let owner = shared.lock().unwrap().owner.clone();
+                drop(shared);
+                let state = runtime.block_on(read_state());
+                let viewers = state.ok().map(|state| viewers_from_state(&state, owner.as_deref()));
+                let notes = announce(&mut watch, viewers.as_deref());
+                let Some(shared) = mine.upgrade() else { return };
+                let changed = {
+                    let mut shared = shared.lock().unwrap();
+                    let changed = shared.viewers != viewers || !notes.is_empty();
+                    shared.viewers = viewers;
+                    shared.notes.extend(notes);
+                    changed
+                };
+                drop(shared);
+                if changed { wake(); }
+                std::thread::sleep(LOOK_EVERY);
+            }
+        });
+        Self { shared }
+    }
+    /// The owner's username, for labels such as "che on Pixel 8".
+    pub fn set_owner(&self, owner: Option<&str>) {
+        let mut shared = self.shared.lock().unwrap();
+        if shared.owner.as_deref() != owner { shared.owner = owner.map(str::to_owned); }
+    }
+    /// Who is connected now; None until the host has answered.
+    pub fn viewers(&self) -> Option<Vec<(String, String)>> {
+        self.shared.lock().unwrap().viewers.clone()
+    }
+    /// The popups shown since the last call, for the window's banner.
+    pub fn take_notes(&self) -> Vec<Notice> {
+        std::mem::take(&mut self.shared.lock().unwrap().notes)
+    }
+}
+
+async fn read_state() -> Result<serde_json::Value, String> {
+    #[cfg(windows)]
+    return crate::local_host::call_for("get_state", serde_json::Value::Null, 2).await;
+    #[cfg(not(windows))]
+    return crate::local_host::call("get_state", serde_json::Value::Null).await;
+}
+
+/// Friends and the owner's connected devices in the host's state: (session id, label). Friends
+/// read "@bob (friend)", devices "che on Pixel 8" (just "Pixel 8" without the owner's name).
+pub fn viewers_from_state(state: &serde_json::Value, owner: Option<&str>) -> Vec<(String, String)> {
+    ["friends", "devices"].into_iter().flat_map(|kind| {
+        state[kind].as_array().into_iter().flatten().filter_map(move |entry| {
+            if kind == "devices" && entry["connected"].as_bool() != Some(true) { return None; }
+            let name = entry["name"].as_str()?;
+            let label = match (kind, owner) {
+                ("friends", _) => format!("{name} (friend)"),
+                (_, Some(owner)) => format!("{owner} on {name}"),
+                _ => name.to_owned(),
+            };
+            Some((entry["id"].as_str()?.to_owned(), label))
+        })
+    }).collect()
 }
 
 /// Shows a popup for each join and leave in `viewers` (None: the host did not answer).
@@ -255,6 +341,17 @@ mod tests {
     }
 
     #[test]
+    fn the_hosts_state_becomes_labelled_viewers() {
+        let state = serde_json::json!({
+            "friends": [{"id": "f1", "name": "@sam", "connected": true}],
+            "devices": [{"id": "d1", "name": "Pixel 8", "connected": true}, {"id": "d2", "name": "Laptop", "connected": false}],
+        });
+        assert_eq!(viewers_from_state(&state, Some("che")), list(&[("f1", "@sam (friend)"), ("d1", "che on Pixel 8")]));
+        assert_eq!(viewers_from_state(&state, None), list(&[("f1", "@sam (friend)"), ("d1", "Pixel 8")]));
+        assert!(viewers_from_state(&serde_json::json!({}), None).is_empty());
+    }
+
+    #[test]
     fn joins_and_leaves_are_announced_once_and_quick_reconnects_are_not() {
         let t = Instant::now();
         let mut w = ViewerWatch::default();
@@ -270,7 +367,8 @@ mod tests {
         // The phone leaves for good.
         assert!(w.update(&list(&[("f1", "@bob (friend)")]), t + Duration::from_secs(3)).is_empty());
         assert!(w.pending());
-        let left = w.update(&list(&[("f1", "@bob (friend)")]), t + Duration::from_secs(8));
+        assert!(w.update(&list(&[("f1", "@bob (friend)")]), t + Duration::from_millis(4500)).is_empty(), "still in the grace");
+        let left = w.update(&list(&[("f1", "@bob (friend)")]), t + Duration::from_secs(5));
         assert_eq!(left, vec![Notice { key: "off:d1".into(), id: "d1".into(), title: "Disconnected", body: "che on Pixel".into() }]);
         assert!(!w.pending());
         // A host that stops answering starts over without announcing everyone again.
