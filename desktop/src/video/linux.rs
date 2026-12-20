@@ -40,6 +40,12 @@ pub struct Hardware {
     pending: Arc<Mutex<VecDeque<Pending>>>,
     failed: Arc<AtomicBool>,
     progressed: Arc<AtomicBool>,
+    /// A picture has come out since the pipeline started or was reset. VA-API on older Intel GPUs
+    /// takes well over 250 ms for its first picture, which read as a stall and sent every stream
+    /// to software decoding within a second of starting.
+    warmed: Arc<AtomicBool>,
+    /// When the pipeline started or was last reset.
+    since: Instant,
     slow: Arc<AtomicBool>,
     times: Arc<Mutex<DecodeTimes>>,
 }
@@ -51,7 +57,7 @@ impl Hardware {
         let input = pipeline.by_name("input").ok_or(())?.downcast::<AppSrc>().map_err(|_| ())?;
         let output = pipeline.by_name("output").ok_or(())?.downcast::<AppSink>().map_err(|_| ())?;
         let hardware = Self { pipeline, input, output, sequence:0, epoch:None, last_pts:None,
-            asynchronous:false, pending:Arc::new(Mutex::new(VecDeque::new())), failed:Arc::new(AtomicBool::new(false)), progressed:Arc::new(AtomicBool::new(false)),
+            asynchronous:false, pending:Arc::new(Mutex::new(VecDeque::new())), failed:Arc::new(AtomicBool::new(false)), progressed:Arc::new(AtomicBool::new(false)), warmed:Arc::new(AtomicBool::new(false)), since:Instant::now(),
             slow:Arc::new(AtomicBool::new(false)), times:Arc::default() };
         hardware.pipeline.set_state(gst::State::Playing).map_err(|_| ())?;
         Ok(hardware)
@@ -82,6 +88,7 @@ impl Hardware {
         let pending=self.pending.clone();
         let failed=self.failed.clone();
         let progressed=self.progressed.clone();
+        let warmed=self.warmed.clone();
         let slow=self.slow.clone();
         let times=self.times.clone();
         self.output.set_callbacks(AppSinkCallbacks::builder().new_sample(move |sink| {
@@ -95,6 +102,7 @@ impl Hardware {
                     queued.drain(..=at).last().unwrap()
                 };
                 progressed.store(true,Ordering::Relaxed);
+                warmed.store(true,Ordering::Relaxed);
                 let now = Instant::now();
                 let exceeded = times.lock().unwrap().record(now, now.duration_since(frame.submitted) > frame.limit);
                 if exceeded && !slow.swap(true, Ordering::AcqRel) {
@@ -109,6 +117,8 @@ impl Hardware {
         self.asynchronous=true;
     }
     pub fn take_progress(&self)->bool {self.progressed.swap(false,Ordering::Relaxed)}
+    /// No picture yet, in the first 3 s: a full queue then is the GPU starting up, not a stall.
+    pub fn warming(&self)->bool {!self.warmed.load(Ordering::Relaxed) && self.since.elapsed()<Duration::from_secs(3)}
     pub(super) fn async_fault(&self) -> Option<AsyncFault> {
         if self.failed.load(Ordering::Acquire) {
             Some(AsyncFault::Device)
@@ -123,6 +133,8 @@ impl Hardware {
         self.pending.lock().unwrap().clear();
         self.failed.store(false,Ordering::Relaxed);
         self.progressed.store(false,Ordering::Relaxed);
+        self.warmed.store(false,Ordering::Relaxed);
+        self.since=Instant::now();
         self.slow.store(false,Ordering::Relaxed);
         self.times.lock().unwrap().0.clear();
         self.epoch=None;self.last_pts=None;
@@ -145,7 +157,7 @@ impl Hardware {
         if self.input.property::<u64>("current-level-buffers")>=8 {return Err(Failure::Backpressure);}
         if self.asynchronous {
             let queued=self.pending.lock().unwrap();
-            if queued.len()>=8 || queued.front().is_some_and(|p|p.submitted.elapsed()>Duration::from_millis(250)) {return Err(Failure::Backpressure);}
+            if queued.len()>=8 || queued.front().is_some_and(|p|p.submitted.elapsed()>Duration::from_millis(if self.warmed.load(Ordering::Relaxed) {250} else {2000})) {return Err(Failure::Backpressure);}
         }
         let epoch=*self.epoch.get_or_insert(capture_us);
         let pts=capture_us.saturating_sub(epoch).saturating_mul(1000)
