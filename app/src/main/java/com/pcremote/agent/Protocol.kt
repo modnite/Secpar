@@ -122,6 +122,8 @@ sealed interface Msg {
         val cands: List<String> = emptyList(),
         /** "444" when frames carry full colour packed into twice [h]; null for normal colour. */
         val chroma: String? = null,
+        /** Why full colour is off when it was asked for: "bitrate", "encoder" or "size". */
+        val colour: String? = null,
     ) : Msg
     @Serializable @SerialName("stream.cand") data class StreamCand(val c: String) : Msg
     @Serializable @SerialName("remote") data class Remote(val url: String, val dev: String, val ticket: String) : Msg

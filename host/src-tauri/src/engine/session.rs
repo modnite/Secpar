@@ -464,9 +464,10 @@ struct ReadyInfo {
 }
 
 impl ReadyInfo {
-    fn msg(&self, (w, h): (u32, u32), packed: bool) -> ServerMsg {
+    fn msg(&self, (w, h): (u32, u32), packed: bool, colour_off: Option<&str>) -> ServerMsg {
         ServerMsg::StreamReady {
             chroma: packed.then(|| "444".into()),
+            colour: colour_off.filter(|_| !packed).map(Into::into),
             codec: codec_name(self.codec).into(),
             w,
             h,
@@ -499,6 +500,9 @@ struct Video {
     shown: capture::Display,
     /// Frames carry 4:4:4 packed: the encoder's frame is twice the picture's height.
     packed: bool,
+    /// Why full colour is off for a viewer who asked for it ("bitrate", "encoder", "size"):
+    /// `stream.ready` carries it, so the client can say so.
+    colour_off: Option<&'static str>,
 }
 
 impl Video {
@@ -543,7 +547,8 @@ impl Video {
         }
         let (enc,packed)=encoder.ok_or_else(||err("no_encoder",&failure))?;
         let (codec, frame, retains) = (enc.codec(), enc.size, enc.retains_conversion_input());
-        Ok(Video { dev, ctx, luid, cap, enc: Some(enc), codec, frame, retains, base, fps, shown, packed })
+        let colour_off = if packed || !p.chroma444 { None } else if !fits { Some("bitrate") } else if !can_pack(base) { Some("size") } else { Some("encoder") };
+        Ok(Video { dev, ctx, luid, cap, enc: Some(enc), codec, frame, retains, base, fps, shown, packed, colour_off })
     }
 
     /// The picture the client shows: the encoder's frame without the packing.
@@ -584,7 +589,7 @@ impl Video {
     }
 
     fn info(&self) -> GroupInfo {
-        GroupInfo { shown: self.shown.id.clone(), codec: self.codec, packed: self.packed, fps: self.fps, base: self.base, picture: self.picture() }
+        GroupInfo { shown: self.shown.id.clone(), codec: self.codec, packed: self.packed, colour_off: self.colour_off, fps: self.fps, base: self.base, picture: self.picture() }
     }
 
     /// Points the viewer's input at the display and lists the displays, with the pointer's shape.
@@ -601,7 +606,7 @@ impl Video {
         let now = (self.codec, self.picture(), self.packed);
         if always || m.announced != Some(now) {
             m.ready.codec = now.0;
-            (m.notify)(m.ready.msg(now.1, now.2));
+            (m.notify)(m.ready.msg(now.1, now.2, self.colour_off.filter(|_| m.p.chroma444)));
             m.announced = Some(now);
         }
     }
@@ -804,6 +809,7 @@ impl Video {
                 } else if self.packed && busy && avg * 100 > interval * 60 {
                     crate::log::line(&format!("stream: full colour takes {:.0} ms a frame, too slow for {} fps; switching to 4:2:0", avg.as_secs_f64() * 1000., self.fps));
                     self.packed = false;
+                    self.colour_off = Some("encoder");
                     reopen = true;
                 } else if !settings.no_refresh && lanes.iter().any(|l| l.enc.refreshing()) && busy && avg * 100 > interval * 85 {
                     crate::log::line(&format!("stream: gradual refresh slows this encoder ({:.0} ms a frame); recovering with key frames instead", avg.as_secs_f64() * 1000.));
@@ -837,6 +843,7 @@ impl Video {
                 } else if thin_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5) {
                     crate::log::line(&format!("stream: {} kbps is too little for full colour; switching to 4:2:0", thinnest));
                     self.packed = false;
+                    self.colour_off = Some("bitrate");
                     (thin_off, thin_since, wide_since) = (true, None, None);
                     reopen = true;
                 }
@@ -851,6 +858,7 @@ impl Video {
                 } else if wide_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(20) {
                     crate::log::line(&format!("stream: {} kbps has room for full colour again; switching back", thinnest));
                     self.packed = true;
+                    self.colour_off = None;
                     (thin_off, wide_since) = (false, None);
                     reopen = true;
                 }
@@ -878,6 +886,7 @@ impl Video {
                         Some(e) if self.packed => {
                             crate::log::line(&format!("stream: no full colour encoder at the new size ({}); using 4:2:0", e.message()));
                             self.packed = false;
+                            self.colour_off = Some("encoder");
                             thin_off = false;
                         }
                         Some(e) => {
@@ -1380,6 +1389,7 @@ struct GroupInfo {
     shown: String,
     codec: Codec,
     packed: bool,
+    colour_off: Option<&'static str>,
     fps: u32,
     base: (u32, u32),
     picture: (u32, u32),
@@ -1780,7 +1790,7 @@ impl StreamSession {
                 });
             }));
         }
-        Ok((ready.msg(info.picture, info.packed), StreamSession { sh, threads, rect: p.rect.clone(), cap: None }))
+        Ok((ready.msg(info.picture, info.packed, info.colour_off.filter(|_| p.chroma444)), StreamSession { sh, threads, rect: p.rect.clone(), cap: None }))
     }
 
     /// A phone candidate from `stream.cand`: punch towards it too, restarting the window.

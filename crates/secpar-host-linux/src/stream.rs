@@ -495,6 +495,7 @@ impl Stream {
         eprintln!("secpar: stream colour {}", if info.packed { "full colour (4:4:4)" } else if options.chroma444 { "4:2:0, full colour asked" } else { "4:2:0" });
         let ready_template = ServerMsg::StreamReady {
             chroma: info.packed.then(|| "444".into()),
+            colour: (options.chroma444 && !info.packed).then(|| if full_colour { "encoder" } else { "bitrate" }.into()),
             codec: codec_name.clone(),
             w: width,
             h: height,

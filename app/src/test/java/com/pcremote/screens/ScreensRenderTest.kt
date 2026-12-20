@@ -137,13 +137,14 @@ class ScreensRenderTest {
         Box(Modifier.fillMaxSize().background(com.pcremote.ui.theme.LocalMidnight.current.bg).padding(20.dp)) { NearbyList(rows, waiting, error, {}) { _, _ -> } }
     }
 
-    private fun overlay(menu: Boolean, perf: Boolean, open: com.pcremote.stream.MenuPage? = null, x: Int = 0): @Composable () -> Unit = {
+    private fun overlay(menu: Boolean, perf: Boolean, open: com.pcremote.stream.MenuPage? = null, x: Int = 0, colour: String? = null): @Composable () -> Unit = {
         val state = ToolbarState().apply {
             connected = true; pcName = "Studio computer"; showPerf = perf
             perfText = "6 ms · 1280 × 720 · 60 fps · 18.4 Mb/s"
             perfDetails = "1280 × 720\n60 fps\nDirect\n18.4 Mbps"
             rttHistory = listOf(6, 7, 6, 5, 9, 6, 6, 8, 6, 6, 7, 6)
             micOffered = true; camOffered = true; filesOffered = true; canPip = true
+            colourNotice = colour
         }
         val acts = object : ToolbarActions {
             override fun shortcut(s: com.pcremote.stream.Shortcut) {}
@@ -193,6 +194,10 @@ class ScreensRenderTest {
         ) }.toTypedArray(),
         "stream-closed" to overlay(menu = false, perf = false),
         "stream-bar" to overlay(menu = false, perf = true),
+        // Full colour turned off or back on by the host: the fading line, bar closed and open.
+        "stream-colour-off" to overlay(menu = false, perf = false, colour = "Full colour off · bitrate too low"),
+        "stream-colour-off-bar" to overlay(menu = false, perf = true, colour = "Full colour off · host encoder too slow"),
+        "stream-colour-on" to overlay(menu = false, perf = false, colour = "Full colour on"),
         "stream-quality" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.RESOLUTION, x = 90),
         "stream-more" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.MORE, x = 400),
         "stream-sound" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.AUDIO, x = 200),

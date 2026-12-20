@@ -65,6 +65,8 @@ class ToolbarState {
     var logsAnswer by mutableStateOf<String?>(null)
     /** A short line under the stream bar that fades, like "Logs sent". */
     var notice by mutableStateOf<String?>(null)
+    /** Full colour turned off or back on: the same fading line, with the palette glyph. */
+    var colourNotice by mutableStateOf<String?>(null)
     /** Ctrl+Alt+S hides the Secpar button. */
     var buttonHidden by mutableStateOf(false)
     val bar = KeyboardBarModel()

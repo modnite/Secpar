@@ -50,6 +50,10 @@ class StreamController(
     private var request: StreamRequest? = null
     private var listen: Job? = null
     private var timeout: Job? = null
+    /** Whether the last `stream.ready` since full colour was asked for carried it. */
+    private var colourShown: Boolean? = null
+    /** Full colour asked for and turned off or back on by the host: a short line to show. */
+    @Volatile var onColourNotice: (String) -> Unit = {}
 
     /**
      * Asks for the same stream in normal colour: full colour asked more of this device than it can
@@ -58,14 +62,14 @@ class StreamController(
     fun dropFullColour(): Boolean {
         val r = request ?: return false
         if (!r.fullColour) return false
-        request = r.copy(fullColour = false)
+        request = r.copy(fullColour = false); colourShown = null
         timeout?.cancel(); teardown(); send(Msg.StreamStop)
         ask()
         return true
     }
 
     fun start(r: StreamRequest) {
-        request = r
+        request = r; colourShown = null
         if (listen == null) listen = scope.launch { incoming.collect(::onMsg) }
         ask()
     }
@@ -100,6 +104,11 @@ class StreamController(
                     pipeline = pipelines(m) { scope.launch { decoderFailed(codec) } }
                 }
                 _ui.value = StreamUi.Streaming(m.codec, m.w, m.h, m.fps)
+                if (request?.fullColour == true) {
+                    val got = m.chroma == "444"
+                    colourNotice(colourShown, got, m.colour)?.let { onColourNotice(it) }
+                    colourShown = got
+                }
             }
             is Msg.StreamError -> if (_ui.value !is StreamUi.Streaming || m.code != "busy") {
                 timeout?.cancel(); teardown(); _ui.value = StreamUi.Failed(m.code, m.msg)
@@ -130,7 +139,7 @@ class StreamController(
     fun setFullColour(on: Boolean): Boolean {
         val r = request ?: return false
         if (r.fullColour == on) return false
-        request = r.copy(fullColour = on)
+        request = r.copy(fullColour = on); colourShown = null
         timeout?.cancel(); teardown(); send(Msg.StreamStop)
         ask()
         return true
@@ -166,4 +175,19 @@ class StreamController(
     private companion object { const val ASK_EVERY_MS = 1_500L }
 
     private fun teardown() { pipeline?.close(); pipeline = null; session = null }
+}
+
+/**
+ * The line to show when a `stream.ready` changes full colour that was asked for: off (with the
+ * host's reason) on the first ready or after it was on, back on after it was off.
+ */
+internal fun colourNotice(before: Boolean?, now: Boolean, why: String?): String? = when {
+    before == false && now -> "Full colour on"
+    before != false && !now -> when (why) {
+        "bitrate" -> "Full colour off · bitrate too low"
+        "encoder" -> "Full colour off · host encoder too slow"
+        "size" -> "Full colour off · resolution too high"
+        else -> "Full colour off"
+    }
+    else -> null
 }

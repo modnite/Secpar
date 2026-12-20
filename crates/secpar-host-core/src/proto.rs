@@ -329,6 +329,9 @@ pub enum ServerMsg {
         /// "444" when frames carry 4:4:4 packed (twice `h` tall); absent for plain 4:2:0.
         #[serde(skip_serializing_if = "Option::is_none")]
         chroma: Option<String>,
+        /// Why full colour is off when the client asked for it: "bitrate", "encoder" or "size".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        colour: Option<String>,
         codec: String,
         w: u32,
         h: u32,
@@ -832,6 +835,7 @@ mod tests {
         assert_eq!(
             s(&ServerMsg::StreamReady {
                 chroma: None,
+                colour: None,
                 codec: "hevc".into(),
                 w: 1920,
                 h: 1080,

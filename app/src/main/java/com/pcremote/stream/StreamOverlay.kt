@@ -151,6 +151,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
     // Other short news from the stream (the microphone stopped) uses the same fading line.
     var answerIcon by remember { mutableStateOf(R.drawable.lucide_check) }
     LaunchedEffect(state.notice) { state.notice?.let { answerIcon = R.drawable.lucide_circle_alert; answer = it; state.notice = null } }
+    LaunchedEffect(state.colourNotice) { state.colourNotice?.let { answerIcon = R.drawable.lucide_palette; answer = it; state.colourNotice = null } }
     LaunchedEffect(state.logsAnswer) { state.logsAnswer?.let { answerIcon = R.drawable.lucide_check; answer = it; state.logsAnswer = null } }
     LaunchedEffect(answer) {
         if (answer != null) {
@@ -287,7 +288,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
         answer?.let {
             Row(Modifier.padding(top = 8.dp).graphicsLayer { alpha = fade.value }.clip(RoundedCornerShape(13.dp))
                 .background(MenuColors.stripFill).padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(painterResource(answerIcon), null, Modifier.size(13.dp), tint = if (answerIcon == R.drawable.lucide_check) mint else MenuColors.muted)
+                Icon(painterResource(answerIcon), null, Modifier.size(13.dp), tint = if (answerIcon == R.drawable.lucide_check || (answerIcon == R.drawable.lucide_palette && it.endsWith(" on"))) mint else MenuColors.muted)
                 Spacer(Modifier.width(6.dp))
                 Text(it, color = MenuColors.text, fontSize = 12.sp, maxLines = 1)
             }

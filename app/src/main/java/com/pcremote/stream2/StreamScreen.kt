@@ -152,8 +152,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 { m -> session.send(m) }, failed, onEnded = { if (pipe === created && !moving.get()) scope.launch { attempt++ } },
                 appVsyncOffsetNs = (ctx as? Activity)?.window?.decorView?.display?.appVsyncOffsetNanos ?: 0L,
                 onFullColourTooSlow = { scope.launch {
-                    if (dropFullColour.get()?.invoke() == true) android.widget.Toast.makeText(ctx,
-                        "Full colour off for this stream", android.widget.Toast.LENGTH_LONG).show()
+                    if (dropFullColour.get()?.invoke() == true) toolbar.colourNotice = "Full colour off · too slow to draw here"
                 } },
                 guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
                 pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true)
@@ -170,6 +169,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
         })
     }
     dropFullColour.set(controller::dropFullColour)
+    controller.onColourNotice = { line -> scope.launch { toolbar.colourNotice = line } }
     val ui by controller.ui.collectAsState()
 
     // start once the agent is online and the surface exists; stop when either goes away. A running
