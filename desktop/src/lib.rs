@@ -367,7 +367,7 @@ struct App {
     crash_note: Option<String>,
     /// Joins and leaves on this computer, for the popups and the banner paired with them.
     #[cfg(any(windows, target_os = "linux"))]
-    viewer_watch: tray_status::ViewerWatch,
+    viewer_watch: Option<tray_status::Watcher>,
     #[cfg(any(windows, target_os = "linux"))]
     viewer_note: Option<tray_status::Notice>,
     connection_error: Option<String>,
@@ -528,6 +528,9 @@ impl App {
         let mark=ctx.load_texture("Secpar menu",egui::ColorImage::from_rgba_unmultiplied(
             [icon.width() as usize,icon.height() as usize],icon.as_raw()),TextureOptions::LINEAR);
         #[allow(unused_mut)]
+        // Watches on its own thread, so popups don't wait for the hidden window's next frame.
+        #[cfg(any(windows, target_os = "linux"))]
+        let viewer_watch = tray.is_some().then(|| { let ctx = ctx.clone(); tray_status::Watcher::start(move || ctx.request_repaint()) });
         let mut app=Self {
             client,
             shortcut_key: None,
@@ -574,7 +577,8 @@ impl App {
             notice: None,
             crash_note: None,
             #[cfg(any(windows, target_os = "linux"))]
-            viewer_watch: Default::default(),
+            // Watches on its own thread, so popups don't wait for the hidden window's next frame.
+            viewer_watch,
             // A review run shows the banner with a sample friend.
             #[cfg(any(windows, target_os = "linux"))]
             viewer_note: (cfg!(feature = "ui-review") && std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("viewer-note")))
@@ -1798,15 +1802,16 @@ impl App {
             tray.set_connected(self.command.is_some(), stop);
             // Who is connected to this computer, kept current while the window is hidden.
             self.hosting.tick(ctx);
-            let viewers = self.hosting.viewers(self.account.user.as_ref().map(|u| u.handle.as_str()));
-            let known = self.hosting.available().then_some(viewers.as_slice());
-            if let Some(note) = tray_status::announce(&mut self.viewer_watch, known).pop() {
-                // One banner, the latest; the popup it replaces stays in the notification list.
-                self.viewer_note = Some(note);
-                ctx.request_repaint();
-            }
-            // Someone who left is announced after a short grace, so look again then.
-            if self.viewer_watch.pending() { ctx.request_repaint_after(std::time::Duration::from_secs(1)); }
+            let owner = self.account.user.as_ref().map(|u| u.handle.as_str());
+            let viewers = match &self.viewer_watch {
+                Some(watch) => {
+                    watch.set_owner(owner);
+                    // One banner, the latest; the popups it replaces stay in the notification list.
+                    if let Some(note) = watch.take_notes().pop() { self.viewer_note = Some(note); }
+                    watch.viewers().unwrap_or_default()
+                }
+                None => self.hosting.viewers(owner),
+            };
             self.host_session.watch(viewers.len());
             tray.set_viewers(viewers);
             for id in tray.take_kicks() { self.hosting.disconnect(id); }

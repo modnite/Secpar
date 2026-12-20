@@ -246,25 +246,15 @@ pub fn run_cold(activation: usize) -> bool {
         Arc::new(move || open_action.store(true, Ordering::Release)),
         Arc::new(move || exit_action.store(true, Ordering::Release))) else { return false };
 
-    let (state_tx, state_rx) = mpsc::sync_channel(1);
+    // The popups come from the watcher's own thread; this loop only keeps the icon and menu current.
+    let watcher = crate::tray_status::Watcher::start(|| {});
     let (kick_tx, kick_rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-        rt.block_on(async move {
-            loop {
-                while let Ok(id) = kick_rx.try_recv() {
-                    let _ = crate::local_host::call_for("disconnect_friend", serde_json::json!({"id": id}), 2).await;
-                }
-                let viewers = crate::local_host::call_for("get_state", serde_json::Value::Null, 2).await
-                    .ok().map(|state| cold_viewers(&state));
-                if matches!(state_tx.try_send(viewers), Err(mpsc::TrySendError::Disconnected(_))) {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-        });
+        for id in kick_rx {
+            let _ = rt.block_on(crate::local_host::call_for("disconnect_friend", serde_json::json!({"id": id}), 2));
+        }
     });
-    let mut watch = crate::tray_status::ViewerWatch::default();
     let handle = activation as HANDLE;
     // SAFETY: the instance owns the event handle. Tray windows and menus belong to this thread.
     unsafe {
@@ -277,28 +267,13 @@ pub fn run_cold(activation: usize) -> bool {
             }
             if exit.load(Ordering::Acquire) { return false; }
             if open.load(Ordering::Acquire) { return true; }
-            while let Ok(viewers) = state_rx.try_recv() {
-                crate::tray_status::announce(&mut watch, viewers.as_deref());
-                tray.set_viewers(viewers.unwrap_or_default());
-            }
+            tray.set_viewers(watcher.viewers().unwrap_or_default());
             for id in tray.take_kicks() { let _ = kick_tx.send(id); }
             if MsgWaitForMultipleObjectsEx(1, &handle, 200, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 {
                 return true;
             }
         }
     }
-}
-
-fn cold_viewers(state: &serde_json::Value) -> Vec<(String, String)> {
-    ["friends", "devices"].into_iter().flat_map(|kind| {
-        state[kind].as_array().into_iter().flatten().filter_map(move |entry| {
-            if kind == "devices" && entry["connected"].as_bool() != Some(true) { return None; }
-            let name = entry["name"].as_str()?;
-            // The same labels as the window's (hosting.rs), less the owner's name it has no copy of.
-            let label = if kind == "friends" { format!("{name} (friend)") } else { name.to_owned() };
-            Some((entry["id"].as_str()?.to_owned(), label))
-        })
-    }).collect()
 }
 
 #[cfg(test)]
