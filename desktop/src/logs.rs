@@ -335,7 +335,7 @@ impl Panel {
                 }
             }));
             if let Some(text) = self.note.lock().unwrap().as_ref() {
-                ui.add(egui::Label::new(egui::RichText::new(text).color(design::MUTED)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(text).color(design::c().muted)).wrap());
                 ui.add_space(4.);
             }
         });
@@ -353,7 +353,7 @@ impl Panel {
             if design::back_button(ui) {
                 close = true;
             }
-            ui.label(egui::RichText::new("Logs").font(design::display(26.)).color(design::TEXT));
+            ui.label(egui::RichText::new("Logs").font(design::display(26.)).color(design::c().text));
         });
         ui.add_space(6.);
         // Where the copy is, as text the person can select and copy, and the button that opens it.
@@ -363,7 +363,7 @@ impl Panel {
                     show_in_folder(&viewer.path);
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(viewer.path.display().to_string()).size(12.).color(design::MUTED)).truncate().selectable(true))
+                    ui.add(egui::Label::new(egui::RichText::new(viewer.path.display().to_string()).size(12.).color(design::c().muted)).truncate().selectable(true))
                         .on_hover_text(viewer.path.display().to_string());
                 });
             });
@@ -393,7 +393,7 @@ impl Panel {
             design::scroll_rows(ui, area, row, lines.len(), |ui, range| {
                 for line in &lines[range] {
                     // One row per line, never wrapped, so every row has the height show_rows expects.
-                    ui.add(egui::Label::new(egui::RichText::new(line.as_str()).font(font.clone()).color(design::TEXT)).extend().selectable(true));
+                    ui.add(egui::Label::new(egui::RichText::new(line.as_str()).font(font.clone()).color(design::c().text)).extend().selectable(true));
                 }
             });
         });

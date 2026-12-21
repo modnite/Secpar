@@ -864,7 +864,7 @@ impl Panel {
         self.poll();
         let mut out = StreamPanel::Stay;
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.label(RichText::new("Files").font(design::display(22.)).color(design::TEXT));
+            ui.label(RichText::new("Files").font(design::display(22.)).color(design::c().text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if design::icon_button(ui, crate::icons::Icon::Close, "Close Files").clicked() { out = StreamPanel::Close; }
             });
@@ -872,10 +872,10 @@ impl Panel {
         ui.add_space(6.);
         match self.view.conn.clone() {
             Conn::Online => { self.in_stream = true; self.online(ui); self.in_stream = false; }
-            Conn::Connecting => self.connection_row(ui, "Connecting", design::WARN),
+            Conn::Connecting => self.connection_row(ui, "Connecting", design::c().warn),
             Conn::Idle | Conn::Closed(_) => {
                 let why = match &self.view.conn { Conn::Closed(why) if !why.is_empty() => why.clone(), _ => "Files aren't open on this computer.".into() };
-                ui.label(RichText::new(why).color(design::MUTED));
+                ui.label(RichText::new(why).color(design::c().muted));
                 ui.add_space(8.);
                 if ui.add(design::primary("Open files")).clicked() { out = StreamPanel::Reopen; }
             }
@@ -893,7 +893,7 @@ impl Panel {
         }
         let mut action = None;
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.label(RichText::new("Files").font(design::display(30.)).color(design::TEXT));
+            ui.label(RichText::new("Files").font(design::display(30.)).color(design::c().text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if self.view.conn != Conn::Idle && !matches!(self.view.conn, Conn::Closed(_)) {
                 let online = self.view.conn == Conn::Online;
@@ -908,15 +908,15 @@ impl Panel {
             Conn::Idle | Conn::Closed(_) => {
                 if let Conn::Closed(why) = &self.view.conn {
                     if !why.is_empty() {
-                        ui.label(RichText::new(why).color(design::BAD));
+                        ui.label(RichText::new(why).color(design::c().bad));
                     }
                 }
                 action = self.picker(ui, picks);
             }
             Conn::Connecting => {
-                self.connection_row(ui, "Connecting", design::WARN);
+                self.connection_row(ui, "Connecting", design::c().warn);
                 if !note.is_empty() && self.pending.is_some() {
-                    ui.label(RichText::new(note).color(design::MUTED));
+                    ui.label(RichText::new(note).color(design::c().muted));
                 }
             }
             Conn::Online => self.online(ui),
@@ -926,7 +926,7 @@ impl Panel {
 
     fn picker(&mut self, ui: &mut egui::Ui, picks: &[Pick]) -> Option<Action> {
         if picks.is_empty() {
-            ui.label(RichText::new("No computers to browse").color(design::MUTED));
+            ui.label(RichText::new("No computers to browse").color(design::c().muted));
             return None;
         }
         let current = self.chosen.as_ref().and_then(|id| picks.iter().find(|p| &p.id == id)).or_else(|| picks.iter().find(|p| p.ready)).or(picks.first()).cloned();
@@ -973,7 +973,7 @@ impl Panel {
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), design::CONTROL), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             design::dot(ui, color);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(status).size(SMALL).color(design::MUTED));
+                ui.label(RichText::new(status).size(SMALL).color(design::c().muted));
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(RichText::new(&self.name).strong()).truncate());
                 });
@@ -1056,11 +1056,11 @@ impl Panel {
                     if !self.name.is_empty() { steps[0].0 = self.name.clone(); }
                     let width = ui.available_width();
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 32.), egui::Sense::hover());
-                    ui.painter().rect(rect, 16, Color32::from_rgb(8, 10, 14), egui::Stroke::new(1_f32, design::LINE), egui::StrokeKind::Inside);
+                    ui.painter().rect(rect, 16, design::c().field, egui::Stroke::new(1_f32, design::c().line), egui::StrokeKind::Inside);
                     // The path as steps, each one a click away. When they do not all fit, the
                     // first ones fold into "…", which lists every step.
                     let font = egui::FontId::proportional(13.);
-                    let widths: Vec<f32> = steps.iter().map(|(label, _)| ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), design::TEXT).size().x) + 12.).collect();
+                    let widths: Vec<f32> = steps.iter().map(|(label, _)| ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), design::c().text).size().x) + 12.).collect();
                     let room = rect.width() - 24.;
                     let mut first = steps.len() - 1;
                     let mut used = widths[first].min(room);
@@ -1075,16 +1075,16 @@ impl Panel {
                                 if ui.selectable_label(path == &self.view.path, label).clicked() { go = Some(path.clone()); ui.close(); }
                             }
                         });
-                        icons::paint(&child, Icon::Chevron, egui::Rect::from_center_size(child.cursor().min + egui::vec2(6., 16.), egui::vec2(12., 12.)), design::MUTED);
+                        icons::paint(&child, Icon::Chevron, egui::Rect::from_center_size(child.cursor().min + egui::vec2(6., 16.), egui::vec2(12., 12.)), design::c().muted);
                         child.add_space(12.);
                     }
                     for (index, (label, path)) in steps.iter().enumerate().skip(first) {
                         let last = index + 1 == steps.len();
-                        let text = RichText::new(label).size(13.).color(if last { design::TEXT } else { design::MUTED });
+                        let text = RichText::new(label).size(13.).color(if last { design::c().text } else { design::c().muted });
                         let button = child.add(egui::Button::new(text).frame(false).truncate()).on_hover_text(if path.is_empty() { self.name.as_str() } else { path.as_str() });
                         if button.clicked() && !last { go = Some(path.clone()); }
                         if !last {
-                            icons::paint(&child, Icon::Chevron, egui::Rect::from_center_size(child.cursor().min + egui::vec2(6., 16.), egui::vec2(12., 12.)), design::MUTED);
+                            icons::paint(&child, Icon::Chevron, egui::Rect::from_center_size(child.cursor().min + egui::vec2(6., 16.), egui::vec2(12., 12.)), design::c().muted);
                             child.add_space(12.);
                         }
                     }
@@ -1156,7 +1156,7 @@ impl Panel {
                 ui.add_space(12.);
                 ui.horizontal(|ui| {
                     ui.add_space(12.);
-                    ui.label(RichText::new("Update Secpar on this computer").color(design::MUTED));
+                    ui.label(RichText::new("Update Secpar on this computer").color(design::c().muted));
                 });
                 return;
             }
@@ -1164,7 +1164,7 @@ impl Panel {
                 ui.add_space(12.);
                 ui.horizontal(|ui| {
                     ui.add_space(12.);
-                    ui.label(RichText::new(problem).color(design::BAD));
+                    ui.label(RichText::new(problem).color(design::c().bad));
                 });
                 return;
             }
@@ -1172,7 +1172,7 @@ impl Panel {
                 ui.add_space(12.);
                 ui.horizontal(|ui| {
                     ui.add_space(12.);
-                    ui.label(RichText::new(if self.view.loading { "Loading…" } else { "This folder is empty" }).color(design::MUTED));
+                    ui.label(RichText::new(if self.view.loading { "Loading…" } else { "This folder is empty" }).color(design::c().muted));
                 });
                 return;
             }
@@ -1201,7 +1201,7 @@ impl Panel {
                 ui.spacing_mut().item_spacing.y = 0.;
                 if shown.is_empty() {
                     ui.add_space(12.);
-                    ui.horizontal(|ui| { ui.add_space(12.); ui.label(RichText::new("Nothing here matches the filter").color(design::MUTED)); });
+                    ui.horizontal(|ui| { ui.add_space(12.); ui.label(RichText::new("Nothing here matches the filter").color(design::c().muted)); });
                 }
                 for entry in shown {
                     match row(ui, &columns, entry, self.view.selected.contains(&entry.path), self.view.edit) {
@@ -1236,7 +1236,7 @@ impl Panel {
                 let mut out = (false, false);
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), design::CONTROL), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let go = if danger {
-                        egui::Button::new(RichText::new(label).strong().color(Color32::from_rgb(40, 8, 8))).fill(design::BAD).corner_radius(14).min_size(egui::vec2(88., 30.))
+                        egui::Button::new(RichText::new(label).strong().color(design::c().on_bad)).fill(design::c().bad).corner_radius(14).min_size(egui::vec2(88., 30.))
                     } else { design::pill(label, true).min_size(egui::vec2(88., 30.)) };
                     out.0 = ui.add_enabled(ok, go).clicked();
                     out.1 = ui.add(design::pill("Cancel", false).min_size(egui::vec2(88., 30.))).clicked();
@@ -1251,7 +1251,7 @@ impl Panel {
                     if !field.has_focus() && !field.lost_focus() { field.request_focus(); }
                     let ok = name_ok(&name);
                     if !ok && !name.trim().is_empty() {
-                        ui.label(RichText::new("Names cannot use \\ / : * ? \" < > | or end with a dot.").size(SMALL).color(design::BAD));
+                        ui.label(RichText::new("Names cannot use \\ / : * ? \" < > | or end with a dot.").size(SMALL).color(design::c().bad));
                     }
                     let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     let (go, cancel) = buttons(ui, if renaming { "Rename" } else { "Create" }, ok, false);
@@ -1278,7 +1278,7 @@ impl Panel {
                     let mut text = "They are deleted for good on this computer, not put in its Recycle Bin or Trash.".to_string();
                     if entries.len() == 1 { text = text.replace("They are", "It is"); }
                     if folders > 0 { text += if folders == 1 { " Everything inside the folder goes too." } else { " Everything inside the folders goes too." }; }
-                    ui.label(RichText::new(text).color(design::MUTED));
+                    ui.label(RichText::new(text).color(design::c().muted));
                     let (go, cancel) = buttons(ui, "Delete", true, true);
                     close = cancel;
                     if go { done = Some(Request::Delete(entries.iter().map(|e| e.path.clone()).collect())); }
@@ -1297,11 +1297,11 @@ impl Panel {
 
     fn transfers(&mut self, ui: &mut egui::Ui, requests: &mut Vec<Request>, max: usize) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Transfers").font(design::display(18.)).color(design::TEXT));
+            ui.label(RichText::new("Transfers").font(design::display(18.)).color(design::c().text));
             let going = self.view.transfers.iter().filter(|t| !t.finished()).count();
             // The narrow panel over a stream leaves the count out rather than crowd the buttons.
             // With no room for rows the summary line below says it instead, so the count isn't shown twice.
-            if going > 0 && max > 0 && !(self.in_stream && ui.available_width() < 330.) { ui.label(RichText::new(format!("{going} going")).size(SMALL).color(design::MUTED)); }
+            if going > 0 && max > 0 && !(self.in_stream && ui.available_width() < 330.) { ui.label(RichText::new(format!("{going} going")).size(SMALL).color(design::c().muted)); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Only while something is coming down: idle, it was a button that did nothing.
                 let downloading = self.view.transfers.iter().any(|t| !t.upload && !t.finished());
@@ -1319,7 +1319,7 @@ impl Panel {
         });
         if self.view.transfers.is_empty() { return; }
         if max == 0 {
-            ui.label(RichText::new(self.view.summary()).size(SMALL).color(design::MUTED));
+            ui.label(RichText::new(self.view.summary()).size(SMALL).color(design::c().muted));
             return;
         }
         // Speed, smoothed over half-second steps so the time left does not jump about.
@@ -1346,7 +1346,7 @@ impl Panel {
                 }
             }
             if more > 0 {
-                ui.label(RichText::new(format!("and {more} more")).size(SMALL).color(design::MUTED));
+                ui.label(RichText::new(format!("and {more} more")).size(SMALL).color(design::c().muted));
             }
         });
         ui.add_space(6.);
@@ -1365,11 +1365,11 @@ impl Panel {
                         self.pick_as(2);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new("Or drop files on the stream").size(SMALL).color(design::MUTED)).truncate());
+                        ui.add(egui::Label::new(RichText::new("Or drop files on the stream").size(SMALL).color(design::c().muted)).truncate());
                     });
                 });
             });
-            if !self.message.is_empty() { ui.label(RichText::new(&self.message).color(design::BAD)); }
+            if !self.message.is_empty() { ui.label(RichText::new(&self.message).color(design::c().bad)); }
             return;
         }
         ui.horizontal(|ui| {
@@ -1384,14 +1384,14 @@ impl Panel {
                 if icons::button(ui, Icon::Folder, "Open download folder", true) { let _ = open::that_detached(&self.save_dir); }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let text = self.save_dir.to_string_lossy();
-                    let label = ui.add(egui::Label::new(RichText::new(format!("Save to {text}")).size(SMALL).color(design::MUTED)).truncate().sense(egui::Sense::click()))
+                    let label = ui.add(egui::Label::new(RichText::new(format!("Save to {text}")).size(SMALL).color(design::c().muted)).truncate().sense(egui::Sense::click()))
                         .on_hover_text(format!("{text}\nClick to open it")).on_hover_cursor(egui::CursorIcon::PointingHand);
                     if label.clicked() { let _ = open::that_detached(&self.save_dir); }
                 });
             });
         });
         if !self.message.is_empty() {
-            ui.label(RichText::new(&self.message).color(design::BAD));
+            ui.label(RichText::new(&self.message).color(design::c().bad));
         }
     }
 
@@ -1439,16 +1439,16 @@ fn header(ui: &mut egui::Ui, c: &Columns, sort: Sort, descending: bool) -> Optio
         let on = kind == sort;
         // Small capitals, letter-spaced, as the lists' headings elsewhere.
         let text = label.to_uppercase();
-        let galley = ui.painter().layout_no_wrap(text.clone(), font.clone(), design::MUTED);
+        let galley = ui.painter().layout_no_wrap(text.clone(), font.clone(), design::c().muted);
         let left = if align == egui::Align2::RIGHT_CENTER { x - galley.size().x } else { x };
         let hit = egui::Rect::from_min_size(egui::pos2(left - 4., rect.top()), egui::vec2(galley.size().x + 8., rect.height()));
         // The sorted column carries a Lucide chevron beside its name: up for rising, down for falling.
         if on {
             let at = if align == egui::Align2::RIGHT_CENTER { left - 9. } else { left + galley.size().x + 9. };
-            icons::paint(ui, if descending { Icon::ChevronDown } else { Icon::ChevronUp }, egui::Rect::from_center_size(egui::pos2(at, y), egui::vec2(12., 12.)), design::TEXT);
+            icons::paint(ui, if descending { Icon::ChevronDown } else { Icon::ChevronUp }, egui::Rect::from_center_size(egui::pos2(at, y), egui::vec2(12., 12.)), design::c().text);
         }
         let response = ui.interact(hit, ui.id().with(("sort", label)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let colour = if on || response.hovered() { design::TEXT } else { design::MUTED };
+        let colour = if on || response.hovered() { design::c().text } else { design::c().muted };
         ui.painter().text(egui::pos2(x, y), align, text, font.clone(), colour);
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, format!("Sort by {label}")));
         if response.clicked() { picked = Some(kind); }
@@ -1456,7 +1456,7 @@ fn header(ui: &mut egui::Ui, c: &Columns, sort: Sort, descending: bool) -> Optio
     column(ui, "Name", Sort::Name, rect.left() + PAD + CHECK + 18., egui::Align2::LEFT_CENTER);
     if c.date > 0. { column(ui, "Modified", Sort::Modified, rect.left() + c.date_x(), egui::Align2::LEFT_CENTER); }
     column(ui, "Size", Sort::Size, rect.left() + c.size_right(), egui::Align2::RIGHT_CENTER);
-    ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1_f32, design::LINE));
+    ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1_f32, design::c().line));
     picked
 }
 
@@ -1477,9 +1477,9 @@ fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry, selected: bool, edit: bool) ->
     let response_hovered = response.hovered();
     let mut action = RowAction::None;
     if selected {
-        ui.painter().rect_filled(rect, 0., Color32::from_rgb(20, 46, 42));
+        ui.painter().rect_filled(rect, 0., design::c().surface.lerp_to_gamma(design::c().accent, 0.16));
     } else if response.hovered() {
-        ui.painter().rect_filled(rect, 0., Color32::from_rgb(31, 39, 51));
+        ui.painter().rect_filled(rect, 0., design::c().raised);
     }
     let y = rect.center().y;
     let check = egui::Rect::from_center_size(egui::pos2(rect.left() + PAD + 7., y), egui::vec2(14., 14.));
@@ -1487,10 +1487,10 @@ fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry, selected: bool, edit: bool) ->
     check_hit.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, selected, format!("Pick {}", e.name)));
     let shown = selected || response.hovered() || check_hit.hovered();
     if selected {
-        ui.painter().rect_filled(check, 3, design::ACCENT);
-        icons::paint(ui, Icon::Check, check.shrink(1.), Color32::from_rgb(0, 38, 28));
+        ui.painter().rect_filled(check, 3, design::c().accent);
+        icons::paint(ui, Icon::Check, check.shrink(1.), design::c().on_accent);
     } else if shown {
-        ui.painter().rect_stroke(check, 3, egui::Stroke::new(1.5_f32, design::MUTED), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(check, 3, egui::Stroke::new(1.5_f32, design::c().muted), egui::StrokeKind::Inside);
     }
     let (shift, command) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
     if check_hit.clicked() {
@@ -1499,13 +1499,13 @@ fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry, selected: bool, edit: bool) ->
         // A folder opens; a file, or any row with Shift or Ctrl held, is picked instead.
         action = if e.dir && !shift && !command { RowAction::Open } else { RowAction::Toggle(shift) };
     }
-    icons::paint(ui, if e.dir { Icon::Folder } else { Icon::File }, egui::Rect::from_center_size(egui::pos2(rect.left() + PAD + CHECK + 4., y), egui::vec2(16., 16.)), design::MUTED);
+    icons::paint(ui, if e.dir { Icon::Folder } else { Icon::File }, egui::Rect::from_center_size(egui::pos2(rect.left() + PAD + CHECK + 4., y), egui::vec2(16., 16.)), design::c().muted);
     response.widget_info(|| egui::WidgetInfo::selected(if e.dir { egui::WidgetType::Button } else { egui::WidgetType::Checkbox }, true, selected, &e.name));
     // What can be done to this one row: on right-click, and behind the row's own "…" button.
     let menu = |ui: &mut egui::Ui, action: &mut RowAction| {
         let item = |ui: &mut egui::Ui, icon: Icon, label: &str| {
             let r = ui.add(egui::Button::new(format!("      {label}")).frame(false).min_size(egui::vec2(150., 26.)));
-            icons::paint(ui, icon, egui::Rect::from_center_size(egui::pos2(r.rect.left() + 12., r.rect.center().y), egui::vec2(14., 14.)), design::MUTED);
+            icons::paint(ui, icon, egui::Rect::from_center_size(egui::pos2(r.rect.left() + 12., r.rect.center().y), egui::vec2(14., 14.)), design::c().muted);
             r.clicked()
         };
         if item(ui, Icon::Download, "Download") { *action = RowAction::Download; }
@@ -1519,26 +1519,26 @@ fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry, selected: bool, edit: bool) ->
     response.on_hover_text(&e.name);
     let name_left = rect.left() + PAD + CHECK + 18.;
     let max = (rect.left() + c.name_right() - name_left).max(40.);
-    let mut job = egui::text::LayoutJob::simple_singleline(e.name.clone(), egui::FontId::proportional(14.), design::TEXT);
+    let mut job = egui::text::LayoutJob::simple_singleline(e.name.clone(), egui::FontId::proportional(14.), design::c().text);
     job.wrap = egui::text::TextWrapping { max_width: max, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     let p = ui.painter();
-    p.galley(egui::pos2(name_left, y - galley.size().y / 2.), galley, design::TEXT);
+    p.galley(egui::pos2(name_left, y - galley.size().y / 2.), galley, design::c().text);
     let font = egui::FontId::proportional(SMALL);
-    if c.date > 0. { p.text(egui::pos2(rect.left() + c.date_x(), y), egui::Align2::LEFT_CENTER, date(e.mtime), font.clone(), design::MUTED); }
+    if c.date > 0. { p.text(egui::pos2(rect.left() + c.date_x(), y), egui::Align2::LEFT_CENTER, date(e.mtime), font.clone(), design::c().muted); }
     if !e.dir {
-        p.text(egui::pos2(rect.left() + c.size_right(), y), egui::Align2::RIGHT_CENTER, human_size(e.size), font, design::MUTED);
+        p.text(egui::pos2(rect.left() + c.size_right(), y), egui::Align2::RIGHT_CENTER, human_size(e.size), font, design::c().muted);
     }
-    p.hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1_f32, Color32::from_rgb(33, 41, 53)));
+    p.hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1_f32, design::c().line));
     // A quiet glyph that lights up under the pointer, so the rows keep their air.
     let button = egui::Rect::from_center_size(egui::pos2(rect.left() + c.button_x() + c.button / 2., y), egui::vec2(28., 28.));
     let label = format!("Download {}{}", if e.dir { "folder " } else { "" }, e.name);
     let hit = ui.interact(button, ui.id().with(("download", &e.path)), egui::Sense::click()).on_hover_text(&label);
     hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
     if hit.hovered() {
-        ui.painter().rect_filled(button, 6, Color32::from_rgb(44, 54, 70));
+        ui.painter().rect_filled(button, 6, design::c().hovered);
     }
-    icons::paint(ui, Icon::Download, egui::Rect::from_center_size(button.center(), egui::vec2(16., 16.)), if hit.hovered() || response_hovered { design::TEXT } else { design::MUTED });
+    icons::paint(ui, Icon::Download, egui::Rect::from_center_size(button.center(), egui::vec2(16., 16.)), if hit.hovered() || response_hovered { design::c().text } else { design::c().muted });
     if hit.clicked() {
         action = RowAction::Download;
     }
@@ -1548,8 +1548,8 @@ fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry, selected: bool, edit: bool) ->
         let label = format!("More for {}", e.name);
         let hit = ui.interact(more, ui.id().with(("more", &e.path)), egui::Sense::click()).on_hover_text("Rename, move, delete");
         hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
-        if hit.hovered() { ui.painter().rect_filled(more, 6, Color32::from_rgb(44, 54, 70)); }
-        icons::paint(ui, Icon::More, egui::Rect::from_center_size(more.center(), egui::vec2(16., 16.)), if hit.hovered() || response_hovered { design::TEXT } else { design::MUTED });
+        if hit.hovered() { ui.painter().rect_filled(more, 6, design::c().hovered); }
+        icons::paint(ui, Icon::More, egui::Rect::from_center_size(more.center(), egui::vec2(16., 16.)), if hit.hovered() || response_hovered { design::c().text } else { design::c().muted });
         egui::Popup::menu(&hit).show(|ui| menu(ui, &mut action));
     }
     action
@@ -1574,7 +1574,7 @@ fn transfer_row(ui: &mut egui::Ui, t: &Transfer, rate: Option<f64>) -> bool {
             if !t.finished() { cancel = icons::button(ui, Icon::Close, "Cancel this transfer", true); }
             // How far along, in mint in the display face, as the ping is on the bar.
             if t.phase == Phase::Active && t.size > 0 {
-                ui.label(RichText::new(format!("{:.0}%", t.done as f64 * 100. / t.size as f64)).font(design::display(15.)).color(design::ACCENT));
+                ui.label(RichText::new(format!("{:.0}%", t.done as f64 * 100. / t.size as f64)).font(design::display(15.)).color(design::c().accent));
             }
             // A finished download opens its folder here.
             if t.phase == Phase::Done && !t.upload && !t.path.is_empty() && icons::button(ui, Icon::Folder, "Show in folder", true) {
@@ -1595,16 +1595,16 @@ fn transfer_row(ui: &mut egui::Ui, t: &Transfer, rate: Option<f64>) -> bool {
         Phase::Done => "Done".into(),
         Phase::Failed => if t.error == "Cancelled" { "Cancelled".into() } else { "Failed".into() },
     };
-    ui.label(RichText::new(status).size(SMALL).color(design::MUTED));
+    ui.label(RichText::new(status).size(SMALL).color(design::c().muted));
     match t.phase {
         Phase::Active | Phase::Queued => {
             design::progress(ui, if t.size == 0 { 0. } else { t.done as f32 / t.size as f32 });
         }
         Phase::Done if !t.path.is_empty() => {
-            ui.add(egui::Label::new(RichText::new(format!("{} {}", if t.upload { "Sent to" } else { "Saved to" }, t.path)).size(SMALL).color(design::MUTED)).truncate());
+            ui.add(egui::Label::new(RichText::new(format!("{} {}", if t.upload { "Sent to" } else { "Saved to" }, t.path)).size(SMALL).color(design::c().muted)).truncate());
         }
         Phase::Failed if !t.error.is_empty() && t.error != "Cancelled" => {
-            ui.add(egui::Label::new(RichText::new(&t.error).size(SMALL).color(design::BAD)).truncate()).on_hover_text(&t.error);
+            ui.add(egui::Label::new(RichText::new(&t.error).size(SMALL).color(design::c().bad)).truncate()).on_hover_text(&t.error);
         }
         _ => {}
     }

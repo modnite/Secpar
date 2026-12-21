@@ -202,7 +202,7 @@ pub fn show(ui: &mut egui::Ui, pic: &Pic) {
     let texture = pic.fit(ui.ctx(), WIDTH);
     let [w, h] = texture.size();
     egui::Image::new(texture).uv(cover_uv(w, h)).corner_radius(RADIUS).paint_at(ui, rect);
-    ui.painter().rect_stroke(rect, RADIUS, egui::Stroke::new(1_f32, crate::design::LINE), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(rect, RADIUS, egui::Stroke::new(1_f32, crate::design::c().line), egui::StrokeKind::Inside);
 }
 
 /// Decodes a thumbnail (WebP from current hosts, JPEG from older ones) into its sizes.

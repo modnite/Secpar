@@ -17,6 +17,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -67,6 +70,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                  linked: (@Composable ColumnScope.() -> Unit)? = null) {
     var section by SettingsNav::section
     var theme by remember { mutableStateOf(model.theme) }
+    var accent by remember { mutableStateOf(model.accent) }
     var haptics by remember { mutableStateOf(model.haptics) }
     var natural by remember { mutableStateOf(model.naturalScroll) }
     var pointer by remember { mutableFloatStateOf(model.pointerSpeed) }
@@ -185,9 +189,14 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                     account?.invoke()
                     Group(R.string.pcr_set_appearance) {
                         val themes = listOf(ThemeChoice.SYSTEM to R.string.pcr_theme_system, ThemeChoice.DARK to R.string.pcr_theme_dark,
-                            ThemeChoice.LIGHT to R.string.pcr_theme_light)
-                        PillsRow(null, themes.map { stringResource(it.second) }, themes.indexOfFirst { it.first == theme }.coerceAtLeast(0)) { i ->
-                            theme = themes[i].first; model.theme = theme; onThemeChanged()
+                            ThemeChoice.OLED to R.string.pcr_theme_oled, ThemeChoice.LIGHT to R.string.pcr_theme_light)
+                        Hint("System follows this device's light or dark mode.") {
+                            PillsRow("Theme", themes.map { stringResource(it.second) }, themes.indexOfFirst { it.first == theme }.coerceAtLeast(0)) { i ->
+                                theme = themes[i].first; model.theme = theme; onThemeChanged()
+                            }
+                        }
+                        Hint("Buttons, highlights and the stream bar.") {
+                            AccentRow(accent) { a -> accent = a; model.accent = a; onThemeChanged() }
                         }
                     }
                     if (security != null || linked != null) GroupText("Security") {
@@ -309,6 +318,29 @@ private fun PillsRow(label: String?, options: List<String>, chosen: Int, onPick:
                     .padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
                     Text(text, color = if (on) c.onAccent else c.text, maxLines = 1,
                         style = if (on) com.pcremote.ui.theme.chosenStyle(13) else MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp))
+                }
+            }
+        }
+    }
+}
+
+/** The accent as round swatches beside its name, the chosen one ringed, as on the desktop. */
+@Composable
+private fun AccentRow(chosen: AccentChoice, onPick: (AccentChoice) -> Unit) {
+    val c = LocalMidnight.current
+    val h = rememberHaptics()
+    Row(Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        HintLabel("Accent", c.text, MaterialTheme.typography.bodyMedium, Modifier.weight(1f))
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            AccentChoice.entries.forEach { a ->
+                val colour = androidx.compose.ui.graphics.Color(if (c.isDark) com.pcremote.ui.theme.Accents.dark(a).first else com.pcremote.ui.theme.Accents.light(a).first)
+                val on = a == chosen
+                val name = a.name.lowercase().replaceFirstChar { it.uppercase() }
+                Box(Modifier.size(40.dp).clip(androidx.compose.foundation.shape.CircleShape)
+                    .clickable(role = androidx.compose.ui.semantics.Role.RadioButton) { if (!on) { h.tick(); onPick(a) } }
+                    .semantics { contentDescription = name; selected = on }, contentAlignment = Alignment.Center) {
+                    if (on) Box(Modifier.size(30.dp).border(2.dp, colour, androidx.compose.foundation.shape.CircleShape))
+                    Box(Modifier.size(if (on) 20.dp else 24.dp).clip(androidx.compose.foundation.shape.CircleShape).background(colour))
                 }
             }
         }

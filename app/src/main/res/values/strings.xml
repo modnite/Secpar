@@ -33,6 +33,7 @@
     <string name="pcr_set_appearance">Appearance</string>
     <string name="pcr_theme_system">System</string>
     <string name="pcr_theme_dark">Dark</string>
+    <string name="pcr_theme_oled">OLED</string>
     <string name="pcr_theme_light">Light</string>
     <string name="pcr_set_controls">Controls</string>
     <string name="pcr_haptics">Haptic feedback</string>

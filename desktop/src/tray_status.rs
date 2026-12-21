@@ -68,7 +68,7 @@ pub fn avatar_name(label: &str) -> Option<String> {
 pub fn avatar(name: &str, size: u32) -> RgbaImage {
     use ab_glyph::{Font, FontRef, ScaleFont};
     let tint = crate::design::avatar_tint(name);
-    let ink = crate::design::ON_ACCENT;
+    let ink = crate::design::c().on_accent;
     let r = size as f32 / 2.0;
     let mut out = RgbaImage::from_fn(size, size, |x, y| {
         // Edge coverage for a smooth circle.

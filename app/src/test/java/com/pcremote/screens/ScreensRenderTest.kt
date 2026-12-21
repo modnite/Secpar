@@ -266,17 +266,27 @@ class ScreensRenderTest {
         System.setProperty("roborazzi.test.record", "true")
         RuntimeEnvironment.setQualifiers(qualifiers)
         val only = System.getenv("SECPAR_SCREENS_ONLY")?.split(',')
+        // SECPAR_SCREENS_THEME=light|oled|dark and SECPAR_SCREENS_ACCENT=mint|blue|… render that look,
+        // with Settings showing it chosen; files get the theme and accent in their names.
+        val theme = System.getenv("SECPAR_SCREENS_THEME")?.let { t -> com.pcremote.settings.ThemeChoice.entries.firstOrNull { it.name.equals(t, true) } }
+            ?: com.pcremote.settings.ThemeChoice.DARK
+        val accent = System.getenv("SECPAR_SCREENS_ACCENT")?.let { a -> com.pcremote.settings.AccentChoice.entries.firstOrNull { it.name.equals(a, true) } }
+            ?: com.pcremote.settings.AccentChoice.MINT
+        val look = if (theme == com.pcremote.settings.ThemeChoice.DARK && accent == com.pcremote.settings.AccentChoice.MINT) ""
+            else "-${theme.name.lowercase()}-${accent.name.lowercase()}"
+        SettingsModel.get(androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()).let { it.theme = theme; it.accent = accent }
         for ((name, content) in cases) {
             if (only != null && only.none { name.startsWith(it) }) continue
             com.pcremote.ui.components.ReviewHint.open = ""; com.pcremote.ui.components.ReviewHint.friend = ""
             if (name.startsWith("dropdown")) fakeDevices()
             ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
-                scenario.onActivity { it.setContent { MidnightTheme(dark = true) { content() } } }
+                scenario.onActivity { it.setContent { MidnightTheme(dark = theme != com.pcremote.settings.ThemeChoice.LIGHT,
+                    oled = theme == com.pcremote.settings.ThemeChoice.OLED, accent = accent) { content() } } }
                 ShadowLooper.idleMainLooper()
                 Thread.sleep(50); ShadowLooper.idleMainLooper()
                 // A hint opens with a short animation: let the clock run past it.
                 if (name.contains("hint")) repeat(10) { ShadowLooper.idleMainLooper(100, java.util.concurrent.TimeUnit.MILLISECONDS) }
-                captureScreenRoboImage("build/screens/$name-$device.png")
+                captureScreenRoboImage("build/screens/$name-$device$look.png")
             }
         }
     }

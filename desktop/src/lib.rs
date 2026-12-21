@@ -807,7 +807,7 @@ impl App {
             else { egui::Frame::NONE.inner_margin(egui::Margin { left: 2, right: 2, top: 8, bottom: 0 }) };
         if open.is_none() {
             let r = ui.available_rect_before_wrap();
-            ui.painter().hline(r.x_range(), r.top(), egui::Stroke::new(1_f32, design::LINE));
+            ui.painter().hline(r.x_range(), r.top(), egui::Stroke::new(1_f32, design::c().line));
         }
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -824,10 +824,10 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 18.;
                 for (section, title, count) in sections {
                     let text = format!("{title} ({count})");
-                    let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(13.), design::MUTED);
+                    let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(13.), design::c().muted);
                     let (rect, header) = ui.allocate_exact_size(egui::vec2(20. + galley.size().x, 22.), egui::Sense::click());
                     let shown = open == Some(section);
-                    let colour = if shown || header.hovered() { design::TEXT } else { design::MUTED };
+                    let colour = if shown || header.hovered() { design::c().text } else { design::c().muted };
                     icons::paint(ui, if shown { icons::Icon::ChevronDown } else { icons::Icon::Chevron },
                         egui::Rect::from_min_size(egui::pos2(rect.min.x, rect.center().y - 8.), egui::vec2(16., 16.)), colour);
                     ui.painter().text(egui::pos2(rect.min.x + 20., rect.center().y), egui::Align2::LEFT_CENTER, &text, egui::FontId::proportional(13.), colour);
@@ -1862,14 +1862,18 @@ impl App {
             self.awake = None;
             self.awake_tried = false;
         }
+        design::apply(ctx, self.client.look());
         let scale = ctx.pixels_per_point();
+        // The wordmark's light letters on a dark page, its dark ones on a light page.
+        let scale = if design::c().dark { scale } else { -scale };
         if self.brand_scale != scale {
             // Filter to physical pixels before upload. GPU bilinear minification
             // of the full wordmark aliases its fine edges, particularly at 1x.
-            let image = image::load_from_memory(include_bytes!("../../assets/branding/secpar-wordmark-light.png"))
+            let bytes: &[u8] = if scale > 0. { include_bytes!("../../assets/branding/secpar-wordmark-light.png") } else { include_bytes!("../../assets/branding/secpar-wordmark-dark.png") };
+            let image = image::load_from_memory(bytes)
                 .expect("Secpar brand").resize_exact(
-                    (112. * scale).round().max(1.) as u32,
-                    (27. * scale).round().max(1.) as u32,
+                    (112. * scale.abs()).round().max(1.) as u32,
+                    (27. * scale.abs()).round().max(1.) as u32,
                     image::imageops::FilterType::Lanczos3,
                 ).to_rgba8();
             self.brand.set(egui::ColorImage::from_rgba_unmultiplied(
@@ -1974,7 +1978,7 @@ impl App {
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(design::BG)
+                        .fill(design::c().bg)
                         .inner_margin(egui::Margin::symmetric(20, 8)),
                 )
                 .show(ctx, |ui| {
@@ -2061,7 +2065,7 @@ impl App {
             egui::TopBottomPanel::top("navigation")
                 .frame(
                     egui::Frame::new()
-                        .fill(design::BG)
+                        .fill(design::c().bg)
                         .inner_margin(egui::Margin::symmetric(20, 0)),
                 )
                 .show(ctx, |ui| {
@@ -2079,9 +2083,9 @@ impl App {
                             let response = ui.add_sized(
                                 [tab, 36.],
                                 egui::Button::new(egui::RichText::new(label).size(14.).color(if selected {
-                                    Color32::WHITE
+                                    design::c().text
                                 } else {
-                                    design::MUTED
+                                    design::c().muted
                                 }))
                                 .frame(false),
                             );
@@ -2089,10 +2093,10 @@ impl App {
                                 let r = response.rect;
                                 ui.painter().line_segment(
                                     [egui::pos2(r.left(), r.bottom()), r.right_bottom()],
-                                    egui::Stroke::new(2_f32, design::ACCENT),
+                                    egui::Stroke::new(2_f32, design::c().accent),
                                 );
                             }
-                            if selected {ui.painter().hline(response.rect.x_range(),response.rect.bottom()-1.,egui::Stroke::new(2.,design::ACCENT));}
+                            if selected {ui.painter().hline(response.rect.x_range(),response.rect.bottom()-1.,egui::Stroke::new(2.,design::c().accent));}
                             if response.clicked() {
                                 self.page = page;
                             }
@@ -2105,7 +2109,7 @@ impl App {
                 // The same banner as the other notices, fading out as it clears itself.
                 egui::TopBottomPanel::top("kick-note")
                     .show_separator_line(false)
-                    .frame(egui::Frame::new().fill(design::BG).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 4 }))
+                    .frame(egui::Frame::new().fill(design::c().bg).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 4 }))
                     .show(ctx,|ui|{
                         let left=if cfg!(feature = "ui-review") {design::NOTICE_SECS} else {design::notice_left(ui,&note)};
                         ui.multiply_opacity((left/design::NOTICE_FADE_SECS).clamp(0.,1.) as f32);
@@ -2118,9 +2122,9 @@ impl App {
                 // A flat notice under the tabs: the message on the left, its actions on the right.
                 egui::TopBottomPanel::top("connection-error")
                     .show_separator_line(false)
-                    .frame(egui::Frame::new().fill(design::BG).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 4 }))
+                    .frame(egui::Frame::new().fill(design::c().bg).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 4 }))
                     .show(ctx,|ui|{
-                    let frame=egui::Frame::new().fill(Color32::from_rgb(38, 24, 28)).stroke(egui::Stroke::new(1_f32,Color32::from_rgb(92, 46, 52)))
+                    let frame=egui::Frame::new().fill(design::c().danger_fill).stroke(egui::Stroke::new(1_f32,design::c().danger.gamma_multiply(0.5)))
                         .corner_radius(7).inner_margin(egui::Margin { left: 14, right: 8, top: 8, bottom: 8 });
                     let shown=frame.show(ui,|ui|{
                         ui.set_width(ui.available_width());
@@ -2129,8 +2133,8 @@ impl App {
                         let actions=if retry {80.+2.*design::CONTROL+28.} else {2.*design::CONTROL+20.};
                         ui.horizontal(|ui|{
                             ui.allocate_ui_with_layout(egui::vec2((ui.available_width()-actions).max(80.),0.),egui::Layout::top_down(egui::Align::Min),|ui|{
-                                if friendly.is_some() {ui.label(egui::RichText::new(START_FAILED_TITLE).strong().color(design::TEXT));}
-                                ui.add(egui::Label::new(egui::RichText::new(friendly.unwrap_or(&error)).color(design::BAD)).wrap());
+                                if friendly.is_some() {ui.label(egui::RichText::new(START_FAILED_TITLE).strong().color(design::c().text));}
+                                ui.add(egui::Label::new(egui::RichText::new(friendly.unwrap_or(&error)).color(design::c().bad)).wrap());
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                                 if design::icon_button(ui,icons::Icon::Close,"Dismiss").clicked(){self.connection_error=None;}
@@ -2145,7 +2149,7 @@ impl App {
                     });
                     // The red edge marks it as a problem without colouring the whole notice.
                     let r=shown.response.rect;
-                    ui.painter().rect_filled(egui::Rect::from_min_max(r.min+egui::vec2(1.,6.),egui::pos2(r.left()+4.,r.bottom()-6.)),1.,design::BAD);
+                    ui.painter().rect_filled(egui::Rect::from_min_max(r.min+egui::vec2(1.,6.),egui::pos2(r.left()+4.,r.bottom()-6.)),1.,design::c().bad);
                 });
             }
         }
@@ -2154,7 +2158,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(design::BG)
+                    .fill(design::c().bg)
                     .inner_margin(if self.command.is_none() {
                         egui::Margin::symmetric(20, 16)
                     } else {
@@ -2238,6 +2242,8 @@ impl App {
                                         design::section_title(ui, "General", "");
                                         this.account.account_ui(ui);
                                         ui.add_space(8.);
+                                        if this.client.appearance_ui(ui) { this.client.save(); design::apply(ctx, this.client.look()); }
+                                        ui.add_space(8.);
                                         this.updates.about_ui(ui, this.brand.id());
                                         ui.add_space(8.);
                                         if this.logs.ui(ui, &mut this.client.send_session_logs) { this.client.save(); }
@@ -2318,7 +2324,7 @@ impl App {
                                 let label = client_settings::quality_label(client.width, client.height, client.fps);
                                 // Room on the right for a chevron, so the chip reads as a list and not a label.
                                 let chip = ui.add(design::pill(&format!("{label}     "), false).min_size(egui::vec2(0., 30.))).on_hover_text("Stream quality");
-                                icons::paint(ui, icons::Icon::ChevronDown, egui::Rect::from_center_size(egui::pos2(chip.rect.right() - 16., chip.rect.center().y), egui::vec2(12., 12.)), design::MUTED);
+                                icons::paint(ui, icons::Icon::ChevronDown, egui::Rect::from_center_size(egui::pos2(chip.rect.right() - 16., chip.rect.center().y), egui::vec2(12., 12.)), design::c().muted);
                                 egui::Popup::menu(&chip).show(|ui| {
                                     ui.set_min_width(300.);
                                     let before = (client.width, client.height, client.fps);
@@ -2370,9 +2376,9 @@ impl App {
                     let mut cancel = false;
                     ui.vertical_centered(|ui| {
                         ui.add_space((ui.available_height() / 2. - 70.).max(0.));
-                        ui.add(egui::Spinner::new().size(40.).color(design::ACCENT));
+                        ui.add(egui::Spinner::new().size(40.).color(design::c().accent));
                         ui.add_space(20.);
-                        ui.label(egui::RichText::new(text).size(18.).color(design::TEXT));
+                        ui.label(egui::RichText::new(text).size(18.).color(design::c().text));
                         ui.add_space(24.);
                         cancel = ui.add(design::pill("Cancel", false).min_size(egui::vec2(96., design::CONTROL))).clicked();
                     });

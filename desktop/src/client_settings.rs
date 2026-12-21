@@ -35,11 +35,14 @@ pub struct Settings {
     pub send_session_logs:bool,
     /// A self-hosted account server (docs/self-hosting.md). Empty: Secpar's own.
     pub server:String,
+    /// Settings, General, Appearance: the look and its accent, as on Android.
+    pub theme:design::Theme,
+    pub accent:design::Accent,
     #[serde(skip)] pub active_decoder:Option<String>,
     #[serde(skip)] note:String,
 }
 impl Default for Settings {
-    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),send_session_logs:false,server:String::new(),active_decoder:None,note:String::new()}}
+    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),active_decoder:None,note:String::new()}}
 }
 /// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
 pub(crate) const CONTROLLERS:[(&str,&str);3]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense")];
@@ -77,7 +80,14 @@ impl Settings {
     pub fn load()->Self {
         // Review fixtures never read personal settings.
         #[cfg(feature="ui-review")]
-        if std::env::var_os("SECPAR_REVIEW_SCREENSHOT_TO").is_some() {return Self::default()}
+        if std::env::var_os("SECPAR_REVIEW_SCREENSHOT_TO").is_some() {
+            // Layout review: SECPAR_REVIEW_THEME=system|dark|oled|light, SECPAR_REVIEW_ACCENT=mint|blue|…
+            let mut value=Self::default();
+            let pick=|var:&str|std::env::var(var).unwrap_or_default().to_lowercase();
+            if let Some((t,_))=design::Theme::ALL.iter().find(|(_,n)|n.to_lowercase()==pick("SECPAR_REVIEW_THEME")) {value.theme=*t;}
+            if let Some((a,_))=design::Accent::ALL.iter().find(|(_,n)|n.to_lowercase()==pick("SECPAR_REVIEW_ACCENT")) {value.accent=*a;}
+            return value
+        }
         let mut value=path().and_then(|p|std::fs::read(p).ok()).filter(|b|b.len()<=8192).and_then(|b|serde_json::from_slice::<Self>(&b).ok()).unwrap_or_default();
         if !SIZES.iter().any(|(_,s)|*s==(value.width,value.height)) {(value.width,value.height)=(1280,720);}
         if !RATES.contains(&value.fps) {value.fps=60;}
@@ -91,6 +101,7 @@ impl Settings {
         let result=(||->Option<()> {let path=path()?;std::fs::create_dir_all(path.parent()?).ok()?;let temp=path.with_extension("tmp");std::fs::write(&temp,serde_json::to_vec_pretty(self).ok()?).ok()?;std::fs::rename(temp,path).ok()?;Some(())})();
         self.note=if result.is_some(){String::new()}else{"Could not save client settings".into()};
     }
+    pub fn look(&self)->design::Look { design::Look{theme:self.theme,accent:self.accent} }
     pub fn options(&self)->secpar_client::session::Options {
         secpar_client::session::Options{width:self.width,height:self.height,fps:self.fps,max_kbps:self.max_kbps(),audio:self.audio,clipboard:self.clipboard,pad_kind:self.controller.clone(),..Default::default()}
     }
@@ -121,7 +132,7 @@ impl Settings {
                         ui.selectable_value(&mut self.decoder,video::Preference::Software,video::Preference::Software.label());
                     });
                 }));
-                if let Some(active)=&self.active_decoder {ui.label(egui::RichText::new(active).size(12.).color(design::MUTED));}
+                if let Some(active)=&self.active_decoder {ui.label(egui::RichText::new(active).size(12.).color(design::c().muted));}
             });
         });
         design::group(ui,"Sound and clipboard",|ui| {
@@ -163,10 +174,10 @@ impl Settings {
             for (action,key) in [("Full screen","W"),("Disconnect","Q"),("Show or hide the Secpar button","S")] {
                 ui.allocate_ui_with_layout(egui::vec2(full,20.),egui::Layout::left_to_right(egui::Align::Center),|ui| {
                     ui.allocate_ui_with_layout(egui::vec2((full-value-8.).max(60.),20.),egui::Layout::left_to_right(egui::Align::Center),|ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(action).size(12.).color(design::MUTED)).truncate());
+                        ui.add(egui::Label::new(egui::RichText::new(action).size(12.).color(design::c().muted)).truncate());
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                        ui.label(egui::RichText::new(format!("{}+{key}",self.escape.label())).size(12.).color(design::MUTED));
+                        ui.label(egui::RichText::new(format!("{}+{key}",self.escape.label())).size(12.).color(design::c().muted));
                     });
                 });
             }
@@ -185,6 +196,27 @@ impl Settings {
         });
         if !self.note.is_empty(){ui.label(&self.note);}
         *self!=old
+    }
+}
+
+impl Settings {
+    /// Settings, General: the look and its accent. True when either changed.
+    pub fn appearance_ui(&mut self,ui:&mut egui::Ui)->bool {
+        let old=(self.theme,self.accent);
+        design::group(ui,"Appearance",|ui| {
+            let names:Vec<&str>=design::Theme::ALL.iter().map(|(_,n)|*n).collect();
+            let chosen=design::Theme::ALL.iter().position(|(t,_)|*t==self.theme).unwrap_or(1);
+            design::tip(ui,"OLED is true black. System follows this computer's light or dark mode.",|ui| {
+                if let Some(i)=design::choice_row(ui,"appearance-theme","Theme",&names,chosen) {self.theme=design::Theme::ALL[i].0;}
+            });
+            let p=design::c();
+            let colours:Vec<(egui::Color32,&str)>=design::Accent::ALL.iter().map(|(a,n)|(if p.dark {a.dark().0} else {a.light().0},*n)).collect();
+            let chosen=design::Accent::ALL.iter().position(|(a,_)|*a==self.accent).unwrap_or(0);
+            design::tip(ui,"Buttons, highlights and the stream bar.",|ui| design::row(ui,"Accent",|ui| {
+                if let Some(i)=design::swatches(ui,&colours,chosen) {self.accent=design::Accent::ALL[i].0;}
+            }));
+        });
+        (self.theme,self.accent)!=old
     }
 }
 

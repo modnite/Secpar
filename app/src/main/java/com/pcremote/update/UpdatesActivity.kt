@@ -33,7 +33,7 @@ class UpdatesActivity : ComponentActivity() {
         setContent {
             val settings = remember { SettingsModel.get(this@UpdatesActivity) }
             val dark = when (settings.theme) {
-                ThemeChoice.DARK -> true
+                ThemeChoice.DARK, ThemeChoice.OLED -> true
                 ThemeChoice.LIGHT -> false
                 ThemeChoice.SYSTEM -> isSystemInDarkTheme()
             }
@@ -43,7 +43,7 @@ class UpdatesActivity : ComponentActivity() {
                     isAppearanceLightNavigationBars = !dark
                 }
             }
-            MidnightTheme(dark = dark) {
+            MidnightTheme(dark = dark, oled = settings.theme == ThemeChoice.OLED, accent = settings.accent) {
                 val state by Updater.state.collectAsState()
                 val confirmation by Updater.confirmation.collectAsState()
                 LaunchedEffect(confirmation) {

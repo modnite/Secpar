@@ -41,21 +41,21 @@ pub fn show(ui: &mut egui::Ui, card: Card) -> Action {
         let platform_w = if card.platform.is_empty() {
             0.
         } else {
-            ui.fonts_mut(|f| f.layout_no_wrap(card.platform.into(), egui::FontId::proportional(SMALL), design::MUTED).size().x) + gap
+            ui.fonts_mut(|f| f.layout_no_wrap(card.platform.into(), egui::FontId::proportional(SMALL), design::c().muted).size().x) + gap
         };
         // Every card keeps the slot of the menu button, used or not, so Connect sits in the same place on all of them.
         let right = platform_w + if card.connect.is_some() { BUTTON + gap } else { 0. } + if card.files.is_some() { 72. + gap } else { 0. } + MENU + gap;
         let thumb = if card.preview.is_some() { previews::WIDTH + gap } else { 0. };
         let text_w = (ui.available_width() - thumb - 8. - gap - right).max(MIN_TEXT);
         let name_h = ui
-            .fonts_mut(|f| f.layout(card.name.into(), egui::FontId::proportional(NAME), design::TEXT, text_w))
+            .fonts_mut(|f| f.layout(card.name.into(), egui::FontId::proportional(NAME), design::c().text, text_w))
             .size()
             .y;
         let status_h = card.status.map_or(0., |_| ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(SMALL))) + 2.);
         let text_h = name_h + status_h;
         let row_h = text_h.max(if card.preview.is_some() { previews::HEIGHT } else { design::CONTROL });
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            design::dot(ui, card.status.map_or(design::ACCENT, |(_, color)| color));
+            design::dot(ui, card.status.map_or(design::c().accent, |(_, color)| color));
             if let Some(texture) = card.preview {
                 previews::show(ui, texture);
             }
@@ -65,7 +65,7 @@ pub fn show(ui: &mut egui::Ui, card: Card) -> Action {
                 ui.add_space((row_h - text_h) / 2.);
                 ui.add(egui::Label::new(RichText::new(card.name).strong()).wrap());
                 if let Some((status, _)) = card.status {
-                    ui.label(RichText::new(status).size(SMALL).color(design::MUTED));
+                    ui.label(RichText::new(status).size(SMALL).color(design::c().muted));
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -81,7 +81,7 @@ pub fn show(ui: &mut egui::Ui, card: Card) -> Action {
                     clicked.connect = ui.add_enabled(enabled, design::primary("Connect")).clicked();
                 }
                 if !card.platform.is_empty() {
-                    ui.label(RichText::new(card.platform).size(SMALL).color(design::MUTED));
+                    ui.label(RichText::new(card.platform).size(SMALL).color(design::c().muted));
                 }
             });
         });
@@ -107,8 +107,8 @@ pub fn tile(ui: &mut egui::Ui, mut card: Card, width: f32) -> Action {
     let can_connect = card.connect == Some(true);
     let inner = width - 2.;
     let screen_h = (inner * 9. / 16.).round();
-    let colour = card.status.map_or(design::ACCENT, |(_, c)| c);
-    egui::Frame::new().fill(design::SURFACE).stroke(egui::Stroke::new(1., design::LINE)).corner_radius(10).inner_margin(1).show(ui, |ui| {
+    let colour = card.status.map_or(design::c().accent, |(_, c)| c);
+    egui::Frame::new().fill(design::c().surface).stroke(egui::Stroke::new(1., design::c().line)).corner_radius(10).inner_margin(1).show(ui, |ui| {
         ui.set_width(inner);
         ui.vertical(|ui| {
         ui.set_width(inner);
@@ -116,19 +116,19 @@ pub fn tile(ui: &mut egui::Ui, mut card: Card, width: f32) -> Action {
         let sense = if can_connect { egui::Sense::click() } else { egui::Sense::hover() };
         let (rect, response) = ui.allocate_exact_size(egui::vec2(inner, screen_h), sense);
         let top = egui::CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 };
-        ui.painter().rect_filled(rect, top, design::BG);
+        ui.painter().rect_filled(rect, top, design::c().bg);
         match card.preview {
             Some(pic) => {
                 ui.painter().image(pic.fit(ui.ctx(), rect.width()).id(), rect, egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)), Color32::WHITE);
             }
             None => {
-                let tint = if can_connect { design::MUTED } else { design::LINE };
+                let tint = if can_connect { design::c().muted } else { design::c().line };
                 crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(rect.center(), egui::vec2(32., 32.)), tint);
             }
         }
         if can_connect && response.hovered() {
             ui.painter().rect_filled(rect, top, Color32::from_black_alpha(120));
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Connect", egui::FontId::proportional(15.), design::ACCENT);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Connect", egui::FontId::proportional(15.), design::c().accent);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         clicked.connect = can_connect && response.clicked();
@@ -149,7 +149,7 @@ pub fn tile(ui: &mut egui::Ui, mut card: Card, width: f32) -> Action {
                         (Some((status, _)), true) => status.to_string(),
                         (None, _) => card.platform.to_string(),
                     };
-                    ui.add(egui::Label::new(RichText::new(second).size(SMALL).color(design::MUTED)).truncate());
+                    ui.add(egui::Label::new(RichText::new(second).size(SMALL).color(design::c().muted)).truncate());
                 });
                 if card.files.is_some() || card.menu.is_some() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -184,13 +184,13 @@ pub fn row(ui: &mut egui::Ui, name: &str, status: &str, colour: Color32, preview
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::click());
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, 14, design::RAISED);
-        painter.rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(0., 12.), egui::vec2(3., rect.height() - 24.)), 1, design::ACCENT);
+        painter.rect_filled(rect, 14, design::c().raised);
+        painter.rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(0., 12.), egui::vec2(3., rect.height() - 24.)), 1, design::c().accent);
     } else if response.hovered() {
-        painter.rect_filled(rect, 14, design::SURFACE);
+        painter.rect_filled(rect, 14, design::c().surface);
     }
     let screen = egui::Rect::from_min_size(egui::pos2(rect.left() + 12., rect.center().y - 17.), egui::vec2(56., 34.));
-    painter.rect_filled(screen, 7, Color32::from_rgb(5, 7, 10));
+    painter.rect_filled(screen, 7, design::c().screen);
     match preview {
         Some(pic) => {
             let texture = pic.fit(ui.ctx(), screen.width().max(screen.height() * 16. / 9.));
@@ -198,7 +198,7 @@ pub fn row(ui: &mut egui::Ui, name: &str, status: &str, colour: Color32, preview
             let uv = crate::previews::cover_uv_for(w, h, screen.width() / screen.height());
             egui::Image::new(texture).uv(uv).corner_radius(7).paint_at(ui, screen);
         }
-        None => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(screen.center(), egui::vec2(14., 14.)), if enabled { design::MUTED } else { design::LINE }),
+        None => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(screen.center(), egui::vec2(14., 14.)), if enabled { design::c().muted } else { design::c().line }),
     }
     let text_x = screen.right() + 10.;
     // A ping shows as the signal glyph alone (the big card has the number); without one, the state's dot.
@@ -213,11 +213,11 @@ pub fn row(ui: &mut egui::Ui, name: &str, status: &str, colour: Color32, preview
         }
     };
     let text_w = rect.right() - right_w - 4. - text_x;
-    let name_g = one_line_font(ui, name, design::display(15.), if enabled { design::TEXT } else { design::MUTED }, text_w);
-    let status_g = one_line(ui, status, 11., design::MUTED, text_w);
+    let name_g = one_line_font(ui, name, design::display(15.), if enabled { design::c().text } else { design::c().muted }, text_w);
+    let status_g = one_line(ui, status, 11., design::c().muted, text_w);
     let top = rect.center().y - (name_g.size().y + status_g.size().y) / 2.;
-    ui.painter().galley(egui::pos2(text_x, top), name_g.clone(), design::TEXT);
-    ui.painter().galley(egui::pos2(text_x, top + name_g.size().y), status_g, design::MUTED);
+    ui.painter().galley(egui::pos2(text_x, top), name_g.clone(), design::c().text);
+    ui.painter().galley(egui::pos2(text_x, top + name_g.size().y), status_g, design::c().muted);
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name));
     if response.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     response
@@ -228,20 +228,20 @@ pub fn person(ui: &mut egui::Ui, name: &str, sub: &str, sub_colour: Color32, sel
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.), egui::Sense::click());
     let painter = ui.painter();
     if selected {
-        painter.rect(rect, 8, Color32::from_rgb(28, 35, 47), egui::Stroke::new(1_f32, Color32::from_rgb(55, 66, 82)), egui::StrokeKind::Inside);
+        painter.rect(rect, 8, design::c().raised, egui::Stroke::new(1_f32, design::c().button_line), egui::StrokeKind::Inside);
     } else if response.hovered() {
-        painter.rect_filled(rect, 8, design::SURFACE);
+        painter.rect_filled(rect, 8, design::c().surface);
     }
     let centre = egui::pos2(rect.left() + 25., rect.center().y);
-    painter.circle_filled(centre, 15., Color32::from_rgb(31, 39, 51));
+    painter.circle_filled(centre, 15., design::c().track);
     let initial: String = name.trim_start_matches('@').chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-    painter.text(centre, egui::Align2::CENTER_CENTER, initial, egui::FontId::proportional(13.), design::TEXT);
+    painter.text(centre, egui::Align2::CENTER_CENTER, initial, egui::FontId::proportional(13.), design::c().text);
     let text_x = rect.left() + 50.;
     let text_w = rect.right() - 10. - text_x;
-    let name_g = one_line(ui, name, 13., design::TEXT, text_w);
+    let name_g = one_line(ui, name, 13., design::c().text, text_w);
     let sub_g = one_line(ui, sub, 12., sub_colour, text_w);
     let top = rect.center().y - (name_g.size().y + sub_g.size().y + 1.) / 2.;
-    ui.painter().galley(egui::pos2(text_x, top), name_g.clone(), design::TEXT);
+    ui.painter().galley(egui::pos2(text_x, top), name_g.clone(), design::c().text);
     ui.painter().galley(egui::pos2(text_x, top + name_g.size().y + 1.), sub_g, sub_colour);
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name));
     if response.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
@@ -257,15 +257,15 @@ fn ping_readout(ui: &egui::Ui, at: egui::Pos2, pings: &[Option<u16>], bar_h: f32
         let bars = egui::Rect::from_min_max(egui::pos2(x, at.y - bar_h), egui::pos2(x + bar_h * 4.8, at.y));
         design::ping_bars(ui.painter(), bars, pings, previews::PING_HISTORY);
         x = bars.right() + 12.;
-        let big = ui.fonts_mut(|f| f.layout_no_wrap(format!("{ms} ms"), design::display((bar_h * 0.8).round()), design::ACCENT));
-        let small = one_line(ui, line, 11., design::MUTED, (max_w - (x - at.x)).max(40.));
+        let big = ui.fonts_mut(|f| f.layout_no_wrap(format!("{ms} ms"), design::display((bar_h * 0.8).round()), design::c().accent));
+        let small = one_line(ui, line, 11., design::c().muted, (max_w - (x - at.x)).max(40.));
         let top = at.y - bar_h / 2. - (big.size().y + small.size().y) / 2.;
-        ui.painter().galley(egui::pos2(x, top), big.clone(), design::ACCENT);
-        ui.painter().galley(egui::pos2(x, top + big.size().y - 2.), small.clone(), design::MUTED);
+        ui.painter().galley(egui::pos2(x, top), big.clone(), design::c().accent);
+        ui.painter().galley(egui::pos2(x, top + big.size().y - 2.), small.clone(), design::c().muted);
         x += big.size().x.max(small.size().x);
     } else {
-        let small = one_line(ui, line, 13., design::MUTED, max_w);
-        ui.painter().galley(egui::pos2(x, at.y - bar_h / 2. - small.size().y / 2.), small.clone(), design::MUTED);
+        let small = one_line(ui, line, 13., design::c().muted, max_w);
+        ui.painter().galley(egui::pos2(x, at.y - bar_h / 2. - small.size().y / 2.), small.clone(), design::c().muted);
         x += small.size().x;
     }
     x - at.x
@@ -288,8 +288,8 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
     const R: u8 = 20;
     // A soft mint glow under the card, the mock's box-shadow.
-    ui.painter().add(egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_rgba_unmultiplied(10, 255, 182, 26) }.as_shape(rect, R));
-    ui.painter().rect_filled(rect, R, Color32::from_rgb(5, 7, 10));
+    ui.painter().add(egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: design::glow(design::c().accent, 26) }.as_shape(rect, R));
+    ui.painter().rect_filled(rect, R, design::c().screen);
     match card.preview {
         Some(pic) => {
             // The screen fills the card above the band, as in the mock; the band sits below it, not over it.
@@ -299,21 +299,21 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
             let uv = crate::previews::cover_uv_for(w, h, shot.width() / shot.height());
             egui::Image::new(texture).uv(uv).corner_radius(egui::CornerRadius { nw: R, ne: R, sw: 0, se: 0 }).paint_at(ui, shot);
         }
-        None if !compact => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(rect.center() - egui::vec2(0., 50.), egui::vec2(44., 44.)), if can_connect { design::MUTED } else { design::LINE }),
+        None if !compact => crate::icons::paint(ui, crate::icons::Icon::Display, egui::Rect::from_center_size(rect.center() - egui::vec2(0., 50.), egui::vec2(44., 44.)), if can_connect { design::c().muted } else { design::c().line }),
         None => {}
     }
     // The band: name, ping and Connect sit on the picture, so the screen stays the largest thing.
     // A short window gives the picture the room: a slimmer band, a smaller name and button.
     let band_h = if compact { 78. } else { 130. };
     let band = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - band_h), rect.max);
-    let solid = Color32::from_rgb(9, 13, 18);
+    let solid = design::c().band;
     ui.painter().rect_filled(band, egui::CornerRadius { nw: 0, ne: 0, sw: R, se: R }, solid);
     // Connect at the band's right.
     let connect_h: f32 = if compact { 36. } else { 48. };
     let pad = if compact { 12. } else { 20. };
     let mut connect_w = 0.;
     if let Some(enabled) = card.connect {
-        let probe = ui.fonts_mut(|f| f.layout_no_wrap("Connect".into(), design::display((connect_h * 0.36).round()), design::ON_ACCENT)).size().x;
+        let probe = ui.fonts_mut(|f| f.layout_no_wrap("Connect".into(), design::display((connect_h * 0.36).round()), design::c().on_accent)).size().x;
         connect_w = probe + (connect_h * 0.32).round() + connect_h * 0.9 + 8.;
         let at = egui::Rect::from_min_size(egui::pos2(band.right() - pad - connect_w, band.bottom() - pad - connect_h), egui::vec2(connect_w, connect_h));
         let r = ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| design::connect_button(ui, enabled, connect_h)).inner;
@@ -327,8 +327,8 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     let fit_name = |ui: &egui::Ui, name_w: f32| {
         let mut size: f32 = if compact { 26. } else { 44. };
         loop {
-            let g = ui.fonts_mut(|f| f.layout_no_wrap(card.name.to_string(), design::display(size), design::TEXT));
-            if g.size().x <= name_w || size <= 22. { break if g.size().x <= name_w { g } else { one_line_font(ui, card.name, design::display(size), design::TEXT, name_w) }; }
+            let g = ui.fonts_mut(|f| f.layout_no_wrap(card.name.to_string(), design::display(size), design::c().text));
+            if g.size().x <= name_w || size <= 22. { break if g.size().x <= name_w { g } else { one_line_font(ui, card.name, design::display(size), design::c().text, name_w) }; }
             size -= 2.;
         }
     };
@@ -338,10 +338,10 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
         name_g = fit_name(ui, text_w);
     }
     if last {
-        let label = one_line(ui, "JUMP BACK IN", 10., design::ACCENT, 200.);
-        ui.painter().galley(egui::pos2(band.left() + 22., name_top - 2.), label, design::ACCENT);
+        let label = one_line(ui, "JUMP BACK IN", 10., design::c().accent, 200.);
+        ui.painter().galley(egui::pos2(band.left() + 22., name_top - 2.), label, design::c().accent);
     }
-    ui.painter().galley(egui::pos2(band.left() + 20., name_y), name_g, design::TEXT);
+    ui.painter().galley(egui::pos2(band.left() + 20., name_y), name_g, design::c().text);
     let second = match (card.status, card.platform.is_empty()) {
         (Some((status, _)), false) if !status.is_empty() => format!("{status} · {}", card.platform),
         (Some(_), false) => card.platform.to_string(),
@@ -349,7 +349,7 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
         (None, _) => card.platform.to_string(),
     };
     ping_readout(ui, egui::pos2(band.left() + 22., band.bottom() - if compact { 14. } else { 22. }), pings, if compact { 18. } else { 24. }, &second, text_w);
-    ui.painter().rect_stroke(rect, R, egui::Stroke::new(if can_connect { 2_f32 } else { 1_f32 }, if can_connect { design::ACCENT } else { design::LINE }), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(rect, R, egui::Stroke::new(if can_connect { 2_f32 } else { 1_f32 }, if can_connect { design::c().accent } else { design::c().line }), egui::StrokeKind::Inside);
     // Quality over the top-left corner, Files and the menu over the top-right one.
     if rect.width() > 380. {
         // The picker draws its own dark track, as in the mock.
@@ -381,16 +381,16 @@ fn vertical(ui:&mut egui::Ui,mut card:Card)->Action {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y=8.;
         ui.horizontal_top(|ui| {
-            design::dot(ui,card.status.map_or(design::ACCENT,|(_,color)|color));
-            let platform=ui.fonts_mut(|fonts|fonts.layout_no_wrap(card.platform.into(),egui::FontId::proportional(SMALL),design::MUTED).size().x);
+            design::dot(ui,card.status.map_or(design::c().accent,|(_,color)|color));
+            let platform=ui.fonts_mut(|fonts|fonts.layout_no_wrap(card.platform.into(),egui::FontId::proportional(SMALL),design::c().muted).size().x);
             let right=platform+if card.menu.is_some(){MENU}else{0.}+ui.spacing().item_spacing.x;
             let width=(ui.available_width()-right).max(MIN_TEXT);
             ui.allocate_ui_with_layout(egui::vec2(width,36.),egui::Layout::top_down(egui::Align::Min),|ui| {
                 ui.set_width(width);
                 ui.add(egui::Label::new(RichText::new(card.name).size(NAME).strong()).wrap());
-                if let Some((status,_))=card.status {ui.add(egui::Label::new(RichText::new(status).size(SMALL).color(design::MUTED)).wrap());}
+                if let Some((status,_))=card.status {ui.add(egui::Label::new(RichText::new(status).size(SMALL).color(design::c().muted)).wrap());}
             });
-            if !card.platform.is_empty(){ui.label(RichText::new(card.platform).size(SMALL).color(design::MUTED));}
+            if !card.platform.is_empty(){ui.label(RichText::new(card.platform).size(SMALL).color(design::c().muted));}
             if let Some(menu)=card.menu.as_mut(){menu(ui);}
         });
         if let Some(pic)=card.preview {
@@ -424,7 +424,7 @@ mod tests {
         for _ in 0..2 {
             let _ = ctx.run(input.clone(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let card = Card { name, status: Some(("Online", design::OK)), platform: "Linux", preview: preview.then_some(&texture), connect: Some(true), files: Some(true), menu: None };
+                    let card = Card { name, status: Some(("Online", design::c().ok)), platform: "Linux", preview: preview.then_some(&texture), connect: Some(true), files: Some(true), menu: None };
                     let top = ui.cursor().top();
                     show(ui, card);
                     out = ui.cursor().top() - top - ui.spacing().item_spacing.y;

@@ -300,14 +300,14 @@ impl Panel {
     /// Under the row being removed: what Remove does.
     fn remove_hint(&self, ui: &mut egui::Ui, device: &Device) {
         if self.revoke.as_ref().is_some_and(|d| d.id == device.id) {
-            ui.label(egui::RichText::new(format!("Remove {}?", device.name)).size(12.).color(design::MUTED));
+            ui.label(egui::RichText::new(format!("Remove {}?", device.name)).size(12.).color(design::c().muted));
         }
     }
     /// At the top of the list it was removed from: when the account could not sign it out too.
     fn removed_note_ui(&mut self, ui: &mut egui::Ui) {
         let Some(note) = self.removed_note.clone() else { return };
         ui.horizontal(|ui| {
-            ui.add(egui::Label::new(egui::RichText::new(note).size(12.).color(design::WARN)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(note).size(12.).color(design::c().warn)).wrap());
             if ui.button("OK").clicked() { self.removed_note = None; }
         });
     }
@@ -341,7 +341,7 @@ impl Panel {
                 None => Some("Not hosting"),
             };
             let frame = design::surface().inner_margin(egui::Margin { left: 16, right: 14, top: 10, bottom: 10 });
-            let frame = if problem.is_none() { frame.stroke(egui::Stroke::new(1.5_f32, design::ACCENT)) } else { frame };
+            let frame = if problem.is_none() { frame.stroke(egui::Stroke::new(1.5_f32, design::c().accent)) } else { frame };
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -349,7 +349,7 @@ impl Panel {
                         ui.spacing_mut().item_spacing.y = 2.;
                         // A heading, not a banner: the lists below are what this page is for.
                         ui.add(egui::Label::new(egui::RichText::new(&name).font(design::display(20.))).truncate());
-                        if let Some(problem) = problem { ui.label(egui::RichText::new(problem).size(12.).color(design::WARN)); }
+                        if let Some(problem) = problem { ui.label(egui::RichText::new(problem).size(12.).color(design::c().warn)); }
                     });
                 });
             });
@@ -373,9 +373,9 @@ impl Panel {
                     design::dot(
                         ui,
                         if self.state.is_some() {
-                            design::ACCENT
+                            design::c().accent
                         } else {
-                            design::MUTED
+                            design::c().muted
                         },
                     );
                     ui.label(
@@ -395,7 +395,7 @@ impl Panel {
                         } else {
                             "Ready"
                         })
-                        .color(design::MUTED),
+                        .color(design::c().muted),
                     );
                 } else if cfg!(windows) {
                     ui.label("Hosting unavailable");
@@ -405,18 +405,18 @@ impl Panel {
             });
         }
         if !self.error.is_empty() {
-            ui.colored_label(Color32::from_rgb(255, 170, 120), &self.error);
+            ui.colored_label(design::c().warn, &self.error);
         }
         ui.add_space(if self.settings_open { 0. } else { 10. });
         let mut contents = |ui: &mut egui::Ui| {
             if inline || self.settings_open { self.settings_ui(ui); }
             if !inline && !self.settings_open { if let Some(state) = self.state.clone() {
                 if state.devices.is_empty() {
-                    ui.label(egui::RichText::new("No paired devices").color(design::MUTED));
+                    ui.label(egui::RichText::new("No paired devices").color(design::c().muted));
                 }
                 for friend in &state.friends {
                     ui.horizontal(|ui| {
-                        design::dot(ui, design::ACCENT);
+                        design::dot(ui, design::c().accent);
                         ui.label(friend.friend_label());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add_enabled(!self.busy, egui::Button::new("Disconnect")).clicked() {
@@ -431,9 +431,9 @@ impl Panel {
                         design::dot(
                             ui,
                             if device.connected {
-                                design::ACCENT
+                                design::c().accent
                             } else {
-                                design::MUTED
+                                design::c().muted
                             },
                         );
                         ui.label(&device.name);
@@ -446,13 +446,13 @@ impl Panel {
                                     "Paired"
                                 })
                                 .size(12.)
-                                .color(design::MUTED),
+                                .color(design::c().muted),
                             );
                         });
                     });
                     self.remove_hint(ui, &device);
                 }
-            } else { ui.label(egui::RichText::new("Hosting unavailable").color(design::MUTED)); }
+            } else { ui.label(egui::RichText::new("Hosting unavailable").color(design::c().muted)); }
             }
         };
         if inline { contents(ui); } else { design::scroll(ui, egui::ScrollArea::vertical(), contents); }
@@ -479,7 +479,7 @@ impl Panel {
             design::group(ui, "Picture", |ui| {
                 self.quality_ui(ui, &config);
                 self.encoder_ui(ui, &config);
-                egui::CollapsingHeader::new(egui::RichText::new("Advanced").size(13.).color(design::MUTED)).id_salt("host-picture-advanced").show(ui, |ui| {
+                egui::CollapsingHeader::new(egui::RichText::new("Advanced").size(13.).color(design::c().muted)).id_salt("host-picture-advanced").show(ui, |ui| {
                     self.setting_toggle(ui, &config, "cursor_in_video", "Draw cursor into the video", "Draws the pointer into the picture instead of sending it apart. Turn on if the cursor is missing.");
                 });
             });
@@ -496,8 +496,8 @@ impl Panel {
             design::group(ui, "Startup", |ui| {
                 self.setting_toggle(ui, &config, "autostart", "Start in tray", TIP_TRAY);
                 if !pad_ok {ui.horizontal(|ui| {
-                    design::dot(ui,design::MUTED);
-                    ui.label(egui::RichText::new(pad_text).size(12.).color(design::MUTED));
+                    design::dot(ui,design::c().muted);
+                    ui.label(egui::RichText::new(pad_text).size(12.).color(design::c().muted));
                     if self.settings["pad"]["setup"].as_bool() == Some(true) {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add(egui::Button::new("Set up controllers").min_size(egui::vec2(0., design::CONTROL)))
@@ -511,7 +511,7 @@ impl Panel {
                 let ready = self.wake_ready.unwrap_or(true);
                 design::tip(ui, "Wakes this computer from sleep when a device connects.", |ui| design::row(ui, "Wake on LAN", |ui| {
                     if ready {
-                        ui.label(egui::RichText::new("On").color(design::MUTED));
+                        ui.label(egui::RichText::new("On").color(design::c().muted));
                     } else if ui.add(egui::Button::new("Set up").min_size(egui::vec2(0., design::CONTROL)))
                         .clicked() { self.send(Command::SetupWake); }
                 }));
@@ -536,9 +536,9 @@ impl Panel {
     fn device_row(ui: &mut egui::Ui, name: &str, state: &str, on: bool, buttons: &mut dyn FnMut(&mut egui::Ui)) {
         ui.horizontal(|ui| {
             ui.set_min_height(design::CONTROL);
-            design::dot(ui, if on { design::ACCENT } else { design::MUTED });
+            design::dot(ui, if on { design::c().accent } else { design::c().muted });
             ui.add(egui::Label::new(name).truncate());
-            ui.label(egui::RichText::new(state).size(12.).color(design::MUTED));
+            ui.label(egui::RichText::new(state).size(12.).color(design::c().muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.;
                 buttons(ui)
@@ -582,7 +582,7 @@ impl Panel {
         ui.spacing_mut().item_spacing.y = 10.;
         let rows = self.connected_rows(owner);
         if rows.is_empty() {
-            ui.label(egui::RichText::new("No one").color(design::MUTED));
+            ui.label(egui::RichText::new("No one").color(design::c().muted));
         }
         for (who, detail, devices) in rows {
             let mut ends: Vec<String> = Vec::new();
@@ -592,7 +592,7 @@ impl Panel {
                 let mut all = false;
                 ui.horizontal(|ui| {
                     ui.set_min_height(design::CONTROL);
-                    design::dot(ui, design::ACCENT);
+                    design::dot(ui, design::c().accent);
                     ui.add(egui::Label::new(&who).truncate());
                     ui.spacing_mut().item_spacing.x = 4.;
                     let last = devices.len() - 1;
@@ -600,7 +600,7 @@ impl Panel {
                         if design::close_chip(ui, name, &format!("Disconnect {name}"), !self.busy).clicked() {
                             ends.push(id.clone());
                         }
-                        if i < last { ui.label(egui::RichText::new(",").color(design::MUTED)); }
+                        if i < last { ui.label(egui::RichText::new(",").color(design::c().muted)); }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         all = ui.add_enabled_ui(!self.busy, |ui| design::confirm_button(ui, egui::Id::new(("disconnect-all", &who)), "Disconnect all", "Disconnect all?")).inner;
@@ -623,7 +623,7 @@ impl Panel {
         match self.state.clone() {
             Some(state) => {
                 if state.devices.is_empty() {
-                    ui.label(egui::RichText::new("None").color(design::MUTED));
+                    ui.label(egui::RichText::new("None").color(design::c().muted));
                 }
                 self.removed_note_ui(ui);
                 for device in state.devices {
@@ -633,7 +633,7 @@ impl Panel {
                     self.remove_hint(ui, &device);
                 }
             }
-            None => { ui.label(egui::RichText::new("Hosting unavailable").color(design::MUTED)); }
+            None => { ui.label(egui::RichText::new("Hosting unavailable").color(design::c().muted)); }
         }
     }
     fn encoder_ui(&mut self, ui:&mut egui::Ui, config:&Value) {
@@ -747,8 +747,8 @@ impl Panel {
                 if let Some(ok @ false) = self.settings["pad"]["ok"].as_bool() {
                     let setup = self.settings["pad"]["setup"].as_bool() == Some(true);
                     ui.horizontal(|ui| {
-                        design::dot(ui, if ok { design::ACCENT } else { design::MUTED });
-                        ui.label(egui::RichText::new(self.settings["pad"]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
+                        design::dot(ui, if ok { design::c().accent } else { design::c().muted });
+                        ui.label(egui::RichText::new(self.settings["pad"]["text"].as_str().unwrap_or("")).size(12.).color(design::c().muted));
                         if setup {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add_enabled(!self.busy, egui::Button::new("Set up controllers").min_size(egui::vec2(0., design::CONTROL)))
@@ -804,8 +804,8 @@ impl Panel {
         }
         if let Some((good, text)) = relay_status(&self.settings["relay"]) {
             ui.horizontal(|ui| {
-                design::dot(ui, if good { design::ACCENT } else { design::MUTED });
-                ui.label(egui::RichText::new(text).size(12.).color(design::MUTED));
+                design::dot(ui, if good { design::c().accent } else { design::c().muted });
+                ui.label(egui::RichText::new(text).size(12.).color(design::c().muted));
             });
         }
     }
@@ -821,7 +821,7 @@ impl Panel {
         if value {
             for kind in ["mic", "cam"] {
                 if self.settings[kind]["ok"].as_bool() == Some(false) {
-                    ui.label(egui::RichText::new(self.settings[kind]["text"].as_str().unwrap_or("")).size(12.).color(design::MUTED));
+                    ui.label(egui::RichText::new(self.settings[kind]["text"].as_str().unwrap_or("")).size(12.).color(design::c().muted));
                 }
             }
         }

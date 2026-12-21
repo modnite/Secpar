@@ -67,7 +67,7 @@ pub fn status(ui:&mut egui::Ui,kind:Icon,label:&str,allowed:bool) {
     let (rect,response)=ui.allocate_exact_size(egui::vec2(18.,18.),egui::Sense::hover());
     response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Label,true,label));
     response.on_hover_text(label);
-    paint(ui,kind,rect,if allowed{crate::design::ACCENT}else{crate::design::MUTED});
+    paint(ui,kind,rect,if allowed{crate::design::c().accent}else{crate::design::c().muted});
 }
 
 pub fn button(ui:&mut egui::Ui,kind:Icon,label:&str,enabled:bool)->bool {button_tinted(ui,kind,label,enabled,None)}
@@ -77,6 +77,6 @@ pub fn button_tinted(ui:&mut egui::Ui,kind:Icon,label:&str,enabled:bool,tint:Opt
         .on_hover_text(label).on_disabled_hover_text(label);
     response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled,label));
     paint(ui,kind,egui::Rect::from_center_size(response.rect.center(),egui::vec2(18.,18.)),
-        if !enabled {crate::design::MUTED} else {tint.unwrap_or(crate::design::TEXT)});
+        if !enabled {crate::design::c().muted} else {tint.unwrap_or(crate::design::c().text)});
     response.clicked()
 }

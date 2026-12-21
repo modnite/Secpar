@@ -283,11 +283,11 @@ internal fun DropdownOption(text: String, chosen: Boolean, minHeight: androidx.c
         .hoverable(source).clickable(source, null, role = Role.RadioButton, onClick = onClick)
         .padding(start = 12.dp, end = 10.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Text(text, color = if (chosen) com.pcremote.ui.theme.MenuColors.check else com.pcremote.ui.theme.MenuColors.text,
+        Text(text, color = if (chosen) com.pcremote.ui.theme.LocalMidnight.current.streamAccent else com.pcremote.ui.theme.MenuColors.text,
             fontSize = 14.sp, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).padding(vertical = 6.dp))
         if (chosen) Icon(painterResource(com.pcremote.R.drawable.lucide_check), null,
-            tint = com.pcremote.ui.theme.MenuColors.check, modifier = Modifier.padding(start = 8.dp).size(18.dp))
+            tint = com.pcremote.ui.theme.LocalMidnight.current.streamAccent, modifier = Modifier.padding(start = 8.dp).size(18.dp))
     }
 }
 
@@ -434,8 +434,10 @@ const val PING_HISTORY = 16
  * steady is a full mint bar; a spike well above the best recent ping is short and amber.
  */
 @Composable
-fun PingBars(samples: List<Int>, modifier: Modifier = Modifier) {
-    val mint = Color(0xFF0AFFB6); val amber = Color(0xFFFBBF24); val empty = Color(0xFF232C39)
+fun PingBars(samples: List<Int>, modifier: Modifier = Modifier,
+             mint: Color = com.pcremote.ui.theme.LocalMidnight.current.accent,
+             amber: Color = com.pcremote.ui.theme.LocalMidnight.current.warn,
+             empty: Color = com.pcremote.ui.theme.LocalMidnight.current.border) {
     Canvas(modifier) {
         val count = PING_HISTORY
         val gap = (size.width / count * 0.35f).coerceIn(1f, 3f * density)
@@ -460,7 +462,7 @@ fun PingBars(samples: List<Int>, modifier: Modifier = Modifier) {
 /** Four rising bars lit by how quick the latest round trip was, as on the desktop's computer rows. */
 @Composable
 fun SignalGlyph(ms: Int, modifier: Modifier = Modifier) {
-    val mint = Color(0xFF0AFFB6); val off = Color(0xFF2A3340)
+    val mint = com.pcremote.ui.theme.LocalMidnight.current.accent; val off = com.pcremote.ui.theme.LocalMidnight.current.controlBorder
     val level = when { ms < 15 -> 4; ms < 40 -> 3; ms < 90 -> 2; else -> 1 }  // desktop: design::signal_level
     Canvas(modifier) {
         val gap = size.width / 10f

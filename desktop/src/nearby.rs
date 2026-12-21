@@ -148,7 +148,7 @@ impl Page {
                 let shown: Vec<&Found> = self.found.iter().filter(|f| self.own.as_deref() != Some(f.id.as_str())).collect();
                 if shown.is_empty() {
                     let text = if self.looked { "None found on this network." } else { "Looking…" };
-                    ui.label(egui::RichText::new(text).color(design::MUTED));
+                    ui.label(egui::RichText::new(text).color(design::c().muted));
                 }
                 for found in shown {
                     let Some(pick) = pick(found, &saved) else { continue };
@@ -169,7 +169,7 @@ impl Page {
                     });
                 }
                 ui.add_space(10.);
-                if ui.add(egui::Label::new(egui::RichText::new("Back").color(design::ACCENT)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if ui.add(egui::Label::new(egui::RichText::new("Back").color(design::c().accent)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.open = false;
                 }
             });
