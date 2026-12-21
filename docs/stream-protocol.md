@@ -24,11 +24,12 @@ All integers are big-endian.
   - `key` is a fresh random AES-256 key for this session only. It travels over TLS and nowhere else.
   - `port` is the host's UDP port for this session: 47998 when free (the port UPnP maps for access from anywhere), otherwise any. The agent advertises `stream` in `caps`.
   - `"chroma":"444"` is present when the frames carry full colour; `w`/`h` stay the picture's size.
+  - `colour` (from 4.3.3 hosts) says why full colour is off for a client that asked for it: `bitrate`, `encoder` or `size`. The Windows host sets it at open and on every switch during the stream, the Linux host at start. Clients show a short line when it changes; older clients ignore it.
 - Full colour (4:4:4) travels as an ordinary 4:2:0 frame twice the picture's height, so any H.264 encoder and decoder carries it:
   - luma rows 0 to h−1 hold Y, and rows h to 2h−1 hold Cb at full resolution;
   - the chroma plane (w/2 by h) holds Cr: its first channel is pixel 2x, its second pixel 2x+1.
   - All three use limited-range BT.709 values. A host packs only when its encoder accepts the taller frame (at most 4096 pixels tall); otherwise it sends normal colour and leaves `chroma` out. A Linux host packs by relabelling a Y444 frame, whose planes lie exactly this way when the width is a multiple of 4.
-- `cursor.shape` is sent whenever the pointer shape changes: a straight-alpha RGBA PNG, already scaled to picture pixels (a desktop streamed smaller sends a smaller shape). `hx`/`hy` is the hotspot in the PNG's pixels. Pixels that invert the screen (a text cursor) arrive black with a 1 px white edge. Clients show it as their own OS cursor while a mouse is over the picture (scaled by the picture's on-screen scale), and paint it at the CURSOR position otherwise. A host that paints its pointer into the video sends neither. `name` (optional) is the CSS name of a standard cursor (`default`, `text`, `wait`, `progress`, `crosshair`, `pointer`, `help`, `not-allowed`, `move`, `ns-resize`, `ew-resize`, `nwse-resize`, `nesw-resize`); with the client setting Cursor look › This device's, clients show their own system's cursor of that kind instead of the PNG. Absent for an app's own cursor.
+- `cursor.shape` is sent by Windows hosts and, from 4.3.3, Linux hosts (from the PipeWire cursor metadata of the stream's own PipeWire connection) whenever the pointer shape changes: a straight-alpha RGBA PNG, already scaled to picture pixels (a desktop streamed smaller sends a smaller shape). `hx`/`hy` is the hotspot in the PNG's pixels. Pixels that invert the screen (a text cursor) arrive black with a 1 px white edge. Clients show it as their own OS cursor while a mouse is over the picture (scaled by the picture's on-screen scale), and paint it at the CURSOR position otherwise. A host that paints its pointer into the video sends neither. `name` (optional) is the CSS name of a standard cursor (`default`, `text`, `wait`, `progress`, `crosshair`, `pointer`, `help`, `not-allowed`, `move`, `ns-resize`, `ew-resize`, `nwse-resize`, `nesw-resize`); with the client setting Cursor look › This device's, clients show their own system's cursor of that kind instead of the PNG. Absent for an app's own cursor.
 - CURSOR `visible` = 0 after the host has shown its pointer means an app hid it (a game): clients with a mouse lock it and send `mouse.move` deltas until it is visible again.
 - Displays:
   ```json
@@ -74,7 +75,7 @@ All integers are big-endian.
 | 5 | REPORT | phone→host | 16 bytes, see below |
 | 6 | IDR | phone→host | empty: "send a keyframe" |
 | 7 | CURSOR | host→phone | `x` i16 ‖ `y` i16 (stream pixel coordinates) ‖ `visible` u8 |
-| 8 | PROBE | both | `t` u64 (sender's monotonic µs) ‖ `echo` u64 (last `t` received from the peer, or 0); host answers from 4.3.2 add `received` u32 ‖ `high` u32: client packets that reached the host (path tests left out) and the highest packet number among them, for the client's loss on the way up |
+| 8 | PROBE | both | `t` u64 (sender's monotonic µs) ‖ `echo` u64 (last `t` received from the peer, or 0); host answers from 4.3.3 add `received` u32 ‖ `high` u32: client packets that reached the host (path tests left out) and the highest packet number among them, for the client's loss on the way up |
 | 9 | BYE | both | empty |
 | 10 | NACK | phone→host | lost video packets to send again (`secpar-stream/src/nack.rs`) |
 | 11 | MIC | phone→host | `captureUs` u64 ‖ one Opus packet (48 kHz mono, 20 ms); `frameId` = the client's mic packet number. Only after `dev.ready` for `mic`, see Microphone below |
