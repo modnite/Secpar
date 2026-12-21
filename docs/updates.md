@@ -58,5 +58,3 @@ From 4.3.4, Setup adds a Microsoft Defender exclusion for the install folder onl
 - If Defender refuses (Tamper Protection, policy, Defender off, or 30 s without an answer), Setup carries on and runs `secpar-desktop.exe`, `secpar-host-worker.exe` and `secpar-host-service.exe` once with `--warmup` so the scan happens during setup.
 - Uninstall removes the exclusion only when those flags say Setup added it.
 - Every install, update and uninstall step is timed in `%TEMP%\secpar-setup.log` (`C:\Windows\SystemTemp` or `C:\Windows\Temp` for updater runs).
-
-Not yet run on a fresh Windows 10 and 11.
