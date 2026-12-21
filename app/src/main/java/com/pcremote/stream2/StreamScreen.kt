@@ -653,7 +653,10 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 }
             })
         }
-        if (!inPip) StreamOverlay(toolbar, actions) { capture.setUiOpen(it) }
+        // The bar sits over the video: dark in every theme, with the chosen accent (as on the desktop).
+        if (!inPip) com.pcremote.ui.theme.MidnightTheme(dark = true, accent = LocalMidnight.current.accentChoice) {
+            StreamOverlay(toolbar, actions) { capture.setUiOpen(it) }
+        }
         // Files on this computer, over the stream (owner, 2026-12-15). A friend's guest stream has none.
         val online = agent as? AgentState.Online
         toolbar.filesOffered = !com.pcremote.guest.GuestSessions.isGuest(pcId) && online?.caps?.contains("fsbrowse") == true

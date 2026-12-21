@@ -159,7 +159,11 @@ class ScreensRenderTest {
             override fun micSources() = MICS
             override fun camSources() = CAMS
         }
-        Box(Modifier.fillMaxSize().background(Color(0xFF26344F))) { StreamOverlay(state, acts, initialPage = open, initialX = androidx.compose.ui.unit.Dp(x.toFloat())) }
+        Box(Modifier.fillMaxSize().background(Color(0xFF26344F))) {
+            // As StreamScreen: the bar is dark in every theme, with the chosen accent.
+            MidnightTheme(dark = true, accent = com.pcremote.ui.theme.LocalMidnight.current.accentChoice) {
+                StreamOverlay(state, acts, initialPage = open, initialX = androidx.compose.ui.unit.Dp(x.toFloat())) }
+        }
     }
 
     private val MICS = listOf("" to "Automatic (earpiece)", "speaker" to "Speakerphone", "b" to "Bottom microphone", "t" to "Top microphone",

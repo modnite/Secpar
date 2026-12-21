@@ -20,6 +20,7 @@ data class MidnightColors(
     val isDark: Boolean,
     /** The accent on the stream bar, which stays dark over the video in every theme. */
     val streamAccent: Color = Color(0xFF0AFFB6),
+    val accentChoice: com.pcremote.settings.AccentChoice = com.pcremote.settings.AccentChoice.MINT,
 )
 
 private fun Palette.toColors(dark: Boolean, streamAccent: Long = 0xFF0AFFB6) = MidnightColors(
@@ -104,7 +105,7 @@ fun MidnightTheme(
     accent: com.pcremote.settings.AccentChoice = com.pcremote.settings.AccentChoice.MINT,
     content: @Composable () -> Unit,
 ) {
-    val c = Midnight.palette(dark, oled, accent).toColors(dark, Accents.dark(accent).first)
+    val c = Midnight.palette(dark, oled, accent).toColors(dark, Accents.dark(accent).first).copy(accentChoice = accent)
     val scheme = (if (dark) darkColorScheme() else lightColorScheme()).copy(
         primary = c.accent, onPrimary = c.onAccent, secondary = c.accent2, tertiary = c.accent2,
         background = c.bg, onBackground = c.text, surface = c.surface, onSurface = c.text,
