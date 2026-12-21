@@ -20,7 +20,7 @@ fn row(ui:&mut egui::Ui,kind:Icon,label:&str,value:&str,arrow:bool,checked:bool,
     ui.painter().galley(Pos2::new(rect.left()+39.,rect.center().y-galley.size().y/2.),galley,color);
     if checked || arrow {
         icon(ui,if checked {Icon::Check}else{Icon::Chevron},Rect::from_center_size(
-            egui::pos2(right-6.,rect.center().y),egui::vec2(18.,18.)),if checked {design::ACCENT}else{MUTED});
+            egui::pos2(right-6.,rect.center().y),egui::vec2(18.,18.)),if checked {design::c().stream_accent}else{MUTED});
     }
     if !value.is_empty(){ui.painter().text(egui::pos2(right-if arrow||checked {18.}else{0.},rect.center().y),Align2::RIGHT_CENTER,value,FontId::proportional(12.),MUTED);}
     response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(),label));
@@ -197,7 +197,7 @@ impl App {
                         ui.horizontal(|ui|{
                             let value_font=FontId::proportional(13.);
                             let slots:Vec<f32>=drops.iter().map(|d|ui.painter().layout_no_wrap(d.4.into(),value_font.clone(),TEXT).size().x).collect();
-                            let ms_slot=ui.painter().layout_no_wrap("888 ms".into(),design::display(15.),design::ACCENT).size().x;
+                            let ms_slot=ui.painter().layout_no_wrap("888 ms".into(),design::display(15.),design::c().stream_accent).size().x;
                             let layout=BarLayout::fit(width-24.,!self.menu_button_hidden,waiting.is_none(),waiting.is_none(),
                                 ms_slot,
                                 ui.painter().layout_no_wrap("Disconnect".into(),design::display(13.),RED).size().x,
@@ -215,11 +215,11 @@ impl App {
                                 if layout.bars {
                                     let samples:Vec<Option<u16>>=self.rtt_history.iter().copied().collect();
                                     let (bars,_)=ui.allocate_exact_size(Vec2::new(BARS_W,20.),Sense::hover());
-                                    design::ping_bars(ui.painter(),bars,&samples,crate::previews::PING_HISTORY);
+                                    design::ping_bars_with(ui.painter(),bars,&samples,crate::previews::PING_HISTORY,design::c().stream_accent,Color32::from_rgb(35,44,57));
                                 }
                                 let (slot,hit)=ui.allocate_exact_size(Vec2::new(ms_slot,GLYPH),Sense::hover());
                                 hit.on_hover_text(full.clone());
-                                let (text,colour)=match ping {Some(ms)=>(format!("{ms} ms"),design::ACCENT),None=>("– ms".into(),MUTED)};
+                                let (text,colour)=match ping {Some(ms)=>(format!("{ms} ms"),design::c().stream_accent),None=>("– ms".into(),MUTED)};
                                 let galley=ui.painter().layout_no_wrap(text,design::display(15.),colour);
                                 ui.painter().galley(egui::pos2(slot.left(),slot.center().y-galley.size().y/2.),galley,colour);
                             } else {
@@ -233,7 +233,7 @@ impl App {
                                     let (rect,hit)=ui.allocate_exact_size(Vec2::new(w,GLYPH),Sense::click());
                                     let hit=hit.on_hover_text(format!("{tip}: {value}"));
                                     let fill=if hit.hovered()||open {Color32::from_rgb(30,38,50)} else {Color32::from_rgb(22,29,39)};
-                                    ui.painter().rect(rect,16.,fill,Stroke::new(1.,if open {design::ACCENT} else {Color32::from_rgb(42,51,64)}),egui::StrokeKind::Inside);
+                                    ui.painter().rect(rect,16.,fill,Stroke::new(1.,if open {design::c().stream_accent} else {Color32::from_rgb(42,51,64)}),egui::StrokeKind::Inside);
                                     icon(ui,*kind,Rect::from_center_size(egui::pos2(rect.left()+20.,rect.center().y),egui::vec2(16.,16.)),MUTED);
                                     if layout.values {
                                         let mut job=egui::text::LayoutJob::simple_singleline(value.clone(),value_font.clone(),TEXT);
@@ -253,7 +253,7 @@ impl App {
                                     let hit=hit.on_hover_text(tip);
                                     if on {ui.painter().circle_filled(rect.center(),16.,Color32::from_rgb(18,46,38));}
                                     else if hit.hovered() {ui.painter().circle_filled(rect.center(),16.,Color32::from_rgb(22,29,39));}
-                                    icon(ui,kind,Rect::from_center_size(rect.center(),egui::vec2(16.,16.)),if !enabled {MUTED} else if on||hit.hovered() {design::ACCENT} else {TEXT});
+                                    icon(ui,kind,Rect::from_center_size(rect.center(),egui::vec2(16.,16.)),if !enabled {MUTED} else if on||hit.hovered() {design::c().stream_accent} else {TEXT});
                                     (hit.clicked(),rect)
                                 };
                                 // Microphone and camera: the glyph turns it on and off; the chevron beside it
@@ -265,9 +265,9 @@ impl App {
                                     if on||open||toggle.hovered()||chevron.hovered() {
                                         ui.painter().rect_filled(rect,16.,if on {Color32::from_rgb(18,46,38)} else {Color32::from_rgb(22,29,39)});
                                     }
-                                    if open {ui.painter().rect_stroke(rect,16.,Stroke::new(1.,design::ACCENT),egui::StrokeKind::Inside);}
-                                    icon(ui,kind,Rect::from_center_size(egui::pos2(rect.left()+GLYPH/2.,rect.center().y),egui::vec2(16.,16.)),if on||toggle.hovered() {design::ACCENT} else {TEXT});
-                                    icon(ui,if open {Icon::ChevronUp} else {Icon::ChevronDown},Rect::from_center_size(egui::pos2(rect.right()-10.,rect.center().y),egui::vec2(11.,11.)),if chevron.hovered()||open {design::ACCENT} else {MUTED});
+                                    if open {ui.painter().rect_stroke(rect,16.,Stroke::new(1.,design::c().stream_accent),egui::StrokeKind::Inside);}
+                                    icon(ui,kind,Rect::from_center_size(egui::pos2(rect.left()+GLYPH/2.,rect.center().y),egui::vec2(16.,16.)),if on||toggle.hovered() {design::c().stream_accent} else {TEXT});
+                                    icon(ui,if open {Icon::ChevronUp} else {Icon::ChevronDown},Rect::from_center_size(egui::pos2(rect.right()-10.,rect.center().y),egui::vec2(11.,11.)),if chevron.hovered()||open {design::c().stream_accent} else {MUTED});
                                     (toggle.clicked(),chevron.clicked(),rect)
                                 };
                                 if self.client.audio {
@@ -355,7 +355,7 @@ impl App {
                                 ui.horizontal(|ui|{
                                     ui.spacing_mut().item_spacing.x=6.;
                                     let (r,_)=ui.allocate_exact_size(Vec2::new(14.,14.),Sense::hover());
-                                    icon(ui,Icon::Check,r,design::ACCENT);
+                                    icon(ui,Icon::Check,r,design::c().stream_accent);
                                     ui.label(egui::RichText::new(text).size(12.).color(TEXT));
                                 });
                             });
@@ -389,7 +389,7 @@ impl App {
                             ui.horizontal(|ui|{
                                 ui.spacing_mut().item_spacing.x=6.;
                                 let (r,_)=ui.allocate_exact_size(Vec2::new(14.,14.),Sense::hover());
-                                icon(ui,Icon::Palette,r,if on {design::ACCENT} else {TEXT});
+                                icon(ui,Icon::Palette,r,if on {design::c().stream_accent} else {TEXT});
                                 ui.label(egui::RichText::new(&text).size(12.).color(TEXT));
                             });
                         });
@@ -426,7 +426,7 @@ impl App {
                         ui.horizontal(|ui|{
                             ui.spacing_mut().item_spacing.x=8.;
                             let (r,_)=ui.allocate_exact_size(Vec2::new(14.,14.),Sense::hover());
-                            icon(ui,Icon::Users,r,design::ACCENT);
+                            icon(ui,Icon::Users,r,design::c().stream_accent);
                             let who=if name.is_empty() {"A device"} else {name.as_str()};
                             ui.add(egui::Label::new(egui::RichText::new(format!("{who} wants to connect")).size(13.).color(TEXT)).truncate());
                             let mut answer=None;
@@ -451,7 +451,7 @@ impl App {
             let screen=ctx.content_rect();
             let painter=ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground,egui::Id::new("stream-drop")));
             painter.rect_filled(screen,0.,Color32::from_rgba_unmultiplied(8,14,18,115));
-            painter.rect_stroke(screen.shrink(12.),22.,Stroke::new(2.,design::ACCENT),egui::StrokeKind::Inside);
+            painter.rect_stroke(screen.shrink(12.),22.,Stroke::new(2.,design::c().stream_accent),egui::StrokeKind::Inside);
             let what=if hovered==1 {"Drop to send 1 file".to_string()} else {format!("Drop to send {hovered} files")};
             let to=if self.files.online_with(&id) {format!("to {} on the host",self.files.drop_target())} else {"to the host".into()};
             let big=painter.layout_no_wrap(what,design::display(22.),TEXT);

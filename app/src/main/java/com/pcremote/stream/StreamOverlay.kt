@@ -161,7 +161,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
         }
     }
     if (!showLogo && !open) return
-    val mint = Color(0xFF0AFFB6)
+    val mint = com.pcremote.ui.theme.LocalMidnight.current.streamAccent
     val pings = if (state.resizeNotice || state.perfText.isEmpty()) emptyList() else state.rttHistory
     val density = androidx.compose.ui.platform.LocalDensity.current
     // One row of fixed width (owner, 2026-12-12), ordered as the desktop's (owner, 2026-12-18): what
@@ -199,7 +199,8 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                 } else {
                 // The ping bars and the latest round trip, as on the desktop.
                 if (pings.isNotEmpty() && barsFit) {
-                    com.pcremote.ui.components.PingBars(pings, Modifier.width(62.dp).height(16.dp))
+                    com.pcremote.ui.components.PingBars(pings, Modifier.width(62.dp).height(16.dp), mint = mint,
+                        amber = Color(0xFFFBBF24), empty = Color(MenuTokens.LINE))
                     Spacer(Modifier.width(6.dp))
                 }
                 // Fixed slot with tabular digits: a changing ping never resizes the bar.
@@ -481,7 +482,7 @@ internal fun StreamMenuRow(icon: Int, label: String, value: String? = null, arro
             val gap = (MenuTokens.VALUE_END_WITH_TRAILING - MenuTokens.TRAILING_ICON - MenuTokens.TRAILING_CENTRE + MenuTokens.TRAILING_ICON / 2).dp
             Spacer(Modifier.width(gap))
             Icon(painterResource(if (checked) R.drawable.lucide_check else R.drawable.lucide_chevron_right), null,
-                tint = if (checked) MenuColors.check else MenuColors.muted, modifier = Modifier.size(MenuTokens.TRAILING_ICON.dp))
+                tint = if (checked) com.pcremote.ui.theme.LocalMidnight.current.streamAccent else MenuColors.muted, modifier = Modifier.size(MenuTokens.TRAILING_ICON.dp))
             Spacer(Modifier.width(end))
         } else if (value != null) Spacer(Modifier.width(MenuTokens.VALUE_END.dp))
     }

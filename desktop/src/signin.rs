@@ -176,7 +176,7 @@ impl Form {
         ui.add_sized([width, 38.], egui::TextEdit::singleline(value).hint_text(hint).password(password).margin(egui::vec2(12., 10.)))
     }
     fn link(ui: &mut egui::Ui, text: &str) -> bool {
-        ui.add(egui::Label::new(RichText::new(text).color(design::ACCENT)).sense(egui::Sense::click())).clicked()
+        ui.add(egui::Label::new(RichText::new(text).color(design::c().accent)).sense(egui::Sense::click())).clicked()
     }
     fn go(&mut self, step: Step) {
         self.step = step;
@@ -196,9 +196,9 @@ impl Form {
             Step::TwoStep => "Two-step sign-in",
             Step::Server => "Account server",
         };
-        ui.label(RichText::new(title).font(design::display(24.)).color(design::TEXT));
+        ui.label(RichText::new(title).font(design::display(24.)).color(design::c().text));
         if !self.info.is_empty() {
-            ui.label(RichText::new(&self.info).color(design::MUTED));
+            ui.label(RichText::new(&self.info).color(design::c().muted));
         }
         ui.add_space(4.);
         let mut enter = false;
@@ -228,7 +228,7 @@ impl Form {
             }
         }
         if !self.error.is_empty() {
-            ui.label(RichText::new(&self.error).color(design::BAD));
+            ui.label(RichText::new(&self.error).color(design::c().bad));
         }
         let label = match self.step {
             Step::SignIn => "Sign in",
@@ -303,12 +303,12 @@ impl Form {
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.;
-                if ui.add(egui::Label::new(RichText::new(label).size(12.).color(design::MUTED)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if ui.add(egui::Label::new(RichText::new(label).size(12.).color(design::c().muted)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.server_text = self.server.as_deref().map(|o| o.strip_prefix("https://").unwrap_or(o).to_string()).unwrap_or_default();
                     self.go(Step::Server);
                 }
                 // Streaming on the same network needs no account.
-                if ui.add(egui::Label::new(RichText::new("Computers nearby").size(12.).color(design::MUTED)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if ui.add(egui::Label::new(RichText::new("Computers nearby").size(12.).color(design::c().muted)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.nearby = true;
                 }
             });

@@ -36,6 +36,38 @@ object Midnight {
         ok = 0xFF0F8A5F, warn = 0xFFA16207, bad = 0xFFC2334A,
         text = 0xFF0B0F1A, textDim = 0xFF566077, controlBorder = 0x3305070C,
     )
+    /** True black for OLED screens, the desktop's OLED look. */
+    val oled = Palette(
+        bg = 0xFF000000, surface = 0xFF0A0C0F, surfaceHigh = 0xFF13171D, border = 0xFF1C2129,
+        accent = 0xFF0AFFB6, accent2 = 0xFFD95400, onAccent = 0xFF04110C,
+        ok = 0xFF34D399, warn = 0xFFFBBF24, bad = 0xFFF87171,
+        text = 0xFFEAF0F7, textDim = 0xFF8D98AD, controlBorder = 0xFF262C36,
+    )
+
+    /** The look for a theme and accent. `dark` false is Light; `oled` picks true black. */
+    fun palette(dark: Boolean, oled: Boolean, accent: com.pcremote.settings.AccentChoice): Palette {
+        val base = if (!dark) Midnight.light else if (oled) Midnight.oled else Midnight.dark
+        val (a, on) = if (dark) Accents.dark(accent) else Accents.light(accent)
+        return base.copy(accent = a, onAccent = on)
+    }
+}
+
+/** The accents, the same numbers as the desktop (design::Accent). ARGB accent and the ink on it. */
+object Accents {
+    fun dark(a: com.pcremote.settings.AccentChoice): Pair<Long, Long> = when (a) {
+        com.pcremote.settings.AccentChoice.MINT -> 0xFF0AFFB6 to 0xFF04110C
+        com.pcremote.settings.AccentChoice.BLUE -> 0xFF60A5FA to 0xFF030E20
+        com.pcremote.settings.AccentChoice.VIOLET -> 0xFFA78BFA to 0xFF120828
+        com.pcremote.settings.AccentChoice.PINK -> 0xFFF472B6 to 0xFF280618
+        com.pcremote.settings.AccentChoice.ORANGE -> 0xFFFB923C to 0xFF240E02
+    }
+    fun light(a: com.pcremote.settings.AccentChoice): Pair<Long, Long> = when (a) {
+        com.pcremote.settings.AccentChoice.MINT -> 0xFF006B4F
+        com.pcremote.settings.AccentChoice.BLUE -> 0xFF1D4ED8
+        com.pcremote.settings.AccentChoice.VIOLET -> 0xFF6D28D9
+        com.pcremote.settings.AccentChoice.PINK -> 0xFFBE185D
+        com.pcremote.settings.AccentChoice.ORANGE -> 0xFFC2410C
+    } to 0xFFFFFFFF
 }
 
 /**

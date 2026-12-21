@@ -367,6 +367,8 @@ impl Account {
     /// A linked account talking to a fake service, for tests of guest admission.
     #[cfg(test)]
     pub(crate) fn linked_for_test(origin: &str) -> Arc<Self> {
+        // Like the fixtures below: TLS set up here, not by whichever test happened to run first.
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
         struct Nothing;
         impl CredentialStorage for Nothing {
             fn load(&self) -> Result<Option<Vec<u8>>, String> { Ok(None) }

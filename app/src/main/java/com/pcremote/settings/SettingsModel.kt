@@ -4,7 +4,10 @@ import android.content.Context
 import android.preference.PreferenceManager
 import com.pcremote.agent.KeyValue
 
-enum class ThemeChoice { SYSTEM, DARK, LIGHT }
+enum class ThemeChoice { SYSTEM, DARK, OLED, LIGHT }
+
+/** The accent colour, as on the desktop (Settings, General, Appearance). */
+enum class AccentChoice { MINT, BLUE, VIOLET, PINK, ORANGE }
 
 /** App preferences, all stored as strings so the model is testable over a plain [KeyValue]. */
 class SettingsModel(private val kv: KeyValue) {
@@ -14,6 +17,9 @@ class SettingsModel(private val kv: KeyValue) {
     var theme: ThemeChoice
         get() = kv.get(K_THEME)?.let { v -> ThemeChoice.entries.firstOrNull { it.name.equals(v, true) } } ?: ThemeChoice.DARK
         set(v) = kv.put(K_THEME, v.name.lowercase())
+    var accent: AccentChoice
+        get() = kv.get(K_ACCENT)?.let { v -> AccentChoice.entries.firstOrNull { it.name.equals(v, true) } } ?: AccentChoice.MINT
+        set(v) = kv.put(K_ACCENT, v.name.lowercase())
 
     /** Share the text clipboard with the computer. Menu row "Share clipboard"; default on. */
     var shareClipboard: Boolean
@@ -105,6 +111,7 @@ class SettingsModel(private val kv: KeyValue) {
 
     companion object {
         const val K_THEME = "pcremote_theme"
+        const val K_ACCENT = "pcremote_accent"
         const val K_SHARE_CLIPBOARD = "pcremote_share_clipboard"
         const val K_PLAY_AUDIO = "pcremote_play_audio"
         const val K_RESOLUTION = "pcremote_resolution"

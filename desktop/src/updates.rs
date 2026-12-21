@@ -577,10 +577,10 @@ impl Panel {
     /// The bool asks for a spinner beside it.
     fn state(&self) -> (String, egui::Color32, bool) {
         use crate::design;
-        if self.busy { return (self.message.clone(), design::MUTED, true); }
-        if self.failed { return (self.message.clone(), design::WARN, false); }
-        if self.release.is_some() { return ("Update ready".into(), design::ACCENT, false); }
-        if self.checked.is_some() { ("Up to date".into(), design::MUTED, false) } else { ("Not checked yet".into(), design::MUTED, false) }
+        if self.busy { return (self.message.clone(), design::c().muted, true); }
+        if self.failed { return (self.message.clone(), design::c().warn, false); }
+        if self.release.is_some() { return ("Update ready".into(), design::c().accent, false); }
+        if self.checked.is_some() { ("Up to date".into(), design::c().muted, false) } else { ("Not checked yet".into(), design::c().muted, false) }
     }
     /// Settings, General, About: the logo, the version, the update check and help.
     pub fn about_ui(&mut self, ui: &mut egui::Ui, wordmark: egui::TextureId) {
@@ -592,7 +592,7 @@ impl Panel {
                     ui.spacing_mut().item_spacing.y = 2.;
                     ui.horizontal(|ui| {
                         ui.image((wordmark, egui::vec2(112., 27.)));
-                        ui.label(egui::RichText::new(shown(CURRENT)).font(design::display(18.)).color(design::TEXT));
+                        ui.label(egui::RichText::new(shown(CURRENT)).font(design::display(18.)).color(design::c().text));
                     });
                     ui.horizontal(|ui| {
                         if spinning { ui.add(egui::Spinner::new().size(11.)); }
@@ -627,9 +627,9 @@ impl Panel {
         use crate::design;
         // One width in every state, so the tabs beside it never shift: a spinner stands in for the
         // glyph while checking, and the dialog names the version.
-        if self.release.is_some() { ("Update".into(), design::ACCENT, true) }
-        else if self.failed { ("Updates".into(), design::WARN, false) }
-        else { ("Updates".into(), design::MUTED, false) }
+        if self.release.is_some() { ("Update".into(), design::c().accent, true) }
+        else if self.failed { ("Updates".into(), design::c().warn, false) }
+        else { ("Updates".into(), design::c().muted, false) }
     }
     /// The pill's width now, for the room the header keeps at its right.
     pub fn button_width(&self, ui: &egui::Ui) -> f32 {
@@ -694,7 +694,7 @@ impl Panel {
                 Some(r) => format!("Secpar {} is ready", shown(&r.tag)),
                 None => format!("Secpar {}", shown(CURRENT)),
             };
-            ui.label(egui::RichText::new(title).font(design::display(20.)).color(design::TEXT));
+            ui.label(egui::RichText::new(title).font(design::display(20.)).color(design::c().text));
             // One state line: progress, a result or an error. The title already names a waiting update.
             let (state, colour, spinning) = self.state();
             if self.release.is_none() || self.busy || self.failed {
@@ -704,9 +704,9 @@ impl Panel {
                 });
             }
             if self.release.is_some() {
-                if streaming { ui.label(egui::RichText::new("In a stream").size(13.).color(design::WARN)); }
+                if streaming { ui.label(egui::RichText::new("In a stream").size(13.).color(design::c().warn)); }
                 if !watching.is_empty() {
-                    ui.label(egui::RichText::new(format!("Connected now: {}", watching.join(", "))).size(13.).color(design::WARN));
+                    ui.label(egui::RichText::new(format!("Connected now: {}", watching.join(", "))).size(13.).color(design::c().warn));
                 }
             }
             ui.add_space(4.);

@@ -263,7 +263,7 @@ impl Panel {
         ui.add_sized([width, 36.], egui::TextEdit::singleline(value).hint_text(hint).margin(egui::vec2(12., 9.)))
     }
     fn muted(ui: &mut egui::Ui, text: &str) {
-        ui.add(egui::Label::new(RichText::new(text).size(12.5).color(design::MUTED)).wrap());
+        ui.add(egui::Label::new(RichText::new(text).size(12.5).color(design::c().muted)).wrap());
     }
     /// Draws the Security group. Returns a call to make.
     pub fn ui(&mut self, ui: &mut egui::Ui, busy: bool) -> Option<Call> {
@@ -281,15 +281,15 @@ impl Panel {
                 // While a step below is open, its own buttons act; the row only says where things are.
                 let idle = self.flow == Flow::Idle;
                 if self.status.is_none() {
-                    ui.label(RichText::new("Checking…").color(design::MUTED));
+                    ui.label(RichText::new("Checking…").color(design::c().muted));
                 } else if !idle {
-                    ui.label(RichText::new(if on { "On" } else { "Off" }).color(if on { design::OK } else { design::MUTED }));
+                    ui.label(RichText::new(if on { "On" } else { "Off" }).color(if on { design::c().ok } else { design::c().muted }));
                 } else if on {
                     if ui.add_enabled(!busy, design::pill("Turn off", false).min_size(egui::vec2(88., design::CONTROL))).clicked() {
                         self.flow = Flow::TurnOff;
                         self.code.clear();
                     }
-                    ui.label(RichText::new("On").color(design::OK));
+                    ui.label(RichText::new("On").color(design::c().ok));
                 } else if ui.add_enabled(!busy, design::pill("Turn on", false).min_size(egui::vec2(88., design::CONTROL))).clicked() {
                     call = Some(Call::Setup);
                 }
@@ -372,7 +372,7 @@ impl Panel {
             }
             if !self.error.is_empty() {
                 ui.add_space(4.);
-                ui.label(RichText::new(&self.error).color(design::BAD));
+                ui.label(RichText::new(&self.error).color(design::c().bad));
             }
             if let Some(c) = self.linked_ui(ui, busy) { call = Some(c); }
             ui.add_space(6.);
@@ -403,7 +403,7 @@ impl Panel {
             ui.add_space(4.);
             ui.label(RichText::new("Linked devices").strong());
             let Some(devices) = self.devices.clone() else {
-                ui.label(RichText::new(if self.devices_error.is_empty() { "Checking…" } else { "Could not load your devices." }).color(design::MUTED));
+                ui.label(RichText::new(if self.devices_error.is_empty() { "Checking…" } else { "Could not load your devices." }).color(design::c().muted));
                 if !self.devices_error.is_empty() && ui.add_enabled(!busy, design::pill("Try again", false).min_size(egui::vec2(88., design::CONTROL))).clicked() {
                     self.devices_error.clear();
                     call = Some(Call::Devices);
@@ -418,14 +418,14 @@ impl Panel {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&name).strong());
                             let platform = platform_name(&d.platform);
-                            if !platform.is_empty() { ui.label(RichText::new(platform).size(12.).color(design::MUTED)); }
-                            if d.current { ui.label(RichText::new("This device").size(12.).color(design::OK)); }
+                            if !platform.is_empty() { ui.label(RichText::new(platform).size(12.).color(design::c().muted)); }
+                            if d.current { ui.label(RichText::new("This device").size(12.).color(design::c().ok)); }
                         });
                         let seen: String = if d.current { "Active now".into() } else if d.last_seen == 0 { "Not seen yet".into() } else {
                             let when = ago(d.last_seen, t);
                             if when == "just now" { "Active now".into() } else { format!("Active {when}") }
                         };
-                        ui.label(RichText::new(seen).size(12.).color(design::MUTED));
+                        ui.label(RichText::new(seen).size(12.).color(design::c().muted));
                     });
                     if !d.current {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -453,7 +453,7 @@ impl Panel {
                 ui.add_space(4.);
             }
             if !self.devices_error.is_empty() {
-                ui.label(RichText::new(&self.devices_error).color(design::BAD));
+                ui.label(RichText::new(&self.devices_error).color(design::c().bad));
             }
             if !self.history.is_empty() {
                 ui.add_space(4.);
@@ -467,7 +467,7 @@ impl Panel {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(history_line(e)).size(12.5));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(RichText::new(ago(e.at, t)).size(12.).color(design::MUTED));
+                                ui.label(RichText::new(ago(e.at, t)).size(12.).color(design::c().muted));
                             });
                         });
                     }
