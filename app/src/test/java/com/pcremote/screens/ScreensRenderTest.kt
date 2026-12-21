@@ -144,7 +144,7 @@ class ScreensRenderTest {
         val state = ToolbarState().apply {
             connected = true; pcName = "Studio computer"; showPerf = perf
             perfText = "6 ms · 1280 × 720 · 60 fps · 18.4 Mb/s"
-            perfDetails = "1280 × 720\n60 fps\nDirect\n18.4 Mbps"
+            perfDetails = "1280 × 720   ·   60 fps   ·   Direct   ·   18.4 Mbps   ·   60.0 received fps   ·   60 decoded · 60 drawn fps · H.264 · hardware   ·   Loss 0.4% down, 0.0% up"
             rttHistory = listOf(6, 7, 6, 5, 9, 6, 6, 8, 6, 6, 7, 6)
             micOffered = true; camOffered = true; filesOffered = true; canPip = true
             colourNotice = colour
@@ -248,6 +248,7 @@ class ScreensRenderTest {
         "stream-colour-on" to overlay(menu = false, perf = false, colour = "Full colour on"),
         "stream-quality" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.RESOLUTION, x = 90),
         "stream-more" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.MORE, x = 400),
+        "stream-stats" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.STATS, x = 400),
         "stream-sound" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.AUDIO, x = 200),
         "dropdown-mic-settings" to devicesOpen("Microphone"),
         "dropdown-cam-settings" to devicesOpen("Camera"),
