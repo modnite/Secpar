@@ -339,12 +339,20 @@ impl Stream {
         });
         // Before the receive thread starts: STUN reads its answer from this socket. The router
         // mapping and the reflexive address are found at once.
+        let gather_started = Instant::now();
         let gathered = {
             let s = shared.clone();
             tokio::task::spawn_blocking(move || reach::gather(&s.socket, port, true))
                 .await
                 .unwrap_or_default()
         };
+        eprintln!(
+            "secpar: stream: port {port} router {} public {} in {} ms; device gave {} candidates",
+            gathered.mapped.as_ref().map_or("unmapped".to_string(), |m| m.port.to_string()),
+            gathered.reflexive.map_or("unknown".to_string(), |a| a.to_string()),
+            gather_started.elapsed().as_millis(),
+            options.candidates.len()
+        );
         shared
             .socket
             .set_read_timeout(Some(Duration::from_millis(25)))
@@ -439,7 +447,9 @@ impl Stream {
                         rx_shared.probe_reply_to(from, &p[..8]);
                     }
                     Type::Probe if p.len() >= 16 => {
-                        *rx_shared.peer.lock().unwrap() = Some(from);
+                        if rx_shared.peer.lock().unwrap().replace(from) != Some(from) {
+                            eprintln!("secpar: stream: device answered from {from} ({})", if relayed.is_some() { "relay" } else { "direct" });
+                        }
                         // Bytes 16-23: what reached us, for the client's loss on the way up.
                         let mut reply = [0u8; 24];
                         reply[..8].copy_from_slice(&now_us().to_be_bytes());

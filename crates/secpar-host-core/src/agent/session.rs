@@ -208,8 +208,9 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
                 Err(code) => return fail(&mut ws, code, "this device is not paired").await,
             }
         }
-        Some(ClientMsg::Guest { grant }) => match admit_guest(&ctx, &grant).await {
+        Some(ClientMsg::Guest { grant, device }) => match admit_guest(&ctx, &grant).await {
             Ok((adm, pass)) => {
+                pass.gate.set_device(&device);
                 let pc = ctx.handlers.pc_info().await;
                 let pc = crate::proto::PcInfo { macs: Vec::new(), user: String::new(), ..pc };
                 let welcome = ServerMsg::Welcome {
@@ -585,6 +586,20 @@ mod guest_tests {
         assert_eq!(c.next().await.unwrap()["t"], "pong");
         assert_eq!(*r.host.seen.lock().unwrap(), vec!["key"]);
         assert!(r.ctx.guest.any());
+    }
+
+    #[tokio::test]
+    async fn a_friend_is_announced_with_the_device_they_connect_from() {
+        let r = rig("full", "always", true).await;
+        let mut events = r.ctx.events.subscribe();
+        let mut c = connect(&r.ctx);
+        c.say(serde_json::json!({"t":"guest","grant":token(),"device":"Bed PC\u{7}"})).await;
+        assert_eq!(c.next().await.unwrap()["t"], "welcome");
+        let mut device = None;
+        while let Ok(e) = events.try_recv() {
+            if let Event::GuestConnected { device: d, .. } = e { device = Some(d); }
+        }
+        assert_eq!(device.as_deref(), Some("Bed PC"), "named, control characters dropped");
     }
 
     #[tokio::test]
