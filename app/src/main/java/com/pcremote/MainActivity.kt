@@ -222,7 +222,8 @@ class MainActivity : ComponentActivity() {
                 else -> true
             }
             val accent = remember(themeTick) { settings.accent }
-            MidnightTheme(dark = dark, oled = theme == com.pcremote.settings.ThemeChoice.OLED, accent = accent) {
+            val customAccent = remember(themeTick) { settings.accentCustom }
+            MidnightTheme(dark = dark, oled = theme == com.pcremote.settings.ThemeChoice.OLED, accent = accent, customAccent = customAccent) {
                 val nav = rememberNavController()
                 val scope = rememberCoroutineScope()
                 // Coming back from the managed engine's stream screen: the stream is over,

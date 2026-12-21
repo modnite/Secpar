@@ -38,11 +38,13 @@ pub struct Settings {
     /// Settings, General, Appearance: the look and its accent, as on Android.
     pub theme:design::Theme,
     pub accent:design::Accent,
+    /// The colour picked for the Custom accent.
+    pub accent_custom:[u8;3],
     #[serde(skip)] pub active_decoder:Option<String>,
     #[serde(skip)] note:String,
 }
 impl Default for Settings {
-    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),active_decoder:None,note:String::new()}}
+    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,active_decoder:None,note:String::new()}}
 }
 /// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
 pub(crate) const CONTROLLERS:[(&str,&str);3]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense")];
@@ -86,6 +88,8 @@ impl Settings {
             let pick=|var:&str|std::env::var(var).unwrap_or_default().to_lowercase();
             if let Some((t,_))=design::Theme::ALL.iter().find(|(_,n)|n.to_lowercase()==pick("SECPAR_REVIEW_THEME")) {value.theme=*t;}
             if let Some((a,_))=design::Accent::ALL.iter().find(|(_,n)|n.to_lowercase()==pick("SECPAR_REVIEW_ACCENT")) {value.accent=*a;}
+            // SECPAR_REVIEW_ACCENT=#rrggbb: the custom accent with that colour.
+            if let Some(rgb)=parse_hex(&pick("SECPAR_REVIEW_ACCENT")) {value.accent=design::Accent::Custom;value.accent_custom=rgb;}
             return value
         }
         let mut value=path().and_then(|p|std::fs::read(p).ok()).filter(|b|b.len()<=8192).and_then(|b|serde_json::from_slice::<Self>(&b).ok()).unwrap_or_default();
@@ -101,7 +105,7 @@ impl Settings {
         let result=(||->Option<()> {let path=path()?;std::fs::create_dir_all(path.parent()?).ok()?;let temp=path.with_extension("tmp");std::fs::write(&temp,serde_json::to_vec_pretty(self).ok()?).ok()?;std::fs::rename(temp,path).ok()?;Some(())})();
         self.note=if result.is_some(){String::new()}else{"Could not save client settings".into()};
     }
-    pub fn look(&self)->design::Look { design::Look{theme:self.theme,accent:self.accent} }
+    pub fn look(&self)->design::Look { design::Look{theme:self.theme,accent:self.accent,custom:self.accent_custom} }
     pub fn options(&self)->secpar_client::session::Options {
         secpar_client::session::Options{width:self.width,height:self.height,fps:self.fps,max_kbps:self.max_kbps(),audio:self.audio,clipboard:self.clipboard,pad_kind:self.controller.clone(),..Default::default()}
     }
@@ -199,10 +203,17 @@ impl Settings {
     }
 }
 
+/// "#0affb6" or "0AFFB6" as a colour.
+pub(crate) fn parse_hex(text:&str)->Option<[u8;3]> {
+    let h=text.trim().trim_start_matches('#');
+    if h.len()!=6 || !h.is_ascii() {return None}
+    let v=|i:usize|u8::from_str_radix(&h[i..i+2],16).ok();
+    Some([v(0)?,v(2)?,v(4)?])
+}
 impl Settings {
-    /// Settings, General: the look and its accent. True when either changed.
+    /// Settings, General: the look and its accent. True when any of them changed.
     pub fn appearance_ui(&mut self,ui:&mut egui::Ui)->bool {
-        let old=(self.theme,self.accent);
+        let old=(self.theme,self.accent,self.accent_custom);
         design::group(ui,"Appearance",|ui| {
             let names:Vec<&str>=design::Theme::ALL.iter().map(|(_,n)|*n).collect();
             let chosen=design::Theme::ALL.iter().position(|(t,_)|*t==self.theme).unwrap_or(1);
@@ -210,13 +221,31 @@ impl Settings {
                 if let Some(i)=design::choice_row(ui,"appearance-theme","Theme",&names,chosen) {self.theme=design::Theme::ALL[i].0;}
             });
             let p=design::c();
-            let colours:Vec<(egui::Color32,&str)>=design::Accent::ALL.iter().map(|(a,n)|(if p.dark {a.dark().0} else {a.light().0},*n)).collect();
-            let chosen=design::Accent::ALL.iter().position(|(a,_)|*a==self.accent).unwrap_or(0);
-            design::tip(ui,"Buttons, highlights and the stream bar.",|ui| design::row(ui,"Accent",|ui| {
-                if let Some(i)=design::swatches(ui,&colours,chosen) {self.accent=design::Accent::ALL[i].0;}
-            }));
+            let custom=self.accent_custom;
+            let shade=|a:design::Accent|if p.dark {a.dark(custom).0} else {a.light(custom).0};
+            let mut colours:Vec<(egui::Color32,&str)>=design::Accent::ALL.iter().map(|(a,n)|(shade(*a),*n)).collect();
+            colours.push((shade(design::Accent::Custom),"Custom"));
+            let chosen=design::Accent::ALL.iter().position(|(a,_)|*a==self.accent).unwrap_or(colours.len()-1);
+            design::tip(ui,"Buttons, highlights and the stream bar.",|ui| {
+                if let Some(i)=design::swatches_row(ui,"Accent",&colours,chosen) {
+                    self.accent=design::Accent::ALL.get(i).map_or(design::Accent::Custom,|(a,_)|*a);
+                }
+            });
+            if self.accent==design::Accent::Custom {
+                design::tip(ui,"Made lighter or darker where needed to stay readable.",|ui| design::row(ui,"Custom colour",|ui| {
+                    let mut rgb=self.accent_custom;
+                    if ui.color_edit_button_srgb(&mut rgb).changed() {self.accent_custom=rgb;}
+                    let id=egui::Id::new("accent-hex");
+                    let mut text=ui.data(|d|d.get_temp::<String>(id)).unwrap_or_else(||format!("#{:02x}{:02x}{:02x}",rgb[0],rgb[1],rgb[2]));
+                    let edit=ui.add(egui::TextEdit::singleline(&mut text).desired_width(76.).char_limit(7));
+                    if edit.changed() {
+                        if let Some(rgb)=parse_hex(&text) {self.accent_custom=rgb;}
+                        ui.data_mut(|d|d.insert_temp(id,text));
+                    } else if !edit.has_focus() {ui.data_mut(|d|d.remove::<String>(id));}
+                }));
+            }
         });
-        (self.theme,self.accent)!=old
+        (self.theme,self.accent,self.accent_custom)!=old
     }
 }
 
