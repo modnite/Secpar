@@ -8,6 +8,7 @@
 //! `/UPDATE` (keep shortcuts as they are), `/NS` (no desktop shortcut), `/D=folder`, `/P`.
 #![windows_subsystem = "windows"]
 
+mod defender;
 mod install;
 mod payload;
 mod window;

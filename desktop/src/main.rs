@@ -2,6 +2,11 @@
 #[cfg(windows)]
 mod instance;
 fn main() -> eframe::Result {
+    // Setup starts each new program once with --warmup so Defender's first-run scan happens
+    // during the install. Nothing else runs.
+    if std::env::args().nth(1).as_deref() == Some("--warmup") {
+        return Ok(());
+    }
     // One executable: the Windows service and its server are this program in other modes.
     #[cfg(windows)]
     match std::env::args().nth(1).as_deref() {
