@@ -65,3 +65,61 @@ detect().then(found => releases.then(() => {
   const link = get.dataset.key && document.querySelector(`.choices [data-download="${get.dataset.key}"]`);
   if (link) get.href = link.href;
 })).catch(() => {});
+
+// Look around: tabs that swap the screenshots.
+{
+  const tabs = [...document.querySelectorAll('.tabs [role=tab]')];
+  const pick = tab => {
+    for (const t of tabs) {
+      const on = t === tab;
+      t.setAttribute('aria-selected', on);
+      t.tabIndex = on ? 0 : -1;
+      document.getElementById(t.getAttribute('aria-controls')).hidden = !on;
+    }
+  };
+  tabs.forEach((t, i) => {
+    t.addEventListener('click', () => pick(t));
+    t.addEventListener('keydown', e => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+      if (!step) return;
+      const next = tabs[(i + step + tabs.length) % tabs.length];
+      pick(next); next.focus(); e.preventDefault();
+    });
+  });
+}
+
+// Themes: the same screen in each theme and accent.
+{
+  const stage = document.querySelector('.theme-stage');
+  const accents = [['mint', '#0affb6', '#006b4f'], ['blue', '#60a5fa', '#1d4ed8'], ['violet', '#a78bfa', '#6d28d9'], ['pink', '#f472b6', '#be185d'], ['orange', '#fb923c', '#c2410c'], ['cyan', '#22d3ee', '#0e7490'], ['lime', '#a3e635', '#4d7c0f'], ['gold', '#facc15', '#92400e'], ['red', '#f87171', '#b91c1c']];
+  const names = { dark: 'Dark', oled: 'OLED', light: 'Light' };
+  if (stage) {
+    const box = stage.querySelector('.swatches');
+    let theme = 'dark', accent = 'mint';
+    for (const [name, dark, light] of accents) {
+      const b = document.createElement('button');
+      b.className = 'swatch'; b.setAttribute('role', 'radio'); b.dataset.accent = name;
+      b.setAttribute('aria-label', name[0].toUpperCase() + name.slice(1));
+      b.setAttribute('aria-checked', name === accent);
+      b.style.setProperty('--c', dark); b.style.setProperty('--l', light);
+      box.append(b);
+    }
+    const show = () => {
+      stage.dataset.theme = theme;
+      stage.style.setProperty('--a', accents.find(x => x[0] === accent)[1]);
+      stage.querySelectorAll('[data-theme][role=radio]').forEach(b => b.setAttribute('aria-checked', b.dataset.theme === theme));
+      stage.querySelectorAll('[data-accent]').forEach(b => b.setAttribute('aria-checked', b.dataset.accent === accent));
+      const label = `${names[theme]} theme with the ${accent[0].toUpperCase() + accent.slice(1)} accent`;
+      const d = document.getElementById('theme-desktop'), a = document.getElementById('theme-android');
+      d.src = `/assets/themes/${theme}-${accent}.webp`; d.alt = `Computers on desktop in the ${label}`;
+      a.src = `/assets/themes/android-${theme}-${accent}.webp`; a.alt = `Computers on an Android phone in the ${label}`;
+    };
+    stage.addEventListener('click', e => {
+      const b = e.target.closest('button[role=radio]');
+      if (!b) return;
+      if (b.dataset.theme) theme = b.dataset.theme;
+      if (b.dataset.accent) accent = b.dataset.accent;
+      show();
+    });
+  }
+}

@@ -50,6 +50,50 @@
       <div class="section-heading"><h2>Setup</h2><a class="text-link" href="/help/">Help ↗</a></div>
       <ol class="steps"><li><span>1</span><h3>Install</h3><p>Install Secpar on your computers and phone.</p></li><li><span>2</span><h3>Sign in</h3><p>Sign in with the same account on each device. Your computers appear under Computers.</p></li><li><span>3</span><h3>Connect</h3><p>Select a computer to connect.</p></li></ol>
     </section>
+    <section class="tour wrap" id="tour">
+      <div class="section-heading"><h2>Look around</h2></div>
+      <div class="tabs" role="tablist" aria-label="Screens">
+        <button role="tab" id="tab-computers" aria-controls="shot-computers" aria-selected="true">Computers</button><button role="tab" id="tab-friends" aria-controls="shot-friends" aria-selected="false" tabindex="-1">Friends</button><button role="tab" id="tab-files" aria-controls="shot-files" aria-selected="false" tabindex="-1">Files</button><button role="tab" id="tab-settings" aria-controls="shot-settings" aria-selected="false" tabindex="-1">Settings</button><button role="tab" id="tab-stream" aria-controls="shot-stream" aria-selected="false" tabindex="-1">Stream</button>
+      </div>
+      <div class="shot" role="tabpanel" id="shot-computers" aria-labelledby="tab-computers">
+        <figure class="desk"><img src="/assets/tour/computers-desktop.webp" width="1024" height="640" loading="lazy" alt="Computers on desktop: your computers and friends' computers in a list, the picked one large with a still of its screen, its ping and Connect"></figure>
+        <figure class="phone"><img src="/assets/tour/computers-android.webp" width="590" height="1278" loading="lazy" alt="Computers on an Android phone: the picked computer with its still, ping, Connect and quick tools"></figure>
+        <p>Every computer on your account and your friends' computers, with a still of each screen and its ping.</p>
+      </div>
+      <div class="shot" role="tabpanel" id="shot-friends" aria-labelledby="tab-friends" hidden>
+        <figure class="desk"><img src="/assets/tour/friends-desktop.webp" width="1024" height="640" loading="lazy" alt="Friends on desktop: add by username, a request to accept, and friends with their computers"></figure>
+        <figure class="phone"><img src="/assets/tour/friends-android.webp" width="590" height="1278" loading="lazy" alt="Friends on an Android phone"></figure>
+        <p>Add friends by username. Choose what each one can do on your computers.</p>
+      </div>
+      <div class="shot solo" role="tabpanel" id="shot-files" aria-labelledby="tab-files" hidden>
+        <figure class="desk"><img src="/assets/tour/files-desktop.webp" width="1024" height="640" loading="lazy" alt="Files on desktop: a remote computer's folders, with a download in progress"></figure>
+        <p>Browse a computer's files and copy them either way.</p>
+      </div>
+      <div class="shot" role="tabpanel" id="shot-settings" aria-labelledby="tab-settings" hidden>
+        <figure class="desk"><img src="/assets/tour/settings-desktop.webp" width="1024" height="640" loading="lazy" alt="Settings on desktop: Client, Host and General down the left, picture and sound settings on the right"></figure>
+        <figure class="phone"><img src="/assets/tour/settings-android.webp" width="590" height="1278" loading="lazy" alt="Settings on an Android phone"></figure>
+        <p>Picture, sound, microphone, camera and controllers for each device.</p>
+      </div>
+      <div class="shot" role="tabpanel" id="shot-stream" aria-labelledby="tab-stream" hidden>
+        <figure class="desk"><img src="/assets/tour/stream-desktop.webp" width="1024" height="640" loading="lazy" alt="A stream on desktop with the stream bar and its stats open: ping bars, quality, sound, microphone, camera and Disconnect"></figure>
+        <figure class="phone land"><img src="/assets/tour/stream-android.webp" width="1278" height="590" loading="lazy" alt="A stream on an Android phone in landscape with the stream bar and its stats open"></figure>
+        <p>The stream bar shows ping and quality, and holds the microphone, camera, files and screen switches.</p>
+      </div>
+    </section>
+    <section class="themes wrap" id="themes">
+      <div class="section-heading"><h2>Themes</h2><p>Settings › General › Appearance</p></div>
+      <div class="theme-stage" data-theme="dark">
+        <div class="theme-controls">
+          <div class="seg" role="radiogroup" aria-label="Theme"><button role="radio" aria-checked="true" data-theme="dark">Dark</button><button role="radio" aria-checked="false" data-theme="oled">OLED</button><button role="radio" aria-checked="false" data-theme="light">Light</button></div>
+          <div class="swatches" role="radiogroup" aria-label="Accent"></div>
+        </div>
+        <div class="theme-shots">
+          <figure class="desk"><img id="theme-desktop" src="/assets/themes/dark-mint.webp" width="1024" height="640" loading="lazy" alt="Computers on desktop in the Dark theme with the Mint accent"></figure>
+          <figure class="phone"><img id="theme-android" src="/assets/themes/android-dark-mint.webp" width="590" height="1278" loading="lazy" alt="Computers on an Android phone in the Dark theme with the Mint accent"></figure>
+        </div>
+        <p class="theme-note">Dark, OLED and Light, nine accents or any colour you pick. The stream bar stays dark over the video and takes the accent.</p>
+      </div>
+    </section>
     <section class="features wrap" id="features">
       <div class="section-heading"><h2>In the app</h2></div>
       <ul class="feature-list">
