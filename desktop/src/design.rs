@@ -8,30 +8,71 @@ impl Theme {
     pub const ALL: [(Theme, &'static str); 4] = [(Theme::System, "System"), (Theme::Dark, "Dark"), (Theme::Oled, "OLED"), (Theme::Light, "Light")];
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Accent { #[default] Mint, Blue, Violet, Pink, Orange }
+pub enum Accent { #[default] Mint, Blue, Violet, Pink, Orange, Cyan, Lime, Gold, Red, Custom }
+/// The custom accent before anyone picks one: mint.
+pub const CUSTOM_DEFAULT: [u8; 3] = [10, 255, 182];
 impl Accent {
-    pub const ALL: [(Accent, &'static str); 5] = [(Accent::Mint, "Mint"), (Accent::Blue, "Blue"), (Accent::Violet, "Violet"), (Accent::Pink, "Pink"), (Accent::Orange, "Orange")];
+    /// The presets, in the order the swatches show them. Custom comes after them.
+    pub const ALL: [(Accent, &'static str); 9] = [(Accent::Mint, "Mint"), (Accent::Blue, "Blue"), (Accent::Violet, "Violet"), (Accent::Pink, "Pink"),
+        (Accent::Orange, "Orange"), (Accent::Cyan, "Cyan"), (Accent::Lime, "Lime"), (Accent::Gold, "Gold"), (Accent::Red, "Red")];
     /// The accent on a dark page and the ink on it. The stream bar always uses these.
-    pub const fn dark(self) -> (Color32, Color32) {
+    /// `custom` is the colour picked for [Accent::Custom].
+    pub fn dark(self, custom: [u8; 3]) -> (Color32, Color32) {
         match self {
             Accent::Mint => (Color32::from_rgb(10, 255, 182), Color32::from_rgb(4, 17, 12)),
             Accent::Blue => (Color32::from_rgb(96, 165, 250), Color32::from_rgb(3, 14, 32)),
             Accent::Violet => (Color32::from_rgb(167, 139, 250), Color32::from_rgb(18, 8, 40)),
             Accent::Pink => (Color32::from_rgb(244, 114, 182), Color32::from_rgb(40, 6, 24)),
             Accent::Orange => (Color32::from_rgb(251, 146, 60), Color32::from_rgb(36, 14, 2)),
+            Accent::Cyan => (Color32::from_rgb(34, 211, 238), Color32::from_rgb(3, 26, 32)),
+            Accent::Lime => (Color32::from_rgb(163, 230, 53), Color32::from_rgb(20, 32, 4)),
+            Accent::Gold => (Color32::from_rgb(250, 204, 21), Color32::from_rgb(33, 26, 2)),
+            Accent::Red => (Color32::from_rgb(248, 113, 113), Color32::from_rgb(42, 7, 7)),
+            Accent::Custom => readable(custom, true),
         }
     }
     /// The accent on a light page (dark enough for white text and for text on white).
-    pub const fn light(self) -> (Color32, Color32) {
+    pub fn light(self, custom: [u8; 3]) -> (Color32, Color32) {
         let c = match self {
             Accent::Mint => Color32::from_rgb(0, 107, 79),
             Accent::Blue => Color32::from_rgb(29, 78, 216),
             Accent::Violet => Color32::from_rgb(109, 40, 217),
             Accent::Pink => Color32::from_rgb(190, 24, 93),
             Accent::Orange => Color32::from_rgb(194, 65, 12),
+            Accent::Cyan => Color32::from_rgb(14, 116, 144),
+            Accent::Lime => Color32::from_rgb(77, 124, 15),
+            Accent::Gold => Color32::from_rgb(146, 64, 14),
+            Accent::Red => Color32::from_rgb(185, 28, 28),
+            Accent::Custom => return readable(custom, false),
         };
         (c, Color32::WHITE)
     }
+}
+
+/// WCAG 2 contrast ratio of two colours.
+pub fn contrast(a: Color32, b: Color32) -> f64 {
+    fn lum(c: Color32) -> f64 {
+        let f = |v: u8| { let v = v as f64 / 255.; if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+        0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+    }
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+fn mix(a: [u8; 3], b: [u8; 3], t: f64) -> Color32 {
+    let m = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t).round() as u8;
+    Color32::from_rgb(m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2]))
+}
+/// A picked colour made readable: on a dark page lifted toward white until it reads on the
+/// cards (4.5:1), on a light page taken toward black until it reads on the page and holds white
+/// text. Android does the same steps (Accents.readable), so both show the same colour.
+pub fn readable(colour: [u8; 3], dark: bool) -> (Color32, Color32) {
+    let (page, toward) = if dark { (Color32::from_rgb(15, 20, 27), [255, 255, 255]) } else { (Color32::from_rgb(243, 245, 250), [0, 0, 0]) };
+    let mut c = mix(colour, toward, 0.);
+    for step in 1..=20 {
+        if contrast(c, page) >= 4.5 { break; }
+        c = mix(colour, toward, step as f64 * 0.05);
+    }
+    if dark { (c, mix([c.r(), c.g(), c.b()], [0, 0, 0], 0.9)) } else { (c, Color32::WHITE) }
 }
 
 /// The logo's rear colour. Used only for the brand line under the header.
@@ -80,7 +121,7 @@ pub struct Palette {
 }
 
 const fn base(theme: Theme) -> Palette {
-    let (a, on) = Accent::Mint.dark();
+    let (a, on) = (Color32::from_rgb(10, 255, 182), Color32::from_rgb(4, 17, 12));
     match theme {
         Theme::Light => Palette {
             dark: false, accent: a, on_accent: on, stream_accent: a, stream_on_accent: on,
@@ -119,27 +160,27 @@ const fn base(theme: Theme) -> Palette {
 }
 
 impl Palette {
-    /// `theme` is already resolved: System has become Dark or Light.
-    pub const fn new(theme: Theme, accent: Accent) -> Self {
+    /// `theme` is already resolved: System has become Dark or Light. `custom` is the picked colour.
+    pub fn new(theme: Theme, accent: Accent, custom: [u8; 3]) -> Self {
         let mut p = base(theme);
-        let (sa, son) = accent.dark();
+        let (sa, son) = accent.dark(custom);
         p.stream_accent = sa;
         p.stream_on_accent = son;
-        let (a, on) = if p.dark { accent.dark() } else { accent.light() };
+        let (a, on) = if p.dark { accent.dark(custom) } else { accent.light(custom) };
         p.accent = a;
         p.on_accent = on;
         p
     }
 }
 
-static PALETTE: std::sync::RwLock<Palette> = std::sync::RwLock::new(Palette::new(Theme::Dark, Accent::Mint));
+static PALETTE: std::sync::RwLock<Palette> = std::sync::RwLock::new(base(Theme::Dark));
 /// The colours in use now.
 #[inline]
 pub fn c() -> Palette { *PALETTE.read().unwrap_or_else(|e| e.into_inner()) }
 
 /// The chosen look, with System followed as the OS says (dark when it doesn't say).
-#[derive(Clone, Copy, Default, PartialEq)]
-pub struct Look { pub theme: Theme, pub accent: Accent }
+#[derive(Clone, Copy, PartialEq)]
+pub struct Look { pub theme: Theme, pub accent: Accent, pub custom: [u8; 3] }
 impl Look {
     pub fn resolve(self, system: Option<egui::Theme>) -> Theme {
         match self.theme {
@@ -151,7 +192,7 @@ impl Look {
 /// Switches the app to `look`. Cheap when nothing changed, so it runs every frame (System follows
 /// the OS while the app is open).
 pub fn apply(ctx: &egui::Context, look: Look) {
-    let palette = Palette::new(look.resolve(ctx.system_theme()), look.accent);
+    let palette = Palette::new(look.resolve(ctx.system_theme()), look.accent, look.custom);
     if palette == c() && ctx.data(|d| d.get_temp::<bool>(egui::Id::new("design-styled"))).is_some() { return; }
     *PALETTE.write().unwrap_or_else(|e| e.into_inner()) = palette;
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("design-styled"), true));
@@ -627,25 +668,72 @@ pub fn pills(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<usize
     }
     picked
 }
-/// Round colour swatches, the chosen one ringed, each named on hover. Returns a new choice.
+/// Size of one colour swatch and the gap after it.
+const SWATCH: f32 = 26.;
+const SWATCH_GAP: f32 = 6.;
+fn swatches_width(n: usize) -> f32 { n as f32 * (SWATCH + SWATCH_GAP) - SWATCH_GAP }
+/// Round colour swatches, the chosen one ringed, each named on hover. One named "Custom" shows a
+/// ring of hues around its colour. Returns a new choice.
 pub fn swatches(ui: &mut egui::Ui, colours: &[(Color32, &str)], chosen: usize) -> Option<usize> {
     let mut picked = None;
-    ui.spacing_mut().item_spacing.x = 6.;
-    // Right to left in a row: lay them out so the first stays at the left.
-    let size = 26.;
-    let (outer, _) = ui.allocate_exact_size(egui::vec2(colours.len() as f32 * (size + 6.) - 6., size), egui::Sense::hover());
+    let (outer, _) = ui.allocate_exact_size(egui::vec2(swatches_width(colours.len()), SWATCH), egui::Sense::hover());
     for (index, (colour, name)) in colours.iter().enumerate() {
-        let rect = egui::Rect::from_min_size(egui::pos2(outer.left() + index as f32 * (size + 6.), outer.top()), egui::vec2(size, size));
+        let rect = egui::Rect::from_min_size(egui::pos2(outer.left() + index as f32 * (SWATCH + SWATCH_GAP), outer.top()), egui::vec2(SWATCH, SWATCH));
         let response = ui.interact(rect, ui.id().with(("swatch", index)), egui::Sense::click()).on_hover_text(*name);
         let on = index == chosen;
-        if on {
-            ui.painter().circle_stroke(rect.center(), size / 2. - 1., Stroke::new(2., *colour));
-            ui.painter().circle_filled(rect.center(), size / 2. - 5., *colour);
+        let centre = rect.center();
+        if *name == "Custom" {
+            // A ring of twelve hues: the colour picker's own mark.
+            for k in 0..12 {
+                let hue = k as f32 / 12.;
+                let (a0, a1) = (hue * std::f32::consts::TAU, (hue + 1. / 12.) * std::f32::consts::TAU);
+                let r = SWATCH / 2. - 1.;
+                let points: Vec<egui::Pos2> = (0..=4).map(|j| { let t = a0 + (a1 - a0) * j as f32 / 4.; centre + egui::vec2(t.cos(), t.sin()) * r }).collect();
+                ui.painter().add(egui::Shape::line(points, Stroke::new(if on { 3. } else { 2.5 }, egui::Color32::from(egui::ecolor::Hsva::new(hue, 0.75, 1., 1.)))));
+            }
+            ui.painter().circle_filled(centre, SWATCH / 2. - if on { 6. } else if response.hovered() { 4. } else { 5. }, *colour);
+        } else if on {
+            ui.painter().circle_stroke(centre, SWATCH / 2. - 1., Stroke::new(2., *colour));
+            ui.painter().circle_filled(centre, SWATCH / 2. - 5., *colour);
         } else {
-            ui.painter().circle_filled(rect.center(), size / 2. - if response.hovered() { 2. } else { 4. }, *colour);
+            ui.painter().circle_filled(centre, SWATCH / 2. - if response.hovered() { 2. } else { 4. }, *colour);
         }
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *name));
         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on { picked = Some(index); }
+    }
+    picked
+}
+/// A settings row of swatches: beside the label when they fit, else on their own line under it,
+/// at the right, wrapping onto a second line in a very narrow window.
+pub fn swatches_row(ui: &mut egui::Ui, label: &str, colours: &[(Color32, &str)], chosen: usize) -> Option<usize> {
+    let label_w = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), egui::FontId::proportional(14.), c().text).size().x);
+    let width = ui.available_width();
+    let all = swatches_width(colours.len());
+    if label_w + 24. + all <= width {
+        return ui.allocate_ui_with_layout(egui::vec2(width, CONTROL + 8.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            row_label(ui, egui::Label::new(label));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.allocate_ui_with_layout(egui::vec2(all, SWATCH), egui::Layout::left_to_right(egui::Align::Center), |ui| swatches(ui, colours, chosen)).inner
+            }).inner
+        }).inner;
+    }
+    ui.add_space(6.);
+    row_label(ui, egui::Label::new(label));
+    ui.add_space(6.);
+    let per_line = (((width + SWATCH_GAP) / (SWATCH + SWATCH_GAP)).floor() as usize).max(1);
+    let mut picked = None;
+    for (line, start) in (0..colours.len()).step_by(per_line).enumerate() {
+        let end = (start + per_line).min(colours.len());
+        let w = swatches_width(end - start);
+        ui.allocate_ui_with_layout(egui::vec2(width, SWATCH), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(w, SWATCH), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.push_id(("swatch-line", line), |ui| {
+                    let here = if (start..end).contains(&chosen) { chosen - start } else { usize::MAX };
+                    if let Some(i) = swatches(ui, &colours[start..end], here) { picked = Some(start + i); }
+                });
+            });
+        });
+        ui.add_space(6.);
     }
     picked
 }
@@ -941,23 +1029,26 @@ mod tests {
     }
     #[test]
     fn every_accent_reads_on_every_theme() {
-        use super::{Accent, Palette, Theme};
-        fn lum(c: eframe::egui::Color32) -> f32 {
-            let f = |v: u8| { let v = v as f32 / 255.; if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
-            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
-        }
-        fn contrast(a: eframe::egui::Color32, b: eframe::egui::Color32) -> f32 { let (x, y) = (lum(a), lum(b)); (x.max(y) + 0.05) / (x.min(y) + 0.05) }
+        use super::{contrast, Accent, Palette, Theme};
+        // Presets, then picked colours from the hard cases: black, white, pure hues, greys, a dark navy.
+        let picks: [[u8; 3]; 10] = [[0, 0, 0], [255, 255, 255], [255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [128, 128, 128], [20, 30, 60], [10, 255, 182], [200, 0, 200]];
         for theme in [Theme::Dark, Theme::Oled, Theme::Light] {
-            for (accent, name) in Accent::ALL {
-                let p = Palette::new(theme, accent);
-                assert!(contrast(p.on_accent, p.accent) >= 4.5, "{theme:?} {name} ink");
-                assert!(contrast(p.accent, p.bg) >= 4.5, "{theme:?} {name} on page");
+            let mut accents: Vec<(Accent, [u8; 3])> = Accent::ALL.iter().map(|(a, _)| (*a, super::CUSTOM_DEFAULT)).collect();
+            accents.extend(picks.iter().map(|p| (Accent::Custom, *p)));
+            for (accent, custom) in accents {
+                let p = Palette::new(theme, accent, custom);
+                assert!(contrast(p.on_accent, p.accent) >= 4.5, "{theme:?} {accent:?} {custom:?} ink");
+                assert!(contrast(p.accent, p.bg) >= 4.5, "{theme:?} {accent:?} {custom:?} on page");
+                assert!(contrast(p.accent, p.surface) >= 4.5, "{theme:?} {accent:?} {custom:?} on cards");
                 assert!(contrast(p.text, p.surface) >= 4.5, "{theme:?} text");
                 // The stream bar is dark in every theme.
-                assert_eq!(p.stream_accent, accent.dark().0);
+                assert_eq!(p.stream_accent, accent.dark(custom).0);
+                assert!(contrast(p.stream_on_accent, p.stream_accent) >= 4.5);
             }
         }
-        assert_eq!(Palette::new(Theme::Oled, Accent::Mint).bg, eframe::egui::Color32::BLACK);
+        assert_eq!(Palette::new(Theme::Oled, Accent::Mint, super::CUSTOM_DEFAULT).bg, eframe::egui::Color32::BLACK);
+        // A colour that already reads is kept as picked.
+        assert_eq!(super::readable([10, 255, 182], true).0, eframe::egui::Color32::from_rgb(10, 255, 182));
     }
     #[test]
     fn the_dark_look_stays_when_the_system_is_in_light_mode() {

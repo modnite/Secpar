@@ -161,7 +161,8 @@ class ScreensRenderTest {
         }
         Box(Modifier.fillMaxSize().background(Color(0xFF26344F))) {
             // As StreamScreen: the bar is dark in every theme, with the chosen accent.
-            MidnightTheme(dark = true, accent = com.pcremote.ui.theme.LocalMidnight.current.accentChoice) {
+            MidnightTheme(dark = true, accent = com.pcremote.ui.theme.LocalMidnight.current.accentChoice,
+                customAccent = com.pcremote.ui.theme.LocalMidnight.current.customAccent) {
                 StreamOverlay(state, acts, initialPage = open, initialX = androidx.compose.ui.unit.Dp(x.toFloat())) }
         }
     }
@@ -260,6 +261,8 @@ class ScreensRenderTest {
         "dropdown-cam-stream" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.CAM_SOURCE, x = 200),
         // The pickers alone, so every size shows them whatever the page scroll: near the top (list below)
         // and near the bottom (list above).
+        // The custom accent's picker, open.
+        "colour-picker" to { com.pcremote.settings.ColourPicker(0xFF3A7BD5, {}) {} },
         "dropdown-mic-top" to { devicesAlone(top = true) },
         "dropdown-mic-bottom" to { devicesAlone(top = false) },
         "dropdown-access-friends" to { com.pcremote.ui.components.ReviewHint.open = "dropdown:"; com.pcremote.ui.components.ReviewHint.friend = "jamie"; home(HomeTab.FRIENDS, cards, friendsFull)() },
@@ -274,18 +277,22 @@ class ScreensRenderTest {
         // with Settings showing it chosen; files get the theme and accent in their names.
         val theme = System.getenv("SECPAR_SCREENS_THEME")?.let { t -> com.pcremote.settings.ThemeChoice.entries.firstOrNull { it.name.equals(t, true) } }
             ?: com.pcremote.settings.ThemeChoice.DARK
-        val accent = System.getenv("SECPAR_SCREENS_ACCENT")?.let { a -> com.pcremote.settings.AccentChoice.entries.firstOrNull { it.name.equals(a, true) } }
+        // SECPAR_SCREENS_ACCENT=#rrggbb renders the custom accent with that colour.
+        val hex = System.getenv("SECPAR_SCREENS_ACCENT")?.takeIf { it.startsWith("#") }?.removePrefix("#")?.toLongOrNull(16)?.let { it or 0xFF000000 }
+        val accent = if (hex != null) com.pcremote.settings.AccentChoice.CUSTOM
+            else System.getenv("SECPAR_SCREENS_ACCENT")?.let { a -> com.pcremote.settings.AccentChoice.entries.firstOrNull { it.name.equals(a, true) } }
             ?: com.pcremote.settings.AccentChoice.MINT
+        val custom = hex ?: com.pcremote.ui.theme.Accents.CUSTOM_DEFAULT
         val look = if (theme == com.pcremote.settings.ThemeChoice.DARK && accent == com.pcremote.settings.AccentChoice.MINT) ""
-            else "-${theme.name.lowercase()}-${accent.name.lowercase()}"
-        SettingsModel.get(androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()).let { it.theme = theme; it.accent = accent }
+            else "-${theme.name.lowercase()}-${if (hex != null) "%06x".format(hex and 0xFFFFFF) else accent.name.lowercase()}"
+        SettingsModel.get(androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()).let { it.theme = theme; it.accent = accent; it.accentCustom = custom }
         for ((name, content) in cases) {
             if (only != null && only.none { name.startsWith(it) }) continue
             com.pcremote.ui.components.ReviewHint.open = ""; com.pcremote.ui.components.ReviewHint.friend = ""
             if (name.startsWith("dropdown")) fakeDevices()
             ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
                 scenario.onActivity { it.setContent { MidnightTheme(dark = theme != com.pcremote.settings.ThemeChoice.LIGHT,
-                    oled = theme == com.pcremote.settings.ThemeChoice.OLED, accent = accent) { content() } } }
+                    oled = theme == com.pcremote.settings.ThemeChoice.OLED, accent = accent, customAccent = custom) { content() } } }
                 ShadowLooper.idleMainLooper()
                 Thread.sleep(50); ShadowLooper.idleMainLooper()
                 // A hint opens with a short animation: let the clock run past it.

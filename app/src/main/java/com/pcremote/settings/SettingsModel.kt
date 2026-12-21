@@ -7,7 +7,7 @@ import com.pcremote.agent.KeyValue
 enum class ThemeChoice { SYSTEM, DARK, OLED, LIGHT }
 
 /** The accent colour, as on the desktop (Settings, General, Appearance). */
-enum class AccentChoice { MINT, BLUE, VIOLET, PINK, ORANGE }
+enum class AccentChoice { MINT, BLUE, VIOLET, PINK, ORANGE, CYAN, LIME, GOLD, RED, CUSTOM }
 
 /** App preferences, all stored as strings so the model is testable over a plain [KeyValue]. */
 class SettingsModel(private val kv: KeyValue) {
@@ -20,6 +20,10 @@ class SettingsModel(private val kv: KeyValue) {
     var accent: AccentChoice
         get() = kv.get(K_ACCENT)?.let { v -> AccentChoice.entries.firstOrNull { it.name.equals(v, true) } } ?: AccentChoice.MINT
         set(v) = kv.put(K_ACCENT, v.name.lowercase())
+    /** The colour picked for the Custom accent, as opaque ARGB. Mint until one is picked. */
+    var accentCustom: Long
+        get() = kv.get(K_ACCENT_CUSTOM)?.removePrefix("#")?.takeIf { it.length == 6 }?.toLongOrNull(16)?.let { it or 0xFF000000 } ?: 0xFF0AFFB6
+        set(v) = kv.put(K_ACCENT_CUSTOM, "#%06x".format(v and 0xFFFFFF))
 
     /** Share the text clipboard with the computer. Menu row "Share clipboard"; default on. */
     var shareClipboard: Boolean
@@ -112,6 +116,7 @@ class SettingsModel(private val kv: KeyValue) {
     companion object {
         const val K_THEME = "pcremote_theme"
         const val K_ACCENT = "pcremote_accent"
+        const val K_ACCENT_CUSTOM = "pcremote_accent_custom"
         const val K_SHARE_CLIPBOARD = "pcremote_share_clipboard"
         const val K_PLAY_AUDIO = "pcremote_play_audio"
         const val K_RESOLUTION = "pcremote_resolution"

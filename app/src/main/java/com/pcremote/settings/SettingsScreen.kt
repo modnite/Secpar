@@ -20,6 +20,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -71,6 +75,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     var section by SettingsNav::section
     var theme by remember { mutableStateOf(model.theme) }
     var accent by remember { mutableStateOf(model.accent) }
+    var customAccent by remember { mutableLongStateOf(model.accentCustom) }
     var haptics by remember { mutableStateOf(model.haptics) }
     var natural by remember { mutableStateOf(model.naturalScroll) }
     var pointer by remember { mutableFloatStateOf(model.pointerSpeed) }
@@ -196,7 +201,10 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                             }
                         }
                         Hint("Buttons, highlights and the stream bar.") {
-                            AccentRow(accent) { a -> accent = a; model.accent = a; onThemeChanged() }
+                            AccentRow(accent, customAccent) { a -> accent = a; model.accent = a; onThemeChanged() }
+                        }
+                        if (accent == AccentChoice.CUSTOM) Hint("Made lighter or darker where needed to stay readable.") {
+                            CustomColourRow(customAccent) { v -> customAccent = v; model.accentCustom = v; onThemeChanged() }
                         }
                     }
                     if (security != null || linked != null) GroupText("Security") {
@@ -324,27 +332,124 @@ private fun PillsRow(label: String?, options: List<String>, chosen: Int, onPick:
     }
 }
 
-/** The accent as round swatches beside its name, the chosen one ringed, as on the desktop. */
+/** A labelled 0..1 slider over a colour gradient, its thumb a ring: one channel of the picker. */
 @Composable
-private fun AccentRow(chosen: AccentChoice, onPick: (AccentChoice) -> Unit) {
+private fun GradientSlider(label: String, at: Float, track: androidx.compose.ui.graphics.Brush, onChange: (Float) -> Unit) {
+    val c = LocalMidnight.current
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(label, color = c.textDim, style = MaterialTheme.typography.bodySmall)
+        androidx.compose.foundation.Canvas(Modifier.fillMaxWidth().height(28.dp)
+            .semantics { contentDescription = label; stateDescription = "${(at * 100).roundToInt()}%" }
+            .pointerInput(Unit) {
+                detectTapGestures { onChange((it.x / size.width).coerceIn(0f, 1f)) }
+            }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures { change, _ -> onChange((change.position.x / size.width).coerceIn(0f, 1f)) }
+            }) {
+            val r = size.height / 2
+            drawRoundRect(track, topLeft = androidx.compose.ui.geometry.Offset(0f, size.height * 0.2f),
+                size = androidx.compose.ui.geometry.Size(size.width, size.height * 0.6f),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(size.height * 0.3f))
+            val x = (at.coerceIn(0f, 1f) * (size.width - 2 * r)) + r
+            drawCircle(androidx.compose.ui.graphics.Color.White, r - 2.dp.toPx(), androidx.compose.ui.geometry.Offset(x, r),
+                style = androidx.compose.ui.graphics.drawscope.Stroke(3.dp.toPx()))
+            drawCircle(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.5f), r - 0.5.dp.toPx(), androidx.compose.ui.geometry.Offset(x, r),
+                style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()))
+        }
+    }
+}
+
+/** The accent as round swatches under its name, the chosen one ringed, as on the desktop. The last
+ *  one, with a ring of hues, is the custom colour. One row when they fit, else two of five. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AccentRow(chosen: AccentChoice, custom: Long, onPick: (AccentChoice) -> Unit) {
     val c = LocalMidnight.current
     val h = rememberHaptics()
-    Row(Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        HintLabel("Accent", c.text, MaterialTheme.typography.bodyMedium, Modifier.weight(1f))
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            AccentChoice.entries.forEach { a ->
-                val colour = androidx.compose.ui.graphics.Color(if (c.isDark) com.pcremote.ui.theme.Accents.dark(a).first else com.pcremote.ui.theme.Accents.light(a).first)
-                val on = a == chosen
-                val name = a.name.lowercase().replaceFirstChar { it.uppercase() }
-                Box(Modifier.size(40.dp).clip(androidx.compose.foundation.shape.CircleShape)
-                    .clickable(role = androidx.compose.ui.semantics.Role.RadioButton) { if (!on) { h.tick(); onPick(a) } }
-                    .semantics { contentDescription = name; selected = on }, contentAlignment = Alignment.Center) {
-                    if (on) Box(Modifier.size(30.dp).border(2.dp, colour, androidx.compose.foundation.shape.CircleShape))
-                    Box(Modifier.size(if (on) 20.dp else 24.dp).clip(androidx.compose.foundation.shape.CircleShape).background(colour))
+    Column(Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        HintLabel("Accent", c.text, MaterialTheme.typography.bodyMedium)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val perRow = if (maxWidth >= 44.dp * AccentChoice.entries.size) AccentChoice.entries.size else 5
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp), maxItemsInEachRow = perRow) {
+                AccentChoice.entries.forEach { a ->
+                    val colour = androidx.compose.ui.graphics.Color(if (c.isDark) com.pcremote.ui.theme.Accents.dark(a, custom).first
+                        else com.pcremote.ui.theme.Accents.light(a, custom).first)
+                    val on = a == chosen
+                    val name = a.name.lowercase().replaceFirstChar { it.uppercase() }
+                    val circle = androidx.compose.foundation.shape.CircleShape
+                    Box(Modifier.size(40.dp).clip(circle)
+                        .clickable(role = androidx.compose.ui.semantics.Role.RadioButton) { if (!on) { h.tick(); onPick(a) } }
+                        .semantics { contentDescription = name; selected = on }, contentAlignment = Alignment.Center) {
+                        if (a == AccentChoice.CUSTOM) {
+                            Box(Modifier.size(30.dp).border(if (on) 3.dp else 2.5.dp, HUES, circle))
+                            Box(Modifier.size(if (on) 16.dp else 18.dp).clip(circle).background(colour))
+                        } else {
+                            if (on) Box(Modifier.size(30.dp).border(2.dp, colour, circle))
+                            Box(Modifier.size(if (on) 20.dp else 24.dp).clip(circle).background(colour))
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+/** A ring of hues: the colour picker's own mark. */
+private val HUES = androidx.compose.ui.graphics.Brush.sweepGradient(
+    (0..12).map { androidx.compose.ui.graphics.Color.hsv((it * 30f) % 360f, 0.75f, 1f) })
+
+/** The picked colour as a chip and its hex; tapping opens the picker. */
+@Composable
+private fun CustomColourRow(colour: Long, onChange: (Long) -> Unit) {
+    val c = LocalMidnight.current
+    var open by remember { mutableStateOf(false) }
+    val hex = "#%06x".format(colour and 0xFFFFFF)
+    Row(Modifier.fillMaxWidth().padding(end = 8.dp, top = 2.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        HintLabel("Custom colour", c.text, MaterialTheme.typography.bodyMedium, Modifier.weight(1f))
+        Row(Modifier.clip(MidnightShapes.pill).clickable { open = true }.background(c.surfaceHigh).padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.size(20.dp).clip(androidx.compose.foundation.shape.CircleShape).background(androidx.compose.ui.graphics.Color(colour)))
+            Text(hex, color = c.text, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+    if (open) ColourPicker(colour, onDismiss = { open = false }) { onChange(it); open = false }
+}
+
+/** Hue, saturation and brightness sliders over a preview, and the hex to type one in. */
+@Composable
+internal fun ColourPicker(start: Long, onDismiss: () -> Unit, onDone: (Long) -> Unit) {
+    val c = LocalMidnight.current
+    val hsv = remember { FloatArray(3).also { android.graphics.Color.colorToHSV((start and 0xFFFFFFFF).toInt(), it) } }
+    var hue by remember { mutableFloatStateOf(hsv[0]) }
+    var sat by remember { mutableFloatStateOf(hsv[1]) }
+    var value by remember { mutableFloatStateOf(hsv[2]) }
+    val argb = android.graphics.Color.HSVToColor(floatArrayOf(hue, sat, value)).toLong() and 0xFFFFFFFF
+    var hex by remember { mutableStateOf("#%06x".format(start and 0xFFFFFF)) }
+    AlertDialog(onDismissRequest = onDismiss, containerColor = c.surface,
+        title = { Text("Custom colour", color = c.text) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(Modifier.fillMaxWidth().height(40.dp).clip(MidnightShapes.pill).background(androidx.compose.ui.graphics.Color(argb)))
+                fun hexOf(h: Float, s: Float, v: Float) = "#%06x".format(android.graphics.Color.HSVToColor(floatArrayOf(h, s, v)) and 0xFFFFFF)
+                val C = androidx.compose.ui.graphics.Color
+                GradientSlider("Hue", hue / 359f, androidx.compose.ui.graphics.Brush.horizontalGradient((0..6).map { C.hsv(it * 60f % 360f, 1f, 1f) })) {
+                    hue = it * 359f; hex = hexOf(hue, sat, value) }
+                GradientSlider("Saturation", sat, androidx.compose.ui.graphics.Brush.horizontalGradient(listOf(C.hsv(hue, 0f, value), C.hsv(hue, 1f, value)))) {
+                    sat = it; hex = hexOf(hue, sat, value) }
+                GradientSlider("Brightness", value, androidx.compose.ui.graphics.Brush.horizontalGradient(listOf(C.Black, C.hsv(hue, sat, 1f)))) {
+                    value = it; hex = hexOf(hue, sat, value) }
+                OutlinedTextField(hex, { t ->
+                    hex = t.take(7)
+                    val v = hex.removePrefix("#").takeIf { it.length == 6 }?.toLongOrNull(16)
+                    if (v != null) {
+                        val out = FloatArray(3); android.graphics.Color.colorToHSV((v or 0xFF000000).toInt(), out)
+                        hue = out[0]; sat = out[1]; value = out[2]
+                    }
+                }, singleLine = true, label = { Text("Hex") }, modifier = Modifier.fillMaxWidth())
+            }
+        },
+        confirmButton = { TextButton({ onDone(argb or 0xFF000000) }) { Text("Done", color = c.accent) } },
+        dismissButton = { TextButton(onDismiss) { Text("Cancel", color = c.textDim) } })
 }
 
 /** Bitrate as a slider over the offered steps, the value in mint at the right. */
