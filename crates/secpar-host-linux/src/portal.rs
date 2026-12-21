@@ -13,9 +13,9 @@ use std::{
     },
 };
 
-/// Settings › This computer › Picture › Show pointer in picture, read when a screen-sharing
-/// session opens.
-pub static POINTER_IN_PICTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Host › Picture › Advanced › Draw cursor into the video, read when a screen-sharing session opens.
+/// Off (the default) sends the pointer apart where the compositor can (`CursorMode::Metadata`).
+pub static POINTER_IN_PICTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct Portal {
     pub node_id: u32,
@@ -25,6 +25,8 @@ pub struct Portal {
     pub restore_token: Option<String>,
     /// Whether the compositor paints the real pointer into the frames.
     pub cursor: CursorMode,
+    /// Where the pointer is and what it looks like, from the frames' metadata (`CursorMode::Metadata`).
+    pub pointer: Arc<crate::pwscreen::Hub>,
     pub(crate) remote: RemoteDesktop,
     pub(crate) session: Arc<Session<RemoteDesktop>>,
     remote_fd: OwnedFd,
@@ -58,17 +60,20 @@ impl Portal {
                 .map_err(|_| "Could not request keyboard and pointer access.")?
                 .response()
                 .map_err(|_| "Keyboard and pointer access was cancelled.")?;
-            // The frames carry the real pointer when the compositor can: it is then the true pointer at
-            // its true position and shape. Otherwise the client draws one at the position we track.
+            // The pointer goes apart from the frames when the compositor can say where it is and what it
+            // looks like: clients then draw it themselves, the host's shape or their own arrow. Otherwise
+            // the frames carry the real pointer, and last the client draws one at the position we track.
             let offered = cast.available_cursor_modes().await.unwrap_or_default();
             let mode = pick_cursor_mode(
                 offered.contains(screencast::CursorMode::Embedded),
                 // a portal that does not say anything honours Hidden
                 offered.is_empty() || offered.contains(screencast::CursorMode::Hidden),
+                offered.contains(screencast::CursorMode::Metadata),
                 std::env::var("SECPAR_CURSOR").ok().as_deref().or(
-                    (!POINTER_IN_PICTURE.load(std::sync::atomic::Ordering::Relaxed)).then_some("hidden"),
+                    POINTER_IN_PICTURE.load(std::sync::atomic::Ordering::Relaxed).then_some("embedded"),
                 ),
             );
+            eprintln!("secpar: portal: pointer {mode:?} (offered {offered:?})");
             // Where the desktop offers it (KDE Plasma 6), the owner may also pick a virtual screen:
             // one that exists only for this stream, for a laptop with its lid shut or an extra screen.
             let mut sources = ashpd::enumflags2::BitFlags::from(SourceType::Monitor);
@@ -83,6 +88,7 @@ impl Portal {
                     .set_cursor_mode(match mode {
                         CursorMode::Embedded => screencast::CursorMode::Embedded,
                         CursorMode::Hidden => screencast::CursorMode::Hidden,
+                        CursorMode::Metadata => screencast::CursorMode::Metadata,
                     }),
             )
             .await
@@ -126,6 +132,7 @@ impl Portal {
                 height,
                 restore_token,
                 cursor,
+                pointer: Arc::default(),
                 remote,
                 session: Arc::new(session),
                 remote_fd,
@@ -137,6 +144,24 @@ impl Portal {
                 Err(error.into())
             }
         }
+    }
+    /// A PipeWire connection of its own to this session's screen, for a stream we run ourselves
+    /// (`pwscreen`). The portal's first connection belongs to `pipewiresrc`, which shares it among its
+    /// elements; a second client on the same socket breaks both. Blocks; call it off the async threads.
+    pub fn open_remote(&self) -> Result<OwnedFd, String> {
+        let session = self.session.clone();
+        let runtime = self.runtime.clone();
+        // A thread of its own: `block_on` must not run inside the runtime's context.
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                runtime.block_on(async move {
+                    let cast = Screencast::new().await.map_err(|e| format!("screen sharing portal: {e}"))?;
+                    cast.open_pipe_wire_remote(&session, Default::default()).await.map_err(|e| format!("PipeWire connection: {e}"))
+                })
+            })
+            .join()
+            .unwrap_or_else(|_| Err("PipeWire connection: the portal call stopped".into()))
+        })
     }
     pub fn fd(&self) -> i32 {
         self.remote_fd.as_raw_fd()

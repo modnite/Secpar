@@ -30,6 +30,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+mod cursor;
 mod group;
 
 /// REPORT plaintext: (lossPermille, rttMs), as the Windows host reads it.
@@ -579,8 +580,8 @@ impl Stream {
         }
         // When the frames carry no pointer, clients draw this one at the position we send. When they do,
         // the video already shows the real pointer and a second one would be a fake.
-        if portal.cursor == CursorMode::Hidden {
-            out.send(ServerMsg::CursorShape { png: STANDARD.encode(include_bytes!("arrow.png")), hx: 1, hy: 1, name: Some("default".into()) });
+        if portal.cursor != CursorMode::Embedded {
+            out.send(cursor::first_shape(&portal.pointer, picture.load(Ordering::Relaxed).wrapping_shr(32) as u32));
         }
         out.send(ServerMsg::StreamDisplays { list: displays, current: current_display });
         let ready = ready_template;

@@ -249,11 +249,20 @@ fn source_variants(base: &str, fps: u32, native: (u32, u32), gpu_first: bool) ->
         if gpu_first { all.extend([dmabuf, copy]) } else { all.extend([copy, dmabuf]) }
         all.push(("plain", format!("{base} keepalive-time={keepalive} ! video/x-raw(ANY){fixed}")));
     }
-    // SECPAR_CAPTURE=dmabuf|copy|plain forces one way of taking the frames (for comparing them)
+    // SECPAR_CAPTURE=dmabuf|copy|plain|pipewire forces one way of taking the frames (for comparing them)
     if let Ok(only) = std::env::var("SECPAR_CAPTURE") {
         all.retain(|(name, _)| *name == only);
     }
     all.into_iter().map(|(_, v)| v).collect()
+}
+/// A PipeWire connection, node and pointer hub for a chain that starts with `pwscreen::SOURCE`.
+fn screen_feed(portal: &Option<Arc<Portal>>) -> Result<(std::os::fd::OwnedFd, u32, Arc<crate::pwscreen::Hub>), String> {
+    #[cfg(test)]
+    if portal.is_none() {
+        return tests::feed();
+    }
+    let portal = portal.as_ref().ok_or("no screen sharing session")?;
+    Ok((portal.open_remote()?, portal.node_id, portal.pointer.clone()))
 }
 /// A separate graphics card that encodes (NVENC): its frames stay on the GPU. Otherwise the graphics are
 /// integrated and frames are copied first (see `source_variants`).
@@ -286,6 +295,8 @@ pub struct Capture {
     /// What this capture was built from, so a size change can build the same chain again.
     source: String,
     options: VideoOptions,
+    /// Our own PipeWire stream, when the chain starts with its appsrc.
+    _screen: Option<crate::pwscreen::PwScreen>,
     _portal: Option<Arc<Portal>>,
 }
 impl Capture {
@@ -299,7 +310,13 @@ impl Capture {
         // PipeWire may offer DMA-BUF buffers (with GPU-specific modifiers) that this pipeline can't
         // allocate: "error alloc buffers: Invalid argument". The next variant asks for copies instead.
         let mut failures = Vec::new();
-        for variant in source_variants(&source, options.fps.clamp(1, 120), (portal.width, portal.height), gpu_converts()) {
+        let mut variants = source_variants(&source, options.fps.clamp(1, 120), (portal.width, portal.height), gpu_converts());
+        // With the pointer apart, only our own PipeWire stream sees where it is (`pwscreen`). The
+        // `pipewiresrc` ways stay behind it: a picture with the pointer tracked from input beats none.
+        if portal.cursor == crate::pointer::CursorMode::Metadata && std::env::var("SECPAR_CAPTURE").map_or(true, |v| v == "pipewire") {
+            variants.insert(0, crate::pwscreen::SOURCE.to_string());
+        }
+        for variant in variants {
             match Self::from_source(&variant, (portal.width, portal.height), options.clone(), Some(portal.clone())) {
                 Ok(capture) => return Ok(capture),
                 Err(error) => failures.push(error),
@@ -340,6 +357,20 @@ impl Capture {
             };
             claim_live(&pipeline);
             isolate_source(&pipeline);
+            // Our own PipeWire stream feeds the chain's appsrc (`pwscreen::SOURCE`).
+            let screen = match pipeline.by_name("screen").and_then(|e| e.downcast::<gstreamer_app::AppSrc>().ok()) {
+                None => None,
+                Some(src) => {
+                    let keepalive = Duration::from_millis((2000 / options.fps.clamp(1, 120)).max(10) as u64);
+                    match screen_feed(&portal).and_then(|(fd, node, hub)| crate::pwscreen::start(fd, node, src, keepalive, hub)) {
+                        Ok(screen) => Some(screen),
+                        Err(error) => {
+                            failures.push(format!("{}: {error}", encoder.factory));
+                            continue;
+                        }
+                    }
+                }
+            };
             let Some(sink) = pipeline
                 .by_name("output")
                 .and_then(|e| e.downcast::<AppSink>().ok())
@@ -374,6 +405,7 @@ impl Capture {
                 first: None,
                 source: source.to_string(),
                 options: options.clone(),
+                _screen: screen,
                 _portal: portal.clone(),
             };
             // Establish negotiated pixel dimensions before sending stream.ready. The
@@ -661,6 +693,50 @@ impl Drop for Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// A PipeWire node for chains that start with `pwscreen::SOURCE` when there is no portal.
+    pub(super) static FEED: Mutex<Option<(u32, Arc<crate::pwscreen::Hub>)>> = Mutex::new(None);
+    pub(super) fn feed() -> Result<(std::os::fd::OwnedFd, u32, Arc<crate::pwscreen::Hub>), String> {
+        let (node, hub) = FEED.lock().unwrap().clone().ok_or("no test feed")?;
+        let socket = std::os::unix::net::UnixStream::connect(std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap()).join("pipewire-0")).map_err(|e| e.to_string())?;
+        Ok((socket.into(), node, hub))
+    }
+
+    /// Against a running PipeWire and session manager, like `pwscreen`'s live test.
+    #[test]
+    #[ignore]
+    fn pwscreen_live_feeds_the_encoder_chain() {
+        use crate::pwscreen::live::{producer, H, W};
+        gst::init().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p_stop = stop.clone();
+        let p = std::thread::spawn(move || producer(p_stop, tx));
+        let node = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let hub = Arc::new(crate::pwscreen::Hub::default());
+        *FEED.lock().unwrap() = Some((node, hub.clone()));
+        let mut options = sample_options();
+        options.width = 0;
+        options.height = 0;
+        let mut capture = Capture::from_source(crate::pwscreen::SOURCE, (W, H), options, None).expect("a chain on our own PipeWire stream");
+        let mut keys = 0;
+        let mut frames = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while frames < 20 && std::time::Instant::now() < deadline {
+            if let Ok(Some(f)) = capture.next_frame(Duration::from_millis(200)) {
+                frames += 1;
+                keys += f.key as u32;
+                assert_eq!((f.width, f.height), (W, H));
+            }
+        }
+        drop(capture);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = p.join();
+        assert!(frames >= 20 && keys >= 1, "{frames} frames, {keys} key");
+        assert!(hub.shape().is_some());
+    }
     fn sample_options() -> VideoOptions {
         VideoOptions { width: 0, height: 0, fps: 60, kbps: 8000, codecs: vec!["h264".into()], encoder: "auto".into(), preset: "fast".into(), chroma444: false }
     }

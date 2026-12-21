@@ -199,6 +199,10 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
         // A panic in here must end these streams and say why. It would otherwise end only this
         // thread and leave the sessions open with a picture that never moves.
         let mut stats = Stats::default();
+        // The pointer from the frames' metadata goes to the viewers as the compositor reports it.
+        let targets: Arc<Mutex<Vec<super::cursor::Target>>> = Arc::default();
+        let listening = (group.portal.cursor == CursorMode::Metadata).then(|| super::cursor::forward(&group.portal.pointer, targets.clone()));
+        let mut repeated = Instant::now();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
                 let joined = std::mem::take(&mut *group.joining.lock().unwrap());
@@ -243,6 +247,20 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                 });
                 if lanes.len() < before {
                     eprintln!("secpar: {} encoders after a viewer left", lanes.len());
+                }
+                if listening.is_some() {
+                    let mut t = targets.lock().unwrap();
+                    t.clear();
+                    t.extend(lanes.iter().flat_map(|l| l.viewers.iter()).filter(|v| v.gate.as_ref().is_none_or(|g| g.view())).map(|v| super::cursor::Target {
+                        shared: v.shared.clone(),
+                        out: v.out.clone(),
+                        picture: v.picture.clone(),
+                    }));
+                    drop(t);
+                    if repeated.elapsed() >= Duration::from_millis(500) {
+                        repeated = Instant::now();
+                        super::cursor::repeat(&group.portal.pointer, &targets);
+                    }
                 }
                 if lanes.iter().all(|l| l.viewers.is_empty()) {
                     if group.close(false) {
@@ -331,6 +349,10 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                 }
             }
         }));
+        if let Some(id) = listening {
+            group.portal.pointer.unlisten(id);
+        }
+        targets.lock().unwrap().clear();
         let why = match outcome {
             Ok(error) => error,
             Err(_) => Some("Desktop capture stopped unexpectedly.".to_string()),

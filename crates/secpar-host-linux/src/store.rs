@@ -133,9 +133,10 @@ pub struct Config {
     pub files_dir: String,
     /// Other devices and friends see a still of this screen. Off keeps the screen private.
     pub previews: bool,
-    /// The desktop paints its pointer into the picture. Off leaves it out and the connecting
-    /// device draws the pointer itself, which follows the mouse without the desktop's delay.
-    pub pointer_in_picture: bool,
+    /// The desktop paints its pointer into the picture. Off (the default) sends it apart and the
+    /// connecting device draws it, the host's shape or its own arrow. A new name: before 4.3.3 the
+    /// setting was `pointer_in_picture` and on by default, so every saved config had it on.
+    pub cursor_in_video: bool,
     /// Connected devices may send their microphone here, where apps see it as "Secpar Microphone".
     /// Off until the owner turns it on; friends also need the owner's per-friend permission.
     pub allow_mic: bool,
@@ -162,7 +163,7 @@ impl Default for Config {
             anywhere: false,
             files_dir: String::new(),
             previews: true,
-            pointer_in_picture: true,
+            cursor_in_video: false,
             allow_mic: false,
             allow_cam: false,
             relay_for_others: false,

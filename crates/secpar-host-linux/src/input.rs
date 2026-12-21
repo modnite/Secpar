@@ -175,7 +175,8 @@ impl Input {
     /// pointer into the video itself: the client must then draw nothing of its own.
     pub fn take_pos(&mut self) -> Option<(i32, i32)> {
         let pos = self.tracker.take()?;
-        if self.portal.cursor == CursorMode::Embedded {
+        // The compositor's own report wins once it comes: it also follows the host's own mouse.
+        if self.portal.cursor == CursorMode::Embedded || self.portal.cursor == CursorMode::Metadata && self.portal.pointer.live() {
             return None;
         }
         let packed = self.stream.load(Ordering::Relaxed);

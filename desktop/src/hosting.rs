@@ -480,7 +480,7 @@ impl Panel {
                 self.quality_ui(ui, &config);
                 self.encoder_ui(ui, &config);
                 egui::CollapsingHeader::new(egui::RichText::new("Advanced").size(13.).color(design::MUTED)).id_salt("host-picture-advanced").show(ui, |ui| {
-                    self.setting_toggle(ui, &config, "pointer_in_picture", "Draw cursor into the video", "Draws the pointer into the picture instead of sending it apart. Turn on if the cursor is missing.");
+                    self.setting_toggle(ui, &config, "cursor_in_video", "Draw cursor into the video", "Draws the pointer into the picture instead of sending it apart. Turn on if the cursor is missing.");
                 });
             });
             design::group(ui, "What devices can do", |ui| {
