@@ -23,6 +23,10 @@ pub mod cam;
 pub mod portal;
 pub mod pointer;
 #[cfg(target_os = "linux")]
+pub mod pwscreen;
+#[cfg(target_os = "linux")]
+pub mod xcursor;
+#[cfg(target_os = "linux")]
 mod push;
 pub mod rendezvous;
 pub mod store;

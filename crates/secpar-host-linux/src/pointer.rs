@@ -14,14 +14,19 @@ pub enum CursorMode {
     Embedded,
     /// The frames carry no pointer. The client draws one at the position the host tracks.
     Hidden,
+    /// The frames carry no pointer; each PipeWire buffer says where it is and what it looks like
+    /// (`pwscreen`). Clients draw it like a Windows host's: the host's shape or their own arrow.
+    Metadata,
 }
 
-/// Embedded when the compositor offers it. `forced` is the `SECPAR_CURSOR` override
-/// (`hidden` or `embedded`), for diagnosing a compositor.
-pub fn pick_cursor_mode(embedded_offered: bool, hidden_offered: bool, forced: Option<&str>) -> CursorMode {
+/// Metadata when the compositor offers it, then Embedded, then Hidden. `forced` is the `SECPAR_CURSOR`
+/// override (`metadata`, `hidden` or `embedded`), or `embedded` from the "Draw cursor into the video" setting.
+pub fn pick_cursor_mode(embedded_offered: bool, hidden_offered: bool, metadata_offered: bool, forced: Option<&str>) -> CursorMode {
     match forced.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("metadata") && metadata_offered => CursorMode::Metadata,
         Some(s) if s.eq_ignore_ascii_case("hidden") && hidden_offered => CursorMode::Hidden,
         Some(s) if s.eq_ignore_ascii_case("embedded") && embedded_offered => CursorMode::Embedded,
+        _ if metadata_offered => CursorMode::Metadata,
         _ if embedded_offered => CursorMode::Embedded,
         _ => CursorMode::Hidden,
     }
@@ -110,20 +115,23 @@ mod tests {
     const SIZES: [(u32, u32); 6] = [(1366, 768), (1920, 1080), (2560, 1440), (1093, 614), (800, 600), (3840, 2160)];
 
     #[test]
-    fn embedded_wins_when_offered() {
-        assert_eq!(pick_cursor_mode(true, true, None), CursorMode::Embedded);
-        assert_eq!(pick_cursor_mode(true, false, None), CursorMode::Embedded);
-        assert_eq!(pick_cursor_mode(false, true, None), CursorMode::Hidden);
-        assert_eq!(pick_cursor_mode(false, false, None), CursorMode::Hidden);
+    fn metadata_wins_then_embedded() {
+        assert_eq!(pick_cursor_mode(true, true, true, None), CursorMode::Metadata);
+        assert_eq!(pick_cursor_mode(true, true, false, None), CursorMode::Embedded);
+        assert_eq!(pick_cursor_mode(true, false, false, None), CursorMode::Embedded);
+        assert_eq!(pick_cursor_mode(false, true, false, None), CursorMode::Hidden);
+        assert_eq!(pick_cursor_mode(false, false, false, None), CursorMode::Hidden);
     }
 
     #[test]
     fn override_is_honoured_only_when_the_compositor_offers_it() {
-        assert_eq!(pick_cursor_mode(true, true, Some("hidden")), CursorMode::Hidden);
-        assert_eq!(pick_cursor_mode(true, true, Some(" Hidden ")), CursorMode::Hidden);
-        assert_eq!(pick_cursor_mode(true, false, Some("hidden")), CursorMode::Embedded);
-        assert_eq!(pick_cursor_mode(false, true, Some("embedded")), CursorMode::Hidden);
-        assert_eq!(pick_cursor_mode(true, true, Some("nonsense")), CursorMode::Embedded);
+        assert_eq!(pick_cursor_mode(true, true, true, Some("hidden")), CursorMode::Hidden);
+        assert_eq!(pick_cursor_mode(true, true, true, Some(" Hidden ")), CursorMode::Hidden);
+        assert_eq!(pick_cursor_mode(true, true, true, Some("embedded")), CursorMode::Embedded);
+        assert_eq!(pick_cursor_mode(true, false, false, Some("hidden")), CursorMode::Embedded);
+        assert_eq!(pick_cursor_mode(false, true, false, Some("embedded")), CursorMode::Hidden);
+        assert_eq!(pick_cursor_mode(true, true, false, Some("metadata")), CursorMode::Embedded);
+        assert_eq!(pick_cursor_mode(true, true, true, Some("nonsense")), CursorMode::Metadata);
     }
 
     #[test]

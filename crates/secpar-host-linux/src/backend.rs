@@ -209,7 +209,7 @@ impl Backend {
             Ok(advert) => std::mem::forget(advert),
             Err(error) => eprintln!("nearby: {error}"),
         }
-        crate::portal::POINTER_IN_PICTURE.store(host.store.lock().unwrap().config().pointer_in_picture, std::sync::atomic::Ordering::Relaxed);
+        crate::portal::POINTER_IN_PICTURE.store(host.store.lock().unwrap().config().cursor_in_video, std::sync::atomic::Ordering::Relaxed);
         // The engine copy older versions made in the data folder is no longer used.
         let _ = std::fs::remove_dir_all(host.directory.join("engine"));
         if let Some(base) = crate::rendezvous::url() {
@@ -394,7 +394,7 @@ impl Backend {
                 if autostart != config.autostart {
                     login_entry(config.autostart).map_err(|_| "Could not change the sign-in setting")?;
                 }
-                crate::portal::POINTER_IN_PICTURE.store(config.pointer_in_picture, std::sync::atomic::Ordering::Relaxed);
+                crate::portal::POINTER_IN_PICTURE.store(config.cursor_in_video, std::sync::atomic::Ordering::Relaxed);
                 self.store.lock().unwrap().set_config(config).map_err(|_|"Remote hosting is not enabled on Linux yet")?;
                 Ok(Value::Null)
             }
