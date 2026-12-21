@@ -17,6 +17,20 @@ Sign in with the same account on the Linux computer and on the devices that conn
 
 Linux hosting does not have the virtual display, router ports or capping games while streaming; those settings are hidden on Linux.
 
+## Pointer
+
+From 4.3.3 the host sends the pointer apart from the picture, the same way Windows hosts do: its real shape as `cursor.shape` and its position, read from the PipeWire cursor metadata. Each stream opens its own PipeWire connection to the portal's screen (sharing the portal's socket with `pipewiresrc` broke a second stream). The client's Cursor setting then works as it does with a Windows host. Draw cursor into the video in Settings › Host (`cursor_in_video`, off by default) puts the pointer back into the picture; the old `pointer_in_picture` key is no longer read. If the host's own PipeWire stream can't start, it falls back to `pipewiresrc` with positions tracked from input. Tested against PipeWire with a test screen and the Breeze and Adwaita cursor themes, not yet on a real KDE or GNOME session.
+
+## Host log
+
+While streaming, the host logs one line every 10 s:
+
+```
+secpar: video {fps} fps {Mbps} Mbps, capture to send {avg} ms avg {max} max, {keys} key frames, fec up to {n}%
+```
+
+It shows whether capture, encoding or sending holds a slow host back. Since 4.3.2 the host runs on its own multi-threaded runtime, apart from the window, and keeps relay addresses that arrive while a stream is still starting; before that, one blocking step stopped its account check-ins and friends saw it as offline.
+
 ## Phone features on a Linux host
 
 The Android app uses the same messages as for a Windows host (`docs/protocol.md`). The host tells the phone which of these it can do in `welcome.caps`.
@@ -72,3 +86,5 @@ On the phone, the browse root lists Home, your Desktop, Documents, Downloads, Pi
 File names from the phone are cleaned the same way as on Windows (characters Windows forbids become `_`), so a file keeps one name on every host. Accounts/friends in the connecting client remain available. macOS hosting is still unfinished; internal Mac client builds are not the finished combined product.
 
 Build an optimized package with `scripts/build-linux-release.sh vX.Y.Z`. It pins and verifies appimagetool 1.9.1 and the 20251108 runtime, strips debug symbols, checks the embedded release tag, bundles media libraries/plugins and includes license notices. Build prerequisites include Rust, Python, pkg-config, binutils, GStreamer development libraries and the app/core/audio/PulseAudio/PipeWire/video/parser/x264 plugins. CI also runs the Linux host tests (synthetic video, a private D-Bus session bus for MPRIS, fake mixer tools and a fake uinput sink) and the shared protocol/client tests.
+
+Building needs clang/libclang and the PipeWire headers as well as GStreamer, because `pipewire-rs` runs `bindgen`: `clang` and `pipewire` on Arch, `libclang-dev` and `libpipewire-0.3-dev` on Debian and Ubuntu. The app links `libpipewire-0.3`, and the Arch package takes its dependencies from the linked libraries.

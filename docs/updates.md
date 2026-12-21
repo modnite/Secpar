@@ -49,3 +49,14 @@ emulator. Desktop tests cover product/channel/architecture asset filtering and
 rejection of invalid or corrupted downloads using a loopback HTTP server. Native
 system installation/relaunch still requires user validation; development work does
 not replace the user's live installation.
+
+## Windows Setup and Microsoft Defender
+
+From 4.3.4, Setup adds a Microsoft Defender exclusion for the install folder only, inside the elevated step it already runs (one UAC prompt), before it writes any file. It uses Defender's WMI class `MSFT_MpPreference`, not PowerShell, and reads the list back to confirm. Defender scanning each file as it was written was most of the install time on some PCs.
+
+- On success Setup sets `HKCU\Software\Secpar\DefenderExcluded=1` with `DefenderExclusionPath`, and `HKLM\Software\modnite\Secpar\DefenderExclusion=<folder>` for updater runs as SYSTEM. Later installs and updates into the same folder skip the step.
+- If Defender refuses (Tamper Protection, policy, Defender off, or 30 s without an answer), Setup carries on and runs `secpar-desktop.exe`, `secpar-host-worker.exe` and `secpar-host-service.exe` once with `--warmup` so the scan happens during setup.
+- Uninstall removes the exclusion only when those flags say Setup added it.
+- Every install, update and uninstall step is timed in `%TEMP%\secpar-setup.log` (`C:\Windows\SystemTemp` or `C:\Windows\Temp` for updater runs).
+
+Not yet run on a fresh Windows 10 and 11.

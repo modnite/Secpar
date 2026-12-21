@@ -1491,3 +1491,26 @@ runner and screenshots each Setup page.
 
 Inter and Space Grotesk are subset (scripts/fonts/subset.py) on every platform: 954 KB to 346 KB.
 Measured on r69's files: payload 9.3 MB (NSIS) to 7.7 MB, Setup window 6.5 MB to about 2.1 MB.
+
+## 2026-12-19 to 2026-12-21: 4.3.0 to 4.3.4
+
+4.3.0 (self-hosted servers, federation, community relays, no-account streaming nearby, native
+Quick Sync and AMF) shipped on every platform. Since then:
+
+- 4.3.1: Connected/Disconnected popups come from their own thread, so they show while the
+  window is closed to the tray; a host's deliberate disconnect shows "Disconnected by <computer>"
+  instead of an error; full colour starts at the bitrate it needs, comes back after a dip on
+  Windows hosts and says when it changes; FEC rises for far viewers who keep waiting for resends;
+  Android dropdown lists fixed; Android logo back in the upright phone header.
+- 4.3.2: Linux host keeps relay candidates that arrive while a stream starts and runs on its own
+  runtime, which fixed failed friend streams and the host dropping off friends' lists; a
+  friend's device name shows in the host's Connected list.
+- 4.3.3: Stats for nerds (renamed on every client) with packet loss both ways; Linux host logs
+  fps, bitrate and capture-to-send time; Linux host sends its pointer shape apart from the
+  picture through its own PipeWire stream.
+- 4.3.4: Light and OLED themes and five accents on desktop and Android, stream bar stays dark
+  and takes the accent; Windows Setup adds a Defender exclusion for the install folder, with a
+  warm-up fallback and timed steps.
+
+Not yet verified on real hardware: the Linux pointer on a real KDE/GNOME session, the Defender
+step on fresh Windows 10 and 11, and the native Intel/AMD encoders from 4.3.0.

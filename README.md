@@ -26,7 +26,8 @@ Each package is one app. On Windows and Linux the same app hosts this computer a
 - Screens: switch between a computer's screens from the stream bar, or open another screen in its own window. On Windows, a virtual display adds a screen for a computer with no monitor, at the size you pick in Settings › Host.
 - Microphone and camera: send this device's microphone or camera to the computer you stream from. Apps there see Secpar Microphone and Secpar Camera.
 - Games: on a Windows host with NVIDIA graphics, Cap games while streaming in Settings › Host holds games to the stream's frame rate. It is on unless you turn it off. When a game locks the mouse, Ctrl+Alt+E frees it.
-- Stream bar: Quality changes resolution, frame rate, bitrate and decoder during a stream. More has Ctrl+Alt+Del, the Windows key, Full colour (4:4:4) and Send logs. Full colour keeps coloured text sharp, for about twice the video.
+- Stream bar: Quality changes resolution, frame rate, bitrate and decoder during a stream. More has Ctrl+Alt+Del, the Windows key, Full colour (4:4:4), Stats for nerds (with packet loss both ways) and Send logs. Full colour keeps coloured text sharp, for about twice the video; when the host has to turn it off, a short line under the bar says why.
+- Appearance: Settings › General › Appearance picks the theme (System, Dark, OLED or Light) and the accent colour (Mint, Blue, Violet, Pink or Orange), on computers and Android. The stream bar stays dark over the picture and takes the accent.
 - Relay: when a network blocks the relay's usual UDP traffic, Secpar reaches it over TLS on port 443.
 - Relay for others: Windows and Linux computers can lend upload to other people's streams, with upload and monthly limits, from Settings › Host. Relays only forward encrypted packets. See [docs/community-relays.md](docs/community-relays.md).
 - Your own server: run the account server and relays yourself with Docker, and pick it on the sign-in screen. Friends on other servers are name@server. See [docs/self-hosting.md](docs/self-hosting.md) and [docs/federation.md](docs/federation.md).
@@ -55,7 +56,7 @@ The [help page](https://secpar.win/help/) covers setup, the stream menu, setting
 
 - **Android:** Android SDK and JDK 21, then `./gradlew :app:assembleRelease`.
 - **Windows:** Rust with MSVC and Node, then `scripts/build-windows-release.ps1`. See [host/README.md](host/README.md).
-- **Linux:** Rust, GStreamer and PipeWire development packages, then `scripts/build-linux-release.sh vX.Y.Z`. See [desktop/README.md](desktop/README.md).
+- **Linux:** Rust, clang/libclang, GStreamer and PipeWire development packages (`clang` and `pipewire` on Arch; `libclang-dev` and `libpipewire-0.3-dev` on Debian and Ubuntu), then `scripts/build-linux-release.sh vX.Y.Z`. See [desktop/README.md](desktop/README.md).
 - **Account service:** Cloudflare Workers and D1. See [cloud/accounts/README.md](cloud/accounts/README.md).
 
 Protocol notes: [control](docs/protocol.md), [stream](docs/stream-protocol.md), [remote access](docs/remote-protocol.md). Versions follow [docs/versioning.md](docs/versioning.md).

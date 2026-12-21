@@ -9,7 +9,7 @@ What a client does to use a friend's computer. The host side is in `docs/friends
 3. `state` is `approved` at once when the owner set this friend to connect at any time. Otherwise it is `pending`. Poll `GET /v1/requests/:id` every 2 seconds until it is `approved`. `revoked` and `rejected` are final. `GET /v1/requests/:id` has `expires`, a Unix second, and a request still pending after it is dead.
 4. `POST /v1/requests/:id/claim` answers `{"grant", "expires_at", "host": {"pc", "relay", "fingerprint"}}`. The grant lasts 60 seconds and works once. `409 host_not_sharing` means the host went offline or switched friends off. `409 grant_not_available` means it was already claimed.
 5. Open a WebSocket to `<relay with wss>/v1/guest?pc=<host.pc>`. `relay` is an https origin. Use normal certificate checking, not pinning.
-6. Send `{"t":"guest","grant":"<grant>"}` as the first frame. Nothing else may come first. The relay closes the socket with code 4401 otherwise.
+6. Send `{"t":"guest","grant":"<grant>","device":"<this device's name>"}` as the first frame. `device` (from 4.3.2) is optional; the host shows it in its Connected list in place of "Friend". Nothing else may come first. The relay closes the socket with code 4401 otherwise.
 7. The host answers `welcome` and the connection works like a paired device from then on. `welcome.caps` lists only what the grant allows: `stream`, `input`, `clip`, `files`, `pad`. Audio and view are requested in `stream.start`.
 8. An `error` frame with one of these codes means the host refused:
 

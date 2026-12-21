@@ -48,3 +48,4 @@
 .moderate .meta a{color:var(--mint)}
 label[data-error]::after{content:attr(data-error);color:var(--orange);font-size:13px}
 [hidden]{display:none!important}
+.post img{display:block;max-width:100%;height:auto;border:1px solid var(--line);border-radius:8px;margin:4px 0 20px}
