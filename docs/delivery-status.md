@@ -1512,5 +1512,5 @@ Quick Sync and AMF) shipped on every platform. Since then:
   and takes the accent; Windows Setup adds a Defender exclusion for the install folder, with a
   warm-up fallback and timed steps.
 
-Not yet verified on real hardware: the Linux pointer on a real KDE/GNOME session, the Defender
-step on fresh Windows 10 and 11, and the native Intel/AMD encoders from 4.3.0.
+Not yet verified on real hardware: the Linux pointer on a real KDE/GNOME session and the native
+Intel/AMD encoders from 4.3.0. The Defender step was verified on Windows (2026-12-21).
