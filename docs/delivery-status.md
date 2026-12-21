@@ -1492,7 +1492,7 @@ runner and screenshots each Setup page.
 Inter and Space Grotesk are subset (scripts/fonts/subset.py) on every platform: 954 KB to 346 KB.
 Measured on r69's files: payload 9.3 MB (NSIS) to 7.7 MB, Setup window 6.5 MB to about 2.1 MB.
 
-## 2026-12-19 to 2026-12-21: 4.3.0 to 4.3.4
+## 2026-12-19 to 2026-12-21: 4.3.0 to 4.3.5
 
 4.3.0 (self-hosted servers, federation, community relays, no-account streaming nearby, native
 Quick Sync and AMF) shipped on every platform. Since then:
@@ -1511,6 +1511,8 @@ Quick Sync and AMF) shipped on every platform. Since then:
 - 4.3.4: Light and OLED themes and five accents on desktop and Android, stream bar stays dark
   and takes the accent; Windows Setup adds a Defender exclusion for the install folder, with a
   warm-up fallback and timed steps.
+- 4.3.5: four more accents (Cyan, Lime, Gold, Red) and a custom colour picker with a hex field;
+  a custom colour is lightened or darkened to 4.5:1 contrast on the theme's page.
 
 Not yet verified on real hardware: the Linux pointer on a real KDE/GNOME session and the native
 Intel/AMD encoders from 4.3.0. The Defender step was verified on Windows (2026-12-21).

@@ -15,7 +15,7 @@
 - Anyone can run their own Secpar account server and relays with Docker. People on different servers can be friends as name@server.
 - On the same network, Computers nearby connects without an account.
 - Windows hosts encode with NVIDIA NVENC, Intel Quick Sync or AMD AMF directly.
-- Settings › General › Appearance has Dark, OLED, Light and System themes and five accent colours, on computers and Android.
+- Settings › General › Appearance has Dark, OLED, Light and System themes and nine accent colours plus a custom colour, on computers and Android.
 - Stats for nerds in the stream bar shows video and sound details, including packet loss in both directions.
 
 ## Pages
