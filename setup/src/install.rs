@@ -304,12 +304,28 @@ fn notify_shell() {
 
 /// Installs or updates Secpar from the files appended to `exe`. Needs administrator rights.
 pub fn install(exe: &Path, payload: &Payload, options: &Options, mut progress: impl FnMut(f32)) -> Result<(), String> {
+    let mut clock = Clock::new(if options.update { "update" } else { "install" });
     let folder = choose_folder(options.folder.as_deref());
     stop_everything();
+    clock.step("stop running Secpar");
     std::fs::create_dir_all(&folder).map_err(|e| format!("Setup couldn't create {}: {e}", folder.display()))?;
+    // Before the files land, so Defender doesn't scan each one as it is written.
+    let excluded = if crate::defender::flagged(&folder) {
+        clock.step("defender exclusion (already in place)");
+        true
+    } else {
+        let result = crate::defender::exclude(&folder);
+        match &result {
+            Ok(true) => clock.step("defender exclusion added"),
+            Ok(false) => clock.step("defender exclusion not applied (policy or Tamper Protection)"),
+            Err(err) => clock.step(&format!("defender exclusion refused ({err})")),
+        }
+        result == Ok(true)
+    };
     let total = payload.total().max(1) as f32;
-    payload::extract(exe, payload, &folder, place, |done| progress(done as f32 / total * 0.9))
+    payload::extract(exe, payload, &folder, place, |done| progress(done as f32 / total * 0.85))
         .map_err(|e| e.to_string())?;
+    clock.step(&format!("write files ({} MB)", payload.total() / 1_048_576));
 
     // The uninstaller: this program again, with the list of files but not the files.
     let program = {
@@ -321,6 +337,7 @@ pub fn install(exe: &Path, payload: &Payload, options: &Options, mut progress: i
     let mut uninstaller = Vec::new();
     payload::write_list_only(&mut uninstaller, &program, &payload.entries).map_err(|e| e.to_string())?;
     place(&folder.join(UNINSTALLER), &uninstaller).map_err(|e| e.to_string())?;
+    clock.step("write uninstaller");
 
     // Settings > Apps, and where the next update finds Secpar.
     let dir = folder.to_string_lossy().to_string();
@@ -340,6 +357,7 @@ pub fn install(exe: &Path, payload: &Payload, options: &Options, mut progress: i
     reg::write_dword(m, UNINSTALL_KEY, "NoRepair", 1)?;
     let size_kb = ((payload.total() + uninstaller.len() as u64) / 1024) as u32;
     reg::write_dword(m, UNINSTALL_KEY, "EstimatedSize", size_kb)?;
+    clock.step("registry");
 
     // The Secpar Host listing it replaces, once the replacement is in.
     reg::delete_tree(m, LEGACY_UNINSTALL_KEY);
@@ -353,6 +371,7 @@ pub fn install(exe: &Path, payload: &Payload, options: &Options, mut progress: i
     tool_raw("netsh.exe", &format!("advfirewall firewall delete rule name=\"{FIREWALL_RULE}\""));
     tool_raw("netsh.exe", &format!("advfirewall firewall add rule name=\"{FIREWALL_RULE}\" dir=in action=allow protocol=TCP localport=48999 program=\"{worker}\" profile=any"));
     tool_raw("netsh.exe", &format!("advfirewall firewall add rule name=\"{FIREWALL_RULE}\" dir=in action=allow protocol=UDP program=\"{worker}\" profile=any"));
+    clock.step("firewall rules");
 
     // The service: starts at boot (before sign-in), restarts after a crash.
     let service = folder.join("secpar-host-service.exe").to_string_lossy().to_string();
@@ -367,6 +386,7 @@ pub fn install(exe: &Path, payload: &Payload, options: &Options, mut progress: i
     // Signed-in users may start and stop it, so the tray can Quit and Restart Secpar as one program.
     tool_raw("sc.exe", &format!("sdset \"{SERVICE}\" \"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;LCRPWP;;;IU)(A;;CCLCSWLOCRRC;;;SU)\""));
     tool_raw("sc.exe", &format!("failure \"{SERVICE}\" reset= 86400 actions= restart/5000/restart/5000/restart/30000"));
+    clock.step("register service");
 
     // What older versions left that nothing uses now.
     let _ = std::fs::remove_file(folder.join("secpar-host.exe"));
@@ -390,9 +410,80 @@ pub fn install(exe: &Path, payload: &Payload, options: &Options, mut progress: i
         }
     }
     notify_shell();
-    progress(1.);
+    clock.step("shortcuts");
+    progress(0.9);
+    if !excluded {
+        // Defender scans a new program the first time it runs. Do that here, under the progress
+        // bar, rather than when Secpar is first opened.
+        warm_up(&folder, |f| progress(0.9 + f * 0.09));
+        clock.step("first-run scan (warm-up)");
+    }
     tool("sc.exe", &["start", SERVICE]);
+    clock.step("start service");
+    progress(1.);
+    clock.done();
     Ok(())
+}
+
+/// Starts each new program once with `--warmup` (it exits at once) and waits for all of them.
+/// `progress` creeps from 0 toward 1 meanwhile, so the bar keeps moving.
+fn warm_up(folder: &Path, mut progress: impl FnMut(f32)) {
+    let limit = std::time::Duration::from_secs(90);
+    let started = std::time::Instant::now();
+    let mut running: Vec<std::process::Child> = [MAIN, WORKER, "secpar-host-service.exe"]
+        .iter()
+        .map(|name| folder.join(name))
+        .filter(|path| path.exists())
+        .filter_map(|path| {
+            std::process::Command::new(path)
+                .arg("--warmup")
+                .creation_flags(NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()
+        })
+        .collect();
+    while !running.is_empty() {
+        running.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        let waited = started.elapsed();
+        if waited > limit {
+            for child in &mut running {
+                let _ = child.kill();
+            }
+            crate::log("warm-up: a program didn't exit in time");
+            break;
+        }
+        // Eases toward the end: half the remaining way every five seconds.
+        progress(1. - 0.5f32.powf(waited.as_secs_f32() / 5.));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    progress(1.);
+}
+
+/// Times each step into secpar-setup.log, so slow installs and updates show where time went.
+struct Clock {
+    what: &'static str,
+    started: std::time::Instant,
+    last: std::time::Instant,
+}
+
+impl Clock {
+    fn new(what: &'static str) -> Self {
+        let now = std::time::Instant::now();
+        Self { what, started: now, last: now }
+    }
+
+    fn step(&mut self, name: &str) {
+        let now = std::time::Instant::now();
+        crate::log(&format!("{}: {name}: {} ms", self.what, (now - self.last).as_millis()));
+        self.last = now;
+    }
+
+    fn done(&self) {
+        crate::log(&format!("{}: total: {} ms", self.what, self.started.elapsed().as_millis()));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -401,7 +492,15 @@ pub fn install(exe: &Path, payload: &Payload, options: &Options, mut progress: i
 /// Removes Secpar: the service, firewall rules, shortcuts, the listing and every installed file.
 /// Settings, pairings and friends (in ProgramData and the user's profile) stay.
 pub fn uninstall(uninstaller: &Path, payload: &Payload) -> Result<(), String> {
+    let mut clock = Clock::new("uninstall");
     let folder = uninstaller.parent().map(Path::to_path_buf).ok_or("Setup couldn't find the Secpar folder.")?;
+    // Only an exclusion Setup added itself, and only while Setup still has administrator rights.
+    if let Some(excluded) = crate::defender::flagged_folder() {
+        match crate::defender::remove(&excluded) {
+            Ok(()) => clock.step("defender exclusion removed"),
+            Err(err) => clock.step(&format!("defender exclusion not removed ({err})")),
+        }
+    }
     tool("sc.exe", &["stop", SERVICE]);
     std::thread::sleep(std::time::Duration::from_secs(2));
     tool("taskkill.exe", &["/F", "/IM", MAIN]);
@@ -448,6 +547,7 @@ pub fn uninstall(uninstaller: &Path, payload: &Payload) -> Result<(), String> {
     if std::fs::remove_dir(&folder).is_err() {
         delete_at_restart(&folder);
     }
+    clock.done();
     Ok(())
 }
 
