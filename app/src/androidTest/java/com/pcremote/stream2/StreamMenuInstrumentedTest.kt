@@ -130,7 +130,7 @@ class StreamMenuInstrumentedTest {
             mouseClick(button)
             waitUntil {find("Disconnect")!=null}
             Thread.sleep(400)
-            val labels=listOf("Keyboard","Trackpad","Picture in picture","Resolution","Switch display","Share clipboard","Stream stats","Audio","More keys","Help","Disconnect")
+            val labels=listOf("Keyboard","Trackpad","Picture in picture","Resolution","Switch display","Share clipboard","Stats for nerds","Audio","More keys","Help","Disconnect")
             val rects=labels.map {find(it) ?: error("missing row $it")}
             for(i in 1 until rects.size)assertTrue("${labels[i]} below ${labels[i-1]}",rects[i].top>=rects[i-1].bottom)
             for(i in rects.indices)assertEquals("row ${labels[i]} is 34dp",34f*density,rects[i].height().toFloat(),1.5f)

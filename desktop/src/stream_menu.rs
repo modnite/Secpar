@@ -32,7 +32,7 @@ pub(crate) const RESIZE_NOTICE_HIDE:std::time::Duration=std::time::Duration::fro
 pub(crate) const STRIP_HEIGHT:f32=28.;
 pub(crate) const FOOTER_LEFT:f32=9.;
 pub(crate) const AUDIO_OFF:&str="Host audio is off in settings";
-const WAITING:&str="Waiting for stream stats";
+const WAITING:&str="Waiting for stats";
 
 /// Which part of the resize notice window an age falls in: hidden before 2.5 s, shown until 8.5 s, then cleared.
 pub(crate) fn resize_notice_state(age:std::time::Duration)->(bool,bool) {
@@ -47,6 +47,12 @@ pub(crate) fn strip_text(size:[usize;2],fps:u32,status:&str,stats:Option<(Option
     parts.push(format!("{received:.1} received fps"));
     if let Some(decoder)=decoder {parts.push(decoder.to_string());}
     parts.join("   ·   ")
+}
+
+/// Packet loss both ways, from tenths of a percent. Hosts before 4.3.2 don't count the way up.
+pub(crate) fn loss_text((down,up):(u16,Option<u16>))->String {
+    let pct=|p:u16|format!("{:.1}%",p as f32/10.);
+    match up {Some(up)=>format!("Loss {} down, {} up",pct(down),pct(up)),None=>format!("Loss {} down",pct(down))}
 }
 
 /// The bar's short numbers, as in the mock: "1080p60 · 38 Mb/s · Direct". The full strip text is its tooltip.
@@ -158,6 +164,7 @@ impl App {
                 format!("{:.0} decoded · {:.0} drawn fps   ·   {d}", self.frame_rates.3, self.frame_rates.4)
             });
             let full=strip_text(self.dimensions,self.stream_fps,&self.status,self.stream_stats,decoder.as_deref());
+            let full=match self.stream_loss {Some(l) if self.stream_stats.is_some()=>format!("{full}   ·   {}",loss_text(l)),_=>full};
             let ping=self.rtt_history.iter().rev().flatten().next().copied().filter(|_|waiting.is_none());
             let muted=crate::audio::MUTED.load(std::sync::atomic::Ordering::Relaxed);
             let mic_offered=self.host_caps.iter().any(|c|c=="mic");
@@ -286,7 +293,7 @@ impl App {
                                 }
                                 // Files: a panel over the right of the stream, on this computer. Mint while open.
                                 if files_offered && glyph(ui,Icon::Folder,if self.files_panel_open {"Close Files"} else {"Files on this computer"},true,self.files_panel_open).0 {files_click=true;}
-                                // Colour, Send logs, Stream details and the special keys: one More menu.
+                                // Colour, Send logs, Stats for nerds and the special keys: one More menu.
                                 let (more,rect)=glyph(ui,Icon::More,"More",true,matches!(open_page,Some(3|8)));
                                 if more {picked=Some(8);}
                                 if matches!(open_page,Some(3|8)) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
@@ -560,7 +567,7 @@ impl App {
                             if row(ui,Icon::Video,"Choose the camera","",true,false,false).clicked(){self.menu_page=6;}
                         }
                         if row(ui,Icon::Palette,"Full colour (4:4:4)","",false,self.client.full_colour,false).clicked(){chosen=Some(More::Colour);self.stream_menu_open=false;}
-                        if row(ui,Icon::Stats,"Stream details","",true,false,false).clicked(){self.menu_page=3;}
+                        if row(ui,Icon::Stats,"Stats for nerds","",true,false,false).clicked(){self.menu_page=3;}
                         ui.add_enabled_ui(!sending,|ui|{
                             if row(ui,Icon::FileUp,if sending {"Sending logs…"} else {"Send logs"},"",false,false,false).clicked(){chosen=Some(More::Logs);self.stream_menu_open=false;}
                         });
@@ -611,7 +618,7 @@ impl App {
                         });
                         if let Some(id)=selected {self.display=id.clone();self.send(Command::Display(id));self.stream_menu_open=false;}
                     } else {
-                        // Stream details: the full numbers, then the audio, as the old Stream stats page.
+                        // Stats for nerds: the full numbers, then the audio.
                         design::scroll(ui, egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-110.).max(80.)),|ui|{
                             let details=self.audio.as_ref().map(|a|a.details());
                             egui::Frame::new().inner_margin(egui::Margin{left:FOOTER_LEFT as i8,right:FOOTER_LEFT as i8,top:4,bottom:4}).show(ui,|ui|{
@@ -669,7 +676,12 @@ mod tests {
     }
     #[test]
     fn strip_waits_for_first_sample() {
-        assert_eq!(strip_text([1280,720],60,"Connected",None,None),"Waiting for stream stats");
+        assert_eq!(strip_text([1280,720],60,"Connected",None,None),"Waiting for stats");
+    }
+    #[test]
+    fn loss_reads_both_ways() {
+        assert_eq!(loss_text((4,Some(0))),"Loss 0.4% down, 0.0% up");
+        assert_eq!(loss_text((125,None)),"Loss 12.5% down");
     }
     #[test]
     fn strip_joins_parts() {

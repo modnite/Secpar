@@ -311,6 +311,11 @@ fn parse_report(p: &[u8]) -> Option<(u16, u16, u16, u16)> {
     (p.len() >= 16).then(|| (u16::from_be_bytes([p[4], p[5]]), u16::from_be_bytes([p[10], p[11]]), u16::from_be_bytes([p[12], p[13]]), u16::from_be_bytes([p[14], p[15]])))
 }
 
+/// How long the bitrate must have room before full colour comes back after its `drops`-th loss.
+fn colour_back_after(drops: u32) -> Duration {
+    Duration::from_secs(60u64 << drops.saturating_sub(1).min(3))
+}
+
 fn probe(echo: u64) -> [u8; 16] {
     let mut p = [0u8; 16];
     p[..8].copy_from_slice(&now_us().to_be_bytes());
@@ -329,6 +334,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
     let (mut input_pkts, mut input_log) = (0u64, Instant::now());
     let (mut resent, mut resent_log) = (0u64, Instant::now());
     let mut buf = [0u8; 2048];
+    let mut up = secpar_stream::uplink::Counter::default();
     loop {
         let punching = sh.punching();
         if sh.stopped() || (last_rx.elapsed() >= timeout && !punching && !sh.link.searching()) {
@@ -359,6 +365,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
             crate::log::line(&format!("turn: phone {from} reached us through the relay"));
         }
         last_rx = Instant::now();
+        up.on_packet(h.seq, h.flags & secpar_stream::header::PATH_TEST != 0);
         match h.typ {
             Type::Probe if p.len() >= 16 && h.flags & secpar_stream::header::PATH_TEST != 0 => {
                 // A client timing another path: answer there, the stream stays put.
@@ -376,7 +383,10 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 if first {
                     sh.idr.store(true, Ordering::Relaxed);
                 }
-                sh.send(hdr(Type::Probe, 0), &probe(u64::from_be_bytes(p[..8].try_into().unwrap())));
+                // The answer carries what reached us, for the client's loss on the way up.
+                let mut answer = probe(u64::from_be_bytes(p[..8].try_into().unwrap())).to_vec();
+                answer.extend(up.tail());
+                sh.send(hdr(Type::Probe, 0), &answer);
             }
             Type::Input => {
                 let evs = dedup.take(&p);
@@ -650,6 +660,8 @@ impl Video {
         // full colour off, and since when the bitrate has had room for it again.
         let mut thin_since: Option<Instant> = None;
         let (mut thin_off, mut wide_since) = (false, None::<Instant>);
+        // How often a thin link has taken full colour away; each time it waits longer to come back.
+        let mut colour_drops = 0u32;
         let mut interval = stream_interval(self.fps, self.cap.refresh_rate());
         let mut budget = Budget::new(interval);
         let mut work_budget = budget.current;
@@ -846,17 +858,20 @@ impl Video {
                     self.packed = false;
                     self.colour_off = Some("bitrate");
                     (thin_off, thin_since, wide_since) = (true, None, None);
+                    colour_drops += 1;
                     reopen = true;
                 }
             } else if thin_off {
                 // A dip (a Wi-Fi hiccup) shouldn't cost full colour for the rest of the stream: once
-                // the bitrate has 10% to spare for 20 s, and every viewer still asks for it, it comes back.
+                // the bitrate has 10% to spare, and every viewer still asks for it, it comes back. Each
+                // switch restarts the encoder with a key frame, so a link that keeps dipping (weak Wi-Fi)
+                // waits 60 s the first time, then 2, 4 and at most 8 minutes.
                 let size = notch_size(self.base.0, self.base.1, notch);
                 let room = thinnest as u64 * 100 >= secpar_host_core::bitrate::full_colour_kbps(size, self.fps) as u64 * 110;
                 let wanted = lanes.iter().all(|l| l.members.iter().all(|m| m.p.chroma444));
                 if !room || !wanted || !can_pack(size) {
                     wide_since = None;
-                } else if wide_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(20) {
+                } else if wide_since.get_or_insert_with(Instant::now).elapsed() >= colour_back_after(colour_drops) {
                     crate::log::line(&format!("stream: {} kbps has room for full colour again; switching back", thinnest));
                     self.packed = true;
                     self.colour_off = None;

@@ -6,6 +6,7 @@ pub mod frame;
 pub mod header;
 pub mod nack;
 pub mod timing;
+pub mod uplink;
 
 pub use crypt::{Crypt, Dir};
 pub use header::{Header, Type};

@@ -521,6 +521,10 @@ impl Receiver {
         let (h, p) = self.crypt.open(Dir::HostToPhone, packet)?;
         self.replay.accept(h.seq).then_some((h, p))
     }
+    /// The number the next sealed packet carries.
+    pub fn next_seq(&self) -> u32 {
+        self.next
+    }
     pub fn seal(&mut self, typ: Type, plain: &[u8]) -> Option<Vec<u8>> {
         self.seal_flags(typ, 0, plain)
     }

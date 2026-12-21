@@ -29,7 +29,9 @@ interface Transport {
 data class AudioPacket(val id: Int, val captureUs: Long, val opus: ByteArray)
 data class Cursor(val x: Int, val y: Int, val visible: Boolean)
 data class Stats(val rttMs: Int = 0, val lossPct: Float = 0f, val kbps: Int = 0, val fps: Int = 0, val dropped: Int = 0, val jitterMs: Int = 0, val decodeMs: Int = 0,
-    val invalidPackets: Int = 0, val processPeakMs: Int = 0, val packetBacklog: Int = 0, val socketDrops: Int = 0, val audioMissing: Int = 0, val audioReordered: Int = 0)
+    val invalidPackets: Int = 0, val processPeakMs: Int = 0, val packetBacklog: Int = 0, val socketDrops: Int = 0, val audioMissing: Int = 0, val audioReordered: Int = 0,
+    /** Loss host to here over the last stats sample, and here to host (-1 from hosts before 4.3.2). */
+    val downLossPct: Float = 0f, val upLossPct: Float = -1f)
 
 interface ReceiverListener {
     fun onFrame(f: Frame)
@@ -82,6 +84,9 @@ class Receiver(
     private var periodStartSeq = -1
     private var periodReceived = 0
     private var lossPermille = 0
+    private var statExpected = 0L
+    private var statMissing = 0L
+    private val upLoss = UpLoss()
     private var lastFrameId = 0
     private var jitterUs = 0.0
     private var prevArrival = 0L
@@ -206,6 +211,7 @@ class Receiver(
                 val b = ByteBuffer.wrap(plain)
                 peerT = b.getLong(0)
                 val echo = b.getLong(8)
+                upLoss.onAnswer(plain)
                 if (echo != 0L && nowUs - echo in 0..10_000_000) {
                     rttUs = nowUs - echo
                     paths.current((rttUs / 1000).toInt())
@@ -238,7 +244,7 @@ class Receiver(
         if (pathTest && nowUs - pathTestAtUs >= 1_000_000 && nowUs - switchedAtUs >= 10_000_000 && transport.otherPathReady()) {
             pathTestAtUs = nowUs
             val body = ByteBuffer.allocate(16).putLong(nowUs).putLong(peerT).array()
-            synchronized(sendLock) { transport.sendOther(crypt.seal(Crypt.PHONE_TO_HOST, Header(Prs.PROBE, flags = Prs.PATH_TEST, seq = seq++), body)) }
+            synchronized(sendLock) { upLoss.sentTest(seq); transport.sendOther(crypt.seal(Crypt.PHONE_TO_HOST, Header(Prs.PROBE, flags = Prs.PATH_TEST, seq = seq++), body)) }
             if (paths.otherFaster()) {
                 transport.switchPath()
                 switchedAtUs = nowUs
@@ -258,7 +264,9 @@ class Receiver(
             val secs = (nowUs - lastStatsUs) / 1e6
             _stats.value = Stats((rttUs / 1000).toInt(), lossPermille / 10f, (statBytes * 8 / 1000 / secs).toInt(),
                 (statFrames / secs).toInt(), assembler.dropped, (jitterUs / 1000).toInt(), decodeMs,
-                invalidPackets, (processPeakUs / 1000).toInt(), transport.backlog(), transport.droppedPackets(), audioMissing = audioMissing, audioReordered = audioReordered)
+                invalidPackets, (processPeakUs / 1000).toInt(), transport.backlog(), transport.droppedPackets(), audioMissing = audioMissing, audioReordered = audioReordered,
+                downLossPct = if (statExpected > 0) (statMissing * 1000 / statExpected).coerceAtMost(1000) / 10f else 0f, upLossPct = upLoss.pct())
+            statExpected = 0; statMissing = 0
             listener.onStats(_stats.value)
             processPeakUs = 0
             lastStatsUs = nowUs; statFrames = 0; statBytes = 0
@@ -269,6 +277,7 @@ class Receiver(
         var expected = 0
         if (maxSeq >= 0) {
             expected = maxSeq - periodStartSeq
+            if (expected > 0) { statExpected += expected; statMissing += (expected - periodReceived).coerceAtLeast(0) }
             lossPermille = if (expected <= 0) 0 else ((expected - periodReceived).coerceAtLeast(0) * 1000L / expected).toInt().coerceAtMost(1000)
             periodStartSeq = maxSeq; periodReceived = 0
         }

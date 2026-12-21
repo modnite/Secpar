@@ -11,7 +11,7 @@ class StreamMenuModelTest {
     @Test fun `main page order with every optional row`() {
         assertEquals(
             listOf("Mute audio", "Keyboard", "Trackpad", "Picture in picture", "Resolution", "Switch display",
-                "Stream stats", "Disconnect"),
+                "Stats for nerds", "Disconnect"),
             StreamMenuModel.mainRows(canPip = true, displayCount = 2).map { it.label })
     }
 
@@ -39,7 +39,7 @@ class StreamMenuModelTest {
     @Test fun `back row title is the label of the row that opened the page`() {
         assertEquals("Switch display", StreamMenuModel.backTitle(MenuPage.DISPLAYS))
         assertEquals("Resolution", StreamMenuModel.backTitle(MenuPage.RESOLUTION))
-        assertEquals("Stream stats", StreamMenuModel.backTitle(MenuPage.STATS))
+        assertEquals("Stats for nerds", StreamMenuModel.backTitle(MenuPage.STATS))
     }
 
     @Test fun `back goes up one level and a pick returns to the main page`() {
@@ -54,7 +54,7 @@ class StreamMenuModelTest {
     }
 
     @Test fun `strip waits for stats and the notice wins`() {
-        assertEquals("Waiting for stream stats", StreamMenuModel.stripText(false, RESIZE_UNSUPPORTED, ""))
+        assertEquals("Waiting for stats", StreamMenuModel.stripText(false, RESIZE_UNSUPPORTED, ""))
         assertEquals("1280 × 720", StreamMenuModel.stripText(false, RESIZE_UNSUPPORTED, "1280 × 720"))
         assertEquals(RESIZE_UNSUPPORTED, StreamMenuModel.stripText(true, RESIZE_UNSUPPORTED, "1280 × 720"))
     }

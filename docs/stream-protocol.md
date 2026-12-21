@@ -74,7 +74,7 @@ All integers are big-endian.
 | 5 | REPORT | phone→host | 16 bytes, see below |
 | 6 | IDR | phone→host | empty: "send a keyframe" |
 | 7 | CURSOR | host→phone | `x` i16 ‖ `y` i16 (stream pixel coordinates) ‖ `visible` u8 |
-| 8 | PROBE | both | `t` u64 (sender's monotonic µs) ‖ `echo` u64 (last `t` received from the peer, or 0) |
+| 8 | PROBE | both | `t` u64 (sender's monotonic µs) ‖ `echo` u64 (last `t` received from the peer, or 0); host answers from 4.3.2 add `received` u32 ‖ `high` u32: client packets that reached the host (path tests left out) and the highest packet number among them, for the client's loss on the way up |
 | 9 | BYE | both | empty |
 | 10 | NACK | phone→host | lost video packets to send again (`secpar-stream/src/nack.rs`) |
 | 11 | MIC | phone→host | `captureUs` u64 ‖ one Opus packet (48 kHz mono, 20 ms); `frameId` = the client's mic packet number. Only after `dev.ready` for `mic`, see Microphone below |

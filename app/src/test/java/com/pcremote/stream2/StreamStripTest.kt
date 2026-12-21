@@ -77,3 +77,11 @@ class StreamStripTest {
         assertEquals(StreamChord.TOGGLE_BUTTON, StreamChords.match(KeyEvent.KEYCODE_S, ctrl = true, alt = true, shift = true, keys = EscapeKeys.CTRL_ALT_SHIFT))
     }
 }
+
+class LossTextTest {
+    @org.junit.Test fun readsBothWays() {
+        org.junit.Assert.assertEquals("Loss 0.4% down, 0.0% up", lossText(0.4f, 0f))
+        org.junit.Assert.assertEquals("Loss 12.5% down", lossText(12.5f, -1f))
+        org.junit.Assert.assertNull(lossText(-1f, -1f))
+    }
+}

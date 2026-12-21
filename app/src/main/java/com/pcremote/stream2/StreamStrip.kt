@@ -23,6 +23,8 @@ data class StripStats(
     val w: Int, val h: Int, val fps: Int, val status: String,
     val rttMs: Int, val kbps: Int, val receivedFps: Int, val decoder: String,
     val decodedFps: Float = -1f, val drawnFps: Float = -1f, val fullColour: Boolean = false,
+    /** Packet loss in percent, host to here and here to host; negative when not known. */
+    val downLossPct: Float = -1f, val upLossPct: Float = -1f,
 )
 
 fun stripText(s: StripStats): String {
@@ -34,7 +36,15 @@ fun stripText(s: StripStats): String {
         val decoder = if (s.fullColour) "${s.decoder} · 4:4:4" else s.decoder
         parts += if (s.decodedFps >= 0) String.format(Locale.ROOT, "%.0f decoded · %.0f drawn fps · %s", s.decodedFps, s.drawnFps, decoder) else decoder
     }
+    lossText(s.downLossPct, s.upLossPct)?.let { parts += it }
     return parts.joinToString("   ·   ")
+}
+
+/** As the desktop: "Loss 0.4% down, 0.0% up"; hosts before 4.3.2 don't count the way up. */
+fun lossText(down: Float, up: Float): String? = when {
+    down < 0 -> null
+    up < 0 -> String.format(Locale.ROOT, "Loss %.1f%% down", down)
+    else -> String.format(Locale.ROOT, "Loss %.1f%% down, %.1f%% up", down, up)
 }
 
 /**

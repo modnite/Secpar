@@ -617,3 +617,9 @@ fn the_send_slot_follows_the_encoder_but_stays_between_5_and_10_ms() {
     let fast = Budget::new(stream_interval(240, None));
     assert!(fast.current < ms(5));
 }
+
+#[test]
+fn full_colour_waits_longer_after_each_drop() {
+    let secs: Vec<u64> = (1..=6).map(|d| colour_back_after(d).as_secs()).collect();
+    assert_eq!(secs, [60, 120, 240, 480, 480, 480]);
+}

@@ -241,12 +241,13 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     // Each stats sample adds its round trip to the ping bars; the strip shows the ping there, not in its text.
     LaunchedEffect(stats) { if (stats.rttMs > 0) toolbar.rttHistory = (toolbar.rttHistory + stats.rttMs).takeLast(PING_HISTORY) }
     LaunchedEffect(pipe) { toolbar.rttHistory = emptyList() }
-    // The bar shows the short form, as the desktop does; the full line is on the Stream stats page
+    // The bar shows the short form, as the desktop does; the full line is on the Stats for nerds page
     // (the desktop's tooltip on the same numbers).
     val strip = streaming?.let {
         val (decoded, drawn) = pipe?.frameRates() ?: (-1f to -1f)
         StripStats(it.w, it.h, it.fps, route, 0, stats.kbps, stats.fps, pipe?.decoderName.orEmpty(),
-            decoded, drawn, pipe?.fullColour == true)
+            decoded, drawn, pipe?.fullColour == true,
+            if (stats.kbps > 0 || stats.fps > 0) stats.downLossPct else -1f, stats.upLossPct)
     }
     // Until the first stats sample the bar says it is waiting, as the desktop does.
     toolbar.perfText = strip?.takeIf { stats.kbps > 0 || stats.fps > 0 }?.let(::compactText).orEmpty()
