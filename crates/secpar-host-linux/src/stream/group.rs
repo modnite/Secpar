@@ -198,6 +198,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
         let mut lanes = vec![Lane { id: 0, viewers: vec![first], kbps: 0, key: true, frame: 0 }];
         // A panic in here must end these streams and say why. It would otherwise end only this
         // thread and leave the sessions open with a picture that never moves.
+        let mut stats = Stats::default();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
                 let joined = std::mem::take(&mut *group.joining.lock().unwrap());
@@ -319,6 +320,10 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                         }
                         l.frame = l.frame.wrapping_add(1);
                         if i == 0 {
+                            stats.add(&frame.data, frame.key, frame.capture_us, fec);
+                            if let Some(line) = stats.line() {
+                                eprintln!("secpar: video {line}");
+                            }
                             break;
                         }
                         wait = Duration::ZERO; // then whatever else is ready
@@ -349,4 +354,46 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
             }
         }
     });
+}
+
+/// Every 10 s, what the first encoder sent: frames, rate, time from capture to sending, key
+/// frames and parity, so Send logs show whether a low frame rate comes from this PC.
+#[derive(Default)]
+struct Stats {
+    since: Option<std::time::Instant>,
+    frames: u32,
+    keys: u32,
+    bytes: u64,
+    delay_us: u64,
+    delay_max_us: u64,
+    fec: u8,
+}
+impl Stats {
+    fn add(&mut self, data: &[u8], key: bool, capture_us: u64, fec: u8) {
+        self.since.get_or_insert_with(std::time::Instant::now);
+        let delay = crate::now_us().saturating_sub(capture_us);
+        self.frames += 1;
+        self.keys += u32::from(key);
+        self.bytes += data.len() as u64;
+        self.delay_us += delay;
+        self.delay_max_us = self.delay_max_us.max(delay);
+        self.fec = self.fec.max(fec);
+    }
+    fn line(&mut self) -> Option<String> {
+        let secs = self.since?.elapsed().as_secs_f64();
+        if secs < 10.0 {
+            return None;
+        }
+        let line = format!(
+            "{:.0} fps {:.1} Mbps, capture to send {:.1} ms avg {:.1} max, {} key frames, fec up to {}%",
+            self.frames as f64 / secs,
+            self.bytes as f64 * 8.0 / secs / 1e6,
+            self.delay_us as f64 / self.frames.max(1) as f64 / 1000.0,
+            self.delay_max_us as f64 / 1000.0,
+            self.keys,
+            self.fec
+        );
+        *self = Self::default();
+        Some(line)
+    }
 }
