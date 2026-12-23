@@ -140,7 +140,7 @@ async fn paused_ui(direct:bool) {
         let video_sink:Option<Arc<dyn Fn(crate::receiver::VideoFrame)+Send+Sync>>=direct.then(||Arc::new(move|frame:crate::receiver::VideoFrame| {
             assert_eq!(frame.data,vec![93;128]);decoded.fetch_add(1,Ordering::Relaxed);
         }) as Arc<dyn Fn(crate::receiver::VideoFrame)+Send+Sync>);
-        let client=tokio::spawn(session::run(connection,Options{discover_public:false,clipboard:false,audio:true,audio_sink:Some(Arc::new(move|packet|{
+        let client=tokio::spawn(session::run(connection,Options{discover_public:false,clipboard:false,audio:true,audio_sink:Some(Arc::new(move|packet,_|{
             assert_eq!(packet,vec![1,2,3]);heard.fetch_add(1,Ordering::Relaxed);
         })),video_sink,..Default::default()},rx,events));
         if direct {while video_packets.load(Ordering::Relaxed)==0 {tokio::task::yield_now().await;}}

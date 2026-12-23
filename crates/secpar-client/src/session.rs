@@ -60,7 +60,8 @@ pub enum Event {
     NearbyDone(String),
     Status(String),
     Video(VideoFrame),
-    Audio {packet:Vec<u8>,received_at:Instant},
+    /// `after_pause`: the first packet after the host was silent ([`SoundPause`]).
+    Audio {packet:Vec<u8>,after_pause:bool,received_at:Instant},
     /// `name`: the standard cursor it is, by CSS name (`text`, `pointer`…), when the host knows.
     CursorShape { png: Vec<u8>, hotspot: [i32; 2], name: Option<String> },
     Displays(Value),
@@ -114,6 +115,16 @@ pub fn soft_error(v:&Value)->Option<&'static str> {
         _=>None,
     }
 }
+/// Tells a silent host from lost packets: packet numbers go on by one while the capture time jumps.
+#[derive(Default)]
+pub struct SoundPause(Option<(u32,u64)>);
+impl SoundPause {
+    /// Whether the host was silent before this packet.
+    pub fn packet(&mut self,number:u32,capture_us:u64)->bool {
+        let last=self.0.replace((number,capture_us));
+        last.is_some_and(|(n,t)|number==n.wrapping_add(1) && capture_us>=t.saturating_add(20_000))
+    }
+}
 #[derive(Clone)]
 pub struct Options {
     pub width: u32,
@@ -123,7 +134,10 @@ pub struct Options {
     pub discover_public: bool,
     pub audio: bool,
     /// Optional nonblocking audio delivery independent of UI event consumption.
-    pub audio_sink: Option<Arc<dyn Fn(Vec<u8>)+Send+Sync>>,
+    /// The flag marks the first packet after the host was silent ([`SoundPause`]).
+    pub audio_sink: Option<Arc<dyn Fn(Vec<u8>,bool)+Send+Sync>>,
+    /// Whether the sound is played right now. A host sends none while it isn't.
+    pub sound_on: Option<fn()->bool>,
     /// Optional nonblocking decoder delivery independent of UI event consumption.
     pub video_sink: Option<Arc<dyn Fn(VideoFrame)+Send+Sync>>,
     pub clipboard: bool,
@@ -158,6 +172,7 @@ impl Default for Options {
             discover_public: true,
             audio: true,
             audio_sink: None,
+            sound_on: None,
             video_sink: None,
             clipboard: true,
             display: String::new(),
@@ -582,6 +597,7 @@ pub async fn run_with(
         (None::<u32>, 0u32, 0u32, 0u32, 0u16);
     // Packets expected and missing since the last stats sample, and the host's counts of ours.
     let (mut stats_expected, mut stats_missing) = (0u32, 0u32);
+    let mut sound_pause = SoundPause::default();
     let mut up_loss = secpar_stream::uplink::Loss::default();
     let mut last_packet = Instant::now();
     let mut received_authenticated=false;
@@ -804,9 +820,10 @@ pub async fn run_with(
                         for (id,frags) in r.assembler.nacks(now){log_resends+=1;emit(r,&peer,Type::Nack,&secpar_stream::nack::encode(id,&frags))?;}
                     },
                     Type::Audio if plain.len()>8 => {
+                        let after_pause=sound_pause.packet(h.frame_id,u64::from_be_bytes(plain[..8].try_into().unwrap()));
                         let packet=plain[8..].to_vec();
-                        if let Some(sink)=&options.audio_sink{sink(packet);}
-                        else{events.emit(Event::Audio{packet,received_at:Instant::now()})?;}
+                        if let Some(sink)=&options.audio_sink{sink(packet,after_pause);}
+                        else{events.emit(Event::Audio{packet,after_pause,received_at:Instant::now()})?;}
                     },
                     Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{let ms=((now-echo)/1000).min(u16::MAX as u64) as u16;if !packet.relayed && peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)){if !host_relays.contains(&packet.from){direct_paths.answer(packet.from,ms);}}else{paths.other(ms);}}},
                     Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());up_loss.on_answer(&plain[16..]);if let Some(again)=inputs.on_answer(&plain[16..],Instant::now()){emit(r,&peer,Type::Input,again)?;}let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_window.add(now-echo);r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
@@ -866,7 +883,7 @@ pub async fn run_with(
                     if queue_route!=peer.confirmed {queue_route=peer.confirmed;queue.reset(Instant::now());}
                     for (capture_us,arrived) in r.assembler.arrivals.drain(..){queue.add(capture_us,arrived);}
                     if probe_at.elapsed()>Duration::from_millis(if peer.confirmed.is_some(){500}else{200}){probe_at=Instant::now();let mut body=(start.elapsed().as_micros() as u64).to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());emit(r,&peer,Type::Probe,&body)?;}
-                    if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};stats_expected=stats_expected.saturating_add(expected);stats_missing=stats_missing.saturating_add(expected.saturating_sub(received));let mut body=[0;16];body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());body[12..14].copy_from_slice(&queue.take_ms().to_be_bytes());body[14..16].copy_from_slice(&(expected.min(u16::MAX as u32) as u16).to_be_bytes());emit(r,&peer,Type::Report,&body)?;report_base=high_seq.unwrap_or(0);received=0;}
+                    if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};stats_expected=stats_expected.saturating_add(expected);stats_missing=stats_missing.saturating_add(expected.saturating_sub(received));let mut body=[0;17];body[16]=options.sound_on.is_some_and(|on|!on()) as u8;body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());body[12..14].copy_from_slice(&queue.take_ms().to_be_bytes());body[14..16].copy_from_slice(&(expected.min(u16::MAX as u32) as u16).to_be_bytes());emit(r,&peer,Type::Report,&body)?;report_base=high_seq.unwrap_or(0);received=0;}
                     if (r.assembler.needs_keyframe() || r.assembler.recover || events.needs_keyframe()) && idr_at.elapsed()>Duration::from_millis(250){idr_at=Instant::now();log_keys+=1;
                         // Only a lost frame on a refreshing stream: [1], a refresh sweep heals it. Anything else needs a key frame.
                         let sweep=!(r.assembler.needs_keyframe()||events.needs_keyframe());
@@ -998,5 +1015,18 @@ mod colour_notice_tests {
         assert_eq!(colour_notice(Some(true),false,Some("encoder")).as_deref(),Some("Full colour off · host encoder too slow"));
         assert_eq!(colour_notice(Some(true),false,None).as_deref(),Some("Full colour off"));
         assert_eq!(colour_notice(Some(false),true,None).as_deref(),Some("Full colour on"));
+    }
+}
+#[cfg(test)]
+mod sound_pause_tests {
+    use super::SoundPause;
+    #[test]
+    fn a_silent_host_is_told_from_lost_packets() {
+        let mut p=SoundPause::default();
+        assert!(!p.packet(0,1_000_000),"first packet");
+        assert!(!p.packet(1,1_010_000));
+        assert!(p.packet(2,5_000_000),"silent for four seconds");
+        assert!(!p.packet(6,5_040_000),"three packets lost");
+        assert!(!p.packet(5,5_030_000),"late packet");
     }
 }

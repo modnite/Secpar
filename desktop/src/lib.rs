@@ -875,6 +875,7 @@ impl App {
             chroma444: self.client.full_colour,
             turn: guest.as_ref().and_then(|g| g.turn.clone()),
             audio_sink:Some(self.audio_route.sink()),
+            sound_on:Some(audio::audible),
             video_sink:Some(self.video_route.sink()),
             clipboard,
             ..self.options.clone()
@@ -1375,11 +1376,11 @@ impl App {
                 },
                 Event::Managed(on) => { self.managed_stream=on; }
                 Event::Notice(text) => self.notice=Some(text),
-                Event::Audio{packet,received_at} => {
+                Event::Audio{packet,after_pause,received_at} => {
                     // A covered window may resume with a few old events queued.
                     // Skip stale compressed audio instead of replaying it late.
                     if received_at.elapsed()<=Duration::from_millis(200) {
-                        if let Some(audio)=self.audio.as_mut(){audio.packet(&packet);}
+                        if let Some(audio)=self.audio.as_mut(){audio.packet(&packet,after_pause);}
                     }
                 }
                 Event::AudioUnavailable(error)=>self.notice=Some(format!("Host audio: {error}")),

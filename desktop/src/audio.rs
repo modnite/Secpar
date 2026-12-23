@@ -20,6 +20,8 @@ struct Buffer {
     refilling: bool,
     playing: bool,
     last_dry: Option<u64>,
+    /// `reserve_ms` and `last_dry` before the last run-dry; see [`Buffer::after_pause`].
+    before_dry: Option<(u32, Option<u64>)>,
     calm_from: u64,
 }
 /// A jittery path ran the queue dry again and again, and each late burst then played out at once
@@ -31,6 +33,7 @@ const RESERVE_MAX_MS: u32 = 60;
 impl Buffer {
     fn ran_dry(&mut self, rate: u32) {
         let now = self.rendered_frames;
+        self.before_dry = Some((self.reserve_ms, self.last_dry));
         if self.last_dry.is_some_and(|t| now - t < rate as u64 * 10) {
             self.reserve_ms = (self.reserve_ms + RESERVE_STEP_MS).min(RESERVE_MAX_MS);
         }
@@ -38,6 +41,15 @@ impl Buffer {
         self.calm_from = now;
         self.playing = false;
         self.refilling = self.reserve_ms > 0;
+    }
+    /// The host had been silent: the queue ran dry for lack of sound, not on a jittery path, so
+    /// that run-dry doesn't count.
+    fn after_pause(&mut self) {
+        if self.playing { return; }
+        if let Some((reserve, last)) = self.before_dry.take() {
+            (self.reserve_ms, self.last_dry) = (reserve, last);
+            self.refilling = reserve > 0;
+        }
     }
     fn calm(&mut self, rate: u32) {
         if self.reserve_ms > 0 && self.rendered_frames - self.calm_from >= rate as u64 * 30 {
@@ -80,10 +92,13 @@ impl Buffer {
         out
     }
 }
-/// Stream audio muted on this computer only. Silence still plays, so unmuting is instant and in sync.
+/// Stream audio muted on this computer only. What still arrives plays as silence; hosts stop
+/// sending it ([`audible`]).
 pub static MUTED: AtomicBool = AtomicBool::new(false);
 /// Stream volume on this computer, 0 to 100. Applied to the decoded sound before it plays.
 pub static VOLUME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+/// Whether the stream's sound is heard here. The host is told, and sends none while it isn't.
+pub fn audible() -> bool { !MUTED.load(Ordering::Relaxed) && VOLUME.load(Ordering::Relaxed) > 0 }
 pub struct Audio {
     decoder: opus::Decoder,
     buffer: Arc<Mutex<Buffer>>,
@@ -194,7 +209,8 @@ impl Audio {
     }
     /// The output device line, for the log when the output opens.
     pub fn output_name(&self) -> &str { if self.output.is_empty() { "desktop sound service" } else { &self.output } }
-    pub fn packet(&mut self, packet: &[u8]) {
+    /// `after_pause`: the host was silent before this packet.
+    pub fn packet(&mut self, packet: &[u8], after_pause: bool) {
         self.received_packets += 1;
         let mut pcm = [0f32; 5760 * 2];
         if let Ok(n) = self.decoder.decode_float(packet, &mut pcm, false) {
@@ -205,7 +221,9 @@ impl Audio {
             }
             #[cfg(target_os = "linux")]
             if let Some(pulse) = self.pulse.as_mut() { pulse.packet(&pcm[..n*2]); return; }
-            self.buffer.lock().unwrap().push(&pcm[..n * 2]);
+            let mut buffer = self.buffer.lock().unwrap();
+            if after_pause { buffer.after_pause(); }
+            buffer.push(&pcm[..n * 2]);
         } else {
             self.decode_errors += 1;
         }
@@ -272,6 +290,23 @@ mod tests {
         assert!(b.reserve_ms < 20);
     }
     #[test]
+    fn a_silent_host_does_not_grow_the_reserve() {
+        let mut b = Buffer::default();
+        for _ in 0..20 {
+            b.after_pause();
+            b.push(&[0.5; 2880]); // 20 ms lead-in and the first sound
+            assert_eq!(b.frame(48000), [0.5, 0.5], "plays at once");
+            for _ in 0..48_000 { b.frame(48000); }
+        }
+        b.after_pause();
+        assert_eq!(b.reserve_ms, 0);
+        // a pause that the queue outlived changes nothing
+        b.push(&[0.5; 960]);
+        b.frame(48000);
+        b.after_pause();
+        assert!(b.playing);
+    }
+    #[test]
     fn resamples_stereo_and_downstream_can_mix_to_mono() {
         let mut b = Buffer::default();
         b.push(&[0., 1., 1., 0., 0., 1., 1., 0.]);
@@ -334,7 +369,7 @@ mod device_tests {
                 [value,value]
             }).collect();
             let n = encoder.encode_float(&pcm, &mut packet).unwrap();
-            player.packet(&packet[..n]);
+            player.packet(&packet[..n],false);
             std::thread::sleep(std::time::Duration::from_millis(10));
             assert!(!player.failed(), "Desktop sound service failed");
         }
@@ -349,7 +384,7 @@ mod device_tests {
     fn renders_opus_through_system_audio_output() {
         assert_eq!(std::env::var("SECPAR_AUDIO_REVIEW").as_deref(),Ok("1"));
         let mut player=Audio::open_cpal().expect("ALSA compatibility output must open");
-        player.packet(&[3]); // Opus code-3 TOC without its required frame-count byte.
+        player.packet(&[3],false); // Opus code-3 TOC without its required frame-count byte.
         assert_eq!(player.decode_errors, 1, "Malformed Opus must be visible in diagnostics");
         let mut encoder=opus::Encoder::new(48000,opus::Channels::Stereo,opus::Application::LowDelay).unwrap();
         let mut packet=[0u8;1100];
@@ -359,7 +394,7 @@ mod device_tests {
                 [value,value]
             }).collect();
             let size=encoder.encode_float(&samples,&mut packet).unwrap();
-            player.packet(&packet[..size]);
+            player.packet(&packet[..size],false);
             std::thread::sleep(std::time::Duration::from_millis(10));
             assert!(!player.failed(),"Audio callback failed");
         }

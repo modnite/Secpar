@@ -298,7 +298,7 @@ class ReceiverTest {
         r.step(100_000)
         val (_, rep) = sentOf(Prs.REPORT).last()
         val b = ByteBuffer.wrap(rep)
-        assertEquals(16, rep.size)
+        assertEquals(17, rep.size)
         assertEquals(7, b.getInt(0))
         assertEquals((3 * 1000) / (pkts.size + 3), b.getShort(4).toInt())
         assertEquals(4, b.getShort(8).toInt())

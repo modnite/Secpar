@@ -75,6 +75,9 @@ class Receiver(
     /** Average decode time, fed by the decoder. */
     @Volatile var decodeMs = 0
 
+    /** Whether the sound is played right now; a host sends none while it isn't. */
+    @Volatile var soundOn = true
+
     // receive-thread state
     private var lastProbeUs = Long.MIN_VALUE / 2
     private var lastVideoUs = Long.MIN_VALUE / 2
@@ -310,7 +313,7 @@ class Receiver(
             lossPermille = if (expected <= 0) 0 else ((expected - periodReceived).coerceAtLeast(0) * 1000L / expected).toInt().coerceAtMost(1000)
             periodStartSeq = maxSeq; periodReceived = 0
         }
-        send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt(), queue.takeMs(), expected))
+        send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt(), queue.takeMs(), expected, !soundOn))
     }
 
     private fun delivered(f: Frame) {
@@ -332,10 +335,11 @@ class Receiver(
 
     companion object {
         /** Bytes 12-13: frame queueing delay, ms ([QueueDelay]); hosts before 4.2.0-r22 ignore it. */
-        /** [packets]: how many packets the report covers, so the host judges loss by packets, not by sparse reports. */
-        fun reportBytes(lastFrame: Int, lossPermille: Int, jitterMs: Int, decodeMs: Int, rttMs: Int, queueMs: Int = 0, packets: Int = 0): ByteArray =
-            ByteBuffer.allocate(16).putInt(lastFrame).putShort(lossPermille.toShort())
+        /** [packets]: how many packets the report covers, so the host judges loss by packets, not by sparse reports.
+         * Byte 16, bit 0 ([muted]): the sound isn't played here, so the host sends none. */
+        fun reportBytes(lastFrame: Int, lossPermille: Int, jitterMs: Int, decodeMs: Int, rttMs: Int, queueMs: Int = 0, packets: Int = 0, muted: Boolean = false): ByteArray =
+            ByteBuffer.allocate(17).putInt(lastFrame).putShort(lossPermille.toShort())
                 .putShort(jitterMs.coerceIn(0, 65535).toShort()).putShort(decodeMs.coerceIn(0, 65535).toShort())
-                .putShort(rttMs.coerceIn(0, 65535).toShort()).putShort(queueMs.coerceIn(0, 65535).toShort()).putShort(packets.coerceIn(0, 65535).toShort()).array()
+                .putShort(rttMs.coerceIn(0, 65535).toShort()).putShort(queueMs.coerceIn(0, 65535).toShort()).putShort(packets.coerceIn(0, 65535).toShort()).put(if (muted) 1 else 0).array()
     }
 }

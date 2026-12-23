@@ -72,7 +72,7 @@ All integers are big-endian.
 | 2 | FEC | host→phone | one parity shard (1152 bytes) |
 | 3 | AUDIO | host→phone | `captureUs` u64 ‖ one Opus packet (48 kHz stereo, 10 ms) |
 | 4 | INPUT | phone→host | UTF-8 JSON array of input events (see below) |
-| 5 | REPORT | phone→host | 16 bytes, see below |
+| 5 | REPORT | phone→host | 17 bytes, see below |
 | 6 | IDR | phone→host | empty: "send a keyframe" |
 | 7 | CURSOR | host→phone | `x` i16 ‖ `y` i16 (stream pixel coordinates) ‖ `visible` u8 |
 | 8 | PROBE | both | `t` u64 (sender's monotonic µs) ‖ `echo` u64 (last `t` received from the peer, or 0); host answers from 4.3.3 add `received` u32 ‖ `high` u32: client packets that reached the host (path tests left out) and the highest packet number among them, for the client's loss on the way up; hosts after 4.3.5 add `input` u64: the newest input event they have seen (0: none) |
@@ -104,6 +104,8 @@ All integers are big-endian.
 
 ### Audio
 - One Opus packet per datagram, with no FEC (Opus packet loss concealment covers gaps).
+- The host captures and encodes its sound once for all viewers. After 2 s of silence it stops encoding and sending; when sound returns it first sends 20 ms of silence, then the sound from its first sample.
+- `frameId` counts only packets sent. A `captureUs` that jumps while `frameId` goes on by one means the host was silent (or the client muted), not that packets were lost, so clients don't count the buffer running dry there as jitter.
 - The phone plays packets as they arrive, with a 20–60 ms adaptive buffer.
 
 ### Microphone (phone→host)
@@ -148,6 +150,7 @@ The same `dev.start`/`dev.ready`/`dev.stop` exchange with `"kind":"cam"`. The ho
 | `rttMs` | u16 | from PROBE echo |
 | `queueMs` | u16 | frame queueing delay above the recent minimum (0: not measured) |
 | `packets` | u16 | packets the report period covers (0: not counted; older clients) |
+| `flags` | u8 | bit 0: the client isn't playing the sound (muted or volume 0), so the host sends no AUDIO packets. Absent from older clients |
 
 ### PROBE and connection setup
 - The phone sends PROBE every 200 ms from the socket it will receive on, until it gets the first VIDEO packet, then once a second as keepalive.

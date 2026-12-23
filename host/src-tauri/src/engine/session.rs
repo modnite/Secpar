@@ -75,6 +75,9 @@ pub type Notify = Arc<dyn Fn(ServerMsg) + Send + Sync>;
 /// Applies one deduplicated input event.
 pub type InputSink = Box<dyn FnMut(ClientMsg) + Send>;
 
+/// The PC's sound, captured once for every viewer.
+static SOUND: secpar_host_core::sound::Hub = secpar_host_core::sound::Hub::new();
+
 pub struct Shared {
     _stream_slot: Option<secpar_host_core::limits::StreamPermit>,
     crypt: Crypt,
@@ -98,6 +101,8 @@ pub struct Shared {
     history: Mutex<secpar_stream::nack::History>,
     /// This host's own encode-and-send delay, taken off the client's queueing reports.
     host_delay: Mutex<secpar_host_core::bitrate::HostDelay>,
+    /// The client isn't playing the sound, by its last report.
+    muted: AtomicBool,
     /// Where MIC packets go, and the friend's gate that may take the microphone away.
     mic: Option<(crate::mic::Slot, Option<secpar_host_core::guest_policy::Gate>)>,
     /// Where CAM packets go, and the friend's gate that may take the camera away.
@@ -127,6 +132,7 @@ impl Shared {
             resize: Mutex::default(),
             history: Mutex::default(),
             host_delay: Mutex::default(),
+            muted: AtomicBool::new(false),
             mic: None,
             cam: None,
         }
@@ -403,6 +409,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 evs.into_iter().for_each(&mut *input)
             }
             Type::Report => {
+                sh.muted.store(secpar_host_core::sound::report_muted(&p), Ordering::Relaxed);
                 if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
                     let host = sh.host_delay.lock().unwrap().take_ms();
                     br.set_peer(from.ip());
@@ -1801,16 +1808,14 @@ impl StreamSession {
         if p.audio && p.gate.as_ref().is_none_or(|g| g.has("audio")) {
             let ash = sh.clone();
             threads.push(std::thread::spawn(move || {
-                let _com = Com::init();
-                let mut n = 0u32;
-                audio::run(audio::Wasapi::open, &ash.stop, |opus, us| {
-                    let mut plain = Vec::with_capacity(8 + opus.len());
-                    plain.extend_from_slice(&us.to_be_bytes());
-                    plain.extend_from_slice(opus);
-                    if ash.send(hdr(Type::Audio, n), &plain) {
-                        n = n.wrapping_add(1);
-                    }
+                let _prio = Realtime::enter();
+                let sound = SOUND.join(|feed| {
+                    std::thread::spawn(move || {
+                        let _com = Com::init();
+                        audio::run(audio::Wasapi::open, feed.stop(), |opus, us| feed.send(opus, us));
+                    });
                 });
+                let _ = sound.play(&ash.stop, &ash.muted, |n, packet| ash.send(hdr(Type::Audio, n), packet));
             }));
         }
         Ok((ready.msg(info.picture, info.packed, info.colour_off.filter(|_| p.chroma444)), StreamSession { sh, threads, rect: p.rect.clone(), cap: None }))
