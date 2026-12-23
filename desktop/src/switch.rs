@@ -74,7 +74,10 @@ fn retire(command: Option<mpsc::Sender<Command>>, events: Option<mpsc::Receiver<
 }
 
 /// Runs a session on its own thread. Every message from it wakes the window.
-pub(super) fn open_session(ctx: &egui::Context, options: Options, start: Start) -> (mpsc::Sender<Command>, mpsc::Receiver<Event>) {
+/// `codecs` lists the formats to ask for. The first check of the HEVC decoder takes a moment, so it
+/// runs while the connection is made.
+pub(super) fn open_session(ctx: &egui::Context, mut options: Options, start: Start, codecs: impl FnOnce() -> Vec<String> + Send + 'static)
+    -> (mpsc::Sender<Command>, mpsc::Receiver<Event>) {
     let ctx = ctx.clone();
     let (tx, mut rx) = mpsc::channel(256);
     let (ui_tx, ev_rx) = mpsc::channel(8);
@@ -93,6 +96,7 @@ pub(super) fn open_session(ctx: &egui::Context, options: Options, start: Start) 
             }
         };
         runtime.block_on(async move {
+            let codecs = tokio::task::spawn_blocking(codecs);
             // The session's messages, passed on with a wake-up for the window.
             let (ev_tx, mut from_session) = mpsc::channel(8);
             let wake = ctx.clone();
@@ -120,6 +124,8 @@ pub(super) fn open_session(ctx: &egui::Context, options: Options, start: Start) 
                 }
                 Start::Nothing => Err("Computer unavailable".into()),
             };
+            // A list of its own: two sessions run at once during a switch.
+            options.codecs = std::sync::Arc::new(std::sync::Mutex::new(codecs.await.unwrap_or_else(|_| vec!["h264".into()])));
             let result = match connection {
                 Ok(c) => stay_connected(c, options, &mut rx, ev_tx.clone()).await,
                 Err(e) => Err(e),
@@ -172,7 +178,7 @@ impl App {
         let (command, mut commands) = mpsc::channel(256);
         let (tx, events) = mpsc::channel(8);
         let (audio_route, video_route) = (audio_worker::Route::default(), video::Route::default());
-        let decoder = video::Worker::with_frame_rate(ctx.clone(), self.client.decoder, 60);
+        let decoder = video::Worker::with_frame_rate(ctx.clone(), self.client.decoder, 60, || video::expected(&[]));
         let wake = ctx.clone();
         std::thread::spawn(move || {
             std::thread::spawn(move || while let Some(c) = commands.blocking_recv() { if matches!(c, Command::Stop) { eprintln!("review_switch standby stopped"); } });
@@ -236,9 +242,10 @@ impl App {
             ..self.options.clone()
         };
         let fps = options.fps;
-        let decoder = video::Worker::with_frame_rate(ctx.clone(), self.client.decoder, fps);
+        let check = self.client.codec_check();
+        let decoder = video::Worker::with_frame_rate(ctx.clone(), self.client.decoder, fps, move || video::expected(&check()));
         video_route.output(Some(&decoder));
-        let (command, events) = open_session(ctx, options, start);
+        let (command, events) = open_session(ctx, options, start, self.client.codec_check());
         if let Some(switching) = &mut self.switching {
             switching.since = Instant::now();
             switching.standby = Some(Standby { owner, pairing: computer.is_none(), computer, command, events, held: vec![], decoder, video_route, audio_route, fps });
@@ -270,7 +277,9 @@ impl App {
         }
         let progress = standby.decoder.progress();
         if progress.request_key { let _ = standby.command.try_send(Command::Keyframe); }
+        if progress.hevc_failed.is_some() { let _ = standby.command.try_send(Command::Codecs(vec!["h264".into()])); }
         if let Some((owner, id, computer)) = paired { self.account.remember_owned(owner, id, computer); }
+        if let Some(fault) = progress.hevc_failed { self.note_hevc_fault(fault); }
         if let Some(why) = ended.or(progress.error) { self.switch_did_fail(&why); }
         else if progress.decoded > 0 { self.finish_switch(ctx); }
         else if waited > PICTURE_WAIT { self.switch_did_fail("no picture"); }
@@ -335,6 +344,7 @@ impl App {
         self.video_log = (Instant::now(), 0, 0);
         self.client.active_decoder = None;
         self.full_colour = false;
+        self.stream_size = [0, 0];
         self.displays.clear();
         self.display.clear();
         self.cursor = (0, 0, false);

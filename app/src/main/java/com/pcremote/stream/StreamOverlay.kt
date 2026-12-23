@@ -356,6 +356,11 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
                     MenuPills(rateSteps.map { if (it == 0) "Auto" else "$it" }, rateSteps.indexOf(state.bitrateMbps)) { i ->
                         state.bitrateMbps = rateSteps[i]; a.setRate(state.fps, state.bitrateMbps)
                     }
+                    val codecs = com.pcremote.settings.SettingsModel.CODECS.filter { state.hevcDecoder || it.first != "hevc" }
+                    PanelHeading("Codec")
+                    MenuPills(codecs.map { if (it.first == "auto") "Auto" else it.second }, codecs.indexOfFirst { it.first == state.codec }.coerceAtLeast(0)) { i ->
+                        state.codec = codecs[i].first; a.setCodec(state.codec)
+                    }
                     val decoders = DECODERS.filter { it.first != "software" || state.softwareDecoder }
                     PanelHeading("Decoder")
                     MenuPills(decoders.map { if (it.second == "Automatic") "Auto" else it.second }, decoders.indexOfFirst { it.first == state.decoder }) { i ->

@@ -65,4 +65,14 @@ class DecoderPartsTest {
         assertTrue(attempts.last().isEmpty())
     }
 
+
+    @Test fun codecSettingDecidesWhatIsAskedFor() {
+        val all = listOf("hevc", "av1", "h264")
+        org.junit.Assert.assertEquals(all, CodecPicker.offer(all, "auto", null))
+        org.junit.Assert.assertEquals(listOf("av1", "h264"), CodecPicker.offer(all, "auto", "hevc"))
+        org.junit.Assert.assertEquals(listOf("hevc", "h264"), CodecPicker.offer(all, "hevc", "hevc"))
+        org.junit.Assert.assertEquals(listOf("h264"), CodecPicker.offer(all, "h264", null))
+        org.junit.Assert.assertEquals(listOf("h264"), CodecPicker.offer(listOf("h264"), "hevc", null))
+        org.junit.Assert.assertEquals(listOf("hevc"), CodecPicker.offer(listOf("hevc"), "auto", "hevc"))
+    }
 }

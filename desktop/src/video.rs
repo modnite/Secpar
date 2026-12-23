@@ -15,6 +15,21 @@ pub use dxva::adapter_ids;
 pub mod dxgl;
 #[cfg(target_os="macos")]
 mod mac;
+/// A decoded picture left on the graphics card.
+#[cfg(windows)]
+pub type GpuFrame=dxgl::GpuFrame;
+#[cfg(target_os="linux")]
+pub type GpuFrame=Arc<linux::surface::Surface>;
+#[cfg(target_os="macos")]
+pub type GpuFrame=Arc<mac::Surface>;
+#[cfg(target_os="linux")]
+pub use linux::surface as linux_surface;
+#[cfg(target_os="macos")]
+pub use mac::Surface as MacSurface;
+#[cfg(all(test,target_os="linux"))]
+pub fn linux_hardware(factory:&str)->linux::Hardware {linux::Hardware::open_with(Codec::H264,factory,true).expect(factory)}
+#[cfg(all(test,target_os="macos"))]
+pub fn mac_hardware()->mac::Hardware {mac::Hardware::open()}
 mod nal;
 mod pace;
 use secpar_stream::frame::Codec;
@@ -28,6 +43,56 @@ impl Preference {
     }
     /// Whether hardware may be tried. A choice for the other OS counts as automatic.
     fn wants_hardware(self)->bool {self!=Self::Software}
+}
+/// Settings, Client, Advanced, Codec: the video format asked for.
+#[derive(Clone,Copy,Default,Debug,PartialEq,serde::Serialize,serde::Deserialize)]
+pub enum CodecChoice { #[default] Automatic, Hevc, H264 }
+impl CodecChoice {
+    pub const ALL:[CodecChoice;3]=[Self::Automatic,Self::Hevc,Self::H264];
+    pub fn label(self)->&'static str {match self {Self::Automatic=>"Automatic",Self::Hevc=>"HEVC",Self::H264=>"H.264"}}
+    /// The choices worth showing: no HEVC where it can't be decoded.
+    pub fn usable(decoder:Preference)->Vec<CodecChoice> {
+        let hevc=decoder.wants_hardware() && hevc_available()!=Some(false);
+        Self::ALL.into_iter().filter(|c|hevc || *c!=Self::Hevc).collect()
+    }
+    /// The formats to ask a host for, best first. H.264 is always in the list: the host picks it when
+    /// it encodes HEVC too slowly. `refused`: HEVC failed here before, which only a choice by hand
+    /// overrides. The software decoder is H.264 only.
+    /// Checks this computer's HEVC decoder the first time, so call it off the interface thread.
+    pub fn offer(self,decoder:Preference,refused:bool)->Vec<String> {self.offer_if(decoder,refused,hevc)}
+    fn offer_if(self,decoder:Preference,refused:bool,hevc:impl FnOnce()->bool)->Vec<String> {
+        let wanted=match self {Self::Automatic=>!refused,Self::Hevc=>true,Self::H264=>false};
+        if wanted && decoder.wants_hardware() && hevc() {vec!["hevc".into(),"h264".into()]} else {vec!["h264".into()]}
+    }
+}
+/// The format a stream asked for in `codecs` will most likely come in.
+pub fn expected(codecs:&[String])->Codec {if codecs.first().is_some_and(|c|c=="hevc") {Codec::Hevc} else {Codec::H264}}
+static HEVC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// Whether the GPU decodes HEVC here: a small test picture comes out with the right colours.
+fn hevc()->bool {
+    *HEVC.get_or_init(|| {
+        let ok=Backend::hardware(Codec::Hevc).is_some_and(|b|shows(b,TEST_PICTURE,[320,256],&TEST_COLOURS));
+        secpar_client::connlog::note("video","hevc",if ok {"decodes here"} else {"not available here"},0);
+        ok
+    })
+}
+/// The last check's result, without running one.
+pub fn hevc_available()->Option<bool> {HEVC.get().copied()}
+/// 320 by 256 in four colours, one key frame (x265, Main profile).
+const TEST_PICTURE:&[u8]=include_bytes!("video/test-picture.h265");
+const TEST_COLOURS:[(usize,usize,[u8;3]);4]=[(80,64,[38,197,17]),(240,64,[195,38,36]),(80,192,[35,77,216]),(240,192,[227,229,226])];
+/// Decodes `data`, a key frame, and looks at its size and a few pixels. A decoder that starts but
+/// shows the wrong picture counts as none.
+fn shows(mut backend:Backend,data:&[u8],size:[usize;2],pixels:&[(usize,usize,[u8;3])])->bool {
+    for n in 0..4 {
+        match backend.decode(data,Codec::Hevc,n*16_667,60,0) {
+            Ok(Some(picture))=>return picture.size==size && picture.in_memory().is_some_and(|picture| pixels.iter().all(|(x,y,want)|
+                want.iter().zip(picture.rgb_at(*x,*y,crate::picture::Matrix::Bt709)).all(|(a,b)|(*a as i16-b as i16).abs()<24))),
+            Ok(None)=>{}
+            Err(_)=>return false,
+        }
+    }
+    false
 }
 static FACTORY: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
 fn detected_factory() -> Option<&'static str> {
@@ -55,6 +120,8 @@ fn tiny_h264()->Option<Vec<u8>> {
 pub fn hardware_available() -> Option<bool> {
     FACTORY.get().map(Option::is_some)
 }
+#[cfg(target_os="linux")]
+fn linux_factory(codec:Codec)->Option<&'static str> {if codec==Codec::Hevc {linux::hevc_factory()} else {detected_factory()}}
 enum Backend {
     Software(Decoder),
     #[cfg(target_os="linux")]
@@ -70,7 +137,13 @@ enum Backend {
 enum DecodeError { Invalid, Dimensions, Device, Backpressure }
 
 #[derive(Clone, Copy, PartialEq)]
-enum AsyncFault { Device, Slow }
+enum AsyncFault {
+    Device,
+    Slow,
+    /// The window can't draw the decoder's own pictures: copy them from now on.
+    #[cfg(target_os="linux")]
+    Copies,
+}
 /// Hardware decoding gives way to software only when it is slow for most of two seconds. Three slow
 /// frames in a row used to be enough: a laptop's GPU clocking up under the first large keyframes
 /// tripped it, and software then managed a fraction of the frames (6 to 14 of 60 on a Windows laptop).
@@ -92,27 +165,35 @@ impl DecodeBudget {
     }
 }
 impl Backend {
-    fn new(preference:Preference) -> Result<Self,()> {
-        #[cfg(target_os="linux")]
-        if preference.wants_hardware() {
-            if let Some(factory)=detected_factory() {
-                if let Ok(hardware)=linux::Hardware::open(factory) {return Ok(Self::Hardware(hardware));}
+    /// HEVC has no software decoder here: an error when the GPU can't.
+    fn new(preference:Preference,codec:Codec) -> Result<Self,()> {
+        if preference.wants_hardware() && (codec!=Codec::H264 || detected_factory().is_some()) {
+            #[cfg(target_os="linux")]
+            if let Some(Ok(hardware))=linux_factory(codec).map(|factory|linux::Hardware::open_for_window(codec,factory)) {return Ok(Self::Hardware(hardware));}
+            #[cfg(not(target_os="linux"))]
+            #[allow(unused_mut)]
+            if let Some(mut backend)=Self::hardware(codec) {
+                #[cfg(windows)]
+                if let Self::Hardware(hardware)=&mut backend {hardware.gpu_out=true;}
+                return Ok(backend);
             }
         }
-        #[cfg(windows)]
-        if preference.wants_hardware() && detected_factory().is_some() {
-            if let Ok(mut hardware)=dxva::Hardware::open() {
-                hardware.gpu_out=true;
-                // The stream is H.264 today; a failure here means software from the first frame.
-                if hardware.prepare(Codec::H264).is_ok() {return Ok(Self::Hardware(hardware));}
-            }
-        }
-        #[cfg(target_os="macos")]
-        if preference.wants_hardware() && detected_factory().is_some() {
-            return Ok(Self::Hardware(mac::Hardware::open()));
-        }
-        let _=preference;
+        if codec!=Codec::H264 {return Err(());}
         Decoder::new().map(Self::Software).map_err(|_|())
+    }
+    /// The GPU's decoder, set up for `codec`. Pictures come back in memory, except on a Mac.
+    fn hardware(codec:Codec)->Option<Self> {
+        #[cfg(target_os="linux")]
+        { linux::Hardware::open_for(codec,linux_factory(codec)?).ok().map(Self::Hardware) }
+        #[cfg(windows)]
+        { let mut hardware=dxva::Hardware::open().ok()?;
+          // Set up before the first frame: a failure here means software from the start.
+          hardware.prepare(codec).ok()?;
+          Some(Self::Hardware(hardware)) }
+        #[cfg(target_os="macos")]
+        { let _=codec;Some(Self::Hardware(mac::Hardware::open())) }
+        #[cfg(not(any(target_os="linux",windows,target_os="macos")))]
+        { let _=codec;None }
     }
     fn is_hardware(&self)->bool {
         match self {Self::Software(_)=>false,#[cfg(any(target_os="linux",windows,target_os="macos"))] Self::Hardware(_)=>true}
@@ -140,6 +221,15 @@ impl Backend {
         if let Self::Hardware(hardware)=self {return hardware.reset();}
         Err(())
     }
+    /// Starts the hardware decoder again with pictures copied to memory, or software when it won't.
+    #[cfg(target_os="linux")]
+    fn reopen_copying(&mut self,codec:Codec)->Result<(),()> {
+        if let Self::Hardware(hardware)=self {
+            if let Ok(fresh)=hardware.reopen_copying() {*self=Self::Hardware(fresh);return Ok(());}
+        }
+        *self=Self::new(Preference::Software,codec)?;
+        Ok(())
+    }
     fn label(&self,codec:Codec)->&'static str {
         #[cfg(target_os="macos")]
         if let Self::Hardware(hardware)=self {
@@ -159,6 +249,16 @@ impl Backend {
             (Codec::Hevc,_,false)=>"HEVC · VA-API",
             (Codec::Av1,_,false)=>"AV1 · VA-API",
         }
+    }
+    /// The label for pictures drawn without a copy.
+    fn gpu_label(&self,codec:Codec)->&'static str {
+        if cfg!(windows) {return if codec==Codec::Hevc {"HEVC · Hardware (D3D11, drawn from the GPU)"} else {"H.264 · Hardware (D3D11, drawn from the GPU)"};}
+        if cfg!(target_os="linux") {return if codec==Codec::Hevc {"HEVC · VA-API (drawn from the GPU)"} else {"H.264 · VA-API (drawn from the GPU)"};}
+        #[cfg(target_os="macos")]
+        if matches!(self,Self::Hardware(hardware) if hardware.accelerated()) {
+            return if codec==Codec::Hevc {"HEVC · Hardware (VideoToolbox, drawn from the GPU)"} else {"H.264 · Hardware (VideoToolbox, drawn from the GPU)"};
+        }
+        self.label(codec)
     }
     fn decode(&mut self,bytes:&[u8],codec:Codec,capture_us:u64,fps:u32,generation:u64)->Result<Option<Picture>,DecodeError> {
         let _=(capture_us,fps,generation);
@@ -191,6 +291,7 @@ struct State {
     key_requested: Option<Instant>,
     generation: u64,
     error: Option<String>,
+    hevc_failed: Option<HevcFault>,
     backend: Option<&'static str>,
     stopped: bool,
     /// The decoder is still being created (a hardware decoder takes tens of milliseconds).
@@ -248,8 +349,18 @@ pub struct Progress {
     pub request_key: bool,
     pub error: Option<String>,
     pub decoded: u64,
+    pub hevc_failed: Option<HevcFault>,
+}
+/// The HEVC decoder gave up: the stream is to be asked for again in H.264.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub enum HevcFault {
+    /// It could not decode the stream. Worth remembering for this computer.
+    Broken,
+    /// Too slow to keep up, which another program can cause.
+    Slow,
 }
 pub struct Output {
+    pub hevc_failed: Option<HevcFault>,
     pub image: Option<Picture>,
     /// Another picture is waiting: draw again after this long (zero: at once).
     pub again: Option<Duration>,
@@ -289,16 +400,21 @@ pub struct Worker {
 impl Worker {
     #[cfg(test)]
     pub fn new(ctx: Context, preference:Preference) -> Self {
-        Self::with_frame_rate(ctx,preference,60)
+        Self::with_frame_rate(ctx,preference,60,||Codec::H264)
     }
-    pub fn with_frame_rate(ctx:Context,preference:Preference,fps:u32) -> Self {
-        Self::spawn_at_rate(ctx,fps,move||Backend::new(preference))
+    /// `expect`: the format the stream will most likely come in, asked on the worker's own thread.
+    /// A stream in another one only costs opening that decoder at its first frame.
+    pub fn with_frame_rate(ctx:Context,preference:Preference,fps:u32,expect:impl FnOnce()->Codec+Send+'static) -> Self {
+        Self::spawn(ctx,fps,preference,move||{
+            let codec=expect();
+            Backend::new(preference,codec).map(|b|(b,codec)).or_else(|_|Backend::new(preference,Codec::H264).map(|b|(b,Codec::H264)))
+        })
     }
     #[cfg(all(test,any(target_os="linux",windows)))]
-    fn spawn(ctx:Context, create:impl FnOnce()->Result<Backend,()>+Send+'static) -> Self {
-        Self::spawn_at_rate(ctx,60,create)
+    fn spawn_h264(ctx:Context, create:impl FnOnce()->Result<Backend,()>+Send+'static) -> Self {
+        Self::spawn(ctx,60,Preference::Automatic,||create().map(|b|(b,Codec::H264)))
     }
-    fn spawn_at_rate(ctx:Context,fps:u32,create:impl FnOnce()->Result<Backend,()>+Send+'static)->Self {
+    fn spawn(ctx:Context,fps:u32,preference:Preference,create:impl FnOnce()->Result<(Backend,Codec),()>+Send+'static)->Self {
         let state = Arc::new((Mutex::new(State { waiting_key: true, warming: true, fps, ..Default::default() }), Condvar::new()));
         let pacer = pace::Pacer::new(&ctx);
         if let Some(pacer) = &pacer {
@@ -310,7 +426,8 @@ impl Worker {
         let shared = state.clone();
         let thread = std::thread::spawn(move || {
             let (lock, ready) = &*shared;
-            let mut decoder = match create() {
+            // The format the decoder is set up for.
+            let (mut decoder, mut current) = match create() {
                 Ok(d) => d,
                 Err(_) => {
                     lock.lock().unwrap().error = Some("H.264 decoder could not start".into());
@@ -318,27 +435,7 @@ impl Worker {
                     return;
                 }
             };
-            #[cfg(target_os="linux")]
-            if let Backend::Hardware(hardware)=&mut decoder {
-                let output=shared.clone();
-                let wake=ctx.clone();
-                let worker = shared.clone();
-                hardware.enable_async_output(move |generation,image| {
-                    let mut state=output.0.lock().unwrap();
-                    if !state.stopped && state.generation==generation {
-                        state.images.push_back(image);
-                        if state.images.len()>2 {state.images.pop_front();}
-                        state.decoded+=1;
-                        state.backend=Some("H.264 · VA-API");
-                        secpar_stream::timing::mark(secpar_stream::timing::Stage::Decoded);
-                        drop(state);
-                        crate::present::draw_once(&wake);
-                    }
-                }, move || {
-                    let _state = worker.0.lock().unwrap();
-                    worker.1.notify_one();
-                });
-            }
+            attach(&mut decoder, current, &shared, &ctx);
             {
                 // Start from the newest keyframe that arrived while the decoder was being made.
                 let mut state=lock.lock().unwrap();
@@ -353,6 +450,7 @@ impl Worker {
             let mut pressure_attempts:VecDeque<Instant>=VecDeque::new();
             // Until the decoder produced a picture it can only start on parameter sets.
             let mut started=false;
+            let mut given_up=false;
             loop {
                 let (frame, fault, generation, rate) = {
                     let state = lock.lock().unwrap();
@@ -365,7 +463,50 @@ impl Worker {
                     (frame, fault, state.generation, state.fps)
                 };
                 if decoder.take_progress() {bad_run=0;}
-                let codec = frame.as_ref().map_or(Codec::H264, |f| f.header.codec);
+                #[cfg(target_os="linux")]
+                if fault==Some(AsyncFault::Copies) {
+                    let reopened=decoder.reopen_copying(current).is_ok();
+                    if reopened {
+                        attach(&mut decoder,current,&shared,&ctx);
+                    } else if current==Codec::Hevc {
+                        given_up=true;
+                        if let Ok(idle)=Backend::new(Preference::Software,Codec::H264) {decoder=idle;}
+                    } else {
+                        lock.lock().unwrap().error=Some("H.264 decoder could not start".into());
+                        ctx.request_repaint();break;
+                    }
+                    let mut state=lock.lock().unwrap();
+                    state.queue.clear();
+                    state.waiting_key=true;
+                    if reopened {state.request_key=true;} else {state.hevc_failed=Some(HevcFault::Broken);}
+                    state.generation+=1;
+                    drop(state);
+                    ctx.request_repaint();
+                    continue;
+                }
+                let codec = frame.as_ref().map_or(current, |f| f.header.codec);
+                // HEVC failed: what still arrives of it is thrown away until H.264 comes.
+                if given_up && codec==Codec::Hevc {continue;}
+                given_up=false;
+                if codec!=current {
+                    // Frames arriving meanwhile wait, as at the start.
+                    lock.lock().unwrap().warming=true;
+                    match Backend::new(preference,codec) {
+                        Ok(fresh)=>{decoder=fresh;current=codec;attach(&mut decoder,codec,&shared,&ctx);},
+                        Err(_) if codec==Codec::Hevc=>{
+                            given_up=true;
+                            let mut state=lock.lock().unwrap();
+                            state.warming=false;state.queue.clear();state.waiting_key=true;
+                            // With the software decoder picked, H.264 has been asked for already.
+                            state.hevc_failed=preference.wants_hardware().then_some(HevcFault::Broken);
+                            drop(state);ctx.request_repaint();continue;
+                        }
+                        Err(_)=>{lock.lock().unwrap().error=Some("This computer can't decode that video format".into());ctx.request_repaint();break;}
+                    }
+                    lock.lock().unwrap().warming=false;
+                    started=false;slow_fallback=false;bad_run=0;missing_output=0;
+                    budget=DecodeBudget::new(rate);pressure_attempts.clear();
+                }
                 // Decoded to keep the decoder's pictures current, but not shown: still broken
                 // from a lost frame (the last good picture stays up until it heals).
                 let conceal = frame.as_ref().is_some_and(|f| f.conceal);
@@ -422,9 +563,19 @@ impl Worker {
                         // Backpressure can recover on a keyframe. Repeated recovery without
                         // decoded output, a failed reset, or a device fault falls back.
                         if decoder.is_hardware() && (error==DecodeError::Device || bad_run>=3 || pressure_failed || reset_failed || (cfg!(target_os="linux") && error!=DecodeError::Backpressure)) {
-                            eprintln!("video_decoder fallback=software reason={error:?}");
+                            eprintln!("video_decoder fallback={} reason={error:?}",if current==Codec::Hevc {"h264"} else {"software"});
                             bad_run=0;
-                            match Backend::new(Preference::Software) {
+                            if current==Codec::Hevc {
+                                // No software decoder for it: the stream comes back in H.264. The
+                                // failed decoder goes now, or its fault would come up again and again.
+                                given_up=true;
+                                if let Ok(idle)=Backend::new(Preference::Software,Codec::H264) {decoder=idle;}
+                                let mut state=lock.lock().unwrap();
+                                state.queue.clear();state.waiting_key=true;
+                                state.hevc_failed=Some(if slow_fallback {HevcFault::Slow} else {HevcFault::Broken});
+                                drop(state);ctx.request_repaint();continue;
+                            }
+                            match Backend::new(Preference::Software,Codec::H264) {
                                 Ok(software)=>decoder=software,
                                 Err(_)=> {lock.lock().unwrap().error=Some("H.264 decoder could not start".into());ctx.request_repaint();break;}
                             }
@@ -439,9 +590,8 @@ impl Worker {
                 };
                 let mut state = lock.lock().unwrap();
                 if generation == state.generation && !state.stopped {
-                    if let Some(image) = image.filter(|_| !conceal) { #[cfg(windows)] let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
-                        #[cfg(not(windows))] let on_gpu=false;
-                        state.backend=Some(if slow_fallback {"H.264 · software (hardware too slow)"} else if on_gpu {"H.264 · Hardware (D3D11, drawn from the GPU)"} else {decoder.label(codec)}); }
+                    if let Some(image) = image.filter(|_| !conceal) { let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
+                        state.backend=Some(if slow_fallback {"H.264 · software (hardware too slow)"} else if on_gpu {decoder.gpu_label(codec)} else {decoder.label(codec)}); }
                 }
                 drop(state);
                 crate::present::draw_once(&ctx);
@@ -454,7 +604,7 @@ impl Worker {
     /// How a stream nobody sees yet is doing. Its newest pictures stay queued for the window.
     pub fn progress(&self) -> Progress {
         let mut state = self.state.0.lock().unwrap();
-        Progress { request_key: state.take_key_request(), error: state.error.take(), decoded: state.decoded }
+        Progress { request_key: state.take_key_request(), error: state.error.take(), decoded: state.decoded, hevc_failed: state.hevc_failed.take() }
     }
     pub fn output(&self) -> Output {
         let mut state = self.state.0.lock().unwrap();
@@ -469,8 +619,35 @@ impl Worker {
                 pace::Release::Later(wait) => (None, wait),
             },
         };
-        Output { image, again, request_key, error: state.error.take(), backend:state.backend.take(), decoded: state.decoded, skipped: state.skipped }
+        Output { image, again, request_key, hevc_failed: state.hevc_failed.take(), error: state.error.take(), backend:state.backend.take(), decoded: state.decoded, skipped: state.skipped }
     }
+}
+/// Linux decodes on its pipeline's own threads: pictures go to the window from there.
+fn attach(decoder:&mut Backend,codec:Codec,shared:&Arc<(Mutex<State>,Condvar)>,ctx:&Context) {
+    #[cfg(target_os="linux")]
+    {
+        let (label,gpu_label)=(decoder.label(codec),decoder.gpu_label(codec));
+        if let Backend::Hardware(hardware)=decoder {
+            let (output,wake,worker)=(shared.clone(),ctx.clone(),shared.clone());
+            hardware.enable_async_output(move |generation,image| {
+                let mut state=output.0.lock().unwrap();
+                if !state.stopped && state.generation==generation {
+                    state.backend=Some(if image.gpu.is_some() {gpu_label} else {label});
+                    state.images.push_back(image);
+                    if state.images.len()>2 {state.images.pop_front();}
+                    state.decoded+=1;
+                    secpar_stream::timing::mark(secpar_stream::timing::Stage::Decoded);
+                    drop(state);
+                    crate::present::draw_once(&wake);
+                }
+            }, move || {
+                let _state = worker.0.lock().unwrap();
+                worker.1.notify_one();
+            });
+        }
+    }
+    #[cfg(not(target_os="linux"))]
+    let _=(decoder,codec,shared,ctx);
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -587,6 +764,86 @@ mod tests {
         let start=Instant::now(); drop(worker);
         assert!(start.elapsed()<Duration::from_secs(1),"Idle decoder failed to stop");
     }
+    #[test]
+    fn hevc_is_asked_for_only_where_it_works_and_h264_always() {
+        use CodecChoice::*;
+        let both=["hevc","h264"].map(String::from).to_vec();let h264=vec!["h264".to_string()];
+        let offer=|c:CodecChoice,p,refused,works:bool|c.offer_if(p,refused,||works);
+        assert_eq!(offer(Automatic,Preference::Automatic,false,true),both);
+        assert_eq!(offer(Automatic,Preference::Automatic,false,false),h264);
+        assert_eq!(offer(Automatic,Preference::Automatic,true,true),h264,"it failed here before");
+        assert_eq!(offer(Hevc,Preference::Automatic,true,true),both,"picked by hand: another try");
+        assert_eq!(offer(Hevc,Preference::Automatic,false,false),h264);
+        assert_eq!(offer(Hevc,Preference::Software,false,true),h264,"the software decoder is H.264 only");
+        // No decoder is opened to find out what nobody asked for.
+        assert_eq!(H264.offer_if(Preference::Automatic,false,||unreachable!()),h264);
+        assert_eq!((expected(&both),expected(&h264)),(Codec::Hevc,Codec::H264));
+        assert_eq!(CodecChoice::usable(Preference::Software),[Automatic,H264]);
+    }
+    /// Stands in for the GPU's HEVC decoder on Linux (`linux::hevc_factory`).
+    #[cfg(target_os="linux")]
+    pub(super) static HEVC_FACTORY:std::sync::OnceLock<&'static str>=std::sync::OnceLock::new();
+    #[cfg(target_os="linux")]
+    fn software_hevc()->bool {
+        gstreamer::init().unwrap();
+        let found=["libde265dec","avdec_h265"].into_iter().find(|f|gstreamer::ElementFactory::find(f).is_some());
+        if let Some(f)=found {let _=HEVC_FACTORY.set(f);} else {eprintln!("no software HEVC decoder here, skipping");}
+        found.is_some()
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn the_test_picture_must_come_out_right() {
+        if !software_hevc() {return}
+        let open=||Backend::hardware(Codec::Hevc).unwrap();
+        assert!(shows(open(),TEST_PICTURE,[320,256],&TEST_COLOURS));
+        let mut wrong=TEST_COLOURS;wrong[0].2=TEST_COLOURS[1].2;
+        assert!(!shows(open(),TEST_PICTURE,[320,256],&wrong),"right size, wrong colours");
+        assert!(!shows(open(),&TEST_PICTURE[..120],[320,256],&TEST_COLOURS));
+        assert!(hevc() && hevc_available()==Some(true));
+    }
+    /// Submits key frames of `data` until the worker shows one or gives HEVC up.
+    #[cfg(target_os="linux")]
+    fn until_shown(worker:&Worker,codec:Codec,data:&[u8],id:&mut u32)->Result<(Picture,&'static str),HevcFault> {
+        let until=Instant::now()+Duration::from_secs(8);let mut next=Instant::now();
+        loop {
+            if Instant::now()>=next {
+                let mut f=frame(*id,true);f.header.codec=codec;f.header.capture_us=*id as u64*16_667;f.header.len=data.len() as u32;f.data=data.to_vec();
+                worker.submit(f);*id+=1;next=Instant::now()+Duration::from_millis(100);
+            }
+            let output=worker.output();assert!(output.error.is_none(),"{:?}",output.error);
+            if let Some(fault)=output.hevc_failed {return Err(fault);}
+            if let (Some(image),Some(label))=(output.image,output.backend) {
+                if label.starts_with(if codec==Codec::Hevc {"HEVC"} else {"H.264"}) {return Ok((image,label));}
+            }
+            assert!(Instant::now()<until,"no {codec:?} picture");std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn a_stream_changes_format_and_comes_back_in_h264_when_hevc_breaks() {
+        use openh264::{encoder::Encoder,formats::{RgbSliceU8,YUVBuffer}};
+        if !software_hevc() {return}
+        let rgb:Vec<u8>=(0..128*128).flat_map(|_|[40,200,20]).collect();
+        let h264=Encoder::new().unwrap().encode(&YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb,(128,128)))).unwrap().to_vec();
+        let mut id=0;
+        let worker=Worker::with_frame_rate(Context::default(),Preference::Automatic,60,||Codec::Hevc);
+        assert_eq!(until_shown(&worker,Codec::Hevc,TEST_PICTURE,&mut id).unwrap().0.size,[320,256]);
+        // The host picked H.264 after all, then HEVC again.
+        assert_eq!(until_shown(&worker,Codec::H264,&h264,&mut id).unwrap().0.size,[128,128]);
+        assert_eq!(until_shown(&worker,Codec::Hevc,TEST_PICTURE,&mut id).unwrap().0.size,[320,256]);
+        // A decoder that breaks says so once and shows the H.264 that follows.
+        let worker=Worker::spawn(Context::default(),60,Preference::Automatic,||linux::Hardware::open_for(Codec::Hevc,&format!("{} ! identity error-after=1",HEVC_FACTORY.get().unwrap())).map(|h|(Backend::Hardware(h),Codec::Hevc)));
+        assert_eq!(until_shown(&worker,Codec::Hevc,TEST_PICTURE,&mut id).err(),Some(HevcFault::Broken));
+        assert_eq!(until_shown(&worker,Codec::H264,&h264,&mut id).unwrap().0.size,[128,128]);
+        // Picked by hand again: it gets its chance.
+        assert_eq!(until_shown(&worker,Codec::Hevc,TEST_PICTURE,&mut id).unwrap().0.size,[320,256]);
+        // The software decoder has no HEVC, which is no fault of this computer's.
+        let worker=Worker::with_frame_rate(Context::default(),Preference::Software,60,||Codec::H264);
+        let mut f=frame(id,true);f.header.codec=Codec::Hevc;f.data=TEST_PICTURE.to_vec();worker.submit(f);
+        std::thread::sleep(Duration::from_millis(200));
+        let output=worker.output();assert!(output.hevc_failed.is_none() && output.error.is_none());
+        assert_eq!(until_shown(&worker,Codec::H264,&h264,&mut id).unwrap().1,"H.264 · software");
+    }
     #[cfg(target_os="linux")]
     #[test]
     fn slow_native_decoder_recovers_with_software_at_a_fresh_keyframe() {
@@ -595,7 +852,7 @@ mod tests {
         let yuv=YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb,(128,128)));
         let packet=Encoder::new().unwrap().encode(&yuv).unwrap().to_vec();
         // Real native decode with a 50ms downstream delay, rather than a GPU claim.
-        let worker=Worker::spawn_at_rate(Context::default(),60,||linux::Hardware::open("openh264dec ! identity sleep-time=50000").map(Backend::Hardware));
+        let worker=Worker::spawn_h264(Context::default(),||linux::Hardware::open("openh264dec ! identity sleep-time=50000").map(Backend::Hardware));
         // A native pipeline may preroll without returning an image. Keep feeding
         // bounded keyframes as a real stream does, including during startup.
         let until=Instant::now()+Duration::from_secs(8);
@@ -623,7 +880,7 @@ mod tests {
         let packet=Encoder::new().unwrap().encode(&yuv).unwrap().to_vec();
         // A real GStreamer error exercises failover without requiring a GPU or
         // lying to capability detection about an installed hardware decoder.
-        let worker=Worker::spawn(Context::default(),||linux::Hardware::open("openh264dec ! identity error-after=1").map(Backend::Hardware));
+        let worker=Worker::spawn_h264(Context::default(),||linux::Hardware::open("openh264dec ! identity error-after=1").map(Backend::Hardware));
         let make_frame=|id| {let mut f=frame(id,true);f.data=packet.clone();f.header.len=f.data.len() as u32;f};
         worker.submit(make_frame(0));
         let until=Instant::now()+Duration::from_secs(3);
@@ -767,7 +1024,7 @@ mod tests {
         #[test]
         fn worker_uses_hardware_and_labels_it() {
             if gpu().is_none() {return}
-            let worker=Worker::with_frame_rate(Context::default(),Preference::Automatic,60);
+            let worker=Worker::with_frame_rate(Context::default(),Preference::Automatic,60,||Codec::H264);
             let (label,requests)=feed(&worker,stream(1280,720,6),0);
             assert_eq!(requests,0);
             assert_eq!(label,Some("H.264 · Hardware (D3D11)"));
@@ -775,7 +1032,7 @@ mod tests {
         #[test]
         fn one_bad_frame_asks_for_a_keyframe_and_stays_on_hardware() {
             if gpu().is_none() {return}
-            let worker=Worker::spawn(Context::default(),||{let mut h=dxva::Hardware::open().map_err(|_|())?;h.inject_invalid=1;Ok(Backend::Hardware(h))});
+            let worker=Worker::spawn_h264(Context::default(),||{let mut h=dxva::Hardware::open().map_err(|_|())?;h.inject_invalid=1;Ok(Backend::Hardware(h))});
             let (label,requests)=feed(&worker,keyframes(4),0);
             assert_eq!(requests,1);
             assert_eq!(label,Some("H.264 · Hardware (D3D11)"));
@@ -783,21 +1040,21 @@ mod tests {
         #[test]
         fn repeated_bad_frames_fall_back_to_software_at_the_next_keyframe() {
             if gpu().is_none() {return}
-            let worker=Worker::spawn(Context::default(),||{let mut h=dxva::Hardware::open().map_err(|_|())?;h.inject_invalid=3;Ok(Backend::Hardware(h))});
+            let worker=Worker::spawn_h264(Context::default(),||{let mut h=dxva::Hardware::open().map_err(|_|())?;h.inject_invalid=3;Ok(Backend::Hardware(h))});
             let (label,requests)=feed(&worker,keyframes(5),0);
             assert_eq!(requests,3,"each failure asks for a keyframe");
             assert_eq!(label,Some("H.264 · software"));
         }
         #[test]
         fn the_software_choice_never_touches_the_gpu() {
-            let worker=Worker::spawn(Context::default(),||Backend::new(Preference::Software));
+            let worker=Worker::spawn_h264(Context::default(),||Backend::new(Preference::Software,Codec::H264));
             let (label,requests)=feed(&worker,keyframes(2),0);
             assert_eq!((label,requests),(Some("H.264 · software"),0));
         }
         #[test]
         fn unsupported_formats_are_reported_not_crashed_on() {
             // The software backend only knows H.264.
-            let mut soft=Backend::new(Preference::Software).unwrap();
+            let mut soft=Backend::new(Preference::Software,Codec::H264).unwrap();
             assert_eq!(soft.decode(&[0,0,0,1,0x40,1],Codec::Hevc,0,60,0).err(),Some(DecodeError::Device));
         }
         #[test]

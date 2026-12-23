@@ -49,6 +49,8 @@ class PrsPipeline(
     @Volatile private lateinit var decoder: VideoDecoder
     /** Unpacks full-colour frames onto the view; null for normal colour. */
     @Volatile private var packed: com.pcremote.prs.PackedRenderer? = null
+    /** What the decoder was set up for. */
+    private var shown = ready
     private val receiver: Receiver
     @Volatile private var closed = false
     private var relayWorker: Thread? = null
@@ -150,6 +152,8 @@ class PrsPipeline(
 
     override val stats: StateFlow<Stats> get() = receiver.stats
     val route get() = sock.route
+    /** The decoder never showed a picture of this stream: the format is at fault, not a moment's trouble. */
+    val undecodable get() = !closed && decoder.decoded == 0 && surface.isValid
     val decoderName get() = decoder.name
     val fullColour get() = packed != null
 
@@ -187,6 +191,10 @@ class PrsPipeline(
     override fun sendInput(m: Msg) = receiver.sendInput(m)
 
     override fun reconfigure(ready: Msg.StreamReady) {
+        // Only the rate changed: the decoder goes on.
+        val same = shown.codec == ready.codec && shown.w == ready.w && shown.h == ready.h && shown.chroma == ready.chroma
+        shown = ready
+        if (same) return decoder.rate(ready.fps)
         decoder.release() // frees the surface before the new decoder configures on the next keyframe
         decoder = newDecoder(ready)
         receiver.requestIdr()

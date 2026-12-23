@@ -12,6 +12,10 @@ pub struct Settings {
     pub width:u32, pub height:u32, pub fps:u32, pub kbps:u32,
     pub audio:bool, pub clipboard:bool, pub shortcut:CaptureShortcut,
     pub decoder:video::Preference,
+    pub codec:video::CodecChoice,
+    /// The app version whose stream this computer's HEVC decoder failed on; Automatic then asks for
+    /// H.264 until the next update. Empty: it never did.
+    pub hevc_failed:String,
     /// Ask for 4:4:4 colour: sharper coloured text, about twice the video to send.
     pub full_colour:bool,
     /// Where Files downloads go. Empty means Downloads/Secpar.
@@ -44,7 +48,7 @@ pub struct Settings {
     #[serde(skip)] note:String,
 }
 impl Default for Settings {
-    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,active_decoder:None,note:String::new()}}
+    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,active_decoder:None,note:String::new()}}
 }
 /// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
 pub(crate) const CONTROLLERS:[(&str,&str);3]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense")];
@@ -109,6 +113,18 @@ impl Settings {
     pub fn options(&self)->secpar_client::session::Options {
         secpar_client::session::Options{width:self.width,height:self.height,fps:self.fps,max_kbps:self.max_kbps(),audio:self.audio,clipboard:self.clipboard,pad_kind:self.controller.clone(),..Default::default()}
     }
+    /// Whether HEVC already failed on this computer with this version of the app.
+    pub fn hevc_refused(&self)->bool {self.hevc_failed==env!("CARGO_PKG_VERSION")}
+    /// A codec picked by hand. HEVC gets another try, whatever happened before.
+    pub fn pick_codec(&mut self,codec:video::CodecChoice) {self.codec=codec;if codec==video::CodecChoice::Hevc {self.hevc_failed.clear();}}
+    /// The formats this computer asks for (see `CodecChoice::offer`: not on the interface thread
+    /// before the first check has run).
+    pub fn codecs(&self)->Vec<String> {self.codec.offer(self.decoder,self.hevc_refused())}
+    /// The same list, to be worked out on another thread.
+    pub fn codec_check(&self)->impl FnOnce()->Vec<String>+Send+'static+use<> {
+        let (codec,decoder,refused)=(self.codec,self.decoder,self.hevc_refused());
+        move||codec.offer(decoder,refused)
+    }
     pub fn max_kbps(&self)->u32 { if self.kbps==0 {auto_kbps(self.width,self.height,self.fps)} else {self.kbps} }
     /// Resolution and frame rate from the one list: pills, or dropdowns where pills don't fit.
     pub(crate) fn quality_rows(&mut self,ui:&mut egui::Ui) {
@@ -129,6 +145,10 @@ impl Settings {
             design::tip(ui,"Sharper coloured text, at about twice the bandwidth.",|ui|design::switch_row(ui,&mut self.full_colour,"Full colour (4:4:4)"));
             let hardware=video::hardware_available();
             egui::CollapsingHeader::new("Advanced").id_salt("client-advanced").show(ui,|ui| {
+                let codecs=video::CodecChoice::usable(self.decoder);
+                let labels:Vec<&str>=codecs.iter().map(|c|c.label()).collect();
+                let chosen=codecs.iter().position(|c|*c==self.codec).unwrap_or(0);
+                if let Some(i)=design::tip(ui,"HEVC looks better at the same bitrate. Automatic uses it when both computers can.",|ui|design::choice_row(ui,"client-codec","Codec",&labels,chosen)) {self.pick_codec(codecs[i]);}
                 design::tip(ui,"How this computer turns the stream back into a picture. Automatic tries the GPU first.",|ui|design::row(ui,"Decoder",|ui| {
                     egui::ComboBox::from_id_salt("client-decoder").icon(design::chevron).width(design::fit(ui,width,&(self.decoder.label()).to_string())).selected_text(self.decoder.label()).show_ui(ui,|ui| {
                         ui.selectable_value(&mut self.decoder,video::Preference::Automatic,video::Preference::Automatic.label());

@@ -42,6 +42,8 @@ class StreamController(
     private val timeoutMs: Long = 8_000,
     /** Called before every `stream.start`: opens a fresh socket and returns its candidates. */
     private val prepare: suspend () -> List<String> = { emptyList() },
+    /** Whether the host changes a running stream's rate and colour (`liverate`). */
+    private val live: () -> Boolean = { false },
 ) {
     private val _ui = MutableStateFlow<StreamUi>(StreamUi.Connecting)
     val ui: StateFlow<StreamUi> = _ui
@@ -52,6 +54,8 @@ class StreamController(
     private var timeout: Job? = null
     /** Whether the last `stream.ready` since full colour was asked for carried it. */
     private var colourShown: Boolean? = null
+    /** The host refused a live change once: ask for the stream again instead. */
+    private var liveRefused = false
     /** Full colour asked for and turned off or back on by the host: a short line to show. */
     @Volatile var onColourNotice: (String) -> Unit = {}
 
@@ -63,8 +67,7 @@ class StreamController(
         val r = request ?: return false
         if (!r.fullColour) return false
         request = r.copy(fullColour = false); colourShown = null
-        timeout?.cancel(); teardown(); send(Msg.StreamStop)
-        ask()
+        change()
         return true
     }
 
@@ -110,6 +113,7 @@ class StreamController(
                     colourShown = got
                 }
             }
+            is Msg.Error -> if (m.of == "stream.rate") { liveRefused = true; change() }
             is Msg.StreamError -> if (_ui.value !is StreamUi.Streaming || m.code != "busy") {
                 timeout?.cancel(); teardown(); _ui.value = StreamUi.Failed(m.code, m.msg)
             }
@@ -133,16 +137,32 @@ class StreamController(
     }
 
     /**
-     * Asks for the same stream again in full colour (4:4:4) or normal colour, from the stream bar. The
-     * host has no switch for a running stream, so it is stopped and asked for again, as [dropFullColour] does.
+     * The picked rate and colour on the running stream; the host answers with a `stream.ready` for the
+     * same session. A host that can't gets the stream stopped and asked for again.
      */
+    private fun change() {
+        val r = request ?: return
+        if (session != null && !liveRefused && live() &&
+            send(Msg.StreamRate(r.fps, r.maxKbps, if (r.fullColour) "444" else ""))) return
+        timeout?.cancel(); teardown(); send(Msg.StreamStop)
+        ask()
+    }
+
+    /** Full colour (4:4:4) or normal colour, from the stream bar. */
     fun setFullColour(on: Boolean): Boolean {
         val r = request ?: return false
         if (r.fullColour == on) return false
         request = r.copy(fullColour = on); colourShown = null
-        timeout?.cancel(); teardown(); send(Msg.StreamStop)
-        ask()
+        change()
         return true
+    }
+
+    /** The formats to ask for from now on, best first; the stream is asked for again when that changes it. */
+    fun setCodecs(list: List<String>): Boolean {
+        val shown = (_ui.value as? StreamUi.Streaming)?.codec
+        val same = codecs == list || (list.size == 1 && list[0] == shown)
+        codecs = list
+        return if (same) false else restart()
     }
 
     /** The same stream asked for again, so a new decoder takes it from the first keyframe. */
@@ -156,13 +176,12 @@ class StreamController(
     /** Asks the host to resize the running stream; it answers with a new `stream.ready`, no reconnect. */
     fun selectSize(w: Int, h: Int) { request = request?.copy(w = w, h = h); send(Msg.StreamSize(w, h)) }
 
-    /** Asks for the same stream again at another frame rate and bitrate ceiling, as [setFullColour] does. */
+    /** Another frame rate and bitrate ceiling, from the stream bar. */
     fun setRate(fps: Int, maxKbps: Int): Boolean {
         val r = request ?: return false
         if (r.fps == fps && r.maxKbps == maxKbps) return false
         request = r.copy(fps = fps, maxKbps = maxKbps)
-        timeout?.cancel(); teardown(); send(Msg.StreamStop)
-        ask()
+        change()
         return true
     }
 

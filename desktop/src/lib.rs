@@ -425,6 +425,8 @@ struct App {
     brand_scale: f32,
     input: input::Input,
     dimensions: [usize; 2],
+    /// The picture's size as the computer last announced it.
+    stream_size: [usize; 2],
     stream_fps: u32,
     /// Frames decoded and frames taken to draw in the current second, for the stats strip:
     /// (window start, decoded count at its start, drawn so far, last decoded fps, last drawn fps).
@@ -641,6 +643,7 @@ impl App {
             brand_scale,
             input: Default::default(),
             dimensions: [0, 0],
+            stream_size: [0, 0],
             stream_fps: 60,
             frame_rates: (Instant::now(), 0, 0, 0., 0.),
             video_log: (Instant::now(), 0, 0),
@@ -917,7 +920,7 @@ impl App {
             (None, None, Some(c)) => switch::Start::Saved(c),
             (None, None, None) => switch::Start::Nothing,
         };
-        let (tx, events) = switch::open_session(ctx, options, start);
+        let (tx, events) = switch::open_session(ctx, options, start, self.client.codec_check());
         self.pads.reset_session(tx.clone());
         self.command = Some(tx);
         self.events = Some(events);
@@ -1278,9 +1281,17 @@ impl App {
             }
         }
     }
+    /// The codec or decoder was picked during a stream: the formats that follow from it.
+    fn ask_codecs(&mut self) {self.send(Command::Codecs(self.client.codecs()));}
+    /// The HEVC decoder gave up. A broken one is not tried again with this version of the app.
+    fn note_hevc_fault(&mut self,fault:video::HevcFault) {
+        secpar_client::connlog::note("video","codec",if fault==video::HevcFault::Slow {"HEVC too slow here, asking for H.264"} else {"HEVC failed here, asking for H.264"},0);
+        if fault==video::HevcFault::Broken {self.client.hevc_failed=env!("CARGO_PKG_VERSION").into();self.client.save();}
+    }
     fn ensure_video_decoder(&mut self,ctx:&egui::Context) {
         let preference=self.client.decoder;let fps=self.stream_fps;
-        let worker=self.decoder.get_or_insert_with(||video::Worker::with_frame_rate(ctx.clone(),preference,fps));
+        let check=self.client.codec_check();
+        let worker=self.decoder.get_or_insert_with(||video::Worker::with_frame_rate(ctx.clone(),preference,fps,move||video::expected(&check())));
         worker.set_frame_rate(fps);
         self.video_route.output(Some(worker));
     }
@@ -1370,7 +1381,7 @@ impl App {
                 Event::ColourNotice(line)=>self.colour_note=Some((line,std::time::Instant::now())),
                 Event::StreamInfo{width,height,fps}=>{
                     let first = self.before_stream.is_none();
-                    self.dimensions=[width as usize,height as usize];self.stream_fps=fps;self.resize_wait=None;
+                    self.dimensions=[width as usize,height as usize];self.stream_size=self.dimensions;self.stream_fps=fps;self.resize_wait=None;
                     // A windowed stream takes the stream's shape at half its size; the window's own
                     // size comes back when the stream ends.
                     // A maximised or full-screen window is left as it is.
@@ -1498,10 +1509,8 @@ impl App {
                     if own_end { self.cancel_switch(); } else { self.finish_switch(ctx); }
                 }
                 Event::Video(frame) => {
-                    let preference = self.client.decoder;
-                    let fps=self.stream_fps;
-                    let decoder = self.decoder.get_or_insert_with(|| video::Worker::with_frame_rate(ctx.clone(),preference,fps));
-                    decoder.submit(frame);
+                    self.ensure_video_decoder(ctx);
+                    if let Some(decoder)=&self.decoder {decoder.submit(frame);}
                 }
             }
         }
@@ -1513,6 +1522,10 @@ impl App {
                     secpar_client::connlog::note("video","decoder",backend,0);
                     self.client.active_decoder=Some(backend.into());
                 }
+            }
+            if let Some(fault) = output.hevc_failed {
+                self.note_hevc_fault(fault);
+                self.send(Command::Codecs(vec!["h264".into()]));
             }
             if let Some(error) = output.error {
                 secpar_client::connlog::note("video","stopped",&format!("decoder error: {error}"),0);
@@ -1540,7 +1553,7 @@ impl App {
                 self.frame_rates = (Instant::now(), output.decoded, 0, decoded, drawn);
             }
             if let Some(mut picture) = output.image {
-                picture.packed = self.full_colour && picture.size[1] % 2 == 0;
+                picture.packed = secpar_client::session::packed(picture.size, self.stream_size);
                 self.dimensions = picture.shown_size();
                 let gpu = self.gpu.clone().filter(|handle| !gpu::failed(handle));
                 self.gpu_live = gpu.is_some();

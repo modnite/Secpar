@@ -56,6 +56,22 @@ pub fn full_colour_fits(kbps: u32, (w, h): (u32, u32), fps: u32) -> bool {
 pub fn full_colour_kbps((w, h): (u32, u32), fps: u32) -> u32 {
     (w as u64 * h as u64 * 2 * fps.max(1) as u64 * 7).div_ceil(100_000).min(u32::MAX as u64) as u32
 }
+/// Whether a viewer gets full colour at this picture size, and why not when it asked for it (the
+/// `colour` of its `stream.ready`). `refused`: this screen's encoder turned the taller frame down or
+/// was too slow for it. Encoders take up to 4096 pixels in each direction.
+pub fn full_colour_for(asked: bool, max_kbps: u32, (w, h): (u32, u32), fps: u32, refused: bool) -> (bool, Option<&'static str>) {
+    if !asked {
+        (false, None)
+    } else if !full_colour_fits(max_kbps, (w, h), fps) {
+        (false, Some("bitrate"))
+    } else if w > 4096 || h * 2 > 4096 {
+        (false, Some("size"))
+    } else if refused {
+        (false, Some("encoder"))
+    } else {
+        (true, None)
+    }
+}
 /// Extra delay of video frames (ms above the smallest seen recently, measured by the client from
 /// capture to first packet) that means a queue is filling: two reports in a row cut the bitrate
 /// before the queue overflows into loss or a long delay.
@@ -181,6 +197,18 @@ impl Bitrate {
     /// 5 s the host waits before giving up on full colour (1440p at 60 fps: about 10 s).
     pub fn start_at(&mut self, kbps: u32) {
         self.t.kbps = self.t.kbps.max(kbps).min(self.max);
+    }
+
+    /// A new cap on a running stream (`stream.rate`). A lower one holds at once. A higher one is
+    /// climbed to like any other, except that a stream the old cap held back goes straight up by
+    /// half: the link had room for more than it was given.
+    pub fn set_max(&mut self, max_kbps: u32) {
+        let (old, max) = (self.max, max_kbps.max(500));
+        self.max = max;
+        if self.t.kbps >= old && max > old {
+            self.t.kbps = (self.t.kbps.saturating_mul(3) / 2).min(max);
+        }
+        self.t.kbps = self.t.kbps.min(max);
     }
 
     /// Where the client is: a stream to an address outside the local network shares the host's
@@ -512,6 +540,34 @@ mod tests {
         assert_eq!(small.target().kbps, 20000);
         small.start_at(1000);
         assert_eq!(small.target().kbps, 20000);
+    }
+
+    #[test]
+    fn full_colour_is_decided_for_each_viewer() {
+        let hd = (1920, 1080);
+        assert_eq!(full_colour_for(false, 50_000, hd, 60, false), (false, None));
+        assert_eq!(full_colour_for(true, 50_000, hd, 60, false), (true, None));
+        assert_eq!(full_colour_for(true, 10_000, hd, 60, false), (false, Some("bitrate")));
+        assert_eq!(full_colour_for(true, 200_000, (3840, 2160), 60, false), (false, Some("size")));
+        assert_eq!(full_colour_for(true, 50_000, hd, 60, true), (false, Some("encoder")));
+    }
+
+    #[test]
+    fn a_new_cap_holds_at_once_and_a_higher_one_is_climbed_to() {
+        let mut b = Bitrate::new(10_000, 0);
+        assert_eq!(b.target().kbps, 10_000, "held back by the cap");
+        b.set_max(40_000);
+        assert_eq!(b.target().kbps, 15_000, "half as much again at once, the rest by climbing");
+        for i in 0..400 {
+            b.on_report(Duration::from_millis(100 * i), 0, 5);
+        }
+        assert_eq!(b.target().kbps, 40_000);
+        b.set_max(6_000);
+        assert_eq!(b.target().kbps, 6_000);
+        // A stream its link holds back, not the cap, stays where it is.
+        let mut slow = Bitrate::new(50_000, 0);
+        slow.set_max(80_000);
+        assert_eq!(slow.target().kbps, START_KBPS);
     }
 
     #[test]

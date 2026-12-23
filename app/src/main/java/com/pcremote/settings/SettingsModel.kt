@@ -55,6 +55,15 @@ class SettingsModel(private val kv: KeyValue) {
         get() = kv.get("pcremote_decoder")?.takeIf { it in listOf("auto", "software", "hardware") } ?: "auto"
         set(v) = kv.put("pcremote_decoder", v)
 
+    /** The video format to ask for: "auto", "hevc" or "h264". Picking HEVC gives it another try after a failure. */
+    var codec: String
+        get() = kv.get("pcremote_codec")?.takeIf { c -> CODECS.any { it.first == c } } ?: "auto"
+        set(v) { kv.put("pcremote_codec", v); if (v == "hevc") kv.put("pcremote_codec_failed", "") }
+
+    /** The codec this device failed to decode with this version of the app, or null. An update tries it again. */
+    fun failedCodec(version: Int): String? = kv.get("pcremote_codec_failed")?.takeIf { it.startsWith("$version:") }?.substringAfter(':')
+    fun codecFailed(codec: String, version: Int) = kv.put("pcremote_codec_failed", "$version:$codec")
+
     /** Ask for 4:4:4 colour: sharper coloured text, about twice the video to send. */
     var fullColour: Boolean
         get() = bool("pcremote_full_colour", false)
@@ -114,6 +123,8 @@ class SettingsModel(private val kv: KeyValue) {
         set(v) = kv.put(K_GYRO, v.coerceIn(0.25f, 3f).toString())
 
     companion object {
+        /** The Codec setting, here and in the stream bar. */
+        val CODECS = listOf("auto" to "Automatic", "hevc" to "HEVC", "h264" to "H.264")
         const val K_THEME = "pcremote_theme"
         const val K_ACCENT = "pcremote_accent"
         const val K_ACCENT_CUSTOM = "pcremote_accent_custom"

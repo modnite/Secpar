@@ -297,21 +297,27 @@ struct Encoder {
         return MFX_ERR_NONE;
     }
 
-    /// `mode`: 0 a normal frame, 1 a key frame, 2 start a refresh sweep. 1 when a frame came out,
-    /// 0 when it is still in flight (two frames in flight), below 0 on error.
-    int encode(ID3D11Texture2D* source, uint64_t stamp, unsigned mode, uint64_t* out_stamp, bool* key, uint64_t* timings) {
+    /// A frame that had to come out before the next could go in, for `collect`.
+    bool early = false, early_key = false;
+    uint64_t early_stamp = 0;
+
+    /// Hands a frame to the GPU; `collect` takes what comes out.
+    /// `mode`: 0 a normal frame, 1 a key frame, 2 start a refresh sweep.
+    mfxStatus push(ID3D11Texture2D* source, uint64_t stamp, unsigned mode, uint64_t* timings) {
         if (!source) return MFX_ERR_NULL_PTR;
+        early = false;
         // A slot whose frame is still out has to come back first.
         if (queued.size() == count) {
-            const mfxStatus status = drain(out_stamp, key, timings);
+            const mfxStatus status = drain(&early_stamp, &early_key, timings);
             if (status != MFX_ERR_NONE) return status;
-            // Frame came out, the new one goes in below and stays queued.
-            const int got = 1;
-            const mfxStatus sent = submit(source, stamp, mode, timings);
-            return sent < MFX_ERR_NONE ? sent : got;
+            early = true;
         }
-        const mfxStatus sent = submit(source, stamp, mode, timings);
-        if (sent < MFX_ERR_NONE) return sent;
+        return submit(source, stamp, mode, timings);
+    }
+
+    /// 1 when a frame came out, 0 when it is still in flight (two frames in flight), below 0 on error.
+    int collect(uint64_t* out_stamp, bool* key, uint64_t* timings) {
+        if (early) { early = false; *out_stamp = early_stamp; *key = early_key; return 1; }
         if (queued.size() < count) return 0;
         const mfxStatus status = drain(out_stamp, key, timings);
         return status == MFX_ERR_NONE ? 1 : status;
@@ -372,11 +378,16 @@ void* secpar_qsv_open(ID3D11Device* dev, unsigned codec, unsigned w, unsigned h,
         return nullptr;
     } catch (...) { *status = MFX_ERR_MEMORY_ALLOC; return nullptr; }
 }
-int secpar_qsv_encode(void* ptr, ID3D11Texture2D* tex, uint64_t stamp, unsigned mode, const unsigned char** data,
-                      unsigned* size, uint64_t* out_stamp, bool* key, uint64_t* timings) noexcept {
+int secpar_qsv_submit(void* ptr, ID3D11Texture2D* tex, uint64_t stamp, unsigned mode, uint64_t* timings) noexcept {
+    try {
+        const mfxStatus status = static_cast<Encoder*>(ptr)->push(tex, stamp, mode, timings);
+        return status < MFX_ERR_NONE ? status : 0;
+    } catch (...) { return MFX_ERR_MEMORY_ALLOC; }
+}
+int secpar_qsv_collect(void* ptr, const unsigned char** data, unsigned* size, uint64_t* out_stamp, bool* key, uint64_t* timings) noexcept {
     try {
         auto* enc = static_cast<Encoder*>(ptr);
-        const int got = enc->encode(tex, stamp, mode, out_stamp, key, timings);
+        const int got = enc->collect(out_stamp, key, timings);
         if (got == 1) { *data = enc->bytes.data(); *size = static_cast<unsigned>(enc->bytes.size()); }
         return got;
     } catch (...) { return MFX_ERR_MEMORY_ALLOC; }

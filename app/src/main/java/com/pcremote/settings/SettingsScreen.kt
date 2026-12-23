@@ -85,6 +85,8 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     var fps by remember { mutableIntStateOf(model.frameRate) }
     var bitrate by remember { mutableIntStateOf(model.bitrateMbps) }
     var fullColour by remember { mutableStateOf(model.fullColour) }
+    var codec by remember { mutableStateOf(model.codec) }
+    val hevc = remember { runCatching { "hevc" in com.pcremote.prs.CodecPicker.supported() }.getOrDefault(true) }
     var padKind by remember { mutableStateOf(model.padKind) }
     var escapeKeys by remember { mutableStateOf(model.escapeKeys) }
     var audio by remember { mutableStateOf(model.playHostAudio) }
@@ -127,6 +129,12 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         }
                         Hint("Sharper coloured text, at about twice the data.") {
                             SwitchRow("Full colour (4:4:4)", fullColour) { fullColour = it; model.fullColour = it }
+                        }
+                        Hint("HEVC looks better at the same bitrate. Automatic uses it when both devices can.") {
+                            val codecs = SettingsModel.CODECS.filter { hevc || it.first != "hevc" }
+                            PillsRow("Codec", codecs.map { it.second }, codecs.indexOfFirst { it.first == codec }.coerceAtLeast(0)) { i ->
+                                codec = codecs[i].first; model.codec = codec
+                            }
                         }
                     }
                     GroupText("Sound and clipboard") {

@@ -17,10 +17,21 @@ Bitrate changes apply to the running encoder on all three. FFmpeg's AMF encoder
 only read the bitrate when it opened, so before the native bridge an AMD host
 never lowered its bitrate on a bad connection.
 
-Quick Sync heals a lost H.264 frame with one vertical intra-refresh sweep, started
-on request through a parameter reset, like NVENC's. GPUs without the fixed-function
+NVENC heals a lost frame with one intra-refresh sweep, for H.264 and HEVC. The host
+checks that the sweep carries a recovery point, which clients need to know when the
+picture is whole; without one the encoder goes back to key frames. NVENC writes
+the HEVC count as an unsigned number, so the host rewrites it as the signed one the
+format has. NVENC keeps one reference frame while refreshing: with three, H.264 healed
+and then copied old damage back from a partly healed frame. Quick Sync does
+the same for H.264, started through a parameter reset. GPUs without the fixed-function
 (low power) encoder open without it, with two frames in flight. AMF recovers with
 key frames.
+
+Each viewer has an encoder, up to three. A picture goes to all of them first and the
+results are collected afterwards, so they work side by side on the GPU instead of one
+after another. Bitrate and, on NVENC, frame rate change on the running encoder; the
+others reopen for a new frame rate. Going to or from full colour reopens that
+viewer's encoder only.
 
 The implementation follows the pinned the reference host revision recorded in
 `scripts/encoder-deps.lock.json`, including its Windows hardware-frame setup and
