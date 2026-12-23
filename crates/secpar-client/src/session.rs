@@ -3,6 +3,7 @@ use events::UiEvents;
 use crate::{
     control::{self, Computer, Connected},
     receiver::{Receiver, VideoFrame},
+    relay,
 };
 use base64::Engine;
 use secpar_network::{stun, turn::Turn};
@@ -61,7 +62,8 @@ pub enum Event {
     NearbyDone(String),
     Status(String),
     Video(VideoFrame),
-    Audio {packet:Vec<u8>,received_at:Instant},
+    /// `after_pause`: the first packet after the host was silent ([`SoundPause`]).
+    Audio {packet:Vec<u8>,after_pause:bool,received_at:Instant},
     /// `name`: the standard cursor it is, by CSS name (`text`, `pointer`…), when the host knows.
     CursorShape { png: Vec<u8>, hotspot: [i32; 2], name: Option<String> },
     Displays(Value),
@@ -78,7 +80,9 @@ pub enum Event {
     ColourNotice(String),
     /// Loss in tenths of a percent: `down_loss` host to this device, `up_loss` this device to the host
     /// (None until a host that counts it has answered twice).
-    Stats {rtt_ms:Option<u16>,mbps:f32,received_fps:f32,down_loss:u16,up_loss:Option<u16>},
+    Stats {rtt_ms:Option<u16>,mbps:f32,received_fps:f32,down_loss:u16,up_loss:Option<u16>,
+        /// The delay up to a frame's arrival, once it is known.
+        arrival:Option<secpar_stream::delay::Arrival>},
     /// Latest rumble (large, small motor) the host asked for, per controller id 0..=3.
     Rumble([(u8,u8);4]),
     /// Whether the host can create virtual controllers. Sent once, only when the host listed its abilities.
@@ -116,6 +120,16 @@ pub fn soft_error(v:&Value)->Option<&'static str> {
         _=>None,
     }
 }
+/// Tells a silent host from lost packets: packet numbers go on by one while the capture time jumps.
+#[derive(Default)]
+pub struct SoundPause(Option<(u32,u64)>);
+impl SoundPause {
+    /// Whether the host was silent before this packet.
+    pub fn packet(&mut self,number:u32,capture_us:u64)->bool {
+        let last=self.0.replace((number,capture_us));
+        last.is_some_and(|(n,t)|number==n.wrapping_add(1) && capture_us>=t.saturating_add(20_000))
+    }
+}
 #[derive(Clone)]
 pub struct Options {
     pub width: u32,
@@ -125,7 +139,10 @@ pub struct Options {
     pub discover_public: bool,
     pub audio: bool,
     /// Optional nonblocking audio delivery independent of UI event consumption.
-    pub audio_sink: Option<Arc<dyn Fn(Vec<u8>)+Send+Sync>>,
+    /// The flag marks the first packet after the host was silent ([`SoundPause`]).
+    pub audio_sink: Option<Arc<dyn Fn(Vec<u8>,bool)+Send+Sync>>,
+    /// Whether the sound is played right now. A host sends none while it isn't.
+    pub sound_on: Option<fn()->bool>,
     /// Optional nonblocking decoder delivery independent of UI event consumption.
     pub video_sink: Option<Arc<dyn Fn(VideoFrame)+Send+Sync>>,
     pub clipboard: bool,
@@ -163,6 +180,7 @@ impl Default for Options {
             discover_public: true,
             audio: true,
             audio_sink: None,
+            sound_on: None,
             video_sink: None,
             clipboard: true,
             display: String::new(),
@@ -299,103 +317,11 @@ impl Drop for Peer {
     }
 }
 
-fn now_s() -> u64 {
+pub(crate) fn now_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-/// The relay's address over UDP, and over TLS for networks that block UDP.
-struct TurnCreds {
-    udp: Option<SocketAddr>,
-    tls: Option<(String, u16)>,
-    user: String,
-    pass: String,
-}
-
-/// The account's relay credentials as the stream uses them: UDP to the server, and the same
-/// server over TLS on 443 for networks that block UDP.
-async fn guest_credentials(t: &GuestTurn) -> Option<TurnCreds> {
-    let host = t.server.rsplit_once(':').map(|(h, _)| h.to_string())?;
-    let udp = tokio::net::lookup_host(t.server.as_str()).await.ok()?.find(SocketAddr::is_ipv4);
-    Some(TurnCreds { udp, tls: Some((host, 443)), user: t.user.clone(), pass: t.pass.clone() })
-}
-
-async fn turn_credentials(computer: &Computer) -> Option<TurnCreds> {
-    let r = computer.relay.as_ref()?;
-    let url = r
-        .signed_url(&computer.id, now_s(), "turn")
-        .ok()?
-        .replacen("wss://", "https://", 1);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .build()
-        .ok()?;
-    let body: Value = client
-        .post(url)
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .await
-        .ok()?;
-    let ice = &body["iceServers"];
-    let servers: Vec<_> = ice
-        .as_array()
-        .map(|a| a.iter().collect())
-        .unwrap_or_else(|| vec![ice]);
-    for server in servers {
-        let (Some(user), Some(pass)) = (server["username"].as_str(), server["credential"].as_str())
-        else {
-            continue;
-        };
-        let urls: Vec<_> = server["urls"]
-            .as_array()
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_else(|| server["urls"].as_str().into_iter().collect());
-        let mut creds = TurnCreds { udp: None, tls: None, user: user.into(), pass: pass.into() };
-        for u in &urls {
-            if let Some(rest) = u.strip_prefix("turns:") {
-                let hp = rest.split('?').next().unwrap_or("");
-                let (host, port) = hp.rsplit_once(':').map(|(h, p)| (h, p.parse().unwrap_or(5349))).unwrap_or((hp, 5349));
-                // Port 443 gets through the most firewalls.
-                if creds.tls.as_ref().is_none_or(|(_, p)| *p != 443) {
-                    creds.tls = Some((host.to_string(), port));
-                }
-                continue;
-            }
-            if creds.udp.is_some() || !u.starts_with("turn:") || u.contains("transport=tcp") {
-                continue;
-            }
-            let Some(hp) = u.trim_start_matches("turn:").split('?').next() else { continue };
-            let hp = if hp.contains(':') { hp.to_string() } else { format!("{hp}:3478") };
-            if let Ok(mut addrs) = tokio::net::lookup_host(hp).await {
-                creds.udp = addrs.find(SocketAddr::is_ipv4);
-            }
-        }
-        if creds.udp.is_some() || creds.tls.is_some() {
-            return Some(creds);
-        }
-    }
-    None
-}
-
-/// Allocates on `t`, permits the computer's addresses and keeps the allocation fresh.
-async fn start_relay(t: Arc<Turn>, socket: Arc<UdpSocket>, peers: Vec<SocketAddrV4>, live: Arc<AtomicBool>) -> Option<SocketAddrV4> {
-    let result = tokio::task::spawn_blocking({ let t = t.clone(); let socket = socket.clone(); let peers = peers.clone(); move || { let a = t.allocate(&socket); if a.is_some() { t.permit(&socket, &peers); } a } }).await.ok().flatten();
-    if result.is_some() {
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(200)).await;
-                if !live.load(Ordering::Relaxed) { break; }
-                let (t, s, peers) = (t.clone(), socket.clone(), peers.clone());
-                let _ = tokio::task::spawn_blocking(move || { t.refresh(&s, 600); t.permit(&s, &peers); }).await;
-            }
-        });
-    }
-    result
 }
 fn emit(receiver: &mut Receiver, peer: &Peer, typ: Type, body: &[u8]) -> Result<(), String> {
     let packet = receiver
@@ -428,6 +354,10 @@ impl PathTimes {
         s.sort_unstable();
         s[s.len() / 2]
     }
+    /// The current path's round trip, once there are three samples.
+    fn current_ms(&self) -> Option<u16> {
+        (self.current.len() >= 3).then(|| Self::median(&self.current))
+    }
     /// The other path is clearly quicker: five samples each, 30 % and 20 ms faster by the median.
     fn other_faster(&self) -> bool {
         if self.current.len() < 5 || self.other.len() < 5 {
@@ -436,6 +366,11 @@ impl PathTimes {
         let (cur, other) = (Self::median(&self.current) as u32, Self::median(&self.other) as u32);
         other * 10 < cur * 7 && cur >= other + 20
     }
+}
+
+/// Whether a route goes through a relay: ours (`via`), or the host's by its address.
+fn relayed_by(host_relays: &[SocketAddr], (addr, via): (SocketAddr, bool)) -> bool {
+    via || host_relays.contains(&addr)
 }
 
 /// The line to show when a stream.ready changes full colour that was asked for: off (with the
@@ -613,6 +548,14 @@ pub async fn run_with(
     events.emit(Event::Paired(conn.computer.clone()))?;
     if !conn.caps.is_empty(){events.emit(Event::Caps(conn.caps.clone()))?;events.emit(Event::PadSupport(conn.caps.iter().any(|c|c=="pad")))?;}
     events.emit(Event::Status("Finding a stream route".into()))?;
+    // Reached through the relay service: a direct stream path is far from certain, so the relay's
+    // credentials are fetched now and the relay opens soon after the stream is ready.
+    let remote = conn.direct_host.is_none();
+    let has_relay = conn.computer.relay.is_some() || options.turn.is_some();
+    let mut early_creds = (remote && has_relay).then(|| {
+        let (computer, guest) = (conn.computer.clone(), options.turn.clone());
+        tokio::spawn(async move { relay::credentials(&computer, guest.as_ref(), false).await })
+    });
     let direct = conn.direct_host.clone();
     let discover_public = options.discover_public;
     let (socket, cands) = tokio::task::spawn_blocking(move || {
@@ -670,6 +613,8 @@ pub async fn run_with(
         (None::<u32>, 0u32, 0u32, 0u32, 0u16);
     // Packets expected and missing since the last stats sample, and the host's counts of ours.
     let (mut stats_expected, mut stats_missing) = (0u32, 0u32);
+    let mut sound_pause = SoundPause::default();
+    let mut delay = secpar_stream::delay::Delay::default();
     let mut up_loss = secpar_stream::uplink::Loss::default();
     let mut last_packet = Instant::now();
     let mut received_authenticated=false;
@@ -677,17 +622,21 @@ pub async fn run_with(
     // Timing the other path (direct or relay) against the current one; hosts listing `pathprobe`
     // answer test probes without moving the stream.
     let path_test = conn.caps.iter().any(|c| c == "pathprobe");
-    let (mut relay_for_test, mut relay_ready) = (false, false);
+    // Our relay's address, and whether the host was told: not while a direct path works.
+    let (mut own_relay, mut relay_offered) = (None::<SocketAddrV4>, false);
+    let mut ready_at: Option<Instant> = None;
+    // The host's own relayed addresses: a stream to one of them is relayed too.
+    let mut host_relays: Vec<SocketAddr> = vec![];
     let mut paths = PathTimes::default();
+    let mut direct_paths = relay::DirectTimes::default();
     let mut test_at = Instant::now();
     // After a switch, packets still on their way on the old path must not switch back.
     let mut switched_at: Option<Instant> = None;
     let (turn_tx, mut turn_rx) = mpsc::channel::<Option<SocketAddrV4>>(1);
-    let mut inputs = std::collections::VecDeque::new();
+    let mut inputs = crate::input_log::InputLog::default();
     let mut mic_feed: Option<mpsc::Receiver<(u32, Vec<u8>)>> = None;
     let mut cam_feed: Option<mpsc::Receiver<(u32, Vec<u8>)>> = None;
     let mut rumble=[(0u8,0u8);4];
-    let mut input_id = 0u64;
     let (mut stats_at,mut stats_bytes,mut stats_frames,mut rtt_known)=(Instant::now(),0u64,0u32,false);
     // Every 10 s into the connection log ("Send logs"): what this device received and asked for.
     let (mut log_at,mut log_bytes,mut log_frames,mut log_dropped,mut log_keys,mut log_resends)=(Instant::now(),0u64,0u32,0u64,0u32,0u32);
@@ -695,6 +644,7 @@ pub async fn run_with(
     let mut rtt_window=RttWindow::default();
     // The link line (Wi-Fi signal and rates, or the cable's speed) goes in every 30 s.
     let mut link_at=Instant::now()-Duration::from_secs(25);
+    let mut wired=secpar_network::iface::Wired::default();
     let mut log_hidden=0u64;
     // The control connection may drop under a running stream (a relay or Wi-Fi blip). The video
     // and input keep their own UDP path and the host keeps the stream for twenty seconds, so the
@@ -753,15 +703,11 @@ pub async fn run_with(
                     clipboard_enabled=on;
                     ctl(&mut conn.socket,control_down.is_some(),json!({"t":"clip.sub","on":on})).await?;
                 },
-                Some(Command::Input(mut value))=>{
+                Some(Command::Input(value))=>{
                     let typ=value["t"].as_str().unwrap_or("");
                     if !matches!(typ,"key"|"mouse.move"|"mouse.button"|"mouse.scroll"|"mouse.pos"|"pad"|"pad.off"){continue;}
                     if let Some(r)=receiver.as_mut(){
-                        input_id=input_id.checked_add(1).ok_or("Input sequence exhausted")?;
-                        let object=value.as_object_mut().ok_or("Invalid input event")?;object.insert("i".into(),input_id.into());
-                        inputs.push_back(value);while inputs.len()>3{inputs.pop_front();}
-                        let bytes=serde_json::to_vec(&inputs).map_err(|_|"Invalid input event")?;
-                        emit(r,&peer,Type::Input,&bytes)?;
+                        emit(r,&peer,Type::Input,inputs.push(value,Instant::now()).ok_or("Invalid input event")?)?;
                     }
                 }
             },
@@ -799,7 +745,7 @@ pub async fn run_with(
                         ask_again|=new_format;
                         if clipboard_enabled {ctl(&mut conn.socket,false,json!({"t":"clip.sub","on":true})).await?;}
                         if let Some(kind)=pad_kind_message(&options.pad_kind,&conn.caps) {ctl(&mut conn.socket,false,kind).await?;}
-                        events.emit(Event::Status(if peer.confirmed.is_some_and(|c|c.1){"Relay"}else{"Direct"}.into()))?;
+                        events.emit(Event::Status(if peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)){"Relay"}else{"Direct"}.into()))?;
                     }
                     Err(e) if lost>=RIDE_OUT || refused(&e)=>return Err("Connection closed".into()),
                     Err(_)=>{
@@ -848,13 +794,13 @@ pub async fn run_with(
                         let id=v["session"].as_u64().and_then(|v|u32::try_from(v).ok()).ok_or("Invalid stream session")?;
                         if session_id!=Some(id){
                             let key: [u8;32]=base64::engine::general_purpose::STANDARD.decode(v["key"].as_str().ok_or("Missing stream key")?).map_err(|_|"Invalid stream key")?.try_into().map_err(|_|"Invalid stream key length")?;
-                            receiver=Some(Receiver::new(&key,id));session_id=Some(id);high_seq=None;received=0;inputs.clear();input_id=0;
+                            receiver=Some(Receiver::new(&key,id));session_id=Some(id);high_seq=None;received=0;inputs=Default::default();
                         }
                         if let Some(cands)=v["cands"].as_array(){peer.targets=cands.iter().filter_map(Value::as_str).filter_map(|s|s.parse().ok()).filter(SocketAddr::is_ipv4).take(32).collect();}
                         if let (Some(host),Some(port))=(&conn.direct_host,v["port"].as_u64().and_then(|p|u16::try_from(p).ok())){if let Ok(ip)=host.parse(){let a=SocketAddr::new(ip,port);if !peer.targets.contains(&a){peer.targets.push(a);}}}
-                        peer.permit();
+                        peer.permit();ready_at.get_or_insert_with(Instant::now);
                     }
-                    "stream.cand"=>if let Some(c)=v["c"].as_str().and_then(|s|s.parse::<SocketAddr>().ok()).filter(SocketAddr::is_ipv4){if peer.targets.len()<32 && !peer.targets.contains(&c){crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"turn","host_candidate",0);peer.targets.push(c);peer.permit();}},
+                    "stream.cand"=>if let Some(c)=v["c"].as_str().and_then(|s|s.parse::<SocketAddr>().ok()).filter(SocketAddr::is_ipv4){if host_relays.len()<32 && !host_relays.contains(&c){host_relays.push(c);}if peer.targets.len()<32 && !peer.targets.contains(&c){crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"turn","host_candidate",0);peer.targets.push(c);peer.permit();}},
                     "stream.displays"=>events.emit(Event::Displays(v))?,
                     "rumble"=>if let Some(slot)=v["id"].as_u64().and_then(|i|rumble.get_mut(i as usize)){
                         *slot=(v["lo"].as_u64().unwrap_or(0).min(255) as u8,v["hi"].as_u64().unwrap_or(0).min(255) as u8);
@@ -896,7 +842,7 @@ pub async fn run_with(
                 stats_bytes=stats_bytes.saturating_add(packet.data.len() as u64);
                 let route=Some((packet.from,packet.relayed));
                 let test_reply=h.typ==Type::Probe && h.flags & secpar_stream::header::PATH_TEST!=0;
-                if !test_reply && peer.confirmed!=route && switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(2)) {peer.confirmed=route;crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if packet.relayed{"relay"}else{"direct"},start.elapsed().as_millis() as u64);events.emit(Event::Status(if packet.relayed{"Relay"}else{"Direct"}.into()))?;}
+                if !test_reply && peer.confirmed!=route && switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(2)) {peer.confirmed=route;crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if packet.relayed{"relay"}else{"direct"},start.elapsed().as_millis() as u64);events.emit(Event::Status(if relayed_by(&host_relays,(packet.from,packet.relayed)){"Relay"}else{"Direct"}.into()))?;}
                 last_packet=Instant::now();received_authenticated=true;
                 if high_seq.is_none() && matches!(h.typ,Type::Video|Type::Fec){report_base=h.seq;high_seq=Some(h.seq);}
                 if let Some(high)=high_seq.as_mut(){*high=(*high).max(h.seq);received=received.saturating_add(1);}
@@ -907,16 +853,17 @@ pub async fn run_with(
                         let first=r.assembler.push(h,plain,now);
                         let mut frames:Vec<_>=first.into_iter().collect();
                         while let Some(f)=r.assembler.pop(){frames.push(f);}
-                        for frame in frames {last_frame=frame.id;stats_frames+=1;secpar_stream::timing::mark(secpar_stream::timing::Stage::Arrive);if let Some(sink)=&options.video_sink {sink(frame);}else{events.emit(Event::Video(frame))?;}}
+                        for frame in frames {last_frame=frame.id;delay.frame(start.elapsed().as_micros() as u64,frame.header.capture_us);stats_frames+=1;secpar_stream::timing::mark(secpar_stream::timing::Stage::Arrive);if let Some(sink)=&options.video_sink {sink(frame);}else{events.emit(Event::Video(frame))?;}}
                         for (id,frags) in r.assembler.nacks(now){log_resends+=1;emit(r,&peer,Type::Nack,&secpar_stream::nack::encode(id,&frags))?;}
                     },
                     Type::Audio if plain.len()>8 => {
+                        let after_pause=sound_pause.packet(h.frame_id,u64::from_be_bytes(plain[..8].try_into().unwrap()));
                         let packet=plain[8..].to_vec();
-                        if let Some(sink)=&options.audio_sink{sink(packet);}
-                        else{events.emit(Event::Audio{packet,received_at:Instant::now()})?;}
+                        if let Some(sink)=&options.audio_sink{sink(packet,after_pause);}
+                        else{events.emit(Event::Audio{packet,after_pause,received_at:Instant::now()})?;}
                     },
-                    Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{paths.other(((now-echo)/1000).min(u16::MAX as u64) as u16);}},
-                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());up_loss.on_answer(&plain[16..]);let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_window.add(now-echo);r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
+                    Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{let ms=((now-echo)/1000).min(u16::MAX as u64) as u16;if !packet.relayed && peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)){if !host_relays.contains(&packet.from){direct_paths.answer(packet.from,ms);}}else{paths.other(ms);}}},
+                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());up_loss.on_answer(&plain[16..]);if let Some(again)=inputs.on_answer(&plain[16..],Instant::now()){emit(r,&peer,Type::Input,again)?;}let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_window.add(now-echo);delay.answer(now,now-echo,peer_t,plain.get(32..).unwrap_or_default());r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
                     Type::Cursor if plain.len()>=5=>events.emit(Event::Cursor{x:i16::from_be_bytes(plain[..2].try_into().unwrap()),y:i16::from_be_bytes(plain[2..4].try_into().unwrap()),visible:plain[4]!=0})?,
                     // A stream this device just asked to restart (full colour, another screen) says goodbye
                     // on its way out; the new one follows on the control connection.
@@ -925,13 +872,13 @@ pub async fn run_with(
                     _=>{},
                 }
             },
-            Some(relayed)=turn_rx.recv()=>if relay_for_test {relay_ready=relayed.is_some();} else if let Some(c)=relayed{ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.cand","c":c.to_string()})).await?;},
+            Some(relayed)=turn_rx.recv()=>own_relay=relayed,
             _=tick.tick()=>{
                 events.flush()?;
                 if stats_at.elapsed()>=Duration::from_millis(500) {
                     let seconds=stats_at.elapsed().as_secs_f32();
                     let down_loss=if stats_expected==0 {0} else {(stats_missing as u64*1000/stats_expected as u64).min(1000) as u16};
-                    events.emit(Event::Stats{rtt_ms:rtt_known.then_some(rtt),mbps:stats_bytes as f32*8./seconds/1_000_000.,received_fps:stats_frames as f32/seconds,down_loss,up_loss:up_loss.permille()})?;
+                    events.emit(Event::Stats{rtt_ms:rtt_known.then_some(rtt),mbps:stats_bytes as f32*8./seconds/1_000_000.,received_fps:stats_frames as f32/seconds,down_loss,up_loss:up_loss.permille(),arrival:delay.arrival()})?;
                     (stats_expected,stats_missing)=(0,0);
                     log_bytes+=stats_bytes;log_frames+=stats_frames;
                     stats_at=Instant::now();stats_bytes=0;stats_frames=0;
@@ -966,13 +913,14 @@ pub async fn run_with(
                 }
                 if let Some(r)=receiver.as_mut(){
                     let now=Instant::now();
+                    if let Some(again)=inputs.due(now){emit(r,&peer,Type::Input,again)?;}
                     r.assembler.tick(now);
                     while let Some(frame)=r.assembler.pop(){last_frame=frame.id;stats_frames+=1;if let Some(sink)=&options.video_sink {sink(frame);}else{events.emit(Event::Video(frame))?;}}
                     for (id,frags) in r.assembler.nacks(now){log_resends+=1;emit(r,&peer,Type::Nack,&secpar_stream::nack::encode(id,&frags))?;}
                     if queue_route!=peer.confirmed {queue_route=peer.confirmed;queue.reset(Instant::now());}
                     for (capture_us,arrived) in r.assembler.arrivals.drain(..){queue.add(capture_us,arrived);}
                     if probe_at.elapsed()>Duration::from_millis(if peer.confirmed.is_some(){500}else{200}){probe_at=Instant::now();let mut body=(start.elapsed().as_micros() as u64).to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());emit(r,&peer,Type::Probe,&body)?;}
-                    if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};stats_expected=stats_expected.saturating_add(expected);stats_missing=stats_missing.saturating_add(expected.saturating_sub(received));let mut body=[0;16];body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());body[12..14].copy_from_slice(&queue.take_ms().to_be_bytes());body[14..16].copy_from_slice(&(expected.min(u16::MAX as u32) as u16).to_be_bytes());emit(r,&peer,Type::Report,&body)?;report_base=high_seq.unwrap_or(0);received=0;}
+                    if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};stats_expected=stats_expected.saturating_add(expected);stats_missing=stats_missing.saturating_add(expected.saturating_sub(received));let mut body=[0;17];body[16]=options.sound_on.is_some_and(|on|!on()) as u8|(peer.confirmed.is_some_and(|(a,_)|wired.toward(a.ip())) as u8)<<1;body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());body[12..14].copy_from_slice(&queue.take_ms().to_be_bytes());body[14..16].copy_from_slice(&(expected.min(u16::MAX as u32) as u16).to_be_bytes());emit(r,&peer,Type::Report,&body)?;report_base=high_seq.unwrap_or(0);received=0;}
                     if (r.assembler.needs_keyframe() || r.assembler.recover || events.needs_keyframe()) && idr_at.elapsed()>Duration::from_millis(250){idr_at=Instant::now();log_keys+=1;
                         // Only a lost frame on a refreshing stream: [1], a refresh sweep heals it. Anything else needs a key frame.
                         let sweep=!(r.assembler.needs_keyframe()||events.needs_keyframe());
@@ -980,50 +928,58 @@ pub async fn run_with(
                         emit(r,&peer,Type::Idr,if sweep {&[1]} else {&[]})?;}
                 }
                 if let (Some(r),Some((addr,via)))=(receiver.as_mut(),peer.confirmed) {
-                    // the other path: our relay when direct; direct when relayed through ours
-                    let other_ok=if via {true} else {relay_ready};
-                    if path_test && other_ok && test_at.elapsed()>Duration::from_secs(1) && switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(10)) {
-                        test_at=Instant::now();
-                        let mut body=(start.elapsed().as_micros() as u64).to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());
-                        up_loss.sent_test(r.next_seq());if let Some(pkt)=r.seal_flags(Type::Probe,secpar_stream::header::PATH_TEST,&body){peer.send_on(&pkt,addr,!via);}
-                        if paths.other_faster() {
-                            peer.confirmed=Some((addr,!via));switched_at=Some(Instant::now());paths=PathTimes::default();
-                            crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if via{"switched_direct"}else{"switched_relay"},start.elapsed().as_millis() as u64);
-                            events.emit(Event::Status(if via{"Direct"}else{"Relay"}.into()))?;
-                            // a normal probe on the new path moves the host's stream there
-                            let mut body=(start.elapsed().as_micros() as u64).to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());emit(r,&peer,Type::Probe,&body)?;
+                    let settled=switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(10));
+                    let probe=||{let mut body=(start.elapsed().as_micros() as u64).to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());body};
+                    let mut to=None;
+                    if !path_test || !settled {
+                    } else if relayed_by(&host_relays,(addr,via)) {
+                        // Relayed: try the computer's own addresses, and leave the relay when one answers.
+                        if test_at.elapsed()>direct_paths.every() {
+                            test_at=Instant::now();direct_paths.round();
+                            for target in peer.targets.iter().filter(|a|!host_relays.contains(a)).take(8) {
+                                up_loss.sent_test(r.next_seq());if let Some(pkt)=r.seal_flags(Type::Probe,secpar_stream::header::PATH_TEST,&probe()){peer.send_on(&pkt,*target,false);}
+                            }
                         }
+                        to=paths.current_ms().and_then(|ms|direct_paths.good(ms)).map(|a|(a,false));
+                    } else if own_relay.is_some() && test_at.elapsed()>Duration::from_secs(1) {
+                        test_at=Instant::now();
+                        up_loss.sent_test(r.next_seq());if let Some(pkt)=r.seal_flags(Type::Probe,secpar_stream::header::PATH_TEST,&probe()){peer.send_on(&pkt,addr,true);}
+                        to=paths.other_faster().then_some((addr,true));
+                    }
+                    if let Some(route)=to {
+                        peer.confirmed=Some(route);switched_at=Some(Instant::now());paths=PathTimes::default();direct_paths=Default::default();
+                        crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if route.1{"switched_relay"}else{"switched_direct"},start.elapsed().as_millis() as u64);
+                        events.emit(Event::Status(if route.1{"Relay"}else{"Direct"}.into()))?;
+                        // a normal probe on the new path moves the host's stream there
+                        emit(r,&peer,Type::Probe,&probe())?;
                     }
                 }
                 if ping_at.elapsed()>Duration::from_secs(10){ping_at=Instant::now();ctl(&mut conn.socket,control_down.is_some(),json!({"t":"ping"})).await?;}
                 let test_relay=path_test && peer.confirmed.is_some_and(|c|!c.1) && start.elapsed()>Duration::from_secs(8);
-                if !turn_started && (peer.confirmed.is_none() || test_relay) && start.elapsed()>Duration::from_secs(3) && (conn.computer.relay.is_some() || options.turn.is_some()){
-                    turn_started=true;relay_for_test=peer.confirmed.is_some();let computer=conn.computer.clone();let guest_turn=options.turn.clone();let socket=peer.socket.clone();let slot=peer.turn.clone();let peers:Vec<_>=peer.targets.iter().filter_map(|a|if let SocketAddr::V4(a)=a{Some(*a)}else{None}).collect();let tx=turn_tx.clone();let live=peer.live.clone();
+                let waited=if remote {ready_at.is_some_and(|t|t.elapsed()>relay::REMOTE_WAIT)} else {start.elapsed()>relay::LOCAL_WAIT};
+                if !turn_started && has_relay && (test_relay || peer.confirmed.is_none() && waited) {
+                    turn_started=true;let computer=conn.computer.clone();let guest=options.turn.clone();let early=early_creds.take();let socket=peer.socket.clone();let slot=peer.turn.clone();let peers:Vec<_>=peer.targets.iter().filter_map(|a|if let SocketAddr::V4(a)=a{Some(*a)}else{None}).collect();let tx=turn_tx.clone();let live=peer.live.clone();
                     let packets=peer.packets.clone();
                     tokio::spawn(async move{
-                        let mut allocated=None;
                         // Each relay step goes in the log: a friend's network can stop it anywhere.
                         let log=crate::connlog::Conn::new(&computer.id);
-                        let creds=match &guest_turn { Some(t)=>guest_credentials(t).await, None=>turn_credentials(&computer).await };
-                        log.note("turn",if creds.is_some(){"credentials"}else{"no_credentials"},0);
-                        if let Some(c)=creds{
-                            if let Some(server)=c.udp{
-                                let t=Arc::new(Turn::new(server,c.user.clone(),c.pass.clone()));*slot.lock().unwrap()=Some(t.clone());
-                                allocated=start_relay(t,socket.clone(),peers.clone(),live.clone()).await;
-                            }
-                            // UDP to the relay blocked (many offices): the same relay over TLS on 443.
-                            if let (None,Some((host,port)))=(allocated,c.tls.clone()){
-                                let (frames,to)=(slot.clone(),packets);
-                                let delivered=move|b:&[u8]|{if let Some(t)=frames.lock().unwrap().clone(){if let Some((peer,data))=t.on_packet(b){let _=to.try_send(Packet{data,from:peer.into(),relayed:true});}}};
-                                if let Ok((link,addr))=crate::turn_tls::connect(&host,port,delivered).await{
-                                    let t=Arc::new(Turn::new(addr,c.user,c.pass).with_link(link));*slot.lock().unwrap()=Some(t.clone());
-                                    allocated=start_relay(t,socket,peers,live).await;
-                                }
-                            }
+                        let early=match early {Some(t)=>t.await.ok().flatten(),None=>None};
+                        let mut creds=match early {Some(c)=>Some(c),None=>relay::credentials(&computer,guest.as_ref(),false).await};
+                        let mut allocated=None;
+                        for fresh in [false,true] {
+                            if fresh {creds=relay::credentials(&computer,guest.as_ref(),true).await;}
+                            log.note("turn",if creds.is_some(){"credentials"}else{"no_credentials"},0);
+                            let Some(c)=creds.take() else {break};
+                            let packets=packets.clone();
+                            allocated=relay::open(c,socket.clone(),slot.clone(),peers.clone(),live.clone(),move|peer,data|{let _=packets.try_send(Packet{data,from:peer.into(),relayed:true});}).await;
+                            if allocated.is_some() || guest.is_some() {break;}
                         }
                         log.note("turn",if allocated.is_some(){"allocated"}else{"not_allocated"},log.began().elapsed().as_millis() as u64);
                         let _=tx.send(allocated).await;
                     });
+                }
+                if let (Some(c),false,None,None)=(own_relay,relay_offered,peer.confirmed,control_down) {
+                    relay_offered=true;ctl(&mut conn.socket,false,json!({"t":"stream.cand","c":c.to_string()})).await?;
                 }
             }
         }
@@ -1108,5 +1064,18 @@ mod colour_notice_tests {
         assert_eq!(colour_notice(Some(true),false,Some("encoder")).as_deref(),Some("Full colour off · host encoder too slow"));
         assert_eq!(colour_notice(Some(true),false,None).as_deref(),Some("Full colour off"));
         assert_eq!(colour_notice(Some(false),true,None).as_deref(),Some("Full colour on"));
+    }
+}
+#[cfg(test)]
+mod sound_pause_tests {
+    use super::SoundPause;
+    #[test]
+    fn a_silent_host_is_told_from_lost_packets() {
+        let mut p=SoundPause::default();
+        assert!(!p.packet(0,1_000_000),"first packet");
+        assert!(!p.packet(1,1_010_000));
+        assert!(p.packet(2,5_000_000),"silent for four seconds");
+        assert!(!p.packet(6,5_040_000),"three packets lost");
+        assert!(!p.packet(5,5_030_000),"late packet");
     }
 }

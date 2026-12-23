@@ -8,6 +8,11 @@ pub struct Dedup {
 }
 
 impl Dedup {
+    /// The newest event seen (0: none yet), for the client's repeats.
+    pub fn last(&self) -> u64 {
+        self.last.unwrap_or(0)
+    }
+
     /// Events from one INPUT payload that were not applied yet, in `i` order, sanitised.
     pub fn take(&mut self, payload: &[u8]) -> Vec<ClientMsg> {
         let Ok(items) = serde_json::from_slice::<Vec<serde_json::Value>>(payload) else { return Vec::new() };

@@ -237,6 +237,7 @@ impl App {
             chroma444: self.client.full_colour,
             turn: None,
             audio_sink: Some(audio_route.sink()),
+            sound_on: Some(audio::audible),
             video_sink: Some(video_route.sink()),
             clipboard: self.client.clipboard,
             ..self.options.clone()
@@ -340,6 +341,7 @@ impl App {
         self.pads.set_stream(false, false, || {});
         self.notice = None; self.pad_unsupported = false; self.colour_note = None; self.resize_wait = None;
         self.stream_stats = None; self.stream_loss = None; self.rtt_history.clear();
+        self.delay.clear(); delay::reset();
         self.frame_rates = (Instant::now(), 0, 0, 0., 0.);
         self.video_log = (Instant::now(), 0, 0);
         self.client.active_decoder = None;
@@ -380,7 +382,7 @@ mod tests {
         for x in 0..500 { hold(&mut held, Event::Cursor { x, y: 1, visible: true }); }
         hold(&mut held, Event::StreamInfo { width: 1920, height: 1080, fps: 60 });
         hold(&mut held, Event::StreamInfo { width: 1280, height: 720, fps: 60 });
-        hold(&mut held, Event::Stats { rtt_ms: Some(5), mbps: 1., received_fps: 60., down_loss: 0, up_loss: None });
+        hold(&mut held, Event::Stats { rtt_ms: Some(5), mbps: 1., received_fps: 60., down_loss: 0, up_loss: None, arrival: None });
         hold(&mut held, Event::NearbyAsk("1".into(), "Phone".into()));
         hold(&mut held, Event::NearbyAsk("2".into(), "Tablet".into()));
         assert_eq!(held.len(), 4);

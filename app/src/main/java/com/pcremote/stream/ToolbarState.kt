@@ -13,6 +13,8 @@ class ToolbarState {
     var perfText by mutableStateOf("")
     /** Every number of the stream, for the Stats for nerds page. */
     var perfDetails by mutableStateOf("")
+    /** Where the stream's delay comes from: each part's name and ms. */
+    var delay by mutableStateOf<List<Pair<String, Float>>>(emptyList())
     /** The stream's recent round trips in ms, oldest first: the ping bars in the stats strip. */
     var rttHistory by mutableStateOf<List<Int>>(emptyList())
     var showPerf by mutableStateOf(false)

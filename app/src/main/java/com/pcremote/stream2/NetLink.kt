@@ -14,6 +14,13 @@ import android.os.Build
  * matched with a weak signal or a slow link.
  */
 object NetLink {
+    /** On a cable, with no VPN over it. */
+    fun wired(ctx: Context): Boolean = runCatching {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+        caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    }.getOrDefault(false)
+
     fun describe(ctx: Context): String? = runCatching {
         val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return null
         val net = cm.activeNetwork ?: return "link: no network"

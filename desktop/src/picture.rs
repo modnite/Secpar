@@ -20,6 +20,8 @@ pub struct Picture {
     pub y: Vec<u8>,
     /// `ceil(w/2) * 2 * ceil(h/2)` bytes, U then V per chroma sample.
     pub uv: Vec<u8>,
+    /// When the decoder was done with it, for the stats.
+    pub decoded: Option<std::time::Instant>,
     /// Hardware decoding: the planes stay on the graphics card and `y`/`uv` are empty.
     pub gpu: Option<crate::video::GpuFrame>,
 }
@@ -60,7 +62,7 @@ impl Picture {
                 uv.push(vr[x]);
             }
         }
-        Some(Self { size, y: luma, uv, packed: false, gpu: None })
+        Some(Self { size, y: luma, uv, packed: false, decoded: None, gpu: None })
     }
 
     pub fn from_nv12(size: [usize; 2], y: (&[u8], usize), uv: (&[u8], usize)) -> Option<Self> {
@@ -80,7 +82,7 @@ impl Picture {
         for row in 0..ch {
             chroma_plane.extend_from_slice(&uv.0[row * uv.1..row * uv.1 + cw * 2]);
         }
-        Some(Self { size, y: luma, uv: chroma_plane, packed: false, gpu: None })
+        Some(Self { size, y: luma, uv: chroma_plane, packed: false, decoded: None, gpu: None })
     }
 
     /// Review-only: eight limited-range BT.709 colour bars for checking the shader.
@@ -107,12 +109,12 @@ impl Picture {
                 uv.push(v.round() as u8);
             }
         }
-        Self { size: [w, h], y, uv, packed: false, gpu: None }
+        Self { size: [w, h], y, uv, packed: false, decoded: None, gpu: None }
     }
 
     /// A picture that stays on the graphics card (video/dxgl.rs, video/linux/surface.rs, video/mac.rs).
     pub fn on_gpu(size: [usize; 2], frame: crate::video::GpuFrame) -> Self {
-        Self { size, y: Vec::new(), uv: Vec::new(), packed: false, gpu: Some(frame) }
+        Self { size, y: Vec::new(), uv: Vec::new(), packed: false, decoded: None, gpu: Some(frame) }
     }
 
     pub fn chroma_size(&self) -> [usize; 2] {
@@ -199,7 +201,7 @@ mod tests {
                 uv[(r * (w / 2) + x / 2) * 2 + (x & 1)] = cr;
             }
         }
-        let p = Picture { size: [w, h * 2], y, uv, packed: true, gpu: None };
+        let p = Picture { size: [w, h * 2], y, uv, packed: true, decoded: None, gpu: None };
         assert_eq!(p.shown_size(), [w, h]);
         let red = p.rgb_at(2, 1, Matrix::Bt709);
         let blue = p.rgb_at(3, 1, Matrix::Bt709);

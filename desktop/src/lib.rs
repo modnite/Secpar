@@ -22,6 +22,7 @@ mod client_settings;
 mod video;
 mod picture;
 mod present;
+mod delay;
 mod previews;
 mod gpu;
 mod audio;
@@ -436,6 +437,8 @@ struct App {
     video_log: (Instant, u64, u32),
 
     stream_stats: Option<(Option<u16>,f32,f32)>,
+    /// Where the delay comes from, part by part.
+    delay: delay::Parts,
     /// Packet loss in tenths of a percent: down (host to here), up (here to host, None from older hosts).
     stream_loss: Option<(u16,Option<u16>)>,
     /// The stream's recent round trips, oldest first: the ping bars in the stats strip.
@@ -649,6 +652,7 @@ impl App {
             video_log: (Instant::now(), 0, 0),
 
             stream_stats: None,
+            delay: Vec::new(),
             stream_loss: None,
             rtt_history: Default::default(),
             options,
@@ -709,7 +713,9 @@ impl App {
             app.texture=Some(ctx.load_texture("Stream sample",image,TextureOptions::LINEAR));
             app.client.device_cursors=std::env::var_os("SECPAR_REVIEW_DEVICE_CURSORS").is_some();
             app.dimensions=[1280,720];app.stream_fps=60;app.status="Direct".into();
-            app.client.active_decoder=Some("H.264 · software".into());app.stream_stats=Some((Some(6),18.4,60.));app.stream_loss=Some((4,Some(0)));app.rtt_history=[6,7,6,8,7,6,31,7,8,7,6,7,8,7,6,6].map(Some).into_iter().collect();
+            app.client.active_decoder=Some("H.264 · software".into());app.stream_stats=Some((Some(6),18.4,60.));app.stream_loss=Some((4,Some(0)));
+            app.delay=if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("old-host")) {vec![("Host and network",14.2),("Decode",4.1)]} else {vec![("Capture",2.1),("Encode",4.),("Send",5.2),("Network",3.),("Decode",4.1),("Display",7.8)]};
+            app.rtt_history=[6,7,6,8,7,6,31,7,8,7,6,7,8,7,6,6].map(Some).into_iter().collect();
             app.displays=vec![("1".into(),"Display 1".into()),("2".into(),"Display 2".into())];app.display="1".into();
             // A host that offers microphones and cameras, so the bar shows those buttons.
             app.host_caps=vec!["mic".into(),"cam".into()];
@@ -891,11 +897,13 @@ impl App {
         self.clipboard=clipboard.then(secpar_clipboard::Bridge::start);
         self.notice=None;self.connection_error=None;self.pad_unsupported=false;
         self.stream_stats=None;self.stream_loss=None;self.rtt_history.clear();
+        self.delay.clear();delay::reset();
         let options = Options {
             audio: self.client.audio && guest.as_ref().is_none_or(|g|g.allows("audio")),
             chroma444: self.client.full_colour,
             turn: guest.as_ref().and_then(|g| g.turn.clone()),
             audio_sink:Some(self.audio_route.sink()),
+            sound_on:Some(audio::audible),
             video_sink:Some(self.video_route.sink()),
             clipboard,
             ..self.options.clone()
@@ -1367,11 +1375,11 @@ impl App {
                 },
                 Event::Managed(on) => { self.managed_stream=on; }
                 Event::Notice(text) => self.notice=Some(text),
-                Event::Audio{packet,received_at} => {
+                Event::Audio{packet,after_pause,received_at} => {
                     // A covered window may resume with a few old events queued.
                     // Skip stale compressed audio instead of replaying it late.
                     if received_at.elapsed()<=Duration::from_millis(200) {
-                        if let Some(audio)=self.audio.as_mut(){audio.packet(&packet);}
+                        if let Some(audio)=self.audio.as_mut(){audio.packet(&packet,after_pause);}
                     }
                 }
                 Event::AudioUnavailable(error)=>self.notice=Some(format!("Host audio: {error}")),
@@ -1402,7 +1410,8 @@ impl App {
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(width as f32 / 2. / scale, height as f32 / 2. / scale)));
                     }
                 },
-                Event::Stats{rtt_ms,mbps,received_fps,down_loss,up_loss}=>{
+                Event::Stats{rtt_ms,mbps,received_fps,down_loss,up_loss,arrival}=>{
+                    self.delay=delay::parts(arrival);
                     self.stream_stats=Some((rtt_ms,mbps,received_fps));
                     self.stream_loss=Some((down_loss,up_loss));
                     if rtt_ms.is_some() {
@@ -1563,7 +1572,10 @@ impl App {
                         // The texture only marks a live stream; the shader draws the picture.
                         egui::ColorImage::new([1, 1], vec![Color32::BLACK])
                     }
-                    None => picture.to_color_image(picture::Matrix::Bt709),
+                    None => {
+                        if let Some(at)=picture.decoded {delay::drawn(at.elapsed());}
+                        picture.to_color_image(picture::Matrix::Bt709)
+                    }
                 };
                 if let Some(texture) = self.texture.as_mut() {
                     texture.set(image, TextureOptions::LINEAR);

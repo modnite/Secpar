@@ -70,7 +70,15 @@ struct Shared {
     history: Mutex<secpar_stream::nack::History>,
     /// This host's own encode-and-send delay, taken off the client's queueing reports.
     host_delay: Mutex<secpar_host_core::bitrate::HostDelay>,
+    /// How long frames take through this computer, for the client's stats.
+    times: Mutex<secpar_stream::delay::HostTimes>,
+    /// The client isn't playing the sound, by its last report.
+    muted: AtomicBool,
+    /// How long this viewer's packets are spread over.
+    spread: secpar_host_core::spread::Spread,
 }
+/// The computer's sound, captured once for every viewer.
+static SOUND: secpar_host_core::sound::Hub = secpar_host_core::sound::Hub::new();
 /// How long a new candidate keeps the punching going (docs/remote-protocol.md).
 const PUNCH_FOR: Duration = Duration::from_secs(10);
 /// Credentials for a TURN relay of our own (`/v1/turn?role=host`); None when this host has no relay access.
@@ -164,6 +172,8 @@ pub struct Options {
     pub mic: SharedMic,
     /// The client's camera on this computer, once `dev.start` made it: CAM packets go here.
     pub cam: SharedCam,
+    /// Whose stream this is, for the bitrate it starts at.
+    pub device: String,
 }
 /// Shared between the control connection (which makes and removes it) and the media channel.
 pub type SharedMic = Arc<Mutex<Option<crate::mic::Mic>>>;
@@ -284,6 +294,7 @@ impl Stream {
         // Starts below the client's cap and follows its reports, like the Windows host: a fixed rate
         // above the path's upload queues up in the router and the picture falls seconds behind.
         let mut bitrate = Bitrate::new(options.kbps, 0);
+        bitrate.remember(&options.device);
         // A screen already streaming to another viewer: join its capture and encoder.
         // Full colour only when the client's bitrate can carry the taller frame (see full_colour_fits).
         let full_colour = options.chroma444
@@ -354,6 +365,9 @@ impl Stream {
             link: Arc::new(Link::new()),
             history: Mutex::default(),
             host_delay: Mutex::default(),
+            times: Mutex::default(),
+            muted: AtomicBool::new(false),
+            spread: Default::default(),
         });
         // Before the receive thread starts: STUN reads its answer from this socket. The router
         // mapping and the reflexive address are found at once.
@@ -475,11 +489,15 @@ impl Stream {
                         if rx_shared.peer.lock().unwrap().replace(from) != Some(from) {
                             eprintln!("secpar: stream: device answered from {from} ({})", if relayed.is_some() { "relay" } else { "direct" });
                         }
-                        // Bytes 16-23: what reached us, for the client's loss on the way up.
-                        let mut reply = [0u8; 24];
+                        // Bytes 16-23: what reached us, for the client's loss on the way up. Bytes 24-31:
+                        // the newest input event seen, so the client repeats one that got lost. Bytes
+                        // 32-37: how long frames take through this computer.
+                        let mut reply = [0u8; 38];
                         reply[..8].copy_from_slice(&now_us().to_be_bytes());
                         reply[8..16].copy_from_slice(&p[..8]);
-                        reply[16..].copy_from_slice(&up.tail());
+                        reply[16..24].copy_from_slice(&up.tail());
+                        reply[24..32].copy_from_slice(&seen.unwrap_or(0).to_be_bytes());
+                        reply[32..].copy_from_slice(&rx_shared.times.lock().unwrap().tail());
                         rx_shared.send(header(Type::Probe, 0), &reply);
                     }
                     Type::Input => {
@@ -494,9 +512,18 @@ impl Stream {
                         rx_shared.idr.store(true, Ordering::Relaxed);
                     }
                     Type::Report => {
+                        rx_shared.muted.store(secpar_host_core::sound::report_muted(&p), Ordering::Relaxed);
                         if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
                             let host = rx_shared.host_delay.lock().unwrap().take_ms();
+                            let seen = secpar_host_core::spread::Seen {
+                                from, relayed: rx_shared.link.crosses_relay(&from), wired: secpar_host_core::spread::report_wired(&p),
+                                loss_permille: loss, queue_ms: queue.saturating_sub(host),
+                            };
+                            if let Some(ms) = rx_shared.spread.on_report(seen) {
+                                eprintln!("secpar: stream: packets now spread over {ms} ms (loss {loss}‰, queue {} ms)", seen.queue_ms);
+                            }
                             bitrate.set_peer(from.ip());
+                            bitrate.set_relayed(rx_shared.link.crosses_relay(&from));
                             if let Some(t) = bitrate.on_report_counted(begun.elapsed(), loss, rtt, queue, host, packets) {
                                 rx_shared.kbps.store(t.kbps, Ordering::Relaxed);
                                 rx_shared.fec.store(t.fec, Ordering::Relaxed);
@@ -506,6 +533,7 @@ impl Stream {
                     Type::Nack => {
                         if let Some((frame_id, frags)) = secpar_stream::nack::decode(&p) {
                             bitrate.on_nack(begun.elapsed(), frame_id);
+                            rx_shared.spread.on_nack();
                             rx_shared.resend(frame_id, &frags);
                         }
                     }
@@ -559,13 +587,15 @@ impl Stream {
         let resize = Arc::new(Mutex::new(None::<(u32, u32)>));
         let rate = Arc::new(Mutex::new(None::<Rate>));
         // Its own thread paces this viewer's packets out, so a slow one never holds up the others.
-        let (send, packets_rx) = std::sync::mpsc::sync_channel::<group::Packets>(3);
+        let (send, packets_rx) = std::sync::mpsc::sync_channel::<group::Outgoing>(3);
         let sender_shared = shared.clone();
         std::thread::spawn(move || {
-            while let Ok(packets) = packets_rx.recv() {
+            while let Ok((packets, (encode, encoded))) = packets_rx.recv() {
                 group::pace(&sender_shared, &packets);
                 if let Some(fh) = packets.first().filter(|(h, _)| h.typ == Type::Video && h.frag == 0).and_then(|(_, p)| FrameHeader::decode(p)) {
-                    sender_shared.host_delay.lock().unwrap().add(fh.capture_us, crate::now_us());
+                    let sent = crate::now_us();
+                    sender_shared.host_delay.lock().unwrap().add(fh.capture_us, sent);
+                    sender_shared.times.lock().unwrap().add(fh.capture_us, encode, encoded, sent);
                 }
             }
         });
@@ -602,7 +632,16 @@ impl Stream {
             let audio_shared = shared.clone();
             let audio_out = out.clone();
             std::thread::spawn(move || {
-                if let Err(e) = audio::run(audio_shared) {
+                let sound = SOUND.join(|feed| {
+                    std::thread::spawn(move || {
+                        if let Err(e) = audio::run(feed.stop(), |opus, us| feed.send(opus, us)) { feed.fail(&e); }
+                    });
+                });
+                let played = sound.play(&audio_shared.stop, &audio_shared.muted, |n, packet| {
+                    audio_shared.send(header(Type::Audio, n), packet);
+                    true
+                });
+                if let Err(e) = played {
                     audio_out.send(ServerMsg::error(
                         "audio_unavailable",
                         &e,
@@ -666,6 +705,7 @@ impl Stream {
     /// our relay. When we have no relay yet, get one too so both ends talk relay-to-relay
     /// (carrier NATs), and tell the phone our relayed address.
     pub fn add_candidate(&self, peer: SocketAddr) {
+        self.shared.link.device_relay(peer);
         self.shared.link.punch([peer], PUNCH_FOR);
         self.shared.probe_to(peer);
         self.shared.link.permit_in_background(&self.shared.socket, peer);
@@ -790,16 +830,16 @@ mod audio {
         sink.filter(|s|!s.is_empty()).map(|s|format!("{s}.monitor"))
             .ok_or_else(||"No default system audio output is available".into())
     }
-    pub fn run(shared: Arc<Shared>) -> Result<(), String> {
+    pub fn run(stop: &AtomicBool, send: impl FnMut(&[u8], u64)) -> Result<(), String> {
         let monitor=default_monitor()?;
         let source = gst::ElementFactory::make("pulsesrc")
             .property("device", monitor)
             .property("do-timestamp", true)
             .build()
             .map_err(|_| "Install GStreamer PulseAudio support")?;
-        run_source(shared,source)
+        run_source(stop,send,source)
     }
-    pub(super) fn run_source(shared: Arc<Shared>,source: gst::Element) -> Result<(),String> {
+    pub(super) fn run_source(stop: &AtomicBool,mut send: impl FnMut(&[u8], u64),source: gst::Element) -> Result<(),String> {
         let convert = gst::ElementFactory::make("audioconvert")
             .build()
             .map_err(|_| "Missing audio converter")?;
@@ -842,8 +882,8 @@ mod audio {
                 .set_bitrate(opus::Bitrate::Bits(128000))
                 .map_err(|_| "Could not configure Opus encoder")?;
             let mut frames = secpar_host_core::audio::AudioFrames::default();
-            let mut id = 0u32;
-            while !shared.stop.load(Ordering::Relaxed) {
+            let mut silence = secpar_host_core::sound::SilenceGate::default();
+            while !stop.load(Ordering::Relaxed) {
                 let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(100))
                 else {
                     if let Some(error)=output_error(&pipeline) {return Err(error);}
@@ -863,14 +903,13 @@ mod audio {
                     .map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
                 frames.push(&pcm, capture_us);
                 while let Some((frame, capture_us)) = frames.next_frame() {
-                    let mut packet = [0u8; 1100];
-                    let n = encoder
-                        .encode_float(&frame, &mut packet)
-                        .map_err(|_| "Could not encode audio")?;
-                    let mut payload = capture_us.to_be_bytes().to_vec();
-                    payload.extend_from_slice(&packet[..n]);
-                    shared.send(header(Type::Audio, id), &payload);
-                    id = id.wrapping_add(1);
+                    for (frame, capture_us) in silence.frame(frame, capture_us) {
+                        let mut packet = [0u8; 1100];
+                        let n = encoder
+                            .encode_float(&frame, &mut packet)
+                            .map_err(|_| "Could not encode audio")?;
+                        send(&packet[..n], capture_us);
+                    }
                 }
             }
             Ok(())
@@ -927,7 +966,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["plug 1", "update 1 4096 255", "unplug 1"], "id 9 is out of range and ignored");
     }
     pub(super) fn synthetic_shared()->Arc<Shared> {
-        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default()})
+        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),spread:Default::default()})
     }
     /// The receive loop's job for a relay: the TURN server's answers go to the link.
     fn serve_relay_answers(shared: &Arc<Shared>) {
@@ -1027,7 +1066,7 @@ mod tests {
             .property("server","unix:/tmp/secpar-no-audio-review-server")
             .property("device","secpar_missing_monitor.monitor").build().unwrap();
         let shared=synthetic_shared();
-        let error=audio::run_source(shared.clone(),source).expect_err("Missing virtual output must fail");
+        let error=audio::run_source(&shared.stop,|_,_|{},source).expect_err("Missing virtual output must fail");
         eprintln!("Synthetic host audio startup failure: {error}");
         assert!(!shared.stop.load(Ordering::Relaxed),"Optional audio must not stop media");
         let receiver=UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1045,7 +1084,7 @@ mod tests {
         let source=gst::parse::bin_from_description("audiotestsrc is-live=true ! identity error-after=2",true).unwrap();
         let shared=synthetic_shared();
         let started=Instant::now();
-        let error=audio::run_source(shared.clone(),source.upcast()).expect_err("Synthetic source must fail");
+        let error=audio::run_source(&shared.stop,|_,_|{},source.upcast()).expect_err("Synthetic source must fail");
         eprintln!("Synthetic asynchronous host audio failure: {error}");
         assert!(started.elapsed()<Duration::from_secs(3),"Asynchronous failure must not loop forever");
         assert!(error.contains("System audio capture stopped"),"{error}");

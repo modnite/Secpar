@@ -77,10 +77,10 @@ All integers are big-endian.
 | 2 | FEC | host→phone | one parity shard (1152 bytes) |
 | 3 | AUDIO | host→phone | `captureUs` u64 ‖ one Opus packet (48 kHz stereo, 10 ms) |
 | 4 | INPUT | phone→host | UTF-8 JSON array of input events (see below) |
-| 5 | REPORT | phone→host | 16 bytes, see below |
+| 5 | REPORT | phone→host | 17 bytes, see below |
 | 6 | IDR | phone→host | empty: "send a keyframe" |
 | 7 | CURSOR | host→phone | `x` i16 ‖ `y` i16 (stream pixel coordinates) ‖ `visible` u8 |
-| 8 | PROBE | both | `t` u64 (sender's monotonic µs) ‖ `echo` u64 (last `t` received from the peer, or 0); host answers from 4.3.3 add `received` u32 ‖ `high` u32: client packets that reached the host (path tests left out) and the highest packet number among them, for the client's loss on the way up |
+| 8 | PROBE | both | `t` u64 (sender's monotonic µs) ‖ `echo` u64 (last `t` received from the peer, or 0); host answers from 4.3.3 add `received` u32 ‖ `high` u32: client packets that reached the host (path tests left out) and the highest packet number among them, for the client's loss on the way up; hosts after 4.3.5 add `input` u64: the newest input event they have seen (0: none), then `capture`, `encode` and `send`, u16 each: how long frames took through the host since its last answer, on average, in tenths of a millisecond (all 0: no frames). `capture` runs until the encoder gets the picture, `send` until the frame's last packet is out |
 | 9 | BYE | both | empty |
 | 10 | NACK | phone→host | lost video packets to send again (`secpar-stream/src/nack.rs`) |
 | 11 | MIC | phone→host | `captureUs` u64 ‖ one Opus packet (48 kHz mono, 20 ms); `frameId` = the client's mic packet number. Only after `dev.ready` for `mic`, see Microphone below |
@@ -109,6 +109,8 @@ All integers are big-endian.
 
 ### Audio
 - One Opus packet per datagram, with no FEC (Opus packet loss concealment covers gaps).
+- The host captures and encodes its sound once for all viewers. After 2 s of silence it stops encoding and sending; when sound returns it first sends 20 ms of silence, then the sound from its first sample.
+- `frameId` counts only packets sent. A `captureUs` that jumps while `frameId` goes on by one means the host was silent (or the client muted), not that packets were lost, so clients don't count the buffer running dry there as jitter.
 - The phone plays packets as they arrive, with a 20–60 ms adaptive buffer.
 
 ### Microphone (phone→host)
@@ -140,6 +142,8 @@ The same `dev.start`/`dev.ready`/`dev.stop` exchange with `"kind":"cam"`. The ho
 ```
 - Events use the same shapes as the agent input messages in `docs/protocol.md` (`mouse.*`, `key`, `text`, `pad`), plus `"i"`: a per-session increasing event id. Hosts apply `pad` and `pad.off` to the same virtual controllers as the agent connection (Windows and Linux).
 - Every packet carries the newest event plus the previous two (so each event is sent 3×), and the host applies each `i` only once. `mouse.move` is relative, so duplicates must never be re-applied.
+- Presses and releases (`key`, `mouse.button`, `text`, `pad.off`) stay in every INPUT packet for 300 ms, at most eight of them.
+- When nothing newer is sent, the newest events go again 20, 60, 140 and 300 ms after a press, release or `pad`. After that the client compares each PROBE answer's `input` with its newest `i`, and sends again while the host is behind, for up to 10 s.
 
 ### REPORT (phone→host, every 100 ms)
 | Field | Size | Meaning |
@@ -151,6 +155,9 @@ The same `dev.start`/`dev.ready`/`dev.stop` exchange with `"kind":"cam"`. The ho
 | `rttMs` | u16 | from PROBE echo |
 | `queueMs` | u16 | frame queueing delay above the recent minimum (0: not measured) |
 | `packets` | u16 | packets the report period covers (0: not counted; older clients) |
+| `flags` | u8 | bit 0: the client isn't playing the sound (muted or volume 0), so the host sends no AUDIO packets. Bit 1: the client is on a cable. Absent from older clients |
+
+A host spreads a frame's packets over 3 ms. When the client says it is on a cable, the host is too, and the path is direct on the local network, it goes to 2 ms after 10 s without a lost packet or a late frame, and to 1 ms after 10 s more. The first loss, resend or report with 5 ms or more of network queueing puts it back to 3 ms for the rest of the stream.
 
 ### PROBE and connection setup
 - The phone sends PROBE every 200 ms from the socket it will receive on, until it gets the first VIDEO packet, then once a second as keepalive.
@@ -160,7 +167,10 @@ The same `dev.start`/`dev.ready`/`dev.stop` exchange with `"kind":"cam"`. The ho
 ### Adaptive bitrate (host)
 - Clients that send `packets` are judged by packets over the last second (10 reports), and only once that holds 200 packets: a still screen sends a few packets per report, and one lost packet there used to read as 10-50% loss and cut the rate (a visible pulse). With counts: loss below 2% climbs, 2-10% holds the rate and sets FEC to about twice the loss (5-50%), above 10% without queueing steps down ×0.85 (not below 6 Mbps), and loss with queueing cuts ×0.75. The rules below apply to clients that don't send counts.
 - Loss above 2% over 300 ms → FEC up to 25% (50% above 10% loss), and bitrate × 0.75 when above 6 Mbps or when RTT shows queueing. Below 6 Mbps without queueing, loss is treated as random (radio) loss and answered with FEC only.
-- Streams start at 12 Mbps (or `maxKbps` if lower).
+- Streams start at 12 Mbps (or `maxKbps` if lower). A device that streamed on this network before (same /24 or /64, same path: direct or relayed) starts at 80% of the rate it settled at then. A start above 12 Mbps is on trial for 2 s: a congestion cut or a report with over 2% loss puts it back to 12 Mbps, and the host forgets the rate.
+- What a stream settled at is learned from 10 s on: the rate averaged over about 10 s after a congestion cut, otherwise at most 1.5x what was really sent in the busiest second. The host keeps up to 64 rates in `rates.json` beside its settings, for a week.
+- Through a relay (the host's or the device's) the video stays at or below 22.8 Mbps at 5% FEC, less with more FEC. The relay gate passes 3,000 packets a second, and 400 of those are kept for sound, the pointer, resends and key frames.
+- After a cut for queueing, FEC above 5% counts inside the bitrate, so video and FEC together stay at the rate the cut chose. This ends 10 s after the last such cut, and the video climbs on from where it was.
 - Loss below 0.5% and stable RTT for 1 s → bitrate × 1.10, up to `maxKbps`.
 - Smoothed RTT (EWMA, 1/8 per report) above the session minimum by more than max(30 ms, half the minimum), for 3 reports in a row → treated as congestion (× 0.85). Single jitter spikes don't count.
 - Clean for 4 s with at least 3× the floor → one resolution notch back up.

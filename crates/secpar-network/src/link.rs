@@ -23,6 +23,9 @@ pub struct Link {
     turn: Mutex<Option<Arc<Turn>>>,
     /// Peers whose packets arrived through `turn`: replies go back the same way.
     via_relay: Mutex<HashSet<SocketAddr>>,
+    /// The device's own relay addresses (`stream.cand`): packets to them cross a relay even when
+    /// this host has none.
+    device_relays: Mutex<HashSet<SocketAddr>>,
     gate: Mutex<Option<Instant>>,
     /// With TURN over TLS: the loopback address the relay's frames come from on the stream socket.
     tls_inbox: Mutex<Option<SocketAddr>>,
@@ -91,6 +94,20 @@ impl Link {
     /// Records that `peer` reached us through the relay; true the first time.
     pub fn mark_relayed(&self, peer: SocketAddr) -> bool {
         self.via_relay.lock().unwrap().insert(peer)
+    }
+
+    /// `addr` is the device's own relay address (it sends one as `stream.cand`).
+    pub fn device_relay(&self, addr: SocketAddr) {
+        let mut d = self.device_relays.lock().unwrap();
+        if d.len() < MAX_CANDS {
+            d.insert(addr);
+        }
+    }
+
+    /// Packets to `peer` cross a relay, ours or the device's: they keep to [`RELAY_PPS`], and the
+    /// bitrate must fit in it.
+    pub fn crosses_relay(&self, peer: &SocketAddr) -> bool {
+        self.is_relayed(peer) || self.device_relays.lock().unwrap().contains(peer)
     }
 
     /// Sends a sealed packet to `to`: wrapped for the relay when that peer came in through it.
@@ -281,7 +298,7 @@ impl Link {
     /// Blocks until this packet's slot when sending through the relay at [`RELAY_PPS`].
     /// Does nothing for direct peers.
     pub fn throttle(&self, peer: &SocketAddr) {
-        if !self.is_relayed(peer) {
+        if !self.crosses_relay(peer) {
             return;
         }
         let now = Instant::now();

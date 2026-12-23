@@ -7,6 +7,8 @@ use secpar_host_core::limits::StreamPermit;
 
 /// One frame's packets, shared by every viewer's sending thread.
 pub(super) type Packets = Arc<Vec<(Header, Vec<u8>)>>;
+/// A frame's packets and when its encoding began and ended (host clock, µs).
+pub(super) type Outgoing = (Packets, (u64, u64));
 
 /// What a pipeline streams; a joining viewer's `stream.ready` comes from it.
 #[derive(Clone)]
@@ -35,7 +37,7 @@ pub(super) struct Viewer {
     /// The frame rate it asked for with `stream.rate`, until it has the picture alone.
     pub fps_asked: Option<u32>,
     /// To its sending thread, which paces the packets out.
-    pub send: std::sync::mpsc::SyncSender<Packets>,
+    pub send: std::sync::mpsc::SyncSender<Outgoing>,
     pub announced: ((u32, u32), bool, u32),
     /// Frames go out from the first key frame on: a viewer joining mid-stream can't decode before it.
     pub started: bool,
@@ -77,19 +79,20 @@ impl Viewer {
         }
     }
 
-    fn deliver(&mut self, packets: &Packets, key: bool) {
+    fn deliver(&mut self, packets: &Packets, made: (u64, u64), key: bool) {
         if !self.peer() || !(self.started || key) {
             return;
         }
         self.started = true;
         // Full only when its sending is frames behind; the client asks for what it missed.
-        let _ = self.send.try_send(packets.clone());
+        let _ = self.send.try_send((packets.clone(), made));
     }
 }
 
-/// One frame's packets over about 4 ms, so a burst doesn't overflow Wi-Fi queues.
+/// One frame's packets over about 4 ms, so a burst doesn't overflow Wi-Fi queues (less between
+/// two cables, see [`secpar_host_core::spread`]).
 pub(super) fn pace(shared: &Shared, packets: &[(Header, Vec<u8>)]) {
-    let count = packets.len().div_ceil(4).max(1);
+    let count = packets.len().div_ceil(shared.spread.ms() as usize + 1).max(1);
     let start = Instant::now();
     for (index, chunk) in packets.chunks(count).enumerate() {
         if let Some(wait) = (start + Duration::from_millis(index as u64)).checked_duration_since(Instant::now()) {
@@ -357,7 +360,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                         let fec = l.viewers.iter().map(|v| v.shared.fec.load(Ordering::Relaxed)).max().unwrap_or(15);
                         let packets: Packets = Arc::new(packetize(l.frame, &fh, &frame.data, fec as usize));
                         for v in l.viewers.iter_mut().filter(|v| v.gate.as_ref().is_none_or(|g| g.view())) {
-                            v.deliver(&packets, frame.key);
+                            v.deliver(&packets, (frame.encode_us, frame.encoded_us), frame.key);
                         }
                         l.frame = l.frame.wrapping_add(1);
                         load.sent(l.id);
@@ -706,7 +709,7 @@ mod tests {
     }
 
     struct Seen {
-        packets: std::sync::mpsc::Receiver<Packets>,
+        packets: std::sync::mpsc::Receiver<Outgoing>,
         out: secpar_host_core::agent::OutboxRx,
         shared: Arc<Shared>,
         rate: Arc<Mutex<Option<crate::stream::Rate>>>,
@@ -741,7 +744,7 @@ mod tests {
         /// Frames since the last call: how many, and whether the first is a key frame. Ids only go up.
         fn frames(&self, last: &mut Option<u32>) -> (usize, bool) {
             let (mut n, mut key) = (0, false);
-            while let Ok(p) = self.packets.try_recv() {
+            while let Ok((p, _)) = self.packets.try_recv() {
                 let (h, plain) = &p[0];
                 assert!(last.is_none_or(|l| h.frame_id > l), "frame {} after {last:?}", h.frame_id);
                 *last = Some(h.frame_id);
@@ -780,7 +783,7 @@ mod tests {
                     assert_eq!((f.width, f.height), (320, 180), "the picture, not the packed frame");
                     let fh = FrameHeader { refresh: false, len: f.data.len() as u32, capture_us: 1, keyframe: f.key, codec: Codec::H264 };
                     let packets: Packets = Arc::new(packetize(l.frame, &fh, &f.data, 0));
-                    l.viewers.iter_mut().for_each(|v| v.deliver(&packets, f.key));
+                    l.viewers.iter_mut().for_each(|v| v.deliver(&packets, (f.encode_us, f.encoded_us), f.key));
                     l.frame += 1;
                     if l.id == 0 {
                         break;

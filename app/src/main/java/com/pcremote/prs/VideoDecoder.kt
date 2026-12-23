@@ -49,6 +49,18 @@ class VideoDecoder(
     /** Average time from frame arrival to render, ms (for REPORT and stats). */
     @Volatile var decodeMs = 0; private set
     private var decodeAvgUs = 0.0
+    /** From a frame's arrival to its picture, and from there to the screen, ms; null until measured. */
+    @Volatile var decodeOnlyMs: Float? = null; private set
+    @Volatile var displayMs: Float? = null; private set
+    private fun smooth(old: Float?, us: Long): Float? {
+        if (us !in 0..1_000_000) return old
+        return old?.let { it + (us / 1000f - it) / 16 } ?: (us / 1000f)
+    }
+    /** Pictures handed to the screen, until the system says when each was shown: arrival to decoded time. */
+    private val showing = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+    private fun shown(receivedUs: Long, atUs: Long) {
+        showing.remove(receivedUs)?.let { displayMs = smooth(displayMs, atUs - it) }
+    }
     private val outputDrops = java.util.concurrent.atomic.AtomicInteger()
     private var presented = 0
     /** Frames that arrived since the last stats line: the host only sends one when the screen changes. */
@@ -149,7 +161,7 @@ class VideoDecoder(
             val c = MediaCodec.createByCodecName(info.name)
             configuring = c
             c.setCallback(callback, handler)
-            if (images == null) c.setOnFrameRenderedListener({ _, _, _ -> renderedTotal.incrementAndGet() }, handler)
+            if (images == null) c.setOnFrameRenderedListener({ _, receivedUs, atNs -> renderedTotal.incrementAndGet(); shown(receivedUs, atNs / 1000) }, handler)
             val attempts = CodecPicker.lowLatencyConfigurations(info.name, info.lowLatency)
             for ((attempt, options) in attempts.withIndex()) {
                 try {
@@ -223,7 +235,9 @@ class VideoDecoder(
             decodedTotal.incrementAndGet()
             // Decoded to keep the decoder's pictures current, but not shown (see Frame.conceal).
             if (synchronized(hidden) { hidden.remove(info.presentationTimeUs) }) { runCatching { codec.releaseOutputBuffer(index, false) }; return }
-            pictures.offer(VideoOutputQueue.Picture(index, info.presentationTimeUs))?.let {
+            val decodedUs = System.nanoTime() / 1000
+            decodeOnlyMs = smooth(decodeOnlyMs, decodedUs - info.presentationTimeUs)
+            pictures.offer(VideoOutputQueue.Picture(index, info.presentationTimeUs, decodedUs))?.let {
                 outputDrops.incrementAndGet()
                 runCatching { codec.releaseOutputBuffer(it.index, false) }
             }
@@ -245,8 +259,11 @@ class VideoDecoder(
                 try {
                     val began = System.nanoTime()
                     val sink = images
+                    if (showing.size >= 32) showing.clear() // the system reports only some of them
+                    showing[picture.receivedUs] = picture.decodedUs
                     if (sink != null) {
                         mc?.let { c -> c.getOutputImage(picture.index)?.let(sink); c.releaseOutputBuffer(picture.index, false) }
+                        shown(picture.receivedUs, System.nanoTime() / 1000)
                     } else mc?.releaseOutputBuffer(picture.index, presentTimeNs)
                     drawNs = System.nanoTime() - began
                     drew = true

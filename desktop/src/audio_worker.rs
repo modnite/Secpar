@@ -2,15 +2,15 @@
 //! The accepted Audio engine and its output/silence-recovery policy are unchanged.
 use crate::audio::Audio;
 use std::{sync::{Arc,Mutex,mpsc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
-type Packet=(Instant,Vec<u8>);
+type Packet=(Instant,Vec<u8>,bool);
 type Sender=mpsc::SyncSender<Packet>;
-pub type Sink=Arc<dyn Fn(Vec<u8>)+Send+Sync>;
+pub type Sink=Arc<dyn Fn(Vec<u8>,bool)+Send+Sync>;
 #[derive(Clone,Default)]
 pub struct Route(Arc<Mutex<Option<Sender>>>);
 impl Route {
     pub fn sink(&self)->Sink {
-        let route=self.clone();Arc::new(move|packet|{
-            if let Some(sender)=route.0.lock().unwrap().as_ref(){let _=sender.try_send((Instant::now(),packet));}
+        let route=self.clone();Arc::new(move|packet,after_pause|{
+            if let Some(sender)=route.0.lock().unwrap().as_ref(){let _=sender.try_send((Instant::now(),packet,after_pause));}
         })
     }
     pub fn output(&self,worker:Option<&Worker>){*self.0.lock().unwrap()=worker.map(|w|w.sender.clone());}
@@ -35,7 +35,7 @@ impl Worker {
             let mut logged=Instant::now();
             while running.load(Ordering::Acquire) {
                 match packets.recv_timeout(Duration::from_millis(20)) {
-                    Ok((received,packet))=>if running.load(Ordering::Acquire) && received.elapsed()<=Duration::from_millis(200){player.packet(&packet);},
+                    Ok((received,packet,after_pause))=>if running.load(Ordering::Acquire) && received.elapsed()<=Duration::from_millis(200){player.packet(&packet,after_pause);},
                     Err(mpsc::RecvTimeoutError::Disconnected)=>break,
                     Err(mpsc::RecvTimeoutError::Timeout)=>{},
                 }
@@ -56,7 +56,7 @@ impl Worker {
     }
     pub fn failed(&self)->bool {self.state.lock().unwrap().failed}
     pub fn details(&self)->String {self.state.lock().unwrap().details.clone()}
-    pub fn packet(&self,packet:&[u8]){let _=self.sender.try_send((Instant::now(),packet.to_vec()));}
+    pub fn packet(&self,packet:&[u8],after_pause:bool){let _=self.sender.try_send((Instant::now(),packet.to_vec(),after_pause));}
 }
 impl Drop for Worker {fn drop(&mut self){self.live.store(false,Ordering::Release);}}
 
@@ -75,7 +75,7 @@ mod tests {
             let samples:Vec<f32>=(0..480).flat_map(|i|{
                 let phase=(n*480+i) as f32*440.*std::f32::consts::TAU/48000.;let s=phase.sin()*0.1;[s,s]
             }).collect();
-            let bytes=encoder.encode_float(&samples,&mut packet).unwrap();sink(packet[..bytes].to_vec());
+            let bytes=encoder.encode_float(&samples,&mut packet).unwrap();sink(packet[..bytes].to_vec(),false);
             std::thread::sleep(Duration::from_millis(10));
             if n==100 {std::thread::sleep(Duration::from_millis(600));}
         }

@@ -15,7 +15,7 @@ class ReedSolomon(private val k: Int, private val m: Int) {
 
     /** Fills `shards[k until k+m]` with parity computed from `shards[0 until k]` (all equal length). */
     fun encode(shards: Array<ByteArray>) {
-        for (p in 0 until m) code(matrix[k + p], shards, 0 until k, shards[k + p])
+        for (p in 0 until m) { shards[k + p].fill(0); for (c in 0 until k) mulAdd(matrix[k + p][c], shards[c], shards[k + p]) }
     }
 
     /** Rebuilds missing data shards in place; false if fewer than `k` shards are present. */
@@ -23,22 +23,15 @@ class ReedSolomon(private val k: Int, private val m: Int) {
         if (shards.size != k + m) return false
         val missing = (0 until k).filter { shards[it] == null }
         if (missing.isEmpty()) return true
-        val present = shards.indices.filter { shards[it] != null }.take(k)
-        if (present.size < k) return false
-        val len = shards[present[0]]!!.size
-        val decode = invert(Array(k) { matrix[present[it]].copyOf() })
-        val src = Array(k) { shards[present[it]]!! }
-        for (d in missing) shards[d] = ByteArray(len).also { code(decode[d], src, 0 until k, it) }
+        val present = (0 until k).filter { shards[it] != null }
+        val parity = (0 until m).filter { shards[k + it] != null }.take(missing.size)
+        if (parity.size < missing.size) return false
+        // Take what arrived off each parity shard; what is left is the missing shards' part.
+        val left = Array(parity.size) { shards[k + parity[it]]!!.copyOf() }
+        for (j in present) for (i in parity.indices) mulAdd(matrix[k + parity[i]][j], shards[j]!!, left[i])
+        val solve = invert(Array(parity.size) { r -> IntArray(missing.size) { c -> matrix[k + parity[r]][missing[c]] } })
+        for ((r, d) in missing.withIndex()) shards[d] = ByteArray(left[0].size).also { out -> for (i in left.indices) mulAdd(solve[r][i], left[i], out) }
         return true
-    }
-
-    private fun code(row: IntArray, src: Array<out ByteArray?>, cols: IntRange, out: ByteArray) {
-        out.fill(0)
-        for (c in cols) {
-            val t = MUL[row[c - cols.first]]
-            val s = src[c]!!
-            for (i in out.indices) out[i] = (out[i].toInt() xor t[s[i].toInt() and 0xFF]).toByte()
-        }
     }
 
     companion object {
@@ -54,6 +47,14 @@ class ReedSolomon(private val k: Int, private val m: Int) {
             for (i in 255 until 510) EXP[i] = EXP[i - 255]
         }
         private val MUL = Array(256) { a -> IntArray(256) { b -> gmul(a, b) } }
+
+        /** `out[i] ^= factor * src[i]`. */
+        private fun mulAdd(factor: Int, src: ByteArray, out: ByteArray) {
+            if (factor == 0) return
+            if (FecNative.loaded) return FecNative.mulAdd(factor, src, out, minOf(src.size, out.size))
+            val t = MUL[factor]
+            for (i in out.indices) out[i] = (out[i].toInt() xor t[src[i].toInt() and 0xFF]).toByte()
+        }
 
         private fun gmul(a: Int, b: Int) = if (a == 0 || b == 0) 0 else EXP[LOG[a] + LOG[b]]
         private fun gdiv(a: Int, b: Int) = if (a == 0) 0 else EXP[(LOG[a] - LOG[b] + 255) % 255]
@@ -80,4 +81,10 @@ class ReedSolomon(private val k: Int, private val m: Int) {
             return inv
         }
     }
+}
+
+/** The arithmetic in cpp/secpar_fec.c; Kotlin does it where the library is missing (tests). */
+internal object FecNative {
+    val loaded = runCatching { System.loadLibrary("secparfec") }.isSuccess
+    external fun mulAdd(factor: Int, src: ByteArray, out: ByteArray, n: Int)
 }
