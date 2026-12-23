@@ -48,6 +48,7 @@ mod mac_keys;
 #[cfg(windows)]
 mod keyhook;
 mod stream_menu;
+mod switch;
 mod icons;
 mod local_host;
 #[cfg(windows)]
@@ -357,6 +358,14 @@ struct App {
     /// The stream's frames carry 4:4:4 packed.
     full_colour: bool,
     events: Option<mpsc::Receiver<Event>>,
+    /// What a stream said before it was switched to, handled before anything newer.
+    held_events: Vec<Event>,
+    /// Another computer being opened behind this stream (switch.rs).
+    switching: Option<switch::Switching>,
+    /// The line about a switch that failed, which fades.
+    switch_failed: Option<(String, Instant)>,
+    /// The account's id for the streamed computer; its credential carries the host's own id.
+    streamed_id: Option<String>,
     computer: Option<Computer>,
     computer_account: Option<String>,
     session_account: Option<String>,
@@ -623,6 +632,10 @@ impl App {
             show_stream_stats: false,
             strip_logs: Default::default(),
             colour_note: None,
+            held_events: vec![],
+            switching: None,
+            switch_failed: None,
+            streamed_id: None,
             awake: None,
             awake_tried: false,
             menu_button_hidden: false,
@@ -723,6 +736,9 @@ impl App {
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("audio-menu")) {app.stream_menu_open=true;app.menu_page=7;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("more-menu")) {app.stream_menu_open=true;app.menu_page=8;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("one-display")) {app.displays.truncate(1);}
+            // The Display menu as most people see it; with "owned", the sample account's computers under it.
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("display-menu")) {app.stream_menu_open=true;app.menu_page=2;}
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("owned")) {app.streamed_id=Some("00000000-0000-4000-8000-000000000010".into());}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("displays")) {
                 app.menu_page=2;
                 app.displays=(1..=4).map(|i|(i.to_string(),format!("Screen {i} (1366×768)"))).chain([("portal".into(),"Another screen (choose it on this computer)".into())]).collect();
@@ -860,6 +876,8 @@ impl App {
     }
     fn connect_with(&mut self, ctx: &egui::Context, pairing: Option<Pairing>, guest: Option<account::Grant>) {
         if self.command.is_some() { return; }
+        self.cancel_switch();
+        self.streamed_id=None;
         self.session_account=self.computer_account.clone();
         self.guest_session=guest.is_some();
         self.guest_name=guest.as_ref().map(|g|g.name.clone());
@@ -890,83 +908,30 @@ impl App {
             clipboard,
             ..self.options.clone()
         };
-        let ctx = ctx.clone();
-        let (codec, decoder, refused) = (self.client.codec, self.client.decoder, self.client.hevc_refused());
-        let (tx, rx) = mpsc::channel(256);
-        let (ui_tx, ev_rx) = mpsc::channel(8);
-        self.pads.reset_session(tx.clone());
-        self.command = Some(tx);
-        self.events = Some(ev_rx);
+        self.held_events.clear();
         self.status = match &guest { Some(g) => format!("Connecting to @{}", g.owner_handle), None => "Connecting".into() };
         self.auto_capture_pending = true;
         self.remote_keyboard = true;
         self.video_rect = None;self.video_area = None;
         self.decoder = None;
         self.stream_fps=options.fps;
-        self.ensure_video_decoder(&ctx);
+        self.ensure_video_decoder(ctx);
         secpar_client::connlog::note("video","decoder",&format!("setting {}",self.client.decoder.label()),0);
         self.client.active_decoder = None;
         self.texture = None;
         self.displays.clear();
         self.cursor_shape = None;
         (self.cursor_known, self.cursor_ever_shown, self.cursor_hidden_since) = (false, false, None);
-        std::thread::spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(r) => r,
-                Err(_) => {
-                    let _ = ui_tx.blocking_send(Event::Ended(
-                        "Could not start the connection worker".into(),
-                    ));
-                    ctx.request_repaint();
-                    return;
-                }
-            };
-            runtime.block_on(async move {
-                // The first check of the HEVC decoder runs while the connection is made.
-                let codecs = tokio::task::spawn_blocking(move || codec.offer(decoder, refused));
-                // The session's messages, passed on with a wake-up for the window.
-                let (ev_tx, mut from_session) = mpsc::channel(8);
-                let wake = ctx.clone();
-                let passing = tokio::spawn(async move {
-                    while let Some(event) = from_session.recv().await {
-                        if ui_tx.send(event).await.is_err() { break; }
-                        present::draw_once(&wake);
-                    }
-                });
-                let connection = if let Some(g) = guest {
-                    // Which friend computer this was, by its id, so the log shows where a stream went.
-                    let started = std::time::Instant::now();
-                    let joined = Connected::guest(&g.relay, &g.pc, &g.grant, &g.name, &crate::device_name()).await;
-                    secpar_client::connlog::note(&secpar_client::connlog::short_label(&g.pc), "guest",
-                        if joined.is_ok() { "joined" } else { "refused" }, started.elapsed().as_millis() as u64);
-                    joined
-                } else if let Some(p) = pairing {
-                    if lan_first { Connected::pair_lan_first(p, &device_name()).await }
-                    else { Connected::pair(p, &device_name()).await }
-                } else if let Some(c) = computer {
-                    let connected = Connected::reconnect(c, &device_name()).await;
-                    if let Ok(c) = &connected { account::save_learned(c); }
-                    connected
-                } else {
-                    Err("Computer unavailable".into())
-                };
-                let mut rx = rx;
-                if let Ok(list) = codecs.await { *options.codecs.lock().unwrap() = list; }
-                let result = match connection {
-                    Ok(c) => stay_connected(c, options, &mut rx, ev_tx.clone()).await,
-                    Err(e) => Err(e),
-                };
-                let _ = ev_tx
-                    .send(Event::Ended(result.err().unwrap_or("Disconnected".into())))
-                    .await;
-                drop(ev_tx);
-                let _ = passing.await;
-                ctx.request_repaint();
-            });
-        });
+        let start = match (guest, pairing, computer) {
+            (Some(g), _, _) => switch::Start::Guest(g),
+            (None, Some(pairing), _) => switch::Start::Pair { pairing, lan_first },
+            (None, None, Some(c)) => switch::Start::Saved(c),
+            (None, None, None) => switch::Start::Nothing,
+        };
+        let (tx, events) = switch::open_session(ctx, options, start, self.client.codec_check());
+        self.pads.reset_session(tx.clone());
+        self.command = Some(tx);
+        self.events = Some(events);
     }
     /// The stream menu's Microphone row: asks the host first; capture starts once it is ready.
     fn toggle_mic(&mut self) {
@@ -1326,10 +1291,15 @@ impl App {
     }
     /// The codec or decoder was picked during a stream: the formats that follow from it.
     fn ask_codecs(&mut self) {self.send(Command::Codecs(self.client.codecs()));}
+    /// The HEVC decoder gave up. A broken one is not tried again with this version of the app.
+    fn note_hevc_fault(&mut self,fault:video::HevcFault) {
+        secpar_client::connlog::note("video","codec",if fault==video::HevcFault::Slow {"HEVC too slow here, asking for H.264"} else {"HEVC failed here, asking for H.264"},0);
+        if fault==video::HevcFault::Broken {self.client.hevc_failed=env!("CARGO_PKG_VERSION").into();self.client.save();}
+    }
     fn ensure_video_decoder(&mut self,ctx:&egui::Context) {
         let preference=self.client.decoder;let fps=self.stream_fps;
-        let (codec,refused)=(self.client.codec,self.client.hevc_refused());
-        let worker=self.decoder.get_or_insert_with(||video::Worker::with_frame_rate(ctx.clone(),preference,fps,move||video::expected(&codec.offer(preference,refused))));
+        let check=self.client.codec_check();
+        let worker=self.decoder.get_or_insert_with(||video::Worker::with_frame_rate(ctx.clone(),preference,fps,move||video::expected(&check())));
         worker.set_frame_rate(fps);
         self.video_route.output(Some(worker));
     }
@@ -1351,7 +1321,8 @@ impl App {
         if let Some(problem)=self.cam.as_ref().and_then(|c|c.problem()) {
             self.cam=None;self.cam_asked=false;self.send(Command::Cam(false));self.notice=Some(format!("Camera: {problem}"));
         }
-        let mut messages = vec![];
+        self.follow_switch(ctx);
+        let mut messages = std::mem::take(&mut self.held_events);
         if let Some(rx) = self.events.as_mut() {
             for _ in 0..8 {
                 let Ok(event) = rx.try_recv() else {
@@ -1359,7 +1330,7 @@ impl App {
                 };
                 messages.push(event);
             }
-            if messages.len() == 8 { present::draw_once(ctx); }
+            if messages.len() >= 8 { present::draw_once(ctx); }
         }
         for event in messages {
             match event {
@@ -1514,6 +1485,10 @@ impl App {
                     self.pads.set_stream(false, false, || {});
                     self.stream_menu_open = false;
                     self.events = None;
+                    // The person's own Disconnect also gives up on the computer being switched to.
+                    // Any other end leaves that one to take over.
+                    let own_end = s == "Disconnected";
+                    self.streamed_id = None;
                     self.status = s;
                     self.video_route.output(None);
                     self.decoder = None;
@@ -1540,6 +1515,7 @@ impl App {
                     self.cursor_ever_shown = false;
                     self.cursor_hidden_since = None;
                     host_cursor::apply(ctx, host_cursor::Want::Local);
+                    if own_end { self.cancel_switch(); } else { self.finish_switch(ctx); }
                 }
                 Event::Video(frame) => {
                     self.ensure_video_decoder(ctx);
@@ -1557,8 +1533,7 @@ impl App {
                 }
             }
             if let Some(fault) = output.hevc_failed {
-                secpar_client::connlog::note("video","codec",if fault==video::HevcFault::Slow {"HEVC too slow here, asking for H.264"} else {"HEVC failed here, asking for H.264"},0);
-                if fault==video::HevcFault::Broken {self.client.hevc_failed=env!("CARGO_PKG_VERSION").into();self.client.save();}
+                self.note_hevc_fault(fault);
                 self.send(Command::Codecs(vec!["h264".into()]));
             }
             if let Some(error) = output.error {
@@ -1956,7 +1931,7 @@ impl App {
         if self.account.user.is_none() {
             self.files.account_gone();
         }
-        let streaming = if self.command.is_some() { self.owned_connecting.as_ref().map(|(_, id)| id.clone()).or_else(|| self.computer.as_ref().map(|c| c.id.clone())) } else { None };
+        let streaming = if self.command.is_some() { self.streamed_id.clone().or_else(|| self.computer.as_ref().map(|c| c.id.clone())) } else { None };
         #[cfg(windows)]
         let away = self.native.is_some_and(|window| window.away());
         #[cfg(not(windows))]
@@ -1975,6 +1950,7 @@ impl App {
             self.computer=None; self.computer_account=None; self.owned_connecting=None;
         }
         self.account.session_open = self.command.is_some();
+        if signed_out { self.cancel_switch(); }
         if signed_out && self.guest_session {
             self.clipboard=None;self.capture(ctx,false);self.send(Command::Stop);
         }
@@ -1994,16 +1970,16 @@ impl App {
         if self.command.is_none() {
             if let Some(connection)=self.account.owned_connection.take() {
                 match connection {
-                    account::OwnedConnection::Cached{owner,computer,..} if self.account.user.as_ref().is_some_and(|user|user.id==owner) => {
-                        self.computer_account=Some(owner);self.owned_connecting=None;self.computer=Some(computer);self.connect(ctx,None);
+                    account::OwnedConnection::Cached{owner,id,computer} if self.account.user.as_ref().is_some_and(|user|user.id==owner) => {
+                        self.computer_account=Some(owner);self.owned_connecting=None;self.computer=Some(computer);self.connect(ctx,None);self.streamed_id=Some(id);
                     }
                     account::OwnedConnection::Pair{owner,id,pairing} if self.account.user.as_ref().is_some_and(|user|user.id==owner) => {
-                        self.computer_account=Some(owner.clone());self.owned_connecting=Some((owner,id));self.connect(ctx,Some(pairing));
+                        self.computer_account=Some(owner.clone());self.owned_connecting=Some((owner,id.clone()));self.connect(ctx,Some(pairing));self.streamed_id=Some(id);
                     }
                     _=>{}
                 }
             }
-        } else { self.account.owned_connection=None; }
+        } else if let Some(connection)=self.account.owned_connection.take() { self.standby_connection(ctx,connection); }
         if let Some(note) = self.account.storage_note.take() {
             self.status = note;
         }
@@ -2514,6 +2490,7 @@ impl App {
         }
         self.send(Command::Stop);
         self.command = None;
+        self.cancel_switch();
     }
 }
 

@@ -84,6 +84,9 @@ class AccountController(
     private val thumbs = MutableStateFlow<Map<String, androidx.compose.ui.graphics.ImageBitmap>>(emptyMap())
     /** Live pictures for the cards of friends who let you connect at any time, by computer id. */
     val friendThumbs: StateFlow<Map<String, androidx.compose.ui.graphics.ImageBitmap>> = thumbs
+    /** Computers and Friends are on screen: only then do friends' computers take pictures. */
+    private val picturesSeen = MutableStateFlow(false)
+    fun picturesSeen(on: Boolean) { picturesSeen.value = on }
     private val previewJobs = mutableMapOf<String, Job>()
     private val changes = MutableStateFlow(0L)
     val revision: StateFlow<Long> = changes
@@ -439,6 +442,7 @@ class AccountController(
     private suspend fun watchPreview(service: AccountService, open: suspend (GuestGrant, FriendComputer, Set<String>, String) -> String, c: FriendComputer) {
         var wait = 10_000L
         while (true) {
+            picturesSeen.first { it }
             val started = elapsed()
             var route: String? = null
             try {
@@ -447,15 +451,16 @@ class AccountController(
                     route = open(service.claimAccess(first.id), c, first.permissions.toSet(), first.id)
                     val conn = com.pcremote.guest.GuestSessions.find(route)?.conn
                     if (conn != null && (conn.state.value as? com.pcremote.agent.AgentState.Online)?.caps?.contains("thumb") == true) {
-                        conn.send(com.pcremote.agent.Msg.ThumbSub(true))
                         coroutineScope {
+                            // The last picture stays while nobody looks; the computer takes no new ones.
+                            val asking = launch { picturesSeen.collect { conn.send(com.pcremote.agent.Msg.ThumbSub(it)) } }
                             val reader = launch {
                                 conn.binary.collect { b ->
                                     com.pcremote.home.Thumbs.decode(b)?.let { thumbs.value = thumbs.value + (c.id to it) }
                                 }
                             }
                             conn.state.first { it !is com.pcremote.agent.AgentState.Online }
-                            reader.cancel()
+                            reader.cancel(); asking.cancel()
                         }
                     } else wait = 300_000L // The computer gives no thumbnails.
                 } else wait = 300_000L // The owner now wants to be asked.

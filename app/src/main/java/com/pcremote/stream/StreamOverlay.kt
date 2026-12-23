@@ -160,21 +160,26 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
             answer = null
         }
     }
-    if (!showLogo && !open) return
+    if (!showLogo && !open && state.switching == null && answer == null) return
     val mint = com.pcremote.ui.theme.LocalMidnight.current.streamAccent
     val pings = if (state.resizeNotice || state.perfText.isEmpty()) emptyList() else state.rttHistory
     val density = androidx.compose.ui.platform.LocalDensity.current
     // One row of fixed width (owner, 2026-12-12), ordered as the desktop's (owner, 2026-12-18): what
     // you see (Display, Quality), what you hear and say, the tools, More, Disconnect. On a narrow
     // window the dropdowns drop their values, then the ping bars go.
-    val drops = 1 + if (state.displays.size > 1) 1 else 0
+    val display = state.displays.size > 1 || state.computers.isNotEmpty()
+    val drops = 1 + if (display) 1 else 0
     val glyphs = (if (state.filesOffered) 1 else 0) + (if (state.audioOn) 1 else 0) + (if (state.micOffered) 1 else 0) + (if (state.camOffered) 1 else 0) + 3
     // No computer name in the bar (owner, 2026-12-15): its room went to the Files glyph.
     val fixed = 40 + 52 + drops * 54 + 9 + glyphs * 38 + 100 + 24
+    // Too narrow for the word: Disconnect shows its icon, as on the desktop. Sound, microphone and camera each carry a chevron.
+    val splits = (if (state.audioOn) 1 else 0) + (if (state.micOffered) 1 else 0) + (if (state.camOffered) 1 else 0)
+    val tight = maxWidth.value < fixed + splits * 20 + 9
     val values = maxWidth.value >= fixed + 62 + drops * 80
     val barsFit = maxWidth.value >= fixed + 62 + (if (values) drops * 80 else 0) + 68
-    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Row(Modifier.widthIn(max = maxWidth).height(MenuTokens.BUTTON.dp).clip(RoundedCornerShape(50))
+    // Closed, a line under the button starts at its edge, so the button stays where it was.
+    Column(modifier, horizontalAlignment = if (open) Alignment.CenterHorizontally else Alignment.Start) {
+        if (showLogo || open) Row(Modifier.widthIn(max = maxWidth).height(MenuTokens.BUTTON.dp).clip(RoundedCornerShape(50))
             .background(if (open) MenuColors.stripFill.copy(alpha = 0.68f) else MenuColors.buttonFill)
             // The same thin outline as the desktop bar and button (35,44,57; the button's at 60 %).
             .border(1.dp, Color(if (open) MenuTokens.LINE else MenuTokens.BUTTON_LINE), RoundedCornerShape(50))
@@ -227,7 +232,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                 }
                 Row(Modifier.onGloballyPositioned { barX = it.positionInRoot().x - it.positionInParent().x }, verticalAlignment = Alignment.CenterVertically) {
                     Spacer(Modifier.width(4.dp))
-                    if (state.displays.size > 1) Drop(MenuPage.DISPLAYS, R.drawable.lucide_monitor, "Display",
+                    if (display) Drop(MenuPage.DISPLAYS, R.drawable.lucide_monitor, "Display",
                         state.displays.firstOrNull { it.id == state.display }?.name ?: "Display")
                     Drop(MenuPage.RESOLUTION, R.drawable.lucide_ratio, "Quality", qualityLabel(state.sizeW, state.sizeH, state.fps, state.decoder))
                 }
@@ -280,10 +285,23 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                 }
                 // Disconnect: a quiet red pill, as in the mock.
                 Box(Modifier.padding(start = 4.dp, end = 5.dp).height(30.dp).clip(RoundedCornerShape(50)).background(Color(0xFF40181C))
-                    .clickable { a.disconnect() }.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                    Text("Disconnect", style = com.pcremote.ui.theme.displayStyle(12), color = Color(0xFFF2695E), maxLines = 1)
+                    .semantics { contentDescription = "Disconnect" }
+                    .clickable { a.disconnect() }.padding(horizontal = if (tight) 8.dp else 12.dp), contentAlignment = Alignment.Center) {
+                    if (tight) Icon(painterResource(R.drawable.lucide_log_out), null, Modifier.size(15.dp), tint = Color(0xFFF2695E))
+                    else Text("Disconnect", style = com.pcremote.ui.theme.displayStyle(12), color = Color(0xFFF2695E), maxLines = 1)
                 }
                 }
+            }
+        }
+        // Another computer is on its way; this stream stays until it is there.
+        state.switching?.let {
+            Row(Modifier.padding(top = 8.dp).widthIn(max = maxWidth).clip(RoundedCornerShape(13.dp))
+                .background(MenuColors.stripFill).padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                // Still in the screenshot tests: a turning one never lets them settle.
+                if (androidx.compose.ui.platform.LocalInspectionMode.current) androidx.compose.material3.CircularProgressIndicator({ 0.3f }, Modifier.size(13.dp), color = mint, strokeWidth = 1.5.dp)
+                else androidx.compose.material3.CircularProgressIndicator(Modifier.size(13.dp), color = mint, strokeWidth = 1.5.dp)
+                Spacer(Modifier.width(6.dp))
+                Text(it, color = MenuColors.text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         answer?.let {
@@ -291,7 +309,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                 .background(MenuColors.stripFill).padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(painterResource(answerIcon), null, Modifier.size(13.dp), tint = if (answerIcon == R.drawable.lucide_check || (answerIcon == R.drawable.lucide_palette && it.endsWith(" on"))) mint else MenuColors.muted)
                 Spacer(Modifier.width(6.dp))
-                Text(it, color = MenuColors.text, fontSize = 12.sp, maxLines = 1)
+                Text(it, color = MenuColors.text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -367,9 +385,17 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
                         close()
                     }
                 }
-                MenuPage.DISPLAYS -> state.displays.forEach { display -> StreamMenuRow(R.drawable.lucide_monitor, display.name, checked = display.id == state.display) {
-                    state.display = display.id; a.selectDisplay(display.id); close()
-                } }
+                MenuPage.DISPLAYS -> {
+                    // Headings only where there are two lists to tell apart.
+                    if (state.computers.isNotEmpty() && state.displays.isNotEmpty()) PanelHeading("Displays")
+                    state.displays.forEach { display -> StreamMenuRow(R.drawable.lucide_monitor, display.name, checked = display.id == state.display) {
+                        state.display = display.id; a.selectDisplay(display.id); close()
+                    } }
+                    if (state.computers.isNotEmpty()) PanelHeading("Computers")
+                    state.computers.forEach { pc ->
+                        StreamMenuRow(R.drawable.lucide_monitor, pc.name, value = pc.ping?.let { "$it ms" }) { a.switchComputer(pc.id); close() }
+                    }
+                }
                 MenuPage.STATS -> {
                     DelayRows(state.delay)
                     if (state.perfDetails.isNotEmpty()) {

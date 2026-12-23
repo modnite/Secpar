@@ -303,6 +303,14 @@ struct State {
     /// Pictures dropped by the pacer to win back a frame of latency.
     skipped: u64,
 }
+impl State {
+    /// A key frame is wanted, and it is time to ask (again).
+    fn take_key_request(&mut self) -> bool {
+        let ask = self.request_key && self.key_requested.is_none_or(|at| at.elapsed() >= Duration::from_millis(250));
+        if ask { self.request_key = false; self.key_requested = Some(Instant::now()); }
+        ask
+    }
+}
 /// Frames waiting to be decoded before the queue is given up for a key frame. A repaired frame
 /// releases the frames held behind it all at once; at 3 that burst alone wiped the queue and
 /// asked for a key frame: a freeze, a big key frame and a softer picture (a visible pulse).
@@ -348,6 +356,12 @@ impl State {
             if let Some((_,at))=self.arrived.drain(..=i).next_back() {crate::delay::decoded(now-at);}
         }
     }
+}
+pub struct Progress {
+    pub request_key: bool,
+    pub error: Option<String>,
+    pub decoded: u64,
+    pub hevc_failed: Option<HevcFault>,
 }
 /// The HEVC decoder gave up: the stream is to be asked for again in H.264.
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -600,10 +614,14 @@ impl Worker {
     }
     pub fn submit(&self, frame: VideoFrame) {Submitter{state:self.state.clone()}.submit(frame);}
     pub fn set_frame_rate(&self,fps:u32) {self.state.0.lock().unwrap().fps=fps;}
+    /// How a stream nobody sees yet is doing. Its newest pictures stay queued for the window.
+    pub fn progress(&self) -> Progress {
+        let mut state = self.state.0.lock().unwrap();
+        Progress { request_key: state.take_key_request(), error: state.error.take(), decoded: state.decoded, hevc_failed: state.hevc_failed.take() }
+    }
     pub fn output(&self) -> Output {
         let mut state = self.state.0.lock().unwrap();
-        let request_key = state.request_key && state.key_requested.is_none_or(|at| at.elapsed() >= Duration::from_millis(250));
-        if request_key { state.request_key = false; state.key_requested = Some(Instant::now()); }
+        let request_key = state.take_key_request();
         let (image, again) = match &self.pacer {
             None => { let image = state.images.pop_front(); (image, (!state.images.is_empty()).then_some(Duration::ZERO)) }
             Some(pacer) => match pacer.lock().unwrap().release(state.images.len(), state.fps) {

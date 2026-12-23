@@ -1,0 +1,21 @@
+# Compiled when the app is installed instead of on first use: opening the app, Computers and the
+# stream. Written by hand from the start-up path; Compose and the other libraries bring their own.
+HSPLcom/pcremote/MainActivity;->**(**)**
+HSPLcom/pcremote/MainActivity$**;->**(**)**
+HSPLcom/pcremote/ComposableSingletons**;->**(**)**
+HSPLcom/pcremote/nav/**;->**(**)**
+HSPLcom/pcremote/ui/**;->**(**)**
+HSPLcom/pcremote/home/**;->**(**)**
+HSPLcom/pcremote/agent/**;->**(**)**
+HSPLcom/pcremote/account/Account**;->**(**)**
+HSPLcom/pcremote/account/OwnedPcAccess**;->**(**)**
+HSPLcom/pcremote/settings/SettingsModel**;->**(**)**
+HSPLcom/pcremote/discovery/**;->**(**)**
+HPLcom/pcremote/stream/**;->**(**)**
+HPLcom/pcremote/stream2/**;->**(**)**
+HPLcom/pcremote/prs/**;->**(**)**
+HPLcom/pcremote/remote/**;->**(**)**
+Lcom/pcremote/MainActivity;
+Lcom/pcremote/ui/**;
+Lcom/pcremote/home/**;
+Lcom/pcremote/agent/**;
