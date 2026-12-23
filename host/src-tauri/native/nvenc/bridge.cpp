@@ -108,6 +108,9 @@ struct Encoder {
             config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
             auto& c = config.encodeCodecConfig.h264Config;
             c.idrPeriod = NVENC_INFINITE_GOPLENGTH; c.repeatSPSPPS = 1;
+            // One reference: with more, a frame after a refresh sweep copied from one that was only
+            // partly healed, and the damage came back for good (seen on an RTX 2060).
+            if (refresh) c.maxNumRefFrames = 1;
             if (refresh) { c.enableIntraRefresh = 1; c.intraRefreshPeriod = 1u << 30; c.intraRefreshCnt = cycle; c.outputRecoveryPointSEI = 1; }
             auto& v = c.h264VUIParameters;
             v.videoSignalTypePresentFlag = 1; v.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED; v.videoFullRangeFlag = 0;
@@ -116,6 +119,7 @@ struct Encoder {
             config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
             auto& c = config.encodeCodecConfig.hevcConfig;
             c.idrPeriod = NVENC_INFINITE_GOPLENGTH; c.repeatSPSPPS = 1;
+            if (refresh) c.maxNumRefFramesInDPB = 1;
             if (refresh) { c.enableIntraRefresh = 1; c.intraRefreshPeriod = 1u << 30; c.intraRefreshCnt = cycle; c.outputRecoveryPointSEI = 1; }
             auto& v = c.hevcVUIParameters;
             v.videoSignalTypePresentFlag = 1; v.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED; v.videoFullRangeFlag = 0;
@@ -151,6 +155,9 @@ struct Encoder {
     void unmap() { if (mapped) { api.nvEncUnmapInputResource(session, mapped); mapped = nullptr; } }
 
     /// Hands a frame to the GPU without waiting; `collect` takes its output. One frame at a time.
+    /// How many frames a requested sweep takes: about a tenth of a second.
+    uint32_t sweep_frames() const { return std::max(init.frameRateNum / 10, 4u); }
+
     /// `mode`: 0 a normal frame, 1 a key frame, 2 start a refresh sweep (with refresh on).
     NVENCSTATUS submit(ID3D11Texture2D* tex, uint64_t timestamp, unsigned mode, uint64_t* timings) {
         if (mapped) return NV_ENC_ERR_INVALID_CALL;
@@ -188,7 +195,7 @@ struct Encoder {
             // A sweep heals a client's loss, and the client keeps its last good picture up until
             // it is done (the count is in the recovery point mark): about a tenth of a second,
             // not half a second of broken moving areas.
-            const uint32_t frames = std::max(init.frameRateNum / 10, 4u);
+            const uint32_t frames = sweep_frames();
             if (codec_kind == 1) p.codecPicParams.h264PicParams.forceIntraRefreshWithFrameCnt = frames;
             else p.codecPicParams.hevcPicParams.forceIntraRefreshWithFrameCnt = frames;
         }
@@ -270,6 +277,7 @@ int secpar_nvenc_collect(void* ptr, const unsigned char** data, unsigned* size, 
         return status;
     } catch (...) { return NV_ENC_ERR_OUT_OF_MEMORY; }
 }
+unsigned secpar_nvenc_sweep_frames(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->sweep_frames(); }
 bool secpar_nvenc_refresh(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->refresh; }
 int secpar_nvenc_bitrate(void* ptr, unsigned kbps) noexcept { return static_cast<Encoder*>(ptr)->bitrate(kbps); }
 int secpar_nvenc_fps(void* ptr, unsigned fps) noexcept { return static_cast<Encoder*>(ptr)->frame_rate(fps); }

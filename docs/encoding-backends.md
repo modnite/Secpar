@@ -19,7 +19,10 @@ never lowered its bitrate on a bad connection.
 
 NVENC heals a lost frame with one intra-refresh sweep, for H.264 and HEVC. The host
 checks that the sweep carries a recovery point, which clients need to know when the
-picture is whole; without one the encoder goes back to key frames. Quick Sync does
+picture is whole; without one the encoder goes back to key frames. NVENC writes
+the HEVC count as an unsigned number, so the host rewrites it as the signed one the
+format has. NVENC keeps one reference frame while refreshing: with three, H.264 healed
+and then copied old damage back from a partly healed frame. Quick Sync does
 the same for H.264, started through a parameter reset. GPUs without the fixed-function
 (low power) encoder open without it, with two frames in flight. AMF recovers with
 key frames.

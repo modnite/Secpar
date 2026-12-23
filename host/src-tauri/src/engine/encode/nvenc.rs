@@ -9,6 +9,7 @@ unsafe extern "C" {
     fn secpar_nvenc_fps(enc:*mut c_void,fps:u32)->i32;
     fn secpar_nvenc_bitrate(enc:*mut c_void,kbps:u32)->i32;
     fn secpar_nvenc_refresh(enc:*mut c_void)->bool;
+    fn secpar_nvenc_sweep_frames(encoder:*mut c_void)->u32;
     fn secpar_nvenc_close(enc:*mut c_void);
 }
 fn checked(status:i32)->windows::core::Result<()> {
@@ -77,7 +78,11 @@ impl Encoder {
             for (stage,us) in stages.into_iter().zip(timings) {timing::duration(stage,std::time::Duration::from_micros(us));}
         }
         if data.is_null()||len==0 {return Err(Error::from_hresult(HRESULT(0x80004005u32 as i32)));}
-        let data=unsafe {std::slice::from_raw_parts(data,len as usize)}.to_vec();
+        let mut data=unsafe {std::slice::from_raw_parts(data,len as usize)}.to_vec();
+        if mode==2 && self.codec==Codec::Hevc {
+            // SAFETY: the bridge is live.
+            secpar_stream::frame::correct_hevc_sweep(&mut data,unsafe {secpar_nvenc_sweep_frames(self.raw.as_ptr())});
+        }
         if mode==2 && secpar_stream::frame::recovery_frames(self.codec,&data).is_none() {
             crate::log::line(&format!("stream: this NVIDIA driver doesn't mark {:?} refresh sweeps; recovering with key frames instead",self.codec));
             (self.refresh,self.unmarked)=(false,true);
