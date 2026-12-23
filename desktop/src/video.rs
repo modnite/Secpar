@@ -15,6 +15,21 @@ pub use dxva::adapter_ids;
 pub mod dxgl;
 #[cfg(target_os="macos")]
 mod mac;
+/// A decoded picture left on the graphics card.
+#[cfg(windows)]
+pub type GpuFrame=dxgl::GpuFrame;
+#[cfg(target_os="linux")]
+pub type GpuFrame=Arc<linux::surface::Surface>;
+#[cfg(target_os="macos")]
+pub type GpuFrame=Arc<mac::Surface>;
+#[cfg(target_os="linux")]
+pub use linux::surface as linux_surface;
+#[cfg(target_os="macos")]
+pub use mac::Surface as MacSurface;
+#[cfg(all(test,target_os="linux"))]
+pub fn linux_hardware(factory:&str)->linux::Hardware {linux::Hardware::open_with(factory,true).expect(factory)}
+#[cfg(all(test,target_os="macos"))]
+pub fn mac_hardware()->mac::Hardware {mac::Hardware::open()}
 mod nal;
 mod pace;
 use secpar_stream::frame::Codec;
@@ -70,7 +85,13 @@ enum Backend {
 enum DecodeError { Invalid, Dimensions, Device, Backpressure }
 
 #[derive(Clone, Copy, PartialEq)]
-enum AsyncFault { Device, Slow }
+enum AsyncFault {
+    Device,
+    Slow,
+    /// The window can't draw the decoder's own pictures: copy them from now on.
+    #[cfg(target_os="linux")]
+    Copies,
+}
 /// Hardware decoding gives way to software only when it is slow for most of two seconds. Three slow
 /// frames in a row used to be enough: a laptop's GPU clocking up under the first large keyframes
 /// tripped it, and software then managed a fraction of the frames (6 to 14 of 60 on a Windows laptop).
@@ -96,7 +117,7 @@ impl Backend {
         #[cfg(target_os="linux")]
         if preference.wants_hardware() {
             if let Some(factory)=detected_factory() {
-                if let Ok(hardware)=linux::Hardware::open(factory) {return Ok(Self::Hardware(hardware));}
+                if let Ok(hardware)=linux::Hardware::open_for_window(factory) {return Ok(Self::Hardware(hardware));}
             }
         }
         #[cfg(windows)]
@@ -140,6 +161,15 @@ impl Backend {
         if let Self::Hardware(hardware)=self {return hardware.reset();}
         Err(())
     }
+    /// Starts the hardware decoder again with pictures copied to memory, or software when it won't.
+    #[cfg(target_os="linux")]
+    fn reopen_copying(&mut self)->Result<(),()> {
+        if let Self::Hardware(hardware)=self {
+            if let Ok(fresh)=hardware.reopen_copying() {*self=Self::Hardware(fresh);return Ok(());}
+        }
+        *self=Self::new(Preference::Software)?;
+        Ok(())
+    }
     fn label(&self,codec:Codec)->&'static str {
         #[cfg(target_os="macos")]
         if let Self::Hardware(hardware)=self {
@@ -159,6 +189,15 @@ impl Backend {
             (Codec::Hevc,_,false)=>"HEVC · VA-API",
             (Codec::Av1,_,false)=>"AV1 · VA-API",
         }
+    }
+    /// The label for pictures drawn without a copy.
+    fn gpu_label(&self,codec:Codec)->&'static str {
+        if cfg!(windows) {return "H.264 · Hardware (D3D11, drawn from the GPU)";}
+        #[cfg(target_os="macos")]
+        if matches!(self,Self::Hardware(hardware) if hardware.accelerated()) {
+            return if codec==Codec::Hevc {"HEVC · Hardware (VideoToolbox, drawn from the GPU)"} else {"H.264 · Hardware (VideoToolbox, drawn from the GPU)"};
+        }
+        self.label(codec)
     }
     fn decode(&mut self,bytes:&[u8],codec:Codec,capture_us:u64,fps:u32,generation:u64)->Result<Option<Picture>,DecodeError> {
         let _=(capture_us,fps,generation);
@@ -267,6 +306,29 @@ impl Route {
         })
     }
 }
+/// The pipeline's own thread hands pictures to the window.
+#[cfg(target_os="linux")]
+fn publish_from_pipeline(decoder:&mut Backend,shared:&Arc<(Mutex<State>,Condvar)>,ctx:&Context) {
+    let Backend::Hardware(hardware)=decoder else {return};
+    let output=shared.clone();
+    let wake=ctx.clone();
+    let worker=shared.clone();
+    hardware.enable_async_output(move |generation,image| {
+        let mut state=output.0.lock().unwrap();
+        if !state.stopped && state.generation==generation {
+            state.backend=Some(if image.gpu.is_some() {"H.264 · VA-API (drawn from the GPU)"} else {"H.264 · VA-API"});
+            state.images.push_back(image);
+            if state.images.len()>2 {state.images.pop_front();}
+            state.decoded+=1;
+            secpar_stream::timing::mark(secpar_stream::timing::Stage::Decoded);
+            drop(state);
+            crate::present::draw_once(&wake);
+        }
+    }, move || {
+        let _state=worker.0.lock().unwrap();
+        worker.1.notify_one();
+    });
+}
 pub struct Worker {
     state: Arc<(Mutex<State>, Condvar)>,
     thread: Option<JoinHandle<()>>,
@@ -306,26 +368,7 @@ impl Worker {
                 }
             };
             #[cfg(target_os="linux")]
-            if let Backend::Hardware(hardware)=&mut decoder {
-                let output=shared.clone();
-                let wake=ctx.clone();
-                let worker = shared.clone();
-                hardware.enable_async_output(move |generation,image| {
-                    let mut state=output.0.lock().unwrap();
-                    if !state.stopped && state.generation==generation {
-                        state.images.push_back(image);
-                        if state.images.len()>2 {state.images.pop_front();}
-                        state.decoded+=1;
-                        state.backend=Some("H.264 · VA-API");
-                        secpar_stream::timing::mark(secpar_stream::timing::Stage::Decoded);
-                        drop(state);
-                        crate::present::draw_once(&wake);
-                    }
-                }, move || {
-                    let _state = worker.0.lock().unwrap();
-                    worker.1.notify_one();
-                });
-            }
+            publish_from_pipeline(&mut decoder,&shared,&ctx);
             {
                 // Start from the newest keyframe that arrived while the decoder was being made.
                 let mut state=lock.lock().unwrap();
@@ -352,6 +395,22 @@ impl Worker {
                     (frame, fault, state.generation, state.fps)
                 };
                 if decoder.take_progress() {bad_run=0;}
+                #[cfg(target_os="linux")]
+                if fault==Some(AsyncFault::Copies) {
+                    if decoder.reopen_copying().is_err() {
+                        lock.lock().unwrap().error=Some("H.264 decoder could not start".into());
+                        ctx.request_repaint();break;
+                    }
+                    publish_from_pipeline(&mut decoder,&shared,&ctx);
+                    let mut state=lock.lock().unwrap();
+                    state.queue.clear();
+                    state.waiting_key=true;
+                    state.request_key=true;
+                    state.generation+=1;
+                    drop(state);
+                    ctx.request_repaint();
+                    continue;
+                }
                 let codec = frame.as_ref().map_or(Codec::H264, |f| f.header.codec);
                 // Decoded to keep the decoder's pictures current, but not shown: still broken
                 // from a lost frame (the last good picture stays up until it heals).
@@ -426,9 +485,8 @@ impl Worker {
                 };
                 let mut state = lock.lock().unwrap();
                 if generation == state.generation && !state.stopped {
-                    if let Some(image) = image.filter(|_| !conceal) { #[cfg(windows)] let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
-                        #[cfg(not(windows))] let on_gpu=false;
-                        state.backend=Some(if slow_fallback {"H.264 · software (hardware too slow)"} else if on_gpu {"H.264 · Hardware (D3D11, drawn from the GPU)"} else {decoder.label(codec)}); }
+                    if let Some(image) = image.filter(|_| !conceal) { let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
+                        state.backend=Some(if slow_fallback {"H.264 · software (hardware too slow)"} else if on_gpu {decoder.gpu_label(codec)} else {decoder.label(codec)}); }
                 }
                 drop(state);
                 crate::present::draw_once(&ctx);

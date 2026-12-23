@@ -13,6 +13,8 @@ pub type Handle = Arc<Mutex<Shared>>;
 
 #[cfg(windows)]
 mod d3d;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod surfaces;
 #[cfg(windows)]
 pub use d3d::choose as choose_renderer;
 #[cfg(all(windows, feature = "windows-software-ui"))]
@@ -27,12 +29,21 @@ pub fn direct3d() -> bool {
 
 /// The shader works in this window.
 static SHADER: AtomicBool = AtomicBool::new(false);
-/// Drawing decoded frames straight from Direct3D textures: 0 not tried yet, 1 works, 2 does not.
+/// Drawing decoded frames straight from the decoder (Direct3D textures, VA-API or IOSurface): 0 not tried yet, 1 works, 2 does not.
 static INTEROP: AtomicU8 = AtomicU8::new(0);
 
-/// Whether the decoder may leave pictures on the graphics card (video/dxgl.rs).
+/// Whether the decoder may leave pictures on the graphics card (video/dxgl.rs, gpu/surfaces.rs).
 pub fn interop_usable() -> bool {
     SHADER.load(Ordering::Relaxed) && INTEROP.load(Ordering::Relaxed) != 2
+}
+
+/// Pictures go through system memory for the rest of this run. Logged once.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn copy_from_now_on(reason: &str) {
+    if INTEROP.swap(2, Ordering::Relaxed) != 2 {
+        eprintln!("secpar: decoded pictures are copied: {reason}");
+        secpar_client::connlog::note("video", "drawing", &format!("decoded pictures are copied: {reason}"), 0);
+    }
 }
 
 #[derive(Default)]
@@ -55,11 +66,16 @@ struct Resources {
     luma: glow::Texture,
     chroma: glow::Texture,
     size: [usize; 2],
+    /// The size the two textures above were made for.
+    uploaded: [usize; 2],
     /// The frame on screen when it came straight from the decoder; held so it is not overwritten.
     #[cfg(windows)]
     shown_gpu: Option<crate::video::dxgl::GpuFrame>,
     #[cfg(windows)]
     interop: Option<interop::Interop>,
+    /// The decoder's own pictures, once one has come.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    surfaces: Option<surfaces::Surfaces>,
 }
 
 /// None when the context is too old for the shader; the caller then converts on the CPU.
@@ -75,6 +91,14 @@ pub fn new(cc: &eframe::CreationContext) -> Option<Handle> {
     // SAFETY: plain queries on the context eframe made current.
     let (renderer, version) = unsafe { (gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION)) };
     secpar_client::connlog::note("video", "renderer", &format!("OpenGL {version} on {renderer}, shader {}, {}", if ok { "yes" } else { "no (CPU colour)" }, machine()), 0);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if ok {
+        // SECPAR_COPY_FRAMES=1 keeps to copies (for comparing the two on a machine).
+        let asked = std::env::var_os("SECPAR_COPY_FRAMES").map(|_| "SECPAR_COPY_FRAMES is set".to_string());
+        if let Some(reason) = asked.or_else(|| surfaces::supported().err()) {
+            copy_from_now_on(&reason);
+        }
+    }
     ok.then(Handle::default)
 }
 
@@ -100,6 +124,11 @@ pub fn clear_stream(handle: &Handle) {
     #[cfg(windows)]
     {
         shared.d3d = None;
+    }
+    // The decoder's last pictures; the card's memory goes back with them.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(surfaces) = shared.gl.as_mut().and_then(|gl| gl.surfaces.as_mut()) {
+        surfaces.release();
     }
 }
 
@@ -202,8 +231,16 @@ fn draw(shared: &mut Shared, gl: &Arc<glow::Context>) -> Result<(), String> {
                 resources.shown_gpu = None;
                 upload(gl, resources, &picture);
             }
-            #[cfg(not(windows))]
-            upload(gl, resources, &picture);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(frame) = picture.gpu.clone() {
+                if surfaces::take(gl, resources, frame, picture.packed) {
+                    resources.size = picture.size;
+                    resources.full_colour = picture.packed;
+                }
+            } else {
+                if let Some(surfaces) = &mut resources.surfaces { surfaces.release(); }
+                upload(gl, resources, &picture);
+            }
             secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Upload,began);
             secpar_stream::timing::mark(secpar_stream::timing::Stage::Draw);
         }
@@ -212,40 +249,51 @@ fn draw(shared: &mut Shared, gl: &Arc<glow::Context>) -> Result<(), String> {
         }
         gl.disable(glow::BLEND);
         gl.disable(glow::DEPTH_TEST);
-        gl.use_program(Some(resources.program));
-        gl.uniform_1_i32(resources.packed.as_ref(), resources.full_colour as i32);
-        let [w, h] = resources.size;
-        gl.uniform_2_i32(resources.shown.as_ref(), w as i32, if resources.full_colour { h as i32 / 2 } else { h as i32 });
-        #[cfg(windows)]
-        let locked = match (&resources.shown_gpu, &resources.interop) {
-            (Some(frame), Some(interop)) => Some(interop.lock(frame.index).ok_or("could not lock the decoded frame")?),
-            _ => None,
-        };
-        #[cfg(not(windows))]
-        let locked: Option<(glow::Texture, glow::Texture)> = None;
-        let (luma, chroma) = match &locked {
-            #[cfg(windows)]
-            Some(l) => (l.luma, l.chroma),
-            #[cfg(not(windows))]
-            Some(l) => *l,
-            None => (resources.luma, resources.chroma),
-        };
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(luma));
-        gl.active_texture(glow::TEXTURE1);
-        gl.bind_texture(glow::TEXTURE_2D, Some(chroma));
-        gl.bind_vertex_array(Some(resources.vao));
-        gl.draw_arrays(glow::TRIANGLES, 0, 3);
-        gl.bind_vertex_array(None);
-        gl.bind_texture(glow::TEXTURE_2D, None);
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, None);
-        drop(locked);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(surfaces) = resources.surfaces.as_ref().filter(|s| s.active()) {
+            surfaces.draw(gl, resources.vao, resources.size, resources.full_colour);
+            return Ok(());
+        }
+        draw_uploaded(gl, resources)
     }
+}
+
+/// Draws the picture in the luma and chroma textures (or Direct3D's) into the current viewport.
+unsafe fn draw_uploaded(gl: &glow::Context, resources: &Resources) -> Result<(), String> {
+    gl.use_program(Some(resources.program));
+    gl.uniform_1_i32(resources.packed.as_ref(), resources.full_colour as i32);
+    let [w, h] = resources.size;
+    gl.uniform_2_i32(resources.shown.as_ref(), w as i32, if resources.full_colour { h as i32 / 2 } else { h as i32 });
+    #[cfg(windows)]
+    let locked = match (&resources.shown_gpu, &resources.interop) {
+        (Some(frame), Some(interop)) => Some(interop.lock(frame.index).ok_or("could not lock the decoded frame")?),
+        _ => None,
+    };
+    #[cfg(not(windows))]
+    let locked: Option<(glow::Texture, glow::Texture)> = None;
+    let (luma, chroma) = match &locked {
+        #[cfg(windows)]
+        Some(l) => (l.luma, l.chroma),
+        #[cfg(not(windows))]
+        Some(l) => *l,
+        None => (resources.luma, resources.chroma),
+    };
+    gl.active_texture(glow::TEXTURE0);
+    gl.bind_texture(glow::TEXTURE_2D, Some(luma));
+    gl.active_texture(glow::TEXTURE1);
+    gl.bind_texture(glow::TEXTURE_2D, Some(chroma));
+    gl.bind_vertex_array(Some(resources.vao));
+    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+    gl.bind_vertex_array(None);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    gl.active_texture(glow::TEXTURE0);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    drop(locked);
     Ok(())
 }
 
-unsafe fn create(gl: &glow::Context, version: ShaderVersion) -> Result<Resources, String> {
+/// The triangle that covers the viewport with `body` as its fragment shader.
+unsafe fn link(gl: &glow::Context, version: ShaderVersion, body: &str) -> Result<glow::Program, String> {
     let declaration = version.version_declaration();
     let compile = |kind, body: &str| -> Result<glow::Shader, String> {
         let shader = gl.create_shader(kind)?;
@@ -258,7 +306,7 @@ unsafe fn create(gl: &glow::Context, version: ShaderVersion) -> Result<Resources
         }
     };
     let vertex = compile(glow::VERTEX_SHADER, VERTEX)?;
-    let fragment = compile(glow::FRAGMENT_SHADER, FRAGMENT)?;
+    let fragment = compile(glow::FRAGMENT_SHADER, body)?;
     let program = gl.create_program()?;
     gl.attach_shader(program, vertex);
     gl.attach_shader(program, fragment);
@@ -271,6 +319,11 @@ unsafe fn create(gl: &glow::Context, version: ShaderVersion) -> Result<Resources
     gl.use_program(Some(program));
     gl.uniform_1_i32(gl.get_uniform_location(program, "luma").as_ref(), 0);
     gl.uniform_1_i32(gl.get_uniform_location(program, "chroma").as_ref(), 1);
+    Ok(program)
+}
+
+unsafe fn create(gl: &glow::Context, version: ShaderVersion) -> Result<Resources, String> {
+    let program = link(gl, version, FRAGMENT)?;
     let texture = || filtered_texture(gl);
     Ok(Resources {
         packed: gl.get_uniform_location(program, "full_colour"),
@@ -281,10 +334,13 @@ unsafe fn create(gl: &glow::Context, version: ShaderVersion) -> Result<Resources
         luma: texture()?,
         chroma: texture()?,
         size: [0, 0],
+        uploaded: [0, 0],
         #[cfg(windows)]
         shown_gpu: None,
         #[cfg(windows)]
         interop: None,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        surfaces: None,
     })
 }
 
@@ -441,7 +497,7 @@ mod interop {
 unsafe fn upload(gl: &glow::Context, resources: &mut Resources, picture: &Picture) {
     let [w, h] = picture.size;
     let [cw, ch] = picture.chroma_size();
-    let resized = resources.size != picture.size;
+    let resized = resources.uploaded != picture.size;
     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
     for (texture, unit, format, internal, width, height, data) in [
         (resources.luma, glow::TEXTURE0, glow::RED, glow::R8, w, h, &picture.y),
@@ -477,5 +533,6 @@ unsafe fn upload(gl: &glow::Context, resources: &mut Resources, picture: &Pictur
         }
     }
     resources.size = picture.size;
+    resources.uploaded = picture.size;
     resources.full_colour = picture.packed;
 }

@@ -5,7 +5,7 @@
 #![allow(non_upper_case_globals, non_snake_case)]
 use crate::picture::Picture;
 use secpar_stream::frame::Codec;
-use std::{ffi::c_void, ptr, sync::Mutex};
+use std::{ffi::c_void, ptr, sync::{Arc, Mutex}};
 
 type OSStatus = i32;
 type CFTypeRef = *const c_void;
@@ -74,6 +74,12 @@ extern "C" {
 #[link(name = "CoreVideo", kind = "framework")]
 extern "C" {
     static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+    static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+    static kCVPixelBufferOpenGLCompatibilityKey: CFStringRef;
+    fn CVPixelBufferRetain(buffer: CVImageBufferRef) -> CVImageBufferRef;
+    fn CVPixelBufferRelease(buffer: CVImageBufferRef);
+    fn CVPixelBufferGetIOSurface(buffer: CVImageBufferRef) -> *const c_void;
+    fn CVPixelBufferGetWidthOfPlane(buffer: CVImageBufferRef, plane: usize) -> usize;
     fn CVPixelBufferLockBaseAddress(buffer: CVImageBufferRef, flags: u64) -> i32;
     fn CVPixelBufferUnlockBaseAddress(buffer: CVImageBufferRef, flags: u64) -> i32;
     fn CVPixelBufferGetPixelFormatType(buffer: CVImageBufferRef) -> u32;
@@ -106,8 +112,45 @@ extern "C" fn on_output(refcon: *mut c_void, _frame: *mut c_void, status: OSStat
     slot.dropped = flags & FRAME_DROPPED != 0;
     if status == 0 && !image.is_null() {
         // SAFETY: the image buffer is valid for the duration of the callback.
-        slot.picture = unsafe { read_nv12(image) };
+        slot.picture = unsafe {
+            if crate::gpu::interop_usable() { Surface::take(image) } else { None }
+                .map(|surface| Picture::on_gpu(surface.size, Arc::new(surface)))
+                .or_else(|| read_nv12(image))
+        };
     }
+}
+
+/// A decoded picture left in the decoder's own buffer, held until the window is done with it. The
+/// window draws from its IOSurface (gpu/surfaces.rs), so the pixels are never copied.
+pub struct Surface { image: CVImageBufferRef, pub size: [usize; 2] }
+// SAFETY: a CoreVideo buffer may be retained, read and released from any thread.
+unsafe impl Send for Surface {}
+unsafe impl Sync for Surface {}
+impl Surface {
+    /// None: not the expected format, or a buffer without an IOSurface. It is copied instead.
+    unsafe fn take(image: CVImageBufferRef) -> Option<Self> {
+        let size = [CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image)];
+        if CVPixelBufferGetPixelFormatType(image) != NV12_VIDEO_RANGE || CVPixelBufferGetIOSurface(image).is_null()
+            || !crate::picture::valid(size[0], size[1]) { return None; }
+        Some(Self { image: CVPixelBufferRetain(image), size })
+    }
+    /// The picture in system memory, for the check at the start and when drawing fails.
+    pub fn copy(&self) -> Option<Picture> {
+        // SAFETY: `image` is retained by this value.
+        unsafe { read_nv12(self.image) }
+    }
+    pub fn io_surface(&self) -> *const c_void {
+        // SAFETY: as above; the IOSurface lives as long as its buffer.
+        unsafe { CVPixelBufferGetIOSurface(self.image) }
+    }
+    pub fn plane_sizes(&self) -> [[u32; 2]; 2] {
+        // SAFETY: as above, and both planes exist in this format.
+        [0, 1].map(|plane| unsafe { [CVPixelBufferGetWidthOfPlane(self.image, plane) as u32, CVPixelBufferGetHeightOfPlane(self.image, plane) as u32] })
+    }
+}
+impl Drop for Surface {
+    // SAFETY: gives back the reference `take` added.
+    fn drop(&mut self) { unsafe { CVPixelBufferRelease(self.image) } }
 }
 
 /// Copies the decoder's NV12 planes into a Picture while the buffer is locked.
@@ -188,14 +231,17 @@ impl Hardware {
             let spec = CFDictionaryCreate(kCFAllocatorDefault, spec_keys.as_ptr(), spec_values.as_ptr(), 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
             let pixel_format = NV12_VIDEO_RANGE as i32;
             let number = CFNumberCreate(kCFAllocatorDefault, CF_NUMBER_SINT32, &pixel_format as *const i32 as *const c_void);
-            let attr_keys = [kCVPixelBufferPixelFormatTypeKey];
-            let attr_values = [number];
-            let attributes = CFDictionaryCreate(kCFAllocatorDefault, attr_keys.as_ptr(), attr_values.as_ptr(), 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            // Buffers the window can draw from where they are.
+            let shared = CFDictionaryCreate(kCFAllocatorDefault, ptr::null(), ptr::null(), 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            let attr_keys = [kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferOpenGLCompatibilityKey];
+            let attr_values = [number, shared, kCFBooleanTrue];
+            let attributes = CFDictionaryCreate(kCFAllocatorDefault, attr_keys.as_ptr(), attr_values.as_ptr(), 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
             let record = OutputCallbackRecord { callback: on_output, refcon: &*self.slot as *const Mutex<Slot> as *mut c_void };
             let mut session = ptr::null_mut();
             let status = VTDecompressionSessionCreate(kCFAllocatorDefault, format, spec, attributes, &record, &mut session);
             CFRelease(spec);
             CFRelease(attributes);
+            CFRelease(shared);
             CFRelease(number);
             if status != 0 || session.is_null() { return Err(Failure::Device); }
             self.session = session;
