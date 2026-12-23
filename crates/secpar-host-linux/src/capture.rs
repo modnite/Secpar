@@ -1167,7 +1167,11 @@ mod tests {
         let (first, second) = frames(&mut capture, lane, 30);
         assert!(first.len() >= 30 && second.len() >= 30, "{} and {}", first.len(), second.len());
         capture.remove_lane(lane);
+        // Only the failure may move it, not the race between the two ways.
+        capture.race.settle();
+        assert!(capture.on_card, "the graphics card fell behind before the failure");
         let source = capture.pipeline.by_name("isolate").unwrap();
+        source.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop);
         gst::element_error!(source, gst::StreamError::Failed, ["a failure for the test"]);
         // Pictures made before the failure come out first.
         let until = std::time::Instant::now() + Duration::from_secs(5);
