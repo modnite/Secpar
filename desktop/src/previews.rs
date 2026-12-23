@@ -134,8 +134,31 @@ pub fn handoffs() -> &'static Handoffs<Connected> {
     SHELF.get_or_init(Handoffs::default)
 }
 
+/// Whether anyone can see the previews. Off, the connections stay and only the pictures stop.
+fn pictures() -> &'static watch::Sender<bool> {
+    static ON: std::sync::OnceLock<watch::Sender<bool>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| watch::channel(true).0)
+}
+fn want_pictures(on: bool) {
+    pictures().send_if_modified(|now| std::mem::replace(now, on) != on);
+}
+/// For the connections: changes when the pictures should stop or start.
+pub fn watch_pictures() -> watch::Receiver<bool> { pictures().subscribe() }
+/// Asks a host for its pictures, or for no more of them. `hd`: this app decodes the sharp WebP
+/// preview; older hosts ignore it and send the small JPEG.
+pub fn picture_request(on: bool) -> serde_json::Value {
+    if on { json!({"t":"thumb.sub","on":true,"hd":true}) } else { json!({"t":"thumb.sub","on":false}) }
+}
+/// A window that drew nothing for this long although it was asked to is hidden or minimized (KDE
+/// on Wayland stops drawing those without telling the app).
+const HIDDEN_AFTER: Duration = Duration::from_secs(6);
+/// Asked for a frame when none was drawn for this long, to tell a hidden window from an idle one.
+const ASK_AFTER: Duration = Duration::from_secs(3);
+
 pub struct Previews {
     wanted: Option<watch::Sender<Wanted>>,
+    /// When the window last drew.
+    drawn: Arc<Mutex<Instant>>,
     pending: Pending,
     pings: Pings,
 }
@@ -144,18 +167,24 @@ impl Previews {
         let (wanted, rx) = watch::channel(Wanted::default());
         let pending = Pending::default();
         let pings = Pings::default();
-        let (shared, shared_pings) = (pending.clone(), pings.clone());
+        let drawn = Arc::new(Mutex::new(Instant::now()));
+        let (shared, shared_pings, shared_drawn) = (pending.clone(), pings.clone(), drawn.clone());
         std::thread::spawn(move || {
             if let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                runtime.block_on(manage(rx, shared, shared_pings, ctx));
+                runtime.block_on(manage(rx, shared, shared_pings, shared_drawn, ctx));
             }
         });
-        Self { wanted: Some(wanted), pending, pings }
+        Self { wanted: Some(wanted), drawn, pending, pings }
     }
     /// No worker. Used by the screenshot review.
     #[cfg(feature = "ui-review")]
     pub fn inert() -> Self {
-        Self { wanted: None, pending: Pending::default(), pings: Pings::default() }
+        Self { wanted: None, drawn: Arc::new(Mutex::new(Instant::now())), pending: Pending::default(), pings: Pings::default() }
+    }
+    /// Called for every frame of the window. `seen`: the previews are on the page it shows.
+    pub fn drawn(&self, seen: bool) {
+        if let Ok(mut at) = self.drawn.lock() { *at = Instant::now(); }
+        want_pictures(seen);
     }
     pub fn set(&self, wanted: Wanted) {
         if let Some(tx) = &self.wanted {
@@ -309,7 +338,7 @@ fn publish(pending: &Pending, ctx: &egui::Context, id: &str, image: Option<Pictu
     ctx.request_repaint();
 }
 
-async fn manage(mut wanted: watch::Receiver<Wanted>, pending: Pending, pings: Pings, ctx: egui::Context) {
+async fn manage(mut wanted: watch::Receiver<Wanted>, pending: Pending, pings: Pings, drawn: Arc<Mutex<Instant>>, ctx: egui::Context) {
     let mut tasks: HashMap<String, Task> = HashMap::new();
     let mut retry: HashMap<String, Instant> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -319,6 +348,11 @@ async fn manage(mut wanted: watch::Receiver<Wanted>, pending: Pending, pings: Pi
             changed = wanted.changed() => if changed.is_err() { break },
         }
         let want = wanted.borrow().clone();
+        let idle = drawn.lock().map(|at| at.elapsed()).unwrap_or_default();
+        if *pictures().borrow() {
+            if idle >= HIDDEN_AFTER { want_pictures(false); }
+            else if idle >= ASK_AFTER { crate::present::draw_once(&ctx); }
+        }
         tasks.retain(|key, task| {
             if !task.handle.is_finished() {
                 return true;
@@ -389,8 +423,9 @@ async fn watch_one(target: Target, stop: Arc<Notify>, live: Arc<AtomicBool>, uns
         unsupported.store(true, Ordering::Release);
         return;
     }
-    // `hd`: this app decodes the sharp WebP preview; older hosts ignore it and send the small JPEG.
-    if control::send(&mut conn.socket, json!({"t":"thumb.sub","on":true,"hd":true})).await.is_err() {
+    let mut seen = watch_pictures();
+    let mut on = *seen.borrow_and_update();
+    if on && control::send(&mut conn.socket, picture_request(true)).await.is_err() {
         return;
     }
     let mut offer = handoffs().offer(&target.key);
@@ -401,9 +436,14 @@ async fn watch_one(target: Target, stop: Arc<Notify>, live: Arc<AtomicBool>, uns
     let request = loop {
         tokio::select! {
             _ = probe.tick() => {
-                if sent.take().is_some() { note_ping(&pings, &target.id, None); ctx.request_repaint(); }
+                if sent.take().is_some() { note_ping(&pings, &target.id, None); if on { ctx.request_repaint(); } }
                 if control::send(&mut conn.socket, json!({"t":"ping"})).await.is_err() { return; }
                 sent = Some(Instant::now());
+            }
+            _ = seen.changed() => {
+                let now = *seen.borrow_and_update();
+                if now != on && control::send(&mut conn.socket, picture_request(now)).await.is_err() { return; }
+                on = now;
             }
             request = offer.requests.recv() => break request,
             _ = stop.notified() => {
@@ -424,7 +464,7 @@ async fn watch_one(target: Target, stop: Arc<Notify>, live: Arc<AtomicBool>, uns
                     if message.get("t").and_then(|t| t.as_str()) == Some("pong") {
                         if let Some(at) = sent.take() {
                             note_ping(&pings, &target.id, Some(at.elapsed().as_millis().min(u16::MAX as u128) as u16));
-                            ctx.request_repaint();
+                            if on { ctx.request_repaint(); }
                         }
                     }
                 }
@@ -466,6 +506,19 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    #[test]
+    fn unseen_previews_stop_the_pictures_and_come_back() {
+        let mut seen = watch_pictures();
+        assert!(*seen.borrow_and_update());
+        want_pictures(true);
+        assert!(!seen.has_changed().unwrap(), "every frame says the same thing; nobody is woken for it");
+        want_pictures(false);
+        assert!(seen.has_changed().unwrap() && !*seen.borrow_and_update());
+        want_pictures(true);
+        assert!(seen.has_changed().unwrap() && *seen.borrow_and_update());
+        assert_eq!(picture_request(false), json!({"t":"thumb.sub","on":false}));
+        assert_eq!(picture_request(true), json!({"t":"thumb.sub","on":true,"hd":true}));
+    }
     #[test]
     fn crops_to_sixteen_by_nine_without_stretching() {
         assert_eq!(cover_uv(320, 180), egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)));
@@ -535,7 +588,7 @@ mod tests {
     }
     #[test]
     fn newest_frame_wins_in_the_pending_slot() {
-        let previews = Previews { wanted: None, pending: Pending::default(), pings: Pings::default() };
+        let previews = Previews { wanted: None, drawn: Arc::new(Mutex::new(Instant::now())), pending: Pending::default(), pings: Pings::default() };
         let ctx = egui::Context::default();
         publish(&previews.pending, &ctx, "a", Some(Picture::single(ColorImage::example())));
         publish(&previews.pending, &ctx, "a", None);

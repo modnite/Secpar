@@ -18,8 +18,16 @@ impl SystemKeys {
     pub fn new(cc:&eframe::CreationContext<'_>)->Option<Self> {
         Keyboard::new(cc).map(Self::Wayland).or_else(||crate::x11_keys::Keyboard::new(cc).map(Self::X11))
     }
-    pub fn update(&mut self,wanted:bool,escape:EscapeKeys)->(bool,Vec<Output>) {
-        match self {Self::Wayland(k)=>k.update(wanted,escape),Self::X11(k)=>k.update(wanted,escape)}
+    /// Asks `ctx` for a frame when keys arrive that the window itself hears nothing of.
+    pub fn update(&mut self,wanted:bool,escape:EscapeKeys,ctx:&eframe::egui::Context)->(bool,Vec<Output>) {
+        match self {
+            Self::Wayland(k)=>{
+                let out=k.update(wanted,escape);
+                if let Some(wait)=k.next(wanted,out.0) {crate::present::draw_in(ctx,wait);}
+                out
+            }
+            Self::X11(k)=>k.update(wanted,escape,ctx),
+        }
     }
 }
 #[derive(Default)]
@@ -85,6 +93,14 @@ impl Keyboard {
         // its startup configure events before its event loop has begun dispatching.
         connection.flush().ok()?;
         Some(Self {connection,queue,state,surface,inhibitor:None})
+    }
+    /// When to look again. A key press needs no timer: the compositor sends it to winit's keyboard
+    /// too, and that draws a frame. Only a held key's next repeat and the compositor's answer to a
+    /// new inhibitor come without one.
+    fn next(&self,wanted:bool,active:bool)->Option<Duration> {
+        if !wanted {return None;}
+        if !active {return (self.inhibitor.is_some() && self.state.focused).then_some(Duration::from_millis(20));}
+        self.state.repeat.key.map(|(_,at)|at.saturating_duration_since(Instant::now()))
     }
     pub fn update(&mut self,wanted:bool,escape:EscapeKeys)->(bool,Vec<Output>) {
         // winit reads the shared display. Dispatch only objects on our own event queue.

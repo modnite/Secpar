@@ -257,9 +257,10 @@ class MainActivity : ComponentActivity() {
                     }
                     composable(Routes.HOME) {
                         val account = com.pcremote.account.AccountRuntime.get(this@MainActivity).controller
-                        // Changes arrive on the live channel; polling every 15 seconds is the fallback.
+                        // Changes arrive on the live channel. Polling is the fallback: every 15 seconds without
+                        // the channel, every two minutes while it is up.
                         LifecycleResumeEffect(account) {
-                            val poll = lifecycleScope.launch { while (true) { account.refresh(); kotlinx.coroutines.delay(15_000) } }
+                            val poll = lifecycleScope.launch { while (true) { account.refresh(); com.pcremote.account.AccountEvents.untilNextPoll() } }
                             onPauseOrDispose { poll.cancel(); account.cancelConnection() }
                         }
                         val liveUser = account.state.collectAsState().value.user?.id
