@@ -24,6 +24,12 @@ the same for H.264, started through a parameter reset. GPUs without the fixed-fu
 (low power) encoder open without it, with two frames in flight. AMF recovers with
 key frames.
 
+Each viewer has an encoder, up to three. A picture goes to all of them first and the
+results are collected afterwards, so they work side by side on the GPU instead of one
+after another. Bitrate and, on NVENC, frame rate change on the running encoder; the
+others reopen for a new frame rate. Going to or from full colour reopens that
+viewer's encoder only.
+
 The implementation follows the pinned the reference host revision recorded in
 `scripts/encoder-deps.lock.json`, including its Windows hardware-frame setup and
 the matching build-deps patches. FFmpeg links into the host through avcodec and
