@@ -25,7 +25,9 @@ mod amf;
 enum Backend { #[cfg(not(feature="ffmpeg"))] MediaFoundation(MfEncoder), Nvenc(nvenc::Encoder), #[cfg(feature="ffmpeg")] Ffmpeg(ffmpeg::Encoder), #[cfg(feature="ffmpeg")] Qsv(qsv::Encoder), #[cfg(feature="ffmpeg")] Amf(amf::Encoder) }
 
 /// Hardware encoder selected by the saved host settings. FFmpeg builds exclude the legacy MFT path.
-pub struct Encoder { backend: Backend, codec: Codec, pub size: (u32, u32) }
+pub struct Encoder { backend: Backend, codec: Codec, pub size: (u32, u32),
+    /// Output of a backend that encodes in one go, from `submit` until `collect`.
+    done: Vec<Encoded> }
 impl Encoder {
     pub fn new(dev: &ID3D11Device, luid: i64, codec: Codec, size: (u32,u32), fps: u32, kbps: u32) -> windows::core::Result<Self> {
         Self::selected(dev,luid,codec,size,fps,kbps,&Settings::default())
@@ -72,7 +74,7 @@ impl Encoder {
         };
         crate::log::line(&format!("stream: encoder {choice} {}x{} {codec:?}{note}",size.0,size.1));
         if secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.encoder backend={choice} preset={}",settings.preset);}
-        Ok(Self{backend,codec,size})
+        Ok(Self{backend,codec,size,done:Vec::new()})
     }
     /// Native NVENC waits for completion. FFmpeg copies to its own input on the same
     /// immediate context, which orders the copy before the next converter draw.
@@ -119,8 +121,39 @@ impl Encoder {
     }
     pub fn set_bitrate(&self,kbps:u32)->windows::core::Result<()> {match &self.backend {Backend::Nvenc(e)=>e.set_bitrate(kbps),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>e.set_bitrate(kbps)}}
     pub fn bitrate(&self)->Option<u32> {match &self.backend {Backend::Nvenc(e)=>Some(e.bitrate()),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.bitrate(),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>Some(e.bitrate()),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>Some(e.bitrate()),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>Some(e.bitrate())}}
+    /// A new frame rate for the running encoder, without a key frame. False when this encoder has to
+    /// open again for one.
+    pub fn set_fps(&self,fps:u32)->bool {
+        match &self.backend {
+            Backend::Nvenc(e)=>e.set_fps(fps).is_ok(),
+            #[allow(unreachable_patterns)] _=>false,
+        }
+    }
+    /// One frame in, what came out.
     pub fn encode(&mut self,tex:&ID3D11Texture2D,capture_us:u64,force_idr:bool)->windows::core::Result<Vec<Encoded>> {
-        match &mut self.backend {Backend::Nvenc(e)=>e.encode(tex,capture_us,force_idr),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.encode(tex,capture_us,force_idr),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.encode(tex,capture_us,force_idr),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.encode(tex,capture_us,force_idr),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>e.encode(tex,capture_us,force_idr)}
+        self.submit(tex,capture_us,force_idr)?;
+        self.collect()
+    }
+    /// Hands a frame to the GPU without waiting for it, so other viewers' encoders can work on
+    /// theirs meanwhile. The texture must stay as it is until [`Encoder::collect`]. Encoders without
+    /// that split do the whole frame here.
+    pub fn submit(&mut self,tex:&ID3D11Texture2D,capture_us:u64,force_idr:bool)->windows::core::Result<()> {
+        match &mut self.backend {
+            Backend::Nvenc(e)=>e.submit(tex,capture_us,force_idr),
+            #[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>{self.done=e.encode(tex,capture_us,force_idr)?;Ok(())}
+            #[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>{self.done=e.encode(tex,capture_us,force_idr)?;Ok(())}
+            #[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.submit(tex,capture_us,force_idr),
+            #[cfg(feature="ffmpeg")] Backend::Amf(e)=>e.submit(tex,capture_us,force_idr),
+        }
+    }
+    /// What came out for the frame given to [`Encoder::submit`].
+    pub fn collect(&mut self)->windows::core::Result<Vec<Encoded>> {
+        match &mut self.backend {
+            Backend::Nvenc(e)=>e.collect(),
+            #[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.collect(),
+            #[cfg(feature="ffmpeg")] Backend::Amf(e)=>e.collect(),
+            #[allow(unreachable_patterns)] _=>Ok(std::mem::take(&mut self.done)),
+        }
     }
 }
 
@@ -691,30 +724,34 @@ mod tests {
     #[test]
     fn the_encoder_refreshes_gradually_after_one_key_frame() {
         let _com=crate::engine::Com::init();
-        let Some((dev,luid,mut conv,src))=rig(Codec::H264) else {return};
+        for codec in [Codec::H264,Codec::Hevc] {
+        let Some((dev,luid,mut conv,src))=rig(codec) else {continue};
         let settings=Settings{backend:"auto".into(),preset:"fast".into(),..Default::default()};
-        let mut enc=Encoder::selected(&dev,luid,Codec::H264,(1280,720),60,8000,&settings).unwrap();
+        let mut enc=Encoder::selected(&dev,luid,codec,(1280,720),60,8000,&settings).unwrap();
         let mut frames=Vec::new();
         for i in 0..90u64 {
             // A client that started decoding at frame 40 asks for a sweep, which heals its picture.
-            if i==41 {assert!(enc.recover());}
+            if i==41 {assert!(enc.recover()||codec==Codec::Hevc);}
             frames.extend(enc.encode(&conv.convert(&src).unwrap(),1000+i,i==0).unwrap());
         }
+        if codec==Codec::Hevc && !enc.refreshing() {eprintln!("no HEVC refresh on this GPU");continue}
         assert!(frames[0].key);
         assert!(frames[1..].iter().all(|f| !f.key),"no key frames after the first");
         // The heal sweep is short (a tenth of a second) and says so, for the client to wait it out.
-        assert_eq!(secpar_stream::frame::recovery_frames(Codec::H264,&frames[41].data),Some(6),"the sweep asked for at frame 41");
+        assert_eq!(secpar_stream::frame::recovery_frames(codec,&frames[41].data),Some(6),"the sweep asked for at frame 41");
         if let Ok(dir)=std::env::var("SECPAR_REFRESH_DUMP") {
             let all:Vec<u8>=frames.iter().flat_map(|f| f.data.clone()).collect();
-            let head=&frames[0].data[..frames[0].data.windows(4).position(|w| w==[0,0,1,0x65]).unwrap()];
+            let head=&frames[0].data[..frames[0].data.windows(4).position(|w| w[..3]==[0,0,1]&&if codec==Codec::H264 {w[3]==0x65} else {(16..=21).contains(&(w[3]>>1&0x3f))}).unwrap()];
             let late:Vec<u8>=head.iter().copied().chain(frames[40..].iter().flat_map(|f| f.data.clone())).collect();
-            std::fs::write(format!("{dir}/all.h264"),all).unwrap();
-            std::fs::write(format!("{dir}/late.h264"),late).unwrap();
+            let name=codec_name(codec);
+            std::fs::write(format!("{dir}/all.{name}"),all).unwrap();
+            std::fs::write(format!("{dir}/late.{name}"),late).unwrap();
         }
         assert!(frames.last().unwrap().refresh,"the stream says it refreshes gradually");
         // Told not to (too slow with it on this GPU): an encoder that recovers with key frames.
-        let plain=Encoder::selected(&dev,luid,Codec::H264,(1280,720),60,8000,&Settings{no_refresh:true,..settings}).unwrap();
+        let plain=Encoder::selected(&dev,luid,codec,(1280,720),60,8000,&Settings{no_refresh:true,..settings}).unwrap();
         assert!(!plain.refreshing());
+        }
     }
 
     #[test]

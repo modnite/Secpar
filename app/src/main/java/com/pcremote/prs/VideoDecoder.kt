@@ -23,7 +23,7 @@ class VideoDecoder(
     private val codec: String,
     private val width: Int,
     private val height: Int,
-    private val fps: Int,
+    @Volatile private var fps: Int,
     private val onError: (String) -> Unit,
     private val onNeedKeyframe: () -> Unit,
     private val appVsyncOffsetNs: Long = 0,
@@ -85,6 +85,21 @@ class VideoDecoder(
         if (feedPosted.compareAndSet(false, true)) handler.post { feedPosted.set(false); feed() }
     }
 
+    /** The stream's new frame rate, without a new decoder. */
+    fun rate(fps: Int) {
+        if (fps == this.fps) return
+        this.fps = fps
+        synchronized(lock) { frames.fps = fps }
+        pictures.fps = fps
+        handler.post { if (!dead && mc != null) displayRate() }
+    }
+
+    private fun displayRate() {
+        if (Build.VERSION.SDK_INT >= 30) runCatching {
+            surface?.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+        }
+    }
+
     fun release() {
         dead = true
         onPace = null
@@ -141,9 +156,7 @@ class VideoDecoder(
                     choreographer?.postFrameCallback(renderFrame)
                 }
             }
-            if (Build.VERSION.SDK_INT >= 30) runCatching {
-                surface?.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
-            }
+            displayRate()
             Log.i(TAG, "decoder ${info.name} $codec ${width}x$height@$fps lowLatency=${info.lowLatency}")
         } catch (e: Exception) {
             runCatching { configuring?.release() }

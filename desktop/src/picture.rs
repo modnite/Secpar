@@ -29,7 +29,7 @@ fn chroma(size: [usize; 2]) -> [usize; 2] {
 }
 
 pub(crate) fn valid(w: usize, h: usize) -> bool {
-    w > 0 && h > 0 && w <= 8192 && h <= 8192 && w * h <= 4096 * 2160
+    w > 0 && h > 0 && w <= 8192 && h <= 8192 && w * h <= 4096 * 4320
 }
 
 impl Picture {
@@ -142,6 +142,15 @@ impl Picture {
             Matrix::Bt601 => (l + 1.596_027 * v, l - 0.391_762 * u - 0.812_968 * v, l + 2.017_232 * u),
         };
         [r, g, b].map(|c| c.round().clamp(0.0, 255.0) as u8)
+    }
+
+    /// The same picture with its planes in memory; None when the graphics card won't hand them over.
+    pub fn in_memory(self) -> Option<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(surface) = &self.gpu {
+            return surface.copy().map(|copy| Self { packed: self.packed, ..copy });
+        }
+        self.gpu.is_none().then_some(self)
     }
 
     pub fn to_color_image(&self, matrix: Matrix) -> ColorImage {

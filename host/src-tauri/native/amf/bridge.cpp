@@ -164,10 +164,20 @@ struct Encoder {
         return r;
     }
 
-    /// One frame in, its bytes out. `timings`: submit, wait for output, copy (µs, slots 1, 2, 4).
-    AMF_RESULT encode(ID3D11Texture2D* tex, uint64_t stamp, bool idr, uint64_t* out_stamp, bool* key, uint64_t* timings) {
+    /// The surface inside the encoder. It wraps the converter's texture, held until its output is out.
+    amf::AMFSurfacePtr surface;
+    using Clock = std::chrono::steady_clock;
+    static void lap(uint64_t* timings, unsigned slot, Clock::time_point& clock) {
+        const auto now = Clock::now();
+        if (timings) timings[slot] = std::chrono::duration_cast<std::chrono::microseconds>(now - clock).count();
+        clock = now;
+    }
+
+    /// Hands a frame to the GPU; `collect` waits for its bytes. `timings`: submit, wait for output,
+    /// copy (µs, slots 1, 2, 4).
+    AMF_RESULT submit(ID3D11Texture2D* tex, uint64_t stamp, bool idr, uint64_t* timings) {
         if (!tex) return AMF_INVALID_ARG;
-        amf::AMFSurfacePtr surface;
+        surface = nullptr;
         AMF_RESULT r = context->CreateSurfaceFromDX11Native(tex, &surface, nullptr);
         if (r != AMF_OK) return r;
         surface->SetPts(static_cast<amf_pts>(stamp));
@@ -184,21 +194,20 @@ struct Encoder {
                 surface->SetProperty(AMF_VIDEO_ENCODER_AV1_FORCE_INSERT_SEQUENCE_HEADER, true);
             }
         }
-        auto clock = std::chrono::steady_clock::now();
-        auto lap = [&](unsigned slot) {
-            const auto now = std::chrono::steady_clock::now();
-            if (timings) timings[slot] = std::chrono::duration_cast<std::chrono::microseconds>(now - clock).count();
-            clock = now;
-        };
+        auto clock = Clock::now();
         for (int tries = 0;; tries++) {
             r = encoder->SubmitInput(surface);
             if (r != AMF_INPUT_FULL || tries == 1000) break;
             Sleep(1);
         }
-        lap(1);
-        if (r != AMF_OK && r != AMF_NEED_MORE_INPUT) return r;
-        // Low-latency usage hands each frame back before the next goes in. The surface wraps the
-        // converter's texture, so it can't be reused until then either.
+        lap(timings, 1, clock);
+        return r == AMF_NEED_MORE_INPUT ? AMF_OK : r;
+    }
+
+    AMF_RESULT collect(uint64_t* out_stamp, bool* key, uint64_t* timings) {
+        auto clock = Clock::now();
+        AMF_RESULT r = AMF_OK;
+        // Low-latency usage hands each frame back before the next goes in.
         amf::AMFDataPtr data;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         for (;;) {
@@ -208,12 +217,13 @@ struct Encoder {
             if (std::chrono::steady_clock::now() > deadline) return AMF_FAIL;
             Sleep(0);
         }
-        lap(2);
+        surface = nullptr;
+        lap(timings, 2, clock);
         amf::AMFBufferPtr buffer(data);
         if (!buffer) return AMF_INVALID_DATA_TYPE;
         const auto* begin = static_cast<const unsigned char*>(buffer->GetNative());
         bytes.assign(begin, begin + buffer->GetSize());
-        lap(4);
+        lap(timings, 4, clock);
         amf_int64 type = -1;
         buffer->GetProperty(n->type_out, &type);
         if (codec == 1) *key = type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR || type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_I;
@@ -241,11 +251,13 @@ void* secpar_amf_open(ID3D11Device* dev, unsigned codec, unsigned w, unsigned h,
         return nullptr;
     } catch (...) { *status = AMF_OUT_OF_MEMORY; return nullptr; }
 }
-int secpar_amf_encode(void* ptr, ID3D11Texture2D* tex, uint64_t stamp, bool idr, const unsigned char** data, unsigned* size,
-                      uint64_t* out_stamp, bool* key, uint64_t* timings) noexcept {
+int secpar_amf_submit(void* ptr, ID3D11Texture2D* tex, uint64_t stamp, bool idr, uint64_t* timings) noexcept {
+    try { return static_cast<int>(static_cast<Encoder*>(ptr)->submit(tex, stamp, idr, timings)); } catch (...) { return AMF_OUT_OF_MEMORY; }
+}
+int secpar_amf_collect(void* ptr, const unsigned char** data, unsigned* size, uint64_t* out_stamp, bool* key, uint64_t* timings) noexcept {
     try {
         auto* enc = static_cast<Encoder*>(ptr);
-        const AMF_RESULT r = enc->encode(tex, stamp, idr, out_stamp, key, timings);
+        const AMF_RESULT r = enc->collect(out_stamp, key, timings);
         if (r != AMF_OK) return static_cast<int>(r);
         *data = enc->bytes.data(); *size = static_cast<unsigned>(enc->bytes.size());
         return 0;

@@ -54,6 +54,9 @@ class ToolbarState {
     var filesOpen by mutableStateOf(false)
     /** How this device decodes the stream, as the Quality chip shows it. */
     var decoder by mutableStateOf("auto")
+    /** The Codec setting, and whether this device has an HEVC decoder at all. */
+    var codec by mutableStateOf("auto")
+    var hevcDecoder by mutableStateOf(true)
     /** The running stream's frame rate and bitrate setting (Mb/s, 0 = Automatic), as the Quality menu shows them. */
     var fps by mutableStateOf(com.pcremote.settings.SettingsModel.DEFAULT_FPS)
     var bitrateMbps by mutableStateOf(com.pcremote.settings.SettingsModel.DEFAULT_BITRATE_MBPS)
@@ -99,11 +102,13 @@ interface ToolbarActions {
     /** A source picked in the stream bar: saved, and a running capture moves to it at once. */
     fun pickMic(id: String) {}
     fun pickCam(id: String) {}
-    /** Full colour (4:4:4) on or off for the running stream; it is asked for again. */
+    /** Full colour (4:4:4) on or off for the running stream. */
     fun setFullColour(on: Boolean) {}
     /** The decoder for the running stream: "auto", "software" or "hardware". The stream is asked for again. */
     fun setDecoder(preference: String) {}
-    /** Frame rate and bitrate (Mb/s, 0 = Automatic) for the running stream; it is asked for again. */
+    /** The video format for the running stream: "auto", "hevc" or "h264". The stream is asked for again. */
+    fun setCodec(choice: String) {}
+    /** Frame rate and bitrate (Mb/s, 0 = Automatic) for the running stream. */
     fun setRate(fps: Int, bitrateMbps: Int) {}
     fun setVolume(v: Float) {}
 }

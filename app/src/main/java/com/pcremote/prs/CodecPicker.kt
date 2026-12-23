@@ -13,6 +13,17 @@ object CodecPicker {
 
     fun supported(): List<String> = order(decoders())
 
+    /**
+     * What to ask the host for. `choice` is the Codec setting: "auto", "hevc" or "h264". `failed` is a
+     * codec this device could not decode before; only picking it by hand asks for it again. H.264 stays
+     * in the list, because a host that encodes HEVC too slowly picks it.
+     */
+    fun offer(supported: List<String>, choice: String, failed: String?): List<String> = when (choice) {
+        "h264" -> listOf("h264")
+        "hevc" -> listOf("hevc", "h264").filter { it in supported }
+        else -> supported.filter { it != failed }
+    }.ifEmpty { supported }
+
     /** The decoder choice from the stream bar: "auto", "software" or "hardware". */
     @Volatile var preference = "auto"
 

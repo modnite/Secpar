@@ -102,7 +102,7 @@ impl Handlers for Host {
     }
 
     fn caps(&self) -> Vec<String> {
-        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe"].map(String::from).to_vec();
+        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe", "liverate"].map(String::from).to_vec();
         let edits = { let st = self.store.lock().unwrap(); st.config().allow_files && st.config().allow_file_edits };
         if edits {
             c.push("fsedit".into());
@@ -559,6 +559,21 @@ impl Session for HostSession {
             ClientMsg::StreamSize { w, h } => {
                 if let Some(s) = &self.stream {
                     s.resize(w, h);
+                }
+                None
+            }
+            ClientMsg::StreamRate { fps, max_kbps, chroma } => {
+                let (fps, max_kbps) = (if fps == 0 { 60 } else { fps }, if max_kbps == 0 { 20000 } else { max_kbps });
+                let (profile, cap_games) = {
+                    let store = self.store.lock().unwrap();
+                    (store.config().max_quality.clone(), store.config().cap_games)
+                };
+                let (_, _, fps) = crate::engine::session::quality_limit(&profile, 0, 0, fps);
+                if let Some(s) = &mut self.stream {
+                    if cap_games {
+                        s.cap_games(fps);
+                    }
+                    s.set_rate(crate::engine::session::Rate { fps, max_kbps, chroma444: chroma == "444" });
                 }
                 None
             }

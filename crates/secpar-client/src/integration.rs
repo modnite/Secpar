@@ -213,3 +213,54 @@ async fn microphone_packets_follow_dev_ready_and_a_host_stop_leaves_the_stream_r
         tx.send(Command::Stop).await.unwrap();client.await.unwrap().unwrap();server.await.unwrap();
     }).await.expect("Loopback microphone must finish promptly");
 }
+
+/// Frame rate, bitrate and full colour change the running stream on a host that offers it. One that
+/// refuses, or never heard of it, starts the stream again.
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn rate_and_colour_change_the_running_stream() {
+    tokio::time::timeout(Duration::from_secs(12),async {
+        let _=rustls::crypto::ring::default_provider().install_default();
+        let rcgen::CertifiedKey{cert,signing_key}=rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pin:[u8;32]=ring::digest::digest(&ring::digest::SHA256,cert.der()).as_ref().try_into().unwrap();
+        let cfg=rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert.der().clone()],PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into()).unwrap();
+        let accept=TlsAcceptor::from(Arc::new(cfg));
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let port=listener.local_addr().unwrap().port();
+        let server=tokio::spawn(async move {
+            let(tcp,_)=listener.accept().await.unwrap();
+            let mut ws=tokio_tungstenite::accept_async(accept.accept(tcp).await.unwrap()).await.unwrap();
+            let token=base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([17;32]);
+            let mut heard=vec![];
+            let mut refuse=false;
+            while let Some(Ok(Message::Text(text)))=ws.next().await {
+                let v:Value=serde_json::from_str(&text).unwrap();
+                let t=v["t"].as_str().unwrap().to_string();
+                let ready=|session:u32|json!({"t":"stream.ready","codec":"h264","w":320,"h":240,"fps":v["fps"],"chroma":v["chroma"],"port":9,"session":session,"key":base64::engine::general_purpose::STANDARD.encode([251;32]),"cands":[]});
+                let answers=match t.as_str() {
+                    "pair"=>vec![json!({"t":"paired","pc":{"id":"pc1","name":"Fixture"},"token":token}),json!({"t":"remote","url":"wss://relay.example","dev":"dev1","ticket":token})],
+                    "stream.start"=>vec![ready(if refuse {43} else {42})],
+                    "stream.rate" if v["fps"]==90=>{refuse=true;vec![json!({"t":"error","code":"unsupported","of":"stream.rate","msg":"no"})]},
+                    "stream.rate"=>vec![ready(42)],
+                    _=>vec![],
+                };
+                for a in answers {ws.send(Message::text(a.to_string())).await.unwrap();}
+                if t.starts_with("stream.") {heard.push((t.clone(),v["fps"].as_u64().unwrap_or(0),v["maxKbps"].as_u64().unwrap_or(0),v["chroma"].as_str().unwrap_or("").to_string()));}
+            }
+            heard
+        });
+        let p=Pairing{name:"Fixture".into(),hosts:vec!["127.0.0.1".into()],port,fingerprint:pin,otp:"once".into(),relay_url:None,pc_id:Some("pc1".into())};
+        let mut c=Connected::pair(p,"Secpar test").await.unwrap();c.caps=vec!["liverate".into()];
+        let(tx,rx)=mpsc::channel(8);let(ev_tx,mut ev_rx)=mpsc::channel(64);
+        let client=tokio::spawn(session::run(c,Options{discover_public:false,fps:60,max_kbps:20_000,..Default::default()},rx,ev_tx));
+        let mut shown=async|want:u32,colour:bool|{let mut full=false;loop{match ev_rx.recv().await.unwrap(){Event::FullColour(on)=>full=on,Event::StreamInfo{fps,..}=>{assert_eq!((fps,full),(want,colour));break;},_=>{}}}};
+        shown(60,false).await;
+        tx.send(Command::Rate(30,8_000)).await.unwrap();shown(30,false).await;
+        tx.send(Command::FullColour(true)).await.unwrap();shown(30,true).await;
+        tx.send(Command::Rate(90,8_000)).await.unwrap();shown(90,true).await;
+        tx.send(Command::Rate(60,8_000)).await.unwrap();shown(60,true).await;
+        tx.send(Command::Stop).await.unwrap();client.await.unwrap().unwrap();
+        let heard=server.await.unwrap();
+        let heard:Vec<(&str,u64,u64,&str)>=heard.iter().map(|(t,f,k,c)|(t.as_str(),*f,*k,c.as_str())).collect();
+        assert_eq!(heard,[("stream.start",60,20_000,""),("stream.rate",30,8_000,""),("stream.rate",30,8_000,"444"),("stream.rate",90,8_000,"444"),
+            ("stream.stop",0,0,""),("stream.start",90,8_000,"444"),("stream.stop",0,0,""),("stream.start",60,8_000,"444"),("stream.stop",0,0,"")]);
+    }).await.expect("must finish promptly");
+}

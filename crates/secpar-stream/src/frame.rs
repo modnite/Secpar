@@ -101,6 +101,37 @@ pub fn assemble(k: usize, p: usize, shards: Vec<Option<Vec<u8>>>) -> Option<(Fra
 /// Frames until the picture is whole again, from a recovery point SEI in this access unit: the
 /// mark an encoder puts on the first frame of a gradual refresh sweep. `None` without one.
 pub fn recovery_frames(codec: Codec, data: &[u8]) -> Option<u32> {
+    let count = exp_golomb(&data[recovery_mark(codec, data)?])?;
+    // HEVC's recovery_poc_cnt is signed; a negative count is whole already.
+    Some(if codec == Codec::Hevc { if count % 2 == 1 { count.div_ceil(2) } else { 0 } } else { count })
+}
+
+/// NVIDIA's encoder writes the count of an HEVC sweep as an unsigned number where the format has a
+/// signed one, so 6 frames read as minus 3, whole at once. Given the `frames` asked for, writes the
+/// count as clients read it. A mark that is right already stays as it is.
+pub fn correct_hevc_sweep(data: &mut Vec<u8>, frames: u32) {
+    if recovery_frames(Codec::Hevc, data) == Some(frames) {
+        return;
+    }
+    let Some(mark) = recovery_mark(Codec::Hevc, data) else { return };
+    if frames == 0 || frames > 1000 || exp_golomb(&data[mark.clone()]) != Some(frames) {
+        return;
+    }
+    // Code number 2n - 1 for a positive n, then exact_match (1), broken_link (0) and the padding.
+    let value = 2 * frames as u64;
+    let length = 2 * (63 - value.leading_zeros()) + 1;
+    let (mut bits, mut n) = (((value << 2) | 0b10) << 1 | 1, length + 3);
+    while n % 8 != 0 {
+        bits <<= 1;
+        n += 1;
+    }
+    let payload = &bits.to_be_bytes()[8 - n as usize / 8..];
+    data[mark.start - 1] = payload.len() as u8;
+    data.splice(mark, payload.iter().copied());
+}
+
+/// Where the payload of the recovery point message is, right after its one size byte.
+fn recovery_mark(codec: Codec, data: &[u8]) -> Option<std::ops::Range<usize>> {
     let starts: Vec<usize> = data.windows(3).enumerate().filter(|(_, w)| w == &[0, 0, 1]).map(|(i, _)| i + 3).collect();
     for (n, &start) in starts.iter().enumerate() {
         let end = starts.get(n + 1).map_or(data.len(), |&next| next - 3);
@@ -125,9 +156,8 @@ pub fn recovery_frames(codec: Codec, data: &[u8]) -> Option<u32> {
             };
             let (Some(kind), Some(size)) = (read(), read()) else { break };
             if kind == 6 {
-                let count = exp_golomb(p.get(..size.min(p.len()))?)?;
-                // HEVC's recovery_poc_cnt is signed; a negative count is whole already.
-                return Some(if codec == Codec::Hevc { if count % 2 == 1 { count.div_ceil(2) } else { 0 } } else { count });
+                let at = p.as_ptr() as usize - data.as_ptr() as usize;
+                return Some(at..at + size.min(p.len()));
             }
             if size >= p.len() || p[size..].first() == Some(&0x80) {
                 break;
@@ -184,5 +214,36 @@ mod recovery_tests {
         // HEVC prefix SEI, recovery_poc_cnt se(+6) = ue(11) = 0001100.
         assert_eq!(recovery_frames(Codec::Hevc, &[0, 0, 1, 0x4e, 0x01, 6, 1, 0b0001_1000, 0x80]), Some(6));
         assert_eq!(recovery_frames(Codec::Hevc, &[0, 0, 1, 0x02, 1, 6, 1, 0x84]), None);
+    }
+
+    #[test]
+    fn an_unsigned_hevc_sweep_count_is_put_right() {
+        // What an RTX 2060 writes for 6 frames: code number 6, which reads as minus 3.
+        let sent = [0, 0, 1, 0x4e, 0x01, 6, 1, 0x3d, 0x80, 0, 0, 1, 0x02, 1, 9];
+        assert_eq!(recovery_frames(Codec::Hevc, &sent), Some(0));
+        let mut data = sent.to_vec();
+        correct_hevc_sweep(&mut data, 6);
+        assert_eq!(recovery_frames(Codec::Hevc, &data), Some(6));
+        assert_eq!(data[..7], [0, 0, 1, 0x4e, 0x01, 6, 2]);
+        assert_eq!(data[data.len() - 7..], sent[8..], "the rest of the frame stays");
+        let right = data.clone();
+        correct_hevc_sweep(&mut data, 6);
+        assert_eq!(data, right, "a right count is left alone");
+        // Another count than the one asked for is not ours to change.
+        let mut other = sent.to_vec();
+        correct_hevc_sweep(&mut other, 9);
+        assert_eq!(other, sent);
+        // Every count a frame rate asks for, odd ones too: 5 as an unsigned number reads as 3.
+        for n in 4..=24u32 {
+            let v = n + 1;
+            let len = 2 * (31 - v.leading_zeros()) + 1;
+            let bits = ((v << 2 | 0b10) << 1 | 1) << (16 - len - 3);
+            let mut d = vec![0, 0, 1, 0x4e, 0x01, 6, 2];
+            d.extend((bits as u16).to_be_bytes());
+            d.push(0x80);
+            correct_hevc_sweep(&mut d, n);
+            assert_eq!(recovery_frames(Codec::Hevc, &d), Some(n));
+            assert!(!d[5..].windows(2).any(|w| w == [0, 0]), "no start code can appear");
+        }
     }
 }

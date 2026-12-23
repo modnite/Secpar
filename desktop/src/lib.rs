@@ -416,6 +416,8 @@ struct App {
     brand_scale: f32,
     input: input::Input,
     dimensions: [usize; 2],
+    /// The picture's size as the computer last announced it.
+    stream_size: [usize; 2],
     stream_fps: u32,
     /// Frames decoded and frames taken to draw in the current second, for the stats strip:
     /// (window start, decoded count at its start, drawn so far, last decoded fps, last drawn fps).
@@ -628,6 +630,7 @@ impl App {
             brand_scale,
             input: Default::default(),
             dimensions: [0, 0],
+            stream_size: [0, 0],
             stream_fps: 60,
             frame_rates: (Instant::now(), 0, 0, 0., 0.),
             video_log: (Instant::now(), 0, 0),
@@ -880,6 +883,7 @@ impl App {
             ..self.options.clone()
         };
         let ctx = ctx.clone();
+        let (codec, decoder, refused) = (self.client.codec, self.client.decoder, self.client.hevc_refused());
         let (tx, rx) = mpsc::channel(256);
         let (ui_tx, ev_rx) = mpsc::channel(8);
         self.pads.reset_session(tx.clone());
@@ -913,6 +917,8 @@ impl App {
                 }
             };
             runtime.block_on(async move {
+                // The first check of the HEVC decoder runs while the connection is made.
+                let codecs = tokio::task::spawn_blocking(move || codec.offer(decoder, refused));
                 // The session's messages, passed on with a wake-up for the window.
                 let (ev_tx, mut from_session) = mpsc::channel(8);
                 let wake = ctx.clone();
@@ -940,6 +946,7 @@ impl App {
                     Err("Computer unavailable".into())
                 };
                 let mut rx = rx;
+                if let Ok(list) = codecs.await { *options.codecs.lock().unwrap() = list; }
                 let result = match connection {
                     Ok(c) => stay_connected(c, options, &mut rx, ev_tx.clone()).await,
                     Err(e) => Err(e),
@@ -1309,9 +1316,12 @@ impl App {
             }
         }
     }
+    /// The codec or decoder was picked during a stream: the formats that follow from it.
+    fn ask_codecs(&mut self) {self.send(Command::Codecs(self.client.codecs()));}
     fn ensure_video_decoder(&mut self,ctx:&egui::Context) {
         let preference=self.client.decoder;let fps=self.stream_fps;
-        let worker=self.decoder.get_or_insert_with(||video::Worker::with_frame_rate(ctx.clone(),preference,fps));
+        let (codec,refused)=(self.client.codec,self.client.hevc_refused());
+        let worker=self.decoder.get_or_insert_with(||video::Worker::with_frame_rate(ctx.clone(),preference,fps,move||video::expected(&codec.offer(preference,refused))));
         worker.set_frame_rate(fps);
         self.video_route.output(Some(worker));
     }
@@ -1400,7 +1410,7 @@ impl App {
                 Event::ColourNotice(line)=>self.colour_note=Some((line,std::time::Instant::now())),
                 Event::StreamInfo{width,height,fps}=>{
                     let first = self.before_stream.is_none();
-                    self.dimensions=[width as usize,height as usize];self.stream_fps=fps;self.resize_wait=None;
+                    self.dimensions=[width as usize,height as usize];self.stream_size=self.dimensions;self.stream_fps=fps;self.resize_wait=None;
                     // A windowed stream takes the stream's shape at half its size; the window's own
                     // size comes back when the stream ends.
                     // A maximised or full-screen window is left as it is.
@@ -1523,10 +1533,8 @@ impl App {
                     host_cursor::apply(ctx, host_cursor::Want::Local);
                 }
                 Event::Video(frame) => {
-                    let preference = self.client.decoder;
-                    let fps=self.stream_fps;
-                    let decoder = self.decoder.get_or_insert_with(|| video::Worker::with_frame_rate(ctx.clone(),preference,fps));
-                    decoder.submit(frame);
+                    self.ensure_video_decoder(ctx);
+                    if let Some(decoder)=&self.decoder {decoder.submit(frame);}
                 }
             }
         }
@@ -1538,6 +1546,11 @@ impl App {
                     secpar_client::connlog::note("video","decoder",backend,0);
                     self.client.active_decoder=Some(backend.into());
                 }
+            }
+            if let Some(fault) = output.hevc_failed {
+                secpar_client::connlog::note("video","codec",if fault==video::HevcFault::Slow {"HEVC too slow here, asking for H.264"} else {"HEVC failed here, asking for H.264"},0);
+                if fault==video::HevcFault::Broken {self.client.hevc_failed=env!("CARGO_PKG_VERSION").into();self.client.save();}
+                self.send(Command::Codecs(vec!["h264".into()]));
             }
             if let Some(error) = output.error {
                 secpar_client::connlog::note("video","stopped",&format!("decoder error: {error}"),0);
@@ -1565,7 +1578,7 @@ impl App {
                 self.frame_rates = (Instant::now(), output.decoded, 0, decoded, drawn);
             }
             if let Some(mut picture) = output.image {
-                picture.packed = self.full_colour && picture.size[1] % 2 == 0;
+                picture.packed = secpar_client::session::packed(picture.size, self.stream_size);
                 self.dimensions = picture.shown_size();
                 let gpu = self.gpu.clone().filter(|handle| !gpu::failed(handle));
                 self.gpu_live = gpu.is_some();
