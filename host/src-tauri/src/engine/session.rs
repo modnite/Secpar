@@ -58,6 +58,8 @@ pub struct Params {
     pub mic: crate::mic::Slot,
     /// The session's camera on this PC: CAM packets go to it once `dev.start` made it.
     pub cam: crate::cam::Slot,
+    /// Whose stream this is, for the bitrate it starts at.
+    pub device: String,
 }
 
 /// Packed 4:4:4 doubles the frame height; encoders handle up to 4096 in each direction.
@@ -1772,6 +1774,7 @@ impl StreamSession {
         // No resolution notches: the controller adapts bitrate and FEC only, so the picture never
         // drops to a smaller size on its own (owner, 2026-12-04).
         let mut br = Bitrate::new(p.max_kbps, 0);
+        br.remember(&p.device);
         if info.packed {
             br.start_at(secpar_host_core::bitrate::full_colour_kbps(info.picture, info.fps));
             *sh.target.lock().unwrap() = br.target();

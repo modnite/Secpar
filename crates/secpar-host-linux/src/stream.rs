@@ -152,6 +152,8 @@ pub struct Options {
     pub mic: SharedMic,
     /// The client's camera on this computer, once `dev.start` made it: CAM packets go here.
     pub cam: SharedCam,
+    /// Whose stream this is, for the bitrate it starts at.
+    pub device: String,
 }
 /// Shared between the control connection (which makes and removes it) and the media channel.
 pub type SharedMic = Arc<Mutex<Option<crate::mic::Mic>>>;
@@ -272,6 +274,7 @@ impl Stream {
         // Starts below the client's cap and follows its reports, like the Windows host: a fixed rate
         // above the path's upload queues up in the router and the picture falls seconds behind.
         let mut bitrate = Bitrate::new(options.kbps, 0);
+        bitrate.remember(&options.device);
         // A screen already streaming to another viewer: join its capture and encoder.
         // Full colour only when the client's bitrate can carry the taller frame (see full_colour_fits).
         let full_colour = options.chroma444

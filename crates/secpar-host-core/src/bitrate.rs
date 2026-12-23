@@ -72,6 +72,15 @@ const TIGHT_FOR: Duration = Duration::from_secs(10);
 /// The parity a full link carries anyway, left on top of the bitrate.
 const BASE_FEC: u32 = 5;
 
+/// A start above [`START_KBPS`] is on trial this long: any sign of a full link goes straight back.
+const TRIAL: Duration = Duration::from_secs(2);
+const SETTLE: Duration = Duration::from_millis(500);
+/// What a stream settled at is learned after this long on a path, and again this often.
+const LEARN_AFTER: Duration = Duration::from_secs(10);
+const LEARN_EVERY: Duration = Duration::from_secs(5);
+/// A congestion cut this recent means the network sets the rate, not the picture.
+const LIMITED_FOR: Duration = Duration::from_secs(30);
+
 /// Extra delay of video frames (ms above the smallest seen recently, measured by the client from
 /// capture to first packet) that means a queue is filling: two reports in a row cut the bitrate
 /// before the queue overflows into loss or a long delay.
@@ -122,6 +131,23 @@ pub struct Target {
     pub notch: u8,
 }
 
+/// What this stream learns for the device's next one ([`crate::start_rate`]).
+struct Learning {
+    device: String,
+    /// The path the stream is on, and since when.
+    path: Option<(String, Duration)>,
+    trial: Option<Duration>,
+    /// After a failed trial: reports until then still show what it left queued and lost.
+    settle: Option<Duration>,
+    /// Packets since the last second began, and the most sent in one, kbps.
+    second: (Duration, u32),
+    peak: u32,
+    /// The rate averaged over about ten seconds: a full link swings around what it carries.
+    average: f64,
+    last_congestion: Option<Duration>,
+    learned: Duration,
+}
+
 pub struct Bitrate {
     t: Target,
     max: u32,
@@ -151,6 +177,8 @@ pub struct Bitrate {
     share: crate::uplink::Share,
     /// The client is outside the local network, so the stream uses the shared upload link.
     remote: bool,
+    peer: Option<std::net::IpAddr>,
+    learning: Option<Learning>,
     /// Packets cross a relay, which carries [`relay_kbps`] at most.
     relayed: bool,
     /// The last report showed queueing (a cut on loss alone leaves parity on top: the link isn't full).
@@ -190,6 +218,8 @@ impl Bitrate {
             window: Default::default(),
             share: crate::uplink::Uplink::global().join(),
             remote: false,
+            peer: None,
+            learning: None,
             relayed: false,
             congested: false,
             tight: None,
@@ -212,6 +242,86 @@ impl Bitrate {
     /// upload link with the other remote streams ([`crate::uplink`]).
     pub fn set_peer(&mut self, peer: std::net::IpAddr) {
         self.remote = !crate::uplink::is_local(peer);
+        self.peer = Some(peer);
+    }
+
+    /// Starts near the rate `device` settled at before on the same network, and learns this one.
+    pub fn remember(&mut self, device: &str) {
+        self.learning = Some(Learning {
+            device: device.to_string(),
+            path: None,
+            trial: None,
+            settle: None,
+            second: Default::default(),
+            peak: 0,
+            average: 0.0,
+            last_congestion: None,
+            learned: Duration::ZERO,
+        });
+    }
+
+    /// On a path that was used before: moves to 80 % of what it carried.
+    fn start_near(&mut self, now: Duration) {
+        let (Some(l), Some(peer)) = (self.learning.as_mut(), self.peer) else { return };
+        let key = crate::start_rate::key(&l.device, peer, self.relayed);
+        if l.path.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let known = crate::start_rate::get(&key);
+        l.path = Some((key, now));
+        (l.trial, l.second, l.peak, l.average, l.last_congestion) = (None, (now, 0), 0, 0.0, None);
+        let Some(known) = known else { return };
+        let to = (known.kbps / 10 * 8).clamp(FLOOR_KBPS.min(self.max), self.max);
+        if to > self.t.kbps {
+            self.t.kbps = to;
+            l.trial = Some(now + TRIAL);
+        } else if known.limited {
+            self.t.kbps = to;
+        }
+    }
+
+    /// After a report: ends a start that was too high, and learns what the path carries.
+    /// `fec` is what the stream had before the report.
+    fn learn(&mut self, now: Duration, loss_permille: u16, packets: u16, fec: u8) {
+        let Some(l) = self.learning.as_mut() else { return };
+        let Some((key, since)) = &l.path else { return };
+        if self.congested {
+            l.last_congestion = Some(now);
+        }
+        if let Some(until) = l.trial {
+            if self.congested || self.last_cut == Some(now) || (loss_permille > 20 && packets >= 100) {
+                crate::start_rate::forget(key);
+                // What overflowed says nothing about 12 Mbps: judged afresh from there.
+                (self.t.kbps, self.t.fec) = (START_KBPS.min(self.max), fec);
+                (self.last_cut, self.good_since, self.congested, self.high_queue) = (Some(now), None, false, 0);
+                l.settle = Some(now + SETTLE);
+                self.window.clear();
+                l.trial = None;
+            } else if now >= until {
+                l.trial = None;
+            }
+        }
+        l.second.1 += packets as u32;
+        let span = now.saturating_sub(l.second.0);
+        if span >= Duration::from_secs(1) {
+            l.peak = l.peak.max((l.second.1 as u64 * PACKET_BYTES * 8 / span.as_millis() as u64) as u32);
+            l.second = (now, 0);
+        }
+        l.average = if l.average == 0.0 { self.t.kbps as f64 } else { l.average + (self.t.kbps as f64 - l.average) / 100.0 };
+        if now.saturating_sub(*since) < LEARN_AFTER || now.saturating_sub(l.learned) < LEARN_EVERY || l.peak == 0 {
+            return;
+        }
+        l.learned = now;
+        if l.last_congestion.is_some_and(|t| now.saturating_sub(t) < LIMITED_FOR) {
+            crate::start_rate::put(key, l.average as u32, true);
+        } else {
+            // A still picture sends little while its allowed rate climbs: only what was really
+            // sent, and half again, counts as carried.
+            let carried = self.t.kbps.min(l.peak / 2 * 3);
+            if carried > START_KBPS {
+                crate::start_rate::put(key, carried, false);
+            }
+        }
     }
 
     /// Whether packets to the client cross a relay: the bitrate then stays under [`relay_kbps`].
@@ -309,8 +419,14 @@ impl Bitrate {
     /// [`Bitrate::on_report_net`] with the number of packets the report covers (0: not sent).
     pub fn on_report_counted(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16, host_ms: u16, packets: u16) -> Option<Target> {
         let before = self.target();
-        let had = self.t.kbps;
+        self.start_near(now);
+        if self.learning.as_ref().and_then(|l| l.settle).is_some_and(|t| now < t) {
+            let t = self.target();
+            return (t != before).then_some(t);
+        }
+        let (had, had_fec) = (self.t.kbps, self.t.fec);
         self.own_report(now, loss_permille, rtt_ms, queue_ms, host_ms, packets);
+        self.learn(now, loss_permille, packets, had_fec);
         // A cut this report is congestion on this stream's path; with other remote streams
         // running, the upload link they share takes it into account.
         let cut = self.last_cut == Some(now) && self.t.kbps < had;
@@ -494,6 +610,14 @@ impl Bitrate {
     }
 }
 
+impl Drop for Bitrate {
+    fn drop(&mut self) {
+        if self.learning.is_some() {
+            crate::start_rate::save();
+        }
+    }
+}
+
 /// [`Bitrate::fec_floor`] for a path whose smallest round trip is `min_rtt` ms.
 pub fn fec_floor_for(min_rtt: u16) -> u8 {
     match min_rtt {
@@ -554,7 +678,10 @@ mod tests {
     /// A minute at 60 fps through a link of `kbps` with room for `queue_ms` of packets and random
     /// loss. Returns (frames parity could not complete, average video kbps).
     fn drive(kbps: f64, queue_ms: f64, loss: f64, tight: bool, seed: u32) -> (u32, u32) {
-        let mut b = Bitrate::new(36_000, 0);
+        drive_for(Bitrate::new(36_000, 0), 60, kbps, queue_ms, loss, tight, seed)
+    }
+
+    fn drive_for(mut b: Bitrate, seconds: u64, kbps: f64, queue_ms: f64, loss: f64, tight: bool, seed: u32) -> (u32, u32) {
         let mut seed = 0x2545_F491u32 ^ (seed * 7919);
         let mut random = move || {
             seed ^= seed << 13;
@@ -566,7 +693,7 @@ mod tests {
         let (mut queue, mut broken, mut sum) = (0.0f64, 0, 0u64);
         let mut again = 0;
         let (mut sent, mut lost, mut waited, mut frames) = (0u32, 0u32, 0.0f64, 0u32);
-        for f in 0..3600u64 {
+        for f in 0..seconds * 60 {
             if !tight {
                 b.tight = None;
             }
@@ -592,7 +719,7 @@ mod tests {
                 (sent, lost, waited, frames) = (0, 0, 0.0, 0);
             }
         }
-        (broken, (sum / 3600) as u32)
+        (broken, (sum / (seconds * 60)) as u32)
     }
 
     #[test]
@@ -607,6 +734,48 @@ mod tests {
         }
         assert_eq!(b.target().kbps, START_KBPS);
         assert!(b.target().fec >= 20);
+    }
+
+    #[test]
+    fn a_device_starts_near_what_its_network_carried() {
+        let stream = |seconds, kbps, device| {
+            let mut b = Bitrate::new(50_000, 0);
+            b.set_peer("192.0.2.4".parse().unwrap());
+            b.remember(device);
+            drive_for(b, seconds, kbps, 60.0, 0.0, true, 1)
+        };
+        let key = crate::start_rate::key("near-test", "192.0.2.4".parse().unwrap(), false);
+        let first = stream(5, 40_000.0, "near-test").1;
+        assert!(crate::start_rate::get(&key).is_none(), "five seconds teach nothing");
+        stream(40, 40_000.0, "near-test");
+        let known = crate::start_rate::get(&key).unwrap();
+        assert!((25_000..=42_000).contains(&known.kbps), "{known:?}");
+        let (broken, second) = stream(5, 40_000.0, "near-test");
+        assert!(second > first * 3 / 2 && broken == 0, "first {first}, then {second} with {broken} broken");
+        // The network got slower: the trial ends at once and the next stream starts as a new one.
+        let (_, slow) = stream(5, 18_000.0, "near-test");
+        let (_, new) = stream(5, 18_000.0, "never-seen");
+        assert!(crate::start_rate::get(&key).is_none());
+        assert!(slow * 10 > new * 8, "{slow} against {new}");
+        // One that never carried 12 Mbps starts below it.
+        stream(40, 6_000.0, "slow-test");
+        let key = crate::start_rate::key("slow-test", "192.0.2.4".parse().unwrap(), false);
+        let known = crate::start_rate::get(&key).unwrap();
+        assert!(known.limited && known.kbps < 8_000, "{known:?}");
+        let (again, fresh) = (stream(5, 6_000.0, "slow-test").0, stream(5, 6_000.0, "never-seen").0);
+        assert!(again < fresh, "{again} broken frames against {fresh}");
+    }
+
+    #[test]
+    fn a_still_picture_teaches_nothing() {
+        let mut b = Bitrate::new(50_000, 0);
+        b.set_peer("192.0.2.4".parse().unwrap());
+        b.remember("still-test");
+        for i in 1..=300u64 {
+            b.on_report_counted(ms(i * 100), 0, 5, 0, 0, 10);
+        }
+        assert!(b.target().kbps > 30_000);
+        assert!(crate::start_rate::get(&crate::start_rate::key("still-test", "192.0.2.4".parse().unwrap(), false)).is_none());
     }
 
     #[test]

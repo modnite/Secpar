@@ -183,6 +183,7 @@ impl Backend {
             Store::open(&directory).map_err(|_| "Could not open private Secpar host settings")?;
         let identity =
             Identity::open(&directory).map_err(|_| "Could not open Secpar host identity")?;
+        secpar_host_core::start_rate::load(directory.join("rates.json"));
         // An account failure must not interrupt existing manually paired devices.
         let account = crate::account::open(&directory, &identity.fingerprint());
         if let Ok(account) = &account { tokio::spawn(account.clone().run()); }
@@ -983,6 +984,7 @@ impl Session for OwnerSession {
                     displays: Vec::new(),
                     mic: self.mic.clone(),
                     cam: self.cam.clone(),
+                    device: self.device.clone(),
                 });
                 None
             }
