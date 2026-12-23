@@ -17,8 +17,10 @@ Bitrate changes apply to the running encoder on all three. FFmpeg's AMF encoder
 only read the bitrate when it opened, so before the native bridge an AMD host
 never lowered its bitrate on a bad connection.
 
-Quick Sync heals a lost H.264 frame with one vertical intra-refresh sweep, started
-on request through a parameter reset, like NVENC's. GPUs without the fixed-function
+NVENC heals a lost frame with one intra-refresh sweep, for H.264 and HEVC. The host
+checks that the sweep carries a recovery point, which clients need to know when the
+picture is whole; without one the encoder goes back to key frames. Quick Sync does
+the same for H.264, started through a parameter reset. GPUs without the fixed-function
 (low power) encoder open without it, with two frames in flight. AMF recovers with
 key frames.
 
