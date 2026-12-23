@@ -699,8 +699,12 @@ impl Capture {
             .current_running_time()
             .map(|t| t.nseconds())
             .unwrap_or(0);
+        // The encoders shift their timestamps by hours and say so in the segment. Read without it,
+        // every picture looked as if it had been captured just now.
+        let segment = sample.segment().and_then(|s| s.downcast_ref::<gst::ClockTime>());
         let age = buffer
             .pts()
+            .and_then(|p| segment.map_or(Some(p), |s| s.to_running_time(p)))
             .map(|p| running.saturating_sub(p.nseconds()) / 1000)
             .unwrap_or(0);
         Ok(Some(EncodedFrame {
@@ -1082,6 +1086,27 @@ mod tests {
         assert!(wait_for_size(&mut capture, 320, 180), "frames at the display size again");
     }
     #[test]
+    fn frames_carry_the_time_they_were_captured() {
+        gst::init().unwrap();
+        for factory in ["x264enc", "openh264enc"] {
+            if gst::ElementFactory::find(factory).is_none() {
+                continue;
+            }
+            let options = VideoOptions { encoder: "software".into(), fps: 30, ..sample_options() };
+            // Every picture spends 50 ms on its way to the encoder.
+            let source = "videotestsrc is-live=true pattern=ball ! video/x-raw,width=320,height=180 ! identity sleep-time=50000";
+            let mut capture = Capture::build(source, (320, 180), options, None, Some(factory)).unwrap();
+            let mut ages = Vec::new();
+            while ages.len() < 20 {
+                if let Some(f) = capture.next_frame(Duration::from_millis(500)).unwrap() {
+                    ages.push(crate::now_us().saturating_sub(f.capture_us) / 1000);
+                }
+            }
+            let mean = ages[5..].iter().sum::<u64>() / 15;
+            assert!((25..400).contains(&mean), "{factory}: {ages:?} ms");
+        }
+    }
+    #[test]
     fn a_new_chain_takes_over_without_touching_the_display_size() {
         let mut capture = synthetic(VideoOptions { width: 0, height: 0, fps: 30, kbps: 2000, codecs: vec!["h264".into()], encoder: "auto".into(), preset: "fast".into(), chroma444: false });
         let native = capture.native;
@@ -1144,8 +1169,13 @@ mod tests {
         capture.remove_lane(lane);
         let source = capture.pipeline.by_name("isolate").unwrap();
         gst::element_error!(source, gst::StreamError::Failed, ["a failure for the test"]);
-        assert!(wait_for_size(&mut capture, 1920, 1080), "the stream goes on");
+        // Pictures made before the failure come out first.
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while capture.on_card && std::time::Instant::now() < until {
+            capture.next_frame(Duration::from_millis(100)).expect("the stream goes on");
+        }
         assert!(!capture.on_card, "with the processor converting");
+        assert!(wait_for_size(&mut capture, 1920, 1080));
     }
     #[test]
     fn a_size_change_never_reaches_the_pipewire_source() {

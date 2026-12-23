@@ -298,6 +298,9 @@ fn buffer_params(dmabuf: bool) -> Vec<Vec<u8>> {
     vec![meta, header, buffers]
 }
 
+/// `SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED`, which the bindings only have for newer PipeWire.
+const FIXATION_REQUIRED: u32 = 1 << 3;
+
 /// A desktop buffer that pictures in the chain still use, by address and turn.
 type Lent = (usize, u64);
 /// Sent back when the last user of a DMA-BUF lets go of it.
@@ -373,7 +376,7 @@ fn run(
             if let pw::stream::StreamState::Error(e) = &new {
                 eprintln!("secpar: pipewire: stream error {e} (was {old:?})");
                 // The chain hears of it now instead of waiting for a frame.
-                gst::element_error!(data.src, gst::ResourceError::Read, ["pipewire: {e}"]);
+                gst::element_error!(data.src, gst::ResourceError::Read, ("pipewire: {e}"));
             }
         })
         .param_changed(|stream, data, id, param| {
@@ -390,10 +393,17 @@ fn run(
                 return;
             };
             let (w, h) = (info.size().width, info.size().height);
+            if std::env::var("SECPAR_PW_DEBUG").is_ok() {
+                eprintln!("secpar: pipewire: format {name}:{:x} {w}x{h} {:?}", info.modifier(), info.flags());
+            }
+            if info.as_raw().flags & FIXATION_REQUIRED != 0 {
+                // The desktop hasn't picked a layout yet. The format comes again once it has.
+                return;
+            }
             data.format = Some((name, w, h));
             let layout = data.layouts.iter().find(|l| l.modifier == info.modifier() && l.alpha == (*name == "BGRA"));
             if !data.layouts.is_empty() && layout.is_none() {
-                gst::element_error!(data.src, gst::ResourceError::Settings, ["pipewire: unexpected layout {:x}", info.modifier()]);
+                gst::element_error!(data.src, gst::ResourceError::Settings, ("pipewire: unexpected layout {name}:{:x} {w}x{h}", info.modifier()));
                 return;
             }
             let caps = match layout {

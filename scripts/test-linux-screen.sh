@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs the Linux host's live screen test against a headless desktop, on a computer with a graphics card.
-# Needs mutter, pipewire, wireplumber, python-gobject and a Wayland OpenGL demo (mesa-utils).
+# Needs mutter, pipewire, wireplumber, python-gobject and weston-simple-egl.
 set -e
 if [ -z "$SECPAR_INNER" ]; then
     export SECPAR_INNER=1 XDG_RUNTIME_DIR="$(mktemp -d)"
@@ -11,9 +11,7 @@ trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$XDG_RUNTIME_DIR"' EXIT
 pipewire & sleep 1
 wireplumber >/dev/null 2>&1 & sleep 1
 mutter --headless --wayland --no-x11 --virtual-monitor 1920x1080@60 --wayland-display secpar-test >"$XDG_RUNTIME_DIR/mutter.log" 2>&1 & sleep 3
-for demo in eglgears_wayland es2gears_wayland; do
-    if command -v "$demo" >/dev/null; then WAYLAND_DISPLAY=secpar-test "$demo" -fullscreen >/dev/null 2>&1 & break; fi
-done
+WAYLAND_DISPLAY=secpar-test weston-simple-egl -f >"$XDG_RUNTIME_DIR/demo.log" 2>&1 & demo=$!
 python3 - >"$XDG_RUNTIME_DIR/node" <<'P' &
 from gi.repository import Gio, GLib
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
@@ -32,3 +30,4 @@ export SECPAR_TEST_NODE
 [ -n "$SECPAR_TEST_NODE" ] || { cat "$XDG_RUNTIME_DIR/mutter.log"; exit 1; }
 cd "$(dirname "$0")/../crates/secpar-host-linux"
 cargo test --lib desktop_live -- --ignored --nocapture
+kill -0 "$demo" || { echo "the demo stopped, so the screen was still"; cat "$XDG_RUNTIME_DIR/demo.log"; exit 1; }
