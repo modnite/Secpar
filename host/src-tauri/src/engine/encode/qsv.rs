@@ -4,7 +4,8 @@ use std::{cell::Cell, ffi::c_void, ptr::NonNull};
 use windows::{core::{Error, HRESULT, Interface}, Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D}};
 unsafe extern "C" {
     fn secpar_qsv_open(dev:*mut c_void,codec:u32,w:u32,h:u32,fps:u32,kbps:u32,preset:u32,allow_refresh:bool,status:*mut i32)->*mut c_void;
-    fn secpar_qsv_encode(enc:*mut c_void,tex:*mut c_void,stamp:u64,mode:u32,data:*mut *const u8,size:*mut u32,out_stamp:*mut u64,key:*mut bool,timings:*mut u64)->i32;
+    fn secpar_qsv_submit(enc:*mut c_void,tex:*mut c_void,stamp:u64,mode:u32,timings:*mut u64)->i32;
+    fn secpar_qsv_collect(enc:*mut c_void,data:*mut *const u8,size:*mut u32,out_stamp:*mut u64,key:*mut bool,timings:*mut u64)->i32;
     fn secpar_qsv_bitrate(enc:*mut c_void,kbps:u32)->i32;
     fn secpar_qsv_refresh(enc:*mut c_void)->bool;
     fn secpar_qsv_low_power(enc:*mut c_void)->bool;
@@ -45,13 +46,17 @@ impl Encoder {
     pub fn slots(&self)->u32 {unsafe {secpar_qsv_slots(self.raw.as_ptr())}}
     /// Heals a client's loss with one refresh sweep from the next frame. False without refresh.
     pub fn recover(&mut self)->bool {let on=self.refreshing(); self.sweep|=on; on}
-    pub fn encode(&mut self,tex:&ID3D11Texture2D,capture_us:u64,idr:bool)->windows::core::Result<Vec<Encoded>> {
-        let (mut data,mut len,mut stamp,mut key)=(std::ptr::null(),0,0,false);
-        let mut timings=[0u64;6];
+    /// Hands a frame to the GPU and returns; [`Encoder::collect`] waits for what comes out.
+    pub fn submit(&mut self,tex:&ID3D11Texture2D,capture_us:u64,idr:bool)->windows::core::Result<()> {
+        self.stages=[0;6];
         let mode=if idr {1} else if std::mem::take(&mut self.sweep) {2} else {0};
-        // SAFETY: texture and bridge are live; returned bytes stay valid until the next encode/drop.
-        let got=unsafe {secpar_qsv_encode(self.raw.as_ptr(),tex.as_raw(),capture_us,mode,&mut data,&mut len,&mut stamp,&mut key,timings.as_mut_ptr())};
-        self.stages=timings;
+        // SAFETY: texture and bridge are live; the bridge copies the texture to its own surface.
+        checked(unsafe {secpar_qsv_submit(self.raw.as_ptr(),tex.as_raw(),capture_us,mode,self.stages.as_mut_ptr())})
+    }
+    pub fn collect(&mut self)->windows::core::Result<Vec<Encoded>> {
+        let (mut data,mut len,mut stamp,mut key)=(std::ptr::null(),0,0,false);
+        // SAFETY: the bridge is live; returned bytes stay valid until the next submit/drop.
+        let got=unsafe {secpar_qsv_collect(self.raw.as_ptr(),&mut data,&mut len,&mut stamp,&mut key,self.stages.as_mut_ptr())};
         checked(got)?;
         if got==0 {return Ok(vec![])}
         if data.is_null()||len==0 {return Err(Error::from_hresult(HRESULT(0x80004005u32 as i32)))}

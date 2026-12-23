@@ -261,7 +261,7 @@ pub fn verdict(m: &ClientMsg, gate: &Gate) -> Verdict {
         Pad { .. } | PadOff { .. } | PadKind { .. } => quiet(gate.has("gamepad")),
         ClipSub { .. } | Clip { .. } => need("clipboard"),
         FileBegin { .. } | FileEnd { .. } | FileAccept { .. } | FileReject { .. } | FileCancel { .. } => need("files"),
-        StreamStart { .. } | StreamDisplay { .. } | StreamSize { .. } | StreamCand { .. } => need("view"),
+        StreamStart { .. } | StreamDisplay { .. } | StreamSize { .. } | StreamRate { .. } | StreamCand { .. } => need("view"),
         StreamStop => Allow,
         // The small picture on a card. It needs the view permission, like the stream.
         ThumbSub { .. } => need("view"),
@@ -320,7 +320,7 @@ pub(crate) fn caps(all: &[String], gate: &Gate) -> Vec<String> {
             c if c.starts_with("pad.") => gate.has("gamepad"),
             "thumb" => gate.view(),
             // Path-test probes: part of streaming, so with view.
-            "pathprobe" => gate.view(),
+            "pathprobe" | "liverate" => gate.view(),
             _ => false,
         })
         .cloned()

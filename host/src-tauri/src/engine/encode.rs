@@ -25,7 +25,9 @@ mod amf;
 enum Backend { #[cfg(not(feature="ffmpeg"))] MediaFoundation(MfEncoder), Nvenc(nvenc::Encoder), #[cfg(feature="ffmpeg")] Ffmpeg(ffmpeg::Encoder), #[cfg(feature="ffmpeg")] Qsv(qsv::Encoder), #[cfg(feature="ffmpeg")] Amf(amf::Encoder) }
 
 /// Hardware encoder selected by the saved host settings. FFmpeg builds exclude the legacy MFT path.
-pub struct Encoder { backend: Backend, codec: Codec, pub size: (u32, u32) }
+pub struct Encoder { backend: Backend, codec: Codec, pub size: (u32, u32),
+    /// Output of a backend that encodes in one go, from `submit` until `collect`.
+    done: Vec<Encoded> }
 impl Encoder {
     pub fn new(dev: &ID3D11Device, luid: i64, codec: Codec, size: (u32,u32), fps: u32, kbps: u32) -> windows::core::Result<Self> {
         Self::selected(dev,luid,codec,size,fps,kbps,&Settings::default())
@@ -72,7 +74,7 @@ impl Encoder {
         };
         crate::log::line(&format!("stream: encoder {choice} {}x{} {codec:?}{note}",size.0,size.1));
         if secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.encoder backend={choice} preset={}",settings.preset);}
-        Ok(Self{backend,codec,size})
+        Ok(Self{backend,codec,size,done:Vec::new()})
     }
     /// Native NVENC waits for completion. FFmpeg copies to its own input on the same
     /// immediate context, which orders the copy before the next converter draw.
@@ -119,8 +121,39 @@ impl Encoder {
     }
     pub fn set_bitrate(&self,kbps:u32)->windows::core::Result<()> {match &self.backend {Backend::Nvenc(e)=>e.set_bitrate(kbps),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>e.set_bitrate(kbps)}}
     pub fn bitrate(&self)->Option<u32> {match &self.backend {Backend::Nvenc(e)=>Some(e.bitrate()),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.bitrate(),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>Some(e.bitrate()),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>Some(e.bitrate()),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>Some(e.bitrate())}}
+    /// A new frame rate for the running encoder, without a key frame. False when this encoder has to
+    /// open again for one.
+    pub fn set_fps(&self,fps:u32)->bool {
+        match &self.backend {
+            Backend::Nvenc(e)=>e.set_fps(fps).is_ok(),
+            #[allow(unreachable_patterns)] _=>false,
+        }
+    }
+    /// One frame in, what came out.
     pub fn encode(&mut self,tex:&ID3D11Texture2D,capture_us:u64,force_idr:bool)->windows::core::Result<Vec<Encoded>> {
-        match &mut self.backend {Backend::Nvenc(e)=>e.encode(tex,capture_us,force_idr),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.encode(tex,capture_us,force_idr),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.encode(tex,capture_us,force_idr),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.encode(tex,capture_us,force_idr),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>e.encode(tex,capture_us,force_idr)}
+        self.submit(tex,capture_us,force_idr)?;
+        self.collect()
+    }
+    /// Hands a frame to the GPU without waiting for it, so other viewers' encoders can work on
+    /// theirs meanwhile. The texture must stay as it is until [`Encoder::collect`]. Encoders without
+    /// that split do the whole frame here.
+    pub fn submit(&mut self,tex:&ID3D11Texture2D,capture_us:u64,force_idr:bool)->windows::core::Result<()> {
+        match &mut self.backend {
+            Backend::Nvenc(e)=>e.submit(tex,capture_us,force_idr),
+            #[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>{self.done=e.encode(tex,capture_us,force_idr)?;Ok(())}
+            #[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>{self.done=e.encode(tex,capture_us,force_idr)?;Ok(())}
+            #[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.submit(tex,capture_us,force_idr),
+            #[cfg(feature="ffmpeg")] Backend::Amf(e)=>e.submit(tex,capture_us,force_idr),
+        }
+    }
+    /// What came out for the frame given to [`Encoder::submit`].
+    pub fn collect(&mut self)->windows::core::Result<Vec<Encoded>> {
+        match &mut self.backend {
+            Backend::Nvenc(e)=>e.collect(),
+            #[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.collect(),
+            #[cfg(feature="ffmpeg")] Backend::Amf(e)=>e.collect(),
+            #[allow(unreachable_patterns)] _=>Ok(std::mem::take(&mut self.done)),
+        }
     }
 }
 
