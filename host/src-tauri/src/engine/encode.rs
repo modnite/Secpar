@@ -691,30 +691,34 @@ mod tests {
     #[test]
     fn the_encoder_refreshes_gradually_after_one_key_frame() {
         let _com=crate::engine::Com::init();
-        let Some((dev,luid,mut conv,src))=rig(Codec::H264) else {return};
+        for codec in [Codec::H264,Codec::Hevc] {
+        let Some((dev,luid,mut conv,src))=rig(codec) else {continue};
         let settings=Settings{backend:"auto".into(),preset:"fast".into(),..Default::default()};
-        let mut enc=Encoder::selected(&dev,luid,Codec::H264,(1280,720),60,8000,&settings).unwrap();
+        let mut enc=Encoder::selected(&dev,luid,codec,(1280,720),60,8000,&settings).unwrap();
         let mut frames=Vec::new();
         for i in 0..90u64 {
             // A client that started decoding at frame 40 asks for a sweep, which heals its picture.
-            if i==41 {assert!(enc.recover());}
+            if i==41 {assert!(enc.recover()||codec==Codec::Hevc);}
             frames.extend(enc.encode(&conv.convert(&src).unwrap(),1000+i,i==0).unwrap());
         }
+        if codec==Codec::Hevc && !enc.refreshing() {eprintln!("no HEVC refresh on this GPU");continue}
         assert!(frames[0].key);
         assert!(frames[1..].iter().all(|f| !f.key),"no key frames after the first");
         // The heal sweep is short (a tenth of a second) and says so, for the client to wait it out.
-        assert_eq!(secpar_stream::frame::recovery_frames(Codec::H264,&frames[41].data),Some(6),"the sweep asked for at frame 41");
+        assert_eq!(secpar_stream::frame::recovery_frames(codec,&frames[41].data),Some(6),"the sweep asked for at frame 41");
         if let Ok(dir)=std::env::var("SECPAR_REFRESH_DUMP") {
             let all:Vec<u8>=frames.iter().flat_map(|f| f.data.clone()).collect();
-            let head=&frames[0].data[..frames[0].data.windows(4).position(|w| w==[0,0,1,0x65]).unwrap()];
+            let head=&frames[0].data[..frames[0].data.windows(4).position(|w| w[..3]==[0,0,1]&&if codec==Codec::H264 {w[3]==0x65} else {(16..=21).contains(&(w[3]>>1&0x3f))}).unwrap()];
             let late:Vec<u8>=head.iter().copied().chain(frames[40..].iter().flat_map(|f| f.data.clone())).collect();
-            std::fs::write(format!("{dir}/all.h264"),all).unwrap();
-            std::fs::write(format!("{dir}/late.h264"),late).unwrap();
+            let name=codec_name(codec);
+            std::fs::write(format!("{dir}/all.{name}"),all).unwrap();
+            std::fs::write(format!("{dir}/late.{name}"),late).unwrap();
         }
         assert!(frames.last().unwrap().refresh,"the stream says it refreshes gradually");
         // Told not to (too slow with it on this GPU): an encoder that recovers with key frames.
-        let plain=Encoder::selected(&dev,luid,Codec::H264,(1280,720),60,8000,&Settings{no_refresh:true,..settings}).unwrap();
+        let plain=Encoder::selected(&dev,luid,codec,(1280,720),60,8000,&Settings{no_refresh:true,..settings}).unwrap();
         assert!(!plain.refreshing());
+        }
     }
 
     #[test]

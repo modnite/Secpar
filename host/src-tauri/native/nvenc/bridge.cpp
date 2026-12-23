@@ -82,8 +82,8 @@ struct Encoder {
         status = api.nvEncGetEncodePresetConfigEx(session, guid, preset_guid, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset);
         if (status != NV_ENC_SUCCESS) return status;
         config = preset.presetCfg;
-        // On request needs forceIntraRefreshWithFrameCnt, which this SDK has for H.264 only.
-        if (want_refresh && codec == 1) {
+        // On request through forceIntraRefreshWithFrameCnt, which H.264 and HEVC both have.
+        if (want_refresh) {
             NV_ENC_CAPS_PARAM caps{}; caps.version = NV_ENC_CAPS_PARAM_VER; caps.capsToQuery = NV_ENC_CAPS_SUPPORT_INTRA_REFRESH;
             int supported_refresh = 0;
             refresh = api.nvEncGetEncodeCaps(session, guid, &caps, &supported_refresh) == NV_ENC_SUCCESS && supported_refresh;
@@ -183,8 +183,10 @@ struct Encoder {
         if (mode == 2 && refresh) {
             // A sweep heals a client's loss, and the client keeps its last good picture up until
             // it is done (the count is in the recovery point mark): about a tenth of a second,
-            // not half a second of broken moving areas. `refresh` is only ever on for H.264.
-            p.codecPicParams.h264PicParams.forceIntraRefreshWithFrameCnt = std::max(init.frameRateNum / 10, 4u);
+            // not half a second of broken moving areas.
+            const uint32_t frames = std::max(init.frameRateNum / 10, 4u);
+            if (codec_kind == 1) p.codecPicParams.h264PicParams.forceIntraRefreshWithFrameCnt = frames;
+            else p.codecPicParams.hevcPicParams.forceIntraRefreshWithFrameCnt = frames;
         }
         p.inputTimeStamp = timestamp; p.inputDuration = 1000000 / init.frameRateNum;
         if (idr) p.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;

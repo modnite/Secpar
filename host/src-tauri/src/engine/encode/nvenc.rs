@@ -15,6 +15,10 @@ fn checked(status:i32)->windows::core::Result<()> {
 pub(super) struct Encoder {raw:NonNull<c_void>,kbps:Cell<u32>,refresh:bool,
     /// A client lost a frame: the next one starts a refresh sweep.
     sweep:bool,
+    codec:Codec,
+    /// A sweep came back without its recovery point mark, so clients can't tell when it is done:
+    /// the next frame is a key frame, and losses get key frames from then on.
+    unmarked:bool,
     /// The last encode's stages in µs: map, submit, GPU wait, lock, copy, unmap.
     stages:[u64;6]}
 impl Encoder {
@@ -30,7 +34,7 @@ impl Encoder {
         let raw=NonNull::new(ptr).ok_or_else(||Error::from_hresult(HRESULT(0x80004005u32 as i32)))?;
         // SAFETY: the session just opened.
         let refresh=unsafe {secpar_nvenc_refresh(raw.as_ptr())};
-        Ok(Self {raw,kbps:Cell::new(kbps),refresh,sweep:false,stages:[0;6]})
+        Ok(Self {raw,kbps:Cell::new(kbps),refresh,sweep:false,codec,unmarked:false,stages:[0;6]})
     }
     pub fn set_bitrate(&self,kbps:u32)->windows::core::Result<()> {
         if kbps==0||kbps>u32::MAX/1000 {return Err(Error::from_hresult(HRESULT(0x80070057u32 as i32)));}
@@ -48,8 +52,9 @@ impl Encoder {
         let mut timings=[0u64;6];
         let measure=secpar_stream::timing::enabled();
         // Always timed (six clock reads): a frame slower than its slot is logged by stage.
+        let mode=if idr||std::mem::take(&mut self.unmarked) {1} else if std::mem::take(&mut self.sweep) {2} else {0};
         // SAFETY: texture and bridge are live; returned bytes remain valid until next encode/drop.
-        let status=unsafe {secpar_nvenc_encode(self.raw.as_ptr(),tex.as_raw(),capture_us,if idr {1} else if std::mem::take(&mut self.sweep) {2} else {0},&mut data,&mut len,&mut key,timings.as_mut_ptr())};
+        let status=unsafe {secpar_nvenc_encode(self.raw.as_ptr(),tex.as_raw(),capture_us,mode,&mut data,&mut len,&mut key,timings.as_mut_ptr())};
         self.stages=timings;
         checked(status)?;
         if measure {
@@ -59,6 +64,10 @@ impl Encoder {
         }
         if data.is_null()||len==0 {return Err(Error::from_hresult(HRESULT(0x80004005u32 as i32)));}
         let data=unsafe {std::slice::from_raw_parts(data,len as usize)}.to_vec();
+        if mode==2 && secpar_stream::frame::recovery_frames(self.codec,&data).is_none() {
+            crate::log::line(&format!("stream: this NVIDIA driver doesn't mark {:?} refresh sweeps; recovering with key frames instead",self.codec));
+            (self.refresh,self.unmarked)=(false,true);
+        }
         Ok(vec![Encoded {data,key,capture_us,refresh:self.refresh}])
     }
 }

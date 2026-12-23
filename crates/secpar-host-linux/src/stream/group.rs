@@ -102,6 +102,8 @@ struct Lane {
     key: bool,
     /// Frame ids are per lane: each viewer sees one lane's frames, in order.
     frame: u32,
+    /// Whether the encoder answers those requests.
+    watch: crate::capture::KeyWatch,
 }
 
 impl Lane {
@@ -195,7 +197,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
         // One encoder per viewer (see `secpar_host_core::lanes`): lane 0 is the chain's own
         // encoder, the others hang off its tee. Each lane's bitrate and key frames follow only
         // its own viewers, so a far-off viewer no longer pulls a nearby one down with it.
-        let mut lanes = vec![Lane { id: 0, viewers: vec![first], kbps: 0, key: true, frame: 0 }];
+        let mut lanes = vec![Lane { id: 0, viewers: vec![first], kbps: 0, key: true, frame: 0, watch: Default::default() }];
         // A panic in here must end these streams and say why. It would otherwise end only this
         // thread and leave the sessions open with a picture that never moves.
         let mut stats = Stats::default();
@@ -212,7 +214,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                     let own = (lanes.len() < secpar_host_core::lanes::MAX_LANES).then(|| capture.add_lane(kbps)).flatten();
                     match own {
                         Some(id) => {
-                            lanes.push(Lane { id, viewers: vec![v], kbps, key: true, frame: 0 });
+                            lanes.push(Lane { id, viewers: vec![v], kbps, key: true, frame: 0, watch: Default::default() });
                             eprintln!("secpar: the viewer gets its own encoder ({} encoders)", lanes.len());
                         }
                         None => {
@@ -308,6 +310,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                         l.key |= v.shared.idr.swap(false, Ordering::Relaxed);
                     }
                     if std::mem::take(&mut l.key) {
+                        l.watch.asked(Instant::now());
                         capture.lane_keyframe(l.id);
                     }
                 }
@@ -337,6 +340,11 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                             v.deliver(&packets, frame.key);
                         }
                         l.frame = l.frame.wrapping_add(1);
+                        if l.watch.frame(frame.key, Instant::now()) {
+                            // Asked again at once: a viewer may still be waiting for its first picture.
+                            l.key = true;
+                            capture.ignores_requests();
+                        }
                         if i == 0 {
                             stats.add(&frame.data, frame.key, frame.capture_us, fec);
                             if let Some(line) = stats.line() {

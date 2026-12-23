@@ -31,10 +31,26 @@ struct Encoder {
     raw: &'static str,
     properties: String,
 }
+/// Seconds between key frames nobody asked for. Each one spends bits on redrawing what is already
+/// there, a regular pulse at low bitrates. Clients ask for one after a loss, so these only hide a
+/// fault no app noticed.
+const KEY_EVERY: u32 = 10;
+/// The same for an encoder that ignored a request ([`Capture::ignores_requests`]).
+const KEY_EVERY_UNASKED: u32 = 2;
+/// Encoders that ignored a key frame request on this computer.
+static NO_REQUESTS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+fn ignored_requests(factory: &str) -> bool {
+    NO_REQUESTS.lock().is_ok_and(|l| l.contains(&factory))
+}
+/// Frames between key frames for `factory` (the VA plugins take at most 1024).
+fn key_interval(factory: &str, fps: u32) -> u32 {
+    let every = if ignored_requests(factory) { KEY_EVERY_UNASKED } else { KEY_EVERY };
+    (fps.clamp(1, 120) * every).min(1024)
+}
 fn candidates(options: &VideoOptions) -> Vec<Encoder> {
     let mut result = Vec::new();
     let kbps = options.kbps.clamp(500, 100_000);
-    let gop = options.fps.clamp(1, 120) * 2;
+    let gop = |factory: &str| key_interval(factory, options.fps);
     for codec in &options.codecs {
         match codec.as_str() {
             "hevc" => {
@@ -43,20 +59,20 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
                     codec: "hevc",
                     raw: "NV12",
                     properties: format!(
-                        "bitrate={kbps} gop-size={gop} bframes=0 zerolatency=true rc-mode=cbr"
+                        "bitrate={kbps} gop-size={} bframes=0 zerolatency=true rc-mode=cbr", gop("nvh265enc")
                     ),
                 });
                 result.push(Encoder {
                     factory: "vah265enc",
                     codec: "hevc",
                     raw: "NV12",
-                    properties: format!("bitrate={kbps} key-int-max={gop} rate-control=cbr"),
+                    properties: format!("bitrate={kbps} key-int-max={} rate-control=cbr", gop("vah265enc")),
                 });
                 result.push(Encoder {
                     factory: "vaapih265enc",
                     codec: "hevc",
                     raw: "NV12",
-                    properties: format!("bitrate={kbps} keyframe-period={gop} rate-control=cbr"),
+                    properties: format!("bitrate={kbps} keyframe-period={} rate-control=cbr", gop("vaapih265enc")),
                 });
             }
             "h264" => {
@@ -65,20 +81,20 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
                     codec: "h264",
                     raw: "NV12",
                     properties: format!(
-                        "bitrate={kbps} gop-size={gop} bframes=0 zerolatency=true rc-mode=cbr"
+                        "bitrate={kbps} gop-size={} bframes=0 zerolatency=true rc-mode=cbr", gop("nvh264enc")
                     ),
                 });
                 result.push(Encoder {
                     factory: "vah264enc",
                     codec: "h264",
                     raw: "NV12",
-                    properties: format!("bitrate={kbps} key-int-max={gop} rate-control=cbr"),
+                    properties: format!("bitrate={kbps} key-int-max={} rate-control=cbr", gop("vah264enc")),
                 });
                 result.push(Encoder {
                     factory: "vaapih264enc",
                     codec: "h264",
                     raw: "NV12",
-                    properties: format!("bitrate={kbps} keyframe-period={gop} rate-control=cbr"),
+                    properties: format!("bitrate={kbps} keyframe-period={} rate-control=cbr", gop("vaapih264enc")),
                 });
             }
             _ => {}
@@ -87,14 +103,14 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
     // Hardware candidates are exhausted before choosing a CPU encoder.
     if options.codecs.iter().any(|c| c == "h264") {
         let speed = match options.preset.as_str() { "balanced" => "superfast", "quality" => "veryfast", _ => "ultrafast" };
-        result.push(Encoder{factory:"x264enc",codec:"h264",raw:"I420",properties:format!("tune=zerolatency speed-preset={speed} bitrate={kbps} key-int-max={gop} bframes=0 byte-stream=true aud=true")});
+        result.push(Encoder{factory:"x264enc",codec:"h264",raw:"I420",properties:format!("tune=zerolatency speed-preset={speed} bitrate={kbps} key-int-max={} bframes=0 byte-stream=true aud=true", gop("x264enc"))});
         result.push(Encoder {
             factory: "openh264enc",
             codec: "h264",
             raw: "I420",
             properties: format!(
-                "bitrate={} gop-size={gop} complexity=low enable-frame-skip=false",
-                kbps * 1000
+                "bitrate={} gop-size={} complexity=low enable-frame-skip=false",
+                kbps * 1000, gop("openh264enc")
             ),
         });
     }
@@ -481,10 +497,29 @@ impl Capture {
         self.options.height = wanted.1;
         Some((w, h))
     }
+    /// The encoder made no key frame when asked: from now on it gets one every two seconds, as a
+    /// lost picture would otherwise stay broken. True when this stream's chain was built again for it.
+    pub fn ignores_requests(&mut self) -> bool {
+        if ignored_requests(self.encoder_name) {
+            return false; // already at two seconds
+        }
+        if let Ok(mut l) = NO_REQUESTS.lock() {
+            l.push(self.encoder_name);
+        }
+        eprintln!("secpar: {} makes no key frame when asked; one every {KEY_EVERY_UNASKED} s instead", self.encoder_name);
+        if !self.lanes.is_empty() || is_va(self.encoder_name) && VA_CHAINS.load(Ordering::Relaxed) >= MAX_VA_CHAINS {
+            return false;
+        }
+        self.new_chain(self.options.clone()).is_some()
+    }
     fn set_size_by_new_chain(&mut self, wanted: (u32, u32)) -> Option<(u32, u32)> {
         let mut options = self.options.clone();
         options.width = wanted.0;
         options.height = wanted.1;
+        self.new_chain(options)
+    }
+    /// The same source and encoder built again with other options, taking over from this chain.
+    fn new_chain(&mut self, options: VideoOptions) -> Option<(u32, u32)> {
         // two captures of one stream would compete for its frames while the new one starts
         let _ = self.pipeline.set_state(gst::State::Paused);
         match Self::build(&self.source, self.native, options, self._portal.clone(), Some(self.encoder_name)) {
@@ -636,6 +671,29 @@ impl Capture {
             height: if self.packed { height / 2 } else { height },
             capture_us: crate::now_us().saturating_sub(age),
         }))
+    }
+}
+/// Whether an encoder answers key frame requests: a second and thirty frames without one mean no.
+#[derive(Default)]
+pub struct KeyWatch {
+    asked: Option<std::time::Instant>,
+    frames: u32,
+}
+impl KeyWatch {
+    pub fn asked(&mut self, now: std::time::Instant) {
+        if self.asked.is_none() {
+            (self.asked, self.frames) = (Some(now), 0);
+        }
+    }
+    /// One encoded frame; true (once) when the request went unanswered.
+    pub fn frame(&mut self, key: bool, now: std::time::Instant) -> bool {
+        let Some(at) = self.asked else { return false };
+        self.frames += 1;
+        let ignored = !key && self.frames >= 30 && now.duration_since(at) >= Duration::from_secs(1);
+        if key || ignored {
+            self.asked = None;
+        }
+        ignored
     }
 }
 fn set_encoder_bitrate(encoder: &gst::Element, factory: &str, kbps: u32) {
@@ -903,6 +961,47 @@ mod tests {
             }
         }
         assert!(worked > 0, "no variant captured");
+    }
+    #[test]
+    fn every_software_encoder_makes_a_key_frame_when_asked_and_few_otherwise() {
+        gst::init().unwrap();
+        for factory in ["x264enc", "openh264enc"] {
+            if gst::ElementFactory::find(factory).is_none() {
+                eprintln!("no {factory} here");
+                continue;
+            }
+            let options = VideoOptions { width: 0, height: 0, fps: 30, kbps: 4000, codecs: vec!["h264".into()], encoder: "software".into(), preset: "fast".into(), chroma444: false };
+            let mut capture = Capture::build("videotestsrc is-live=true pattern=ball ! video/x-raw,width=320,height=180", (320, 180), options, None, Some(factory)).unwrap();
+            let mut keys = Vec::new();
+            let mut n = 0;
+            while n < 120 {
+                if n == 100 {
+                    capture.request_keyframe();
+                }
+                if let Some(f) = capture.next_frame(Duration::from_millis(500)).unwrap() {
+                    if f.key {
+                        keys.push(n);
+                    }
+                    n += 1;
+                }
+            }
+            assert_eq!(keys.len(), 2, "{factory}: the first frame and the one asked for: {keys:?}");
+            assert!(keys[0] == 0 && (100..106).contains(&keys[1]), "{factory}: {keys:?}");
+        }
+    }
+    #[test]
+    fn an_encoder_that_ignores_requests_goes_back_to_two_seconds() {
+        assert_eq!((key_interval("vah264enc", 60), key_interval("vah264enc", 120)), (600, 1024));
+        let mut watch = KeyWatch::default();
+        let t = std::time::Instant::now();
+        watch.asked(t);
+        for i in 0..40 {
+            assert!(!watch.frame(i == 3, t + Duration::from_millis(i * 33)), "a key frame came");
+        }
+        watch.asked(t);
+        let late = (0..60).find(|&i| watch.frame(false, t + Duration::from_millis(i * 33)));
+        assert_eq!(late, Some(31), "a second and thirty frames without one");
+        assert!(!watch.frame(false, t + Duration::from_secs(9)), "told once");
     }
     #[test]
     fn va_chain_budget_includes_every_attempt_that_can_keep_gpu_surfaces() {
