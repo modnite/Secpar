@@ -80,9 +80,10 @@ impl Viewer {
     }
 }
 
-/// One frame's packets over about 4 ms, so a burst doesn't overflow Wi-Fi queues.
+/// One frame's packets over about 4 ms, so a burst doesn't overflow Wi-Fi queues (less between
+/// two cables, see [`secpar_host_core::spread`]).
 pub(super) fn pace(shared: &Shared, packets: &[(Header, Vec<u8>)]) {
-    let count = packets.len().div_ceil(4).max(1);
+    let count = packets.len().div_ceil(shared.spread.ms() as usize + 1).max(1);
     let start = Instant::now();
     for (index, chunk) in packets.chunks(count).enumerate() {
         if let Some(wait) = (start + Duration::from_millis(index as u64)).checked_duration_since(Instant::now()) {

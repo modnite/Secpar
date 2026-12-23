@@ -23,6 +23,7 @@ pub mod relay;
 pub mod rendezvous;
 pub mod start_rate;
 pub mod sound;
+pub mod spread;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Display {

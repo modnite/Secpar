@@ -6,6 +6,9 @@
 //! says less when they are missing. Call it off the stream's own threads: a tool can take a
 //! second to answer.
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// This computer's address on the route to `peer` (no packet is sent).
 pub fn local_toward(peer: IpAddr) -> Option<IpAddr> {
@@ -19,6 +22,42 @@ pub fn local_toward(peer: IpAddr) -> Option<IpAddr> {
 pub fn describe_toward(peer: IpAddr) -> Option<String> {
     let local = local_toward(peer)?;
     describe(local).map(|d| format!("link: {d}"))
+}
+
+/// Whether a [`describe_toward`] line names a cable. A VPN, a virtual switch or anything unknown isn't.
+fn is_cable(line: &str) -> bool {
+    line.starts_with("link: Ethernet ")
+}
+
+/// Whether this computer is on a cable, kept up to date without holding up the caller.
+#[derive(Default)]
+pub struct Wired {
+    looked: Option<Instant>,
+    local: Option<IpAddr>,
+    cable: Arc<AtomicBool>,
+}
+
+impl Wired {
+    const EVERY: Duration = Duration::from_secs(5);
+
+    /// Whether the link toward `peer` is a cable; false until known. Cheap enough for every
+    /// report: the address in use is looked up every 5 s, and the system's tools are asked again
+    /// (on a thread of their own) only when it changed.
+    pub fn toward(&mut self, peer: IpAddr) -> bool {
+        if self.looked.is_none_or(|at| at.elapsed() >= Self::EVERY) {
+            self.looked = Some(Instant::now());
+            let local = local_toward(peer);
+            if local != self.local {
+                self.local = local;
+                self.cable = Arc::default();
+                let cable = self.cable.clone();
+                let _ = std::thread::Builder::new().name("link-kind".into()).spawn(move || {
+                    cable.store(describe_toward(peer).is_some_and(|l| is_cable(&l)), Ordering::Relaxed);
+                });
+            }
+        }
+        self.cable.load(Ordering::Relaxed)
+    }
 }
 
 /// Keeps a line to what the logs take: plain words and numbers.
@@ -63,9 +102,11 @@ fn describe(local: IpAddr) -> Option<String> {
     let out = std::process::Command::new("ifconfig").arg(&name).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let media = text.lines().find_map(|l| l.trim().strip_prefix("media:").map(|v| v.trim().to_string())).unwrap_or_default();
+    // Every cable's media has "base" in it (1000baseT, 10Gbase-T); Wi-Fi's never does.
+    let cable = media.to_ascii_lowercase().contains("base");
     // Wi-Fi: `airport -I` (on macOS up to 14) has signal, noise, rate and channel.
     const AIRPORT: &str = "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport";
-    if let Ok(out) = std::process::Command::new(AIRPORT).arg("-I").output() {
+    if let Some(out) = (!cable).then(|| std::process::Command::new(AIRPORT).arg("-I").output().ok()).flatten() {
         let text = String::from_utf8_lossy(&out.stdout);
         let field = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().to_string()));
         if let Some(rssi) = field("agrCtlRSSI:") {
@@ -76,7 +117,7 @@ fn describe(local: IpAddr) -> Option<String> {
             return Some(clean(&parts.join(", ")));
         }
     }
-    let kind = if media.contains("baseT") || media.contains("Ethernet") { "Ethernet" } else if media.is_empty() { "link" } else { "Wi-Fi or other" };
+    let kind = if cable || media.contains("Ethernet") { "Ethernet" } else if media.is_empty() { "link" } else { "Wi-Fi or other" };
     Some(clean(&if media.is_empty() { format!("{kind} {name}") } else { format!("{kind} {name}, {media}") }))
 }
 
@@ -117,6 +158,21 @@ mod tests {
     fn lines_keep_plain_words_and_numbers() {
         assert_eq!(super::clean("Wi-Fi  wlan0, signal -58 dBm\n"), "Wi-Fi wlan0, signal -58 dBm");
         assert_eq!(super::clean("Ethernet \"eth0\", 1 Gbps"), "Ethernet eth0, 1 Gbps");
+    }
+    #[test]
+    fn only_a_cable_counts_as_wired() {
+        assert!(super::is_cable("link: Ethernet eth0, 1000 Mbps"));
+        for other in ["link: Wi-Fi wlan0, signal -58 dBm", "link: virtual or other tun0", "link: other vEthernet, 10 Gbps", "link: Wi-Fi or other en1"] {
+            assert!(!super::is_cable(other), "{other}");
+        }
+    }
+    #[test]
+    fn a_loopback_link_is_not_a_cable() {
+        let mut wired = super::Wired::default();
+        for _ in 0..20 {
+            assert!(!wired.toward("127.0.0.1".parse().unwrap()));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
     #[test]
     fn loopback_has_a_local_address() {

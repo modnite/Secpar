@@ -71,6 +71,8 @@ struct Shared {
     times: Mutex<secpar_stream::delay::HostTimes>,
     /// The client isn't playing the sound, by its last report.
     muted: AtomicBool,
+    /// How long this viewer's packets are spread over.
+    spread: secpar_host_core::spread::Spread,
 }
 /// The computer's sound, captured once for every viewer.
 static SOUND: secpar_host_core::sound::Hub = secpar_host_core::sound::Hub::new();
@@ -348,6 +350,7 @@ impl Stream {
             host_delay: Mutex::default(),
             times: Mutex::default(),
             muted: AtomicBool::new(false),
+            spread: Default::default(),
         });
         // Before the receive thread starts: STUN reads its answer from this socket. The router
         // mapping and the reflexive address are found at once.
@@ -488,6 +491,13 @@ impl Stream {
                         rx_shared.muted.store(secpar_host_core::sound::report_muted(&p), Ordering::Relaxed);
                         if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
                             let host = rx_shared.host_delay.lock().unwrap().take_ms();
+                            let seen = secpar_host_core::spread::Seen {
+                                from, relayed: rx_shared.link.crosses_relay(&from), wired: secpar_host_core::spread::report_wired(&p),
+                                loss_permille: loss, queue_ms: queue.saturating_sub(host),
+                            };
+                            if let Some(ms) = rx_shared.spread.on_report(seen) {
+                                eprintln!("secpar: stream: packets now spread over {ms} ms (loss {loss}‰, queue {} ms)", seen.queue_ms);
+                            }
                             bitrate.set_peer(from.ip());
                             bitrate.set_relayed(rx_shared.link.crosses_relay(&from));
                             if let Some(t) = bitrate.on_report_counted(begun.elapsed(), loss, rtt, queue, host, packets) {
@@ -499,6 +509,7 @@ impl Stream {
                     Type::Nack => {
                         if let Some((frame_id, frags)) = secpar_stream::nack::decode(&p) {
                             bitrate.on_nack(begun.elapsed(), frame_id);
+                            rx_shared.spread.on_nack();
                             rx_shared.resend(frame_id, &frags);
                         }
                     }
@@ -921,7 +932,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["plug 1", "update 1 4096 255", "unplug 1"], "id 9 is out of range and ignored");
     }
     fn synthetic_shared()->Arc<Shared> {
-        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false)})
+        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),spread:Default::default()})
     }
     /// The receive loop's job for a relay: the TURN server's answers go to the link.
     fn serve_relay_answers(shared: &Arc<Shared>) {

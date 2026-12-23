@@ -23,25 +23,24 @@ fn idle_frames_are_capped_independently_of_stream_rate() {
 #[test]
 fn packet_schedule_finishes_systematic_data_at_the_same_offset_for_every_size() {
     for size in [1, 1200, 4800, 8400, 9600, 20_000, 80_000, 160_000, 400_000] {
-        for fec in [5, 20, 50] {
+        for (fec, spread) in [5, 20, 50].into_iter().flat_map(|f| [1u8, 2, 3].map(|s| (f, s))) {
             let data:Vec<u8>=(0..size).map(|i|(i%251) as u8).collect();
             let fh=FrameHeader{refresh: false, len:size as u32,capture_us:0,keyframe:true,codec:Codec::H264};
             let packets=packetize(0,&fh,&data,fec);
-            let (width,offset)=video_packet_schedule(&packets);
+            let (width,lead)=video_packet_schedule(&packets,spread);let lead=lead.as_millis() as u64;
             let mut shards=vec![None;packets.len()];
             let mut completed=None;
             for (batch,chunk) in packets.chunks(width).enumerate() {
                 for (h,payload) in chunk {shards[h.frag as usize]=Some(payload.clone());}
                 if let Some(frame)=assemble(packets[0].0.k as usize,fec,shards.clone()) {
-                    completed=Some((offset+batch as u64,frame));break;
+                    completed=Some((batch as u64,frame));break;
                 }
             }
             let (at,(header,payload))=completed.expect("a lossless frame must assemble");
-            assert_eq!(at,3,"size={size} fec={fec}");
+            assert_eq!(at,lead,"size={size} fec={fec} spread={spread}");assert!(lead<=spread as u64);
             assert_eq!(header,fh);assert_eq!(payload,data);
             let batches=packets.len().div_ceil(width);
-            assert!(batches<=4);
-            assert!(offset+(batches-1) as u64<=4,"parity must remain within the pacing window");
+            assert!(batches<=spread as usize+1);
         }
     }
 }
@@ -618,6 +617,22 @@ fn the_send_slot_follows_the_encoder_but_stays_between_5_and_10_ms() {
     assert!(fast.current < ms(5));
 }
 
+#[test]
+fn a_shorter_spread_takes_its_time_off_the_send_slot() {
+    let (ms, us) = (Duration::from_millis, Duration::from_micros);
+    let t = Instant::now();
+    let mut b = Budget::new(stream_interval(60, None));
+    for _ in 0..120 { b.add(us(3_600)); }
+    assert_eq!(b.review(t + ms(2_100)), Some(us(8_500)));
+    assert_eq!(b.spread(1), None, "waits for the review");
+    assert_eq!(b.review(t + ms(4_200)), Some(us(6_500)));
+    // Back to 3 ms: the packets need the room at once.
+    assert_eq!(b.spread(3), Some(us(8_500)));
+    assert_eq!(b.spread(3), None);
+    for _ in 0..120 { b.add(us(200)); }
+    b.spread(1);
+    assert_eq!(b.review(t + ms(6_300)), Some(ms(3)));
+}
 #[test]
 fn full_colour_waits_longer_after_each_drop() {
     let secs: Vec<u64> = (1..=6).map(|d| colour_back_after(d).as_secs()).collect();

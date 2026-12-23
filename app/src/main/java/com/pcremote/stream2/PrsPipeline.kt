@@ -183,6 +183,7 @@ class PrsPipeline(
     private var muted = false
     fun setMuted(on: Boolean) { muted = on; audio.setMuted(on); soundOn() }
     fun setVolume(v: Float) { audio.volume = v; soundOn() }
+    fun setWired(on: Boolean) { receiver.wired = on }
     private fun soundOn() { receiver.soundOn = !muted && audio.volume > 0f }
     fun sendMic(number: Int, payload: ByteArray) { if (!closed) receiver.sendMic(number, payload) }
     fun sendCam(number: Int, payload: ByteArray) { if (!closed) receiver.sendCam(number, payload) }

@@ -150,7 +150,9 @@ The same `dev.start`/`dev.ready`/`dev.stop` exchange with `"kind":"cam"`. The ho
 | `rttMs` | u16 | from PROBE echo |
 | `queueMs` | u16 | frame queueing delay above the recent minimum (0: not measured) |
 | `packets` | u16 | packets the report period covers (0: not counted; older clients) |
-| `flags` | u8 | bit 0: the client isn't playing the sound (muted or volume 0), so the host sends no AUDIO packets. Absent from older clients |
+| `flags` | u8 | bit 0: the client isn't playing the sound (muted or volume 0), so the host sends no AUDIO packets. Bit 1: the client is on a cable. Absent from older clients |
+
+A host spreads a frame's packets over 3 ms. When the client says it is on a cable, the host is too, and the path is direct on the local network, it goes to 2 ms after 10 s without a lost packet or a late frame, and to 1 ms after 10 s more. The first loss, resend or report with 5 ms or more of network queueing puts it back to 3 ms for the rest of the stream.
 
 ### PROBE and connection setup
 - The phone sends PROBE every 200 ms from the socket it will receive on, until it gets the first VIDEO packet, then once a second as keepalive.

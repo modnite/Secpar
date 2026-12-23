@@ -245,6 +245,11 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     // Each stats sample adds its round trip to the ping bars; the strip shows the ping there, not in its text.
     LaunchedEffect(stats) { if (stats.rttMs > 0) toolbar.rttHistory = (toolbar.rttHistory + stats.rttMs).takeLast(PING_HISTORY) }
     LaunchedEffect(pipe) { toolbar.rttHistory = emptyList() }
+    // The network can change mid-stream.
+    LaunchedEffect(pipe) {
+        val p = pipe ?: return@LaunchedEffect
+        while (true) { p.setWired(NetLink.wired(ctx)); delay(5_000) }
+    }
     // The bar shows the short form, as the desktop does; the full line is on the Stats for nerds page
     // (the desktop's tooltip on the same numbers).
     val strip = streaming?.let {

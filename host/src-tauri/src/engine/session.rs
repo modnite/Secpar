@@ -105,6 +105,8 @@ pub struct Shared {
     times: Mutex<secpar_stream::delay::HostTimes>,
     /// The client isn't playing the sound, by its last report.
     muted: AtomicBool,
+    /// How long this viewer's packets are spread over.
+    spread: secpar_host_core::spread::Spread,
     /// Where MIC packets go, and the friend's gate that may take the microphone away.
     mic: Option<(crate::mic::Slot, Option<secpar_host_core::guest_policy::Gate>)>,
     /// Where CAM packets go, and the friend's gate that may take the camera away.
@@ -136,6 +138,7 @@ impl Shared {
             host_delay: Mutex::default(),
             times: Mutex::default(),
             muted: AtomicBool::new(false),
+            spread: Default::default(),
             mic: None,
             cam: None,
         }
@@ -218,7 +221,8 @@ impl Shared {
         self.link.permit_in_background(&self.sock, a);
     }
 
-    /// One frame's packets, spread over at most ~4 ms so a burst doesn't overflow Wi-Fi queues.
+    /// One frame's packets, spread over at most ~4 ms so a burst doesn't overflow Wi-Fi queues
+    /// (less between two cables, see [`secpar_host_core::spread`]).
     /// Through a TURN relay, at most [`link::RELAY_PPS`] packets a second instead: relays drop bursts
     /// above their packet-rate limit (Cloudflare: 5–10 kpps per allocation), which keyframes hit.
     fn send_paced_at(&self, pkts: &[(Header, Vec<u8>)], frame_due: Instant) {
@@ -233,8 +237,7 @@ impl Shared {
             });
             return;
         }
-        let (width, offset) = video_packet_schedule(pkts);
-        let lead=Duration::from_millis(3-offset);
+        let (width, lead) = video_packet_schedule(pkts, self.spread.ms());
         // Finish systematic data at the frame deadline, not several ms after it.
         // A late encoder still retains packet spacing rather than bursting.
         let first=frame_due.checked_sub(lead).unwrap_or(frame_due).max(Instant::now());
@@ -265,15 +268,17 @@ fn next_window(busy: &mut Option<Instant>, due: Instant, packets: usize) -> Inst
 }
 
 /// Without loss, the last systematic shard completes the frame. Keep its batch
-/// at 3 ms for every frame size; otherwise small frames arrive immediately and
+/// on the deadline for every frame size; otherwise small frames arrive immediately and
 /// larger ones arrive 2–3 ms later despite identical encoder frame spacing.
 /// Parity after that batch retains its spacing for recovery.
-fn video_packet_schedule(pkts: &[(Header, Vec<u8>)]) -> (usize, u64) {
-    let groups = if pkts.len() <= 8 { 1 } else { 4 };
+/// Returns the packets per batch (one batch a millisecond, over `spread` ms) and how long
+/// before the deadline the first one leaves.
+fn video_packet_schedule(pkts: &[(Header, Vec<u8>)], spread: u8) -> (usize, Duration) {
+    let groups = if pkts.len() <= 8 { 1 } else { spread as usize + 1 };
     let width = pkts.len().div_ceil(groups).max(1);
     let last_data = pkts.iter().rposition(|(h, _)| h.typ == Type::Video)
         .unwrap_or(pkts.len().saturating_sub(1));
-    (width, 3 - (last_data / width) as u64)
+    (width, Duration::from_millis((last_data / width) as u64))
 }
 
 fn encoded_packets(id:u32,e:&super::encode::Encoded,codec:Codec,fec:usize)->Vec<(Header,Vec<u8>)> {
@@ -416,6 +421,13 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 sh.muted.store(secpar_host_core::sound::report_muted(&p), Ordering::Relaxed);
                 if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
                     let host = sh.host_delay.lock().unwrap().take_ms();
+                    let seen = secpar_host_core::spread::Seen {
+                        from, relayed: sh.link.crosses_relay(&from), wired: secpar_host_core::spread::report_wired(&p),
+                        loss_permille: loss, queue_ms: queue.saturating_sub(host),
+                    };
+                    if let Some(ms) = sh.spread.on_report(seen) {
+                        crate::log::line(&format!("stream: packets now spread over {ms} ms (loss {loss}‰, queue {} ms)", seen.queue_ms));
+                    }
                     br.set_peer(from.ip());
                     br.set_relayed(sh.link.crosses_relay(&from));
                     if let Some(t) = br.on_report_counted(start.elapsed(), loss, rtt, queue, host, packets) {
@@ -441,6 +453,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
             Type::Nack => {
                 if let Some((frame_id, frags)) = secpar_stream::nack::decode(&p) {
                     br.on_nack(start.elapsed(), frame_id);
+                    sh.spread.on_nack();
                     let sent = sh.resend(frame_id, &frags);
                     resent += sent as u64;
                     if resent_log.elapsed() >= Duration::from_secs(10) && resent > 0 {
@@ -1025,7 +1038,9 @@ impl Video {
                     l.key_all = true;
                 }
             }
-            if let Some(b) = budget.review(Instant::now()) {
+            // The deadline is shared, so the viewer that needs the longest spread sets it.
+            let spread = lanes.iter().flat_map(|l| l.members.iter()).map(|m| m.sh.spread.ms()).max().unwrap_or(secpar_host_core::spread::FULL);
+            if let Some(b) = budget.spread(spread).or_else(|| budget.review(Instant::now())) {
                 crate::log::line(&format!("stream: pictures now leave {:.1} ms after capture (convert and encode take up to {:.1} ms)", b.as_secs_f64() * 1000., budget.worst.as_secs_f64() * 1000.));
                 work_budget = b;
                 source_clock = false; // the send slots move to the new distance from capture
@@ -1114,8 +1129,8 @@ impl Video {
                 }
             }
             let first_due = lanes.iter().filter_map(|l| l.prepared_packets.as_deref()).map(|packets| {
-                let (_,offset)=video_packet_schedule(packets);
-                next_due.checked_sub(Duration::from_millis(3-offset)).unwrap_or(next_due)
+                let (_,lead)=video_packet_schedule(packets,spread);
+                next_due.checked_sub(lead).unwrap_or(next_due)
             }).min().unwrap_or(next_due);
             let now = Instant::now();
             if now < first_due {
@@ -1608,10 +1623,13 @@ impl Pace {
 /// the 3 ms its packets are spread over (video_packet_schedule). It was a fixed 10 ms, so a
 /// picture an NVENC encodes in 3-4 ms sat ready for 3 ms or more of every frame, which a viewer
 /// a long way off felt on top of the network. It now follows the slowest recent encodes (the
-/// 98th percentile over two seconds), never under 5 ms and never over the old 10 ms.
+/// 98th percentile over two seconds), never under 5 ms and never over the old 10 ms. Packets
+/// spread over less than 3 ms take that much off both.
 struct Budget {
     cap: Duration,
     current: Duration,
+    /// What the packets are spread over.
+    spread: Duration,
     recent: std::collections::VecDeque<Duration>,
     reviewed: Instant,
     /// What the last review saw as the slowest work.
@@ -1619,15 +1637,16 @@ struct Budget {
 }
 
 impl Budget {
-    const FLOOR: Duration = Duration::from_millis(5);
-    /// Packets spread over 3 ms, plus room for a slower frame than any recent one.
-    const SEND_AND_MARGIN: Duration = Duration::from_micros(4_500);
+    /// The least time for work, beside the spread.
+    const FLOOR: Duration = Duration::from_millis(2);
+    /// Room for a slower frame than any recent one.
+    const MARGIN: Duration = Duration::from_micros(1_500);
     const WINDOW: usize = 120;
     const EVERY: Duration = Duration::from_secs(2);
 
     fn new(interval: Duration) -> Budget {
         let cap = interval.min(Duration::from_millis(10));
-        Budget { cap, current: cap, recent: Default::default(), reviewed: Instant::now(), worst: Duration::ZERO }
+        Budget { cap, current: cap, spread: Duration::from_millis(secpar_host_core::spread::FULL as u64), recent: Default::default(), reviewed: Instant::now(), worst: Duration::ZERO }
     }
 
     /// Converting and encoding one new picture took `d`.
@@ -1636,6 +1655,15 @@ impl Budget {
             self.recent.pop_front();
         }
         self.recent.push_back(d);
+    }
+
+    /// The packets are spread over `ms` from now on. A longer spread needs its time at once, so
+    /// it comes back as a new budget; a shorter one waits for the next review.
+    fn spread(&mut self, ms: u8) -> Option<Duration> {
+        let (old, new) = (self.spread, Duration::from_millis(ms as u64));
+        self.spread = new;
+        let want = (self.current + new.checked_sub(old)?).min(self.cap);
+        (want > self.current).then(|| { self.current = want; want })
     }
 
     /// A new budget, when the recent work calls for one at least 1 ms away. A slower stretch
@@ -1648,7 +1676,7 @@ impl Budget {
         let mut sorted: Vec<Duration> = self.recent.iter().copied().collect();
         sorted.sort_unstable();
         self.worst = sorted[(sorted.len() - 1) * 98 / 100];
-        let want = (self.worst + Self::SEND_AND_MARGIN).clamp(Self::FLOOR.min(self.cap), self.cap);
+        let want = (self.worst + self.spread + Self::MARGIN).clamp((self.spread + Self::FLOOR).min(self.cap), self.cap);
         // Whole half milliseconds, so the slots don't move on noise.
         let want = Duration::from_micros(want.as_micros().div_ceil(500) as u64 * 500).min(self.cap);
         let lower = want < self.current;
