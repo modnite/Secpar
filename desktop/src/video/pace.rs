@@ -30,8 +30,9 @@ pub struct Pacer {
 }
 
 pub enum Release {
-    /// Show the front picture now.
-    Now { skip_one: bool },
+    /// Show the front picture now. `again`: another one waits, ask after this long (None: nothing
+    /// waits, or the display link wakes the window itself).
+    Now { skip_one: bool, again: Option<Duration> },
     /// Keep it: a picture was already shown this refresh. Ask again after this long (None: the
     /// display link wakes the window itself).
     Later(Option<Duration>),
@@ -96,11 +97,7 @@ impl Pacer {
         if !fresh_refresh {
             #[cfg(target_os = "macos")]
             if let Some(link) = &self.link { link.wake(true); return Release::Later(None); }
-            // Windows: wake just after the next refresh starts.
-            #[cfg(windows)]
-            if let Some(clock) = &self.clock { return Release::Later(Some(clock.until_next() + Duration::from_micros(500))); }
-            let wait = self.period(fps).mul_f32(0.9).saturating_sub(self.released_at.map_or(Duration::ZERO, |at| now.duration_since(at)));
-            return Release::Later(Some(wait.max(Duration::from_millis(1))));
+            return Release::Later(Some(self.next_refresh(fps, now)));
         }
         if let Some(tick) = self.tick() { self.last_tick = tick; }
         self.released_at = Some(now);
@@ -109,8 +106,21 @@ impl Pacer {
         let skip_one = self.behind >= BEHIND_LIMIT;
         if skip_one { self.behind = 0; }
         #[cfg(target_os = "macos")]
-        if let Some(link) = &self.link { link.wake(waiting > 1 && !skip_one); }
-        Release::Now { skip_one }
+        if let Some(link) = &self.link {
+            link.wake(waiting > 1 && !skip_one);
+            return Release::Now { skip_one, again: None };
+        }
+        let left = waiting - 1 - usize::from(skip_one);
+        Release::Now { skip_one, again: (left > 0).then(|| self.next_refresh(fps, now)) }
+    }
+
+    /// Time until another picture may be shown, without a display link.
+    fn next_refresh(&self, fps: u32, now: Instant) -> Duration {
+        // Windows: just after the next refresh starts.
+        #[cfg(windows)]
+        if let Some(clock) = &self.clock { return clock.until_next() + Duration::from_micros(500); }
+        let wait = self.period(fps).mul_f32(0.9).saturating_sub(self.released_at.map_or(Duration::ZERO, |at| now.duration_since(at)));
+        wait.max(Duration::from_millis(1))
     }
 }
 
@@ -252,7 +262,7 @@ mod mac {
         // SAFETY: `user` is the Arc<Shared> leaked in `start`, reclaimed only after the link stops.
         let shared = unsafe { &*(user as *const Shared) };
         shared.ticks.fetch_add(1, Ordering::Release);
-        if shared.wake.swap(false, Ordering::AcqRel) { shared.ctx.request_repaint(); }
+        if shared.wake.swap(false, Ordering::AcqRel) { crate::present::draw_once(&shared.ctx); }
         0
     }
 
@@ -316,7 +326,8 @@ mod tests {
     #[test]
     fn a_pair_of_pictures_is_shown_on_two_refreshes() {
         let mut pace = pacer();
-        assert!(matches!(pace.release(2, 60), Release::Now { skip_one: false }));
+        // The first asks for a frame for the second itself: nothing else draws one.
+        assert!(matches!(pace.release(2, 60), Release::Now { skip_one: false, again: Some(_) }));
         // The second of the pair, a moment later: held for the next refresh.
         match pace.release(1, 60) { Release::Later(Some(wait)) => assert!(wait <= Duration::from_millis(15)), _ => panic!("shown twice in one refresh") }
         std::thread::sleep(Duration::from_millis(16));
@@ -328,10 +339,10 @@ mod tests {
         let mut skipped = 0;
         for _ in 0..(BEHIND_LIMIT * 2) {
             pace.released_at = None;
-            if let Release::Now { skip_one: true } = pace.release(2, 60) { skipped += 1; }
+            if let Release::Now { skip_one: true, again: None } = pace.release(2, 60) { skipped += 1; }
         }
         assert_eq!(skipped, 2);
         pace.released_at = None;
-        assert!(matches!(pace.release(1, 60), Release::Now { skip_one: false }));
+        assert!(matches!(pace.release(1, 60), Release::Now { skip_one: false, again: None }));
     }
 }
