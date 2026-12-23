@@ -20,8 +20,20 @@ data class TurnServer(val host: String, val port: Int, val user: String, val pas
 object TurnCreds {
     private val http = OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build()
 
-    /** Blocking. Null when the relay isn't configured or unreachable. */
-    fun fetch(r: RelayInfo): TurnServer? = runCatching {
+    /** Credentials last six hours and the service hands out ones up to four hours old. */
+    private const val KEEP_MS = 60 * 60_000L
+    private val kept = HashMap<String, Pair<Long, TurnServer>>()
+
+    /** The ones kept for this computer, or fresh ones. Blocking; null when the relay isn't configured or unreachable. */
+    @Synchronized
+    fun fetch(r: RelayInfo, fresh: Boolean = false): TurnServer? {
+        val key = "${r.url} ${r.pc} ${r.dev}"
+        val now = android.os.SystemClock.elapsedRealtime()
+        kept[key]?.takeIf { !fresh && now - it.first < KEEP_MS }?.let { return it.second }
+        return ask(r)?.also { kept[key] = now to it }
+    }
+
+    private fun ask(r: RelayInfo): TurnServer? = runCatching {
         val url = r.phoneUrl(System.currentTimeMillis() / 1000, "turn").replaceFirst("wss://", "https://").replaceFirst("ws://", "http://")
         http.newCall(Request.Builder().url(url).post(ByteArray(0).toRequestBody()).build()).execute().use { resp ->
             if (!resp.isSuccessful) return null

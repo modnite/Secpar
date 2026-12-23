@@ -164,6 +164,10 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 val s = com.pcremote.remote.PeerSocket(com.pcremote.remote.PeerSocket.CLOUDFLARE_STUN)
                 nextSock.getAndSet(s)?.close()
+                // Reached from outside its network: the relay's credentials are ready by the time a direct path fails.
+                val relay = session.pc.relay
+                if (session.conn.connectedHost == com.pcremote.agent.RELAY_HOST && relay != null && com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn == null)
+                    kotlin.concurrent.thread(name = "pcr-turn-creds") { com.pcremote.remote.TurnCreds.fetch(relay) }
                 s.candidates()
             }
         })

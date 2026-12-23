@@ -245,6 +245,38 @@ class ReceiverTest {
         assertEquals(1, pt.switches)
     }
 
+    @Test fun aRelayedStreamGoesDirectOnceTheComputersOwnAddressAnswers() {
+        val own = java.net.InetSocketAddress("192.0.2.1", 47800)
+        val tested = mutableListOf<java.net.InetSocketAddress>()
+        var moved: java.net.InetSocketAddress? = null
+        val pt = object : Transport {
+            override fun send(b: ByteArray) {}
+            override fun receive(buf: ByteArray, timeoutMs: Int) = -1
+            override fun close() {}
+            override fun directPaths() = if (moved == null) listOf(own) else emptyList()
+            override fun directSource() = own
+            override fun sendDirect(b: ByteArray, to: java.net.InetSocketAddress) { tested += to }
+            override fun switchDirect(to: java.net.InetSocketAddress) { moved = to }
+        }
+        val rx = Receiver(pt, Crypt(key, 99), object : ReceiverListener { override fun onFrame(f: Frame) {} }, clock = { 0 })
+        rx.pathTest = true
+        var seq = 0
+        fun reply(flags: Int, echo: Long, now: Long) {
+            val pkt = host.seal(Crypt.HOST_TO_PHONE, Header(Prs.PROBE, flags = flags, seq = seq++), ByteBuffer.allocate(16).putLong(1).putLong(echo).array())
+            rx.onPacket(pkt, pkt.size, now)
+        }
+        var now = 11_000_000L
+        for (i in 0 until 5) {
+            rx.step(now)
+            assertEquals("three answered rounds first", i >= 3, moved != null)
+            reply(0, now - 60_000, now)             // through the relay: 60 ms
+            reply(Prs.PATH_TEST, now - 65_000, now) // straight: 65 ms
+            now += 1_000_000
+        }
+        assertEquals(own, moved)
+        assertEquals(4, tested.size)
+    }
+
     @Test fun punchingGapsBeforeVideoAreNotLoss() {
         r.step(0)
         // the host punched to other addresses: seqs 0..49 went elsewhere, one PROBE reached us

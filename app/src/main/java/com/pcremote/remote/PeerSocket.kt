@@ -25,6 +25,7 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     private val discarded = java.util.concurrent.atomic.AtomicInteger()
     private val pending = ConcurrentHashMap<String, CompletableFuture<StunMsg>>()
     @Volatile private var targets: List<InetSocketAddress> = emptyList()
+    @Volatile private var hostRelays: Set<InetSocketAddress> = emptySet()
     @Volatile private var peer: InetSocketAddress? = null
     @Volatile private var lastFrom: InetSocketAddress? = null
     @Volatile private var lastRelayed = false
@@ -108,24 +109,48 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     /** Where to send before a peer is confirmed. */
     fun setTargets(t: List<InetSocketAddress>) { targets = t.distinct() }
 
-    fun addTarget(a: InetSocketAddress) { targets = (targets + a).distinct() }
+    /** The host's own relayed address: talking to it is relayed too. */
+    fun addHostRelay(a: InetSocketAddress) { hostRelays = hostRelays + a; targets = (targets + a).distinct() }
 
     fun confirmed() = peer != null
 
     /** Opens TURN over TLS (RFC 8656 over TCP framing) and returns the address that stands for it. */
-    fun openTls(host: String, port: Int): InetSocketAddress? {
+    private fun openTls(host: String, port: Int): InetSocketAddress? {
         val link = runCatching { TlsLink(host, port) { b, n, from -> dispatch(b, n, from) } }.onFailure { Log.w(TAG, "TURN over TLS: ${it.message}") }.getOrNull() ?: return null
         tls = link
         return link.addr
     }
 
-    /** Starts relaying through TURN: allocate, permit the host candidates, return the relayed address. */
-    fun useTurn(server: InetSocketAddress, user: String, pass: String): InetSocketAddress? {
+    /** Relays through TURN unless another way got there first: allocate, permit the host candidates, return the relayed address. */
+    private fun useTurn(server: InetSocketAddress, user: String, pass: String): InetSocketAddress? {
         val t = TurnClient(this, server, user, pass)
         val relayed = t.allocate() ?: return null
-        turn = t // before permitting, so the first relayed packets are recognised
-        t.permit(targets)
+        // before permitting, so the first relayed packets are recognised
+        val won = synchronized(this) { (turn == null && !closed).also { if (it) turn = t } }
+        if (!won) { t.close(); return null }
+        Thread({ t.permit(targets) }, "pcr-turn-permit").start()
         return relayed
+    }
+
+    /**
+     * Opens the relay over UDP and, 300 ms behind, over TLS on 443 for networks that block UDP.
+     * The first to allocate is used. Blocks until one did or both failed.
+     */
+    fun openRelay(t: TurnServer): InetSocketAddress? {
+        val won = CompletableFuture<InetSocketAddress?>()
+        val udp = Thread({
+            val server = runCatching { InetSocketAddress(t.host, t.port) }.getOrNull()?.takeIf { !it.isUnresolved }
+            server?.let { useTurn(it, t.user, t.pass) }?.let(won::complete)
+        }, "pcr-turn-udp").apply { start() }
+        val tls = Thread({
+            udp.join(300)
+            if (!won.isDone && !closed && t.tlsHost != null) openTls(t.tlsHost, t.tlsPort)?.let { addr ->
+                val relayed = if (won.isDone) null else useTurn(addr, t.user, t.pass)
+                if (relayed != null) won.complete(relayed) else { tls?.close(); tls = null }
+            }
+        }, "pcr-turn-tls-start").apply { start() }
+        Thread({ udp.join(); tls.join(); won.complete(null) }, "pcr-turn-wait").start()
+        return won.get()
     }
 
     private fun rawSend(b: ByteArray, to: InetSocketAddress) {
@@ -161,22 +186,36 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
         val f = lastFrom ?: return
         if (peer != null && System.nanoTime() < holdUntilNs) return
         val relayed = lastRelayed
-        _route.value = if (relayed) "Relay" else "Direct"
+        _route.value = if (relayed || f in hostRelays) "Relay" else "Direct"
         if (f != peer || relayed != viaRelay) { Log.i(TAG, "peer ${if (peer == null) "found" else "moved"}: $f${if (relayed) " (relay)" else ""}"); peer = f; viaRelay = relayed; path++ }
     }
 
-    override fun otherPathReady() = peer != null && (viaRelay || turn != null)
+    private fun relayed() = viaRelay || peer in hostRelays
 
-    override fun sendOther(b: ByteArray) {
-        val p = peer ?: return
-        if (viaRelay) rawSend(b, p) else turn?.send(b, p)
-    }
+    override fun otherPathReady() = peer != null && !relayed() && turn != null
+
+    override fun sendOther(b: ByteArray) { turn?.send(b, peer ?: return) }
 
     override fun switchPath() {
-        viaRelay = !viaRelay; path++
+        moveTo(peer ?: return, relay = true)
+        Log.i(TAG, "switched to the relay: it answered faster")
+    }
+
+    override fun directPaths() = if (relayed()) targets.filter { it !in hostRelays } else emptyList()
+
+    override fun sendDirect(b: ByteArray, to: InetSocketAddress) = rawSend(b, to)
+
+    override fun directSource() = lastFrom.takeIf { !lastRelayed && it !in hostRelays }
+
+    override fun switchDirect(to: InetSocketAddress) {
+        moveTo(to, relay = false)
+        Log.i(TAG, "switched to a direct path: $to answers")
+    }
+
+    private fun moveTo(to: InetSocketAddress, relay: Boolean) {
+        peer = to; viaRelay = relay; path++
         holdUntilNs = System.nanoTime() + 2_000_000_000L
-        _route.value = if (viaRelay) "Relay" else "Direct"
-        Log.i(TAG, "switched to the ${if (viaRelay) "relay" else "direct path"}: it answered faster")
+        _route.value = if (relay) "Relay" else "Direct"
     }
 
     override fun close() {

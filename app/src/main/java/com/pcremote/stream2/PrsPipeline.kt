@@ -24,7 +24,8 @@ import kotlin.concurrent.thread
 
 /**
  * The real chain: [PeerSocket] → [Receiver] → [VideoDecoder] on `surface`, plus Opus audio.
- * Sends to every host candidate until one answers; after 2.5 s of silence, relays through TURN.
+ * Sends to every host candidate until one answers; after 2.5 s of silence (0.7 s for a computer
+ * reached from outside its network), relays through TURN.
  */
 class PrsPipeline(
     ready: Msg.StreamReady,
@@ -83,30 +84,35 @@ class PrsPipeline(
             runCatching { audio.prepare() }.onFailure { Log.w(TAG, "Audio preparation failed", it) }
             if (!closed) receiver.run()
         }
+        val remote = direct == null || guestTurn != null
         if (relay != null || guestTurn != null) relayWorker = thread(name = "pcr-turn-start") {
             val forTest: Boolean
             try {
-                Thread.sleep(2_500)
+                val wait = if (remote) 700L else 2_500L
+                Thread.sleep(wait)
                 // A host that answers path-test probes can time both paths while streaming direct.
                 forTest = sock.confirmed()
                 if (forTest) {
                     if (!pathProbe) return@thread
-                    Thread.sleep(5_500)
+                    Thread.sleep(8_000 - wait)
                     if (closed || sock.viaRelay) return@thread
                 }
+                for (fresh in listOf(false, true)) {
+                    val t = guestTurn ?: relay?.let { TurnCreds.fetch(it, fresh) } ?: run { Log.i(TAG, "no TURN relay configured"); return@thread }
+                    if (closed) return@thread
+                    val relayed = sock.openRelay(t)
+                    if (relayed != null) {
+                        // Told to the host only when there is no direct path: it would open its relay too.
+                        if (forTest || sock.confirmed()) { Log.i(TAG, "relay open for path timing"); return@thread }
+                        StunMsg.hostPort(relayed)?.let { if (!closed) { Log.i(TAG, "relaying via TURN at $it"); sendAgent(Msg.StreamCand(it)) } }
+                        return@thread
+                    }
+                    if (guestTurn != null || closed) break
+                }
+                Log.w(TAG, "TURN allocation failed")
             } catch (_: InterruptedException) {
                 return@thread
             }
-            if (closed) return@thread
-            val t = guestTurn ?: relay?.let { TurnCreds.fetch(it) } ?: run { Log.i(TAG, "no direct path and no TURN relay configured"); return@thread }
-            if (closed) return@thread
-            val server = runCatching { InetSocketAddress(t.host, t.port) }.getOrNull()
-            // UDP first; networks that block it (many offices) still allow TLS on 443.
-            val relayed = server?.let { sock.useTurn(it, t.user, t.pass) }
-                ?: t.tlsHost?.takeIf { !closed }?.let { host -> sock.openTls(host, t.tlsPort)?.let { sock.useTurn(it, t.user, t.pass) } }
-                ?: run { Log.w(TAG, "TURN allocation failed"); return@thread }
-            if (forTest) { Log.i(TAG, "relay open for path timing"); return@thread }
-            StunMsg.hostPort(relayed)?.let { if (!closed) { Log.i(TAG, "relaying via TURN at $it"); sendAgent(Msg.StreamCand(it)) } }
         }
     }
 
@@ -142,7 +148,7 @@ class PrsPipeline(
     fun addCandidate(c: String) {
         val a = StunMsg.parseHostPort(c) ?: return
         Log.i(TAG, "host candidate $c")
-        sock.addTarget(a)
+        sock.addHostRelay(a)
         thread(name = "pcr-turn-permit") { sock.turn?.permit(listOf(a)) }
     }
 
