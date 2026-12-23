@@ -20,16 +20,15 @@ pub struct Picture {
     pub y: Vec<u8>,
     /// `ceil(w/2) * 2 * ceil(h/2)` bytes, U then V per chroma sample.
     pub uv: Vec<u8>,
-    /// Windows hardware decoding: the planes stay on the graphics card and `y`/`uv` are empty.
-    #[cfg(windows)]
-    pub gpu: Option<crate::video::dxgl::GpuFrame>,
+    /// Hardware decoding: the planes stay on the graphics card and `y`/`uv` are empty.
+    pub gpu: Option<crate::video::GpuFrame>,
 }
 
 fn chroma(size: [usize; 2]) -> [usize; 2] {
     [size[0].div_ceil(2), size[1].div_ceil(2)]
 }
 
-fn valid(w: usize, h: usize) -> bool {
+pub(crate) fn valid(w: usize, h: usize) -> bool {
     w > 0 && h > 0 && w <= 8192 && h <= 8192 && w * h <= 4096 * 2160
 }
 
@@ -61,7 +60,7 @@ impl Picture {
                 uv.push(vr[x]);
             }
         }
-        Some(Self { size, y: luma, uv, packed: false, #[cfg(windows)] gpu: None })
+        Some(Self { size, y: luma, uv, packed: false, gpu: None })
     }
 
     pub fn from_nv12(size: [usize; 2], y: (&[u8], usize), uv: (&[u8], usize)) -> Option<Self> {
@@ -81,7 +80,7 @@ impl Picture {
         for row in 0..ch {
             chroma_plane.extend_from_slice(&uv.0[row * uv.1..row * uv.1 + cw * 2]);
         }
-        Some(Self { size, y: luma, uv: chroma_plane, packed: false, #[cfg(windows)] gpu: None })
+        Some(Self { size, y: luma, uv: chroma_plane, packed: false, gpu: None })
     }
 
     /// Review-only: eight limited-range BT.709 colour bars for checking the shader.
@@ -108,12 +107,11 @@ impl Picture {
                 uv.push(v.round() as u8);
             }
         }
-        Self { size: [w, h], y, uv, packed: false, #[cfg(windows)] gpu: None }
+        Self { size: [w, h], y, uv, packed: false, gpu: None }
     }
 
-    /// A picture that stays on the graphics card (see video/dxgl.rs).
-    #[cfg(windows)]
-    pub fn on_gpu(size: [usize; 2], frame: crate::video::dxgl::GpuFrame) -> Self {
+    /// A picture that stays on the graphics card (video/dxgl.rs, video/linux/surface.rs, video/mac.rs).
+    pub fn on_gpu(size: [usize; 2], frame: crate::video::GpuFrame) -> Self {
         Self { size, y: Vec::new(), uv: Vec::new(), packed: false, gpu: Some(frame) }
     }
 
@@ -148,6 +146,11 @@ impl Picture {
 
     pub fn to_color_image(&self, matrix: Matrix) -> ColorImage {
         let [w, h] = self.shown_size();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(mut copy) = self.gpu.as_ref().and_then(|surface| surface.copy()) {
+            copy.packed = self.packed;
+            return copy.to_color_image(matrix);
+        }
         // A picture on the graphics card has no planes here; only the shader can draw it.
         if self.y.len() < self.size[0] * self.size[1] {
             return ColorImage::new([w.max(1), h.max(1)], vec![eframe::egui::Color32::BLACK; w.max(1) * h.max(1)]);
@@ -187,7 +190,7 @@ mod tests {
                 uv[(r * (w / 2) + x / 2) * 2 + (x & 1)] = cr;
             }
         }
-        let p = Picture { size: [w, h * 2], y, uv, packed: true, #[cfg(windows)] gpu: None };
+        let p = Picture { size: [w, h * 2], y, uv, packed: true, gpu: None };
         assert_eq!(p.shown_size(), [w, h]);
         let red = p.rgb_at(2, 1, Matrix::Bt709);
         let blue = p.rgb_at(3, 1, Matrix::Bt709);
