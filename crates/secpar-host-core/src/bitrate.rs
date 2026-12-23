@@ -736,15 +736,16 @@ mod tests {
         assert!(b.target().fec >= 20);
     }
 
+    // Local addresses here: remote streams share the host's upload link, also between tests.
     #[test]
     fn a_device_starts_near_what_its_network_carried() {
         let stream = |seconds, kbps, device| {
             let mut b = Bitrate::new(50_000, 0);
-            b.set_peer("192.0.2.4".parse().unwrap());
+            b.set_peer("192.168.77.4".parse().unwrap());
             b.remember(device);
             drive_for(b, seconds, kbps, 60.0, 0.0, true, 1)
         };
-        let key = crate::start_rate::key("near-test", "192.0.2.4".parse().unwrap(), false);
+        let key = crate::start_rate::key("near-test", "192.168.77.4".parse().unwrap(), false);
         let first = stream(5, 40_000.0, "near-test").1;
         assert!(crate::start_rate::get(&key).is_none(), "five seconds teach nothing");
         stream(40, 40_000.0, "near-test");
@@ -759,7 +760,7 @@ mod tests {
         assert!(slow * 10 > new * 8, "{slow} against {new}");
         // One that never carried 12 Mbps starts below it.
         stream(40, 6_000.0, "slow-test");
-        let key = crate::start_rate::key("slow-test", "192.0.2.4".parse().unwrap(), false);
+        let key = crate::start_rate::key("slow-test", "192.168.77.4".parse().unwrap(), false);
         let known = crate::start_rate::get(&key).unwrap();
         assert!(known.limited && known.kbps < 8_000, "{known:?}");
         let (again, fresh) = (stream(5, 6_000.0, "slow-test").0, stream(5, 6_000.0, "never-seen").0);
@@ -769,13 +770,13 @@ mod tests {
     #[test]
     fn a_still_picture_teaches_nothing() {
         let mut b = Bitrate::new(50_000, 0);
-        b.set_peer("192.0.2.4".parse().unwrap());
+        b.set_peer("192.168.77.4".parse().unwrap());
         b.remember("still-test");
         for i in 1..=300u64 {
             b.on_report_counted(ms(i * 100), 0, 5, 0, 0, 10);
         }
         assert!(b.target().kbps > 30_000);
-        assert!(crate::start_rate::get(&crate::start_rate::key("still-test", "192.0.2.4".parse().unwrap(), false)).is_none());
+        assert!(crate::start_rate::get(&crate::start_rate::key("still-test", "192.168.77.4".parse().unwrap(), false)).is_none());
     }
 
     #[test]
