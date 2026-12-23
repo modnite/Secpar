@@ -5,6 +5,9 @@
 use crate::keys::{EscapeKeys, Filter};
 use crate::keys::Output;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::os::fd::AsFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
@@ -25,6 +28,58 @@ pub struct Keyboard {
     escape: EscapeKeys,
     /// When a refused grab (another program holds the keyboard) may be tried again.
     retry: Instant,
+    watcher: Option<Watcher>,
+}
+
+/// Wakes the window when a grabbed key arrives: winit never sees those. It only watches the
+/// socket; the window's own thread still reads the keys, in order.
+struct Watcher {
+    stop: Arc<AtomicBool>,
+    read: Arc<AtomicBool>,
+    thread: std::thread::Thread,
+}
+impl Watcher {
+    fn start(connection: &RustConnection, ctx: eframe::egui::Context) -> Option<Self> {
+        let socket = connection.stream().as_fd().try_clone_to_owned().ok()?;
+        let (stop, read) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+        let (stopped, was_read) = (stop.clone(), read.clone());
+        let handle = std::thread::Builder::new().name("x11-keys".into()).spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                if !readable(&socket, Duration::from_millis(500)) { continue; }
+                was_read.store(false, Ordering::Release);
+                crate::present::draw_once(&ctx);
+                // The keys stay in the socket until the next frame reads them.
+                let asked = Instant::now();
+                while !was_read.load(Ordering::Acquire) && !stopped.load(Ordering::Acquire) && asked.elapsed() < Duration::from_millis(100) {
+                    std::thread::park_timeout(Duration::from_millis(20));
+                }
+            }
+        }).ok()?;
+        Some(Self { stop, read, thread: handle.thread().clone() })
+    }
+    fn keys_read(&self) {
+        self.read.store(true, Ordering::Release);
+        self.thread.unpark();
+    }
+}
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.thread.unpark();
+    }
+}
+/// Whether `socket` has something to read within `wait`.
+fn readable(socket: &impl AsFd, wait: Duration) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut poll = libc::pollfd { fd: socket.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd for the length of the call.
+    let ready = unsafe { libc::poll(&mut poll, 1, wait.as_millis() as i32) };
+    if ready < 0 || poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        // The display is gone; do not spin until the window closes.
+        std::thread::sleep(wait);
+        return false;
+    }
+    ready > 0
 }
 
 impl Keyboard {
@@ -45,13 +100,14 @@ impl Keyboard {
                 .xkb_per_client_flags(xkb::ID::USE_CORE_KBD.into(), flag, flag, none, none, none)
                 .map(|c| c.reply());
         }
-        Some(Self { connection, window, grabbed: false, filter: None, escape: EscapeKeys::default(), retry: Instant::now() })
+        Some(Self { connection, window, grabbed: false, filter: None, escape: EscapeKeys::default(), retry: Instant::now(), watcher: None })
     }
 
     fn ungrab(&mut self, out: &mut Vec<Output>) {
         if let Some(mut filter) = self.filter.take() {
             out.extend(filter.release_all().into_iter().map(|(vk, down)| Output::Key(vk, down)));
         }
+        self.watcher = None;
         if std::mem::take(&mut self.grabbed) {
             let _ = self.connection.ungrab_keyboard(x11rb::CURRENT_TIME);
             let _ = self.connection.flush();
@@ -89,7 +145,7 @@ impl Keyboard {
         self.grabbed = true;
     }
 
-    pub fn update(&mut self, wanted: bool, escape: EscapeKeys) -> (bool, Vec<Output>) {
+    pub fn update(&mut self, wanted: bool, escape: EscapeKeys, ctx: &eframe::egui::Context) -> (bool, Vec<Output>) {
         let mut out = Vec::new();
         if escape != self.escape {
             self.ungrab(&mut out);
@@ -99,6 +155,7 @@ impl Keyboard {
             self.ungrab(&mut out);
         } else if !self.grabbed {
             self.grab();
+            if self.grabbed { self.watcher = Watcher::start(&self.connection, ctx.clone()); }
         }
         loop {
             let event = match self.connection.poll_for_event() {
@@ -123,6 +180,8 @@ impl Keyboard {
             }
         }
         let _ = self.connection.flush();
+        if !self.grabbed { self.watcher = None; }
+        if let Some(watcher) = &self.watcher { watcher.keys_read(); }
         (self.grabbed, out)
     }
 }

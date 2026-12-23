@@ -322,7 +322,7 @@ fn publish_from_pipeline(decoder:&mut Backend,shared:&Arc<(Mutex<State>,Condvar)
             state.decoded+=1;
             secpar_stream::timing::mark(secpar_stream::timing::Stage::Decoded);
             drop(state);
-            wake.request_repaint();
+            crate::present::draw_once(&wake);
         }
     }, move || {
         let _state=worker.0.lock().unwrap();
@@ -489,7 +489,7 @@ impl Worker {
                         state.backend=Some(if slow_fallback {"H.264 · software (hardware too slow)"} else if on_gpu {decoder.gpu_label(codec)} else {decoder.label(codec)}); }
                 }
                 drop(state);
-                ctx.request_repaint();
+                crate::present::draw_once(&ctx);
             }
         });
         Self { state, thread: Some(thread), pacer }
@@ -503,9 +503,9 @@ impl Worker {
         let (image, again) = match &self.pacer {
             None => { let image = state.images.pop_front(); (image, (!state.images.is_empty()).then_some(Duration::ZERO)) }
             Some(pacer) => match pacer.lock().unwrap().release(state.images.len(), state.fps) {
-                pace::Release::Now { skip_one } => {
+                pace::Release::Now { skip_one, again } => {
                     if skip_one && state.images.len() > 1 { state.images.pop_front(); state.skipped += 1; }
-                    (state.images.pop_front(), None)
+                    (state.images.pop_front(), again)
                 }
                 pace::Release::Later(wait) => (None, wait),
             },

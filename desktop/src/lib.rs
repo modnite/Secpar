@@ -881,7 +881,7 @@ impl App {
         };
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel(256);
-        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (ui_tx, ev_rx) = mpsc::channel(8);
         self.pads.reset_session(tx.clone());
         self.command = Some(tx);
         self.events = Some(ev_rx);
@@ -905,7 +905,7 @@ impl App {
             {
                 Ok(r) => r,
                 Err(_) => {
-                    let _ = ev_tx.blocking_send(Event::Ended(
+                    let _ = ui_tx.blocking_send(Event::Ended(
                         "Could not start the connection worker".into(),
                     ));
                     ctx.request_repaint();
@@ -913,6 +913,15 @@ impl App {
                 }
             };
             runtime.block_on(async move {
+                // The session's messages, passed on with a wake-up for the window.
+                let (ev_tx, mut from_session) = mpsc::channel(8);
+                let wake = ctx.clone();
+                let passing = tokio::spawn(async move {
+                    while let Some(event) = from_session.recv().await {
+                        if ui_tx.send(event).await.is_err() { break; }
+                        present::draw_once(&wake);
+                    }
+                });
                 let connection = if let Some(g) = guest {
                     // Which friend computer this was, by its id, so the log shows where a stream went.
                     let started = std::time::Instant::now();
@@ -938,6 +947,8 @@ impl App {
                 let _ = ev_tx
                     .send(Event::Ended(result.err().unwrap_or("Disconnected".into())))
                     .await;
+                drop(ev_tx);
+                let _ = passing.await;
                 ctx.request_repaint();
             });
         });
@@ -1211,7 +1222,7 @@ impl App {
         #[cfg(feature="ui-review")]
         let wanted=wanted && std::env::var_os("SECPAR_REVIEW_HOOK").is_some();
         let Some(keyboard)=&mut self.wayland else {return};
-        let (active,events)=keyboard.update(wanted,self.client.escape);
+        let (active,events)=keyboard.update(wanted,self.client.escape,ctx);
         if active!=self.wayland_hooked {
             #[cfg(feature="ui-review")]
             if std::env::var_os("SECPAR_REVIEW_KEYS").is_some() {eprintln!("review_shortcuts active={active}");}
@@ -1224,7 +1235,6 @@ impl App {
                 wayland_keys::Output::Escape(action)=>self.escape(ctx,action),
             }
         }
-        if wanted {ctx.request_repaint_after(Duration::from_millis(8));}
     }
     /// The macOS event tap: system shortcuts go to the host while the stream has the keyboard.
     #[cfg(target_os="macos")]
@@ -1331,6 +1341,7 @@ impl App {
                 };
                 messages.push(event);
             }
+            if messages.len() == 8 { present::draw_once(ctx); }
         }
         for event in messages {
             match event {
@@ -1534,7 +1545,7 @@ impl App {
                 self.send(Command::Stop);
             }
             if output.request_key { self.send(Command::Keyframe); }
-            if let Some(wait) = output.again { ctx.request_repaint_after(wait); }
+            if let Some(wait) = output.again { present::draw_in(ctx, wait); }
             // Decoded against drawn: frames lost between them were decoded but never reached the window.
             let (start, decoded_at, drawn, _, _) = self.frame_rates;
             if output.image.is_some() { self.frame_rates.2 = drawn + 1; self.video_log.2 += 1; present::picture_drawn(); }
@@ -1571,7 +1582,6 @@ impl App {
                 } else {
                     self.texture = Some(ctx.load_texture("Remote desktop", image, TextureOptions::LINEAR));
                 }
-                ctx.request_repaint();
             }
         }
         if self.auto_capture_pending && self.focused && self.texture.is_some() {
@@ -1922,7 +1932,12 @@ impl App {
             self.files.account_gone();
         }
         let streaming = if self.command.is_some() { self.owned_connecting.as_ref().map(|(_, id)| id.clone()).or_else(|| self.computer.as_ref().map(|c| c.id.clone())) } else { None };
-        self.account.sync_previews(ctx, streaming.as_deref());
+        #[cfg(windows)]
+        let away = self.native.is_some_and(|window| window.away());
+        #[cfg(not(windows))]
+        let away = false;
+        let seen = !away && self.command.is_none() && self.page == Page::Computers && !ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.account.sync_previews(ctx, streaming.as_deref(), seen);
         // Remember the computer being streamed: Computers opens on it next time.
         if let Some(id) = streaming.as_ref().filter(|id| **id != self.client.last_computer) {
             self.client.last_computer = id.clone();
@@ -2393,7 +2408,7 @@ impl App {
             self.stream_menu(ctx);
             self.nearby_asks_overlay(ctx);
             self.files_panel(ctx);
-            ctx.request_repaint_after(Duration::from_millis(8));
+            present::draw_in(ctx, present::STREAM_BEAT);
         }
         // Drives the real window through the fullscreen rules and prints what the OS reports.
         #[cfg(feature = "ui-review")]
