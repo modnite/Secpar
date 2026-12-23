@@ -32,7 +32,7 @@ fn packet_schedule_finishes_systematic_data_at_the_same_offset_for_every_size() 
             let mut completed=None;
             for (batch,chunk) in packets.chunks(width).enumerate() {
                 for (h,payload) in chunk {shards[h.frag as usize]=Some(payload.clone());}
-                if let Some(frame)=assemble(packets[0].0.k as usize,fec,shards.clone()) {
+                if let Some(frame)=assemble(packets[0].0.k as usize,packets[0].0.flags as usize,shards.clone()) {
                     completed=Some((offset+batch as u64,frame));break;
                 }
             }
