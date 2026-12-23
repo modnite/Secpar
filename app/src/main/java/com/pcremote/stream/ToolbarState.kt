@@ -52,6 +52,10 @@ class ToolbarState {
     var filesOffered by mutableStateOf(false)
     /** The Files sheet is open over the stream (owner, 2026-12-15). */
     var filesOpen by mutableStateOf(false)
+    /** Your other computers that are online, under the displays. */
+    var computers by mutableStateOf<List<OtherComputer>>(emptyList())
+    /** "Connecting to Office…" while a switch is on its way. */
+    var switching by mutableStateOf<String?>(null)
     /** How this device decodes the stream, as the Quality chip shows it. */
     var decoder by mutableStateOf("auto")
     /** The running stream's frame rate and bitrate setting (Mb/s, 0 = Automatic), as the Quality menu shows them. */
@@ -73,7 +77,11 @@ class ToolbarState {
     var barTick by mutableIntStateOf(0)
 }
 
+/** A computer the Display menu can move the stream to, with its last round trip in ms. */
+data class OtherComputer(val id: String, val name: String, val ping: Int?)
+
 interface ToolbarActions {
+    fun switchComputer(id: String) {}
     fun shortcut(s: Shortcut)
     fun keyboard()
     fun setTrackpad(on: Boolean)

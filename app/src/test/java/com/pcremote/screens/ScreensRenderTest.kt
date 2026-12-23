@@ -66,6 +66,8 @@ class ScreensRenderTest {
         canvas.drawRect(40f, 60f, 110f, 180f, p); canvas.drawRect(130f, 110f, 170f, 180f, p); canvas.drawRect(220f, 20f, 300f, 180f, p)
         return bmp.asImageBitmap()
     }
+    private val OTHERS = listOf(com.pcremote.stream.OtherComputer("o1", "Living room PC", 9), com.pcremote.stream.OtherComputer("o2", "Travel laptop with a very long name", 15),
+        com.pcremote.stream.OtherComputer("o3", "Office", null))
     private val user = AccountUser(owner, "player")
     private val signedIn = AccountUi(ready = true, user = user, computers = listOf(
         OwnedComputer(id(1), "Studio computer", "windows", "b".repeat(64), true, true),
@@ -140,7 +142,8 @@ class ScreensRenderTest {
         Box(Modifier.fillMaxSize().background(com.pcremote.ui.theme.LocalMidnight.current.bg).padding(20.dp)) { NearbyList(rows, waiting, error, {}) { _, _ -> } }
     }
 
-    private fun overlay(menu: Boolean, perf: Boolean, open: com.pcremote.stream.MenuPage? = null, x: Int = 0, colour: String? = null): @Composable () -> Unit = {
+    private fun overlay(menu: Boolean, perf: Boolean, open: com.pcremote.stream.MenuPage? = null, x: Int = 0, colour: String? = null,
+                        screens: Int = 0, others: List<com.pcremote.stream.OtherComputer> = emptyList(), switching: String? = null, note: String? = null): @Composable () -> Unit = {
         val state = ToolbarState().apply {
             connected = true; pcName = "Studio computer"; showPerf = perf
             perfText = "6 ms · 1280 × 720 · 60 fps · 18.4 Mb/s"
@@ -148,6 +151,8 @@ class ScreensRenderTest {
             rttHistory = listOf(6, 7, 6, 5, 9, 6, 6, 8, 6, 6, 7, 6)
             micOffered = true; camOffered = true; filesOffered = true; canPip = true
             colourNotice = colour
+            displays = (1..screens).map { com.pcremote.agent.DisplayInfo("$it", "Display $it") }; display = "1"
+            computers = others; this.switching = switching; notice = note
         }
         val acts = object : ToolbarActions {
             override fun shortcut(s: com.pcremote.stream.Shortcut) {}
@@ -163,7 +168,8 @@ class ScreensRenderTest {
             // As StreamScreen: the bar is dark in every theme, with the chosen accent.
             MidnightTheme(dark = true, accent = com.pcremote.ui.theme.LocalMidnight.current.accentChoice,
                 customAccent = com.pcremote.ui.theme.LocalMidnight.current.customAccent) {
-                StreamOverlay(state, acts, initialPage = open, initialX = androidx.compose.ui.unit.Dp(x.toFloat())) }
+                androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalInspectionMode provides (switching != null)) {
+                    StreamOverlay(state, acts, initialPage = open, initialX = androidx.compose.ui.unit.Dp(x.toFloat())) } }
         }
     }
 
@@ -251,6 +257,15 @@ class ScreensRenderTest {
         "stream-colour-off" to overlay(menu = false, perf = false, colour = "Full colour off · bitrate too low"),
         "stream-colour-off-bar" to overlay(menu = false, perf = true, colour = "Full colour off · host encoder too slow"),
         "stream-colour-on" to overlay(menu = false, perf = false, colour = "Full colour on"),
+        // The Display menu with your other computers under the displays, and a switch on its way or failed.
+        "stream-computers" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.DISPLAYS, x = 150, screens = 2, others = OTHERS),
+        "stream-computers-one-display" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.DISPLAYS, x = 150, screens = 1, others = OTHERS.take(1)),
+        "stream-computers-many" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.DISPLAYS, x = 150, screens = 4,
+            others = OTHERS + (1..5).map { com.pcremote.stream.OtherComputer("x$it", "Rack $it", null) }),
+        "stream-computers-none" to overlay(menu = false, perf = true, screens = 1),
+        "stream-switching" to overlay(menu = false, perf = true, screens = 1, others = OTHERS, switching = "Connecting to Living room PC…"),
+        "stream-switching-closed" to overlay(menu = false, perf = false, screens = 1, others = OTHERS, switching = "Connecting to Living room PC…"),
+        "stream-switch-failed" to overlay(menu = false, perf = true, screens = 1, others = OTHERS, note = "Could not connect to Living room PC"),
         "stream-quality" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.RESOLUTION, x = 90),
         "stream-more" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.MORE, x = 400),
         "stream-stats" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.STATS, x = 400),

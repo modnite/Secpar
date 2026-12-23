@@ -1,0 +1,385 @@
+//! Switching to another of your computers from the stream bar. The stream on screen keeps running
+//! while the next one connects unseen and unheard; it is replaced once the next one has a picture.
+//! If the next one fails, nothing on screen changed.
+use super::*;
+
+/// How long the account and the computer get to hand over a credential.
+const CREDENTIAL_WAIT: Duration = Duration::from_secs(30);
+/// How long the next stream gets to show a picture.
+const PICTURE_WAIT: Duration = Duration::from_secs(20);
+/// How long the line about a failed switch stays, fading.
+pub(crate) const NOTE_SHOW: Duration = Duration::from_secs(3);
+
+/// Where a session starts from.
+pub(super) enum Start {
+    Guest(account::Grant),
+    Pair { pairing: Pairing, lan_first: bool },
+    Saved(Computer),
+    Nothing,
+}
+/// A switch on its way.
+pub(super) struct Switching {
+    /// The account's id for the computer.
+    pub id: String,
+    pub name: String,
+    since: Instant,
+    standby: Option<Standby>,
+}
+/// The next stream, running behind the one on screen.
+struct Standby {
+    owner: String,
+    /// Paired just now: the credential is kept once the computer answers.
+    pairing: bool,
+    computer: Option<Computer>,
+    command: mpsc::Sender<Command>,
+    events: mpsc::Receiver<Event>,
+    /// What the host said so far, for the window to catch up on at the switch.
+    held: Vec<Event>,
+    decoder: video::Worker,
+    video_route: video::Route,
+    audio_route: audio_worker::Route,
+    fps: u32,
+}
+/// A computer the stream bar offers: the account's id, its name and its latest round trip.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Choice { pub id: String, pub name: String, pub ping: Option<u16> }
+
+pub(crate) fn failed_text(name: &str) -> String {
+    if name.is_empty() { "Could not connect".into() } else { format!("Could not connect to {name}") }
+}
+
+/// Keeps what the window needs at the switch. The host repeats some of it many times while the
+/// next stream waits, so only the newest of those stays.
+fn hold(held: &mut Vec<Event>, event: Event) {
+    match &event {
+        // Old sound and old numbers mean nothing by then.
+        Event::Audio { .. } | Event::Stats { .. } | Event::Rumble(_) | Event::Video(_) => return,
+        Event::Cursor { .. } | Event::CursorShape { .. } | Event::StreamInfo { .. } | Event::Displays(_)
+        | Event::Status(_) | Event::FullColour(_) | Event::Clipboard(_) | Event::Caps(_) | Event::PadSupport(_)
+        | Event::Managed(_) => {
+            let kind = std::mem::discriminant(&event);
+            held.retain(|e| std::mem::discriminant(e) != kind);
+        }
+        _ => {}
+    }
+    held.push(event);
+}
+
+/// Asks a session to stop and reads what it still says, so it can say goodbye to its host.
+fn retire(command: Option<mpsc::Sender<Command>>, events: Option<mpsc::Receiver<Event>>) {
+    std::thread::spawn(move || {
+        if let Some(command) = command { let _ = command.blocking_send(Command::Stop); }
+        if let Some(mut events) = events { while events.blocking_recv().is_some() {} }
+    });
+}
+
+/// Runs a session on its own thread. Every message from it wakes the window.
+pub(super) fn open_session(ctx: &egui::Context, options: Options, start: Start) -> (mpsc::Sender<Command>, mpsc::Receiver<Event>) {
+    let ctx = ctx.clone();
+    let (tx, mut rx) = mpsc::channel(256);
+    let (ui_tx, ev_rx) = mpsc::channel(8);
+    std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = ui_tx.blocking_send(Event::Ended(
+                    "Could not start the connection worker".into(),
+                ));
+                ctx.request_repaint();
+                return;
+            }
+        };
+        runtime.block_on(async move {
+            // The session's messages, passed on with a wake-up for the window.
+            let (ev_tx, mut from_session) = mpsc::channel(8);
+            let wake = ctx.clone();
+            let passing = tokio::spawn(async move {
+                while let Some(event) = from_session.recv().await {
+                    if ui_tx.send(event).await.is_err() { break; }
+                    present::draw_once(&wake);
+                }
+            });
+            let connection = match start {
+                Start::Guest(g) => {
+                    // Which friend computer this was, by its id, so the log shows where a stream went.
+                    let started = std::time::Instant::now();
+                    let joined = Connected::guest(&g.relay, &g.pc, &g.grant, &g.name, &crate::device_name()).await;
+                    secpar_client::connlog::note(&secpar_client::connlog::short_label(&g.pc), "guest",
+                        if joined.is_ok() { "joined" } else { "refused" }, started.elapsed().as_millis() as u64);
+                    joined
+                }
+                Start::Pair { pairing, lan_first: true } => Connected::pair_lan_first(pairing, &device_name()).await,
+                Start::Pair { pairing, lan_first: false } => Connected::pair(pairing, &device_name()).await,
+                Start::Saved(c) => {
+                    let connected = Connected::reconnect(c, &device_name()).await;
+                    if let Ok(c) = &connected { account::save_learned(c); }
+                    connected
+                }
+                Start::Nothing => Err("Computer unavailable".into()),
+            };
+            let result = match connection {
+                Ok(c) => stay_connected(c, options, &mut rx, ev_tx.clone()).await,
+                Err(e) => Err(e),
+            };
+            let _ = ev_tx
+                .send(Event::Ended(result.err().unwrap_or("Disconnected".into())))
+                .await;
+            drop(ev_tx);
+            let _ = passing.await;
+            ctx.request_repaint();
+        });
+    });
+    (tx, ev_rx)
+}
+
+/// The account's other computers that can be opened now, without the one on screen.
+fn choices(computers: &[account::OwnedComputer], local: Option<&str>, streaming: Option<&str>, streamed: Option<&[u8; 32]>,
+    ping: impl Fn(&str) -> Option<u16>) -> Vec<Choice> {
+    account::remote_computers(computers, local).into_iter()
+        .filter(|c| c.online == 1 && c.linked == 1 && Some(c.id.as_str()) != streaming)
+        .filter(|c| match (streamed, account::fingerprint_of(c)) { (Some(on_screen), Some(this)) => *on_screen != this, _ => true })
+        .map(|c| Choice { id: c.id.clone(), name: c.name.clone(), ping: ping(&c.id) })
+        .collect()
+}
+
+impl App {
+    /// The computers the Display menu lists under the displays. A friend's are never among them.
+    pub(super) fn other_computers(&self) -> Vec<Choice> {
+        if self.account.user.is_none() { return vec![]; }
+        let streamed = self.computer.as_ref().filter(|_| !self.guest_session).map(|c| &c.fingerprint);
+        choices(&self.account.computers, self.account.local_id(), self.streamed_id.as_deref(), streamed,
+            |id| self.account.ping(id))
+    }
+    /// Opens another computer behind the stream on screen.
+    pub(super) fn switch_computer(&mut self, #[allow(unused_variables)] ctx: &egui::Context, choice: Choice) {
+        if self.switching.as_ref().is_some_and(|s| s.id == choice.id) { return; }
+        self.cancel_switch();
+        secpar_client::connlog::note(&choice.id, "switch", "asked", 0);
+        self.switch_failed = None;
+        self.account.connect_owned(choice.id.clone());
+        self.switching = Some(Switching { id: choice.id, name: choice.name, since: Instant::now(), standby: None });
+        #[cfg(feature = "ui-review")]
+        self.review_standby(ctx);
+    }
+    /// SECPAR_REVIEW_SWITCH: "fail", or a recorded stream (as SECPAR_REVIEW_STREAM) that plays as the
+    /// next computer after two seconds.
+    #[cfg(feature = "ui-review")]
+    fn review_standby(&mut self, ctx: &egui::Context) {
+        let (Ok(path), Some(switching)) = (std::env::var("SECPAR_REVIEW_SWITCH"), &mut self.switching) else { return };
+        let (command, mut commands) = mpsc::channel(256);
+        let (tx, events) = mpsc::channel(8);
+        let (audio_route, video_route) = (audio_worker::Route::default(), video::Route::default());
+        let decoder = video::Worker::with_frame_rate(ctx.clone(), self.client.decoder, 60);
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            std::thread::spawn(move || while let Some(c) = commands.blocking_recv() { if matches!(c, Command::Stop) { eprintln!("review_switch standby stopped"); } });
+            std::thread::sleep(Duration::from_secs(2));
+            let send = |event| { let sent = tx.blocking_send(event).is_ok(); present::draw_once(&wake); sent };
+            if path == "fail" { send(Event::Ended("Computer unreachable".into())); return; }
+            let bytes = std::fs::read(path).unwrap_or_default();
+            send(Event::StreamInfo { width: 800, height: 450, fps: 60 });
+            send(Event::Displays(serde_json::json!({"current": "1", "list": [{"id": "1", "name": "Display 1"}]})));
+            let mut id = 0;
+            while !bytes.is_empty() {
+                let mut at = 0;
+                while at + 5 <= bytes.len() {
+                    let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+                    let Some(data) = bytes.get(at + 5..at + 5 + len) else { break };
+                    let header = secpar_stream::frame::FrameHeader { refresh: false, len: len as u32, capture_us: 0, keyframe: bytes[at + 4] == 1, codec: secpar_stream::frame::Codec::H264 };
+                    if !send(Event::Video(secpar_client::receiver::VideoFrame { id, header, data: data.to_vec(), conceal: false })) { return; }
+                    id += 1; at += 5 + len;
+                    std::thread::sleep(Duration::from_micros(16_600));
+                }
+            }
+        });
+        switching.standby = Some(Standby { owner: "review".into(), pairing: false, computer: None, command, events, held: vec![], decoder, video_route, audio_route, fps: 60 });
+    }
+    /// Gives up on the next stream; the one on screen stays.
+    pub(super) fn cancel_switch(&mut self) {
+        let Some(switching) = self.switching.take() else { return };
+        match switching.standby {
+            Some(standby) => {
+                standby.video_route.output(None);
+                retire(Some(standby.command), Some(standby.events));
+            }
+            // Its credential may still be on the way: it must not open a stream later.
+            None => self.account.drop_owned_connection(),
+        }
+    }
+    fn switch_did_fail(&mut self, why: &str) {
+        let Some(switching) = &self.switching else { return };
+        secpar_client::connlog::note(&switching.id, "switch", &format!("failed: {why}"), switching.since.elapsed().as_millis() as u64);
+        self.switch_failed = Some((failed_text(&switching.name), Instant::now()));
+        self.cancel_switch();
+    }
+    /// The credential for the next computer: its stream starts behind the one on screen, with the
+    /// same quality. Its sound stays off until the switch.
+    pub(super) fn standby_connection(&mut self, ctx: &egui::Context, connection: account::OwnedConnection) {
+        let signed_in = self.account.user.as_ref().map(|user| user.id.clone());
+        let (owner, id, computer, start) = match connection {
+            account::OwnedConnection::Cached { owner, id, computer } => (owner, id, Some(computer.clone()), Start::Saved(computer)),
+            account::OwnedConnection::Pair { owner, id, pairing } => (owner, id, None, Start::Pair { pairing, lan_first: true }),
+        };
+        if signed_in.as_deref() != Some(owner.as_str()) { return; }
+        if !self.switching.as_ref().is_some_and(|s| s.id == id && s.standby.is_none()) { return; }
+        let (audio_route, video_route) = (audio_worker::Route::default(), video::Route::default());
+        let options = Options {
+            audio: self.client.audio,
+            chroma444: self.client.full_colour,
+            turn: None,
+            audio_sink: Some(audio_route.sink()),
+            video_sink: Some(video_route.sink()),
+            clipboard: self.client.clipboard,
+            ..self.options.clone()
+        };
+        let fps = options.fps;
+        let decoder = video::Worker::with_frame_rate(ctx.clone(), self.client.decoder, fps);
+        video_route.output(Some(&decoder));
+        let (command, events) = open_session(ctx, options, start);
+        if let Some(switching) = &mut self.switching {
+            switching.since = Instant::now();
+            switching.standby = Some(Standby { owner, pairing: computer.is_none(), computer, command, events, held: vec![], decoder, video_route, audio_route, fps });
+        }
+    }
+    /// Follows the next stream: takes over once it has a picture, gives up when it ends or stalls.
+    pub(super) fn follow_switch(&mut self, ctx: &egui::Context) {
+        let Some(switching) = &mut self.switching else { return };
+        let waited = switching.since.elapsed();
+        let Some(standby) = &mut switching.standby else {
+            if waited > CREDENTIAL_WAIT { self.switch_did_fail("no credential"); }
+            return;
+        };
+        let mut paired = None;
+        let mut ended = None;
+        while let Ok(event) = standby.events.try_recv() {
+            match event {
+                Event::Paired(c) => {
+                    if std::mem::take(&mut standby.pairing) { paired = Some((standby.owner.clone(), switching.id.clone(), c.clone())); }
+                    standby.computer = Some(c);
+                }
+                Event::Ended(why) => { ended = Some(why); break; }
+                Event::Video(frame) => standby.decoder.submit(frame),
+                event => {
+                    if let Event::StreamInfo { fps, .. } = &event { standby.fps = *fps; standby.decoder.set_frame_rate(*fps); }
+                    hold(&mut standby.held, event);
+                }
+            }
+        }
+        let progress = standby.decoder.progress();
+        if progress.request_key { let _ = standby.command.try_send(Command::Keyframe); }
+        if let Some((owner, id, computer)) = paired { self.account.remember_owned(owner, id, computer); }
+        if let Some(why) = ended.or(progress.error) { self.switch_did_fail(&why); }
+        else if progress.decoded > 0 { self.finish_switch(ctx); }
+        else if waited > PICTURE_WAIT { self.switch_did_fail("no picture"); }
+    }
+    /// Closes the stream on screen and puts the next one in its place. The window keeps its size
+    /// and stays full screen, and the last picture stays up until the new one is drawn.
+    pub(super) fn finish_switch(&mut self, ctx: &egui::Context) {
+        let Some(Switching { id, since, standby, .. }) = self.switching.take() else { return };
+        let Some(next) = standby else { return };
+        secpar_client::connlog::note(&id, "switch", "done", since.elapsed().as_millis() as u64);
+        if self.command.is_some() {
+            self.capture(ctx, false);
+            secpar_client::connlog::note("stream", "ended", "switched to another computer", 0);
+            logs::after_session("This computer's stream from a host ended: switched to another computer".into());
+        }
+        self.video_route.output(None);
+        self.audio_route.output(None);
+        retire(self.command.take(), self.events.take());
+        self.reset_stream();
+        self.computer_account = Some(next.owner.clone());
+        self.session_account = Some(next.owner.clone());
+        self.owned_connecting = next.pairing.then(|| (next.owner.clone(), id.clone()));
+        self.streamed_id = Some(id);
+        self.guest_session = false;
+        self.guest_name = None;
+        self.guest_error = false;
+        self.nearby_session = None;
+        self.session_keyboard = true;
+        self.remote_keyboard = true;
+        self.auto_capture_pending = true;
+        self.connection_error = None;
+        self.kick_note = None;
+        self.status = "Connecting".into();
+        self.pads.reset_session(next.command.clone());
+        self.command = Some(next.command);
+        self.events = Some(next.events);
+        self.stream_fps = next.fps;
+        self.decoder = Some(next.decoder);
+        self.video_route = next.video_route;
+        self.audio_route = next.audio_route;
+        if self.audio.is_some() { self.audio_route.output(self.audio.as_ref()); } else { self.open_audio(); }
+        if self.client.clipboard { if self.clipboard.is_none() { self.clipboard = Some(secpar_clipboard::Bridge::start()); } } else { self.clipboard = None; }
+        self.held_events = next.held;
+        if let Some(computer) = next.computer {
+            self.computer = Some(computer.clone());
+            self.held_events.insert(0, Event::Paired(computer));
+        }
+        ctx.request_repaint();
+    }
+    /// What belongs to one stream and not to the next: its displays, pointer, numbers and devices.
+    pub(super) fn reset_stream(&mut self) {
+        self.nearby_asks.clear();
+        self.mic = None; self.mic_asked = false; self.cam = None; self.cam_asked = false; self.host_caps.clear();
+        self.managed_stream = false;
+        self.files.end_background();
+        self.files_panel_open = false;
+        self.stream_menu_open = false;
+        self.pads.set_stream(false, false, || {});
+        self.notice = None; self.pad_unsupported = false; self.colour_note = None; self.resize_wait = None;
+        self.stream_stats = None; self.stream_loss = None; self.rtt_history.clear();
+        self.frame_rates = (Instant::now(), 0, 0, 0., 0.);
+        self.video_log = (Instant::now(), 0, 0);
+        self.client.active_decoder = None;
+        self.full_colour = false;
+        self.displays.clear();
+        self.display.clear();
+        self.cursor = (0, 0, false);
+        self.cursor_shape = None;
+        (self.cursor_known, self.cursor_ever_shown, self.cursor_hidden_since) = (false, false, None);
+        self.host_released = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn pc(id: &str, name: &str, online: u8, linked: u8, fp: u8) -> account::OwnedComputer {
+        account::OwnedComputer { id: id.into(), name: name.into(), platform: "windows".into(),
+            certificate_fp: Some(hex(fp)), linked, online, viewers: vec![] }
+    }
+    fn hex(byte: u8) -> String { format!("{byte:02x}").repeat(32) }
+    fn ids(list: Vec<Choice>) -> Vec<String> { list.into_iter().map(|c| c.id).collect() }
+    #[test]
+    fn lists_only_other_computers_that_can_open() {
+        let all = [pc("a", "Desk", 1, 1, 1), pc("b", "Den", 1, 1, 2), pc("c", "Off", 0, 1, 3), pc("d", "Unlinked", 1, 0, 4), pc("e", "Here", 1, 1, 5)];
+        let ping = |id: &str| (id == "b").then_some(9);
+        assert_eq!(choices(&all, Some("e"), Some("a"), None, ping), vec![Choice { id: "b".into(), name: "Den".into(), ping: Some(9) }]);
+        // Known only by its certificate: a stream opened from the local network.
+        assert_eq!(ids(choices(&all, Some("e"), None, Some(&[1; 32]), ping)), ["b"]);
+        // A friend's stream leaves every one of your own.
+        assert_eq!(ids(choices(&all, Some("e"), None, None, ping)), ["a", "b"]);
+        assert!(choices(&[], None, None, None, ping).is_empty());
+    }
+    #[test]
+    fn holds_only_what_the_window_needs() {
+        let mut held = vec![];
+        for x in 0..500 { hold(&mut held, Event::Cursor { x, y: 1, visible: true }); }
+        hold(&mut held, Event::StreamInfo { width: 1920, height: 1080, fps: 60 });
+        hold(&mut held, Event::StreamInfo { width: 1280, height: 720, fps: 60 });
+        hold(&mut held, Event::Stats { rtt_ms: Some(5), mbps: 1., received_fps: 60., down_loss: 0, up_loss: None });
+        hold(&mut held, Event::NearbyAsk("1".into(), "Phone".into()));
+        hold(&mut held, Event::NearbyAsk("2".into(), "Tablet".into()));
+        assert_eq!(held.len(), 4);
+        assert!(matches!(held[0], Event::Cursor { x: 499, .. }));
+        assert!(matches!(held[1], Event::StreamInfo { width: 1280, .. }));
+    }
+    #[test]
+    fn a_failed_switch_names_the_computer() {
+        assert_eq!(failed_text("Den"), "Could not connect to Den");
+        assert_eq!(failed_text(""), "Could not connect");
+    }
+}

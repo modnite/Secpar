@@ -28,6 +28,7 @@ class VideoDecoder(
     private val onNeedKeyframe: () -> Unit,
     private val appVsyncOffsetNs: Long = 0,
     private val images: ((android.media.Image) -> Unit)? = null,
+    private val context: android.content.Context? = null,
 ) {
     private val thread = HandlerThread("pcr-video", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
@@ -61,6 +62,15 @@ class VideoDecoder(
     /** Pictures the system says reached the screen (normal colour; full colour counts its own). */
     val rendered get() = renderedTotal.get()
 
+    /** A picture has been handed to the screen. */
+    @Volatile var drew = false; private set
+    // The app's own time per frame: from its arrival to the decoder's input, and drawing it. The
+    // video chip's time and the wait for the refresh are in decodeMs.
+    @Volatile private var hints: FrameHints? = null
+    private var hintsAsked = false
+    private val workTimes = FrameTimes()
+    @Volatile private var drawNs = 0L
+
     /** The MediaCodec component in use, empty until the first keyframe configures it. */
     @Volatile var name = ""; private set
 
@@ -72,6 +82,11 @@ class VideoDecoder(
 
     fun submit(f: Frame) {
         if (dead) return
+        if (!hintsAsked) {
+            hintsAsked = true
+            // Frames come in on the network thread, so all three threads of the stream are known here.
+            hints = FrameHints.open(context, intArrayOf(android.os.Process.myTid(), thread.threadId, displayThread.threadId), fps)
+        }
         synchronized(lock) {
             arrived.incrementAndGet()
             val admission = frames.offer(f, System.nanoTime() / 1000)
@@ -95,6 +110,7 @@ class VideoDecoder(
             handler.post {
                 synchronized(lock) { frames.clear(); inputs.clear() }
                 runCatching { mc?.stop() }; runCatching { mc?.release() }; mc = null
+                hints?.close(); hints = null
                 thread.quitSafely()
             }
             displayThread.quitSafely()
@@ -173,6 +189,8 @@ class VideoDecoder(
                 buf.put(f.data)
                 if (f.conceal) synchronized(hidden) { hidden.addLast(f.receivedUs); while (hidden.size > 64) hidden.removeFirst() }
                 c.queueInputBuffer(idx, 0, f.data.size, f.receivedUs, if (f.header.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                val work = System.nanoTime() - f.receivedUs * 1000 + drawNs
+                if (work in 1 until FrameHints.NOT_A_FRAME_NS) { hints?.report(work); synchronized(workTimes) { workTimes.add(work) } }
             } catch (e: IllegalStateException) { return fail("decoder input: ${e.message}") }
         }
     }
@@ -212,10 +230,13 @@ class VideoDecoder(
             val presentTimeNs = frameTimeNanos - appVsyncOffsetNs
             pictures.poll(presentTimeNs)?.let { picture ->
                 try {
+                    val began = System.nanoTime()
                     val sink = images
                     if (sink != null) {
                         mc?.let { c -> c.getOutputImage(picture.index)?.let(sink); c.releaseOutputBuffer(picture.index, false) }
                     } else mc?.releaseOutputBuffer(picture.index, presentTimeNs)
+                    drawNs = System.nanoTime() - began
+                    drew = true
                     presented++
                     if (picture.receivedUs > 0) {
                         val took = (System.nanoTime() / 1000 - picture.receivedUs).coerceIn(0, 1_000_000)
@@ -227,7 +248,7 @@ class VideoDecoder(
                     if (now - statsAtNs >= 5_000_000_000L) {
                         val shownFps = presented * 1_000_000_000.0 / (now - statsAtNs)
                         val resyncs = synchronized(lock) { frames.resyncs }
-                        Log.i(TAG, "pacing shownFps=${shownFps.toInt()} queueDrops=${outputDrops.getAndSet(0)} inputResyncs=$resyncs decodeMs=$decodeMs")
+                        Log.i(TAG, "pacing shownFps=${shownFps.toInt()} queueDrops=${outputDrops.getAndSet(0)} inputResyncs=$resyncs decodeMs=$decodeMs frameWork ${synchronized(workTimes) { workTimes.take() } ?: "none"} hints=${if (hints != null) "on" else "off"}")
                         val arrivedFps = arrived.getAndSet(0) * 1_000_000_000.0 / (now - statsAtNs)
                         onPace?.invoke(shownFps.toInt(), arrivedFps.toInt())
                         statsAtNs = now

@@ -42,6 +42,8 @@ class PrsPipeline(
     guestTurn: com.pcremote.remote.TurnServer? = null,
     /** The host answers path-test probes: a direct stream also opens the relay, unannounced, to time it. */
     pathProbe: Boolean = false,
+    /** For performance hints; without it the stream runs without them. */
+    private val context: android.content.Context? = null,
 ) : Pipeline {
     private val audio: AudioPlayer
     @Volatile private lateinit var decoder: VideoDecoder
@@ -119,7 +121,7 @@ class PrsPipeline(
         // A renderer with its own input takes the decoder's output directly; otherwise frame by frame.
         val direct = renderer?.input
         return VideoDecoder(direct ?: surface, r.codec, r.w, if (renderer != null) r.h * 2 else r.h, r.fps, { onDecoderFailed() }, receiver::requestIdr, appVsyncOffsetNs,
-            if (renderer != null && direct == null) renderer::frame else null)
+            if (renderer != null && direct == null) renderer::frame else null, context)
             .also { d ->
                 d.onRendered = { receiver.decodeMs = d.decodeMs }
                 if (renderer != null) {
@@ -156,6 +158,9 @@ class PrsPipeline(
     private var decodedAt = 0
     private var drawnAt = 0
     private var rates = -1f to -1f
+
+    /** A picture has reached the surface. */
+    val hasPicture get() = packed?.let { it.drawn > 0 } ?: decoder.drew
 
     /** Decoded and drawn frames per second over the last half second or more, as the desktop strip shows. */
     fun frameRates(): Pair<Float, Float> {

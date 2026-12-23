@@ -441,6 +441,7 @@ pub struct Panel {
     pub user: Option<User>,
     pub computers: Vec<OwnedComputer>,
     pub owned_connection: Option<OwnedConnection>,
+    owned_unwanted: bool,
     /// The next owned connection is for the Files page, not for a stream.
     files_wanted: bool,
     pub files_connection: Option<OwnedConnection>,
@@ -502,7 +503,7 @@ impl Panel {
         let preview_ctx = ctx.clone();
         let (tx, events) = {
             #[cfg(feature = "ui-review")]
-            if std::env::var_os("SECPAR_REVIEW_SCREENSHOT_TO").is_some() {
+            if std::env::var_os("SECPAR_REVIEW_SCREENSHOT_TO").is_some() || std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.starts_with("stream") && p.contains("owned")) {
                 let (tx, _rx) = mpsc::channel(1);
                 let (_events, rx) = mpsc::channel(1);
                 let sample =
@@ -532,6 +533,7 @@ impl Panel {
                         list.into_iter().map(|(id,name,platform,online)|OwnedComputer{id:id.into(),name:name.into(),platform:platform.into(),certificate_fp:Some("ab".repeat(32)),linked:1,online,viewers:vec![]}).collect()
                     }else{vec![]},
                     owned_connection: None,
+                    owned_unwanted: false,
                     files_wanted: false,
                     power_wanted: None,
                     // owned-remove-sample: Remove on the offline computer, asking first.
@@ -639,6 +641,7 @@ impl Panel {
             local_computer: None,
             computers: vec![],
             owned_connection: None,
+            owned_unwanted: false,
             files_wanted: false,
             power_wanted: None,
             power_pick: None,
@@ -761,7 +764,9 @@ impl Panel {
         self.power_wanted = Some((action, name, ctx.clone()));
         self.send(Command::ConnectOwned(id));
     }
-    pub fn connect_owned(&mut self, id: String) { self.files_wanted = false; self.power_wanted = None; self.send(Command::ConnectOwned(id)); }
+    pub fn connect_owned(&mut self, id: String) { self.owned_unwanted = false; self.files_wanted = false; self.power_wanted = None; self.send(Command::ConnectOwned(id)); }
+    /// The connection asked for is not wanted any more: its credential is dropped when it comes.
+    pub fn drop_owned_connection(&mut self) { self.owned_unwanted = true; self.owned_connection = None; }
     /// Same as `connect_owned`, but the credential goes to the Files page instead of a stream.
     pub fn connect_owned_for_files(&mut self, id: String) {
         self.note.clear();
@@ -813,6 +818,8 @@ impl Panel {
     pub fn preview(&self, id: &str) -> Option<&previews::Pic> {
         self.textures.get(id)
     }
+    /// The latest round trip to a computer that is being watched.
+    pub fn ping(&self, id: &str) -> Option<u16> { self.previews.pings(id).into_iter().rev().flatten().next() }
     /// The computer this app hosts from, when the local host is linked to the account.
     pub fn local_id(&self) -> Option<&str> {
         match &self.host { Some(Ok(state)) => state.computer.as_deref(), _ => self.local_computer.as_deref() }
@@ -1129,7 +1136,7 @@ impl Panel {
                 Event::OwnedConnection(connection) => {
                     if let Some((action, name, ctx)) = self.power_wanted.take() { self.power_done = Some(run_power(connection, action, name, ctx)); }
                     else if std::mem::take(&mut self.files_wanted) { self.files_connection = Some(connection); }
-                    else { self.owned_connection = Some(connection); }
+                    else if !std::mem::take(&mut self.owned_unwanted) { self.owned_connection = Some(connection); }
                 }
             }
         }
@@ -1979,7 +1986,7 @@ fn read_owned(owner: &str, id: &str) -> Result<Option<Computer>, ()> {
         Err(_) => Err(()),
     }
 }
-fn fingerprint_of(c: &OwnedComputer) -> Option<[u8; 32]> {
+pub(crate) fn fingerprint_of(c: &OwnedComputer) -> Option<[u8; 32]> {
     c.certificate_fp.as_deref().and_then(|fp| secpar_client::pairing::fingerprint(fp).ok())
 }
 /// How an account computer is opened.
