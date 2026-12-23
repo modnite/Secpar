@@ -39,6 +39,7 @@ class ProtocolTest {
     }
 
     @Test fun `previews ask for the sharp picture`() {
+        assertEquals("""{"t":"stream.rate","fps":30,"maxKbps":8000,"chroma":"444"}""", Wire.encode(Msg.StreamRate(30, 8_000, "444")))
         assertEquals("""{"t":"thumb.sub","on":true,"hd":true}""", Wire.encode(Msg.ThumbSub(true)))
     }
 

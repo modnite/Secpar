@@ -82,8 +82,8 @@ struct Encoder {
         status = api.nvEncGetEncodePresetConfigEx(session, guid, preset_guid, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset);
         if (status != NV_ENC_SUCCESS) return status;
         config = preset.presetCfg;
-        // On request needs forceIntraRefreshWithFrameCnt, which this SDK has for H.264 only.
-        if (want_refresh && codec == 1) {
+        // On request through forceIntraRefreshWithFrameCnt, which H.264 and HEVC both have.
+        if (want_refresh) {
             NV_ENC_CAPS_PARAM caps{}; caps.version = NV_ENC_CAPS_PARAM_VER; caps.capsToQuery = NV_ENC_CAPS_SUPPORT_INTRA_REFRESH;
             int supported_refresh = 0;
             refresh = api.nvEncGetEncodeCaps(session, guid, &caps, &supported_refresh) == NV_ENC_SUCCESS && supported_refresh;
@@ -108,6 +108,9 @@ struct Encoder {
             config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
             auto& c = config.encodeCodecConfig.h264Config;
             c.idrPeriod = NVENC_INFINITE_GOPLENGTH; c.repeatSPSPPS = 1;
+            // One reference: with more, a frame after a refresh sweep copied from one that was only
+            // partly healed, and the damage came back for good (seen on an RTX 2060).
+            if (refresh) c.maxNumRefFrames = 1;
             if (refresh) { c.enableIntraRefresh = 1; c.intraRefreshPeriod = 1u << 30; c.intraRefreshCnt = cycle; c.outputRecoveryPointSEI = 1; }
             auto& v = c.h264VUIParameters;
             v.videoSignalTypePresentFlag = 1; v.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED; v.videoFullRangeFlag = 0;
@@ -116,6 +119,7 @@ struct Encoder {
             config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
             auto& c = config.encodeCodecConfig.hevcConfig;
             c.idrPeriod = NVENC_INFINITE_GOPLENGTH; c.repeatSPSPPS = 1;
+            if (refresh) c.maxNumRefFramesInDPB = 1;
             if (refresh) { c.enableIntraRefresh = 1; c.intraRefreshPeriod = 1u << 30; c.intraRefreshCnt = cycle; c.outputRecoveryPointSEI = 1; }
             auto& v = c.hevcVUIParameters;
             v.videoSignalTypePresentFlag = 1; v.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED; v.videoFullRangeFlag = 0;
@@ -141,16 +145,23 @@ struct Encoder {
         return status;
     }
 
+    template <typename Call> static NVENCSTATUS timed(uint64_t* timings, unsigned slot, Call call) {
+        if (!timings) return call();
+        const auto before = std::chrono::steady_clock::now();
+        const auto status = call();
+        timings[slot] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
+        return status;
+    }
+    void unmap() { if (mapped) { api.nvEncUnmapInputResource(session, mapped); mapped = nullptr; } }
+
+    /// Hands a frame to the GPU without waiting; `collect` takes its output. One frame at a time.
+    /// How many frames a requested sweep takes: about a tenth of a second.
+    uint32_t sweep_frames() const { return std::max(init.frameRateNum / 10, 4u); }
+
     /// `mode`: 0 a normal frame, 1 a key frame, 2 start a refresh sweep (with refresh on).
-    NVENCSTATUS encode(ID3D11Texture2D* tex, uint64_t timestamp, unsigned mode, uint64_t* timings) {
+    NVENCSTATUS submit(ID3D11Texture2D* tex, uint64_t timestamp, unsigned mode, uint64_t* timings) {
+        if (mapped) return NV_ENC_ERR_INVALID_CALL;
         const bool idr = mode == 1;
-        auto timed = [&](unsigned slot, auto call) -> NVENCSTATUS {
-            if (!timings) return call();
-            const auto before = std::chrono::steady_clock::now();
-            const auto status = call();
-            timings[slot] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
-            return status;
-        };
         auto it = std::find_if(inputs.begin(), inputs.end(), [tex](const Input& input) { return input.texture == tex; });
         NV_ENC_REGISTERED_PTR registered = nullptr;
         if (it != inputs.end()) {
@@ -174,7 +185,7 @@ struct Encoder {
             }
         }
         NV_ENC_MAP_INPUT_RESOURCE mp{}; mp.version = NV_ENC_MAP_INPUT_RESOURCE_VER; mp.registeredResource = registered;
-        auto status = timed(0, [&] { return api.nvEncMapInputResource(session, &mp); }); if (status != NV_ENC_SUCCESS) return status;
+        auto status = timed(timings, 0, [&] { return api.nvEncMapInputResource(session, &mp); }); if (status != NV_ENC_SUCCESS) return status;
         mapped = mp.mappedResource;
         NV_ENC_PIC_PARAMS p{}; p.version = NV_ENC_PIC_PARAMS_VER;
         p.inputWidth = init.encodeWidth; p.inputHeight = init.encodeHeight;
@@ -183,30 +194,39 @@ struct Encoder {
         if (mode == 2 && refresh) {
             // A sweep heals a client's loss, and the client keeps its last good picture up until
             // it is done (the count is in the recovery point mark): about a tenth of a second,
-            // not half a second of broken moving areas. `refresh` is only ever on for H.264.
-            p.codecPicParams.h264PicParams.forceIntraRefreshWithFrameCnt = std::max(init.frameRateNum / 10, 4u);
+            // not half a second of broken moving areas.
+            const uint32_t frames = sweep_frames();
+            if (codec_kind == 1) p.codecPicParams.h264PicParams.forceIntraRefreshWithFrameCnt = frames;
+            else p.codecPicParams.hevcPicParams.forceIntraRefreshWithFrameCnt = frames;
         }
         p.inputTimeStamp = timestamp; p.inputDuration = 1000000 / init.frameRateNum;
         if (idr) p.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         ResetEvent(event);
-        status = timed(1, [&] { return api.nvEncEncodePicture(session, &p); });
-        if (status == NV_ENC_SUCCESS) status = timed(2, [&] { return WaitForSingleObject(event, 1000) == WAIT_OBJECT_0 ? NV_ENC_SUCCESS : NV_ENC_ERR_GENERIC; });
+        status = timed(timings, 1, [&] { return api.nvEncEncodePicture(session, &p); });
+        if (status != NV_ENC_SUCCESS) unmap();
+        return status;
+    }
+
+    /// Waits for the submitted frame and copies its bytes.
+    NVENCSTATUS collect(uint64_t* timings) {
+        if (!mapped) return NV_ENC_ERR_INVALID_CALL;
+        auto status = timed(timings, 2, [&] { return WaitForSingleObject(event, 1000) == WAIT_OBJECT_0 ? NV_ENC_SUCCESS : NV_ENC_ERR_GENERIC; });
         if (status == NV_ENC_SUCCESS) {
             NV_ENC_LOCK_BITSTREAM lock{}; lock.version = NV_ENC_LOCK_BITSTREAM_VER; lock.outputBitstream = output;
-            status = timed(3, [&] { return api.nvEncLockBitstream(session, &lock); });
+            status = timed(timings, 3, [&] { return api.nvEncLockBitstream(session, &lock); });
             if (status == NV_ENC_SUCCESS) {
                 const auto data = static_cast<const unsigned char*>(lock.bitstreamBufferPtr);
-                try { timed(4, [&] { bytes.assign(data, data + lock.bitstreamSizeInBytes); return NV_ENC_SUCCESS; }); }
+                try { timed(timings, 4, [&] { bytes.assign(data, data + lock.bitstreamSizeInBytes); return NV_ENC_SUCCESS; }); }
                 catch (...) {
                     api.nvEncUnlockBitstream(session, output);
-                    api.nvEncUnmapInputResource(session, mapped); mapped = nullptr;
+                    unmap();
                     return NV_ENC_ERR_OUT_OF_MEMORY;
                 }
                 key = lock.pictureType == NV_ENC_PIC_TYPE_IDR || lock.pictureType == NV_ENC_PIC_TYPE_I;
                 api.nvEncUnlockBitstream(session, output);
             }
         }
-        timed(5, [&] { return api.nvEncUnmapInputResource(session, mapped); }); mapped = nullptr;
+        timed(timings, 5, [&] { unmap(); return NV_ENC_SUCCESS; });
         return status;
     }
 
@@ -218,6 +238,16 @@ struct Encoder {
         NV_ENC_RECONFIGURE_PARAMS p{}; p.version = NV_ENC_RECONFIGURE_PARAMS_VER; p.reInitEncodeParams = init;
         auto status = api.nvEncReconfigureEncoder(session, &p);
         if (status != NV_ENC_SUCCESS) config.rcParams = previous;
+        return status;
+    }
+
+    /// A new frame rate for the running encoder: no key frame, and no new decoder setup.
+    NVENCSTATUS frame_rate(unsigned fps) {
+        if (!fps) return NV_ENC_ERR_INVALID_PARAM;
+        const auto previous = init.frameRateNum;
+        init.frameRateNum = fps;
+        const auto status = bitrate(config.rcParams.averageBitRate / 1000);
+        if (status != NV_ENC_SUCCESS) init.frameRateNum = previous;
         return status;
     }
 };
@@ -236,15 +266,20 @@ void* secpar_nvenc_open(ID3D11Device* dev, unsigned codec, unsigned w, unsigned 
         return nullptr;
     } catch (...) { *error = NV_ENC_ERR_OUT_OF_MEMORY; return nullptr; }
 }
-int secpar_nvenc_encode(void* ptr, ID3D11Texture2D* tex, uint64_t time, unsigned mode, const unsigned char** data, unsigned* size, bool* key, uint64_t* timings) noexcept {
+int secpar_nvenc_submit(void* ptr, ID3D11Texture2D* tex, uint64_t time, unsigned mode, uint64_t* timings) noexcept {
+    try { return static_cast<Encoder*>(ptr)->submit(tex, time, mode, timings); } catch (...) { return NV_ENC_ERR_OUT_OF_MEMORY; }
+}
+int secpar_nvenc_collect(void* ptr, const unsigned char** data, unsigned* size, bool* key, uint64_t* timings) noexcept {
     try {
         auto p = static_cast<Encoder*>(ptr);
-        auto status = p->encode(tex, time, mode, timings);
+        auto status = p->collect(timings);
         if (status == NV_ENC_SUCCESS) { *data = p->bytes.data(); *size = static_cast<unsigned>(p->bytes.size()); *key = p->key; }
         return status;
     } catch (...) { return NV_ENC_ERR_OUT_OF_MEMORY; }
 }
+unsigned secpar_nvenc_sweep_frames(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->sweep_frames(); }
 bool secpar_nvenc_refresh(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->refresh; }
 int secpar_nvenc_bitrate(void* ptr, unsigned kbps) noexcept { return static_cast<Encoder*>(ptr)->bitrate(kbps); }
+int secpar_nvenc_fps(void* ptr, unsigned fps) noexcept { return static_cast<Encoder*>(ptr)->frame_rate(fps); }
 void secpar_nvenc_close(void* ptr) noexcept { delete static_cast<Encoder*>(ptr); }
 }

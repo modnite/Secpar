@@ -23,6 +23,8 @@ struct Request {
     max_kbps: u32,
     #[serde(default)]
     chroma444: bool,
+    #[serde(default)]
+    codecs: Vec<String>,
 }
 
 /// Opens `display` (an id from `stream.displays`) of `computer` in a new window.
@@ -34,7 +36,7 @@ pub fn open(computer: &Computer, display: &str, name: &str, options: &Options) -
     let request = Request {
         computer: computer.clone(), display: display.into(), name: name.into(),
         width: options.width, height: options.height, fps: options.fps, max_kbps: options.max_kbps,
-        chroma444: options.chroma444,
+        chroma444: options.chroma444, codecs: options.codecs.lock().unwrap().clone(),
     };
     let mut stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("no input pipe"))?;
     stdin.write_all(&serde_json::to_vec(&request).map_err(std::io::Error::other)?)?;
@@ -72,18 +74,22 @@ struct View {
     size: [usize; 2],
     input: input::Input,
     status: String,
-    full_colour: bool,
+    /// The stream's picture in pixels.
+    stream: [usize; 2],
 }
 
 impl View {
     fn new(cc: &eframe::CreationContext<'_>, r: Request) -> Self {
         crate::design::configure(&cc.egui_ctx);
         let route = video::Route::default();
-        let decoder = video::Worker::with_frame_rate(cc.egui_ctx.clone(), video::Preference::default(), r.fps);
+        let codecs = if r.codecs.is_empty() { vec!["h264".to_string()] } else { r.codecs };
+        let expected = video::expected(&codecs);
+        let decoder = video::Worker::with_frame_rate(cc.egui_ctx.clone(), video::Preference::default(), r.fps, move || expected);
         route.output(Some(&decoder));
         let options = Options {
             width: r.width, height: r.height, fps: r.fps, max_kbps: r.max_kbps,
             audio: false, clipboard: false, display: r.display, chroma444: r.chroma444,
+            codecs: std::sync::Arc::new(std::sync::Mutex::new(codecs)),
             video_sink: Some(route.sink()),
             ..Options::default()
         };
@@ -104,7 +110,7 @@ impl View {
         });
         let mut input = input::Input::default();
         input.free();
-        View { commands, events, route, decoder, gpu: gpu::new(cc), texture: None, size: [0, 0], input, status: "Connecting".into(), full_colour: false }
+        View { commands, events, route, decoder, gpu: gpu::new(cc), texture: None, size: [0, 0], input, status: "Connecting".into(), stream: [0, 0] }
     }
 
     fn send(&self, m: serde_json::Value) {
@@ -117,7 +123,7 @@ impl eframe::App for View {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Status(s) => self.status = s,
-                Event::FullColour(on) => self.full_colour = on,
+                Event::StreamInfo { width, height, .. } => self.stream = [width as usize, height as usize],
                 Event::Ended(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 _ => {}
             }
@@ -125,10 +131,11 @@ impl eframe::App for View {
         let output = self.decoder.output();
         if output.request_key { let _ = self.commands.try_send(Command::Keyframe); }
         if let Some(wait) = output.again { ctx.request_repaint_after(wait); }
+        if output.hevc_failed.is_some() { let _ = self.commands.try_send(Command::Codecs(vec!["h264".into()])); }
         if let Some(error) = output.error { self.status = error; }
         if let Some(mut p) = output.image {
             present::picture_drawn();
-            p.packed = self.full_colour && p.size[1] % 2 == 0;
+            p.packed = secpar_client::session::packed(p.size, self.stream);
             self.size = p.shown_size();
             let image = match self.gpu.clone().filter(|h| !gpu::failed(h)) {
                 Some(handle) => { gpu::submit(&handle, p); egui::ColorImage::new([1, 1], vec![Color32::BLACK]) }

@@ -132,6 +132,17 @@ pub enum ClientMsg {
     /// Resize the running stream (0×0 = the display's native size), without restarting it.
     #[serde(rename = "stream.size")]
     StreamSize { w: u32, h: u32 },
+    /// Change the running stream's frame rate, bitrate cap and colour without restarting it (cap
+    /// `liverate`). Answered with a `stream.ready` of the same session that says what it is now.
+    #[serde(rename = "stream.rate")]
+    StreamRate {
+        fps: u32,
+        #[serde(rename = "maxKbps")]
+        max_kbps: u32,
+        /// As in `stream.start`.
+        #[serde(default, deserialize_with = "null_as_default")]
+        chroma: String,
+    },
     #[serde(rename = "stream.stop")]
     StreamStop,
     #[serde(rename = "stream.cand")]
@@ -238,6 +249,7 @@ impl ClientMsg {
             ClientMsg::StreamStart { .. } => "stream.start",
             ClientMsg::StreamDisplay { .. } => "stream.display",
             ClientMsg::StreamSize { .. } => "stream.size",
+            ClientMsg::StreamRate { .. } => "stream.rate",
             ClientMsg::StreamStop => "stream.stop",
             ClientMsg::StreamCand { .. } => "stream.cand",
             ClientMsg::Unlock { .. } => "unlock",
@@ -807,6 +819,11 @@ mod tests {
         );
         assert_eq!(c(r#"{"t":"stream.stop"}"#), ClientMsg::StreamStop);
         assert_eq!(c(r#"{"t":"stream.size","w":1280,"h":720}"#), ClientMsg::StreamSize { w: 1280, h: 720 });
+        assert_eq!(
+            c(r#"{"t":"stream.rate","fps":120,"maxKbps":30000,"chroma":"444"}"#),
+            ClientMsg::StreamRate { fps: 120, max_kbps: 30000, chroma: "444".into() }
+        );
+        assert_eq!(c(r#"{"t":"stream.rate","fps":60,"maxKbps":8000}"#), ClientMsg::StreamRate { fps: 60, max_kbps: 8000, chroma: "".into() });
         assert_eq!(
             c(r#"{"t":"stream.display","id":"\\\\.\\DISPLAY2"}"#),
             ClientMsg::StreamDisplay {

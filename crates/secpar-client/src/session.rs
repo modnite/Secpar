@@ -33,6 +33,8 @@ pub enum Command {
     /// Ask for the same stream again at another frame rate and bitrate ceiling (kb/s, 0 = the
     /// host's own ceiling). A restart on the same route, as for full colour.
     Rate(u32,u32),
+    /// The formats to ask for from now on, best first: the stream starts again when that changes it.
+    Codecs(Vec<String>),
     Clipboard(String),
     ClipboardSharing(bool),
     /// Start or stop sending this device's microphone (hosts that list `mic`).
@@ -72,6 +74,7 @@ pub enum Event {
     AudioUnavailable(String),
     StreamInfo {width:u32,height:u32,fps:u32},
     /// The frames carry 4:4:4 packed into twice the stream's height (sent before StreamInfo).
+    /// Frames from before the change can still be on their way: see `packed`.
     FullColour(bool),
     /// Full colour was asked for and the host turned it off or back on: a short line to show.
     ColourNotice(String),
@@ -147,6 +150,9 @@ pub struct Options {
     pub display: String,
     /// Ask for full colour (4:4:4 packed into a double-height frame).
     pub chroma444: bool,
+    /// The video formats to ask for ("hevc", "h264"), best first. Shared, so what is learned during
+    /// a stream (a decoder that can't take HEVC) holds for its reconnects too.
+    pub codecs: Arc<std::sync::Mutex<Vec<String>>>,
     /// What controllers appear as on the host (`x360`, `ds4`, `dualsense`, `ns2pro`). Sent only to
     /// hosts that offer it as `pad.<kind>`; others create Xbox 360 controllers.
     pub pad_kind: String,
@@ -179,6 +185,7 @@ impl Default for Options {
             clipboard: true,
             display: String::new(),
             chroma444: false,
+            codecs: Arc::new(std::sync::Mutex::new(vec!["h264".into()])),
             pad_kind: String::new(),
             turn: None,
             device: String::new(),
@@ -515,6 +522,13 @@ impl RttWindow {
     }
 }
 
+/// Whether a decoded frame of `frame` pixels is a full colour one, the picture on top of its
+/// colour, on a stream of `stream` pixels: it is twice as tall for its width. Told from the frame
+/// itself, because the host's word about a change and the frames race each other.
+pub fn packed(frame: [usize; 2], stream: [usize; 2]) -> bool {
+    frame[1] % 2 == 0 && stream[1] > 0 && frame[0] * stream[1] * 4 < frame[1] * stream[0] * 3
+}
+
 /// A Wi-Fi line for connect.log.
 fn wlan_note(line: &str) {
     crate::connlog::note("wlan", "client", line.trim_start_matches("wlan: "), 0);
@@ -569,7 +583,7 @@ pub async fn run_with(
     .map_err(|_| "Stream socket setup failed")??;
     let (peer, mut packets) = Peer::new(socket);
     let mut peer = peer;
-    let start_message=|w:u32,h:u32,display:&str,chroma444:bool,fps:u32,kbps:u32|json!({"t":"stream.start","w":w,"h":h,"fps":fps,"maxKbps":kbps,"codecs":["h264"],"audio":options.audio,"cands":cands,"display":display,"chroma":if chroma444 {"444"} else {""}});
+    let start_message=|w:u32,h:u32,display:&str,chroma444:bool,fps:u32,kbps:u32|json!({"t":"stream.start","w":w,"h":h,"fps":fps,"maxKbps":kbps,"codecs":*options.codecs.lock().unwrap(),"audio":options.audio,"cands":cands,"display":display,"chroma":if chroma444 {"444"} else {""}});
     control::send(&mut conn.socket,start_message(options.width,options.height,&options.display,options.chroma444,options.fps,options.max_kbps)).await?;
     // What the stream is now, so a restart for full colour or a new rate keeps what was picked since.
     let (mut now_size,mut now_display)=((options.width,options.height),options.display.clone());
@@ -640,26 +654,41 @@ pub async fn run_with(
     // When this device last asked the host to restart the stream (full colour, another screen).
     let mut restart_at: Option<Instant> = None;
     let mut redial: Option<std::pin::Pin<Box<dyn std::future::Future<Output=Result<Connected,String>>+Send>>> = None;
+    // The rate or colour changed: a host listing `liverate` changes the running stream, any other
+    // (or one that refused) gets a new one.
+    let (mut ask_again,mut live_refused)=(false,false);
+    // Another format always takes a new stream.
+    let (mut new_format,mut now_codec)=(false,String::new());
     let result:Result<(),String>=async {loop{
+        if std::mem::take(&mut ask_again) {
+            if !std::mem::take(&mut new_format) && !live_refused && conn.caps.iter().any(|c|c=="liverate") {
+                ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.rate","fps":now_rate.0,"maxKbps":now_rate.1,"chroma":if now_chroma {"444"} else {""}})).await?;
+            } else {
+                // The new stream.ready carries a new session, which resets the receiver.
+                ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.stop"})).await?;
+                ctl(&mut conn.socket,control_down.is_some(),start_message(now_size.0,now_size.1,&now_display,now_chroma,now_rate.0,now_rate.1)).await?;
+                // The old session is over from here: its goodbye, which can beat the new
+                // stream.ready here, must not end the stream (owner, 2026-12-13).
+                receiver=None;session_id=None;high_seq=None;restart_at=Some(Instant::now());
+            }
+        }
         tokio::select!{
             command=commands.recv()=>match command{
                 None|Some(Command::Stop)=>break Ok(()),
                 Some(Command::Display(id))=>{now_display=id.clone();restart_at=Some(Instant::now());ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.display","id":id})).await?},
                 Some(Command::Size(w,h))=>{now_size=(w,h);ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.size","w":w,"h":h})).await?},
                 Some(Command::FullColour(on))=>if control_down.is_none() {
-                    // The new stream.ready carries a new session, which resets the receiver.
-                    ctl(&mut conn.socket,false,json!({"t":"stream.stop"})).await?;
                     now_chroma=on;colour_shown=None;
-                    ctl(&mut conn.socket,false,start_message(now_size.0,now_size.1,&now_display,on,now_rate.0,now_rate.1)).await?;
-                    // The old session is over from here: its goodbye, which can beat the new
-                    // stream.ready here, must not end the stream (owner, 2026-12-13).
-                    receiver=None;session_id=None;high_seq=None;restart_at=Some(Instant::now());
+                    ask_again=true;
                 },
                 Some(Command::Rate(fps,kbps))=>if control_down.is_none() && now_rate!=(fps,kbps) {
                     now_rate=(fps,kbps);
-                    ctl(&mut conn.socket,false,json!({"t":"stream.stop"})).await?;
-                    ctl(&mut conn.socket,false,start_message(now_size.0,now_size.1,&now_display,now_chroma,fps,kbps)).await?;
-                    receiver=None;session_id=None;high_seq=None;restart_at=Some(Instant::now());
+                    ask_again=true;
+                },
+                Some(Command::Codecs(list))=>{
+                    let had=std::mem::replace(&mut *options.codecs.lock().unwrap(),list.clone());
+                    // Already in the only format left: nothing to change.
+                    if had!=list && !(list.len()==1 && now_codec==list[0]) {ask_again=control_down.is_none();new_format=true;}
                 },
                 Some(Command::Keyframe)=>if let Some(r)=receiver.as_mut(){emit(r,&peer,Type::Idr,&[])?;},
                 Some(Command::Clipboard(text))=>if clipboard_enabled && text.len()<=1_000_000 {
@@ -712,6 +741,8 @@ pub async fn run_with(
                         crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"control","back_under_stream",lost.as_millis() as u64);
                         conn.socket=c.socket;conn.caps=c.caps;
                         control_down=None;
+                        // Another format was wanted while the control connection was away.
+                        ask_again|=new_format;
                         if clipboard_enabled {ctl(&mut conn.socket,false,json!({"t":"clip.sub","on":true})).await?;}
                         if let Some(kind)=pad_kind_message(&options.pad_kind,&conn.caps) {ctl(&mut conn.socket,false,kind).await?;}
                         events.emit(Event::Status(if peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)){"Relay"}else{"Direct"}.into()))?;
@@ -744,7 +775,8 @@ pub async fn run_with(
                     },
                     "nearby.done"=>if let Some(id)=v["id"].as_str() {events.emit(Event::NearbyDone(id.chars().take(64).collect()))?;},
                     "stream.ready"=>{
-                        if v["codec"]!="h264"{return Err("Host did not negotiate H.264".into());}
+                        now_codec=v["codec"].as_str().unwrap_or("").into();
+                        if !matches!(now_codec.as_str(),"h264"|"hevc") {return Err("The host sent a video format this app doesn't know".into());}
                         events.emit(Event::FullColour(v["chroma"]=="444"))?;
                         let got=v["chroma"]=="444";
                         if now_chroma {
@@ -794,6 +826,7 @@ pub async fn run_with(
                         events.emit(Event::Cam{on:false,reason:v["msg"].as_str().map(str::to_string)})?;
                     },
                     "access"=>if let Some(text)=access_notice(&v){events.emit(Event::Notice(text))?;},
+                    "error" if v["of"]=="stream.rate"=>{live_refused=true;ask_again=true;},
                     "error" if soft_error(&v).is_some()=>events.emit(Event::Notice(soft_error(&v).unwrap_or_default().into()))?,
                     "error" if v["code"]=="audio_unavailable"=>events.emit(Event::AudioUnavailable(v["msg"].as_str().unwrap_or("Host audio is unavailable").into()))?,
                     "error" if matches!(v["of"].as_str(),Some("clip"|"clip.sub"))=>{
@@ -1010,6 +1043,18 @@ mod winmm {
 #[cfg(test)]
 mod colour_notice_tests {
     use super::colour_notice;
+    #[test]
+    fn a_full_colour_frame_is_told_by_its_shape() {
+        use super::packed;
+        assert!(packed([1920,2160],[1920,1080]));
+        assert!(!packed([1920,1080],[1920,1080]));
+        // Frames from before a change of size, in either colour.
+        assert!(packed([3840,4320],[1920,1080]) && !packed([3840,2160],[1920,1080]));
+        assert!(packed([1280,1440],[2560,1440]) && !packed([1280,720],[2560,1440]));
+        // Decoders round up: 1088 rows, 2176 rows.
+        assert!(packed([1920,2176],[1920,1080]) && !packed([1920,1088],[1920,1080]));
+        assert!(!packed([1920,1080],[0,0]));
+    }
     #[test]
     fn full_colour_lines_only_when_it_changes() {
         assert_eq!(colour_notice(None,true,None),None);

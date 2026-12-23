@@ -61,6 +61,9 @@ struct Shared {
     kbps: AtomicU32,
     /// FEC (% parity) the client's reports and resends call for; the video thread packs with it.
     fec: AtomicU8,
+    /// From the video thread to the receive thread, which owns the bitrate: a new cap, and the
+    /// bitrate to go up to at once (full colour needs it; 0: none).
+    limit: Mutex<Option<(u32, u32)>>,
     /// Phone candidates, punching window and our TURN allocation (shared with every host).
     link: Arc<Link>,
     /// Sealed video packets of the last frames, sent again when the client asks (`Type::Nack`).
@@ -132,6 +135,15 @@ pub struct Stream {
     mapped: Option<secpar_network::reach::Mapped>,
     /// A size the client asked for (`stream.size`), picked up by the video thread.
     resize: Arc<Mutex<Option<(u32, u32)>>>,
+    /// New rates it asked for (`stream.rate`), picked up by the video thread.
+    rate: Arc<Mutex<Option<Rate>>>,
+}
+/// What `stream.rate` changes on a running stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    pub fps: u32,
+    pub max_kbps: u32,
+    pub chroma444: bool,
 }
 pub struct Options {
     pub width: u32,
@@ -295,9 +307,13 @@ impl Stream {
             let size = if options.width == 0 || options.height == 0 { (1920, 1080) } else { (options.width, options.height) };
             bitrate.start_at(secpar_host_core::bitrate::full_colour_kbps(size, options.fps));
         }
-        let join = group::find(&options.display, &options.codecs, full_colour);
+        let join = group::find(&options.display, &options.codecs);
         let (capture, info) = match &join {
-            Some((_, info)) => (None, info.clone()),
+            // Its own encoder carries its own colour; the video thread says so if it turns out otherwise.
+            Some((_, info)) => {
+                let (packed, _) = secpar_host_core::bitrate::full_colour_for(options.chroma444, options.kbps, info.size, info.fps, info.no_colour);
+                (None, group::Info { packed, ..info.clone() })
+            }
             None => {
                 let p = portal.clone();
                 let video_options = VideoOptions {
@@ -319,7 +335,7 @@ impl Stream {
                     "hevc" => Codec::Hevc,
                     _ => return Err("Unsupported negotiated codec".into()),
                 };
-                let info = group::Info { codec, codec_name, size: capture.size(), fps: capture.fps(), packed: capture.packed() };
+                let info = group::Info { codec, codec_name, size: capture.size(), fps: capture.fps(), packed: capture.packed(), no_colour: full_colour && !capture.packed() };
                 (Some(capture), info)
             }
         };
@@ -345,6 +361,7 @@ impl Stream {
             idr: AtomicBool::new(true),
             kbps: AtomicU32::new(bitrate.target().kbps),
             fec: AtomicU8::new(bitrate.target().fec),
+            limit: Mutex::default(),
             link: Arc::new(Link::new()),
             history: Mutex::default(),
             host_delay: Mutex::default(),
@@ -421,6 +438,13 @@ impl Stream {
             let begun = Instant::now();
             let mut last_punch = Instant::now() - Duration::from_secs(1);
             while !rx_shared.stop.load(Ordering::Relaxed) {
+                if let Some((max, at_least)) = rx_shared.limit.lock().unwrap().take() {
+                    bitrate.set_max(max);
+                    if at_least > 0 {
+                        bitrate.start_at(at_least);
+                    }
+                    rx_shared.kbps.store(bitrate.target().kbps, Ordering::Relaxed);
+                }
                 let known = rx_shared.peer.lock().unwrap().is_some();
                 let punching = rx_shared.link.punching(known);
                 if punching && last_punch.elapsed() > Duration::from_millis(100) {
@@ -561,6 +585,7 @@ impl Stream {
             ),
         };
         let resize = Arc::new(Mutex::new(None::<(u32, u32)>));
+        let rate = Arc::new(Mutex::new(None::<Rate>));
         // Its own thread paces this viewer's packets out, so a slow one never holds up the others.
         let (send, packets_rx) = std::sync::mpsc::sync_channel::<group::Outgoing>(3);
         let sender_shared = shared.clone();
@@ -581,8 +606,12 @@ impl Stream {
             gate: options.gate.clone(),
             picture: picture.clone(),
             resize: resize.clone(),
+            rate: rate.clone(),
+            max_kbps: options.kbps,
+            chroma444: options.chroma444,
+            fps_asked: None,
             send,
-            announced: ((width, height), info.packed),
+            announced: ((width, height), info.packed, fps),
             started: false,
             key_asked: false,
             _permit: guard,
@@ -637,6 +666,7 @@ impl Stream {
                 relay: options.relay,
                 mapped: gathered.mapped,
                 resize,
+                rate,
             },
             ready,
         ))
@@ -649,6 +679,10 @@ impl Stream {
     /// `stream.size`: resize the running stream (0x0 = the display's own size).
     pub fn resize(&self, w: u32, h: u32) {
         *self.resize.lock().unwrap() = Some((w.min(7680), h.min(4320)));
+    }
+    /// `stream.rate`: a new frame rate, bitrate cap and colour without restarting the stream.
+    pub fn set_rate(&self, r: Rate) {
+        *self.rate.lock().unwrap() = Some(r);
     }
     /// Stops this stream from elsewhere: another session of the same device starting its own
     /// stream. True when it was still running.
@@ -931,8 +965,8 @@ mod tests {
         for m in &msgs { pad_message(m).unwrap().apply(&pads); }
         assert_eq!(*log.lock().unwrap(), ["plug 1", "update 1 4096 255", "unplug 1"], "id 9 is out of range and ignored");
     }
-    fn synthetic_shared()->Arc<Shared> {
-        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),spread:Default::default()})
+    pub(super) fn synthetic_shared()->Arc<Shared> {
+        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),spread:Default::default()})
     }
     /// The receive loop's job for a relay: the TURN server's answers go to the link.
     fn serve_relay_answers(shared: &Arc<Shared>) {

@@ -29,6 +29,10 @@ While streaming, the host logs one line every 10 s:
 secpar: video {fps} fps {Mbps} Mbps, capture to send {avg} ms avg {max} max, {keys} key frames, fec up to {n}%
 ```
 
+Key frames come on request, plus one every ten seconds. If an encoder doesn't answer
+a request within a second, the host logs it and rebuilds the chain with a key frame
+every two seconds.
+
 It shows whether capture, encoding or sending holds a slow host back. Since 4.3.2 the host runs on its own multi-threaded runtime, apart from the window, and keeps relay addresses that arrive while a stream is still starting; before that, one blocking step stopped its account check-ins and friends saw it as offline.
 
 ## Phone features on a Linux host

@@ -474,7 +474,7 @@ impl Handlers for Backend {
         Box::pin(async move { pc })
     }
     fn caps(&self) -> Vec<String> {
-        let mut caps: Vec<String> = ["stream", "input", "clip", "media", "files", "fsbrowse", "fsbatch", "power", "pathprobe"].map(String::from).to_vec();
+        let mut caps: Vec<String> = ["stream", "input", "clip", "media", "files", "fsbrowse", "fsbatch", "power", "pathprobe", "liverate"].map(String::from).to_vec();
         if { let st = self.store.lock().unwrap(); st.config().allow_files && st.config().allow_file_edits } {
             caps.push("fsedit".into());
         }
@@ -1009,6 +1009,14 @@ impl Session for OwnerSession {
             ClientMsg::StreamSize { w, h } => {
                 if let Some(stream) = self.state.lock().unwrap().stream.as_ref() {
                     stream.resize(w, h);
+                }
+                None
+            }
+            ClientMsg::StreamRate { fps, max_kbps, chroma } => {
+                let profile = self.store.lock().unwrap().config().max_quality.clone();
+                let (_, _, fps) = quality_limit(&profile, 0, 0, if fps == 0 { 60 } else { fps.clamp(1, 120) });
+                if let Some(stream) = self.state.lock().unwrap().stream.as_ref() {
+                    stream.set_rate(crate::stream::Rate { fps, max_kbps: if max_kbps == 0 { 12000 } else { max_kbps.clamp(1000, 50000) }, chroma444: chroma == "444" });
                 }
                 None
             }

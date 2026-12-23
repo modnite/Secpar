@@ -638,3 +638,141 @@ fn full_colour_waits_longer_after_each_drop() {
     let secs: Vec<u64> = (1..=6).map(|d| colour_back_after(d).as_secs()).collect();
     assert_eq!(secs, [60, 120, 240, 480, 480, 480]);
 }
+
+/// A new cap reaches the bitrate control without waiting for a report.
+#[test]
+fn a_new_bitrate_cap_applies_to_the_running_stream() {
+    let (sh, _, _rx, t) = host(TIMEOUT);
+    let wait = |want: u32| {
+        let start = Instant::now();
+        while sh.target.lock().unwrap().kbps != want && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        sh.target.lock().unwrap().kbps
+    };
+    *sh.limit.lock().unwrap() = Some((4_000, 0));
+    assert_eq!(wait(4_000), 4_000);
+    *sh.limit.lock().unwrap() = Some((40_000, 18_000));
+    assert_eq!(wait(18_000), 18_000, "full colour starts at the bitrate it needs");
+    stop(&sh, t);
+}
+
+/// A stream on 127.0.0.1 and a viewer that counts its video frames: (frames, key frames, last id).
+struct Watched {
+    session: StreamSession,
+    ready: Arc<Mutex<Vec<(u32, bool, u32)>>>,
+    frames: Arc<Mutex<(u32, u32, u32)>>,
+    done: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Watched {
+    /// None without a desktop or an encoder.
+    fn start(fps: u32, max_kbps: u32, chroma444: bool) -> Option<Watched> {
+        let p = Params { w: 1280, h: 720, fps, codecs: vec!["h264".into()], max_kbps, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444, mic: Default::default(), cam: Default::default(), device: String::new() };
+        let ready = Arc::new(Mutex::new(Vec::new()));
+        let log = ready.clone();
+        let notify: Notify = Arc::new(move |m| {
+            if let ServerMsg::StreamReady { fps, chroma, session, .. } = m {
+                log.lock().unwrap().push((fps, chroma.is_some(), session));
+            }
+        });
+        let (first, session) = StreamSession::start(p, IpAddr::from([127, 0, 0, 1]), notify, Box::new(|_| {})).map_err(|e| eprintln!("no stream on this PC: {e:?}")).ok()?;
+        let ServerMsg::StreamReady { port, session: sid, key, fps, chroma, .. } = first else { panic!("{first:?}") };
+        ready.lock().unwrap().push((fps, chroma.is_some(), sid));
+        let mut ph = Phone::new(&STANDARD.decode(key).unwrap().try_into().unwrap(), sid);
+        ph.sock.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let (frames, done) = (Arc::new(Mutex::new((0, 0, 0))), Arc::new(AtomicBool::new(false)));
+        let (count, end) = (frames.clone(), done.clone());
+        let worker = std::thread::spawn(move || {
+            let (host, mut probe, mut last) = (SocketAddr::from(([127, 0, 0, 1], port)), Instant::now() - Duration::from_secs(1), None::<u32>);
+            while !end.load(Ordering::Relaxed) {
+                if probe.elapsed() > Duration::from_millis(200) {
+                    ph.probe(host, 1);
+                    probe = Instant::now();
+                }
+                let Some((h, p)) = ph.recv() else { continue };
+                if h.typ == Type::Video && h.frag == 0 {
+                    assert!(last.is_none_or(|l| h.frame_id > l), "frame {} after {last:?}", h.frame_id);
+                    last = Some(h.frame_id);
+                    let key = FrameHeader::decode(&p).is_some_and(|f| f.keyframe);
+                    let mut c = count.lock().unwrap();
+                    *c = (c.0 + 1, c.1 + key as u32, h.frame_id);
+                }
+            }
+        });
+        Some(Watched { session, ready, frames, done, worker: Some(worker) })
+    }
+
+    fn frames(&self) -> u32 {
+        self.frames.lock().unwrap().0
+    }
+
+    fn keys(&self) -> u32 {
+        self.frames.lock().unwrap().1
+    }
+
+    /// The newest `stream.ready` once it matches, or whatever is there after 8 s.
+    fn wait(&self, fps: u32, colour: bool) -> (u32, bool, u32) {
+        let start = Instant::now();
+        loop {
+            let now = *self.ready.lock().unwrap().last().unwrap();
+            if (now.0, now.1) == (fps, colour) || start.elapsed() > Duration::from_secs(8) {
+                return now;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        let ok = self.worker.take().unwrap().join().is_ok();
+        assert!(ok || std::thread::panicking(), "the viewer saw frames out of order");
+    }
+}
+
+/// `stream.rate` on a running stream: the same session goes on with the new rate and colour, and
+/// video keeps coming.
+#[test]
+#[ignore = "Requires an unlocked Windows desktop and a hardware encoder; run explicitly"]
+fn rates_and_colour_change_without_a_new_session() {
+    let Some(w) = Watched::start(60, 20_000, false) else { return };
+    std::thread::sleep(Duration::from_secs(2));
+    let (session, keys) = (w.ready.lock().unwrap()[0].2, w.keys());
+    assert!(w.frames() > 0, "no video at the start");
+    for (fps, max_kbps, chroma444) in [(30, 20_000, false), (60, 40_000, false), (60, 40_000, true), (60, 40_000, false)] {
+        let (before, keys) = (w.frames(), w.keys());
+        let t0 = Instant::now();
+        w.session.set_rate(Rate { fps, max_kbps, chroma444 });
+        assert_eq!(w.wait(fps, chroma444), (fps, chroma444, session));
+        let took = t0.elapsed();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(w.frames() > before, "no video after {fps} fps, full colour {chroma444}");
+        eprintln!("{fps} fps, {max_kbps} kbps, full colour {chroma444}: answered in {} ms, {} key frames", took.as_millis(), w.keys() - keys);
+    }
+    eprintln!("key frames before the changes: {keys}");
+    assert!(w.session.alive());
+}
+
+/// One viewer in full colour and one without share the capture, each with its own encoder; a third
+/// joins and leaves. Ids only ever go up for each (checked in [`Watched`]).
+#[test]
+#[ignore = "Requires an unlocked Windows desktop and a hardware encoder; run explicitly"]
+fn viewers_with_and_without_full_colour_watch_together() {
+    let Some(a) = Watched::start(60, 40_000, true) else { return };
+    std::thread::sleep(Duration::from_secs(1));
+    let b = Watched::start(60, 10_000, false).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(SharedCapture::active_source_count(), 1, "both share one capture");
+    let c = Watched::start(60, 40_000, true).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    eprintln!("frames: {} full colour, {} 4:2:0, {} full colour", a.frames(), b.frames(), c.frames());
+    assert!(a.frames() > 0 && b.frames() > 0 && c.frames() > 0);
+    assert!(!b.ready.lock().unwrap().last().unwrap().1, "the viewer without full colour gets 4:2:0");
+    drop(c);
+    let before = (a.frames(), b.frames());
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(a.frames() > before.0 && b.frames() > before.1, "video goes on after one leaves");
+}
