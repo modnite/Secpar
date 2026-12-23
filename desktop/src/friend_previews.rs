@@ -4,7 +4,7 @@
 use crate::account::{Api, Event, FriendComputer};
 use eframe::egui;
 use secpar_client::control::{self, Connected, Incoming};
-use serde_json::json;
+use crate::previews::picture_request;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -74,11 +74,22 @@ async fn session(api: &Api, computer: &FriendComputer, events: &mpsc::Sender<Eve
     if !conn.caps.iter().any(|cap| cap == "thumb") {
         return true;
     }
-    if control::send(&mut conn.socket, json!({"t": "thumb.sub", "on": true, "hd": true})).await.is_err() {
+    let mut seen = crate::previews::watch_pictures();
+    let mut on = *seen.borrow_and_update();
+    if on && control::send(&mut conn.socket, picture_request(true)).await.is_err() {
         return false;
     }
     loop {
-        match control::next_incoming(&mut conn.socket).await {
+        let incoming = tokio::select! {
+            _ = seen.changed() => {
+                let now = *seen.borrow_and_update();
+                if now != on && control::send(&mut conn.socket, picture_request(now)).await.is_err() { return false; }
+                on = now;
+                continue;
+            }
+            incoming = control::next_incoming(&mut conn.socket) => incoming,
+        };
+        match incoming {
             Ok(Incoming::Binary(frame)) => {
                 if let Some(image) = control::thumb_image(&frame).and_then(crate::previews::decode) {
                     if events.send(Event::FriendPreview { id: computer.id.clone(), image: Some(image) }).await.is_err() {

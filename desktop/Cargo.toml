@@ -56,6 +56,19 @@ opt-level = 3
 [profile.release.package.reed-solomon-erasure]
 opt-level = 3
 
+# The window's own drawing runs for every stream picture.
+[profile.release.package.egui]
+opt-level = 3
+
+[profile.release.package.epaint]
+opt-level = 3
+
+[profile.release.package.emath]
+opt-level = 3
+
+[profile.release.package.ecolor]
+opt-level = 3
+
 # The camera's JPEG encoding runs 30 times a second.
 [profile.release.package.image]
 opt-level = 3

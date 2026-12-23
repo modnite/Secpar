@@ -787,8 +787,10 @@ impl Panel {
         self.send(Command::ForgetOwned { owner, id });
     }
     /// Takes new preview frames and tells the preview worker which computers to watch. A computer
-    /// being streamed, this computer and offline ones get no preview.
-    pub fn sync_previews(&mut self, ctx: &eframe::egui::Context, streaming: Option<&str>) {
+    /// being streamed, this computer and offline ones get no preview. `seen`: the pictures are on
+    /// screen. Without that the hosts take none, and the last ones stay for when they are back.
+    pub fn sync_previews(&mut self, ctx: &eframe::egui::Context, streaming: Option<&str>, seen: bool) {
+        self.previews.drawn(seen);
         let local = match &self.host { Some(Ok(state)) => state.computer.as_deref(), _ => self.local_computer.as_deref() };
         let owner = self.user.as_ref().map(|user| user.id.as_str());
         let shown = |c: &OwnedComputer| c.online == 1 && c.linked == 1 && Some(c.id.as_str()) != local && Some(c.id.as_str()) != streaming;
