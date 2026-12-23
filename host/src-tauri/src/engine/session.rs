@@ -101,6 +101,8 @@ pub struct Shared {
     history: Mutex<secpar_stream::nack::History>,
     /// This host's own encode-and-send delay, taken off the client's queueing reports.
     host_delay: Mutex<secpar_host_core::bitrate::HostDelay>,
+    /// How long frames take through this PC, for the client's stats.
+    times: Mutex<secpar_stream::delay::HostTimes>,
     /// The client isn't playing the sound, by its last report.
     muted: AtomicBool,
     /// Where MIC packets go, and the friend's gate that may take the microphone away.
@@ -132,6 +134,7 @@ impl Shared {
             resize: Mutex::default(),
             history: Mutex::default(),
             host_delay: Mutex::default(),
+            times: Mutex::default(),
             muted: AtomicBool::new(false),
             mic: None,
             cam: None,
@@ -397,6 +400,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 answer.extend(up.tail());
                 // The newest input event seen, so the client repeats one that got lost.
                 answer.extend(dedup.last().to_be_bytes());
+                answer.extend(sh.times.lock().unwrap().tail());
                 sh.send(hdr(Type::Probe, 0), &answer);
             }
             Type::Input => {
@@ -1063,6 +1067,7 @@ impl Video {
                     }
                     let timing = secpar_stream::timing::begin();
                     let work = Instant::now();
+                    let begun = now_us();
                     nv12 = conv.as_mut().and_then(|c| {let t0=Instant::now();let r=c.convert_frame(src).ok();st.convert.add(t0.elapsed());r});
                     if let Some(tex) = nv12.clone() {
                         secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Convert, timing);
@@ -1073,6 +1078,7 @@ impl Video {
                             st.keys += force as u32;
                             if force && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_encode repeat=false");}
                             let t0 = Instant::now();
+                            l.making(cap_us, begun);
                             let encoded = l.enc.encode(&tex, cap_us, force);
                             let took = t0.elapsed();
                             st.encode.add(took); st.late += (took > interval) as u32; st.slow(took, interval, l.enc.stages(), false, l.last_new);
@@ -1080,6 +1086,7 @@ impl Video {
                             match encoded {
                                 Ok(outs) => {
                                     secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Encode, timing);
+                                    l.made_now(&outs);
                                     l.prepared.extend(outs);
                                     l.pending = false;
                                     l.held = !l.enc.fast();
@@ -1136,6 +1143,7 @@ impl Video {
                 }
                 if encode_now {
                     let (Some(src), Some(size)) = (img.as_ref().filter(|_| watched), self.cap.size()) else { continue };
+                    let begun = now_us();
                     if nv12.is_none() {
                         if conv.is_none() {
                             conv = self.converter(size);
@@ -1153,6 +1161,7 @@ impl Video {
                     if force && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_encode repeat=true");}
                     let stamp = if l.pending { cap_us } else { now_us() };
                     let t0 = Instant::now();
+                    l.making(stamp, begun.max(stamp));
                     let encoded = l.enc.encode(tex, stamp, force);
                     // Only new pictures count towards the encoder's speed: a still screen lets the GPU
                     // clock down, and its repeats took 13-14 ms on the main PC's NVENC (full colour)
@@ -1177,15 +1186,17 @@ impl Video {
                     secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Encode, timing);
                     l.pending = false;
                     l.held = !repeat && !l.enc.fast();
+                    l.made_now(&outs);
                     l.prepared.extend(outs);
                 }
                 let Some(e) = l.prepared.pop_front() else { continue };
                 if e.key && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_output");}
                 secpar_stream::timing::mark(secpar_stream::timing::Stage::Encoded);
+                let made = l.made(e.capture_us);
                 let packets=l.prepared_packets.take().unwrap_or_else(||Arc::new(encoded_packets(l.frame_id,&e,self.codec,l.applied.fec as usize)));
                 let timing=secpar_stream::timing::begin();
                 for m in &mut l.members {
-                    m.deliver(&packets, frame_due, e.key);
+                    m.deliver(&packets, frame_due, made, e.key);
                 }
                 sent = true;
                 repeats |= repeat;
@@ -1248,6 +1259,8 @@ struct Lane {
     /// Encoded units waiting for their send slot. Encoding never runs at the deadline.
     prepared: std::collections::VecDeque<super::encode::Encoded>,
     prepared_packets: Option<Arc<Vec<(Header, Vec<u8>)>>>,
+    /// The last frames' capture stamp and when their encoding began and ended (0: not yet), host clock.
+    times: std::collections::VecDeque<(u64, u64, u64)>,
     /// The newest capture hasn't been through this lane's encoder yet.
     pending: bool,
     /// An encoder with two frames in flight (Quick Sync without low power) holds the newest
@@ -1276,12 +1289,31 @@ struct Lane {
 impl Lane {
     fn new(enc: Encoder, members: Vec<Member>) -> Lane {
         let mut l = Lane {
-            enc, members, applied: Target { kbps: 0, fec: 0, notch: 0 }, prepared: Default::default(), prepared_packets: None,
+            enc, members, applied: Target { kbps: 0, fec: 0, notch: 0 }, prepared: Default::default(), prepared_packets: None, times: Default::default(),
             pending: false, held: false, sweep_remaining: 0, settle_left: 0, last_new: None,
             last_send: Instant::now() - Duration::from_secs(1), key_all: false, fails: 0, frame_id: 0,
         };
         l.applied = l.target();
         l
+    }
+
+    /// The frame captured at `stamp` goes to the encoder; its conversion began at `begun`.
+    fn making(&mut self, stamp: u64, begun: u64) {
+        if self.times.len() >= 8 {
+            self.times.pop_front();
+        }
+        self.times.push_back((stamp, begun, 0));
+    }
+    /// The encoder gave these out: some hold a frame until the next goes in.
+    fn made_now(&mut self, outs: &[super::encode::Encoded]) {
+        let now = now_us();
+        for t in self.times.iter_mut().filter(|t| t.2 == 0 && outs.iter().any(|e| e.capture_us == t.0)) {
+            t.2 = now;
+        }
+    }
+    /// When the encoding of the frame captured at `stamp` began and ended.
+    fn made(&self, stamp: u64) -> (u64, u64) {
+        self.times.iter().rfind(|t| t.0 == stamp).map_or((0, 0), |t| (t.1, t.2))
     }
 
     /// The lowest bitrate and size this lane's viewers' links take, and the most FEC any asks for.
@@ -1327,8 +1359,9 @@ impl Lane {
     }
 }
 
-/// Packets of one frame, and when its sending should finish.
-type Outgoing = (Arc<Vec<(Header, Vec<u8>)>>, Instant);
+/// Packets of one frame, when its sending should finish, and when its encoding began and ended
+/// (host clock, µs).
+type Outgoing = (Arc<Vec<(Header, Vec<u8>)>>, Instant, (u64, u64));
 
 /// One viewer of a pipeline: its own socket, keys, address and messages, fed by the shared encoder.
 struct Member {
@@ -1370,13 +1403,13 @@ impl Member {
         }
     }
 
-    fn deliver(&mut self, packets: &Arc<Vec<(Header, Vec<u8>)>>, due: Instant, key: bool) {
+    fn deliver(&mut self, packets: &Arc<Vec<(Header, Vec<u8>)>>, due: Instant, made: (u64, u64), key: bool) {
         if self.sh.peer().is_none() || !(self.started || key) {
             return;
         }
         self.started = true;
         // Full only when its sending is a few frames behind; the client asks for what it missed.
-        let _ = self.out.try_send((packets.clone(), due));
+        let _ = self.out.try_send((packets.clone(), due, made));
     }
 }
 
@@ -1792,10 +1825,12 @@ impl StreamSession {
         // in late bursts and a Wi-Fi client lost them.
         let sender = std::thread::spawn(move || {
             let _prio = Realtime::enter();
-            while let Ok((packets, due)) = out_rx.recv() {
+            while let Ok((packets, due, (encode, encoded))) = out_rx.recv() {
                 ssh.send_paced_at(&packets, due);
                 if let Some(fh) = packets.first().filter(|(h, _)| h.typ == Type::Video && h.frag == 0).and_then(|(_, p)| FrameHeader::decode(p)) {
-                    ssh.host_delay.lock().unwrap().add(fh.capture_us, now_us());
+                    let sent = now_us();
+                    ssh.host_delay.lock().unwrap().add(fh.capture_us, sent);
+                    ssh.times.lock().unwrap().add(fh.capture_us, encode, encoded, sent);
                 }
             }
         });

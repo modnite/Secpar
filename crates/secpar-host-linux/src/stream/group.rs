@@ -6,6 +6,8 @@ use secpar_host_core::limits::StreamPermit;
 
 /// One frame's packets, shared by every viewer's sending thread.
 pub(super) type Packets = Arc<Vec<(Header, Vec<u8>)>>;
+/// A frame's packets and when its encoding began and ended (host clock, µs).
+pub(super) type Outgoing = (Packets, (u64, u64));
 
 /// What a pipeline streams; a joining viewer's `stream.ready` comes from it.
 #[derive(Clone)]
@@ -27,7 +29,7 @@ pub(super) struct Viewer {
     pub picture: Arc<AtomicU64>,
     pub resize: Arc<Mutex<Option<(u32, u32)>>>,
     /// To its sending thread, which paces the packets out.
-    pub send: std::sync::mpsc::SyncSender<Packets>,
+    pub send: std::sync::mpsc::SyncSender<Outgoing>,
     pub announced: ((u32, u32), bool),
     /// Frames go out from the first key frame on: a viewer joining mid-stream can't decode before it.
     pub started: bool,
@@ -68,13 +70,13 @@ impl Viewer {
         }
     }
 
-    fn deliver(&mut self, packets: &Packets, key: bool) {
+    fn deliver(&mut self, packets: &Packets, made: (u64, u64), key: bool) {
         if !self.peer() || !(self.started || key) {
             return;
         }
         self.started = true;
         // Full only when its sending is frames behind; the client asks for what it missed.
-        let _ = self.send.try_send(packets.clone());
+        let _ = self.send.try_send((packets.clone(), made));
     }
 }
 
@@ -334,7 +336,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                         let fec = l.viewers.iter().map(|v| v.shared.fec.load(Ordering::Relaxed)).max().unwrap_or(15);
                         let packets: Packets = Arc::new(packetize(l.frame, &fh, &frame.data, fec as usize));
                         for v in l.viewers.iter_mut().filter(|v| v.gate.as_ref().is_none_or(|g| g.view())) {
-                            v.deliver(&packets, frame.key);
+                            v.deliver(&packets, (frame.encode_us, frame.encoded_us), frame.key);
                         }
                         l.frame = l.frame.wrapping_add(1);
                         if i == 0 {

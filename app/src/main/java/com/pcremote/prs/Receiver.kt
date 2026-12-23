@@ -38,7 +38,9 @@ data class Cursor(val x: Int, val y: Int, val visible: Boolean)
 data class Stats(val rttMs: Int = 0, val lossPct: Float = 0f, val kbps: Int = 0, val fps: Int = 0, val dropped: Int = 0, val jitterMs: Int = 0, val decodeMs: Int = 0,
     val invalidPackets: Int = 0, val processPeakMs: Int = 0, val packetBacklog: Int = 0, val socketDrops: Int = 0, val audioMissing: Int = 0, val audioReordered: Int = 0,
     /** Loss host to here over the last stats sample, and here to host (-1 from hosts before 4.3.2). */
-    val downLossPct: Float = 0f, val upLossPct: Float = -1f)
+    val downLossPct: Float = 0f, val upLossPct: Float = -1f,
+    /** The delay up to a frame's arrival, once it is known. */
+    val arrival: Delay.Arrival? = null)
 
 interface ReceiverListener {
     fun onFrame(f: Frame)
@@ -97,6 +99,7 @@ class Receiver(
     private var statExpected = 0L
     private var statMissing = 0L
     private val upLoss = UpLoss()
+    private val delay = Delay()
     private var lastFrameId = 0
     private var jitterUs = 0.0
     private var prevArrival = 0L
@@ -231,6 +234,7 @@ class Receiver(
                 repeatInput(input.onAnswer(plain, clock()))
                 if (echo != 0L && nowUs - echo in 0..10_000_000) {
                     rttUs = nowUs - echo
+                    delay.answer(nowUs, rttUs, plain)
                     paths.current((rttUs / 1000).toInt())
                     assembler.rttUs = rttUs
                     // A lifetime minimum freezes the clock estimate after an
@@ -270,7 +274,7 @@ class Receiver(
             _stats.value = Stats((rttUs / 1000).toInt(), lossPermille / 10f, (statBytes * 8 / 1000 / secs).toInt(),
                 (statFrames / secs).toInt(), assembler.dropped, (jitterUs / 1000).toInt(), decodeMs,
                 invalidPackets, (processPeakUs / 1000).toInt(), transport.backlog(), transport.droppedPackets(), audioMissing = audioMissing, audioReordered = audioReordered,
-                downLossPct = if (statExpected > 0) (statMissing * 1000 / statExpected).coerceAtMost(1000) / 10f else 0f, upLossPct = upLoss.pct())
+                downLossPct = if (statExpected > 0) (statMissing * 1000 / statExpected).coerceAtMost(1000) / 10f else 0f, upLossPct = upLoss.pct(), arrival = delay.arrival())
             statExpected = 0; statMissing = 0
             listener.onStats(_stats.value)
             processPeakUs = 0
@@ -325,6 +329,7 @@ class Receiver(
         prevArrival = f.receivedUs; prevCapture = f.header.captureUs
         transport.pathId().let { if (it != queuePath) { queuePath = it; queue.reset() } }
         queue.add(f.header.captureUs, f.firstUs)
+        delay.frame(f.receivedUs, f.header.captureUs)
         lastFrameId = f.id; statFrames++
         listener.onFrame(f)
     }

@@ -140,11 +140,12 @@ class ScreensRenderTest {
         Box(Modifier.fillMaxSize().background(com.pcremote.ui.theme.LocalMidnight.current.bg).padding(20.dp)) { NearbyList(rows, waiting, error, {}) { _, _ -> } }
     }
 
-    private fun overlay(menu: Boolean, perf: Boolean, open: com.pcremote.stream.MenuPage? = null, x: Int = 0, colour: String? = null): @Composable () -> Unit = {
+    private fun overlay(menu: Boolean, perf: Boolean, open: com.pcremote.stream.MenuPage? = null, x: Int = 0, colour: String? = null, oldHost: Boolean = false): @Composable () -> Unit = {
         val state = ToolbarState().apply {
             connected = true; pcName = "Studio computer"; showPerf = perf
             perfText = "6 ms · 1280 × 720 · 60 fps · 18.4 Mb/s"
             perfDetails = "1280 × 720   ·   60 fps   ·   Direct   ·   18.4 Mbps   ·   60.0 received fps   ·   60 decoded · 60 drawn fps · H.264 · hardware   ·   Loss 0.4% down, 0.0% up"
+            delay = if (oldHost) listOf("Host and network" to 14.2f, "Decode" to 4.1f) else listOf("Capture" to 2.1f, "Encode" to 4f, "Send" to 5.2f, "Network" to 3f, "Decode" to 4.1f, "Display" to 7.8f)
             rttHistory = listOf(6, 7, 6, 5, 9, 6, 6, 8, 6, 6, 7, 6)
             micOffered = true; camOffered = true; filesOffered = true; canPip = true
             colourNotice = colour
@@ -254,6 +255,7 @@ class ScreensRenderTest {
         "stream-quality" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.RESOLUTION, x = 90),
         "stream-more" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.MORE, x = 400),
         "stream-stats" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.STATS, x = 400),
+        "stream-stats-old-host" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.STATS, x = 400, oldHost = true),
         "stream-sound" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.AUDIO, x = 200),
         "dropdown-mic-settings" to devicesOpen("Microphone"),
         "dropdown-cam-settings" to devicesOpen("Camera"),

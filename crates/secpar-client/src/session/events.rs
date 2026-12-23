@@ -64,7 +64,7 @@ mod tests {
         for n in 0..10000 {
             events.emit(Event::Clipboard(format!("Copied text {n}"))).unwrap();
             events.emit(Event::StreamInfo{width:1280,height:720,fps:60}).unwrap();
-            events.emit(Event::Stats{rtt_ms:Some(3),mbps:1.,received_fps:60.,down_loss:0,up_loss:None}).unwrap();
+            events.emit(Event::Stats{rtt_ms:Some(3),mbps:1.,received_fps:60.,down_loss:0,up_loss:None,arrival:None}).unwrap();
         }
         assert!(matches!(rx.try_recv(),Ok(Event::Status(s))if s=="Direct"));events.flush().unwrap();
         assert!(matches!(rx.try_recv(),Ok(Event::Clipboard(s))if s=="Copied text 9999"));events.flush().unwrap();

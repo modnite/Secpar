@@ -57,7 +57,7 @@ internal class VideoInputQueue(fps: Int) {
 
 /** Decoded pictures have no dependency on displayed pictures. Keep at most one extra for jitter. */
 internal class VideoOutputQueue(fps: Int) {
-    data class Picture(val index: Int, val receivedUs: Long)
+    data class Picture(val index: Int, val receivedUs: Long, val decodedUs: Long = 0)
     private val pictures = ArrayDeque<Picture>()
     private val minSpacingNs = 800_000_000L / fps.coerceAtLeast(1)
     private var lastRenderNs: Long? = null

@@ -206,6 +206,7 @@ fn draw(shared: &mut Shared, gl: &Arc<glow::Context>) -> Result<(), String> {
             upload(gl, resources, &picture);
             secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Upload,began);
             secpar_stream::timing::mark(secpar_stream::timing::Stage::Draw);
+            if let Some(at) = picture.decoded { crate::delay::drawn(at.elapsed()); }
         }
         if resources.size == [0, 0] {
             return Ok(());

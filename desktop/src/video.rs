@@ -183,6 +183,8 @@ impl Backend {
 #[derive(Default)]
 struct State {
     queue: VecDeque<VideoFrame>,
+    /// When the frames still being decoded arrived, by capture time.
+    arrived: VecDeque<(u64, Instant)>,
     /// Decoded pictures not yet taken, oldest first. Two at most: a picture that arrives just after
     /// another, before the window's next frame, is shown next rather than dropped.
     images: VecDeque<Picture>,
@@ -209,6 +211,8 @@ const WARMING_LIMIT: usize = 120;
 impl State {
     fn submit(&mut self, frame: VideoFrame) {
         if self.stopped {return;}
+        if self.arrived.len()>=WARMING_LIMIT {self.arrived.pop_front();}
+        self.arrived.push_back((frame.header.capture_us,Instant::now()));
         if self.warming {
             // Everything before the newest keyframe is useless to a decoder that has seen nothing.
             if frame.header.keyframe {
@@ -234,6 +238,14 @@ impl State {
         self.waiting_key = false;
         if frame.header.keyframe { self.request_key = false; }
         self.queue.push_back(frame);
+    }
+    /// The picture captured at `capture_us` is ready.
+    fn finish(&mut self, capture_us: u64, image: &mut Picture) {
+        let now=Instant::now();
+        image.decoded=Some(now);
+        if let Some(i)=self.arrived.iter().position(|a|a.0==capture_us) {
+            if let Some((_,at))=self.arrived.drain(..=i).next_back() {crate::delay::decoded(now-at);}
+        }
     }
 }
 pub struct Output {
@@ -310,9 +322,10 @@ impl Worker {
                 let output=shared.clone();
                 let wake=ctx.clone();
                 let worker = shared.clone();
-                hardware.enable_async_output(move |generation,image| {
+                hardware.enable_async_output(move |generation,capture_us,mut image| {
                     let mut state=output.0.lock().unwrap();
                     if !state.stopped && state.generation==generation {
+                        state.finish(capture_us,&mut image);
                         state.images.push_back(image);
                         if state.images.len()>2 {state.images.pop_front();}
                         state.decoded+=1;
@@ -356,6 +369,7 @@ impl Worker {
                 // Decoded to keep the decoder's pictures current, but not shown: still broken
                 // from a lost frame (the last good picture stays up until it heals).
                 let conceal = frame.as_ref().is_some_and(|f| f.conceal);
+                let capture_us = frame.as_ref().map_or(0, |f| f.header.capture_us);
                 let mut decoded = if let Some(fault) = fault {
                     slow_fallback = fault == AsyncFault::Slow;
                     Err(DecodeError::Device)
@@ -426,7 +440,7 @@ impl Worker {
                 };
                 let mut state = lock.lock().unwrap();
                 if generation == state.generation && !state.stopped {
-                    if let Some(image) = image.filter(|_| !conceal) { #[cfg(windows)] let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
+                    if let Some(mut image) = image.filter(|_| !conceal) { state.finish(capture_us,&mut image); #[cfg(windows)] let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
                         #[cfg(not(windows))] let on_gpu=false;
                         state.backend=Some(if slow_fallback {"H.264 · software (hardware too slow)"} else if on_gpu {"H.264 · Hardware (D3D11, drawn from the GPU)"} else {decoder.label(codec)}); }
                 }

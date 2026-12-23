@@ -256,6 +256,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     // Until the first stats sample the bar says it is waiting, as the desktop does.
     toolbar.perfText = strip?.takeIf { stats.kbps > 0 || stats.fps > 0 }?.let(::compactText).orEmpty()
     toolbar.perfDetails = strip?.let(::stripText).orEmpty()
+    LaunchedEffect(stats, pipe) { toolbar.delay = pipe?.delayParts(stats).orEmpty() }
 
     // latest controller: a retry builds a new one, and handlers created earlier must reach it
     val currentController by rememberUpdatedState(controller)

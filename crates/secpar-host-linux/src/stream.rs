@@ -67,6 +67,8 @@ struct Shared {
     history: Mutex<secpar_stream::nack::History>,
     /// This host's own encode-and-send delay, taken off the client's queueing reports.
     host_delay: Mutex<secpar_host_core::bitrate::HostDelay>,
+    /// How long frames take through this computer, for the client's stats.
+    times: Mutex<secpar_stream::delay::HostTimes>,
     /// The client isn't playing the sound, by its last report.
     muted: AtomicBool,
 }
@@ -344,6 +346,7 @@ impl Stream {
             link: Arc::new(Link::new()),
             history: Mutex::default(),
             host_delay: Mutex::default(),
+            times: Mutex::default(),
             muted: AtomicBool::new(false),
         });
         // Before the receive thread starts: STUN reads its answer from this socket. The router
@@ -460,12 +463,14 @@ impl Stream {
                             eprintln!("secpar: stream: device answered from {from} ({})", if relayed.is_some() { "relay" } else { "direct" });
                         }
                         // Bytes 16-23: what reached us, for the client's loss on the way up. Bytes 24-31:
-                        // the newest input event seen, so the client repeats one that got lost.
-                        let mut reply = [0u8; 32];
+                        // the newest input event seen, so the client repeats one that got lost. Bytes
+                        // 32-37: how long frames take through this computer.
+                        let mut reply = [0u8; 38];
                         reply[..8].copy_from_slice(&now_us().to_be_bytes());
                         reply[8..16].copy_from_slice(&p[..8]);
                         reply[16..24].copy_from_slice(&up.tail());
-                        reply[24..].copy_from_slice(&seen.unwrap_or(0).to_be_bytes());
+                        reply[24..32].copy_from_slice(&seen.unwrap_or(0).to_be_bytes());
+                        reply[32..].copy_from_slice(&rx_shared.times.lock().unwrap().tail());
                         rx_shared.send(header(Type::Probe, 0), &reply);
                     }
                     Type::Input => {
@@ -546,13 +551,15 @@ impl Stream {
         };
         let resize = Arc::new(Mutex::new(None::<(u32, u32)>));
         // Its own thread paces this viewer's packets out, so a slow one never holds up the others.
-        let (send, packets_rx) = std::sync::mpsc::sync_channel::<group::Packets>(3);
+        let (send, packets_rx) = std::sync::mpsc::sync_channel::<group::Outgoing>(3);
         let sender_shared = shared.clone();
         std::thread::spawn(move || {
-            while let Ok(packets) = packets_rx.recv() {
+            while let Ok((packets, (encode, encoded))) = packets_rx.recv() {
                 group::pace(&sender_shared, &packets);
                 if let Some(fh) = packets.first().filter(|(h, _)| h.typ == Type::Video && h.frag == 0).and_then(|(_, p)| FrameHeader::decode(p)) {
-                    sender_shared.host_delay.lock().unwrap().add(fh.capture_us, crate::now_us());
+                    let sent = crate::now_us();
+                    sender_shared.host_delay.lock().unwrap().add(fh.capture_us, sent);
+                    sender_shared.times.lock().unwrap().add(fh.capture_us, encode, encoded, sent);
                 }
             }
         });
@@ -914,7 +921,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["plug 1", "update 1 4096 255", "unplug 1"], "id 9 is out of range and ignored");
     }
     fn synthetic_shared()->Arc<Shared> {
-        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),muted:AtomicBool::new(false)})
+        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false)})
     }
     /// The receive loop's job for a relay: the TURN server's answers go to the link.
     fn serve_relay_answers(shared: &Arc<Shared>) {

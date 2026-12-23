@@ -155,6 +155,8 @@ class PrsPipeline(
     override val stats: StateFlow<Stats> get() = receiver.stats
     val route get() = sock.route
     val decoderName get() = decoder.name
+    /** Where the delay comes from, part by part. */
+    fun delayParts(s: Stats) = com.pcremote.prs.Delay.parts(s.arrival, decoder.decodeOnlyMs, decoder.displayMs)
     val fullColour get() = packed != null
 
     private var rateDecoder: VideoDecoder? = null

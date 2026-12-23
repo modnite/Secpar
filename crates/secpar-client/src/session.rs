@@ -77,7 +77,9 @@ pub enum Event {
     ColourNotice(String),
     /// Loss in tenths of a percent: `down_loss` host to this device, `up_loss` this device to the host
     /// (None until a host that counts it has answered twice).
-    Stats {rtt_ms:Option<u16>,mbps:f32,received_fps:f32,down_loss:u16,up_loss:Option<u16>},
+    Stats {rtt_ms:Option<u16>,mbps:f32,received_fps:f32,down_loss:u16,up_loss:Option<u16>,
+        /// The delay up to a frame's arrival, once it is known.
+        arrival:Option<secpar_stream::delay::Arrival>},
     /// Latest rumble (large, small motor) the host asked for, per controller id 0..=3.
     Rumble([(u8,u8);4]),
     /// Whether the host can create virtual controllers. Sent once, only when the host listed its abilities.
@@ -598,6 +600,7 @@ pub async fn run_with(
     // Packets expected and missing since the last stats sample, and the host's counts of ours.
     let (mut stats_expected, mut stats_missing) = (0u32, 0u32);
     let mut sound_pause = SoundPause::default();
+    let mut delay = secpar_stream::delay::Delay::default();
     let mut up_loss = secpar_stream::uplink::Loss::default();
     let mut last_packet = Instant::now();
     let mut received_authenticated=false;
@@ -816,7 +819,7 @@ pub async fn run_with(
                         let first=r.assembler.push(h,plain,now);
                         let mut frames:Vec<_>=first.into_iter().collect();
                         while let Some(f)=r.assembler.pop(){frames.push(f);}
-                        for frame in frames {last_frame=frame.id;stats_frames+=1;secpar_stream::timing::mark(secpar_stream::timing::Stage::Arrive);if let Some(sink)=&options.video_sink {sink(frame);}else{events.emit(Event::Video(frame))?;}}
+                        for frame in frames {last_frame=frame.id;delay.frame(start.elapsed().as_micros() as u64,frame.header.capture_us);stats_frames+=1;secpar_stream::timing::mark(secpar_stream::timing::Stage::Arrive);if let Some(sink)=&options.video_sink {sink(frame);}else{events.emit(Event::Video(frame))?;}}
                         for (id,frags) in r.assembler.nacks(now){log_resends+=1;emit(r,&peer,Type::Nack,&secpar_stream::nack::encode(id,&frags))?;}
                     },
                     Type::Audio if plain.len()>8 => {
@@ -826,7 +829,7 @@ pub async fn run_with(
                         else{events.emit(Event::Audio{packet,after_pause,received_at:Instant::now()})?;}
                     },
                     Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{let ms=((now-echo)/1000).min(u16::MAX as u64) as u16;if !packet.relayed && peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)){if !host_relays.contains(&packet.from){direct_paths.answer(packet.from,ms);}}else{paths.other(ms);}}},
-                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());up_loss.on_answer(&plain[16..]);if let Some(again)=inputs.on_answer(&plain[16..],Instant::now()){emit(r,&peer,Type::Input,again)?;}let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_window.add(now-echo);r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
+                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());up_loss.on_answer(&plain[16..]);if let Some(again)=inputs.on_answer(&plain[16..],Instant::now()){emit(r,&peer,Type::Input,again)?;}let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_window.add(now-echo);delay.answer(now,now-echo,peer_t,plain.get(32..).unwrap_or_default());r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
                     Type::Cursor if plain.len()>=5=>events.emit(Event::Cursor{x:i16::from_be_bytes(plain[..2].try_into().unwrap()),y:i16::from_be_bytes(plain[2..4].try_into().unwrap()),visible:plain[4]!=0})?,
                     // A stream this device just asked to restart (full colour, another screen) says goodbye
                     // on its way out; the new one follows on the control connection.
@@ -841,7 +844,7 @@ pub async fn run_with(
                 if stats_at.elapsed()>=Duration::from_millis(500) {
                     let seconds=stats_at.elapsed().as_secs_f32();
                     let down_loss=if stats_expected==0 {0} else {(stats_missing as u64*1000/stats_expected as u64).min(1000) as u16};
-                    events.emit(Event::Stats{rtt_ms:rtt_known.then_some(rtt),mbps:stats_bytes as f32*8./seconds/1_000_000.,received_fps:stats_frames as f32/seconds,down_loss,up_loss:up_loss.permille()})?;
+                    events.emit(Event::Stats{rtt_ms:rtt_known.then_some(rtt),mbps:stats_bytes as f32*8./seconds/1_000_000.,received_fps:stats_frames as f32/seconds,down_loss,up_loss:up_loss.permille(),arrival:delay.arrival()})?;
                     (stats_expected,stats_missing)=(0,0);
                     log_bytes+=stats_bytes;log_frames+=stats_frames;
                     stats_at=Instant::now();stats_bytes=0;stats_frames=0;
