@@ -4,7 +4,10 @@
 //! cursor metadata goes to a `Hub`, and its pixels are copied into an `appsrc` for the same encoder
 //! chain `pipewiresrc` feeds.
 //!
-//! Only system-memory frames are asked for: the copy path, which integrated graphics take anyway.
+//! System-memory frames are copied. When the graphics card converts them (`convert`) the desktop's
+//! own buffers are asked for instead and passed on as DMA-BUFs. Each goes back to the desktop when
+//! the last picture made from it is done.
+use crate::convert::Layout;
 use gstreamer as gst;
 use gstreamer_app::AppSrc;
 use pipewire as pw;
@@ -137,8 +140,8 @@ impl Drop for PwScreen {
 pub const SOURCE: &str = "appsrc name=screen is-live=true format=time do-timestamp=true max-buffers=2 block=false";
 
 /// Frames keep coming at least every `keepalive` while the screen is still, like `pipewiresrc keepalive-time`.
-/// `fd` is a PipeWire connection for this stream alone (`Portal::open_remote`).
-pub fn start(fd: OwnedFd, node: u32, src: AppSrc, keepalive: Duration, hub: Arc<Hub>) -> Result<PwScreen, String> {
+/// With `layouts`, only DMA-BUFs in one of those are taken. `fd` is a PipeWire connection for this stream alone (`Portal::open_remote`).
+pub fn start(fd: OwnedFd, node: u32, src: AppSrc, keepalive: Duration, hub: Arc<Hub>, layouts: Vec<Layout>) -> Result<PwScreen, String> {
     crate::xcursor::warm();
     let stop = Arc::new(AtomicBool::new(false));
     let last: Arc<Mutex<Option<(gst::Buffer, Instant)>>> = Arc::default();
@@ -147,7 +150,7 @@ pub fn start(fd: OwnedFd, node: u32, src: AppSrc, keepalive: Duration, hub: Arc<
     let thread = std::thread::Builder::new()
         .name("secpar-pipewire".into())
         .spawn(move || {
-            if let Err(e) = run(fd, node, thread_src, thread_last, hub, &ready_tx) {
+            if let Err(e) = run(fd, node, thread_src, thread_last, hub, layouts, &ready_tx) {
                 let _ = ready_tx.send(Err(e));
             }
             thread_stop.store(true, Ordering::Relaxed);
@@ -201,9 +204,21 @@ const FORMATS: [(spa::param::video::VideoFormat, &str); 6] = [
 ];
 
 fn enum_format() -> Vec<u8> {
+    format_pod(FORMATS.iter().map(|(f, _)| Id(f.as_raw())).collect(), Vec::new())
+}
+
+/// The DMA-BUF formats, one for pictures with an unused fourth byte and one with alpha.
+fn dmabuf_formats(layouts: &[Layout]) -> Vec<Vec<u8>> {
+    use spa::param::video::VideoFormat as V;
+    [(false, V::BGRx), (true, V::BGRA)].into_iter().filter_map(|(alpha, format)| {
+        let modifiers: Vec<i64> = layouts.iter().filter(|l| l.alpha == alpha).map(|l| l.modifier as i64).collect();
+        (!modifiers.is_empty()).then(|| format_pod(vec![Id(format.as_raw())], modifiers))
+    }).collect()
+}
+
+fn format_pod(formats: Vec<Id>, modifiers: Vec<i64>) -> Vec<u8> {
     use spa::param::format::{FormatProperties as F, MediaSubtype, MediaType};
-    let formats: Vec<Id> = FORMATS.iter().map(|(f, _)| Id(f.as_raw())).collect();
-    pod(Object {
+    let mut object = Object {
         type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
         id: spa::param::ParamType::EnumFormat.as_raw(),
         properties: vec![
@@ -228,7 +243,16 @@ fn enum_format() -> Vec<u8> {
                 ))),
             ),
         ],
-    })
+    };
+    if let Some(&default) = modifiers.first() {
+        // The desktop picks one it can draw into.
+        object.properties.insert(3, Property {
+            key: F::VideoModifier.as_raw(),
+            flags: PropertyFlags::from_bits_retain(spa::sys::SPA_POD_PROP_FLAG_MANDATORY | spa::sys::SPA_POD_PROP_FLAG_DONT_FIXATE),
+            value: Value::Choice(ChoiceValue::Long(Choice(ChoiceFlags::empty(), ChoiceEnum::Enum { default, alternatives: modifiers }))),
+        });
+    }
+    pod(object)
 }
 
 /// Room for the cursor metadata with a bitmap of up to `side` by `side` pixels.
@@ -236,8 +260,8 @@ fn cursor_meta_size(side: i32) -> i32 {
     (std::mem::size_of::<spa::sys::spa_meta_cursor>() + std::mem::size_of::<spa::sys::spa_meta_bitmap>()) as i32 + side * side * 4
 }
 
-/// Asked for once the format is known: system-memory buffers, each with room for the pointer.
-fn buffer_params() -> Vec<Vec<u8>> {
+/// Asked for once the format is known: system-memory buffers (or DMA-BUFs), each with room for the pointer.
+fn buffer_params(dmabuf: bool) -> Vec<Vec<u8>> {
     let meta = pod(Object {
         type_: spa::utils::SpaTypes::ObjectParamMeta.as_raw(),
         id: spa::param::ParamType::Meta.as_raw(),
@@ -260,19 +284,41 @@ fn buffer_params() -> Vec<Vec<u8>> {
             prop(spa::sys::SPA_PARAM_META_size, Value::Int(std::mem::size_of::<spa::sys::spa_meta_header>() as i32)),
         ],
     });
-    let memory = (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr);
+    let memory = if dmabuf { 1 << spa::sys::SPA_DATA_DmaBuf } else { (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr) };
+    // Pictures being converted keep their buffers, so a few more than usual help.
+    let count = Value::Choice(ChoiceValue::Int(Choice(ChoiceFlags::empty(), ChoiceEnum::Range { default: 8, min: 2, max: 16 })));
     let buffers = pod(Object {
         type_: spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
         id: spa::param::ParamType::Buffers.as_raw(),
-        properties: vec![prop(
+        properties: dmabuf.then(|| prop(spa::sys::SPA_PARAM_BUFFERS_buffers, count)).into_iter().chain([prop(
             spa::sys::SPA_PARAM_BUFFERS_dataType,
             Value::Choice(ChoiceValue::Int(Choice(ChoiceFlags::empty(), ChoiceEnum::Flags { default: memory, flags: vec![memory] }))),
-        )],
+        )]).collect(),
     });
     vec![meta, header, buffers]
 }
 
+/// `SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED`, which the bindings only have for newer PipeWire.
+const FIXATION_REQUIRED: u32 = 1 << 3;
+
+/// A desktop buffer that pictures in the chain still use, by address and turn.
+type Lent = (usize, u64);
+/// Sent back when the last user of a DMA-BUF lets go of it.
+struct Loan {
+    back: pw::channel::Sender<Lent>,
+    lent: Lent,
+}
+unsafe extern "C" fn give_back(loan: gst::glib::ffi::gpointer) {
+    let loan = Box::from_raw(loan as *mut Loan);
+    // The stream may be gone, and its buffers with it.
+    let _ = loan.back.send(loan.lent);
+}
+
 struct Data {
+    layouts: Vec<Layout>,
+    back: pw::channel::Sender<Lent>,
+    held: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, u64>>>,
+    turn: u64,
     src: AppSrc,
     hub: Arc<Hub>,
     last: Arc<Mutex<Option<(gst::Buffer, Instant)>>>,
@@ -287,6 +333,7 @@ fn run(
     src: AppSrc,
     last: Arc<Mutex<Option<(gst::Buffer, Instant)>>>,
     hub: Arc<Hub>,
+    layouts: Vec<Layout>,
     ready: &std::sync::mpsc::Sender<Result<pw::channel::Sender<()>, String>>,
 ) -> Result<(), String> {
     pw::init();
@@ -303,13 +350,33 @@ fn run(
         },
     )
     .map_err(|e| format!("pipewire: {e}"))?;
-    let data = Data { src, hub, last, format: None, logged: false };
+    let dmabuf = !layouts.is_empty();
+    let (back_tx, back_rx) = pw::channel::channel::<Lent>();
+    let held: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, u64>>> = Default::default();
+    let raw = stream.as_raw_ptr();
+    let formats = if dmabuf { dmabuf_formats(&layouts) } else { vec![enum_format()] };
+    let returned = held.clone();
+    let _back = back_rx.attach(mainloop.loop_(), move |(buffer, turn)| {
+        let mut held = returned.borrow_mut();
+        if held.get(&buffer) == Some(&turn) {
+            held.remove(&buffer);
+            // SAFETY: still one of this stream's buffers (`remove_buffer` forgets the others), and
+            // this is the stream's own thread.
+            unsafe { pw::sys::pw_stream_queue_buffer(raw, buffer as *mut pw::sys::pw_buffer) };
+        }
+    });
+    let data = Data { layouts, back: back_tx, held, turn: 0, src, hub, last, format: None, logged: false };
     let _listener = stream
         .add_local_listener_with_user_data(data)
-        .state_changed(|_, _, old, new| {
+        .remove_buffer(|_, data, buffer| {
+            data.held.borrow_mut().remove(&(buffer as usize));
+        })
+        .state_changed(|_, data, old, new| {
             if std::env::var("SECPAR_PW_DEBUG").is_ok() { eprintln!("secpar: pipewire: {old:?} -> {new:?}"); }
             if let pw::stream::StreamState::Error(e) = &new {
                 eprintln!("secpar: pipewire: stream error {e} (was {old:?})");
+                // The chain hears of it now instead of waiting for a frame.
+                gst::element_error!(data.src, gst::ResourceError::Read, ("pipewire: {e}"));
             }
         })
         .param_changed(|stream, data, id, param| {
@@ -326,29 +393,46 @@ fn run(
                 return;
             };
             let (w, h) = (info.size().width, info.size().height);
+            if std::env::var("SECPAR_PW_DEBUG").is_ok() {
+                eprintln!("secpar: pipewire: format {name}:{:x} {w}x{h} {:?}", info.modifier(), info.flags());
+            }
+            if info.as_raw().flags & FIXATION_REQUIRED != 0 {
+                // The desktop hasn't picked a layout yet. The format comes again once it has.
+                return;
+            }
             data.format = Some((name, w, h));
-            let caps = gst::Caps::builder("video/x-raw")
-                .field("format", *name)
+            let layout = data.layouts.iter().find(|l| l.modifier == info.modifier() && l.alpha == (*name == "BGRA"));
+            if !data.layouts.is_empty() && layout.is_none() {
+                gst::element_error!(data.src, gst::ResourceError::Settings, ("pipewire: unexpected layout {name}:{:x} {w}x{h}", info.modifier()));
+                return;
+            }
+            let caps = match layout {
+                Some(layout) => gst::Caps::builder("video/x-raw").features(["memory:DMABuf"]).field("format", "DMA_DRM").field("drm-format", &layout.name),
+                None => gst::Caps::builder("video/x-raw").features(["memory:SystemMemory"]).field("format", *name),
+            };
+            let caps = caps
                 .field("width", w as i32)
                 .field("height", h as i32)
                 .field("framerate", gst::Fraction::new(0, 1))
                 .build();
             data.src.set_caps(Some(&caps));
-            eprintln!("secpar: pipewire: screen {w}x{h} {name}, pointer apart");
-            let params = buffer_params();
+            eprintln!("secpar: pipewire: screen {w}x{h} {name}{}, pointer apart", layout.map_or(String::new(), |l| format!(" on the graphics card ({})", l.name)));
+            let params = buffer_params(layout.is_some());
             let mut pods: Vec<&Pod> = params.iter().filter_map(|p| Pod::from_bytes(p)).collect();
             let _ = stream.update_params(&mut pods);
         })
         .process(|stream, data| unsafe { process(stream, data) })
         .register()
         .map_err(|e| format!("pipewire: {e}"))?;
-    let format = enum_format();
-    let mut params = [Pod::from_bytes(&format).ok_or("pipewire: bad format")?];
+    let mut params: Vec<&Pod> = formats.iter().filter_map(|f| Pod::from_bytes(f)).collect();
+    if params.is_empty() {
+        return Err("pipewire: bad format".into());
+    }
     stream
         .connect(
             spa::utils::Direction::Input,
             Some(node),
-            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+            if dmabuf { pw::stream::StreamFlags::AUTOCONNECT } else { pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS },
             &mut params,
         )
         .map_err(|e| format!("pipewire: {e}"))?;
@@ -391,7 +475,18 @@ unsafe fn process(stream: &pw::stream::Stream, data: &mut Data) {
             let d = &*(*buf).datas;
             let chunk = &*d.chunk;
             let corrupted = chunk.flags & spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32 != 0;
-            if !d.data.is_null() && chunk.size > 0 && !corrupted {
+            if !data.layouts.is_empty() {
+                if chunk.size > 0 && !corrupted && d.type_ == spa::sys::SPA_DATA_DmaBuf && (*buf).n_datas == 1 {
+                    if let Some(out) = lend(data, b as usize, d, (w, h)) {
+                        // The one before goes back to the desktop once the chain is done with it.
+                        *data.last.lock().unwrap() = Some((out.clone(), Instant::now()));
+                        let _ = data.src.push_buffer(out);
+                        return;
+                    }
+                    // Queued below, not by the loan.
+                    data.held.borrow_mut().remove(&(b as usize));
+                }
+            } else if !d.data.is_null() && chunk.size > 0 && !corrupted {
                 let row = w as usize * 4;
                 let stride = if chunk.stride > 0 { chunk.stride as usize } else { row };
                 let start = (chunk.offset as usize).min(d.maxsize as usize);
@@ -417,6 +512,29 @@ unsafe fn process(stream: &pw::stream::Stream, data: &mut Data) {
         }
     }
     pw::sys::pw_stream_queue_buffer(raw, b);
+}
+
+/// The desktop's buffer `b` as a GStreamer one. It is queued again when that is freed.
+unsafe fn lend(data: &mut Data, b: usize, d: &spa::sys::spa_data, (w, h): (u32, u32)) -> Option<gst::Buffer> {
+    use gstreamer_allocators::prelude::*;
+    use std::os::fd::BorrowedFd;
+    let fd = BorrowedFd::borrow_raw(d.fd as i32).try_clone_to_owned().ok()?;
+    let chunk = &*d.chunk;
+    let stride = if chunk.stride > 0 { chunk.stride } else { w as i32 * 4 };
+    let size = libc::lseek(d.fd as i32, 0, libc::SEEK_END);
+    let size = if size > 0 { size as usize } else { (chunk.offset as usize + stride as usize * h as usize).max(d.maxsize as usize) };
+    let memory = gstreamer_allocators::DmaBufAllocator::new().alloc_dmabuf(fd, size).ok()?;
+    data.turn += 1;
+    let lent = (b, data.turn);
+    data.held.borrow_mut().insert(lent.0, lent.1);
+    let loan = Box::into_raw(Box::new(Loan { back: data.back.clone(), lent }));
+    gst::ffi::gst_mini_object_set_qdata(memory.as_ptr() as *mut gst::ffi::GstMiniObject, gst::glib::ffi::g_quark_from_static_string(c"secpar-loan".as_ptr()), loan.cast(), Some(give_back));
+    let format = if data.format?.0 == "BGRA" { gstreamer_video::VideoFormat::Bgra } else { gstreamer_video::VideoFormat::Bgrx };
+    let mut out = gst::Buffer::new();
+    let o = out.get_mut()?;
+    o.append_memory(memory);
+    gstreamer_video::VideoMeta::add_full(o, gstreamer_video::VideoFrameFlags::empty(), format, w, h, &[chunk.offset as usize], &[stride]).ok()?;
+    Some(out)
 }
 
 /// The pointer's bitmap as RGBA, when the compositor sent a new one.
@@ -685,7 +803,7 @@ pub(crate) mod live {
         let s = seen.clone();
         hub.listen(move |p| s.lock().unwrap().push(p.clone()));
         let socket = UnixStream::connect(std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap()).join("pipewire-0")).unwrap();
-        let screen = start(socket.into(), node, src, Duration::from_millis(100), hub.clone()).unwrap();
+        let screen = start(socket.into(), node, src, Duration::from_millis(100), hub.clone(), Vec::new()).unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();
         let mut frames = 0;
         let deadline = Instant::now() + Duration::from_secs(5);

@@ -15,6 +15,21 @@ pub use dxva::adapter_ids;
 pub mod dxgl;
 #[cfg(target_os="macos")]
 mod mac;
+/// A decoded picture left on the graphics card.
+#[cfg(windows)]
+pub type GpuFrame=dxgl::GpuFrame;
+#[cfg(target_os="linux")]
+pub type GpuFrame=Arc<linux::surface::Surface>;
+#[cfg(target_os="macos")]
+pub type GpuFrame=Arc<mac::Surface>;
+#[cfg(target_os="linux")]
+pub use linux::surface as linux_surface;
+#[cfg(target_os="macos")]
+pub use mac::Surface as MacSurface;
+#[cfg(all(test,target_os="linux"))]
+pub fn linux_hardware(factory:&str)->linux::Hardware {linux::Hardware::open_with(Codec::H264,factory,true).expect(factory)}
+#[cfg(all(test,target_os="macos"))]
+pub fn mac_hardware()->mac::Hardware {mac::Hardware::open()}
 mod nal;
 mod pace;
 use secpar_stream::frame::Codec;
@@ -71,8 +86,8 @@ const TEST_COLOURS:[(usize,usize,[u8;3]);4]=[(80,64,[38,197,17]),(240,64,[195,38
 fn shows(mut backend:Backend,data:&[u8],size:[usize;2],pixels:&[(usize,usize,[u8;3])])->bool {
     for n in 0..4 {
         match backend.decode(data,Codec::Hevc,n*16_667,60,0) {
-            Ok(Some(picture))=>return picture.size==size && pixels.iter().all(|(x,y,want)|
-                want.iter().zip(picture.rgb_at(*x,*y,crate::picture::Matrix::Bt709)).all(|(a,b)|(*a as i16-b as i16).abs()<24)),
+            Ok(Some(picture))=>return picture.size==size && picture.in_memory().is_some_and(|picture| pixels.iter().all(|(x,y,want)|
+                want.iter().zip(picture.rgb_at(*x,*y,crate::picture::Matrix::Bt709)).all(|(a,b)|(*a as i16-b as i16).abs()<24))),
             Ok(None)=>{}
             Err(_)=>return false,
         }
@@ -105,6 +120,8 @@ fn tiny_h264()->Option<Vec<u8>> {
 pub fn hardware_available() -> Option<bool> {
     FACTORY.get().map(Option::is_some)
 }
+#[cfg(target_os="linux")]
+fn linux_factory(codec:Codec)->Option<&'static str> {if codec==Codec::Hevc {linux::hevc_factory()} else {detected_factory()}}
 enum Backend {
     Software(Decoder),
     #[cfg(target_os="linux")]
@@ -120,7 +137,13 @@ enum Backend {
 enum DecodeError { Invalid, Dimensions, Device, Backpressure }
 
 #[derive(Clone, Copy, PartialEq)]
-enum AsyncFault { Device, Slow }
+enum AsyncFault {
+    Device,
+    Slow,
+    /// The window can't draw the decoder's own pictures: copy them from now on.
+    #[cfg(target_os="linux")]
+    Copies,
+}
 /// Hardware decoding gives way to software only when it is slow for most of two seconds. Three slow
 /// frames in a row used to be enough: a laptop's GPU clocking up under the first large keyframes
 /// tripped it, and software then managed a fraction of the frames (6 to 14 of 60 on a Windows laptop).
@@ -145,6 +168,9 @@ impl Backend {
     /// HEVC has no software decoder here: an error when the GPU can't.
     fn new(preference:Preference,codec:Codec) -> Result<Self,()> {
         if preference.wants_hardware() && (codec!=Codec::H264 || detected_factory().is_some()) {
+            #[cfg(target_os="linux")]
+            if let Some(Ok(hardware))=linux_factory(codec).map(|factory|linux::Hardware::open_for_window(codec,factory)) {return Ok(Self::Hardware(hardware));}
+            #[cfg(not(target_os="linux"))]
             #[allow(unused_mut)]
             if let Some(mut backend)=Self::hardware(codec) {
                 #[cfg(windows)]
@@ -155,11 +181,10 @@ impl Backend {
         if codec!=Codec::H264 {return Err(());}
         Decoder::new().map(Self::Software).map_err(|_|())
     }
-    /// The GPU's decoder, set up for `codec`. Pictures come back in memory.
+    /// The GPU's decoder, set up for `codec`. Pictures come back in memory, except on a Mac.
     fn hardware(codec:Codec)->Option<Self> {
         #[cfg(target_os="linux")]
-        { let factory=if codec==Codec::Hevc {linux::hevc_factory()?} else {detected_factory()?};
-          linux::Hardware::open_for(codec,factory).ok().map(Self::Hardware) }
+        { linux::Hardware::open_for(codec,linux_factory(codec)?).ok().map(Self::Hardware) }
         #[cfg(windows)]
         { let mut hardware=dxva::Hardware::open().ok()?;
           // Set up before the first frame: a failure here means software from the start.
@@ -196,6 +221,15 @@ impl Backend {
         if let Self::Hardware(hardware)=self {return hardware.reset();}
         Err(())
     }
+    /// Starts the hardware decoder again with pictures copied to memory, or software when it won't.
+    #[cfg(target_os="linux")]
+    fn reopen_copying(&mut self,codec:Codec)->Result<(),()> {
+        if let Self::Hardware(hardware)=self {
+            if let Ok(fresh)=hardware.reopen_copying() {*self=Self::Hardware(fresh);return Ok(());}
+        }
+        *self=Self::new(Preference::Software,codec)?;
+        Ok(())
+    }
     fn label(&self,codec:Codec)->&'static str {
         #[cfg(target_os="macos")]
         if let Self::Hardware(hardware)=self {
@@ -215,6 +249,16 @@ impl Backend {
             (Codec::Hevc,_,false)=>"HEVC · VA-API",
             (Codec::Av1,_,false)=>"AV1 · VA-API",
         }
+    }
+    /// The label for pictures drawn without a copy.
+    fn gpu_label(&self,codec:Codec)->&'static str {
+        if cfg!(windows) {return if codec==Codec::Hevc {"HEVC · Hardware (D3D11, drawn from the GPU)"} else {"H.264 · Hardware (D3D11, drawn from the GPU)"};}
+        if cfg!(target_os="linux") {return if codec==Codec::Hevc {"HEVC · VA-API (drawn from the GPU)"} else {"H.264 · VA-API (drawn from the GPU)"};}
+        #[cfg(target_os="macos")]
+        if matches!(self,Self::Hardware(hardware) if hardware.accelerated()) {
+            return if codec==Codec::Hevc {"HEVC · Hardware (VideoToolbox, drawn from the GPU)"} else {"H.264 · Hardware (VideoToolbox, drawn from the GPU)"};
+        }
+        self.label(codec)
     }
     fn decode(&mut self,bytes:&[u8],codec:Codec,capture_us:u64,fps:u32,generation:u64)->Result<Option<Picture>,DecodeError> {
         let _=(capture_us,fps,generation);
@@ -405,6 +449,27 @@ impl Worker {
                     (frame, fault, state.generation, state.fps)
                 };
                 if decoder.take_progress() {bad_run=0;}
+                #[cfg(target_os="linux")]
+                if fault==Some(AsyncFault::Copies) {
+                    let reopened=decoder.reopen_copying(current).is_ok();
+                    if reopened {
+                        attach(&mut decoder,current,&shared,&ctx);
+                    } else if current==Codec::Hevc {
+                        given_up=true;
+                        if let Ok(idle)=Backend::new(Preference::Software,Codec::H264) {decoder=idle;}
+                    } else {
+                        lock.lock().unwrap().error=Some("H.264 decoder could not start".into());
+                        ctx.request_repaint();break;
+                    }
+                    let mut state=lock.lock().unwrap();
+                    state.queue.clear();
+                    state.waiting_key=true;
+                    if reopened {state.request_key=true;} else {state.hevc_failed=Some(HevcFault::Broken);}
+                    state.generation+=1;
+                    drop(state);
+                    ctx.request_repaint();
+                    continue;
+                }
                 let codec = frame.as_ref().map_or(current, |f| f.header.codec);
                 // HEVC failed: what still arrives of it is thrown away until H.264 comes.
                 if given_up && codec==Codec::Hevc {continue;}
@@ -511,9 +576,8 @@ impl Worker {
                 };
                 let mut state = lock.lock().unwrap();
                 if generation == state.generation && !state.stopped {
-                    if let Some(image) = image.filter(|_| !conceal) { #[cfg(windows)] let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
-                        #[cfg(not(windows))] let on_gpu=false;
-                        state.backend=Some(if slow_fallback {"H.264 · software (hardware too slow)"} else if on_gpu && codec==Codec::Hevc {"HEVC · Hardware (D3D11, drawn from the GPU)"} else if on_gpu {"H.264 · Hardware (D3D11, drawn from the GPU)"} else {decoder.label(codec)}); }
+                    if let Some(image) = image.filter(|_| !conceal) { let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
+                        state.backend=Some(if slow_fallback {"H.264 · software (hardware too slow)"} else if on_gpu {decoder.gpu_label(codec)} else {decoder.label(codec)}); }
                 }
                 drop(state);
                 crate::present::draw_once(&ctx);
@@ -544,16 +608,16 @@ impl Worker {
 fn attach(decoder:&mut Backend,codec:Codec,shared:&Arc<(Mutex<State>,Condvar)>,ctx:&Context) {
     #[cfg(target_os="linux")]
     {
-        let label=decoder.label(codec);
+        let (label,gpu_label)=(decoder.label(codec),decoder.gpu_label(codec));
         if let Backend::Hardware(hardware)=decoder {
             let (output,wake,worker)=(shared.clone(),ctx.clone(),shared.clone());
             hardware.enable_async_output(move |generation,image| {
                 let mut state=output.0.lock().unwrap();
                 if !state.stopped && state.generation==generation {
+                    state.backend=Some(if image.gpu.is_some() {gpu_label} else {label});
                     state.images.push_back(image);
                     if state.images.len()>2 {state.images.pop_front();}
                     state.decoded+=1;
-                    state.backend=Some(label);
                     secpar_stream::timing::mark(secpar_stream::timing::Stage::Decoded);
                     drop(state);
                     crate::present::draw_once(&wake);
