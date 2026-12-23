@@ -202,6 +202,7 @@ impl Shared {
 
     /// A new phone candidate: punch to it, and permit it on our relay if we have one.
     pub fn add_cand(self: &Arc<Self>, a: SocketAddr) {
+        self.link.device_relay(a);
         self.punch([a]);
         self.link.permit_in_background(&self.sock, a);
     }
@@ -214,7 +215,7 @@ impl Shared {
         // their frames used to leave in the same few milliseconds and stack into one burst on the
         // home uplink, which dropped packets on both. Each frame now takes the next free window.
         let frame_due = uplink_window(frame_due, pkts.len());
-        if self.peer().is_some_and(|p| self.link.is_relayed(&p)) {
+        if self.peer().is_some_and(|p| self.link.crosses_relay(&p)) {
             if let Some(wait)=frame_due.checked_duration_since(Instant::now()) {std::thread::sleep(wait);}
             link::send_relay_paced(pkts, |(h, p)| {
                 self.send(*h, p);
@@ -401,6 +402,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
                     let host = sh.host_delay.lock().unwrap().take_ms();
                     br.set_peer(from.ip());
+                    br.set_relayed(sh.link.crosses_relay(&from));
                     if let Some(t) = br.on_report_counted(start.elapsed(), loss, rtt, queue, host, packets) {
                         if t.notch != sh.target.lock().unwrap().notch || t.kbps * 4 < sh.target.lock().unwrap().kbps * 3 {
                             crate::log::line(&format!("bitrate: {} kbps, fec {}%, notch {} (loss {loss}‰, rtt {rtt} ms, queue {queue} ms)", t.kbps, t.fec, t.notch));

@@ -156,6 +156,8 @@ The same `dev.start`/`dev.ready`/`dev.stop` exchange with `"kind":"cam"`. The ho
 - Clients that send `packets` are judged by packets over the last second (10 reports), and only once that holds 200 packets: a still screen sends a few packets per report, and one lost packet there used to read as 10-50% loss and cut the rate (a visible pulse). With counts: loss below 2% climbs, 2-10% holds the rate and sets FEC to about twice the loss (5-50%), above 10% without queueing steps down ×0.85 (not below 6 Mbps), and loss with queueing cuts ×0.75. The rules below apply to clients that don't send counts.
 - Loss above 2% over 300 ms → FEC up to 25% (50% above 10% loss), and bitrate × 0.75 when above 6 Mbps or when RTT shows queueing. Below 6 Mbps without queueing, loss is treated as random (radio) loss and answered with FEC only.
 - Streams start at 12 Mbps (or `maxKbps` if lower).
+- Through a relay (the host's or the device's) the video stays at or below 22.8 Mbps at 5% FEC, less with more FEC. The relay gate passes 3,000 packets a second, and 400 of those are kept for sound, the pointer, resends and key frames.
+- After a cut for queueing, FEC above 5% counts inside the bitrate, so video and FEC together stay at the rate the cut chose. This ends 10 s after the last such cut, and the video climbs on from where it was.
 - Loss below 0.5% and stable RTT for 1 s → bitrate × 1.10, up to `maxKbps`.
 - Smoothed RTT (EWMA, 1/8 per report) above the session minimum by more than max(30 ms, half the minimum), for 3 reports in a row → treated as congestion (× 0.85). Single jitter spikes don't count.
 - Clean for 4 s with at least 3× the floor → one resolution notch back up.

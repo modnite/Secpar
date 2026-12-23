@@ -56,6 +56,22 @@ pub fn full_colour_fits(kbps: u32, (w, h): (u32, u32), fps: u32) -> bool {
 pub fn full_colour_kbps((w, h): (u32, u32), fps: u32) -> u32 {
     (w as u64 * h as u64 * 2 * fps.max(1) as u64 * 7).div_ceil(100_000).min(u32::MAX as u64) as u32
 }
+/// Packets a second kept free on a relay for sound, the pointer, resends and key frames.
+const RELAY_SPARE_PPS: u64 = 400;
+/// Bytes of a frame in one packet (secpar_stream::SHARD).
+const PACKET_BYTES: u64 = 1152;
+/// The most video that fits through a relay with `fec` % parity on top (22.8 Mbps at 5%). Above it
+/// the relay gate ([`secpar_network::link::RELAY_PPS`]) falls behind, whole frames are dropped
+/// before they are sent, and the client waits for packets that never left.
+pub fn relay_kbps(fec: u8) -> u32 {
+    ((secpar_network::link::RELAY_PPS - RELAY_SPARE_PPS) * PACKET_BYTES * 8 / 10 / (100 + fec as u64)) as u32
+}
+/// After a congestion cut, parity counts inside the bitrate for this long: the cut answers a full
+/// link, and up to 50% parity on top of the lower rate filled it again.
+const TIGHT_FOR: Duration = Duration::from_secs(10);
+/// The parity a full link carries anyway, left on top of the bitrate.
+const BASE_FEC: u32 = 5;
+
 /// Extra delay of video frames (ms above the smallest seen recently, measured by the client from
 /// capture to first packet) that means a queue is filling: two reports in a row cut the bitrate
 /// before the queue overflows into loss or a long delay.
@@ -135,6 +151,12 @@ pub struct Bitrate {
     share: crate::uplink::Share,
     /// The client is outside the local network, so the stream uses the shared upload link.
     remote: bool,
+    /// Packets cross a relay, which carries [`relay_kbps`] at most.
+    relayed: bool,
+    /// The last report showed queueing (a cut on loss alone leaves parity on top: the link isn't full).
+    congested: bool,
+    /// The last congestion cut, while parity counts inside the bitrate ([`TIGHT_FOR`]).
+    tight: Option<Duration>,
     /// When frames waited for a resend recently ([`Bitrate::on_nack`]), newest last.
     nacked: std::collections::VecDeque<Duration>,
     last_nacked_frame: Option<u32>,
@@ -168,6 +190,9 @@ impl Bitrate {
             window: Default::default(),
             share: crate::uplink::Uplink::global().join(),
             remote: false,
+            relayed: false,
+            congested: false,
+            tight: None,
             nacked: Default::default(),
             last_nacked_frame: None,
             last_wait: None,
@@ -189,8 +214,23 @@ impl Bitrate {
         self.remote = !crate::uplink::is_local(peer);
     }
 
+    /// Whether packets to the client cross a relay: the bitrate then stays under [`relay_kbps`].
+    pub fn set_relayed(&mut self, relayed: bool) {
+        self.relayed = relayed;
+    }
+
+    /// What the encoder should run at. After a congestion cut the bitrate also covers the parity
+    /// above [`BASE_FEC`], so the packets together stay at the rate the cut chose.
     pub fn target(&self) -> Target {
-        self.t
+        let mut t = self.t;
+        if self.tight.is_some() {
+            t.kbps = self.without_parity(t.kbps).max(self.floor().min(t.kbps));
+        }
+        t
+    }
+
+    fn without_parity(&self, kbps: u32) -> u32 {
+        (kbps as u64 * (100 + BASE_FEC) as u64 / (100 + (self.t.fec as u32).max(BASE_FEC)) as u64) as u32
     }
 
     fn floor(&self) -> u32 {
@@ -268,20 +308,32 @@ impl Bitrate {
 
     /// [`Bitrate::on_report_net`] with the number of packets the report covers (0: not sent).
     pub fn on_report_counted(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16, host_ms: u16, packets: u16) -> Option<Target> {
-        let before = self.t;
+        let before = self.target();
+        let had = self.t.kbps;
         self.own_report(now, loss_permille, rtt_ms, queue_ms, host_ms, packets);
         // A cut this report is congestion on this stream's path; with other remote streams
         // running, the upload link they share takes it into account.
-        let cut = self.last_cut == Some(now) && self.t.kbps < before.kbps;
+        let cut = self.last_cut == Some(now) && self.t.kbps < had;
+        if cut && self.congested {
+            self.tight = Some(now);
+        } else if self.tight.is_some_and(|t| now.saturating_sub(t) >= TIGHT_FOR) {
+            // The video keeps its rate and climbs from there; nothing jumps.
+            self.t.kbps = self.target().kbps;
+            self.tight = None;
+        }
         let allowed = self.share.report(self.t.kbps, self.remote, cut);
         if allowed < self.t.kbps {
             self.t.kbps = allowed;
             self.good_since = None;
         }
-        (self.t != before).then_some(self.t)
+        if self.relayed {
+            self.t.kbps = self.t.kbps.min(relay_kbps(self.t.fec));
+        }
+        let t = self.target();
+        (t != before).then_some(t)
     }
 
-    fn own_report(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16, host_ms: u16, packets: u16) -> Option<Target> {
+    fn own_report(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16, host_ms: u16, packets: u16) {
         if packets > 0 {
             self.counted = true;
         }
@@ -290,7 +342,6 @@ impl Bitrate {
         }
         self.measures_queue |= queue_ms > 0;
         let queue_ms = queue_ms.saturating_sub(host_ms);
-        let before = self.t;
         self.high_queue = if queue_ms >= QUEUE_LINE_MS { self.high_queue.saturating_add(1) } else { 0 };
         if rtt_ms > 0 {
             self.min_rtt = self.min_rtt.min(rtt_ms);
@@ -306,6 +357,7 @@ impl Bitrate {
         let line = self.min_rtt as f64 + 30f64.max(self.min_rtt as f64 / 2.0);
         self.high_rtt = if self.min_rtt != u16::MAX && self.srtt > line { self.high_rtt.saturating_add(1) } else { 0 };
         let congested = (self.high_rtt >= 3 && !self.measures_queue) || self.high_queue >= 2;
+        self.congested = congested;
         let can_cut = self.last_cut.is_none_or(|t| now.saturating_sub(t) >= CUT_EVERY);
 
         if self.loss.len() == 3 && avg_loss > 20 && can_cut {
@@ -354,14 +406,12 @@ impl Bitrate {
         }
         let repair = self.repair(now);
         self.t.fec = self.t.fec.max(self.fec_floor()).max(repair);
-        (self.t != before).then_some(self.t)
     }
 
     /// Queueing and RTT as in [`Bitrate::on_report_net`]; loss by packets over about a second.
-    fn on_counted(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16, host_ms: u16, packets: u16) -> Option<Target> {
+    fn on_counted(&mut self, now: Duration, loss_permille: u16, rtt_ms: u16, queue_ms: u16, host_ms: u16, packets: u16) {
         self.measures_queue |= queue_ms > 0;
         let queue_ms = queue_ms.saturating_sub(host_ms);
-        let before = self.t;
         self.high_queue = if queue_ms >= QUEUE_LINE_MS { self.high_queue.saturating_add(1) } else { 0 };
         if rtt_ms > 0 {
             self.min_rtt = self.min_rtt.min(rtt_ms);
@@ -379,6 +429,7 @@ impl Bitrate {
         let line = self.min_rtt as f64 + 30f64.max(self.min_rtt as f64 / 2.0);
         self.high_rtt = if self.min_rtt != u16::MAX && self.srtt > line { self.high_rtt.saturating_add(1) } else { 0 };
         let congested = (self.high_rtt >= 3 && !self.measures_queue) || self.high_queue >= 2;
+        self.congested = congested;
         let can_cut = self.last_cut.is_none_or(|t| now.saturating_sub(t) >= CUT_EVERY);
         // FEC follows the measured loss: about twice it, in 5% steps, 5-50%.
         let fec_for = |loss: u32| ((5 + loss / 5).div_ceil(5) * 5).clamp(5, 50) as u8;
@@ -433,7 +484,6 @@ impl Bitrate {
         }
         let repair = self.repair(now);
         self.t.fec = self.t.fec.max(self.fec_floor()).max(repair);
-        (self.t != before).then_some(self.t)
     }
 
     fn cut(&mut self, now: Duration, by: f64) {
@@ -473,6 +523,90 @@ mod tests {
 
     fn ms(v: u64) -> Duration {
         Duration::from_millis(v)
+    }
+
+    #[test]
+    fn a_relayed_stream_stays_under_the_relays_packet_limit() {
+        let mut b = Bitrate::new(80_000, 0);
+        b.set_relayed(true);
+        for i in 1..=600u64 {
+            b.on_report_counted(ms(i * 100), 0, 40, 0, 0, 200);
+        }
+        assert_eq!(b.target().kbps, relay_kbps(b.target().fec));
+        assert!((20_000..24_000).contains(&b.target().kbps), "{:?}", b.target());
+        // The packets the host really makes, at every parity and frame rate.
+        for fec in (5..=50u8).step_by(5) {
+            for fps in [30u64, 60, 120] {
+                let frame = relay_kbps(fec) as u64 * 1000 / 8 / fps;
+                let data = (frame + 16).div_ceil(PACKET_BYTES);
+                let parity = (data / 64) * (64 * fec as u64).div_ceil(100) + (data % 64 * fec as u64).div_ceil(100);
+                let pps = (data + parity) * fps;
+                assert!(pps + 100 <= secpar_network::link::RELAY_PPS, "fec {fec} fps {fps}: {pps} packets a second and 100 of sound");
+            }
+        }
+        b.set_relayed(false);
+        for i in 601..=900u64 {
+            b.on_report_counted(ms(i * 100), 0, 40, 0, 0, 200);
+        }
+        assert_eq!(b.target().kbps, 80_000, "a direct path climbs past it");
+    }
+
+    /// A minute at 60 fps through a link of `kbps` with room for `queue_ms` of packets and random
+    /// loss. Returns (frames parity could not complete, average video kbps).
+    fn drive(kbps: f64, queue_ms: f64, loss: f64, tight: bool, seed: u32) -> (u32, u32) {
+        let mut b = Bitrate::new(36_000, 0);
+        let mut seed = 0x2545_F491u32 ^ (seed * 7919);
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f64 / u32::MAX as f64
+        };
+        let per_packet = 1200.0 * 8.0 / kbps; // ms on the wire
+        let (mut queue, mut broken, mut sum) = (0.0f64, 0, 0u64);
+        let mut again = 0;
+        let (mut sent, mut lost, mut waited, mut frames) = (0u32, 0u32, 0.0f64, 0u32);
+        for f in 0..3600u64 {
+            if !tight {
+                b.tight = None;
+            }
+            let t = b.target();
+            let data = (t.kbps as u64 * 1000 / 8 / 60).div_ceil(PACKET_BYTES) as u32;
+            let parity = (data * t.fec as u32).div_ceil(100).max(1);
+            let mut gone = 0;
+            for _ in 0..data + parity + std::mem::take(&mut again) {
+                if queue + per_packet > queue_ms || random() < loss {
+                    gone += 1;
+                } else {
+                    queue += per_packet;
+                }
+            }
+            if gone > parity { again = gone; }
+            (sent, lost, waited, frames) = (sent + data + parity, lost + gone, waited + queue, frames + 1);
+            broken += (gone > parity) as u32;
+            sum += t.kbps as u64;
+            queue = (queue - 1000.0 / 60.0).max(0.0);
+            if f % 6 == 5 {
+                let delay = (waited / frames as f64) as u16;
+                b.on_report_counted(ms(f * 1000 / 60), (lost * 1000 / sent.max(1)) as u16, 30 + delay, delay, 0, sent as u16);
+                (sent, lost, waited, frames) = (0, 0, 0.0, 0);
+            }
+        }
+        (broken, (sum / 3600) as u32)
+    }
+
+    #[test]
+    fn parity_counts_inside_the_bitrate_after_a_congestion_cut() {
+        let runs = |kbps, tight| (0..5).map(|n| drive(kbps, 40.0, 0.02, tight, n)).fold((0, 0), |a, r| (a.0 + r.0, a.1 + r.1));
+        let (old, new) = (runs(8_000.0, false), runs(8_000.0, true));
+        assert!(new.0 * 5 < old.0 * 4 && new.1 >= old.1, "a slow full link: {old:?} then {new:?}");
+        // Loss without queueing isn't a full link: the video keeps its whole bitrate.
+        let mut b = Bitrate::new(20_000, 0);
+        for i in 1..=100u64 {
+            b.on_report_counted(ms(i * 100), 80, 40, 1, 0, 200);
+        }
+        assert_eq!(b.target().kbps, START_KBPS);
+        assert!(b.target().fec >= 20);
     }
 
     #[test]
@@ -564,7 +698,7 @@ mod tests {
                 cut_at = Some(t);
             }
         }
-        assert_eq!(b.target().kbps, 10200);
+        assert_eq!(b.target().kbps, 10200 * 105 / 115, "15% parity counts inside the cut rate");
         assert!(cut_at.unwrap() >= 400, "needs the smoothed RTT high for 300 ms");
     }
 

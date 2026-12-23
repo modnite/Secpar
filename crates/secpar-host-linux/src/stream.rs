@@ -473,6 +473,7 @@ impl Stream {
                         if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
                             let host = rx_shared.host_delay.lock().unwrap().take_ms();
                             bitrate.set_peer(from.ip());
+                            bitrate.set_relayed(rx_shared.link.crosses_relay(&from));
                             if let Some(t) = bitrate.on_report_counted(begun.elapsed(), loss, rtt, queue, host, packets) {
                                 rx_shared.kbps.store(t.kbps, Ordering::Relaxed);
                                 rx_shared.fec.store(t.fec, Ordering::Relaxed);
@@ -632,6 +633,7 @@ impl Stream {
     /// our relay. When we have no relay yet, get one too so both ends talk relay-to-relay
     /// (carrier NATs), and tell the phone our relayed address.
     pub fn add_candidate(&self, peer: SocketAddr) {
+        self.shared.link.device_relay(peer);
         self.shared.link.punch([peer], PUNCH_FOR);
         self.shared.probe_to(peer);
         self.shared.link.permit_in_background(&self.shared.socket, peer);
