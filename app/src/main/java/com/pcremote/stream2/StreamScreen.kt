@@ -173,6 +173,10 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 val s = com.pcremote.remote.PeerSocket(com.pcremote.remote.PeerSocket.CLOUDFLARE_STUN)
                 nextSock.getAndSet(s)?.close()
+                // Reached from outside its network: the relay's credentials are ready by the time a direct path fails.
+                val relay = session.pc.relay
+                if (session.conn.connectedHost == com.pcremote.agent.RELAY_HOST && relay != null && com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn == null)
+                    kotlin.concurrent.thread(name = "pcr-turn-creds") { com.pcremote.remote.TurnCreds.fetch(relay) }
                 s.candidates()
             }
         }, live = { (session.conn.state.value as? com.pcremote.agent.AgentState.Online)?.caps?.contains("liverate") == true })
@@ -250,6 +254,11 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     // Each stats sample adds its round trip to the ping bars; the strip shows the ping there, not in its text.
     LaunchedEffect(stats) { if (stats.rttMs > 0) toolbar.rttHistory = (toolbar.rttHistory + stats.rttMs).takeLast(PING_HISTORY) }
     LaunchedEffect(pipe) { toolbar.rttHistory = emptyList() }
+    // The network can change mid-stream.
+    LaunchedEffect(pipe) {
+        val p = pipe ?: return@LaunchedEffect
+        while (true) { p.setWired(NetLink.wired(ctx)); delay(5_000) }
+    }
     // The bar shows the short form, as the desktop does; the full line is on the Stats for nerds page
     // (the desktop's tooltip on the same numbers).
     val strip = streaming?.let {
@@ -261,6 +270,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     // Until the first stats sample the bar says it is waiting, as the desktop does.
     toolbar.perfText = strip?.takeIf { stats.kbps > 0 || stats.fps > 0 }?.let(::compactText).orEmpty()
     toolbar.perfDetails = strip?.let(::stripText).orEmpty()
+    LaunchedEffect(stats, pipe) { toolbar.delay = pipe?.delayParts(stats).orEmpty() }
 
     // latest controller: a retry builds a new one, and handlers created earlier must reach it
     val currentController by rememberUpdatedState(controller)

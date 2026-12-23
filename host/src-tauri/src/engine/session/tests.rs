@@ -23,25 +23,24 @@ fn idle_frames_are_capped_independently_of_stream_rate() {
 #[test]
 fn packet_schedule_finishes_systematic_data_at_the_same_offset_for_every_size() {
     for size in [1, 1200, 4800, 8400, 9600, 20_000, 80_000, 160_000, 400_000] {
-        for fec in [5, 20, 50] {
+        for (fec, spread) in [5, 20, 50].into_iter().flat_map(|f| [1u8, 2, 3].map(|s| (f, s))) {
             let data:Vec<u8>=(0..size).map(|i|(i%251) as u8).collect();
             let fh=FrameHeader{refresh: false, len:size as u32,capture_us:0,keyframe:true,codec:Codec::H264};
             let packets=packetize(0,&fh,&data,fec);
-            let (width,offset)=video_packet_schedule(&packets);
+            let (width,lead)=video_packet_schedule(&packets,spread);let lead=lead.as_millis() as u64;
             let mut shards=vec![None;packets.len()];
             let mut completed=None;
             for (batch,chunk) in packets.chunks(width).enumerate() {
                 for (h,payload) in chunk {shards[h.frag as usize]=Some(payload.clone());}
                 if let Some(frame)=assemble(packets[0].0.k as usize,fec,shards.clone()) {
-                    completed=Some((offset+batch as u64,frame));break;
+                    completed=Some((batch as u64,frame));break;
                 }
             }
             let (at,(header,payload))=completed.expect("a lossless frame must assemble");
-            assert_eq!(at,3,"size={size} fec={fec}");
+            assert_eq!(at,lead,"size={size} fec={fec} spread={spread}");assert!(lead<=spread as u64);
             assert_eq!(header,fh);assert_eq!(payload,data);
             let batches=packets.len().div_ceil(width);
-            assert!(batches<=4);
-            assert!(offset+(batches-1) as u64<=4,"parity must remain within the pacing window");
+            assert!(batches<=spread as usize+1);
         }
     }
 }
@@ -65,7 +64,7 @@ const KEY: [u8; 32] = [7; 32];
 #[ignore = "Requires an unlocked Windows desktop and hardware encoders; run explicitly"]
 fn concurrent_hardware_streams_deliver_independent_video() {
     fn start(codecs: Vec<String>) -> (StreamSession, Arc<AtomicBool>, std::thread::JoinHandle<u32>) {
-        let params=Params{w:640,h:360,fps:30,codecs,max_kbps:3000,audio:false,cands:vec![],public:None,display:String::new(),gate:None,encoder:Default::default(),rect:Default::default(),chroma444:false,mic:Default::default(),cam:Default::default()};
+        let params=Params{w:640,h:360,fps:30,codecs,max_kbps:3000,audio:false,cands:vec![],public:None,display:String::new(),gate:None,encoder:Default::default(),rect:Default::default(),chroma444:false,mic:Default::default(),cam:Default::default(),device:String::new()};
         let (ready,session)=StreamSession::start(params,IpAddr::from([127,0,0,1]),Arc::new(|_|{}),Box::new(|_|{})).expect("Concurrent hardware stream must start");
         let ServerMsg::StreamReady{port,session:sid,key,codec,..}=ready else {panic!("Missing stream readiness")};
         eprintln!("Concurrent hardware stream opened: {codec}");
@@ -86,7 +85,7 @@ fn concurrent_hardware_streams_deliver_independent_video() {
     let (second,stop_second,read_second)=start(vec!["h264".into()]);
     let (third,stop_third,read_third)=start(vec!["h264".into()]);
     assert_eq!(SharedCapture::active_source_count(),1,"All viewers share one monitor capture");
-    let overflow=Params{w:640,h:360,fps:30,codecs:vec!["h264".into()],max_kbps:3000,audio:false,cands:vec![],public:None,display:String::new(),gate:None,encoder:Default::default(),rect:Default::default(),chroma444:false,mic:Default::default(),cam:Default::default()};
+    let overflow=Params{w:640,h:360,fps:30,codecs:vec!["h264".into()],max_kbps:3000,audio:false,cands:vec![],public:None,display:String::new(),gate:None,encoder:Default::default(),rect:Default::default(),chroma444:false,mic:Default::default(),cam:Default::default(),device:String::new()};
     assert!(matches!(StreamSession::start(overflow,IpAddr::from([127,0,0,1]),Arc::new(|_|{}),Box::new(|_|{})),Err(ServerMsg::StreamError{code,..}) if code=="connection_limit"));
     std::thread::sleep(Duration::from_secs(1));
     stop_first.store(true,Ordering::Relaxed); let first_packets=read_first.join().unwrap(); drop(first);
@@ -310,7 +309,7 @@ fn loopback(chroma444: bool) {
     } else {
         (1280, 720, 10_000)
     };
-    let p = Params { w, h, fps: 60, codecs: vec!["h264".into()], max_kbps, audio: true, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444, mic: Default::default(), cam: Default::default() };
+    let p = Params { w, h, fps: 60, codecs: vec!["h264".into()], max_kbps, audio: true, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444, mic: Default::default(), cam: Default::default(), device: String::new() };
     let notify: Notify = Arc::new(|_| {});
     let (ready, session) = match StreamSession::start(p, IpAddr::from([127, 0, 0, 1]), notify, Box::new(|_| {})) {
         Ok(r) => r,
@@ -520,7 +519,7 @@ fn resize_mid_stream_announces_the_new_size() {
             log.lock().unwrap().push((w, h));
         }
     });
-    let p = Params { w: 1280, h: 720, fps: 60, codecs: vec!["h264".into()], max_kbps: 10000, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444: false, mic: Default::default(), cam: Default::default() };
+    let p = Params { w: 1280, h: 720, fps: 60, codecs: vec!["h264".into()], max_kbps: 10000, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444: false, mic: Default::default(), cam: Default::default(), device: String::new() };
     let (ready, session) = match StreamSession::start(p, IpAddr::from([127, 0, 0, 1]), notify, Box::new(|_| {})) {
         Ok(r) => r,
         Err(e) => return eprintln!("no stream on this PC: {e:?}"),
@@ -619,6 +618,22 @@ fn the_send_slot_follows_the_encoder_but_stays_between_5_and_10_ms() {
 }
 
 #[test]
+fn a_shorter_spread_takes_its_time_off_the_send_slot() {
+    let (ms, us) = (Duration::from_millis, Duration::from_micros);
+    let t = Instant::now();
+    let mut b = Budget::new(stream_interval(60, None));
+    for _ in 0..120 { b.add(us(3_600)); }
+    assert_eq!(b.review(t + ms(2_100)), Some(us(8_500)));
+    assert_eq!(b.spread(1), None, "waits for the review");
+    assert_eq!(b.review(t + ms(4_200)), Some(us(6_500)));
+    // Back to 3 ms: the packets need the room at once.
+    assert_eq!(b.spread(3), Some(us(8_500)));
+    assert_eq!(b.spread(3), None);
+    for _ in 0..120 { b.add(us(200)); }
+    b.spread(1);
+    assert_eq!(b.review(t + ms(6_300)), Some(ms(3)));
+}
+#[test]
 fn full_colour_waits_longer_after_each_drop() {
     let secs: Vec<u64> = (1..=6).map(|d| colour_back_after(d).as_secs()).collect();
     assert_eq!(secs, [60, 120, 240, 480, 480, 480]);
@@ -654,7 +669,7 @@ struct Watched {
 impl Watched {
     /// None without a desktop or an encoder.
     fn start(fps: u32, max_kbps: u32, chroma444: bool) -> Option<Watched> {
-        let p = Params { w: 1280, h: 720, fps, codecs: vec!["h264".into()], max_kbps, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444, mic: Default::default(), cam: Default::default() };
+        let p = Params { w: 1280, h: 720, fps, codecs: vec!["h264".into()], max_kbps, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444, mic: Default::default(), cam: Default::default(), device: String::new() };
         let ready = Arc::new(Mutex::new(Vec::new()));
         let log = ready.clone();
         let notify: Notify = Arc::new(move |m| {

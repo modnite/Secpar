@@ -635,6 +635,7 @@ impl App {
                             let details=self.audio.as_ref().map(|a|a.details());
                             egui::Frame::new().inner_margin(egui::Margin{left:FOOTER_LEFT as i8,right:FOOTER_LEFT as i8,top:4,bottom:4}).show(ui,|ui|{
                                 ui.spacing_mut().item_spacing.y=4.;
+                                delay_rows(ui,&self.delay);
                                 ui.label(egui::RichText::new("Video").size(11.).color(MUTED));
                                 ui.label(egui::RichText::new(full.replace("   ·   ","\n")).size(12.).color(TEXT));
                                 ui.add_space(6.);
@@ -657,6 +658,33 @@ impl App {
         self.stream_menu_bounds=Some(panel.response.rect);
         chosen
     }
+}
+
+/// The whole delay, then a bar for each part of it.
+fn delay_rows(ui:&mut egui::Ui,parts:&[(&'static str,f32)]) {
+    if parts.is_empty() {return;}
+    let font=FontId::proportional(12.);
+    let total:f32=parts.iter().map(|p|p.1).sum();
+    let longest=parts.iter().map(|p|p.1).fold(1.,f32::max);
+    let width=|ui:&egui::Ui,text:&str|ui.painter().layout_no_wrap(text.to_string(),font.clone(),TEXT).size().x;
+    let name=parts.iter().map(|p|width(ui,p.0)).fold(0.,f32::max);
+    let value=parts.iter().map(|p|width(ui,&crate::delay::label(p.1))).fold(width(ui,&crate::delay::label(total)),f32::max);
+    let mut line=|name_text:&str,ms:f32,bar:bool| {
+        let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),16.),Sense::hover());
+        let y=rect.center().y;
+        let label=crate::delay::label(ms);
+        ui.painter().text(egui::pos2(rect.left(),y),Align2::LEFT_CENTER,name_text,if bar {font.clone()} else {FontId::proportional(11.)},if bar {TEXT} else {MUTED});
+        ui.painter().text(egui::pos2(rect.right(),y),Align2::RIGHT_CENTER,&label,font.clone(),TEXT);
+        if bar {
+            let (left,right)=(rect.left()+name+10.,rect.right()-value-10.);
+            let end=left+((right-left)*ms/longest).max(2.);
+            ui.painter().rect_filled(Rect::from_min_max(egui::pos2(left,y-4.),egui::pos2(end,y+4.)),2.,design::c().stream_accent);
+        }
+        response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Label,true,format!("{name_text} {label}")));
+    };
+    line("Delay",total,false);
+    for (text,ms) in parts {line(text,*ms,true);}
+    ui.add_space(6.);
 }
 
 /// What a row in More asks the bar to do.

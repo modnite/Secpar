@@ -371,6 +371,7 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
                     state.display = display.id; a.selectDisplay(display.id); close()
                 } }
                 MenuPage.STATS -> {
+                    DelayRows(state.delay)
                     if (state.perfDetails.isNotEmpty()) {
                         Text(StreamMenuModel.VIDEO_HEADING, color = MenuColors.muted, fontSize = 12.sp,
                             modifier = Modifier.fillMaxWidth().padding(start = MenuTokens.ICON_X.dp, end = MenuTokens.ICON_X.dp, top = 6.dp))
@@ -445,6 +446,32 @@ private fun MenuPills(options: List<String>, chosen: Int, onPick: (Int) -> Unit)
                 Text(text, color = if (on) c.onAccent else MenuColors.text, fontSize = 12.sp, maxLines = 1,
                     fontWeight = if (on) androidx.compose.ui.text.font.FontWeight.Bold else null)
             }
+        }
+    }
+}
+
+/** The whole delay, then a bar for each part of it, as on the desktop. */
+@Composable
+private fun DelayRows(parts: List<Pair<String, Float>>) {
+    if (parts.isEmpty()) return
+    val longest = parts.maxOf { it.second }.coerceAtLeast(1f)
+    val label = com.pcremote.prs.Delay::label
+    Column(Modifier.fillMaxWidth().padding(horizontal = MenuTokens.ICON_X.dp).padding(top = 6.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(Modifier.semantics(mergeDescendants = true) {}) {
+            Text("Delay", color = MenuColors.muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+            Text(label(parts.map { it.second }.sum()), color = MenuColors.text, fontSize = 12.sp)
+        }
+        // One column of names and one of values, each as wide as its longest text.
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) { parts.forEach { Text(it.first, color = MenuColors.text, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1) } }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                parts.forEach { (_, ms) ->
+                    Box(Modifier.fillMaxWidth().height(with(androidx.compose.ui.platform.LocalDensity.current) { 16.sp.toDp() }), contentAlignment = Alignment.CenterStart) {
+                        Box(Modifier.fillMaxWidth(ms / longest).widthIn(min = 2.dp).height(8.dp).background(LocalMidnight.current.accent, RoundedCornerShape(2.dp)))
+                    }
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp), horizontalAlignment = Alignment.End) { parts.forEach { Text(label(it.second), color = MenuColors.text, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1) } }
         }
     }
 }

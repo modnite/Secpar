@@ -11,7 +11,7 @@ use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicBool, Orderin
 #[derive(Debug)]
 pub enum Failure { Backpressure, Device }
 
-struct Pending { pts: u64, generation: u64, submitted: Instant, limit: Duration }
+struct Pending { pts: u64, capture_us: u64, generation: u64, submitted: Instant, limit: Duration }
 
 #[derive(Default)]
 struct DecodeTimes(VecDeque<(Instant, bool)>);
@@ -88,7 +88,7 @@ impl Hardware {
     /// particular frame, and a final picture is delivered even if input goes idle.
     pub fn enable_async_output(
         &mut self,
-        deliver: impl Fn(u64, Picture) + Send + Sync + 'static,
+        deliver: impl Fn(u64, u64, Picture) + Send + Sync + 'static,
         wake_worker: impl Fn() + Send + Sync + 'static,
     ) {
         let wake_worker = Arc::new(wake_worker);
@@ -142,7 +142,7 @@ impl Hardware {
                 if exceeded && !slow.swap(true, Ordering::AcqRel) {
                     wake_worker();
                 }
-                deliver(frame.generation,image);
+                deliver(frame.generation,frame.capture_us,image);
                 Ok(gst::FlowSuccess::Ok)
             })();
             if result.is_err() { failed.store(true, Ordering::Release); wake_worker(); }
@@ -205,7 +205,7 @@ impl Hardware {
         data.set_duration(gst::ClockTime::from_nseconds(1_000_000_000/fps.clamp(1,240) as u64));
         if self.asynchronous {
             // Publish metadata before push_buffer: output may run immediately.
-            self.pending.lock().unwrap().push_back(Pending{pts,generation,submitted:Instant::now(),limit:Duration::from_secs_f64(1.5 / fps.clamp(1,240) as f64)});
+            self.pending.lock().unwrap().push_back(Pending{pts,capture_us,generation,submitted:Instant::now(),limit:Duration::from_secs_f64(1.5 / fps.clamp(1,240) as f64)});
         }
         self.input.push_buffer(buffer).map_err(|_| Failure::Device)?;
         if self.asynchronous {return Ok(None);}

@@ -26,6 +26,9 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
     private var gapCaptureUs: Long? = null
     private var firstBufferedAtUs: Long? = null
     private var lastPacketId: Int? = null
+    private var lastCaptureUs = 0L
+    /** The first packet after the host was silent: the output ran out of sound, not of packets. */
+    private var pauseCaptureUs: Long? = null
     @Volatile internal var recoveries = 0; private set
     @Volatile internal var staleFrames = 0; private set
     @Volatile internal var lastQueuedAgeUs = 0L; private set
@@ -73,7 +76,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
     private val info = MediaCodec.BufferInfo()
     private var pcm = ByteArray(0)
     @Volatile private var dead = false
-    /** Muted plays silence: the output keeps its timing, so unmuting is instant and in sync. */
+    /** What still arrives while muted plays as silence; the host stops sending it. */
     @Volatile private var muted = false
 
     /** Stream volume on this device, 0 to 1, set in the stream bar. */
@@ -152,7 +155,8 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         inputAgeUs = captureToLocalUs(packet.captureUs)?.let { System.nanoTime() / 1000 - it } ?: 0
         if (lastPacketId?.let { packet.id - it <= 0 } == true) return
         if (lastPacketId?.let { packet.id - it > 1 } == true) gapCaptureUs = packet.captureUs
-        lastPacketId = packet.id
+        if (lastPacketId?.let { SoundPause.before(it, lastCaptureUs, packet.id, packet.captureUs) } == true) pauseCaptureUs = packet.captureUs
+        lastPacketId = packet.id; lastCaptureUs = packet.captureUs
         if (codec == null) start()
         val c = codec!!
         val t = track!!
@@ -209,6 +213,11 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
                 val decision = AudioPlayout.decide(captureUs, nowUs, queued)
                 if (decision.reset && (playing || writer.writtenFrames > 0)) resetOutput(t, if (decision.discard) "stale-packet" else "latency-budget", decodedAgeUs, queued)
                 if (decision.discard) { staleFrames++; continue }
+                if (pauseCaptureUs?.let { hostCaptureUs >= it } == true) {
+                    pauseCaptureUs = null
+                    // Start afresh before writing: what is written behind the output's position is lost.
+                    if (playing && (queued == 0L || t.behind())) resetOutput(t, "host-silent", decodedAgeUs, queued)
+                }
                 // A low-latency output reads at exactly the incoming rate, so a backlog from startup or a
                 // network burst would stay for good. Skip a packet instead; the next one is blended in.
                 if (playing) reserve.playing(nowUs)
@@ -275,7 +284,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         fading = true
         previousLeft = 0; previousRight = 0
         firstBufferedAtUs = null
-        gapCaptureUs = null
+        gapCaptureUs = null; pauseCaptureUs = null
     }
 
     private fun recoverAudio(failure: Throwable) {
