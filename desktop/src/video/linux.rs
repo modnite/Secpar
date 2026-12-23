@@ -1,4 +1,5 @@
 use crate::picture::Picture;
+pub mod surface;
 use super::AsyncFault;
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
@@ -30,6 +31,11 @@ impl DecodeTimes {
 }
 
 pub struct Hardware {
+    factory: String,
+    /// Pictures stay on the graphics card for the window to draw (`surface`).
+    keep: bool,
+    /// The window can't draw them: this pipeline should be opened again with copies.
+    copies: Arc<AtomicBool>,
     pipeline: gst::Pipeline,
     input: AppSrc,
     output: AppSink,
@@ -50,13 +56,23 @@ pub struct Hardware {
     times: Arc<Mutex<DecodeTimes>>,
 }
 impl Hardware {
-    pub fn open(factory: &str) -> Result<Self, ()> {
+    /// Leaves pictures on the graphics card when the window can draw them from there.
+    pub fn open_for_window(factory: &str) -> Result<Self, ()> {
+        if factory=="vah264dec" && crate::gpu::interop_usable() && surface::available() {
+            if let Ok(hardware)=Self::open_with(factory,true) {return Ok(hardware);}
+        }
+        Self::open(factory)
+    }
+    pub fn open(factory: &str) -> Result<Self, ()> {Self::open_with(factory,false)}
+    pub fn reopen_copying(&self) -> Result<Self, ()> {Self::open(&self.factory)}
+    pub(crate) fn open_with(factory: &str, keep: bool) -> Result<Self, ()> {
         gst::init().map_err(|_| ())?;
-        let description = format!("appsrc name=input is-live=true format=time block=false max-buffers=8 caps=video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! {factory} ! videoconvert ! video/x-raw,format=NV12 ! appsink name=output sync=false max-buffers=1 drop=true enable-last-sample=false");
+        let output=if keep {"video/x-raw(memory:VAMemory),format=NV12"} else {"videoconvert ! video/x-raw,format=NV12"};
+        let description = format!("appsrc name=input is-live=true format=time block=false max-buffers=8 caps=video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! {factory} ! {output} ! appsink name=output sync=false max-buffers=1 drop=true enable-last-sample=false");
         let pipeline = gst::parse::launch(&description).map_err(|_| ())?.downcast::<gst::Pipeline>().map_err(|_| ())?;
         let input = pipeline.by_name("input").ok_or(())?.downcast::<AppSrc>().map_err(|_| ())?;
         let output = pipeline.by_name("output").ok_or(())?.downcast::<AppSink>().map_err(|_| ())?;
-        let hardware = Self { pipeline, input, output, sequence:0, epoch:None, last_pts:None,
+        let hardware = Self { factory:factory.to_string(), keep, copies:Arc::default(), pipeline, input, output, sequence:0, epoch:None, last_pts:None,
             asynchronous:false, pending:Arc::new(Mutex::new(VecDeque::new())), failed:Arc::new(AtomicBool::new(false)), progressed:Arc::new(AtomicBool::new(false)), warmed:Arc::new(AtomicBool::new(false)), since:Instant::now(),
             slow:Arc::new(AtomicBool::new(false)), times:Arc::default() };
         hardware.pipeline.set_state(gst::State::Playing).map_err(|_| ())?;
@@ -91,11 +107,23 @@ impl Hardware {
         let warmed=self.warmed.clone();
         let slow=self.slow.clone();
         let times=self.times.clone();
+        let keep=self.keep;
+        let copies=self.copies.clone();
         self.output.set_callbacks(AppSinkCallbacks::builder().new_sample(move |sink| {
             let result=(|| {
                 let sample=sink.pull_sample().map_err(|_| gst::FlowError::Error)?;
                 let pts=sample.buffer().and_then(|b|b.pts()).ok_or(gst::FlowError::Error)?.nseconds();
-                let image=picture(&sample).map_err(|_| gst::FlowError::Error)?;
+                let mut kept=None;
+                if keep {
+                    if crate::gpu::interop_usable() {
+                        kept=surface::Surface::take(&sample).map_err(|reason|crate::gpu::copy_from_now_on(&reason)).ok();
+                    }
+                    if kept.is_none() && !copies.swap(true,Ordering::AcqRel) {wake_worker();}
+                }
+                let image=match kept {
+                    Some(surface)=>Picture::on_gpu(surface.size,Arc::new(surface)),
+                    None=>picture(&sample).map_err(|_| gst::FlowError::Error)?,
+                };
                 let frame={
                     let mut queued=pending.lock().unwrap();
                     let at=queued.iter().position(|p|p.pts==pts).ok_or(gst::FlowError::Error)?;
@@ -122,6 +150,8 @@ impl Hardware {
     pub(super) fn async_fault(&self) -> Option<AsyncFault> {
         if self.failed.load(Ordering::Acquire) {
             Some(AsyncFault::Device)
+        } else if self.copies.load(Ordering::Acquire) {
+            Some(AsyncFault::Copies)
         } else {
             self.slow.load(Ordering::Acquire).then_some(AsyncFault::Slow)
         }
@@ -180,7 +210,7 @@ impl Hardware {
 fn picture(sample:&gst::Sample)->Result<Picture,()> {
     let info=VideoInfo::from_caps(sample.caps().ok_or(())?).map_err(|_| ())?;
     let (w,h)=(info.width() as usize,info.height() as usize);
-    if w==0 || h==0 || w>8192 || h>8192 || w*h>4096*2160 {return Err(());}
+    if !crate::picture::valid(w,h) {return Err(());}
     let frame=VideoFrameRef::from_buffer_ref_readable(sample.buffer().ok_or(())?,&info).map_err(|_| ())?;
     let strides=frame.plane_stride();
     if strides[0]<0 || strides[1]<0 {return Err(());}

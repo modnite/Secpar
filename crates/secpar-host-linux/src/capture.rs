@@ -204,6 +204,14 @@ fn description(
     } else {
         format!("{convert} ! {scale} ! videorate drop-only=true ! capsfilter name=size caps=video/x-raw,format={},framerate={fps}/1{resolution}",encoder.raw)
     };
+    whole_chain(source, &convert, encoder)
+}
+/// `description` with the graphics card converting (`convert`). Packed 4:4:4 stays on the processor.
+fn description_on_card(source: &str, encoder: &Encoder, options: &VideoOptions, native: (u32, u32), path: crate::convert::Path) -> String {
+    let size = (options.width != 0 && options.height != 0).then(|| fit(native, (options.width, options.height)));
+    whole_chain(source, &path.chain(size, options.fps.clamp(1, 120)), encoder)
+}
+fn whole_chain(source: &str, convert: &str, encoder: &Encoder) -> String {
     // The converted frames go through a tee: another viewer's own encoder hangs off it (`add_lane`).
     format!("{source} ! queue name=isolate leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! {convert} ! tee name=split allow-not-linked=true ! {} ! appsink name=output sync=false max-buffers=2 drop=false enable-last-sample=false", encoder_tail(encoder, &encoder.properties, "encoder"))
 }
@@ -312,6 +320,9 @@ pub struct Capture {
     lanes: Vec<Lane>,
     next_lane: u32,
     packed: bool,
+    /// The graphics card converts the frames (`convert`).
+    on_card: bool,
+    race: crate::convert::Race,
     native: (u32, u32),
     size: (u32, u32),
     fps: u32,
@@ -372,7 +383,16 @@ impl Capture {
             if only.is_some_and(|o| o != encoder.factory) || gst::ElementFactory::find(encoder.factory).is_none() {
                 continue;
             }
-            let pipeline = match gst::parse::launch(&description(source, &encoder, &options, native, packed)) {
+            let card = (!packed)
+                .then(|| crate::convert::choose(encoder.factory, source, native, fit(native, (options.width, options.height)), options.fps.clamp(1, 120)))
+                .flatten();
+            let mut card_failed = false;
+            for path in card.map(Some).into_iter().chain([None]) {
+            let text = match path {
+                Some(path) => description_on_card(source, &encoder, &options, native, path),
+                None => description(source, &encoder, &options, native, packed),
+            };
+            let pipeline = match gst::parse::launch(&text) {
                 Ok(p) => match p.downcast::<gst::Pipeline>() {
                     Ok(p) => p,
                     Err(_) => {failures.push(format!("{}: invalid capture pipeline",encoder.factory));continue;}
@@ -387,7 +407,7 @@ impl Capture {
                 None => None,
                 Some(src) => {
                     let keepalive = Duration::from_millis((2000 / options.fps.clamp(1, 120)).max(10) as u64);
-                    match screen_feed(&portal).and_then(|(fd, node, hub)| crate::pwscreen::start(fd, node, src, keepalive, hub)) {
+                    match screen_feed(&portal).and_then(|(fd, node, hub)| crate::pwscreen::start(fd, node, src, keepalive, hub, if path.is_some_and(|p| p.dmabuf) { crate::convert::layouts() } else { Vec::new() })) {
                         Ok(screen) => Some(screen),
                         Err(error) => {
                             failures.push(format!("{}: {error}", encoder.factory));
@@ -425,6 +445,8 @@ impl Capture {
                 lanes: Vec::new(),
                 next_lane: 1,
                 packed,
+                on_card: path.is_some(),
+                race: Default::default(),
                 native,
                 size: if packed { packed_size(native, &options) } else { fit(native, (options.width, options.height)) },
                 fps: options.fps.clamp(1, 120),
@@ -436,19 +458,24 @@ impl Capture {
             };
             // Establish negotiated pixel dimensions before sending stream.ready. The
             // portal's logical size is not necessarily its pixel size on HiDPI.
-            match capture.pull(Duration::from_secs(2)) {
+            match capture.first_frame(Duration::from_secs(2)) {
                 Ok(Some(frame)) => {
                     // A picture smaller than the display says nothing about the display's own size.
                     if fit(native, (options.width, options.height)) == native {
                         capture.native = (frame.width, frame.height);
                     }
-                    eprintln!("secpar: capture {} {} asked {}x{} display {}x{} first frame {}x{}", encoder.factory, encoder.codec, options.width, options.height, native.0, native.1, frame.width, frame.height);
+                    eprintln!("secpar: capture {} {} asked {}x{} display {}x{} first frame {}x{}, converted on the {}", encoder.factory, encoder.codec, options.width, options.height, native.0, native.1, frame.width, frame.height, if path.is_some() { "graphics card" } else { "processor" });
                     capture.size = (frame.width, frame.height);
                     capture.first = Some(frame);
+                    if card_failed {
+                        crate::convert::give_up(failures.last().map_or("", |f| f));
+                    }
                     return Ok(capture);
                 }
                 Ok(None) => failures.push(format!("{}: no encoded frame received within 2 seconds",encoder.factory)),
                 Err(error) => failures.push(format!("{}: {error}",encoder.factory)),
+            }
+            card_failed = path.is_some();
             }
         }
         }
@@ -489,7 +516,7 @@ impl Capture {
             }
             return self.set_size_by_new_chain(wanted);
         }
-        if self.packed {
+        if self.packed || self.on_card {
             return self.set_size_by_new_chain(wanted);
         }
         self.set_size_in_place(wanted)
@@ -516,6 +543,8 @@ impl Capture {
         match Self::build(&self.source, self.native, options, self._portal.clone(), Some(self.encoder_name)) {
             Ok(mut fresh) => {
                 std::mem::swap(self, &mut fresh);
+                std::mem::swap(&mut self.race, &mut fresh.race);
+                self.race.restart();
                 // `fresh` is the old chain now and is parked when it goes out of scope
                 Some(self.size)
             }
@@ -541,7 +570,53 @@ impl Capture {
         if let Some(frame) = self.first.take() {
             return Ok(Some(frame));
         }
-        self.pull(timeout)
+        match self.pull(timeout) {
+            Err(error) => self.recover_on_processor(error),
+            Ok(Some(frame)) if self.lanes.is_empty() => Ok(Some(self.watch(frame))),
+            frame => frame,
+        }
+    }
+    /// Moves the conversion when the graphics card can't keep up (`convert::Race`). The new chain's
+    /// first frame, a key frame, then takes this one's place.
+    fn watch(&mut self, frame: EncodedFrame) -> EncodedFrame {
+        let age = crate::now_us().saturating_sub(frame.capture_us);
+        let Some(turn) = self.race.frame(self.on_card, age, self.fps, std::time::Instant::now()) else { return frame };
+        let wanted = (self.options.width, self.options.height);
+        if turn == crate::convert::Turn::TryProcessor {
+            crate::convert::give_up("the graphics card is slow");
+        } else {
+            crate::convert::forgive();
+        }
+        let moved = (!is_va(self.encoder_name) || VA_CHAINS.load(Ordering::Relaxed) < MAX_VA_CHAINS) && self.set_size_by_new_chain(wanted).is_some();
+        if !moved {
+            self.race.settle();
+            crate::convert::forgive();
+        }
+        self.first.take().unwrap_or(frame)
+    }
+    /// Waits for a new chain's first frame, and stops waiting as soon as the chain fails.
+    fn first_frame(&self, timeout: Duration) -> Result<Option<EncodedFrame>, String> {
+        let until = std::time::Instant::now() + timeout;
+        loop {
+            match self.pull(Duration::from_millis(100)) {
+                Ok(None) if std::time::Instant::now() < until => {}
+                other => return other,
+            }
+        }
+    }
+    /// A stream that fails while the graphics card converts goes on with the processor doing it.
+    fn recover_on_processor(&mut self, error: String) -> Result<Option<EncodedFrame>, String> {
+        if !self.on_card || !self.lanes.is_empty() {
+            return Err(error);
+        }
+        crate::convert::give_up(&error);
+        let wanted = (self.options.width, self.options.height);
+        // Its first frame is a key frame.
+        if self.set_size_by_new_chain(wanted).is_none() {
+            crate::convert::forgive();
+            return Err(error);
+        }
+        Ok(self.first.take())
     }
     fn pull(&self, timeout: Duration) -> Result<Option<EncodedFrame>, String> {
         self.pull_from(&self.sink, &self.times, timeout)
@@ -650,7 +725,8 @@ impl Capture {
             .current_running_time()
             .map(|t| t.nseconds())
             .unwrap_or(0);
-        // Through the segment: x264enc shifts its timestamps and says so there.
+        // Through the segment: the encoders shift their timestamps by hours and say so there. Read
+        // without it, every picture looked as if it had been captured just now.
         let shown = buffer.pts().map(|p| {
             sample.segment().and_then(|s| s.downcast_ref::<gst::ClockTime>()).and_then(|s| s.to_running_time(p)).unwrap_or(p)
         });
@@ -709,13 +785,16 @@ fn reserve_va_chain(chains: &AtomicUsize) -> bool {
 /// paused and parked instead, freed when the host exits; the others are torn down.
 fn discard(pipeline: gst::Pipeline, encoder: &str) {
     if is_va(encoder) {
-        let _ = pipeline.set_state(gst::State::Paused);
-        if let Ok(mut parked) = PARKED.lock() {
-            parked.push(pipeline);
-        }
-        return;
+        return park(pipeline);
     }
     let _ = pipeline.set_state(gst::State::Null);
+}
+/// Pauses a pipeline and keeps it until the host exits.
+pub(crate) fn park(pipeline: gst::Pipeline) {
+    let _ = pipeline.set_state(gst::State::Paused);
+    if let Ok(mut parked) = PARKED.lock() {
+        parked.push(pipeline);
+    }
 }
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -1036,6 +1115,27 @@ mod tests {
         assert!(wait_for_size(&mut capture, 320, 180), "frames at the display size again");
     }
     #[test]
+    fn frames_carry_the_time_they_were_captured() {
+        gst::init().unwrap();
+        for factory in ["x264enc", "openh264enc"] {
+            if gst::ElementFactory::find(factory).is_none() {
+                continue;
+            }
+            let options = VideoOptions { encoder: "software".into(), fps: 30, ..sample_options() };
+            // Every picture spends 50 ms on its way to the encoder.
+            let source = "videotestsrc is-live=true pattern=ball ! video/x-raw,width=320,height=180 ! identity sleep-time=50000";
+            let mut capture = Capture::build(source, (320, 180), options, None, Some(factory)).unwrap();
+            let mut ages = Vec::new();
+            while ages.len() < 20 {
+                if let Some(f) = capture.next_frame(Duration::from_millis(500)).unwrap() {
+                    ages.push(crate::now_us().saturating_sub(f.capture_us) / 1000);
+                }
+            }
+            let mean = ages[5..].iter().sum::<u64>() / 15;
+            assert!((25..400).contains(&mean), "{factory}: {ages:?} ms");
+        }
+    }
+    #[test]
     fn a_new_chain_takes_over_without_touching_the_display_size() {
         let mut capture = synthetic(VideoOptions { width: 0, height: 0, fps: 30, kbps: 2000, codecs: vec!["h264".into()], encoder: "auto".into(), preset: "fast".into(), chroma444: false });
         let native = capture.native;
@@ -1045,6 +1145,70 @@ mod tests {
         assert!(first.key && (first.width, first.height) == (160, 90));
         assert_eq!(capture.set_size_by_new_chain((0, 0)), Some((320, 180)));
         assert!(wait_for_size(&mut capture, 320, 180));
+    }
+    /// A real desktop's stream (its PipeWire node in SECPAR_TEST_NODE), taken as DMA-BUFs and then as copies.
+    /// scripts/test-linux-screen.sh starts a headless desktop for it.
+    #[test]
+    #[ignore = "needs a graphics card with VA-API and a desktop"]
+    fn desktop_live_pictures_stay_on_the_card() {
+        gst::init().unwrap();
+        let node: u32 = std::env::var("SECPAR_TEST_NODE").expect("SECPAR_TEST_NODE").parse().unwrap();
+        let hub = Arc::new(crate::pwscreen::Hub::default());
+        *FEED.lock().unwrap() = Some((node, hub.clone()));
+        let ticks = || {
+            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            let rest: Vec<u64> = stat.rsplit_once(')').unwrap().1.split_whitespace().skip(11).take(2).map(|n| n.parse().unwrap()).collect();
+            rest[0] + rest[1]
+        };
+        for (card, size) in [(true, (0, 0)), (false, (0, 0)), (true, (1280, 720)), (false, (1280, 720))] {
+            if card { crate::convert::forgive() } else { crate::convert::give_up("comparing") }
+            let options = VideoOptions { width: size.0, height: size.1, encoder: "vaapi".into(), ..sample_options() };
+            let started = std::time::Instant::now();
+            let mut capture = Capture::from_source(crate::pwscreen::SOURCE, (1920, 1080), options, None).unwrap();
+            assert_eq!(capture.on_card, card);
+            let (start, before, start_up) = (std::time::Instant::now(), ticks(), started.elapsed());
+            let (mut frames, mut age) = (0u64, 0u64);
+            while start.elapsed() < Duration::from_secs(6) {
+                if let Ok(Some(f)) = capture.next_frame(Duration::from_millis(200)) {
+                    frames += 1;
+                    age += crate::now_us().saturating_sub(f.capture_us);
+                }
+            }
+            let secs = start.elapsed().as_secs_f64();
+            eprintln!("{} {:?}: {:.1} fps, {:.1} ms from capture to encoded, processor {:.0}%, started in {} ms, pointer {}",
+                if card { "graphics card" } else { "processor" }, capture.size(), frames as f64 / secs, age as f64 / frames.max(1) as f64 / 1000.0,
+                (ticks() - before) as f64 / secs, start_up.as_millis(), hub.live());
+            assert!(frames > 60, "{frames} frames");
+        }
+    }
+    /// The whole chain on a computer with a graphics card: `cargo test --lib graphics_card -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a graphics card with VA-API"]
+    fn the_graphics_card_converts_a_stream_through_a_resize_a_second_viewer_and_a_failure() {
+        gst::init().unwrap();
+        let options = VideoOptions { width: 1280, height: 720, fps: 60, kbps: 8000, codecs: vec!["h264".into()], encoder: "vaapi".into(), preset: "fast".into(), chroma444: false };
+        let mut capture = Capture::from_source("videotestsrc is-live=true pattern=smpte ! video/x-raw,format=BGRx,width=1920,height=1080,framerate=60/1 ! vapostproc ! video/x-raw(memory:DMABuf),format=DMA_DRM", (1920, 1080), options, None).unwrap();
+        assert!(capture.on_card, "{} converts on the processor", capture.encoder_name());
+        assert!(wait_for_size(&mut capture, 1280, 720));
+        assert_eq!(capture.set_size((0, 0)), Some((1920, 1080)));
+        assert!(capture.on_card && wait_for_size(&mut capture, 1920, 1080));
+        let lane = capture.add_lane(2000).expect("a second encoder");
+        let (first, second) = frames(&mut capture, lane, 30);
+        assert!(first.len() >= 30 && second.len() >= 30, "{} and {}", first.len(), second.len());
+        capture.remove_lane(lane);
+        // Only the failure may move it, not the race between the two ways.
+        capture.race.settle();
+        assert!(capture.on_card, "the graphics card fell behind before the failure");
+        let source = capture.pipeline.by_name("isolate").unwrap();
+        source.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop);
+        gst::element_error!(source, gst::StreamError::Failed, ["a failure for the test"]);
+        // Pictures made before the failure come out first.
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while capture.on_card && std::time::Instant::now() < until {
+            capture.next_frame(Duration::from_millis(100)).expect("the stream goes on");
+        }
+        assert!(!capture.on_card, "with the processor converting");
+        assert!(wait_for_size(&mut capture, 1920, 1080));
     }
     #[test]
     fn a_size_change_never_reaches_the_pipewire_source() {

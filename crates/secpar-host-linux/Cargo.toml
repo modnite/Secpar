@@ -25,6 +25,7 @@ ashpd = { version = "0.13.13", features = ["remote_desktop", "screencast"] }
 gstreamer = "0.24.5"
 gstreamer-app = "0.24.5"
 gstreamer-video = "0.24.5"
+gstreamer-allocators = "0.24.5"
 opus = "0.4.0"
 get_if_addrs = "0.5.3"
 # Already in the build through ashpd, with the same features; used directly for MPRIS.
