@@ -7,3 +7,7 @@ add_library(secparaudio SHARED secpar_audio.c)
 target_compile_definitions(secparaudio PRIVATE __ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__)
 target_compile_options(secparaudio PRIVATE -Werror=unguarded-availability)
 target_link_libraries(secparaudio aaudio log)
+
+# The error correction's arithmetic on the processor's vector instructions.
+add_library(secparfec SHARED secpar_fec.c)
+target_compile_options(secparfec PRIVATE -O3)

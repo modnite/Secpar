@@ -39,6 +39,9 @@ incremental = false
 [profile.dev.package.reed-solomon-erasure]
 opt-level = 3
 
+[profile.dev.package.secpar-stream]
+opt-level = 3
+
 [profile.release]
 opt-level = "z"
 lto = true
@@ -54,6 +57,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.reed-solomon-erasure]
+opt-level = 3
+
+[profile.release.package.secpar-stream]
 opt-level = 3
 
 # The camera's JPEG encoding runs 30 times a second.

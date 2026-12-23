@@ -3,6 +3,7 @@
 pub mod crypt;
 pub mod fec;
 pub mod frame;
+mod gf;
 pub mod header;
 pub mod nack;
 pub mod timing;
