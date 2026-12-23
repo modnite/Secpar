@@ -4,15 +4,15 @@ import java.util.ArrayDeque
 import kotlin.math.ceil
 
 /** Encoded P frames cannot be skipped independently: resume only at a fresh keyframe. */
-internal class VideoInputQueue(fps: Int) {
+internal class VideoInputQueue(@Volatile var fps: Int) {
     private val frames = ArrayDeque<Frame>()
     // Each overflow throws the queue away and waits for a key frame, and on a jittery path the key
     // frame's own burst delayed the next frames into another overflow: 58 resyncs in three minutes
     // and a picture that pulsed until the screen went still (owner, 2026-12-11). A Wi-Fi hold that
     // releases a handful of frames at once now fits; the decoder catches up and the output queue
     // drops the pictures that are already late. The desktop client never discards these.
-    private val budgetUs = maxOf(100_000L, 4_000_000L / fps.coerceAtLeast(1))
-    private val capacity = ceil(fps.coerceAtLeast(1) * budgetUs / 1_000_000.0).toInt().coerceIn(2, 12)
+    private val budgetUs get() = maxOf(100_000L, 4_000_000L / fps.coerceAtLeast(1))
+    private val capacity get() = ceil(fps.coerceAtLeast(1) * budgetUs / 1_000_000.0).toInt().coerceIn(2, 12)
     private var waitingForKey = true
     var resyncs = 0; private set
     private var lastRequestUs = Long.MIN_VALUE / 2
@@ -56,10 +56,10 @@ internal class VideoInputQueue(fps: Int) {
 }
 
 /** Decoded pictures have no dependency on displayed pictures. Keep at most one extra for jitter. */
-internal class VideoOutputQueue(fps: Int) {
+internal class VideoOutputQueue(@Volatile var fps: Int) {
     data class Picture(val index: Int, val receivedUs: Long)
     private val pictures = ArrayDeque<Picture>()
-    private val minSpacingNs = 800_000_000L / fps.coerceAtLeast(1)
+    private val minSpacingNs get() = 800_000_000L / fps.coerceAtLeast(1)
     private var lastRenderNs: Long? = null
     @Synchronized fun offer(picture: Picture): Picture? {
         val dropped = if (pictures.size == 2) pictures.removeFirst() else null

@@ -79,4 +79,15 @@ class VideoQueuesTest {
         assertEquals(listOf(4, 9), queue.clear().map { it.index })
         assertTrue(queue.isEmpty()); assertTrue(queue.clear().isEmpty())
     }
+
+    @Test
+    fun aNewFrameRateChangesTheSpacingOfARunningStream() {
+        val queue = VideoOutputQueue(30)
+        val vsync = 1_000_000_000L / 60
+        queue.offer(VideoOutputQueue.Picture(1, 1)); queue.offer(VideoOutputQueue.Picture(2, 2))
+        org.junit.Assert.assertNotNull(queue.poll(0))
+        org.junit.Assert.assertNull(queue.poll(vsync))
+        queue.fps = 60
+        org.junit.Assert.assertNotNull(queue.poll(vsync))
+    }
 }

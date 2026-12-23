@@ -1,5 +1,6 @@
 use crate::picture::Picture;
 use super::AsyncFault;
+use secpar_stream::frame::Codec;
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
 use gstreamer_video::{VideoFrameRef, VideoInfo};
@@ -50,9 +51,12 @@ pub struct Hardware {
     times: Arc<Mutex<DecodeTimes>>,
 }
 impl Hardware {
-    pub fn open(factory: &str) -> Result<Self, ()> {
+    #[cfg(test)]
+    pub fn open(factory: &str) -> Result<Self, ()> {Self::open_for(Codec::H264,factory)}
+    pub fn open_for(codec: Codec, factory: &str) -> Result<Self, ()> {
+        let format=if codec==Codec::Hevc {"h265"} else {"h264"};
         gst::init().map_err(|_| ())?;
-        let description = format!("appsrc name=input is-live=true format=time block=false max-buffers=8 caps=video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! {factory} ! videoconvert ! video/x-raw,format=NV12 ! appsink name=output sync=false max-buffers=1 drop=true enable-last-sample=false");
+        let description = format!("appsrc name=input is-live=true format=time block=false max-buffers=8 caps=video/x-{format},stream-format=byte-stream,alignment=au ! {format}parse ! {factory} ! videoconvert ! video/x-raw,format=NV12 ! appsink name=output sync=false max-buffers=1 drop=true enable-last-sample=false");
         let pipeline = gst::parse::launch(&description).map_err(|_| ())?.downcast::<gst::Pipeline>().map_err(|_| ())?;
         let input = pipeline.by_name("input").ok_or(())?.downcast::<AppSrc>().map_err(|_| ())?;
         let output = pipeline.by_name("output").ok_or(())?.downcast::<AppSink>().map_err(|_| ())?;
@@ -180,7 +184,7 @@ impl Hardware {
 fn picture(sample:&gst::Sample)->Result<Picture,()> {
     let info=VideoInfo::from_caps(sample.caps().ok_or(())?).map_err(|_| ())?;
     let (w,h)=(info.width() as usize,info.height() as usize);
-    if w==0 || h==0 || w>8192 || h>8192 || w*h>4096*2160 {return Err(());}
+    if w==0 || h==0 || w>8192 || h>8192 || w*h>4096*4320 {return Err(());}
     let frame=VideoFrameRef::from_buffer_ref_readable(sample.buffer().ok_or(())?,&info).map_err(|_| ())?;
     let strides=frame.plane_stride();
     if strides[0]<0 || strides[1]<0 {return Err(());}
@@ -200,6 +204,15 @@ pub fn probe() -> Option<&'static str> {
         gst::ElementFactory::find(factory).is_some() && verify(factory,&fixture)
     })
 }
+/// The installed VA-API decoder for HEVC. Some distributions leave it out of their drivers, and
+/// the element can be there without the GPU having it: video::hevc() decodes a picture with it.
+pub fn hevc_factory() -> Option<&'static str> {
+    gst::init().ok()?;
+    // Tests decode with a software element.
+    #[cfg(test)]
+    if let Some(factory)=super::tests::HEVC_FACTORY.get() {return Some(factory);}
+    ["vah265dec","vaapih265dec"].into_iter().find(|factory|gst::ElementFactory::find(factory).is_some())
+}
 fn fixture() -> Vec<u8> {
     use openh264::{encoder::Encoder, formats::{RgbSliceU8,YUVBuffer}};
     let rgb:Vec<u8>=(0..128*128).flat_map(|_|[40,200,20]).collect();
@@ -208,7 +221,7 @@ fn fixture() -> Vec<u8> {
 }
 fn verify(factory:&str,fixture:&[u8]) -> bool {
     if fixture.is_empty() { return false; }
-    let Ok(mut decoder)=Hardware::open(factory) else { return false; };
+    let Ok(mut decoder)=Hardware::open_for(Codec::H264,factory) else { return false; };
     for _ in 0..4 {
         match decoder.decode(fixture) {
             Ok(Some(image)) => {

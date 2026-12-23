@@ -26,7 +26,8 @@ class StreamControllerTest {
     private val sent = ArrayList<Msg>()
     private val incoming = MutableSharedFlow<Msg>(extraBufferCapacity = 8)
     private val made = ArrayList<FakePipeline>()
-    private val c = StreamController(scope, { sent += it; true }, incoming, { r, f -> FakePipeline(r, f).also { made += it } }, listOf("hevc", "h264"))
+    private val c = StreamController(scope, { sent += it; true }, incoming, { r, f -> FakePipeline(r, f).also { made += it } }, listOf("hevc", "h264"), live = { live })
+    private var live = false
     private fun ready(codec: String = "hevc", w: Int = 1920, session: Long = 7) = Msg.StreamReady(codec, w, w * 9 / 16, 60, 5000, session, "a2V5")
 
     @Test fun startReadyReceivingThenStopOnLeave() = scope.run {
@@ -62,6 +63,48 @@ class StreamControllerTest {
         assertEquals(1, made.size)
         assertEquals(1, made.single().resized.size)
         assertEquals(1, sent.count { it is Msg.StreamStart })
+    }
+
+    @Test fun rateAndColourChangeTheRunningStreamOnAHostThatCan() = scope.run {
+        live = true
+        c.start(StreamRequest(1920, 1080, 60, 20_000)); runCurrent()
+        incoming.tryEmit(ready()); runCurrent()
+        assertTrue(c.setRate(30, 8_000))
+        assertEquals(Msg.StreamRate(30, 8_000), sent.last())
+        c.setFullColour(true)
+        assertEquals(Msg.StreamRate(30, 8_000, "444"), sent.last())
+        incoming.tryEmit(ready().copy(chroma = "444", fps = 30)); runCurrent()
+        assertTrue(c.dropFullColour())
+        assertEquals(Msg.StreamRate(30, 8_000), sent.last())
+        assertEquals(listOf(1, 1, false), listOf(made.size, sent.count { it is Msg.StreamStart }, made.single().closed))
+        // A host that says no gets the stream asked for again, now and from then on.
+        c.setRate(120, 8_000)
+        incoming.tryEmit(Msg.Error("unsupported", of = "stream.rate")); runCurrent()
+        assertTrue(made.single().closed)
+        assertEquals(Msg.StreamStart(1920, 1080, 120, listOf("hevc", "h264"), 8_000), sent.last())
+        incoming.tryEmit(ready(session = 8)); runCurrent()
+        c.setRate(60, 8_000); runCurrent()
+        assertEquals(3, sent.count { it is Msg.StreamStart })
+    }
+
+    @Test fun anOlderHostGetsTheStreamAskedForAgain() = scope.run {
+        c.start(StreamRequest(1920, 1080, 60, 20_000)); runCurrent()
+        incoming.tryEmit(ready()); runCurrent()
+        c.setRate(30, 8_000); runCurrent()
+        assertTrue(made.single().closed)
+        assertEquals(Msg.StreamStart(1920, 1080, 30, listOf("hevc", "h264"), 8_000), sent.last())
+        assertEquals(0, sent.count { it is Msg.StreamRate })
+    }
+
+    @Test fun aPickedCodecAsksForTheStreamAgainOnlyWhenItChangesIt() = scope.run {
+        live = true
+        c.start(StreamRequest(1920, 1080, 60, 20_000)); runCurrent()
+        incoming.tryEmit(ready("h264")); runCurrent()
+        assertEquals("already H.264", false, c.setCodecs(listOf("h264")))
+        assertEquals(1, sent.count { it is Msg.StreamStart })
+        assertTrue(c.setCodecs(listOf("hevc", "h264"))); runCurrent()
+        assertEquals(listOf("hevc", "h264"), (sent.last() as Msg.StreamStart).codecs)
+        assertTrue(made.single().closed)
     }
 
     @Test fun decoderFailureFallsBackToNextCodec() = scope.run {

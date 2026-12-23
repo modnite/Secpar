@@ -107,4 +107,15 @@ class SettingsModelTest {
         assertEquals(listOf("60 fps", "90 fps", "120 fps"), SettingsOptions.frameRateLabels)
         assertEquals(listOf("Automatic", "5 Mb/s", "10 Mb/s", "20 Mb/s", "30 Mb/s", "50 Mb/s", "80 Mb/s"), SettingsOptions.bitrateLabels)
     }
+
+    @Test fun `a failed codec is remembered for this version until HEVC is picked by hand`() {
+        val s = SettingsModel(MemKv())
+        assertEquals("auto", s.codec)
+        s.codecFailed("hevc", 670)
+        assertEquals("hevc", s.failedCodec(670))
+        assertEquals("an update tries again", null, s.failedCodec(671))
+        s.codec = "h264"; assertEquals("hevc", s.failedCodec(670))
+        s.codec = "hevc"; assertEquals(null, s.failedCodec(670))
+        assertEquals("hevc", s.codec)
+    }
 }

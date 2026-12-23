@@ -30,7 +30,7 @@ fn chroma(size: [usize; 2]) -> [usize; 2] {
 }
 
 fn valid(w: usize, h: usize) -> bool {
-    w > 0 && h > 0 && w <= 8192 && h <= 8192 && w * h <= 4096 * 2160
+    w > 0 && h > 0 && w <= 8192 && h <= 8192 && w * h <= 4096 * 4320
 }
 
 impl Picture {

@@ -75,6 +75,10 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
+/** The formats this device asks for, from the Codec setting and what it can decode. */
+private fun offeredCodecs(settings: SettingsModel): List<String> =
+    CodecPicker.offer(CodecPicker.supported(), settings.codec, settings.failedCodec(com.pcremote.BuildConfig.VERSION_CODE))
+
 /** Screen mode on our own engine: fullscreen video, trackpad or direct touch, keyboard, PC cursor. */
 @Composable
 fun StreamScreen(pcId: String, onBack: () -> Unit) {
@@ -93,7 +97,8 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             sizeW = settings.resolution.first; sizeH = settings.resolution.second
             this.shareClipboard = settings.shareClipboard; audioOn = settings.playHostAudio
             fullColour = settings.fullColour
-            decoder = settings.decoder
+            decoder = settings.decoder; codec = settings.codec
+            hevcDecoder = runCatching { "hevc" in CodecPicker.supported() }.getOrDefault(true)
             fps = settings.frameRate; bitrateMbps = settings.bitrateMbps
             com.pcremote.prs.CodecPicker.preference = settings.decoder
             softwareDecoder = runCatching { com.pcremote.prs.CodecPicker.hasSoftware() }.getOrDefault(false)
@@ -149,7 +154,11 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 // the goodbye often arrives before this phone notices the drop. Ask for the stream
                 // again rather than leaving the computer; the control connection reconnects by
                 // itself, and a computer that is really gone shows the failure with Retry and Back.
-                { m -> session.send(m) }, failed, onEnded = { if (pipe === created && !moving.get()) scope.launch { attempt++ } },
+                { m -> session.send(m) }, {
+                    // Remembered, so the next stream does not start with the same failure.
+                    if (ready.codec != "h264" && created.undecodable) settings.codecFailed(ready.codec, com.pcremote.BuildConfig.VERSION_CODE)
+                    failed()
+                }, onEnded = { if (pipe === created && !moving.get()) scope.launch { attempt++ } },
                 appVsyncOffsetNs = (ctx as? Activity)?.window?.decorView?.display?.appVsyncOffsetNanos ?: 0L,
                 onFullColourTooSlow = { scope.launch {
                     if (dropFullColour.get()?.invoke() == true) toolbar.colourNotice = "Full colour off · too slow to draw here"
@@ -160,13 +169,13 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             pipe = created
             moving.set(false)
             created
-        }, CodecPicker.supported(), prepare = {
+        }, offeredCodecs(settings), prepare = {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 val s = com.pcremote.remote.PeerSocket(com.pcremote.remote.PeerSocket.CLOUDFLARE_STUN)
                 nextSock.getAndSet(s)?.close()
                 s.candidates()
             }
-        })
+        }, live = { (session.conn.state.value as? com.pcremote.agent.AgentState.Online)?.caps?.contains("liverate") == true })
     }
     dropFullColour.set(controller::dropFullColour)
     controller.onColourNotice = { line -> scope.launch { toolbar.colourNotice = line } }
@@ -444,6 +453,11 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                 com.pcremote.prs.CodecPicker.preference = preference
                 moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
                 currentController.restart()
+            }
+            override fun setCodec(choice: String) {
+                settings.codec = choice
+                moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
+                currentController.setCodecs(offeredCodecs(settings))
             }
             override fun setRate(fps: Int, bitrateMbps: Int) {
                 // Saved as the settings too, as the size is. The stream is asked for again.
