@@ -669,11 +669,10 @@ pub async fn run_with(
     // After a switch, packets still on their way on the old path must not switch back.
     let mut switched_at: Option<Instant> = None;
     let (turn_tx, mut turn_rx) = mpsc::channel::<Option<SocketAddrV4>>(1);
-    let mut inputs = std::collections::VecDeque::new();
+    let mut inputs = crate::input_log::InputLog::default();
     let mut mic_feed: Option<mpsc::Receiver<(u32, Vec<u8>)>> = None;
     let mut cam_feed: Option<mpsc::Receiver<(u32, Vec<u8>)>> = None;
     let mut rumble=[(0u8,0u8);4];
-    let mut input_id = 0u64;
     let (mut stats_at,mut stats_bytes,mut stats_frames,mut rtt_known)=(Instant::now(),0u64,0u32,false);
     // Every 10 s into the connection log ("Send logs"): what this device received and asked for.
     let (mut log_at,mut log_bytes,mut log_frames,mut log_dropped,mut log_keys,mut log_resends)=(Instant::now(),0u64,0u32,0u64,0u32,0u32);
@@ -724,15 +723,11 @@ pub async fn run_with(
                     clipboard_enabled=on;
                     ctl(&mut conn.socket,control_down.is_some(),json!({"t":"clip.sub","on":on})).await?;
                 },
-                Some(Command::Input(mut value))=>{
+                Some(Command::Input(value))=>{
                     let typ=value["t"].as_str().unwrap_or("");
                     if !matches!(typ,"key"|"mouse.move"|"mouse.button"|"mouse.scroll"|"mouse.pos"|"pad"|"pad.off"){continue;}
                     if let Some(r)=receiver.as_mut(){
-                        input_id=input_id.checked_add(1).ok_or("Input sequence exhausted")?;
-                        let object=value.as_object_mut().ok_or("Invalid input event")?;object.insert("i".into(),input_id.into());
-                        inputs.push_back(value);while inputs.len()>3{inputs.pop_front();}
-                        let bytes=serde_json::to_vec(&inputs).map_err(|_|"Invalid input event")?;
-                        emit(r,&peer,Type::Input,&bytes)?;
+                        emit(r,&peer,Type::Input,inputs.push(value,Instant::now()).ok_or("Invalid input event")?)?;
                     }
                 }
             },
@@ -816,7 +811,7 @@ pub async fn run_with(
                         let id=v["session"].as_u64().and_then(|v|u32::try_from(v).ok()).ok_or("Invalid stream session")?;
                         if session_id!=Some(id){
                             let key: [u8;32]=base64::engine::general_purpose::STANDARD.decode(v["key"].as_str().ok_or("Missing stream key")?).map_err(|_|"Invalid stream key")?.try_into().map_err(|_|"Invalid stream key length")?;
-                            receiver=Some(Receiver::new(&key,id));session_id=Some(id);high_seq=None;received=0;inputs.clear();input_id=0;
+                            receiver=Some(Receiver::new(&key,id));session_id=Some(id);high_seq=None;received=0;inputs=Default::default();
                         }
                         if let Some(cands)=v["cands"].as_array(){peer.targets=cands.iter().filter_map(Value::as_str).filter_map(|s|s.parse().ok()).filter(SocketAddr::is_ipv4).take(32).collect();}
                         if let (Some(host),Some(port))=(&conn.direct_host,v["port"].as_u64().and_then(|p|u16::try_from(p).ok())){if let Ok(ip)=host.parse(){let a=SocketAddr::new(ip,port);if !peer.targets.contains(&a){peer.targets.push(a);}}}
@@ -883,7 +878,7 @@ pub async fn run_with(
                         else{events.emit(Event::Audio{packet,received_at:Instant::now()})?;}
                     },
                     Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{paths.other(((now-echo)/1000).min(u16::MAX as u64) as u16);}},
-                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());up_loss.on_answer(&plain[16..]);let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_window.add(now-echo);r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
+                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());up_loss.on_answer(&plain[16..]);if let Some(again)=inputs.on_answer(&plain[16..],Instant::now()){emit(r,&peer,Type::Input,again)?;}let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_window.add(now-echo);r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
                     Type::Cursor if plain.len()>=5=>events.emit(Event::Cursor{x:i16::from_be_bytes(plain[..2].try_into().unwrap()),y:i16::from_be_bytes(plain[2..4].try_into().unwrap()),visible:plain[4]!=0})?,
                     // A stream this device just asked to restart (full colour, another screen) says goodbye
                     // on its way out; the new one follows on the control connection.
@@ -933,6 +928,7 @@ pub async fn run_with(
                 }
                 if let Some(r)=receiver.as_mut(){
                     let now=Instant::now();
+                    if let Some(again)=inputs.due(now){emit(r,&peer,Type::Input,again)?;}
                     r.assembler.tick(now);
                     while let Some(frame)=r.assembler.pop(){last_frame=frame.id;stats_frames+=1;if let Some(sink)=&options.video_sink {sink(frame);}else{events.emit(Event::Video(frame))?;}}
                     for (id,frags) in r.assembler.nacks(now){log_resends+=1;emit(r,&peer,Type::Nack,&secpar_stream::nack::encode(id,&frags))?;}

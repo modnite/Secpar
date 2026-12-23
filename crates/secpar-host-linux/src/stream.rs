@@ -451,11 +451,13 @@ impl Stream {
                         if rx_shared.peer.lock().unwrap().replace(from) != Some(from) {
                             eprintln!("secpar: stream: device answered from {from} ({})", if relayed.is_some() { "relay" } else { "direct" });
                         }
-                        // Bytes 16-23: what reached us, for the client's loss on the way up.
-                        let mut reply = [0u8; 24];
+                        // Bytes 16-23: what reached us, for the client's loss on the way up. Bytes 24-31:
+                        // the newest input event seen, so the client repeats one that got lost.
+                        let mut reply = [0u8; 32];
                         reply[..8].copy_from_slice(&now_us().to_be_bytes());
                         reply[8..16].copy_from_slice(&p[..8]);
-                        reply[16..].copy_from_slice(&up.tail());
+                        reply[16..24].copy_from_slice(&up.tail());
+                        reply[24..].copy_from_slice(&seen.unwrap_or(0).to_be_bytes());
                         rx_shared.send(header(Type::Probe, 0), &reply);
                     }
                     Type::Input => {

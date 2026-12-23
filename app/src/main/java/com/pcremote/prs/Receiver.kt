@@ -149,9 +149,11 @@ class Receiver(
     }
 
     fun sendInput(m: Msg) {
-        val payload = input.payload(m) // ids assigned in call order
+        val payload = input.payload(m, clock()) // ids assigned in call order
         later { send(Header(Prs.INPUT), payload) }
     }
+
+    private fun repeatInput(payload: ByteArray?) { if (payload != null) later { send(Header(Prs.INPUT), payload) } }
 
     /** One microphone packet ([Prs.MIC]): `payload` is captureUs then 20 ms of Opus. */
     fun sendMic(number: Int, payload: ByteArray) = later { send(Header(Prs.MIC, frameId = number), payload) }
@@ -212,6 +214,7 @@ class Receiver(
                 peerT = b.getLong(0)
                 val echo = b.getLong(8)
                 upLoss.onAnswer(plain)
+                repeatInput(input.onAnswer(plain, clock()))
                 if (echo != 0L && nowUs - echo in 0..10_000_000) {
                     rttUs = nowUs - echo
                     paths.current((rttUs / 1000).toInt())
@@ -233,6 +236,7 @@ class Receiver(
 
     internal fun step(nowUs: Long) {
         assembler.tick(nowUs)
+        repeatInput(input.due(nowUs))
         // fast probing until video flows; back to fast if it stops (network change, host restart)
         val gap = if (nowUs - lastVideoUs < 1_000_000) 500_000 else 200_000
         if (nowUs - lastProbeUs >= gap) {

@@ -340,8 +340,8 @@ class ReceiverTest {
 
     @Test fun oversizedInputShedsRedundancy() {
         val s = InputSender()
-        s.payload(Msg.Text("a".repeat(500)))
-        val b = s.payload(Msg.Text("b".repeat(700)))
+        s.payload(Msg.Text("a".repeat(500)), 0)
+        val b = s.payload(Msg.Text("b".repeat(700)), 0)
         assertEquals(1, Json.parseToJsonElement(String(b)).jsonArray.size)
     }
     @Test fun audioSequenceGapsAndLatePacketsAreReportedSeparately() {

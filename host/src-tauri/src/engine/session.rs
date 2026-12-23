@@ -387,6 +387,8 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 // The answer carries what reached us, for the client's loss on the way up.
                 let mut answer = probe(u64::from_be_bytes(p[..8].try_into().unwrap())).to_vec();
                 answer.extend(up.tail());
+                // The newest input event seen, so the client repeats one that got lost.
+                answer.extend(dedup.last().to_be_bytes());
                 sh.send(hdr(Type::Probe, 0), &answer);
             }
             Type::Input => {
