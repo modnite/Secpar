@@ -5,11 +5,55 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{w, PWSTR};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Services::*;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
 
 const NAME: windows::core::PCWSTR = w!("Secpar");
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Set when Windows asks the service to stop or the console session changes: [supervise] sleeps on it.
+static WAKE: std::sync::OnceLock<Wake> = std::sync::OnceLock::new();
 static mut STATUS: SERVICE_STATUS_HANDLE = SERVICE_STATUS_HANDLE(std::ptr::null_mut());
+
+/// How long the loop sleeps when all is well. Events wake it; this is only for one that got lost.
+const CHECK_EVERY: Duration = Duration::from_secs(30);
+/// The wait before trying again when there is no server yet, and the least time between two starts.
+const RETRY_AFTER: Duration = Duration::from_secs(2);
+
+/// An auto-reset event.
+struct Wake(HANDLE);
+// SAFETY: an event handle may be used from any thread, and this one is never closed.
+unsafe impl Send for Wake {}
+unsafe impl Sync for Wake {}
+
+fn wake() -> Option<HANDLE> {
+    if let Some(w) = WAKE.get() {
+        return Some(w.0);
+    }
+    // SAFETY: an unnamed event with default security.
+    let event = unsafe { CreateEventW(None, false, false, None) }.ok()?;
+    Some(WAKE.get_or_init(|| Wake(event)).0)
+}
+
+fn wake_up() {
+    if let Some(event) = wake() {
+        // SAFETY: a live event handle.
+        let _ = unsafe { SetEvent(event) };
+    }
+}
+
+/// Sleeps until [wake_up], until `server` ends, or for `limit`.
+fn sleep(server: Option<HANDLE>, limit: Duration) {
+    let handles: Vec<HANDLE> = wake().into_iter().chain(server).collect();
+    if handles.is_empty() {
+        return std::thread::sleep(limit.min(RETRY_AFTER));
+    }
+    let ms = u32::try_from(limit.as_millis()).unwrap_or(INFINITE - 1);
+    // SAFETY: live handles; the server's outlives this call.
+    if unsafe { WaitForMultipleObjects(&handles, false, ms) }.0 == u32::MAX {
+        std::thread::sleep(limit.min(RETRY_AFTER));
+    }
+}
 
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 3600);
 const FIRST_UPDATE_AFTER: Duration = Duration::from_secs(120);
@@ -18,7 +62,7 @@ fn set(state: SERVICE_STATUS_CURRENT_STATE) {
     let s = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
-        dwControlsAccepted: if state == SERVICE_RUNNING { SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN } else { 0 },
+        dwControlsAccepted: if state == SERVICE_RUNNING { SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE } else { 0 },
         dwWaitHint: 5000,
         ..Default::default()
     };
@@ -32,6 +76,9 @@ unsafe extern "system" fn handler(ctl: u32, _: u32, _: *mut core::ffi::c_void, _
     if ctl == SERVICE_CONTROL_STOP || ctl == SERVICE_CONTROL_SHUTDOWN {
         STOP.store(true, Ordering::SeqCst);
         set(SERVICE_STOP_PENDING);
+        wake_up();
+    } else if ctl == SERVICE_CONTROL_SESSIONCHANGE {
+        wake_up();
     }
     0
 }
@@ -44,6 +91,8 @@ unsafe extern "system" fn main(_: u32, _: *mut PWSTR) {
             Err(_) => return,
         }
     }
+    // Made before Windows may send a stop, so that one can't be missed.
+    let _ = wake();
     set(SERVICE_RUNNING);
     supervise();
     set(SERVICE_STOPPED);
@@ -140,10 +189,14 @@ fn supervise() {
     let job = kill_on_close_job();
     let mut server: Option<(session::Child, u32)> = None;
     let mut next_update = Instant::now() + FIRST_UPDATE_AFTER;
+    let mut tried: Option<Instant> = None;
     while !STOP.load(Ordering::SeqCst) {
+        let mut settled = false;
         if let Some(s) = session::console() {
             let stale = server.as_ref().is_none_or(|(c, sess)| !c.alive() || *sess != s);
-            if stale {
+            let due = tried.is_none_or(|t| t.elapsed() >= RETRY_AFTER);
+            if stale && due {
+                tried = Some(Instant::now());
                 if let Some((c, _)) = server.take() {
                     c.kill();
                 }
@@ -153,6 +206,7 @@ fn supervise() {
                 }
                 crate::log::line(&format!("service: server in session {s}: {}", if server.is_some() { "started" } else { "FAILED" }));
             }
+            settled = server.as_ref().is_some_and(|(c, sess)| c.alive() && *sess == s);
         }
         let unified = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("secpar-desktop.exe"))).is_some_and(|p| p.is_file());
         if !unified && Instant::now() >= next_update {
@@ -166,7 +220,12 @@ fn supervise() {
                 }
             });
         }
-        std::thread::sleep(Duration::from_secs(2));
+        // A dead server's handle would end the wait at once, so it is left out until the next try.
+        if settled {
+            sleep(server.as_ref().map(|(c, _)| c.handle()), CHECK_EVERY);
+        } else {
+            sleep(None, RETRY_AFTER);
+        }
     }
     if let Some((c, _)) = server {
         c.kill();
@@ -202,4 +261,28 @@ fn lock_down(dir: &std::path::Path) {
     icacls(&[dir.as_os_str(), "/inheritance:r".as_ref(), "/grant:r".as_ref(), "*S-1-5-18:(OI)(CI)F".as_ref(), "*S-1-5-32-544:(OI)(CI)F".as_ref(), "/Q".as_ref()]);
     // …and the files take exactly that (older ones may carry the user's permissions)
     icacls(&[dir.join("*").as_os_str(), "/reset".as_ref(), "/T".as_ref(), "/C".as_ref(), "/Q".as_ref()]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The only test that touches the shared event, so the order is fixed.
+    #[test]
+    fn the_loop_wakes_for_an_event_and_for_a_server_that_ends() {
+        let timed = |server, ms| {
+            let began = Instant::now();
+            sleep(server, Duration::from_millis(ms));
+            began.elapsed()
+        };
+        assert!(timed(None, 200) >= Duration::from_millis(150), "nothing happened, so it waits");
+        // A stop that arrives before the loop sleeps isn't lost, and counts once.
+        wake_up();
+        assert!(timed(None, 5_000) < Duration::from_secs(1));
+        assert!(timed(None, 200) >= Duration::from_millis(150));
+        use std::os::windows::io::AsRawHandle;
+        let mut child = std::process::Command::new("cmd.exe").args(["/c", "exit"]).spawn().unwrap();
+        assert!(timed(Some(HANDLE(child.as_raw_handle())), 10_000) < Duration::from_secs(5));
+        child.wait().unwrap();
+    }
 }

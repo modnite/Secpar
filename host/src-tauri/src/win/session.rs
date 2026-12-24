@@ -99,6 +99,11 @@ impl Child {
         unsafe { WaitForSingleObject(*self.0, 0) == WAIT_TIMEOUT }
     }
 
+    /// Signalled when the process ends.
+    pub fn handle(&self) -> HANDLE {
+        *self.0
+    }
+
     pub fn kill(&self) {
         // SAFETY: a live process handle.
         let _ = unsafe { TerminateProcess(*self.0, 0) };
