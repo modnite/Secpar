@@ -1630,3 +1630,12 @@ above and the camera and microphone work (PRs 169, 171 and 173).
 Not yet verified on real hardware: the frozen picture fix on a real Intel host and phone, 1080p on a
 Windows host, a phone's H.264 camera, a USB webcam on a phone, echo removal in a room, two cameras on
 a Linux host and a laptop camera behind libcamera.
+
+## 2026-12-24: 4.4.3
+
+Long-distance streams (PR 178). Hosts on Windows and Linux keep up to 128 sent frames, at most 12 MB
+per viewer, so a far client's resend request can still be answered. Desktop clients decode a repaired
+run of frames instead of clearing the queue and asking for a key frame. In simulation the 4.4.2
+desktop clients froze longer than 4.4.1 above about 150 ms round trip with loss bursts.
+
+Checked with unit tests and simulations. Not yet tried on a real long-distance connection.
