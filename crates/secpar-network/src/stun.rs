@@ -1,6 +1,7 @@
 //! RFC 5389 Binding request from the PRS socket: this PC's public (server-reflexive) address.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const SERVER: &str = "stun.cloudflare.com:3478";
@@ -80,6 +81,55 @@ pub fn reflexive(sock: &UdpSocket, server: SocketAddr) -> Option<SocketAddr> {
 pub fn public_addr(sock: &UdpSocket) -> Option<SocketAddr> {
     let server = SERVER.to_socket_addrs().ok()?.find(SocketAddr::is_ipv4)?;
     reflexive(sock, server)
+}
+
+/// The same question on a socket somebody else reads, so nothing waits for the answer: a thread
+/// sends the request (the lookup of the server's name can take seconds without internet) and
+/// whoever reads the socket shows each packet to [`Query::on_packet`].
+pub struct Query {
+    txid: [u8; 12],
+    found: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Query {
+    /// Asks [`SERVER`]. `send` sends one packet on the socket, false once the stream is over: it
+    /// should hold the socket weakly, so a stream that ended frees its port at once.
+    pub fn start(send: impl Fn(&[u8], SocketAddr) -> bool + Send + 'static) -> Arc<Query> {
+        Self::start_at(|| SERVER.to_socket_addrs().ok()?.find(SocketAddr::is_ipv4), send)
+    }
+
+    fn start_at(server: impl FnOnce() -> Option<SocketAddr> + Send + 'static, send: impl Fn(&[u8], SocketAddr) -> bool + Send + 'static) -> Arc<Query> {
+        let query = Arc::new(Query { txid: crate::random(), found: Mutex::new(false), changed: Condvar::new() });
+        let q = query.clone();
+        let _ = std::thread::Builder::new().name("stun".into()).spawn(move || {
+            let Some(server) = server() else { return };
+            let (req, mut before) = (request(&q.txid), 0);
+            for at in SENDS_MS {
+                let found = q.found.lock().unwrap();
+                let (found, _) = q.changed.wait_timeout_while(found, Duration::from_millis(at - before), |f| !*f).unwrap();
+                if *found {
+                    return;
+                }
+                drop(found);
+                before = at;
+                if !send(&req, server) {
+                    return;
+                }
+            }
+        });
+        query
+    }
+
+    /// The public address, from the packet that answers this question; None for any other packet
+    /// and for a second answer.
+    pub fn on_packet(&self, b: &[u8]) -> Option<SocketAddr> {
+        let a = parse(b, &self.txid)?;
+        let mut found = self.found.lock().unwrap();
+        let first = !std::mem::replace(&mut *found, true);
+        self.changed.notify_all();
+        first.then_some(a.into())
+    }
 }
 
 #[cfg(test)]
@@ -182,5 +232,34 @@ mod tests {
             reflexive(&sock, google)
         );
         assert!(a.is_some());
+    }
+
+    #[test]
+    fn a_query_answers_through_whoever_reads_the_socket_and_asks_again_after_a_loss() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut b = [0; 64];
+            let _ = server.recv_from(&mut b); // the first one is lost
+            let (_, from) = server.recv_from(&mut b).unwrap();
+            let SocketAddr::V4(v4) = from else { unreachable!() };
+            let mut r = vec![0x01, 0x01, 0, 12];
+            r.extend(&b[4..20]);
+            r.extend([0, 0x01, 0, 8, 0, 1]);
+            r.extend(v4.port().to_be_bytes());
+            r.extend(v4.ip().octets());
+            server.send_to(&r, from).unwrap();
+            server.send_to(&r, from).unwrap();
+        });
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let weak = Arc::downgrade(&sock);
+        let q = Query::start_at(move || Some(at), move |b, to| weak.upgrade().is_some_and(|s| s.send_to(b, to).is_ok()));
+        let mut b = [0; 256];
+        assert_eq!(q.on_packet(&[0x10; 40]), None, "stream packets are not answers");
+        let n = sock.recv(&mut b).unwrap();
+        assert_eq!(q.on_packet(&b[..n]), Some(sock.local_addr().unwrap()));
+        let n = sock.recv(&mut b).unwrap();
+        assert_eq!(q.on_packet(&b[..n]), None, "told once");
     }
 }

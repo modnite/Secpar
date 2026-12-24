@@ -119,13 +119,7 @@ impl Drop for Share {
     }
 }
 
-/// Addresses that stay on the local network (private, link-local, loopback, CGNAT excluded).
-pub fn is_local(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local(),
-        std::net::IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80,
-    }
-}
+pub use secpar_network::iface::is_local;
 
 #[cfg(test)]
 mod tests {

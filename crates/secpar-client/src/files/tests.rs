@@ -35,7 +35,7 @@ fn data(n: usize) -> Vec<u8> {
 fn drain(e: &mut Engine) -> Vec<Out> {
     let mut out = vec![];
     while e.sending() {
-        out.extend(e.pump());
+        out.extend(e.pump(CHUNK));
     }
     out
 }
@@ -262,7 +262,7 @@ fn an_upload_is_announced_chunked_hashed_and_finished() {
     let id = begin[0]["id"].as_str().unwrap().to_string();
     assert_eq!(parse_uuid(&id).map(|k| format_uuid(&k)), Some(id.clone()));
     assert!(!e.sending(), "nothing is sent before file.ready");
-    assert!(e.pump().is_empty());
+    assert!(e.pump(CHUNK).is_empty());
     e.on_text(&json!({"t":"file.ready","id":id,"offset":0}));
     assert!(e.sending());
     let sent = drain(&mut e);
@@ -382,11 +382,11 @@ fn a_file_that_shrinks_mid_upload_is_cancelled() {
     let mut e = Engine::new(dir);
     let id = texts(&e.request(Request::Send(file.clone())))[0]["id"].as_str().unwrap().to_string();
     e.on_text(&json!({"t":"file.ready","id":id,"offset":0}));
-    e.pump();
+    e.pump(CHUNK);
     std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(10).unwrap();
     let mut out = vec![];
     while e.sending() {
-        out.extend(e.pump());
+        out.extend(e.pump(CHUNK));
     }
     assert!(texts(&out).contains(&json!({"t":"file.cancel","id":id})));
     assert_eq!(last(&out).phase, Phase::Failed);

@@ -152,6 +152,14 @@ fn name_of(local: IpAddr) -> Option<String> {
     get_if_addrs::get_if_addrs().ok()?.into_iter().find(|i| i.ip() == local).map(|i| i.name)
 }
 
+/// Addresses that stay on the local network (private, link-local, loopback, CGNAT excluded).
+pub fn is_local(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local(),
+        std::net::IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

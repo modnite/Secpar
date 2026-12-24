@@ -25,6 +25,12 @@ pub struct Router {
 }
 
 impl Router {
+    /// A router that isn't there, for tests.
+    #[cfg(test)]
+    pub(crate) fn none() -> Router {
+        Router { gateway: Ipv4Addr::LOCALHOST, port: 9 }
+    }
+
     /// The default gateway, if it answers NAT-PMP (an external address request).
     pub fn discover() -> Option<Router> {
         let r = Router { gateway: default_gateway()?, port: PORT };

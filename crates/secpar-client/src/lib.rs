@@ -5,6 +5,7 @@ pub mod files;
 mod input_log;
 pub mod pairing;
 pub mod receiver;
+mod priority;
 mod relay;
 pub mod route;
 pub mod session;

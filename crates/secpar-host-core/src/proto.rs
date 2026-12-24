@@ -125,6 +125,10 @@ pub enum ClientMsg {
         /// "444": the client can show 4:4:4 packed into a double-height 4:2:0 frame.
         #[serde(default, deserialize_with = "null_as_default")]
         chroma: String,
+        /// The client takes public addresses in a `stream.cand` later, so `stream.ready` waits for
+        /// none.
+        #[serde(rename = "lateCands", default, deserialize_with = "null_as_default")]
+        late_cands: bool,
     },
     /// Switch the running stream to another display (an id from `stream.displays`).
     #[serde(rename = "stream.display")]
@@ -145,8 +149,14 @@ pub enum ClientMsg {
     },
     #[serde(rename = "stream.stop")]
     StreamStop,
+    /// Another address of the client's stream socket: its relayed one, or with `public` the one
+    /// its router gives it (hosts that list `latecand`).
     #[serde(rename = "stream.cand")]
-    StreamCand { c: String },
+    StreamCand {
+        c: String,
+        #[serde(default, deserialize_with = "null_as_default")]
+        public: bool,
+    },
     /// Type the PIN/password on the lock screen (cap `unlock`).
     #[serde(rename = "unlock")]
     Unlock { secret: String },
@@ -372,9 +382,17 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
-    /// The host's TURN relayed address, once it relays too (docs/remote-protocol.md).
+    /// The host's TURN relayed address, once it relays too (docs/remote-protocol.md). With
+    /// `public`: an address its router gives the stream, for a client that said `lateCands`. It
+    /// names its stream, because it can arrive before that stream's `stream.ready`.
     #[serde(rename = "stream.cand")]
-    StreamCand { c: String },
+    StreamCand {
+        c: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        public: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<u32>,
+    },
     #[serde(rename = "net")]
     Net {
         lan: Vec<String>,
@@ -784,7 +802,8 @@ mod tests {
                 audio: true,
                 cands: vec![],
                 display: String::new(),
-                chroma: String::new()
+                chroma: String::new(),
+                late_cands: false
             }
         );
         assert_eq!(
@@ -800,13 +819,15 @@ mod tests {
                 audio: false,
                 cands: vec!["192.168.0.5:40000".into(), "198.51.100.2:6000".into()],
                 display: String::new(),
-                chroma: String::new()
+                chroma: String::new(),
+                late_cands: false
             }
         );
         assert_eq!(
             c(r#"{"t":"stream.cand","c":"203.0.113.9:3478"}"#),
             ClientMsg::StreamCand {
-                c: "203.0.113.9:3478".into()
+                c: "203.0.113.9:3478".into(),
+                public: false,
             }
         );
         assert_eq!(

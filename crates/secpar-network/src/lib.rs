@@ -4,6 +4,7 @@ pub mod iface;
 pub mod lan;
 pub mod server;
 pub mod link;
+pub mod marks;
 pub mod natpmp;
 pub mod reach;
 pub mod stun;
@@ -12,6 +13,7 @@ pub mod turn;
 pub mod turn_tls;
 pub mod upnp;
 pub mod wlan;
+pub mod yielding;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod relay_auth;

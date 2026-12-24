@@ -673,9 +673,9 @@ impl Engine {
     }
 
     /// The next piece of the running upload: a chunk frame, and the `file.end` after the last one.
-    pub fn pump(&mut self) -> Vec<Out> {
+    pub fn pump(&mut self, most: usize) -> Vec<Out> {
         let Some(u) = self.uploads.front_mut().filter(|u| u.step == Step::Sending) else { return vec![] };
-        let mut buf = vec![0u8; CHUNK.min((u.t.size - u.sent) as usize).max(1)];
+        let mut buf = vec![0u8; CHUNK.min(most).min((u.t.size - u.sent) as usize).max(1)];
         let n = if u.sent >= u.t.size { 0 } else { u.file.read(&mut buf).unwrap_or(0) };
         if n > 0 {
             u.hash.update(&buf[..n]);
@@ -745,7 +745,11 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, String)>) {
 /// Runs one connection until `Request::Stop`, the request channel closing or the socket dropping.
 /// Everything the UI needs arrives as `Notice`s; `wake` is called after each batch.
 pub async fn run(conn: Connected, save_dir: PathBuf, mut requests: mpsc::UnboundedReceiver<Request>, notices: mpsc::UnboundedSender<Notice>, wake: Arc<dyn Fn() + Send + Sync>) {
-    let Connected { socket, caps, computer, .. } = conn;
+    let Connected { socket, caps, computer, direct_host, .. } = conn;
+    // Uploads make way for a stream on the same connection. Downloads do too, on the host.
+    let local = direct_host.and_then(|h| h.parse().ok()).is_some_and(secpar_network::iface::is_local);
+    let pace = secpar_network::yielding::Transfer::new(&computer.id, !local);
+    let mut free = tokio::time::Instant::now();
     let log = crate::connlog::Conn::new(&computer.id);
     // The first folder listing is what the person waits for: time from asking to the reply.
     let mut first_asked: Option<std::time::Instant> = None;
@@ -789,7 +793,7 @@ pub async fn run(conn: Connected, save_dir: PathBuf, mut requests: mpsc::Unbound
                 _ => break 'outer "Connection closed".to_string(),
             },
             _ = ping.tick() => outs = vec![Out::Text(json!({"t":"ping"}))],
-            _ = std::future::ready(()), if engine.sending() => outs = engine.pump(),
+            _ = tokio::time::sleep_until(free), if engine.sending() => outs = engine.pump(pace.piece(CHUNK)),
         }
         for out in outs {
             match out {
@@ -799,6 +803,7 @@ pub async fn run(conn: Connected, save_dir: PathBuf, mut requests: mpsc::Unbound
                     }
                 }
                 Out::Bin(b) => {
+                    free = tokio::time::Instant::now() + pace.pass(b.len());
                     if tx.send(Message::binary(b)).await.is_err() {
                         break 'outer "Connection closed".to_string();
                     }

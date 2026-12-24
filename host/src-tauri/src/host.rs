@@ -102,7 +102,7 @@ impl Handlers for Host {
     }
 
     fn caps(&self) -> Vec<String> {
-        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe", "liverate"].map(String::from).to_vec();
+        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe", "liverate", "latecand"].map(String::from).to_vec();
         let edits = { let st = self.store.lock().unwrap(); st.config().allow_files && st.config().allow_file_edits };
         if edits {
             c.push("fsedit".into());
@@ -499,7 +499,7 @@ impl Session for HostSession {
                 }
                 None
             }
-            ClientMsg::StreamStart { w, h, fps, codecs, max_kbps, audio, cands, display, chroma } => {
+            ClientMsg::StreamStart { w, h, fps, codecs, max_kbps, audio, cands, display, chroma, late_cands } => {
                 self.stream = None; // a restart from this phone replaces its stream
                 // The virtual display exists only while someone streams: added before capture starts.
                 let (virtual_on, size) = {
@@ -521,7 +521,7 @@ impl Session for HostSession {
                 let (w,h,fps)=crate::engine::session::quality_limit(&self.store.lock().unwrap().config().max_quality,w,h,fps);
                 let display = if display.is_empty() { self.store.lock().unwrap().config().display.clone() } else { display };
                 let encoder=self.store.lock().unwrap().config().encoder.clone();
-                let p = Params { w, h, fps, codecs, max_kbps, encoder, audio, cands, public, display, gate: self.gate.clone(), rect: self.rect.clone(), chroma444: chroma == "444", mic: self.mic.clone(), cam: self.cam.clone(), device: self.device.clone() };
+                let p = Params { w, h, fps, codecs, max_kbps, encoder, audio, cands, public, display, gate: self.gate.clone(), rect: self.rect.clone(), chroma444: chroma == "444", mic: self.mic.clone(), cam: self.cam.clone(), device: self.device.clone(), late_cands };
                 let to = self.notify.clone();
                 let notify: crate::engine::session::Notify = Arc::new(move |m| {
                     let out = to.lock().unwrap().clone();
@@ -577,9 +577,13 @@ impl Session for HostSession {
                 }
                 None
             }
-            ClientMsg::StreamCand { c } => {
+            ClientMsg::StreamCand { c, public } => {
                 if let (Some(s), Ok(a)) = (&self.stream, c.parse::<std::net::SocketAddr>()) {
-                    crate::log::line(&format!("stream: phone candidate {a}"));
+                    crate::log::line(&format!("stream: phone {} {a}", if public { "public address" } else { "candidate" }));
+                    if public {
+                        s.add_public(a);
+                        return None;
+                    }
                     s.add_cand(a);
                     // the phone relays: relay too, so both ends talk relay-to-relay (carrier NATs)
                     let (sh, store, out) = (s.shared(), self.store.clone(), self.out.clone());
@@ -600,7 +604,7 @@ impl Session for HostSession {
                         match relayed {
                             Some(r) => {
                                 crate::log::line(&format!("stream: relayed at {r}, sent to the device"));
-                                out.send(ServerMsg::StreamCand { c: r.to_string() });
+                                out.send(ServerMsg::StreamCand { c: r.to_string(), public: false, session: None });
                             }
                             None => crate::log::line("stream: no relay allocation over UDP or TLS"),
                         }
@@ -664,9 +668,10 @@ impl Session for HostSession {
                 };
                 let out = self.out.clone();
                 let alive = self.sending.start(&id);
+                let pace = secpar_network::yielding::Transfer::new(&self.device, !out.local());
                 tokio::task::spawn_blocking(move || {
                     let Some(key) = files::parse_uuid(&id) else { return };
-                    match files::stream(&path, &key, offset, &mut |f| alive.load(std::sync::atomic::Ordering::Acquire) && out.send_bin_blocking(f)) {
+                    match files::stream(&path, &key, offset, &pace, &mut |f| alive.load(std::sync::atomic::Ordering::Acquire) && out.send_bin_blocking(f)) {
                         Ok(sha256) => out.send_after_bin_blocking(ServerMsg::FileEnd { id, sha256 }),
                         Err(_) => out.send(ServerMsg::FileError { id, code: "denied".into() }),
                     };

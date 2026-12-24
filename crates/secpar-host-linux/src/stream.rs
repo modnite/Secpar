@@ -14,7 +14,7 @@ use secpar_host_core::{
     proto::{ClientMsg, ServerMsg},
     Display,
 };
-use secpar_network::{link::Link, reach};
+use secpar_network::{link::Link, reach::Mapping, stun, yielding};
 use secpar_stream::{
     frame::{packetize, Codec, FrameHeader},
     Crypt, Dir, Header, Type,
@@ -76,6 +76,10 @@ struct Shared {
     muted: AtomicBool,
     /// How long this viewer's packets are spread over.
     spread: secpar_host_core::spread::Spread,
+    /// Asks for this socket's public address; whoever reads the socket finds the answer.
+    query: Arc<stun::Query>,
+    /// File transfers make way for this stream.
+    files: yielding::Stream,
 }
 /// The computer's sound, captured once for every viewer.
 static SOUND: secpar_host_core::sound::Hub = secpar_host_core::sound::Hub::new();
@@ -95,6 +99,19 @@ impl Shared {
             // through a relay at most RELAY_PPS packets a second, like every host
             self.link.throttle(&peer);
             self.link.transmit(&self.socket, peer, &pkt);
+        }
+    }
+    /// The public address, if its answer is on the socket already or comes within `most`. Only
+    /// before the receive thread reads the socket.
+    fn answered(&self, most: Duration) -> Option<SocketAddr> {
+        let (until, mut buf) = (Instant::now() + most, [0u8; 2048]);
+        loop {
+            let _ = self.socket.set_read_timeout(Some(until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))));
+            match self.socket.recv_from(&mut buf) {
+                Ok((n, _)) => if let Some(a) = self.query.on_packet(&buf[..n]) { return Some(a) },
+                Err(_) if Instant::now() >= until => return None,
+                Err(_) => {}
+            }
         }
     }
     /// Sends the packets a client lost again, as they were sealed the first time.
@@ -132,7 +149,8 @@ pub struct Stream {
     portal: Arc<Portal>,
     out: Outbox,
     relay: Option<RelayProvider>,
-    mapped: Option<secpar_network::reach::Mapped>,
+    /// The router's mapping of the stream port, held while the stream runs.
+    _mapping: Mapping,
     /// A size the client asked for (`stream.size`), picked up by the video thread.
     resize: Arc<Mutex<Option<(u32, u32)>>>,
     /// New rates it asked for (`stream.rate`), picked up by the video thread.
@@ -164,6 +182,8 @@ pub struct Options {
     pub gate: Option<secpar_host_core::guest_policy::Gate>,
     /// The client can show 4:4:4 packed into a double-height frame.
     pub chroma444: bool,
+    /// The client takes public addresses later, so the answer doesn't wait for them.
+    pub late_cands: bool,
     /// The screen to share: "portal" (the first one picked), a saved `screen-N`, or "new".
     pub display: String,
     /// The screens to offer in `stream.displays`, and which one this is.
@@ -291,6 +311,14 @@ impl Stream {
         guard: secpar_host_core::limits::StreamPermit,
     ) -> Result<(Self, ServerMsg), String> {
         let (displays, current_display) = (options.displays.clone(), options.display.clone());
+        // The socket opens first, so its public address and the router's mapping are looked up
+        // while the screen capture and the encoder start.
+        let socket = UdpSocket::bind("0.0.0.0:0").map_err(|_| "Could not open streaming socket")?;
+        let port = socket.local_addr().map_err(|_| "Could not read stream port")?.port();
+        let gather_started = Instant::now();
+        let asking = socket.try_clone().map_err(|_| "Could not open streaming socket")?;
+        let query = stun::Query::start(move |b, server| { let _ = asking.send_to(b, server); true });
+        let mapping = Mapping::start(port);
         // Starts below the client's cap and follows its reports, like the Windows host: a fixed rate
         // above the path's upload queues up in the router and the picture falls seconds behind.
         let mut bitrate = Bitrate::new(options.kbps, 0);
@@ -342,14 +370,6 @@ impl Stream {
         let (width, height) = info.size;
         let fps = info.fps;
         let codec_name = info.codec_name.clone();
-        let socket = UdpSocket::bind("0.0.0.0:0").map_err(|_| "Could not open streaming socket")?;
-        socket
-            .set_read_timeout(Some(Duration::from_millis(25)))
-            .map_err(|_| "Could not configure streaming socket")?;
-        let port = socket
-            .local_addr()
-            .map_err(|_| "Could not read stream port")?
-            .port();
         let key = random::<32>();
         let session = u32::from_be_bytes(random::<4>());
         let shared = Arc::new(Shared {
@@ -368,20 +388,40 @@ impl Stream {
             times: Mutex::default(),
             muted: AtomicBool::new(false),
             spread: Default::default(),
+            query,
+            files: yielding::Stream::open(&options.device),
         });
-        // Before the receive thread starts: STUN reads its answer from this socket. The router
-        // mapping and the reflexive address are found at once.
-        let gather_started = Instant::now();
-        let gathered = {
-            let s = shared.clone();
-            tokio::task::spawn_blocking(move || reach::gather(&s.socket, port, true))
-                .await
-                .unwrap_or_default()
+        // What is known by now goes in the answer and the rest follows it, for a client that takes
+        // it later. Any other waits as it always did, up to 2 s from the start.
+        let late_cands = options.late_cands;
+        let left = if late_cands { Duration::ZERO } else { Duration::from_secs(2).saturating_sub(gather_started.elapsed()) };
+        let late = {
+            let (shared, out) = (Arc::downgrade(&shared), out.clone());
+            move |a: SocketAddr| {
+                if shared.upgrade().is_some_and(|s| !s.stop.load(Ordering::Relaxed)) {
+                    eprintln!("secpar: stream: public address {a} after {} ms", gather_started.elapsed().as_millis());
+                    out.send(ServerMsg::StreamCand { c: a.to_string(), public: true, session: Some(session) });
+                }
+            }
+        };
+        let (reflexive, mapped, mapping) = {
+            let (shared, late) = (shared.clone(), late.clone());
+            tokio::task::spawn_blocking(move || {
+                let reflexive = shared.answered(left);
+                let mapped = if late_cands {
+                    mapping.now_or(move |m| if let Some(ip) = m.public { late(SocketAddr::new(ip, m.port)) })
+                } else {
+                    mapping.wait(Duration::from_secs(2).saturating_sub(gather_started.elapsed()))
+                };
+                (reflexive, mapped, mapping)
+            })
+            .await
+            .map_err(|_| "Could not configure streaming socket")?
         };
         eprintln!(
             "secpar: stream: port {port} router {} public {} in {} ms; device gave {} candidates",
-            gathered.mapped.as_ref().map_or("unmapped".to_string(), |m| m.port.to_string()),
-            gathered.reflexive.map_or("unknown".to_string(), |a| a.to_string()),
+            mapped.as_ref().map_or("unmapped yet".to_string(), |m| m.port.to_string()),
+            reflexive.map_or("unknown yet".to_string(), |a| a.to_string()),
             gather_started.elapsed().as_millis(),
             options.candidates.len()
         );
@@ -463,6 +503,14 @@ impl Stream {
                 let Ok((n, from)) = rx_shared.socket.recv_from(&mut buf) else {
                     continue;
                 };
+                if stun::is_stun(&buf[..n]) {
+                    if let Some(a) = rx_shared.query.on_packet(&buf[..n]) {
+                        if late_cands {
+                            late(a);
+                        }
+                        continue;
+                    }
+                }
                 // Packets from our TURN server: answers go to the waiting request, relayed data
                 // carries the phone's own address.
                 let Some((from, relayed)) = rx_shared.link.unwrap(from, &buf[..n]) else {
@@ -488,6 +536,7 @@ impl Stream {
                     Type::Probe if p.len() >= 16 => {
                         if rx_shared.peer.lock().unwrap().replace(from) != Some(from) {
                             eprintln!("secpar: stream: device answered from {from} ({})", if relayed.is_some() { "relay" } else { "direct" });
+                            rx_shared.link.on_path(&rx_shared.socket, from);
                         }
                         // Bytes 16-23: what reached us, for the client's loss on the way up. Bytes 24-31:
                         // the newest input event seen, so the client repeats one that got lost. Bytes
@@ -522,6 +571,11 @@ impl Stream {
                             if let Some(ms) = rx_shared.spread.on_report(seen) {
                                 eprintln!("secpar: stream: packets now spread over {ms} ms (loss {loss}‰, queue {} ms)", seen.queue_ms);
                             }
+                            if let Some(change) = rx_shared.link.on_report(&rx_shared.socket, packets, loss) {
+                                eprintln!("secpar: stream: {}", change.line());
+                            }
+                            let remote = rx_shared.link.crosses_relay(&from) || !secpar_host_core::uplink::is_local(from.ip());
+                            rx_shared.files.report(yielding::Report { remote, kbps: rx_shared.kbps.load(Ordering::Relaxed), loss_permille: loss, queue_ms: seen.queue_ms, full_ms: 10 });
                             bitrate.set_peer(from.ip());
                             bitrate.set_relayed(rx_shared.link.crosses_relay(&from));
                             if let Some(t) = bitrate.on_report_counted(begun.elapsed(), loss, rtt, queue, host, packets) {
@@ -579,9 +633,9 @@ impl Stream {
             cands: secpar_network::link::host_cands(
                 &local_addresses(),
                 port,
-                gathered.mapped.as_ref().map_or(0, |m| m.port),
-                gathered.mapped.as_ref().and_then(|m| m.public),
-                gathered.reflexive,
+                mapped.as_ref().map_or(0, |m| m.port),
+                mapped.as_ref().and_then(|m| m.public),
+                reflexive,
             ),
         };
         let resize = Arc::new(Mutex::new(None::<(u32, u32)>));
@@ -664,7 +718,7 @@ impl Stream {
                 portal,
                 out,
                 relay: options.relay,
-                mapped: gathered.mapped,
+                _mapping: mapping,
                 resize,
                 rate,
             },
@@ -704,7 +758,14 @@ impl Stream {
     /// A phone candidate from `stream.cand`: punch to it (restarting the window) and permit it on
     /// our relay. When we have no relay yet, get one too so both ends talk relay-to-relay
     /// (carrier NATs), and tell the phone our relayed address.
-    pub fn add_candidate(&self, peer: SocketAddr) {
+    /// A `public` one is only an address to punch to.
+    pub fn add_candidate(&self, peer: SocketAddr, public: bool) {
+        if public {
+            self.shared.link.punch([peer], PUNCH_FOR);
+            self.shared.probe_to(peer);
+            self.shared.link.permit_in_background(&self.shared.socket, peer);
+            return;
+        }
         self.shared.link.device_relay(peer);
         self.shared.link.punch([peer], PUNCH_FOR);
         self.shared.probe_to(peer);
@@ -730,7 +791,7 @@ impl Stream {
             if let Some(relayed) = relayed {
                 eprintln!("secpar: turn: relayed at {relayed}, sent to the device");
                 shared.link.punch([], PUNCH_FOR);
-                out.send(ServerMsg::StreamCand { c: relayed.to_string() });
+                out.send(ServerMsg::StreamCand { c: relayed.to_string(), public: false, session: None });
             } else {
                 eprintln!("secpar: turn: no allocation over UDP or TLS");
             }
@@ -741,9 +802,6 @@ impl Drop for Stream {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.send(header(Type::Bye, 0), &[]);
-        if let Some(m) = self.mapped.take() {
-            std::thread::spawn(move || reach::release(&m));
-        }
         // The screen-sharing session that feeds others' shared stream stays until that stream ends.
         if group::keeps_portal(&self.portal) {
             return;
@@ -966,7 +1024,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["plug 1", "update 1 4096 255", "unplug 1"], "id 9 is out of range and ignored");
     }
     pub(super) fn synthetic_shared()->Arc<Shared> {
-        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),spread:Default::default()})
+        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),spread:Default::default(),query:stun::Query::start(|_,_|false),files:yielding::Stream::open("test")})
     }
     /// The receive loop's job for a relay: the TURN server's answers go to the link.
     fn serve_relay_answers(shared: &Arc<Shared>) {
