@@ -9,6 +9,8 @@ const CREDENTIAL_WAIT: Duration = Duration::from_secs(30);
 const PICTURE_WAIT: Duration = Duration::from_secs(20);
 /// How long the line about a failed switch stays, fading.
 pub(crate) const NOTE_SHOW: Duration = Duration::from_secs(3);
+/// Seconds a line about the microphone, the camera or what the host allows stays, the last one fading.
+pub(crate) const NOTE_SECS: f32 = 6.;
 
 /// Where a session starts from.
 pub(super) enum Start {

@@ -149,6 +149,12 @@ fn connecting_text(name: Option<&str>) -> String {
     format!("Connecting to {}…", name.filter(|n| !n.is_empty()).unwrap_or("the computer"))
 }
 
+/// Why the microphone or camera stopped, named once: "Camera: Another app is using it", but not
+/// "Camera: The camera stopped".
+fn device_text(device: &str, why: String) -> String {
+    if why.to_lowercase().contains(&device.to_lowercase()) { why } else { format!("{device}: {why}") }
+}
+
 #[cfg(test)]
 mod text_tests {
     use super::*;
@@ -363,6 +369,8 @@ struct App {
     switching: Option<switch::Switching>,
     /// The line about a switch that failed, which fades.
     switch_failed: Option<(String, Instant)>,
+    /// What went wrong with the microphone or camera, shown under the bar for a moment.
+    stream_note: Option<(icons::Icon, String, Instant)>,
     /// The account's id for the streamed computer; its credential carries the host's own id.
     streamed_id: Option<String>,
     computer: Option<Computer>,
@@ -639,6 +647,7 @@ impl App {
             held_events: vec![],
             switching: None,
             switch_failed: None,
+            stream_note: if cfg!(feature = "ui-review") { std::env::var("SECPAR_REVIEW_NOTE").ok().map(|t| (if t.starts_with('M') { icons::Icon::Mic } else { icons::Icon::Video }, t, Instant::now())) } else { None },
             streamed_id: None,
             awake: None,
             awake_tried: false,
@@ -951,6 +960,11 @@ impl App {
             self.mic_asked=true;
             self.send(Command::Mic(true));
         }
+    }
+    /// Something about the stream to tell: a line under the bar for a moment, and in the menu.
+    fn say(&mut self, icon: icons::Icon, text: String) {
+        self.stream_note = Some((icon, text.clone(), Instant::now()));
+        self.notice = Some(text);
     }
     /// A source picked in the stream bar: saved as the setting, and a running capture moves to it
     /// at once (the host's device stays; only what feeds it changes).
@@ -1325,10 +1339,10 @@ impl App {
             self.audio_route.output(None);self.audio=None;self.audio_error=Some("Audio output stopped".into());
         }
         if let Some(problem)=self.mic.as_ref().and_then(|m|m.problem()) {
-            self.mic=None;self.mic_asked=false;self.send(Command::Mic(false));self.notice=Some(format!("Microphone: {problem}"));
+            self.mic=None;self.mic_asked=false;self.send(Command::Mic(false));self.say(icons::Icon::Mic,device_text("Microphone",problem));
         }
         if let Some(problem)=self.cam.as_ref().and_then(|c|c.problem()) {
-            self.cam=None;self.cam_asked=false;self.send(Command::Cam(false));self.notice=Some(format!("Camera: {problem}"));
+            self.cam=None;self.cam_asked=false;self.send(Command::Cam(false));self.say(icons::Icon::Video,device_text("Camera",problem));
         }
         self.follow_switch(ctx);
         let mut messages = std::mem::take(&mut self.held_events);
@@ -1371,7 +1385,7 @@ impl App {
                 },
                 Event::Mic{on:false,reason} => {
                     self.mic=None;
-                    if std::mem::take(&mut self.mic_asked) {if let Some(reason)=reason {self.notice=Some(format!("Microphone: {reason}"));}}
+                    if std::mem::take(&mut self.mic_asked) {if let Some(reason)=reason {self.say(icons::Icon::Mic,device_text("Microphone",reason));}}
                 },
                 Event::Cam{on:true,..} => if self.cam_asked && self.cam.is_none() {
                     let (feed,frames)=mpsc::channel(2);
@@ -1380,10 +1394,10 @@ impl App {
                 },
                 Event::Cam{on:false,reason} => {
                     self.cam=None;
-                    if std::mem::take(&mut self.cam_asked) {if let Some(reason)=reason {self.notice=Some(format!("Camera: {reason}"));}}
+                    if std::mem::take(&mut self.cam_asked) {if let Some(reason)=reason {self.say(icons::Icon::Video,device_text("Camera",reason));}}
                 },
                 Event::Managed(on) => { self.managed_stream=on; }
-                Event::Notice(text) => self.notice=Some(text),
+                Event::Notice(text) => self.say(icons::Icon::Display,text),
                 Event::Audio{sound,received_at} => {
                     // A covered window may resume with a few old events queued.
                     // Skip stale compressed audio instead of replaying it late.

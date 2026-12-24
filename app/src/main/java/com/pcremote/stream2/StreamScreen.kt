@@ -381,7 +381,7 @@ fun StreamScreen(
     val micStopped: (String?) -> Unit = { reason ->
         mic.getAndSet(null)?.stop()
         toolbar.micLive = false
-        if (toolbar.micOn) { toolbar.micOn = false; reason?.let { toolbar.notice = "Microphone: $it" } }
+        if (toolbar.micOn) { toolbar.micOn = false; reason?.let { toolbar.notice = if ("microphone" in it) it else "Microphone: $it" } }
     }
     val askMic = rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
         if (granted && toolbar.micOn) session.send(Msg.DevStart("mic"))
@@ -394,7 +394,7 @@ fun StreamScreen(
     val camStopped: (String?) -> Unit = { reason ->
         cam.getAndSet(null)?.stop()
         toolbar.camLive = false
-        if (toolbar.camOn) { toolbar.camOn = false; reason?.let { toolbar.notice = "Camera: $it" } }
+        if (toolbar.camOn) { toolbar.camOn = false; reason?.let { toolbar.notice = if ("camera" in it) it else "Camera: $it" } }
     }
     val askCam = rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
         if (granted && toolbar.camOn) session.send(Msg.DevStart("cam"))

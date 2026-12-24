@@ -295,6 +295,8 @@ class ScreensRenderTest {
         "colour-picker" to { com.pcremote.settings.ColourPicker(0xFF3A7BD5, {}) {} },
         "dropdown-mic-top" to { devicesAlone(top = true) },
         "dropdown-mic-bottom" to { devicesAlone(top = false) },
+        "cam-missing" to overlay(menu = false, perf = true, note = "Camera: not connected"),
+        "cam-sources" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.CAM_SOURCE, x = 200),
         "dropdown-access-friends" to { com.pcremote.ui.components.ReviewHint.open = "dropdown:"; com.pcremote.ui.components.ReviewHint.friend = "jamie"; home(HomeTab.FRIENDS, cards, friendsFull)() },
     ) }
 
