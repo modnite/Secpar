@@ -40,6 +40,10 @@ pub fn available() -> bool {
 
 /// The reason [available] is false, for Hosting settings.
 pub fn missing() -> &'static str {
+    if std::path::Path::new("/sys/module/v4l2loopback").exists() {
+        // Loaded for another app, such as OBS: loading it again does nothing, but it can take one more.
+        return "Cameras need one more loopback device: sudo v4l2loopback-ctl add -x 1 -n \"Secpar Camera\"";
+    }
     "Cameras need the v4l2loopback module: sudo modprobe v4l2loopback card_label=\"Secpar Camera\" exclusive_caps=1"
 }
 

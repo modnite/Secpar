@@ -1,27 +1,45 @@
-//! Windows cameras that only DirectShow sees. Virtual cameras such as OBS Virtual Camera and
-//! NVIDIA Broadcast register a DirectShow source and no Media Foundation one, so SDL never lists
-//! them. These are read through a filter graph: the camera, Windows' own sample grabber asking for
-//! RGB24 (DirectShow puts any converter needed in between), and a null renderer.
+//! Windows cameras that only DirectShow sees. Virtual cameras such as OBS Virtual Camera, NVIDIA
+//! Broadcast and phone or action camera apps register a DirectShow source and no Media Foundation
+//! one, so SDL never lists them. These are read through a filter graph: the camera, Windows' own
+//! sample grabber and a null renderer. The camera is asked for a format read here as it is; only one
+//! that has none of them goes through whatever converter Windows puts in between.
 #![allow(non_snake_case)]
+use secpar_stream::picture::{to_rgb, Layout};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
-use windows::core::{interface, w, Interface, IUnknown, IUnknown_Vtbl, BOOL, GUID, HRESULT};
-use windows::Win32::Media::DirectShow::{IAMStreamConfig, IBaseFilter, ICaptureGraphBuilder2, ICreateDevEnum, IGraphBuilder, IMediaControl};
+use windows::core::{implement, interface, w, Interface, IUnknown, IUnknown_Vtbl, BOOL, GUID, HRESULT};
+use windows::Win32::Media::DirectShow::{IAMStreamConfig, IBaseFilter, ICaptureGraphBuilder2, ICreateDevEnum, IGraphBuilder, IMediaControl, IMediaFilter};
 use windows::Win32::Media::MediaFoundation::{
     AM_MEDIA_TYPE, CLSID_CaptureGraphBuilder2, CLSID_FilterGraph, CLSID_SystemDeviceEnum, CLSID_VideoInputDeviceCategory, FORMAT_VideoInfo,
-    MEDIASUBTYPE_NV12, MEDIASUBTYPE_RGB24, MEDIASUBTYPE_YUY2, MEDIATYPE_Video, PIN_CATEGORY_CAPTURE, VIDEOINFOHEADER,
+    MEDIASUBTYPE_NV12, MEDIASUBTYPE_RGB24, MEDIASUBTYPE_RGB32, MEDIASUBTYPE_YUY2, MEDIATYPE_Video, PIN_CATEGORY_CAPTURE, VIDEOINFOHEADER,
 };
 use windows::Win32::System::Com::StructuredStorage::IPropertyBag;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IEnumMoniker, IMoniker, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_BSTR};
 
+const fn fourcc(code: &[u8; 4]) -> GUID {
+    GUID::from_values(u32::from_le_bytes(*code), 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71])
+}
+const I420: GUID = fourcc(b"I420");
+const IYUV: GUID = fourcc(b"IYUV");
+const UYVY: GUID = fourcc(b"UYVY");
+const MJPG: GUID = fourcc(b"MJPG");
+/// What is read here without Windows' converters, the cheapest first.
+const READ: [(GUID, &str); 8] = [
+    (MEDIASUBTYPE_NV12, "NV12"),
+    (I420, "I420"),
+    (IYUV, "IYUV"),
+    (MEDIASUBTYPE_YUY2, "YUY2"),
+    (UYVY, "UYVY"),
+    (MEDIASUBTYPE_RGB24, "RGB24"),
+    (MEDIASUBTYPE_RGB32, "RGB32"),
+    (MJPG, "MJPG"),
+];
+
 /// Windows' sample grabber and null renderer (qedit.dll, still part of Windows 10 and 11).
 const CLSID_SAMPLE_GRABBER: GUID = GUID::from_u128(0xc1f400a0_3f08_11d3_9f0b_006008039e37);
 const CLSID_NULL_RENDERER: GUID = GUID::from_u128(0xc1f400a4_3f08_11d3_9f0b_006008039e37);
-/// VFW_E_WRONG_STATE: the grabber has no picture yet.
-const NOT_YET: HRESULT = HRESULT(0x80040227_u32 as i32);
-
 #[interface("6b652fff-11fe-4fce-92ad-0266b5d7c78f")]
 unsafe trait ISampleGrabber: IUnknown {
     fn SetOneShot(&self, one_shot: BOOL) -> HRESULT;
@@ -31,6 +49,41 @@ unsafe trait ISampleGrabber: IUnknown {
     fn GetCurrentBuffer(&self, size: *mut i32, buffer: *mut i32) -> HRESULT;
     fn GetCurrentSample(&self, sample: *mut *mut core::ffi::c_void) -> HRESULT;
     fn SetCallback(&self, callback: *mut core::ffi::c_void, which: i32) -> HRESULT;
+}
+
+#[interface("0579154a-2b53-4994-b0d0-e773148eff85")]
+unsafe trait ISampleGrabberCB: IUnknown {
+    fn SampleCB(&self, time: f64, sample: *mut core::ffi::c_void) -> HRESULT;
+    fn BufferCB(&self, time: f64, buffer: *const u8, len: i32) -> HRESULT;
+}
+
+/// The newest picture the camera handed over, until it is taken.
+#[derive(Default)]
+struct Newest {
+    picture: Mutex<Option<Vec<u8>>>,
+    came: Condvar,
+}
+
+#[implement(ISampleGrabberCB)]
+struct Grab(Arc<Newest>);
+
+impl ISampleGrabberCB_Impl for Grab_Impl {
+    unsafe fn SampleCB(&self, _: f64, _: *mut core::ffi::c_void) -> HRESULT {
+        HRESULT(0)
+    }
+    unsafe fn BufferCB(&self, _: f64, buffer: *const u8, len: i32) -> HRESULT {
+        if !buffer.is_null() && len > 0 {
+            // SAFETY: DirectShow lends `len` bytes for the length of this call.
+            let picture = unsafe { std::slice::from_raw_parts(buffer, len as usize) };
+            let mut held = self.0.picture.lock().unwrap_or_else(|e| e.into_inner());
+            let mut room = held.take().unwrap_or_default();
+            room.clear();
+            room.extend_from_slice(picture);
+            *held = Some(room);
+            self.0.came.notify_one();
+        }
+        HRESULT(0)
+    }
 }
 
 /// COM for this thread while it lives. A thread that already has COM in another mode keeps it.
@@ -98,21 +151,33 @@ unsafe fn free(kind: &mut AM_MEDIA_TYPE) {
     }
 }
 
-/// Asks the camera for the size nearest 1280x720 it offers (wider pictures are cropped anyway).
-/// Cameras without IAMStreamConfig give what they give.
-unsafe fn prefer_720p(builder: &ICaptureGraphBuilder2, camera: &IBaseFilter) {
+/// The camera's own format settings; not every camera has them.
+unsafe fn settings(builder: &ICaptureGraphBuilder2, camera: &IBaseFilter) -> Option<IAMStreamConfig> {
     unsafe {
         let mut config: *mut core::ffi::c_void = std::ptr::null_mut();
-        if builder.FindInterface(Some(&PIN_CATEGORY_CAPTURE), Some(&MEDIATYPE_Video), camera, &IAMStreamConfig::IID, &mut config).is_err() || config.is_null() {
-            return;
-        }
-        let config = IAMStreamConfig::from_raw(config);
+        builder.FindInterface(Some(&PIN_CATEGORY_CAPTURE), Some(&MEDIATYPE_Video), camera, &IAMStreamConfig::IID, &mut config).ok()?;
+        (!config.is_null()).then(|| IAMStreamConfig::from_raw(config))
+    }
+}
+
+/// How far a camera's format is from 1280x720 at 30: smaller is better. A bigger picture is scaled
+/// down, a smaller or slow one is the last resort. `interval` is 100 ns units a picture, 0 unknown.
+fn distance(w: i64, h: i64, interval: i64) -> i64 {
+    const WANT: i64 = 1280 * 720;
+    let size = if w >= 1280 && h >= 720 { w * h - WANT } else { (1 << 30) + WANT - (w * h).min(WANT) };
+    // Below 24 pictures a second.
+    if interval > 416_667 { size + (1 << 40) } else { size }
+}
+
+/// The camera's formats read here, best first: (format, its place in the camera's list).
+unsafe fn formats(config: &IAMStreamConfig) -> Vec<(GUID, i32)> {
+    let mut found: Vec<(i64, usize, i32)> = Vec::new();
+    unsafe {
         let (mut count, mut size) = (0, 0);
         if config.GetNumberOfCapabilities(&mut count, &mut size).is_err() {
-            return;
+            return Vec::new();
         }
         let mut caps = vec![0u8; size.max(0) as usize + 64];
-        let mut best: Option<(u64, i32)> = None;
         for i in 0..count {
             let mut kind: *mut AM_MEDIA_TYPE = std::ptr::null_mut();
             if config.GetStreamCaps(i, &mut kind, caps.as_mut_ptr()).is_err() || kind.is_null() {
@@ -121,23 +186,38 @@ unsafe fn prefer_720p(builder: &ICaptureGraphBuilder2, camera: &IBaseFilter) {
             let k = &mut *kind;
             if k.formattype == FORMAT_VideoInfo && !k.pbFormat.is_null() && k.cbFormat as usize >= std::mem::size_of::<VIDEOINFOHEADER>() {
                 let info = &*(k.pbFormat as *const VIDEOINFOHEADER);
-                let (w, h) = (info.bmiHeader.biWidth as i64, (info.bmiHeader.biHeight as i64).abs());
-                // Closest to 1280x720 by pixel count, never below it when a bigger one is offered.
-                let score = if w >= 1280 && h >= 720 { (w * h - 1280 * 720) as u64 } else { 1 << 40 | (1280 * 720 - (w * h).min(1280 * 720)) as u64 };
-                if best.is_none_or(|(s, _)| score < s) {
-                    best = Some((score, i));
+                let away = distance(info.bmiHeader.biWidth as i64, (info.bmiHeader.biHeight as i64).abs(), info.AvgTimePerFrame);
+                if let Some(at) = READ.iter().position(|(g, _)| *g == k.subtype) {
+                    found.push((away, at, i));
                 }
             }
             free(k);
             CoTaskMemFree(Some(kind as *const _));
         }
-        if let Some((_, i)) = best {
-            let mut kind: *mut AM_MEDIA_TYPE = std::ptr::null_mut();
-            if config.GetStreamCaps(i, &mut kind, caps.as_mut_ptr()).is_ok() && !kind.is_null() {
-                let _ = config.SetFormat(kind);
-                free(&mut *kind);
-                CoTaskMemFree(Some(kind as *const _));
-            }
+    }
+    found.sort();
+    let mut out: Vec<(GUID, i32)> = Vec::new();
+    for (_, at, i) in found {
+        if !out.iter().any(|(g, _)| *g == READ[at].0) {
+            out.push((READ[at].0, i));
+        }
+    }
+    out
+}
+
+/// Sets the camera to the format at `place` in its own list.
+unsafe fn set_format(config: &IAMStreamConfig, place: i32) {
+    unsafe {
+        let (mut count, mut size) = (0, 0);
+        if config.GetNumberOfCapabilities(&mut count, &mut size).is_err() {
+            return;
+        }
+        let mut caps = vec![0u8; size.max(0) as usize + 64];
+        let mut kind: *mut AM_MEDIA_TYPE = std::ptr::null_mut();
+        if config.GetStreamCaps(place, &mut kind, caps.as_mut_ptr()).is_ok() && !kind.is_null() {
+            let _ = config.SetFormat(kind);
+            free(&mut *kind);
+            CoTaskMemFree(Some(kind as *const _));
         }
     }
 }
@@ -145,7 +225,7 @@ unsafe fn prefer_720p(builder: &ICaptureGraphBuilder2, camera: &IBaseFilter) {
 /// A camera graph that is running, and the picture its grabber holds.
 struct Graph {
     control: IMediaControl,
-    grabber: ISampleGrabber,
+    newest: Arc<Newest>,
     subtype: GUID,
     width: usize,
     height: usize,
@@ -159,17 +239,19 @@ impl Drop for Graph {
     }
 }
 
-/// The camera behind `moniker`, its grabber taking `subtype`. DirectShow adds whatever converter
-/// the camera needs to give that, when Windows has one.
-unsafe fn open(moniker: &IMoniker, subtype: GUID) -> Result<Graph, String> {
-    let opened = |_| "The camera could not be opened".to_string();
+/// The camera behind `moniker` set to the format at `place` in its list, its grabber taking
+/// `subtype`. DirectShow adds whatever converter is needed in between, when Windows has one.
+unsafe fn open(moniker: &IMoniker, subtype: GUID, place: Option<i32>) -> Result<Graph, String> {
+    let opened = |e: windows::core::Error| format!("The camera could not be opened ({:#010x})", e.code().0 as u32);
     unsafe {
         let camera: IBaseFilter = moniker.BindToObject(None, None).map_err(opened)?;
         let graph: IGraphBuilder = CoCreateInstance(&CLSID_FilterGraph, None, CLSCTX_INPROC_SERVER).map_err(opened)?;
         let builder: ICaptureGraphBuilder2 = CoCreateInstance(&CLSID_CaptureGraphBuilder2, None, CLSCTX_INPROC_SERVER).map_err(opened)?;
         builder.SetFiltergraph(&graph).map_err(opened)?;
         graph.AddFilter(&camera, w!("Camera")).map_err(opened)?;
-        prefer_720p(&builder, &camera);
+        if let (Some(place), Some(config)) = (place, settings(&builder, &camera)) {
+            set_format(&config, place);
+        }
         let grab_filter: IBaseFilter =
             CoCreateInstance(&CLSID_SAMPLE_GRABBER, None, CLSCTX_INPROC_SERVER).map_err(|_| "The camera could not be opened (Windows' sample grabber is missing)".to_string())?;
         graph.AddFilter(&grab_filter, w!("Grabber")).map_err(opened)?;
@@ -177,13 +259,17 @@ unsafe fn open(moniker: &IMoniker, subtype: GUID) -> Result<Graph, String> {
         let wanted = AM_MEDIA_TYPE { majortype: MEDIATYPE_Video, subtype, formattype: FORMAT_VideoInfo, ..Default::default() };
         grabber.SetMediaType(&wanted).ok().map_err(opened)?;
         let _ = grabber.SetOneShot(false.into());
-        grabber.SetBufferSamples(true.into()).ok().map_err(opened)?;
+        let _ = grabber.SetBufferSamples(false.into());
+        let newest = Arc::new(Newest::default());
+        let grab: ISampleGrabberCB = Grab(newest.clone()).into();
+        grabber.SetCallback(grab.as_raw(), 1).ok().map_err(opened)?;
         let null: IBaseFilter = CoCreateInstance(&CLSID_NULL_RENDERER, None, CLSCTX_INPROC_SERVER).map_err(opened)?;
         graph.AddFilter(&null, w!("Null")).map_err(opened)?;
         builder
             .RenderStream(Some(&PIN_CATEGORY_CAPTURE), &MEDIATYPE_Video, &camera, &grab_filter, &null)
             .or_else(|_| builder.RenderStream(None, &MEDIATYPE_Video, &camera, &grab_filter, &null))
-            .map_err(|e| format!("The camera could not be opened ({:#010x})", e.code().0 as u32))?;
+            .map_err(opened)?;
+        // Fails too when nothing was connected: a camera without formats renders "without error".
         let mut got = AM_MEDIA_TYPE::default();
         grabber.GetConnectedMediaType(&mut got).ok().map_err(opened)?;
         let size = (!got.pbFormat.is_null() && got.formattype == FORMAT_VideoInfo && got.cbFormat as usize >= std::mem::size_of::<VIDEOINFOHEADER>()).then(|| {
@@ -193,108 +279,104 @@ unsafe fn open(moniker: &IMoniker, subtype: GUID) -> Result<Graph, String> {
         free(&mut got);
         let (w, h) = size.filter(|(w, h)| *w > 0 && *h != 0).ok_or("The camera could not be opened")?;
         let control: IMediaControl = graph.cast().map_err(opened)?;
-        let graph = Graph { control, grabber, subtype, width: w as usize, height: h.unsigned_abs() as usize, top_down: h < 0 || subtype != MEDIASUBTYPE_RGB24 };
+        let graph = Graph { control, newest, subtype, width: w as usize, height: h.unsigned_abs() as usize, top_down: h < 0 };
+        // No clock: pictures pass as they come. OBS stamps its own with the time since Windows started,
+        // and a graph that counts from 0 held the first one back for days.
+        graph.control.cast::<IMediaFilter>().and_then(|f| f.SetSyncSource(None)).map_err(opened)?;
         graph.control.Run().map_err(|_| "The camera could not start".to_string())?;
         Ok(graph)
     }
 }
 
-/// Bytes in one picture of `subtype`.
-fn frame_bytes(subtype: GUID, w: usize, h: usize) -> usize {
-    match subtype {
-        s if s == MEDIASUBTYPE_YUY2 => w * 2 * h,
-        s if s == MEDIASUBTYPE_NV12 => w * h + w.div_ceil(2) * 2 * h.div_ceil(2),
-        _ => (w * 3).next_multiple_of(4) * h,
+/// How many formats the camera behind `moniker` has, and the ones that are read here. None when it
+/// doesn't say.
+unsafe fn offered(moniker: &IMoniker) -> Option<(i32, Vec<(GUID, i32)>)> {
+    unsafe {
+        let camera: IBaseFilter = moniker.BindToObject(None, None).ok()?;
+        let graph: IGraphBuilder = CoCreateInstance(&CLSID_FilterGraph, None, CLSCTX_INPROC_SERVER).ok()?;
+        let builder: ICaptureGraphBuilder2 = CoCreateInstance(&CLSID_CaptureGraphBuilder2, None, CLSCTX_INPROC_SERVER).ok()?;
+        builder.SetFiltergraph(&graph).ok()?;
+        graph.AddFilter(&camera, w!("Camera")).ok()?;
+        let config = settings(&builder, &camera)?;
+        let (mut count, mut size) = (0, 0);
+        config.GetNumberOfCapabilities(&mut count, &mut size).ok()?;
+        Some((count, formats(&config)))
     }
 }
 
-/// BT.601 limited range, as webcams send it.
-fn yuv(y: u8, u: u8, v: u8) -> [u8; 3] {
-    let (c, d, e) = (y as i32 - 16, u as i32 - 128, v as i32 - 128);
-    let clamp = |x: i32| ((x + 128) >> 8).clamp(0, 255) as u8;
-    [clamp(298 * c + 409 * e), clamp(298 * c - 100 * d - 208 * e), clamp(298 * c + 516 * d)]
+/// How this format's bytes are laid out; None for MJPG, which is a JPEG a picture.
+fn layout(subtype: GUID) -> Option<Layout> {
+    Some(match subtype {
+        MEDIASUBTYPE_NV12 => Layout::Nv12,
+        I420 | IYUV => Layout::I420,
+        MEDIASUBTYPE_YUY2 => Layout::Yuy2,
+        UYVY => Layout::Uyvy,
+        MEDIASUBTYPE_RGB32 => Layout::Bgr32,
+        MEDIASUBTYPE_RGB24 => Layout::Bgr24,
+        _ => return None,
+    })
 }
 
-/// One grabbed picture (`subtype`, `w` x `h`) as top-down RGB rows of `w * 3` bytes.
-fn to_rgb(subtype: GUID, w: usize, h: usize, top_down: bool, raw: &[u8], rgb: &mut [u8]) {
-    for row in 0..h {
-        let to = &mut rgb[row * w * 3..][..w * 3];
-        if subtype == MEDIASUBTYPE_YUY2 {
-            let line = &raw[row * w * 2..][..w * 2];
-            for (x, px) in to.chunks_exact_mut(3).enumerate() {
-                let pair = &line[(x / 2) * 4..][..4];
-                px.copy_from_slice(&yuv(line[x * 2], pair[1], pair[3]));
-            }
-        } else if subtype == MEDIASUBTYPE_NV12 {
-            let luma = &raw[row * w..][..w];
-            let chroma = &raw[w * h + (row / 2) * w.div_ceil(2) * 2..][..w.div_ceil(2) * 2];
-            for (x, px) in to.chunks_exact_mut(3).enumerate() {
-                px.copy_from_slice(&yuv(luma[x], chroma[(x / 2) * 2], chroma[(x / 2) * 2 + 1]));
-            }
-        } else {
-            let stride = (w * 3).next_multiple_of(4);
-            let from = &raw[(if top_down { row } else { h - 1 - row }) * stride..][..w * 3];
-            for (t, f) in to.chunks_exact_mut(3).zip(from.chunks_exact(3)) {
-                t.copy_from_slice(&[f[2], f[1], f[0]]);
-            }
-        }
-    }
-}
-
-/// Sends the DirectShow camera `name` as [super::run] does, until `stop` or the feed closes.
-pub fn run(name: &str, feed: &mpsc::Sender<(u32, Vec<u8>)>, stop: &AtomicBool) -> Result<(), String> {
+/// Sends the DirectShow camera at `index` in [cameras] as [super::run] does, until `stop` or the
+/// feed closes.
+pub fn run(index: usize, out: &mut super::Out, stop: &AtomicBool) -> Result<(), String> {
     let _com = Com::init();
-    let moniker = devices().into_iter().find(|(n, _)| n == name).map(|(_, m)| m).ok_or("No camera found on this device")?;
-    // RGB first, through Windows' own converters; a camera Windows has no converter for is read as
-    // it is, in the two formats webcams and virtual cameras send most.
-    let mut problem = String::new();
+    let moniker = devices().into_iter().nth(index).map(|(_, m)| m).ok_or(super::NO_CAMERA)?;
+    // SAFETY (all three): COM objects are reference counted by their wrappers.
+    let (count, offered) = unsafe { offered(&moniker) }.map_or((None, Vec::new()), |(n, f)| (Some(n), f));
+    let mut problem = None;
+    let ways = offered.into_iter().map(|(g, i)| (g, Some(i))).chain([MEDIASUBTYPE_RGB24, MEDIASUBTYPE_YUY2, MEDIASUBTYPE_NV12].map(|g| (g, None)));
     let mut graph = None;
-    for subtype in [MEDIASUBTYPE_RGB24, MEDIASUBTYPE_YUY2, MEDIASUBTYPE_NV12] {
-        // SAFETY: COM objects are reference counted by their wrappers.
-        match unsafe { open(&moniker, subtype) } {
+    for (subtype, place) in ways {
+        match unsafe { open(&moniker, subtype, place) } {
             Ok(g) => {
                 graph = Some(g);
                 break;
             }
-            Err(e) => problem = e,
+            Err(e) => {
+                let name = READ.iter().find(|(g, _)| *g == subtype).map_or("?", |(_, n)| n);
+                secpar_client::connlog::note("cam", "client", &format!("{} as {name}, {count:?} formats: {e}", out.camera), 0);
+                problem.get_or_insert(e);
+            }
         }
     }
-    let graph = graph.ok_or(problem)?;
-    let (w, h) = (graph.width, graph.height);
-    let format = if graph.subtype == MEDIASUBTYPE_RGB24 { "RGB" } else if graph.subtype == MEDIASUBTYPE_YUY2 { "YUY2" } else { "NV12" };
-    secpar_client::connlog::note("cam", "client", &format!("opened {name} through DirectShow: {w}x{h} {format}"), 0);
-    let mut raw = vec![0u8; frame_bytes(graph.subtype, w, h)];
+    let Some(graph) = graph else {
+        // OBS's camera has no formats until it was started once: OBS writes down its size then.
+        return Err(if count == Some(0) { format!("{} is not started", out.camera) } else { problem.unwrap_or_default() });
+    };
+    let (w, h, layout) = (graph.width, graph.height, layout(graph.subtype));
+    let format = READ.iter().find(|(g, _)| *g == graph.subtype).map_or("?", |(_, n)| n);
+    secpar_client::connlog::note("cam", "client", &format!("opened {} through DirectShow: {w}x{h} {format}", out.camera), 0);
     let mut rgb = vec![0u8; w * 3 * h];
-    let started = Instant::now();
-    let (mut number, mut sent_any) = (0u32, false);
+    let opened = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(super::MIN_GAP);
-        let mut bytes = raw.len() as i32;
-        // SAFETY: the grabber writes at most `bytes`, the buffer's own length.
-        let result = unsafe { graph.grabber.GetCurrentBuffer(&mut bytes, raw.as_mut_ptr().cast()) };
-        if result == NOT_YET {
-            if !sent_any && started.elapsed() > Duration::from_secs(10) {
-                return Err("The camera sent no picture".into());
+        let raw = {
+            let held = graph.newest.picture.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut held, _) = graph.newest.came.wait_timeout_while(held, Duration::from_millis(100), |p| p.is_none()).unwrap_or_else(|e| e.into_inner());
+            held.take()
+        };
+        let Some(raw) = raw else {
+            if let Some(why) = super::silent(out, opened) {
+                return Err(why);
             }
             continue;
-        }
-        if result.is_err() {
-            return Err("The camera stopped".into());
-        }
-        if (bytes as usize) < raw.len() {
+        };
+        if !out.due() {
             continue;
         }
-        to_rgb(graph.subtype, w, h, graph.top_down, &raw, &mut rgb);
-        let Some(picture) = super::fit(w as i32, h as i32, w * 3, &rgb) else { continue };
-        if !sent_any {
-            secpar_client::connlog::note("cam", "client", "first picture", 0);
-            sent_any = true;
-        }
-        let packet = super::encode(started.elapsed().as_micros() as u64, picture.as_raw())?;
-        match feed.try_send((number, packet)) {
-            Ok(()) => number = number.wrapping_add(1),
-            Err(mpsc::error::TrySendError::Full(_)) => {}
-            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+        let picture = if let Some(layout) = layout {
+            if !to_rgb(layout, w, h, !graph.top_down, &raw, &mut rgb) {
+                continue;
+            }
+            super::fit(w as i32, h as i32, w * 3, &rgb)
+        } else {
+            let Ok(picture) = image::load_from_memory_with_format(&raw, image::ImageFormat::Jpeg) else { continue };
+            let picture = picture.into_rgb8();
+            super::fit(picture.width() as i32, picture.height() as i32, picture.width() as usize * 3, picture.as_raw())
+        };
+        let Some(picture) = picture else { continue };
+        if !out.send(&picture)? {
+            return Ok(());
         }
     }
     Ok(())
@@ -305,17 +387,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_grabbed_format_turns_into_the_same_rgb() {
-        let (w, h) = (4, 2);
-        // Mid grey in each format.
-        let rgb24 = vec![128u8; frame_bytes(MEDIASUBTYPE_RGB24, w, h)];
-        let yuy2: Vec<u8> = (0..w * h).flat_map(|_| [126u8, 128]).collect();
-        let nv12: Vec<u8> = std::iter::repeat_n(126u8, w * h).chain(std::iter::repeat_n(128u8, w * h / 2)).collect();
-        for (subtype, raw) in [(MEDIASUBTYPE_RGB24, rgb24), (MEDIASUBTYPE_YUY2, yuy2), (MEDIASUBTYPE_NV12, nv12)] {
-            assert_eq!(raw.len(), frame_bytes(subtype, w, h));
-            let mut out = vec![0u8; w * 3 * h];
-            to_rgb(subtype, w, h, false, &raw, &mut out);
-            assert!(out.iter().all(|v| (125..=131).contains(v)), "{subtype:?} gave {out:?}");
+    fn every_format_read_here_has_a_layout() {
+        for (subtype, name) in READ {
+            assert_eq!(layout(subtype).is_none(), name == "MJPG", "{name}");
         }
+    }
+
+    #[test]
+    fn the_size_nearest_720p_at_full_speed_wins() {
+        let thirty = 333_333;
+        assert!(distance(1280, 720, thirty) < distance(1920, 1080, thirty));
+        assert!(distance(1920, 1080, thirty) < distance(1024, 576, thirty));
+        assert!(distance(1024, 576, thirty) < distance(1280, 720, 1_000_000), "10 pictures a second");
+        assert!(distance(1920, 1080, 0) < distance(640, 480, 0), "a camera that doesn't say how fast");
     }
 }

@@ -192,7 +192,8 @@ class ReceiverTest {
     private class FakeTransport : Transport {
         // The receiver's thread adds while the test reads.
         val sent: MutableList<ByteArray> = java.util.Collections.synchronizedList(ArrayList())
-        override fun send(b: ByteArray) { sent += b }
+        val times: MutableList<Long> = java.util.Collections.synchronizedList(ArrayList())
+        override fun send(b: ByteArray) { times += System.nanoTime(); sent += b }
         override fun receive(buf: ByteArray, timeoutMs: Int) = -1
         override fun close() {}
     }
@@ -201,7 +202,8 @@ class ReceiverTest {
     private val host = Crypt(key, 99)
     private val t = FakeTransport()
     private val frames = ArrayList<Frame>()
-    private val r = Receiver(t, Crypt(key, 99), object : ReceiverListener { override fun onFrame(f: Frame) { frames += f } }, clock = { 0 })
+    private val r = Receiver(t, Crypt(key, 99), object : ReceiverListener { override fun onFrame(f: Frame) { frames += f } }, clock = { camAt })
+    private var camAt = 0L
     private var hostSeq = 0
 
     private fun fromHost(h: Header, plain: ByteArray, now: Long, seq: Int = hostSeq++) {
@@ -209,6 +211,41 @@ class ReceiverTest {
         r.onPacket(pkt, pkt.size, now)
     }
     private fun sentOf(typ: Int) = synchronized(t.sent) { t.sent.toList() }.mapNotNull { host.open(Crypt.PHONE_TO_HOST, it) }.filter { it.first.typ == typ }
+
+    /** Pictures come whole and in order, numbered on through one capture after another. */
+    @Test fun cameraPicturesGoOutInTurnsAndKeepCounting() {
+        val one = ByteArray(Prs.SHARD * 9 + 5) { 1 }
+        val two = ByteArray(Prs.SHARD * 2) { 2 }
+        r.sendCam(one)
+        val until = System.nanoTime() + 2_000_000_000
+        while (t.sent.size < 10 && System.nanoTime() < until) Thread.sleep(5)
+        assertTrue("not all at once", t.times[9] - t.times[0] > 10_000_000)
+        r.sendCam(two)
+        while (t.sent.size < 12 && System.nanoTime() < until) Thread.sleep(5)
+        val sent = sentOf(Prs.CAM)
+        assertEquals(List(10) { 1 to it } + List(2) { 2 to it }, sent.map { (h, _) -> h.frameId to h.frag })
+        assertArrayEquals(one, sent.take(10).fold(ByteArray(0)) { all, (_, piece) -> all + piece })
+        // More pictures than there is time for: the ones that waited are left out, none comes in half.
+        repeat(50) { r.sendCam(one) }
+        Thread.sleep(200)
+        val rest = sentOf(Prs.CAM).drop(12).groupBy { it.first.frameId }
+        assertTrue("${rest.size} of 50", rest.size in 1..10)
+        assertEquals(List(rest.size) { 10 }, rest.values.map { it.size })
+    }
+
+    @Test fun cameraPicturesFollowTheWayUp() {
+        var received = 0; var high = 0
+        fun answer(now: Long, lost: Int) {
+            high += 1000; received += 1000 - lost
+            fromHost(Header(Prs.PROBE), ByteBuffer.allocate(32).putLong(1).putLong(now - 2_000).putInt(received).putInt(high).array(), now)
+        }
+        fun after(from: Long, seconds: Int, lost: Int): CamStep {
+            for (i in 1..seconds * 2) { r.sendCam(ByteArray(10)); camAt = from + i * 500_000L; answer(camAt, lost) }
+            return r.camStep
+        }
+        assertEquals(CamRate.STEPS[0], after(1_000_000, 3, 0))
+        assertEquals(CamRate.STEPS[6], after(10_000_000, 4, 80))
+    }
 
     private class PathTransport : Transport {
         val sent = ArrayList<ByteArray>()

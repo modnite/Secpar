@@ -217,8 +217,9 @@ class PrsPipeline(
     fun setVolume(v: Float) { audio.volume = v; soundOn() }
     fun setWired(on: Boolean) { receiver.wired = on }
     private fun soundOn() { receiver.soundOn = !muted && audio.volume > 0f }
-    fun sendMic(number: Int, payload: ByteArray) { if (!closed) receiver.sendMic(number, payload) }
-    fun sendCam(number: Int, payload: ByteArray) { if (!closed) receiver.sendCam(number, payload) }
+    fun sendMic(payload: ByteArray) { if (!closed) receiver.sendMic(payload) }
+    fun sendCam(payload: ByteArray) { if (!closed) receiver.sendCam(payload) }
+    val camStep get() = receiver.camStep
     val cursor: StateFlow<Cursor> get() = receiver.cursor
     val cursorKnown: StateFlow<Boolean> get() = receiver.cursorKnown
 

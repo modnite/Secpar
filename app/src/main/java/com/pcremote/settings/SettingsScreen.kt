@@ -155,7 +155,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                                 { i -> micSource = mics[i].id; model.micSource = micSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp))
                         }
                         if (cams.size > 1) Hint("The camera sent when you turn it on in the stream bar.") {
-                            FlatDropdown("Camera", cams.firstOrNull { it.id == camSource }?.label ?: cams.first().label, cams.map { it.label },
+                            FlatDropdown("Camera", cams.firstOrNull { it.id == camSource }?.label ?: "Not connected", cams.map { it.label },
                                 { i -> camSource = cams[i].id; model.camSource = camSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp))
                         }
                     }
