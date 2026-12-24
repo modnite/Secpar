@@ -159,7 +159,11 @@ fun StreamScreen(
     var attempt by remember { mutableIntStateOf(0) }
 
     // one socket per stream.start: STUN runs on it before asking, so its candidates go in the request
+    val asked = remember { java.util.concurrent.atomic.AtomicReference<com.pcremote.remote.PeerSocket?>() }
     val nextSock = remember { java.util.concurrent.atomic.AtomicReference<com.pcremote.remote.PeerSocket?>() }
+    // A host that takes the public address later gets the start at once, and may send its own the same way.
+    fun late() = (session.conn.state.value as? com.pcremote.agent.AgentState.Online)?.caps?.contains("latecand") == true
+    val hostPublic = remember { java.util.concurrent.CopyOnWriteArrayList<Pair<Long, String>>() }
     // A host that moves to another screen with a new stream (Linux) says goodbye on the old one first:
     // that goodbye, and any from a stream already replaced, must not leave the computer.
     val moving = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
@@ -185,22 +189,26 @@ fun StreamScreen(
                 } },
                 guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
                 pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true,
-                context = ctx.applicationContext)
+                context = ctx.applicationContext, pcId = session.pc.id)
+            hostPublic.filter { it.first == ready.session }.forEach { created.addPublic(it.second) }
             created.setMuted(toolbar.muted || !shown); created.setVolume(toolbar.volume)
             pipe = created
             moving.set(false)
             created
         }, offeredCodecs(settings), prepare = {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                val s = com.pcremote.remote.PeerSocket(com.pcremote.remote.PeerSocket.CLOUDFLARE_STUN)
+                val late = late()
+                val s = com.pcremote.remote.PeerSocket(if (late) null else com.pcremote.remote.PeerSocket.CLOUDFLARE_STUN)
                 nextSock.getAndSet(s)?.close()
                 // Reached from outside its network: the relay's credentials are ready by the time a direct path fails.
                 val relay = session.pc.relay
                 if (session.conn.connectedHost == com.pcremote.agent.RELAY_HOST && relay != null && com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn == null)
                     kotlin.concurrent.thread(name = "pcr-turn-creds") { com.pcremote.remote.TurnCreds.fetch(relay) }
+                if (late) s.findPublic({ com.pcremote.remote.PeerSocket.CLOUDFLARE_STUN }) { c -> session.send(Msg.StreamCand(c, public = true)) }
+                asked.set(s)
                 s.candidates()
             }
-        }, live = { (session.conn.state.value as? com.pcremote.agent.AgentState.Online)?.caps?.contains("liverate") == true })
+        }, late = { if (late()) listOfNotNull(asked.get()?.public) else null }, live = { (session.conn.state.value as? com.pcremote.agent.AgentState.Online)?.caps?.contains("liverate") == true })
     }
     dropFullColour.set(controller::dropFullColour)
     controller.onColourNotice = { line -> scope.launch { toolbar.colourNotice = line } }
@@ -257,7 +265,15 @@ fun StreamScreen(
         session.conn.incoming.collect { m ->
             if (m is Msg.StreamReady) { resize.answered(); toolbar.resizeNotice = false }
             if (m is Msg.Access) AccessNotice.of(m)?.let { toolbar.notice = it }
-            if (m is Msg.StreamCand) pipe?.addCandidate(m.c)
+            if (m is Msg.StreamCand) {
+                val of = m.session
+                if (!m.public) pipe?.addCandidate(m.c)
+                else if (of != null) {
+                    if (hostPublic.size >= 16) hostPublic.removeAt(0)
+                    hostPublic.add(of to m.c)
+                    pipe?.takeIf { it.session == of }?.addPublic(m.c)
+                }
+            }
             if (m is Msg.StreamDisplays) {
                 if (m.current != toolbar.display) zoom.reset()
                 toolbar.displays = m.list; toolbar.display = m.current

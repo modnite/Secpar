@@ -28,6 +28,8 @@ interface Transport {
     fun directSource(): java.net.InetSocketAddress? = null
     /** Changes whenever packets start taking another route. */
     fun pathId(): Int = 0
+    /** Packets that should have reached the computer since the last call and those that didn't; none expected: nothing was heard. */
+    fun onArrivals(expected: Int, lost: Int) {}
     fun backlog(): Int = 0
     fun droppedPackets(): Int = 0
     fun close()
@@ -47,6 +49,8 @@ interface ReceiverListener {
     fun onAudio(a: AudioPacket) {}
     fun onBye() {}
     fun onStats(stats: Stats) {}
+    /** With every report: loss in tenths of a percent, the delay above the least seen lately, and the round trip. */
+    fun onLink(lossPermille: Int, queueMs: Int, rttMs: Int) {}
 }
 
 /**
@@ -232,7 +236,7 @@ class Receiver(
                 val b = ByteBuffer.wrap(plain)
                 peerT = b.getLong(0)
                 val echo = b.getLong(8)
-                upLoss.onAnswer(plain)
+                upLoss.onAnswer(plain).let { (expected, lost) -> transport.onArrivals(expected, lost) }
                 repeatInput(input.onAnswer(plain, clock()))
                 if (echo != 0L && nowUs - echo in 0..10_000_000) {
                     rttUs = nowUs - echo
@@ -284,8 +288,13 @@ class Receiver(
         }
     }
 
+    @Volatile private var newPath = false
+    /** The computer sent another address of its own: a relayed stream tries it at once. */
+    fun tryPaths() { newPath = true }
+
     /** Direct: our relay is timed once a second. Relayed: the computer's own addresses are, and one that answers takes over. */
     private fun testPaths(nowUs: Long) {
+        if (newPath) { newPath = false; pathTestAtUs = nowUs - 60_000_000 }
         if (!pathTest || nowUs - switchedAtUs < 10_000_000) return
         fun probe() = ByteBuffer.allocate(16).putLong(nowUs).putLong(peerT).array()
         fun test(send: (ByteArray) -> Unit) = synchronized(sendLock) { upLoss.sentTest(seq); send(crypt.seal(Crypt.PHONE_TO_HOST, Header(Prs.PROBE, flags = Prs.PATH_TEST, seq = seq++), probe())) }
@@ -319,7 +328,10 @@ class Receiver(
             lossPermille = if (expected <= 0) 0 else ((expected - periodReceived).coerceAtLeast(0) * 1000L / expected).toInt().coerceAtMost(1000)
             periodStartSeq = maxSeq; periodReceived = 0
         }
-        send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt(), queue.takeMs(), expected, !soundOn, wired))
+        val queueMs = queue.takeMs()
+        send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt(), queueMs, expected, !soundOn, wired))
+        transport.onArrivals(0, 0)
+        listener.onLink(maxOf(lossPermille, (upLoss.pct() * 10).toInt()), queueMs, (rttUs / 1000).toInt())
     }
 
     private fun delivered(f: Frame) {

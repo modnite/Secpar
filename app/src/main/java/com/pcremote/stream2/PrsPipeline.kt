@@ -45,6 +45,8 @@ class PrsPipeline(
     pathProbe: Boolean = false,
     /** For performance hints; without it the stream runs without them. */
     private val context: android.content.Context? = null,
+    /** Whose stream this is: file transfers with the same computer make way for it. */
+    pcId: String = "",
 ) : Pipeline {
     private val audio: AudioPlayer
     @Volatile private lateinit var decoder: VideoDecoder
@@ -54,13 +56,24 @@ class PrsPipeline(
     private var shown = ready
     private val receiver: Receiver
     @Volatile private var closed = false
+    private val files = com.pcremote.modes.Yielding.Stream(pcId)
+    /** The stream this is, for addresses that follow it. */
+    val session = ready.session
     private var relayWorker: Thread? = null
 
     init {
         val direct = agentHost.takeIf { it != RELAY_HOST }?.let { StunMsg.parseHostPort("$it:${ready.port}") }
         sock.setTargets(listOfNotNull(direct) + ready.cands.mapNotNull(StunMsg::parseHostPort))
         Log.i(TAG, "host candidates ${ready.cands}, direct $direct")
+        context?.let { com.pcremote.prs.Marks.load(java.io.File(it.filesDir, "marks")) }
         val listener = object : ReceiverListener {
+            private var kbps = 0; private var path = -1; private var rttLeast = Int.MAX_VALUE
+            override fun onLink(lossPermille: Int, queueMs: Int, rttMs: Int) {
+                sock.pathId().let { if (it != path) { path = it; rttLeast = Int.MAX_VALUE } }
+                if (rttMs > 0) rttLeast = minOf(rttLeast, rttMs)
+                // A still picture needs little now and more the moment it moves.
+                files.report(com.pcremote.modes.Yielding.Report(sock.remote(), maxOf(kbps, 2_000), lossPermille, maxOf(queueMs, rttMs - minOf(rttLeast, rttMs)), 20))
+            }
             private var reports = 0
             // Round trips over the ten reports between log lines: lowest, highest and jitter.
             private var rttMin = Int.MAX_VALUE; private var rttMax = 0; private var rttLast = -1; private var jitterSum = 0; private var jitterN = 0
@@ -68,6 +81,7 @@ class PrsPipeline(
             override fun onAudio(a: AudioPacket) = audio.play(a)
             override fun onBye() = onEnded()
             override fun onStats(stats: Stats) {
+                kbps = stats.kbps
                 stats.rttMs.takeIf { it > 0 }?.let { r ->
                     rttMin = minOf(rttMin, r); rttMax = maxOf(rttMax, r)
                     if (rttLast >= 0) { jitterSum += kotlin.math.abs(r - rttLast); jitterN++ }
@@ -148,6 +162,15 @@ class PrsPipeline(
             }
     }
 
+    /** The host's public address, found after its `stream.ready`: try it like the others. */
+    fun addPublic(c: String) {
+        val a = StunMsg.parseHostPort(c) ?: return
+        Log.i(TAG, "host public address $c")
+        sock.addTarget(a)
+        receiver.tryPaths()
+        thread(name = "pcr-turn-permit") { sock.turn?.permit(listOf(a)) }
+    }
+
     /** The host's relayed address (`stream.cand` from the host): talk relay-to-relay. */
     fun addCandidate(c: String) {
         val a = StunMsg.parseHostPort(c) ?: return
@@ -213,6 +236,7 @@ class PrsPipeline(
 
     override fun close() {
         closed = true
+        files.close()
         relayWorker?.interrupt()
         relayWorker = null
         decoder.release()

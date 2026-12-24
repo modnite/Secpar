@@ -47,6 +47,8 @@ class FileSender(
     private val backlog: () -> Long = { 0 },
     /** The computer's folder to put the file in; null = its received-files folder. */
     private val dir: String? = null,
+    /** Makes way for a stream on the same connection. */
+    private val pace: Yielding.Transfer? = null,
 ) {
     suspend fun run(awaitReady: suspend () -> Long) {
         send(Msg.FileBegin(id.toString(), name, size, dir))
@@ -63,9 +65,15 @@ class FileSender(
                 val end = pos + n
                 if (end > offset) {
                     val skip = (offset - pos).coerceAtLeast(0).toInt() // bytes the host already has
-                    while (backlog() > MAX_BACKLOG) delay(10)
-                    if (!sendBinary(FileFraming.chunk(id, pos + skip, buf.copyOfRange(skip, n), n - skip))) {
-                        throw java.io.IOException("connection closed")
+                    var at = skip
+                    while (at < n) {
+                        val piece = pace?.piece(n - at) ?: (n - at)
+                        delay(pace?.pass(piece) ?: 0)
+                        while (backlog() > if (pace?.shared() == true) SHARED_BACKLOG else MAX_BACKLOG) delay(10)
+                        if (!sendBinary(FileFraming.chunk(id, pos + at, buf.copyOfRange(at, at + piece), piece))) {
+                            throw java.io.IOException("connection closed")
+                        }
+                        at += piece
                     }
                     onProgress(end.toFloat() / size.coerceAtLeast(1))
                 }
@@ -75,7 +83,11 @@ class FileSender(
         send(Msg.FileEnd(id.toString(), hex(md.digest())))
     }
 
-    private companion object { const val MAX_BACKLOG = 4L * 1024 * 1024 }
+    private companion object {
+        const val MAX_BACKLOG = 4L * 1024 * 1024
+        /** Next to a stream: what is queued already can't be held back any more. */
+        const val SHARED_BACKLOG = 512L * 1024
+    }
 }
 
 /** PC → phone download: writes chunks in order and checks the final hash. */

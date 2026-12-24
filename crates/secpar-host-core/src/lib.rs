@@ -24,6 +24,7 @@ pub mod rendezvous;
 pub mod start_rate;
 pub mod sound;
 pub mod spread;
+pub mod two_pass;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Display {

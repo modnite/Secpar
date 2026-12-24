@@ -17,9 +17,13 @@ class UpLoss {
         if (tests.size > 256) tests.removeFirst()
     }
 
-    /** [plain] is the whole PROBE answer; older hosts send only 16 bytes. */
-    fun onAnswer(plain: ByteArray) {
-        if (plain.size < 24) return
+    /**
+     * [plain] is the whole PROBE answer; older hosts send only 16 bytes. Returns the packets that
+     * should have reached the host since the last answer and how many didn't; at least the PROBE did.
+     */
+    fun onAnswer(plain: ByteArray): Pair<Int, Int> {
+        var since = 1 to 0
+        if (plain.size < 24) return since
         val b = ByteBuffer.wrap(plain, 16, 8)
         val received = b.int.toLong() and 0xFFFFFFFFL
         val high = b.int.toLong() and 0xFFFFFFFFL
@@ -27,12 +31,15 @@ class UpLoss {
             if (high < h0 || received < r0) window.clear()
             else if (high > h0) {
                 val skipped = tests.count { (it.toLong() and 0xFFFFFFFFL) in (h0 + 1)..high }
-                window.addLast(((high - h0) - skipped).coerceAtLeast(0) to received - r0)
+                val expected = ((high - h0) - skipped).coerceAtLeast(0)
+                window.addLast(expected to received - r0)
+                since = expected.coerceIn(1, 1_000_000).toInt() to (expected - (received - r0)).coerceIn(0, 1_000_000).toInt()
                 if (window.size > 10) window.removeFirst()
             }
         }
         tests.removeAll { (it.toLong() and 0xFFFFFFFFL) <= high }
         last = received to high
+        return since
     }
 
     /** Lost share over the last few seconds in percent, or -1 before the host has answered twice. */

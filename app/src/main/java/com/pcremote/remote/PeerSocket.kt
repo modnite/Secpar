@@ -13,6 +13,7 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 /**
  * The phone's PRS socket for one stream (docs/remote-protocol.md): learns its own candidates with
@@ -37,6 +38,7 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     @Volatile private var holdUntilNs = 0L
     @Volatile var turn: TurnClient? = null; private set
     @Volatile private var closed = false
+    private val marks = com.pcremote.prs.Marks { sock.trafficClass = it }
     /** TURN over TLS, when UDP to the relay is blocked. Its address stands for the relay in [rawSend]. */
     @Volatile private var tls: TlsLink? = null
 
@@ -95,19 +97,38 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
         } finally { pending.remove(key(m.txid)) }
     }
 
-    /** This socket's candidates: LAN addresses plus the STUN-reflexive one. Blocking (≤ 1.5 s). */
-    fun candidates(): List<String> {
+    /** This socket's candidates: LAN addresses plus the STUN-reflexive one. Blocking (≤ 1.5 s) for that one. */
+    fun candidates(): List<String> = (lanCandidates() + listOfNotNull(stunServer?.let(::askPublic))).distinct()
+
+    private fun askPublic(server: InetSocketAddress) =
+        transact(StunMsg(StunMsg.BINDING), server)?.let(StunMsg::mapped)?.let(StunMsg::hostPort)
+
+    /** The public address, once [findPublic] has it. */
+    @Volatile var public: String? = null; private set
+
+    /** Asks for the public address in the background and hands it to [tell]. */
+    fun findPublic(server: () -> InetSocketAddress?, tell: (String) -> Unit) {
+        thread(name = "pcr-stun") {
+            val began = System.nanoTime()
+            val a = server()?.let(::askPublic)
+            Log.i(TAG, "public address ${a ?: "unknown"} after ${(System.nanoTime() - began) / 1_000_000} ms")
+            if (a != null && !closed) { public = a; tell(a) }
+        }
+    }
+
+    fun lanCandidates(): List<String> {
         val port = sock.localPort
-        val lan = runCatching {
+        return runCatching {
             NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback }
                 .flatMap { it.inetAddresses.toList() }.filterIsInstance<Inet4Address>().map { "${it.hostAddress}:$port" }
-        }.getOrDefault(emptyList())
-        val reflexive = stunServer?.let { s -> transact(StunMsg(StunMsg.BINDING), s)?.let(StunMsg::mapped)?.let(StunMsg::hostPort) }
-        return (lan + listOfNotNull(reflexive)).distinct()
+        }.getOrDefault(emptyList()).distinct()
     }
 
     /** Where to send before a peer is confirmed. */
     fun setTargets(t: List<InetSocketAddress>) { targets = t.distinct() }
+
+    /** An address of the host's own that came later. */
+    fun addTarget(a: InetSocketAddress) { targets = (targets + a).distinct() }
 
     /** The host's own relayed address: talking to it is relayed too. */
     fun addHostRelay(a: InetSocketAddress) { hostRelays = hostRelays + a; targets = (targets + a).distinct() }
@@ -160,7 +181,19 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
 
     internal fun sendRaw(b: ByteArray, to: InetSocketAddress) = rawSend(b, to)
 
-    override fun send(b: ByteArray) {
+    override fun send(b: ByteArray) = marks.send(b, answered = peer != null) { sendOut(b) }
+
+    /** The stream took another way: marks start with a trial there. */
+    private fun marksPath() {
+        val to = peer ?: return
+        val relay = if (viaRelay) turn?.server else null
+        val local = runCatching { DatagramSocket().use { s -> s.connect(relay ?: to); s.localAddress.hostAddress } }.getOrNull()
+        marks.path(com.pcremote.prs.Marks.network(local, to, viaRelay))
+    }
+
+    override fun onArrivals(expected: Int, lost: Int) { marks.report(expected, lost)?.let { Log.i(TAG, it.line) } }
+
+    private fun sendOut(b: ByteArray) {
         val t = turn
         val p = peer
         when {
@@ -187,10 +220,13 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
         if (peer != null && System.nanoTime() < holdUntilNs) return
         val relayed = lastRelayed
         _route.value = if (relayed || f in hostRelays) "Relay" else "Direct"
-        if (f != peer || relayed != viaRelay) { Log.i(TAG, "peer ${if (peer == null) "found" else "moved"}: $f${if (relayed) " (relay)" else ""}"); peer = f; viaRelay = relayed; path++ }
+        if (f != peer || relayed != viaRelay) { Log.i(TAG, "peer ${if (peer == null) "found" else "moved"}: $f${if (relayed) " (relay)" else ""}"); peer = f; viaRelay = relayed; path++; marksPath() }
     }
 
     private fun relayed() = viaRelay || peer in hostRelays
+
+    /** The stream leaves the local network. */
+    fun remote(): Boolean = relayed() || peer?.address?.let { !(it.isSiteLocalAddress || it.isLinkLocalAddress || it.isLoopbackAddress) } != false
 
     override fun otherPathReady() = peer != null && !relayed() && turn != null
 
@@ -213,7 +249,7 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     }
 
     private fun moveTo(to: InetSocketAddress, relay: Boolean) {
-        peer = to; viaRelay = relay; path++
+        peer = to; viaRelay = relay; path++; marksPath()
         holdUntilNs = System.nanoTime() + 2_000_000_000L
         _route.value = if (relay) "Relay" else "Direct"
     }

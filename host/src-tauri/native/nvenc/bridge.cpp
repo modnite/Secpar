@@ -241,6 +241,15 @@ struct Encoder {
         return status;
     }
 
+    /// A first look at a quarter of the size, which spreads each frame's bits better and takes longer.
+    NVENCSTATUS two_pass(bool on) {
+        const auto previous = config.rcParams.multiPass;
+        config.rcParams.multiPass = on ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION : NV_ENC_MULTI_PASS_DISABLED;
+        const auto status = bitrate(config.rcParams.averageBitRate / 1000);
+        if (status != NV_ENC_SUCCESS) config.rcParams.multiPass = previous;
+        return status;
+    }
+
     /// A new frame rate for the running encoder: no key frame, and no new decoder setup.
     NVENCSTATUS frame_rate(unsigned fps) {
         if (!fps) return NV_ENC_ERR_INVALID_PARAM;
@@ -281,5 +290,6 @@ unsigned secpar_nvenc_sweep_frames(void* ptr) noexcept { return static_cast<Enco
 bool secpar_nvenc_refresh(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->refresh; }
 int secpar_nvenc_bitrate(void* ptr, unsigned kbps) noexcept { return static_cast<Encoder*>(ptr)->bitrate(kbps); }
 int secpar_nvenc_fps(void* ptr, unsigned fps) noexcept { return static_cast<Encoder*>(ptr)->frame_rate(fps); }
+int secpar_nvenc_two_pass(void* ptr, bool on) noexcept { return static_cast<Encoder*>(ptr)->two_pass(on); }
 void secpar_nvenc_close(void* ptr) noexcept { delete static_cast<Encoder*>(ptr); }
 }
