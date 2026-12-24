@@ -210,6 +210,8 @@ pub fn reason(code: &str) -> &'static str {
 }
 /// What the host's "file transfer is off" refusal turns into.
 pub const OFF: &str = "File transfer is turned off on this computer.";
+/// A folder that could not be listed. Any other problem leaves the open folder as it was.
+pub const NO_FOLDER: &str = "That folder could not be opened.";
 /// Plain words for an `error` reply to `fs.list`, `fs.get` or an edit.
 fn problem(code: &str, of: &str) -> String {
     let what = match of {
@@ -234,7 +236,7 @@ fn problem(code: &str, of: &str) -> String {
     match (code, of) {
         ("unsupported", _) => OFF.into(),
         (_, "fs.get") => "That could not be downloaded.".into(),
-        _ => "That folder could not be opened.".into(),
+        _ => NO_FOLDER.into(),
     }
 }
 

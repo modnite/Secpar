@@ -146,9 +146,14 @@ pub fn store(handle: &str, version: &str, bytes: &[u8]) -> Result<(), String> {
 
 /// Turns a picture file into the photo the service takes: its centre square, 256 px, JPEG.
 pub fn prepare(path: &Path) -> Result<Vec<u8>, String> {
+    use image::ImageDecoder;
     let bad = || "Can't open that picture".to_string();
     if std::fs::metadata(path).map_err(|_| bad())?.len() > MAX_SOURCE { return Err("That picture is too large".into()); }
-    let image = image::ImageReader::open(path).map_err(|_| bad())?.with_guessed_format().map_err(|_| bad())?.decode().map_err(|_| bad())?;
+    let mut decoder = image::ImageReader::open(path).map_err(|_| bad())?.with_guessed_format().map_err(|_| bad())?.into_decoder().map_err(|_| bad())?;
+    // Phones save a picture lying on its side and note which way is up.
+    let up = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder).map_err(|_| bad())?;
+    image.apply_orientation(up);
     encode(image)
 }
 pub fn encode(image: image::DynamicImage) -> Result<Vec<u8>, String> {
@@ -202,6 +207,23 @@ mod tests {
         assert_eq!((back.width(), back.height()), (UPLOAD_SIDE, UPLOAD_SIDE));
         let tiny = image::DynamicImage::ImageRgb8(image::RgbImage::new(8, 8));
         assert!(encode(tiny).is_err());
+    }
+    #[test]
+    fn a_photo_taken_on_its_side_is_turned_up() {
+        use image::ImageEncoder;
+        // Red on the left, blue on the right, marked "turn a quarter to the right" (orientation 6).
+        let img = image::RgbImage::from_fn(64, 32, |x, _| image::Rgb(if x < 32 { [220, 0, 0] } else { [0, 0, 220] }));
+        let exif = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec();
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut bytes);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder.write_image(img.as_raw(), 64, 32, image::ExtendedColorType::Rgb8).unwrap();
+        let path = std::env::temp_dir().join(format!("secpar-photo-{}.jpg", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let out = image::load_from_memory(&prepare(&path).unwrap()).unwrap().to_rgb8();
+        let _ = std::fs::remove_file(&path);
+        assert!(out.get_pixel(128, 20)[0] > 150, "red on top");
+        assert!(out.get_pixel(128, 236)[2] > 150, "blue below");
     }
 }
 

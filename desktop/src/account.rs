@@ -35,7 +35,7 @@ pub struct User {
     pub avatar: Option<String>,
 }
 /// One registered user who chose to appear in search.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct Person {
     pub handle: String,
     pub cursor: String,
@@ -484,6 +484,8 @@ pub struct Panel {
     asked: Option<String>,
     query_at: Option<Instant>,
     people: Vec<Person>,
+    /// Searches the account service has not answered yet.
+    searching: usize,
     requests: Vec<Incoming>,
     friend_computers: Vec<FriendComputer>,
     /// The computer shown large beside the list, by id.
@@ -621,6 +623,7 @@ impl Panel {
                     asked: None,
                     query_at: None,
                     people: vec![],
+                    searching: 0,
                     requests: vec![],
                     busy: false,
                     friend_computers: if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("owned")) {
@@ -678,6 +681,7 @@ impl Panel {
             asked: None,
             query_at: None,
             people: vec![],
+            searching: 0,
             requests: vec![],
             friend_computers: Vec::new(),
                         selected: None, show_computers: false, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
@@ -720,6 +724,25 @@ impl Panel {
         }
         if on("nobody") { self.friends.clear(); self.friend_computers.clear(); }
         if on("busy") { self.busy = true; }
+        // The add field with something typed: people found, no one found, someone on another server.
+        if let Some(query) = std::env::var("SECPAR_REVIEW_FRIEND_QUERY").ok().filter(|_| on("search")) {
+            if on("found") {
+                self.people = [("jamie", "friend"), ("jamie_2", "none"), ("the_longest_handle_anyone_has_1", "none"), ("jam_session", "requested"), ("jammer", "asked")].iter()
+                    .map(|(handle, relation)| Person { handle: (*handle).into(), relation: (*relation).into(), ..Default::default() }).collect();
+            }
+            self.asked = Some(query.clone());
+            self.query = query;
+        }
+        if on("asks") {
+            for (i, name) in ["GAMER-PC", "Upstairs spare bedroom gaming and video editing workstation with two screens 02"].iter().enumerate() {
+                self.requests.push(serde_json::from_value(serde_json::json!({"id": id(700 + i), "owner": id(1), "state": "pending", "guest_handle": "the_longest_handle_anyone_has_1", "computer_name": name})).expect("a request row"));
+            }
+        }
+        if on("blocked") { for i in 0..3 { self.blocked.push(User { id: id(720 + i), handle: format!("blocked_{i}"), visible: true, avatar: None }); } }
+        if on("watching") {
+            let viewers = self.friends.iter().map(|f| f.handle.clone()).collect();
+            self.computers.push(OwnedComputer { id: id(730), name: "Upstairs spare bedroom gaming workstation with two screens".into(), platform: "windows".into(), certificate_fp: None, linked: 1, online: 1, viewers });
+        }
         if on("restoring") { self.user = None; self.restoring = true; self.restore_until = Instant::now() + Duration::from_secs(600); }
         if on("signedout") { self.user = None; self.computers.clear(); self.friends.clear(); self.friend_computers.clear(); }
         if on("note") { self.note = std::env::var("SECPAR_REVIEW_ACCOUNT_NOTE").unwrap_or_else(|_| "Secpar's account server isn't answering".into()); }
@@ -810,13 +833,17 @@ impl Panel {
     }
     pub fn refresh(&mut self) { if self.user.is_some() { self.send(Command::Refresh); } }
     pub fn sign_out(&mut self) { self.send(Command::SignOut); }
-    fn send(&mut self, command: Command) {
-        if self.tx.try_send(command).is_ok() {
+    /// Hands a command to the worker. False when it has too much waiting already.
+    fn offer(&mut self, command: Command) -> bool {
+        let sent = self.tx.try_send(command).is_ok();
+        if sent {
             self.busy = true;
         } else {
             self.note = "Still working…".into();
         }
+        sent
     }
+    fn send(&mut self, command: Command) { self.offer(command); }
     /// Asks the account worker for a connection to an owned computer, then sends it a power action.
     fn start_power(&mut self, ctx: &eframe::egui::Context, id: String, name: String, action: &'static str) {
         self.note.clear();
@@ -1181,6 +1208,10 @@ impl Panel {
                     self.guest_refused = None;
                     self.guest_grant = None;
                     self.people.clear();
+                    self.searching = 0;
+                    self.query.clear();
+                    self.query_at = None;
+                    self.friend_selected = None;
                     self.asked = None;
                     self.blocked.clear();
                     // Nothing typed, picked or half asked carries over to the next account.
@@ -1219,8 +1250,8 @@ impl Panel {
                     self.note = note;
                     self.asked = None;
                 }
-                Event::Directory(Ok(people)) => self.people = people,
-                Event::Directory(Err(note)) => { self.people.clear(); self.note = note; }
+                Event::Directory(Ok(people)) => { self.searching = self.searching.saturating_sub(1); self.people = people; }
+                Event::Directory(Err(note)) => { self.searching = self.searching.saturating_sub(1); self.people.clear(); self.note = note; }
                 Event::Live { friends, requests } => { self.friends = friends; self.requests = requests; }
                 Event::FriendComputers(list) => self.friend_computers = list,
                 Event::FriendPreview { id, image } => self.friend_frames.push((id, image)),
@@ -1308,32 +1339,52 @@ impl Panel {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 8.;
                 let mut edit = None;
+                // The field takes a line of its own where the name beside it would leave it no room.
+                let narrow = ui.available_width() < 440.;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.;
                     ui.label(egui::RichText::new("Add a friend").font(design::display(15.)));
-                    let you = this.user.as_ref().map(|u| format!("You are @{}", u.handle)).unwrap_or_default();
+                    let you = this.user.as_ref().map(|u| you_are(&u.handle)).unwrap_or_default();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(you).size(11.).color(design::c().muted));
+                        ui.add(egui::Label::new(egui::RichText::new(you).size(11.).color(design::c().muted)).truncate());
+                        if narrow { return; }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             edit = Some(design::search_with(ui, &mut this.query, "Username", crate::icons::Icon::UserPlus));
                         });
                     });
                 });
-                let edit = edit.expect("the add row always draws its field");
+                let edit = edit.unwrap_or_else(|| design::search_with(ui, &mut this.query, "Username", crate::icons::Icon::UserPlus));
                 if edit.changed() { this.query_at = Some(Instant::now()); }
                 let wanted = this.query.trim().to_string();
                 if this.asked.as_deref() != Some(&wanted) {
-                    if this.query_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(300)) {
+                    if wanted.is_empty() {
+                        // Nothing to look for, and nothing of the last search under the next one.
+                        this.asked = Some(String::new());
+                        this.query_at = None;
+                        this.people.clear();
+                    } else if this.query_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(300)) && this.tx.try_send(Command::Search(wanted.clone())).is_ok() {
                         this.asked = Some(wanted.clone());
                         this.query_at = None;
-                        let _ = this.tx.try_send(Command::Search(wanted.clone()));
+                        this.searching += 1;
                     } else {
                         ui.ctx().request_repaint_after(Duration::from_millis(300));
                     }
                 }
                 if !wanted.is_empty() {
-                    if this.people.is_empty() { ui.weak("No one found"); }
-                    for person in this.people.clone() {
+                    let mut people = this.people.clone();
+                    // Someone on another server is in no directory here: name@server is added as typed.
+                    let typed = wanted.trim_start_matches('@').to_ascii_lowercase();
+                    if typed.contains('@') {
+                        let relation = match this.friends.iter().find(|f| f.handle.eq_ignore_ascii_case(&typed)) {
+                            Some(f) if f.state == "accepted" => "friend",
+                            Some(f) if f.requester == own => "requested",
+                            Some(_) => "asked",
+                            None => "none",
+                        };
+                        people = if clean_username(&typed).is_ok() { vec![Person { handle: typed, relation: relation.into(), ..Default::default() }] } else { vec![] };
+                    }
+                    if people.is_empty() { ui.weak(if this.searching > 0 || this.asked.as_deref() != Some(&wanted) { "Searching…" } else { "No one found" }); }
+                    for person in people {
                         ui.horizontal(|ui| {
                             ui.set_min_height(34.);
                             design::avatar(ui, &person.handle, 28., egui::Sense::hover());
@@ -1346,7 +1397,9 @@ impl Panel {
                                     "requested" => { ui.label(egui::RichText::new("Sent").size(12.).color(design::c().muted)); }
                                     _ => { ui.label(egui::RichText::new("Asked you").size(12.).color(design::c().muted)); }
                                 }
-                                ui.add(egui::Label::new(format!("@{}", person.handle)).truncate());
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(format!("@{}", person.handle)).truncate());
+                                });
                             });
                         });
                     }
@@ -1457,7 +1510,7 @@ impl Panel {
         let mut main = |this: &mut Self, ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing.y = 10.;
             if accepted.is_empty() {
-                ui.label(egui::RichText::new("Add a friend by username").color(design::c().muted));
+                ui.label(egui::RichText::new("No friends yet").color(design::c().muted));
             }
             for friend in &accepted {
                 let theirs: Vec<FriendComputer> = this.friend_computers.iter().filter(|c| c.owner_handle == friend.handle).cloned().collect();
@@ -1472,30 +1525,29 @@ impl Panel {
                     ui.horizontal(|ui| {
                         design::avatar(ui, &friend.handle, 40., egui::Sense::hover());
                         ui.add_space(4.);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.;
-                            ui.label(egui::RichText::new(&friend.handle).font(design::display(17.)));
-                            if theirs.is_empty() {
-                                ui.label(egui::RichText::new("Offline").size(12.).color(design::c().muted));
-                            } else {
-                                let state = if theirs.len() == 1 { "1 computer ›".to_string() } else { format!("{} computers ›", theirs.len()) };
-                                if ui.add(egui::Label::new(egui::RichText::new(state).size(12.).color(design::c().accent)).sense(egui::Sense::click()))
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                    this.selected = Some(theirs[0].id.clone());
-                                    this.show_computers = true;
-                                }
-                            }
-                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if this.friend_actions_ui(ui, friend, is_open) { pick = Some(if is_open { None } else { Some(friend.id.clone()) }); }
                             if let Some(name) = &watching {
                                 let text = format!("On your {name}");
-                                let g = ui.fonts_mut(|f| f.layout_no_wrap(text, egui::FontId::proportional(11.), design::c().accent));
+                                // At most half of what is left, so a long computer name leaves the friend's in view.
+                                let mut job = egui::text::LayoutJob::simple_singleline(text, egui::FontId::proportional(11.), design::c().accent);
+                                job.wrap = egui::text::TextWrapping { max_width: (ui.available_width() / 2. - 26.).max(40.), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                                let g = ui.fonts_mut(|f| f.layout_job(job));
                                 let (rect, _) = ui.allocate_exact_size(g.size() + egui::vec2(26., 10.), egui::Sense::hover());
                                 ui.painter().rect_filled(rect, 12, design::c().surface.lerp_to_gamma(design::c().accent, 0.16));
                                 ui.painter().circle_filled(egui::pos2(rect.left() + 11., rect.center().y), 3., design::c().accent);
                                 ui.painter().galley(egui::pos2(rect.left() + 19., rect.center().y - g.size().y / 2.), g, design::c().accent);
                             }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.;
+                                ui.add(egui::Label::new(egui::RichText::new(&friend.handle).font(design::display(17.))).truncate());
+                                let state = if theirs.len() == 1 { "1 computer ›".to_string() } else { format!("{} computers ›", theirs.len()) };
+                                if ui.add(egui::Label::new(egui::RichText::new(state).size(12.).color(design::c().accent)).truncate().sense(egui::Sense::click()))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    this.selected = Some(theirs[0].id.clone());
+                                    this.show_computers = true;
+                                }
+                            }));
                         });
                     });
                     if is_open {
@@ -1505,8 +1557,10 @@ impl Panel {
                 });
             }
         };
+        // The page's own width: without a scroll bar to take its gutter, the cards ran to the window's edge.
+        let page = ui.available_width();
         design::to_window_edge(ui, |ui| design::scroll(ui, egui::ScrollArea::vertical().id_salt("friends-page").auto_shrink([false, false]), |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width(ui.available_width().min(page));
             ui.spacing_mut().item_spacing.y = 10.;
             heading(self, ui);
             // What the last action did ("Friend request sent", "Blocked", an error), on the same
@@ -1576,7 +1630,7 @@ impl Panel {
     }
     /// Answers a request at once: it leaves the lists now rather than at the next refresh.
     fn answer(&mut self, answer: Answer, id: String) {
-        self.send(Command::Answer(answer, id.clone()));
+        if !self.offer(Command::Answer(answer, id.clone())) { return; }
         self.requests.retain(|r| r.id != id);
         if matches!(answer, Answer::DeclineFriend) { self.friends.retain(|f| f.id != id); }
     }
@@ -2548,6 +2602,8 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                 if let Some(command)=command {
                     let _=events.send(Event::Busy(true)).await;
                     let skip_refresh=matches!(&command,Command::HostRefresh|Command::LinkHost|Command::UnlinkHost|Command::ConnectOwned(_)|Command::RememberOwned{..}|Command::Security(_));
+                    // An answer that failed leaves its request waiting: the lists were cleared of it at once.
+                    let answering=matches!(&command,Command::Answer(..));
                     let result: Result<String,(StatusCode,String)>= match command {
                         Command::Changed=>Ok(String::new()),
                         Command::HostRefresh=>{let _=events.send(Event::Host(local_host::state().await)).await;let _=events.send(Event::Message(String::new())).await;Ok(String::new())},
@@ -2713,7 +2769,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                     match result {
                         Err((status,note))=>{
                             if status==StatusCode::UNAUTHORIZED {api.token=None;let _=vault::forget(CREDENTIAL);let _=events.send(Event::SignedOut(note)).await;}
-                            else {let _=events.send(Event::Message(note)).await;}
+                            else {let _=events.send(Event::Message(note)).await;if answering {next_alerts=Instant::now();}}
                         }
                         Ok(note) if api.token.is_some()&&!skip_refresh=>match api.snapshot().await {
                             Ok((user,friends,blocked))=>{signed_owner=Some(user.id.clone());next_owned=Instant::now();me=Some(user.clone());let _=events.send(Event::SignedIn{user,friends,blocked,note}).await;}
