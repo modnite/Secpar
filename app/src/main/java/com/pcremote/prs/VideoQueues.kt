@@ -60,8 +60,10 @@ internal class VideoInputQueue(@Volatile var fps: Int) {
         ready = true
         repeat(since.size) { since.removeFirst(); since.addLast(nowUs) }
     }
-    /** The decoder is being opened again and has lost its pictures: only a key frame helps now. */
-    fun reopening(nowUs: Long): Boolean { ready = false; return invalidate(nowUs) }
+    /** The decoder is being opened again and has lost its pictures: only a key frame helps now, and one that comes meanwhile is kept. */
+    fun reopening(nowUs: Long) { ready = false; invalidate(nowUs) }
+    /** The key frame a decoder being opened can start from. */
+    fun first(): Frame? = frames.peekFirst()
     fun clear() { drop() }
     private fun drop() { frames.clear(); since.clear() }
     private fun request(nowUs: Long): Boolean {

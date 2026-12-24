@@ -30,8 +30,8 @@ interface Transport {
     fun pathId(): Int = 0
     /** Packets that should have reached the computer since the last call and those that didn't; none expected: nothing was heard. */
     fun onArrivals(expected: Int, lost: Int) {}
-    /** The path went silent or this device's network changed: send to every address again until [confirm]. */
-    fun lost() {}
+    /** The path went silent or this device's network changed: send to every address again until [confirm]. True when it ran through this device's own relay. */
+    fun lost(): Boolean = false
     fun backlog(): Int = 0
     fun droppedPackets(): Int = 0
     fun close()
@@ -148,6 +148,8 @@ class Receiver(
     private var answeredUs: Long? = null
     private var unansweredUs = 0L
     private var searchUs: Long? = null
+    /** The network changed under a stream that ran through this device's relay. */
+    private var relayLeft = false
     private var goneTold = false
     @Volatile private var newNetwork = false
 
@@ -321,7 +323,7 @@ class Receiver(
         // While searching, packets still on their way over the old path prove nothing: only an answer to a probe sent since does.
         val answers = h.typ == Prs.PROBE && plain.size >= 16 && ByteBuffer.wrap(plain).getLong(8).let { it != 0L && it >= (searchUs ?: 0L) }
         if (searchUs == null || answers) transport.confirm()
-        if (answers) { answeredUs = nowUs; unansweredUs = nowUs; searchUs = null }
+        if (answers) { answeredUs = nowUs; unansweredUs = nowUs; searchUs = null; relayLeft = false }
         // What changed on the screen meanwhile never came, and a still screen sends nothing that would show it.
         heardUs.let { if (it == null) unansweredUs = nowUs else if (nowUs - it >= 1_000_000) requestSweep() }
         heardUs = nowUs
@@ -388,7 +390,7 @@ class Receiver(
         synchronized(moves) { moves.due(nowUs)?.let { number(it, nowUs) } }
         repeatInput(input.due(nowUs))
         // fast probing until video flows; back to fast if it stops (network change, host restart)
-        if (newNetwork) { newNetwork = false; if (heardUs != null) search(nowUs) }
+        if (newNetwork) { newNetwork = false; if (heardUs != null) relayLeft = search(nowUs) }
         val gap = if (searchUs == null && nowUs - lastVideoUs < 1_000_000) 500_000 else 200_000
         if (nowUs - lastProbeUs >= gap) {
             lastProbeUs = nowUs
@@ -433,16 +435,18 @@ class Receiver(
             listener.onSilent()
         }
         val answered = answeredUs
-        if (!goneTold && (if (answered != null) nowUs - answered >= GONE_US else nowUs - started >= NEVER_US)) {
+        // The relay was opened for the address this device had before: a new stream opens a new one.
+        val relayGone = relayLeft && searchUs?.let { nowUs - it >= RELAY_GONE_US } == true
+        if (!goneTold && (relayGone || if (answered != null) nowUs - answered >= GONE_US else nowUs - started >= NEVER_US)) {
             goneTold = true
             listener.onGone(answered != null)
         }
     }
 
-    private fun search(nowUs: Long) {
+    private fun search(nowUs: Long): Boolean {
         searchUs = nowUs
         lastProbeUs = Long.MIN_VALUE / 2
-        transport.lost()
+        return transport.lost()
     }
 
     @Volatile private var newPath = false
@@ -521,6 +525,7 @@ class Receiver(
         private const val UNANSWERED_US = 3_000_000L
         /** Without an answer until the stream is given up, and the same when there never was one. */
         private const val GONE_US = 7_000_000L
+        private const val RELAY_GONE_US = 2_500_000L
         private const val NEVER_US = 20_000_000L
         /** H.264 pictures that wait to be sent, at most. */
         private const val CAM_LINE = 8

@@ -213,7 +213,8 @@ class ReceiverTest {
         var lost = 0
         var relayOpen = false
         override fun confirm() { confirms++ }
-        override fun lost() { lost++ }
+        var ownRelay = false
+        override fun lost(): Boolean { lost++; return ownRelay }
         override fun otherPathReady() = relayOpen
         override fun sendOther(b: ByteArray) { sent += b }
         override fun close() {}
@@ -532,6 +533,21 @@ class ReceiverTest {
         r.watch(20_000_000); assertEquals(listOf(false), gone)
         answer(1_000, 20_000_000)
         r.networkChanged(); r.step(20_010_000); assertEquals(1, t.lost)
+    }
+
+    @Test fun aRelayOpenedOnTheOldNetworkIsNotWaitedForLong() {
+        r.watch(0); answer(1_000, 2_000)
+        t.ownRelay = true
+        r.networkChanged(); r.step(100_000)
+        r.watch(2_000_000); assertTrue(gone.isEmpty())
+        r.watch(2_700_000); assertEquals(listOf(true), gone)
+    }
+
+    @Test fun aRelayThatStillAnswersAfterANetworkChangeStays() {
+        r.watch(0); answer(1_000, 2_000)
+        t.ownRelay = true
+        r.networkChanged(); r.step(100_000); answer(100_000, 150_000)
+        r.watch(2_900_000); assertTrue(gone.isEmpty())
     }
 
     /** The relay's answers take numbers from the stream's own count: each one read as a lost packet. */

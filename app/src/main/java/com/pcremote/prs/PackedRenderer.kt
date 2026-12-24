@@ -354,7 +354,7 @@ class PackedRenderer(private val output: Surface, private val w: Int, private va
                 EGL14.eglTerminate(display)
                 display = EGL14.EGL_NO_DISPLAY
             }
-            hold.free()
+            hold.await(); hold.free()
             done.countDown()
         }
         done.await(500, TimeUnit.MILLISECONDS)

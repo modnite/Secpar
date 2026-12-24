@@ -117,9 +117,13 @@ class VideoQueuesTest {
     @Test fun aReopenedDecoderStartsAtAKeyframe() {
         val queue = VideoInputQueue(60)
         queue.offer(frame(0, true), 1_000); queue.opened(1_000)
-        assertTrue(queue.reopening(900_000))
+        queue.reopening(900_000)
         assertFalse(queue.offer(frame(1), 910_000).accepted)
+        assertNull(queue.first())
+        // It comes while the old decoder is still closing: the new one starts from it.
         assertTrue(queue.offer(frame(2, true), 920_000).accepted)
+        assertTrue(queue.offer(frame(3), 930_000).accepted)
+        assertEquals(2, queue.first()?.id)
     }
 
     /** Pictures shown in ten seconds of a steady stream at [fps] on a display at [hz]. */

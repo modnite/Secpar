@@ -156,7 +156,8 @@ class VideoDecoder(
             handler.post {
                 synchronized(lock) { frames.clear(); inputs.clear() }
                 runCatching { mc?.stop() }; runCatching { mc?.release() }; mc = null
-                hold?.free()
+                // One that never got to draw may still have been waiting for the one before.
+                hold?.await(); hold?.free()
                 hints?.close(); hints = null
                 thread.quitSafely()
             }
@@ -172,7 +173,7 @@ class VideoDecoder(
         if (dead || mc !== broken) return
         if (!reopens.allow(System.nanoTime() / 1000, decoded - decodedAtOpen)) return fail(why)
         Log.w(TAG, "$why; opening the decoder again, skipping ${reopens.skip} configurations")
-        mc = null
+        synchronized(lock) { mc = null; inputs.clear(); frames.reopening(System.nanoTime() / 1000) }
         stall.reset()
         fun close() { runCatching { broken.stop() }; runCatching { broken.release() } }
         // The display thread may be drawing one of its pictures: they go first.
@@ -181,16 +182,22 @@ class VideoDecoder(
             handler.post {
                 close()
                 synchronized(hidden) { hidden.clear() }
-                val ask = synchronized(lock) {
-                    inputs.clear()
-                    configureScheduled = false
-                    tries = 0
-                    frames.reopening(System.nanoTime() / 1000)
-                }
-                if (ask && !dead) onNeedKeyframe()
+                tries = 0
+                val key = synchronized(lock) { frames.first().also { configureScheduled = it != null } }
+                if (key != null) configure(key) else askForKey()
             }
         }
         if (!posted) close()
+    }
+
+    /**
+     * Until the key frame for a reopened decoder comes: one request can get lost or come too soon after
+     * the last one, and on a still screen no later frame would ask again. Decoder thread only.
+     */
+    private fun askForKey() {
+        if (dead || synchronized(lock) { mc != null || configureScheduled }) return
+        onNeedKeyframe()
+        handler.postDelayed(::askForKey, 400)
     }
 
     private fun configure(first: Frame) {

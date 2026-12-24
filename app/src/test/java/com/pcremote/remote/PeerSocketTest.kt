@@ -30,6 +30,11 @@ class PeerSocketTest {
             assertFalse(s.confirmed())
             s.send(packet)
             assertTrue(one.got()); assertTrue(two.got()); assertTrue(learned.got())
+            // The address that answered keeps the stream for a moment, whatever else still arrives.
+            fun from(d: DatagramSocket) { d.send(DatagramPacket(packet, packet.size, here, s.localPort)); s.receive(ByteArray(2048), 1_000); s.confirm() }
+            from(one); from(two)
+            s.send(packet)
+            assertTrue(one.got()); assertFalse(two.got())
         } finally { s.close(); one.close(); two.close(); learned.close() }
     }
 
