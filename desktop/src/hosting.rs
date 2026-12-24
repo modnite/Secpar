@@ -542,12 +542,19 @@ impl Panel {
     fn device_row(ui: &mut egui::Ui, name: &str, state: &str, on: bool, buttons: &mut dyn FnMut(&mut egui::Ui)) {
         ui.horizontal(|ui| {
             ui.set_min_height(design::CONTROL);
-            design::dot(ui, if on { design::c().accent } else { design::c().muted });
-            ui.add(egui::Label::new(name).truncate());
-            ui.label(egui::RichText::new(state).size(12.).color(design::c().muted));
+            // The buttons first, from the right: a long name gives way to them and to the state.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let gap = ui.spacing().item_spacing.x;
                 ui.spacing_mut().item_spacing.x = 10.;
-                buttons(ui)
+                buttons(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    design::dot(ui, if on { design::c().accent } else { design::c().muted });
+                    let state_w = ui.fonts_mut(|f| f.layout_no_wrap(state.into(), egui::FontId::proportional(12.), design::c().muted)).size().x;
+                    let room = ui.available_width() - if state.is_empty() { 0. } else { state_w.min(ui.available_width() * 0.4) + gap };
+                    ui.scope(|ui| { ui.set_max_width(room); ui.add(egui::Label::new(name).truncate()); });
+                    ui.add(egui::Label::new(egui::RichText::new(state).size(12.).color(design::c().muted)).truncate());
+                });
             });
         });
     }
@@ -578,6 +585,12 @@ impl Panel {
 
     /// The hosting service answered: this computer can be reached.
     pub fn available(&self) -> bool { self.state.is_some() }
+    /// This computer's name as its host announces it on the network.
+    pub fn host_name(&self) -> Option<&str> { self.state.as_ref().map(|s| s.name.as_str()) }
+    /// Why the last Disconnect or Remove did not work, over the list it was pressed in.
+    fn error_ui(&self, ui: &mut egui::Ui) {
+        if !self.error.is_empty() { ui.label(egui::RichText::new(&self.error).size(12.).color(design::c().bad)); }
+    }
 
     pub fn paired_count(&self) -> usize {
         self.state.as_ref().map_or(0, |s| s.devices.len())
@@ -587,6 +600,7 @@ impl Panel {
         // Room between rows, so one row's buttons never touch the next row's (owner, 2026-12-18).
         ui.spacing_mut().item_spacing.y = 10.;
         let rows = self.connected_rows(owner);
+        self.error_ui(ui);
         if rows.is_empty() {
             ui.label(egui::RichText::new("No one").color(design::c().muted));
         }
@@ -596,22 +610,32 @@ impl Panel {
                 // One person on several devices: the names stay one comma list, each name its own
                 // Disconnect (the owner's ask, 2026-12-14), and Disconnect all ends every one.
                 let mut all = false;
-                ui.horizontal(|ui| {
-                    ui.set_min_height(design::CONTROL);
-                    design::dot(ui, design::c().accent);
-                    ui.add(egui::Label::new(&who).truncate());
+                let busy = self.busy;
+                let mut chips = |ui: &mut egui::Ui| {
                     ui.spacing_mut().item_spacing.x = 4.;
                     let last = devices.len() - 1;
                     for (i, (id, name)) in devices.iter().enumerate() {
-                        if design::close_chip(ui, name, &format!("Disconnect {name}"), !self.busy).clicked() {
+                        if design::close_chip(ui, name, &format!("Disconnect {name}"), !busy).clicked() {
                             ends.push(id.clone());
                         }
                         if i < last { ui.label(egui::RichText::new(",").color(design::c().muted)); }
                     }
+                };
+                // The names take a line of their own when they don't fit beside the person.
+                let text_w = |ui: &egui::Ui, text: &str| ui.fonts_mut(|f| f.layout_no_wrap(text.into(), egui::FontId::proportional(14.), design::c().text)).size().x;
+                let one_line = text_w(ui, &who) + devices.iter().map(|(_, name)| text_w(ui, name) + 48.).sum::<f32>() + 170. <= ui.available_width();
+                ui.horizontal(|ui| {
+                    ui.set_min_height(design::CONTROL);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        all = ui.add_enabled_ui(!self.busy, |ui| design::confirm_button(ui, egui::Id::new(("disconnect-all", &who)), "Disconnect all", "Disconnect all?")).inner;
+                        all = ui.add_enabled_ui(!busy, |ui| design::confirm_button(ui, egui::Id::new(("disconnect-all", &who)), "Disconnect all", "Disconnect all?")).inner;
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            design::dot(ui, design::c().accent);
+                            ui.add(egui::Label::new(&who).truncate());
+                            if one_line { chips(ui); }
+                        });
                     });
                 });
+                if !one_line { ui.horizontal_wrapped(|ui| { ui.add_space(12.); chips(ui); }); }
                 if all { ends = devices.iter().map(|(id, _)| id.clone()).collect(); }
             } else {
                 let mut disconnect = false;
@@ -632,6 +656,7 @@ impl Panel {
                     ui.label(egui::RichText::new("None").color(design::c().muted));
                 }
                 self.removed_note_ui(ui);
+                self.error_ui(ui);
                 for device in state.devices {
                     Self::device_row(ui, &device.name, "", device.connected, &mut |ui| {
                         self.remove_buttons(ui, &device);

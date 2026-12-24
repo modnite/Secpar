@@ -404,6 +404,8 @@ struct App {
     #[cfg(any(windows, target_os = "linux"))]
     viewer_note: Option<tray_status::Notice>,
     connection_error: Option<String>,
+    /// A fault on this side that is ending the stream, for the banner after it.
+    stream_fault: Option<String>,
     /// The host ended the stream on purpose (its owner disconnected this device or a friend's
     /// session): a notice that clears itself, with no Retry.
     kick_note: Option<String>,
@@ -608,7 +610,7 @@ impl App {
             cam: None,
             events: None,
             computer: None,
-            computer_account: None,
+            computer_account: std::env::var("SECPAR_REVIEW_ERROR").ok().filter(|_| cfg!(feature = "ui-review")),
             session_account: None,
             owned_connecting: None,
             guest_session: false,
@@ -633,6 +635,7 @@ impl App {
                 .then(|| tray_status::Notice { key: "on:review".into(), id: "review".into(), title: "Connected",
                     body: std::env::var("SECPAR_REVIEW_VIEWER").unwrap_or_else(|_| "@sam (friend)".into()) }),
             // A review run can show the connection notice with a sample message.
+            stream_fault: None,
             connection_error: if cfg!(feature = "ui-review") { std::env::var("SECPAR_REVIEW_ERROR").ok() } else { None },
             kick_note: if cfg!(feature = "ui-review") { std::env::var("SECPAR_REVIEW_KICK").ok().map(|name| kick_text(Some(&name))) } else { None },
             texture: None,
@@ -892,6 +895,13 @@ impl App {
         }
         self.connect(ctx,None);
     }
+    /// The account computer this stream is for. Saved now, not at the next frame: a connection that
+    /// fails at once still has Retry open this one.
+    fn opened(&mut self, id: String) {
+        self.client.last_computer = id.clone();
+        self.client.save();
+        self.streamed_id = Some(id);
+    }
     fn connect(&mut self, ctx: &egui::Context, pairing: Option<Pairing>) {
         self.connect_with(ctx, pairing, None);
     }
@@ -917,7 +927,7 @@ impl App {
         self.open_audio();
         let clipboard=self.client.clipboard && guest.as_ref().is_none_or(|g|g.allows("clipboard"));
         self.clipboard=clipboard.then(secpar_clipboard::Bridge::start);
-        self.notice=None;self.connection_error=None;self.pad_unsupported=false;
+        self.notice=None;self.connection_error=None;self.stream_fault=None;self.pad_unsupported=false;
         self.stream_stats=None;self.stream_loss=None;self.rtt_history.clear();
         self.delay.clear();delay::reset();
         let options = Options {
@@ -1011,7 +1021,7 @@ impl App {
         {
             // Never silently drop a key-up: close the session so the host releases its held inputs.
             self.command = None;
-            self.status = "Input queue stopped; disconnected to release remote keys".into();
+            self.stream_fault = Some("Input queue stopped".into());
         }
     }
     fn open_audio(&mut self) {
@@ -1488,10 +1498,12 @@ impl App {
                 }
                 Event::NearbyDone(id) => self.nearby_asks.retain(|(known, _)| *known != id),
                 Event::Ended(s) => {
+                    // This side stopped it over a fault of its own: that is the reason to show.
+                    let s = match self.stream_fault.take() { Some(fault) if s=="Disconnected" => fault, _ => s };
                     self.nearby_asks.clear();
                     // The computer stopped taking this device: the next Connect asks again.
                     if let Some((id, true)) = self.nearby_session.take() {
-                        if s.contains("refused or revoked") { nearby::forget(&id); }
+                        if s.contains("refused or revoked") { nearby::forget(&id); self.computer = None; }
                     }
                     // Why it ended, for Send logs: "Disconnected" is this side's own Disconnect.
                     secpar_client::connlog::note("stream","ended",&s,0);
@@ -1499,7 +1511,7 @@ impl App {
                     self.mic=None;self.mic_asked=false;self.cam=None;self.cam_asked=false;self.host_caps.clear();
                     // Ended on purpose on the host: a notice that goes by itself, not an error to retry.
                     let kicked=session::kicked(&s);
-                    self.kick_note=kicked.then(|| kick_text(self.computer.as_ref().map(|c| c.name.as_str())));
+                    self.kick_note=kicked.then(|| kick_text(if self.guest_session { self.guest_name.as_deref() } else { self.computer.as_ref().map(|c| c.name.as_str()) }));
                     self.guest_error=self.guest_session && s!="Disconnected" && !kicked;
                     self.guest_session=false;
                     self.managed_stream=false;
@@ -1567,7 +1579,7 @@ impl App {
             }
             if let Some(error) = output.error {
                 secpar_client::connlog::note("video","stopped",&format!("decoder error: {error}"),0);
-                self.status = error;
+                self.stream_fault = Some(error);
                 self.send(Command::Stop);
             }
             if output.request_key { self.send(Command::Keyframe); }
@@ -1978,6 +1990,8 @@ impl App {
             self.clipboard=None;self.audio_route.output(None);self.audio=None;self.capture(ctx,false); self.send(Command::Stop);
             self.computer=None; self.computer_account=None; self.owned_connecting=None;
         }
+        // What went wrong with the last account's computers is not the next person's.
+        if signed_out { self.connection_error=None; self.kick_note=None; }
         self.account.session_open = self.command.is_some();
         if signed_out { self.cancel_switch(); }
         if signed_out && self.guest_session {
@@ -1985,7 +1999,7 @@ impl App {
         }
         if self.command.is_none() {
             if let Some(grant)=self.account.guest_grant.take() {
-                if grant.permissions == ["files".to_string()] {
+                if grant.allows("files") && !grant.allows("view") {
                     // A request made from the card's Files entry: open the Files page, not a stream.
                     let (id, name) = (grant.pc.clone(), grant.name.clone());
                     self.files.open(&id, &name, None, files::Source::Guest(grant));
@@ -2000,18 +2014,15 @@ impl App {
             if let Some(connection)=self.account.owned_connection.take() {
                 match connection {
                     account::OwnedConnection::Cached{owner,id,computer} if self.account.user.as_ref().is_some_and(|user|user.id==owner) => {
-                        self.computer_account=Some(owner);self.owned_connecting=None;self.computer=Some(computer);self.connect(ctx,None);self.streamed_id=Some(id);
+                        self.computer_account=Some(owner);self.owned_connecting=None;self.computer=Some(computer);self.connect(ctx,None);self.opened(id);
                     }
                     account::OwnedConnection::Pair{owner,id,pairing} if self.account.user.as_ref().is_some_and(|user|user.id==owner) => {
-                        self.computer_account=Some(owner.clone());self.owned_connecting=Some((owner,id.clone()));self.connect(ctx,Some(pairing));self.streamed_id=Some(id);
+                        self.computer=None;self.computer_account=Some(owner.clone());self.owned_connecting=Some((owner,id.clone()));self.connect(ctx,Some(pairing));self.opened(id);
                     }
                     _=>{}
                 }
             }
         } else if let Some(connection)=self.account.owned_connection.take() { self.standby_connection(ctx,connection); }
-        if let Some(note) = self.account.storage_note.take() {
-            self.status = note;
-        }
         if (self.options.width,self.options.height)!=(self.client.width,self.client.height) {
             self.client.width=self.options.width;self.client.height=self.options.height;self.client.save();
         }
@@ -2019,6 +2030,7 @@ impl App {
             self.capture(ctx, false);
         }
         if self.command.is_none() || self.managed_stream {
+            let mut tight = false;
             egui::TopBottomPanel::top("toolbar")
                 .show_separator_line(false)
                 .frame(
@@ -2041,6 +2053,9 @@ impl App {
                             let items: Vec<(icons::Icon, &str)> = pages.iter().map(|(_, icon, label)| (*icon, *label)).collect();
                             let reserve = if self.account.user.is_some() { 48. } else { 12. } + self.updates.button_width(ui);
                             let counts: Vec<usize> = pages.iter().map(|(page, _, _)| if *page == Page::Friends { self.account.waiting_requests() } else { 0 }).collect();
+                            // The smallest window: Updates gives up its words so every tab stays in reach.
+                            tight = design::tabs_tight(ui, &items, &counts, chosen, reserve);
+                            let reserve = if tight { reserve - self.updates.button_width(ui) + 30. } else { reserve };
                             if let Some(picked) = design::tabs_counted(ui, &items, &counts, chosen, reserve) {
                                 self.page = pages[picked].0;
                             }
@@ -2056,9 +2071,9 @@ impl App {
                                         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("settings-section"), section_index("General")));
                                         self.account.refresh();
                                     }
-                                    ui.add_space(4.);
+                                    if !tight { ui.add_space(4.); }
                                 }
-                                self.updates.button(ui);
+                                self.updates.button(ui, tight);
                             });
                         } else {
                             ui.label(&self.status);
@@ -2154,7 +2169,7 @@ impl App {
                 // The same banner as the other notices, fading out as it clears itself.
                 egui::TopBottomPanel::top("kick-note")
                     .show_separator_line(false)
-                    .frame(egui::Frame::new().fill(design::c().bg).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 4 }))
+                    .frame(egui::Frame::new().fill(design::c().bg).inner_margin(egui::Margin { left: 20, right: 20, top: 8, bottom: 4 }))
                     .show(ctx,|ui|{
                         let left=if cfg!(feature = "ui-review") {design::NOTICE_SECS} else {design::notice_left(ui,&note)};
                         ui.multiply_opacity((left/design::NOTICE_FADE_SECS).clamp(0.,1.) as f32);
@@ -2167,27 +2182,35 @@ impl App {
                 // A flat notice under the tabs: the message on the left, its actions on the right.
                 egui::TopBottomPanel::top("connection-error")
                     .show_separator_line(false)
-                    .frame(egui::Frame::new().fill(design::c().bg).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 4 }))
+                    .frame(egui::Frame::new().fill(design::c().bg).inner_margin(egui::Margin { left: 20, right: 20, top: 8, bottom: 4 }))
                     .show(ctx,|ui|{
                     let frame=egui::Frame::new().fill(design::c().danger_fill).stroke(egui::Stroke::new(1_f32,design::c().danger.gamma_multiply(0.5)))
                         .corner_radius(7).inner_margin(egui::Margin { left: 14, right: 8, top: 8, bottom: 8 });
                     let shown=frame.show(ui,|ui|{
                         ui.set_width(ui.available_width());
                         let friendly=if self.guest_error {None} else {friendly_error(&error)};
-                        let retry=!self.guest_error;
+                        // Nothing to try again after a pairing that failed with no account to ask.
+                        let retry=!self.guest_error && (self.computer.is_some() || self.computer_account.is_some());
                         let actions=if retry {80.+2.*design::CONTROL+28.} else {2.*design::CONTROL+20.};
+                        // One block, measured first, so it sits level with the buttons however many lines it takes.
+                        let mut job=egui::text::LayoutJob::default();
+                        let font=egui::TextStyle::Body.resolve(ui.style());
+                        if friendly.is_some() {job.append(&format!("{START_FAILED_TITLE}\n"),0.,egui::TextFormat::simple(font.clone(),design::c().text));}
+                        job.append(friendly.unwrap_or(&error),0.,egui::TextFormat::simple(font,design::c().bad));
+                        job.wrap.max_width=(ui.available_width()-actions).max(80.);
+                        let galley=ui.fonts_mut(|f|f.layout_job(job));
                         ui.horizontal(|ui|{
-                            ui.allocate_ui_with_layout(egui::vec2((ui.available_width()-actions).max(80.),0.),egui::Layout::top_down(egui::Align::Min),|ui|{
-                                if friendly.is_some() {ui.label(egui::RichText::new(START_FAILED_TITLE).strong().color(design::c().text));}
-                                ui.add(egui::Label::new(egui::RichText::new(friendly.unwrap_or(&error)).color(design::c().bad)).wrap());
-                            });
+                            ui.set_min_height(galley.size().y.max(design::CONTROL));
+                            ui.add(egui::Label::new(galley));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                                 if design::icon_button(ui,icons::Icon::Close,"Dismiss").clicked(){self.connection_error=None;}
                                 let done=design::copied(ui.ctx(),"error");
                                 if design::icon_button(ui,if done {icons::Icon::Check} else {icons::Icon::Clipboard},if done {"Copied"} else {"Copy the error"}).clicked(){design::copy(ui.ctx(),"error",error.clone());}
                                 if retry && ui.add(egui::Button::new("Retry").min_size(egui::vec2(80.,design::CONTROL))).clicked() {
                                     self.connection_error=None;
-                                    if self.computer.is_some() {self.start(ctx);}
+                                    // One of the account's: opened as its Connect does. The last one streamed is the one that failed.
+                                    if self.computer_account.is_some() {self.account.connect_owned(self.client.last_computer.clone());}
+                                    else if self.computer.is_some() {self.start(ctx);}
                                 }
                             });
                         });
@@ -2328,7 +2351,10 @@ impl App {
                         }
                         ui.add_space(8.);
                         // Narrow windows keep the Android-style card order and scroll as one list.
+                        let page_width = ui.available_width();
                         let shown = design::to_window_edge(ui, |ui| design::scroll(ui, egui::ScrollArea::vertical().id_salt("computers-page").auto_shrink([false, false]), |ui| {
+                            // With nothing to scroll the bar leaves its gutter: the page keeps its margin.
+                            ui.set_max_width(page_width.min(ui.available_width()));
                             // Someone waiting for an answer comes first.
                             if let Some(note) = crash::take_note() { self.crash_note = Some(note); }
                             if let Some(note) = self.crash_note.clone() {
@@ -2384,7 +2410,7 @@ impl App {
                             if self.account.take_nearby() { self.nearby.open = true; }
                             if self.account.user.is_some() { self.nearby.open = false; }
                             if self.nearby.open {
-                                self.nearby.own = self.account.local_id().map(str::to_owned);
+                                self.nearby.own = self.hosting.host_name().map(str::to_owned);
                                 match self.nearby.ui(ui, self.command.is_some()) {
                                     Some(nearby::Pick::Saved(computer)) => {
                                         self.computer_account=None;self.owned_connecting=None;
@@ -2416,7 +2442,9 @@ impl App {
                 } else {
                     // As on Android: a spinner, the computer's name and Cancel, so a slow or stuck
                     // connection can be given up without closing the window.
-                    let name = if self.guest_session { self.guest_name.as_deref() } else { self.computer.as_ref().map(|c|c.name.as_str()) };
+                    let name = if self.guest_session { self.guest_name.as_deref() } else { self.computer.as_ref().map(|c|c.name.as_str())
+                        // Not paired yet: the account knows its name.
+                        .or_else(|| self.account.computers.iter().find(|c|Some(&c.id)==self.streamed_id.as_ref()).map(|c|c.name.as_str())) };
                     let text = connecting_text(name);
                     let mut cancel = false;
                     ui.vertical_centered(|ui| {
