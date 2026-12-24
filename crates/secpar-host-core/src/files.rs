@@ -330,7 +330,8 @@ pub fn list_dir(path: &str, hidden: fn(&std::fs::DirEntry, &std::fs::Metadata) -
 
 /// Reads `path` in chunks, sending frames from `offset` on; returns the whole file's SHA-256.
 /// `send` returning false (phone gone) stops early.
-pub fn stream(path: &Path, id: &[u8; 16], offset: u64, send: &mut dyn FnMut(Vec<u8>) -> bool) -> std::io::Result<String> {
+/// `pace` slows it down while a stream needs the link.
+pub fn stream(path: &Path, id: &[u8; 16], offset: u64, pace: &secpar_network::yielding::Transfer, send: &mut dyn FnMut(Vec<u8>) -> bool) -> std::io::Result<String> {
     let mut f = File::open(path)?;
     let mut hash = Context::new(&SHA256);
     let mut buf = vec![0u8; CHUNK];
@@ -343,9 +344,14 @@ pub fn stream(path: &Path, id: &[u8; 16], offset: u64, send: &mut dyn FnMut(Vec<
         hash.update(&buf[..n]);
         let end = pos + n as u64;
         if end > offset {
-            let skip = offset.saturating_sub(pos) as usize;
-            if !send(chunk_frame(id, pos + skip as u64, &buf[skip..n])) {
-                return Err(std::io::ErrorKind::BrokenPipe.into());
+            let mut at = offset.saturating_sub(pos) as usize;
+            while at < n {
+                let to = (at + pace.piece(CHUNK)).min(n);
+                std::thread::sleep(pace.pass(to - at));
+                if !send(chunk_frame(id, pos + at as u64, &buf[at..to])) {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                at = to;
             }
         }
         pos = end;
@@ -356,6 +362,7 @@ pub fn stream(path: &Path, id: &[u8; 16], offset: u64, send: &mut dyn FnMut(Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use secpar_network::yielding::Transfer;
     
     #[test]
     fn replacing_an_active_file_worker_keeps_all_workers_cancellable() {
@@ -379,7 +386,7 @@ mod tests {
         let path = tmp("cancel-stream");
         std::fs::write(&path, vec![3; CHUNK * 3]).unwrap();
         let mut sent = 0;
-        let result = stream(&path, &[1; 16], 0, &mut |_| {
+        let result = stream(&path, &[1; 16], 0, &Transfer::new("t", false), &mut |_| {
             if !active.load(Ordering::Acquire) { return false; }
             sent += 1;
             sending.cancel("same-id");
@@ -542,7 +549,7 @@ mod tests {
         std::fs::write(&p, &data).unwrap();
         let id = parse_uuid(ID).unwrap();
         let mut frames = vec![];
-        let hash = stream(&p, &id, 1000, &mut |f| {
+        let hash = stream(&p, &id, 1000, &Transfer::new("t", false), &mut |f| {
             frames.push(f);
             true
         })

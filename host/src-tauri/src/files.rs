@@ -180,7 +180,7 @@ mod tests {
         std::fs::write(&p, &data).unwrap();
         let id = parse_uuid(ID).unwrap();
         let mut frames = vec![];
-        let hash = stream(&p, &id, 1000, &mut |f| {
+        let hash = stream(&p, &id, 1000, &secpar_network::yielding::Transfer::new("", false), &mut |f| {
             frames.push(f);
             true
         })

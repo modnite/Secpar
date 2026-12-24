@@ -48,9 +48,11 @@ impl Loss {
         }
     }
 
-    /// A probe answer's bytes after the first 16, if the host sent them.
-    pub fn on_answer(&mut self, tail: &[u8]) {
-        let Some(t) = tail.get(..8) else { return };
+    /// A probe answer's bytes after the first 16, if the host sent them. Returns the packets that
+    /// should have reached the host since the last answer and how many didn't; at least the probe did.
+    pub fn on_answer(&mut self, tail: &[u8]) -> (u32, u32) {
+        let mut since = (1, 0);
+        let Some(t) = tail.get(..8) else { return since };
         let received = u32::from_be_bytes(t[..4].try_into().unwrap());
         let high = u32::from_be_bytes(t[4..].try_into().unwrap());
         if let Some((r0, h0)) = self.last {
@@ -61,6 +63,7 @@ impl Loss {
                 let tests = self.tests.iter().filter(|s| **s > h0 && **s <= high).count() as u32;
                 let expected = (high - h0).saturating_sub(tests);
                 self.window.push_back((expected, received - r0));
+                since = (expected.max(1), expected.saturating_sub(received - r0));
                 // About 5 s of answers (they come every 500 ms).
                 if self.window.len() > 10 {
                     self.window.pop_front();
@@ -69,6 +72,7 @@ impl Loss {
         }
         self.tests.retain(|s| *s > high);
         self.last = Some((received, high));
+        since
     }
 
     /// Lost share over the last few seconds, in tenths of a percent; None before the host has answered twice.

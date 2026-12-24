@@ -239,7 +239,7 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
     };
 
     let (bin_tx, mut bin_rx) = mpsc::channel(4);
-    let outbox = Outbox { ctl: tx.clone(), bin: bin_tx };
+    let outbox = Outbox { ctl: tx.clone(), bin: bin_tx, local };
     // A friend is never registered as an owner device.
     let (mut session, registration, link, gate) = match &guest {
         None => {
@@ -563,7 +563,7 @@ mod guest_tests {
         }
     }
     fn start() -> ClientMsg {
-        ClientMsg::StreamStart { w: 0, h: 0, fps: 0, codecs: vec![], max_kbps: 0, audio: false, cands: vec![], display: String::new(), chroma: String::new() }
+        ClientMsg::StreamStart { w: 0, h: 0, fps: 0, codecs: vec![], max_kbps: 0, audio: false, cands: vec![], display: String::new(), chroma: String::new(), late_cands: false }
     }
 
     #[tokio::test]

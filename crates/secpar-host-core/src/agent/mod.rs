@@ -42,6 +42,8 @@ pub trait Session: Send {
 pub struct Outbox {
     ctl: mpsc::UnboundedSender<Out>,
     bin: mpsc::Sender<Bin>,
+    /// The connection comes from the same network, not through the relay or the internet.
+    local: bool,
 }
 
 /// What travels through the binary queue: frames, and messages that must not overtake them.
@@ -66,6 +68,10 @@ impl Outbox {
     pub fn send_after_bin_blocking(&self, m: ServerMsg) -> bool {
         self.bin.blocking_send(Bin::Then(m)).is_ok()
     }
+    /// Whether the device is on the same network as this computer.
+    pub fn local(&self) -> bool {
+        self.local
+    }
     pub fn is_closed(&self) -> bool {
         self.ctl.is_closed()
     }
@@ -75,6 +81,7 @@ impl Outbox {
     /// An outbox that hands everything to whichever outbox `to` holds at the time: a stream that
     /// outlives its control connection keeps talking to the next one. Needs a Tokio runtime.
     pub fn forwarding(to: std::sync::Arc<std::sync::Mutex<Outbox>>) -> Outbox {
+        let local = to.lock().unwrap().local;
         let (ctl, mut ctl_rx) = mpsc::unbounded_channel::<Out>();
         let (bin, mut bin_rx) = mpsc::channel::<Bin>(64);
         tokio::spawn(async move {
@@ -93,12 +100,12 @@ impl Outbox {
                 }
             }
         });
-        Outbox { ctl, bin }
+        Outbox { ctl, bin, local }
     }
     pub fn pair() -> (Outbox, OutboxRx) {
         let (ctl, ctl_rx) = mpsc::unbounded_channel();
         let (bin, bin_rx) = mpsc::channel(64);
-        (Outbox { ctl, bin }, OutboxRx { ctl: ctl_rx, bin: bin_rx, frames: Default::default(), msgs: Default::default() })
+        (Outbox { ctl, bin, local: true }, OutboxRx { ctl: ctl_rx, bin: bin_rx, frames: Default::default(), msgs: Default::default() })
     }
 }
 

@@ -6,13 +6,13 @@ use crate::{
     relay,
 };
 use base64::Engine;
-use secpar_network::{stun, turn::Turn};
+use secpar_network::{iface::is_local, marks::{self, Marks}, stun, turn::Turn, yielding};
 use secpar_stream::Type;
 use serde_json::{json, Value};
 use std::{
     net::{SocketAddr, SocketAddrV4, UdpSocket},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -199,6 +199,31 @@ struct Packet {
     from: SocketAddr,
     relayed: bool,
 }
+/// Packets between the reader thread and the session. When the queue is full they are dropped on
+/// this device, which looks like loss on the network from outside.
+#[derive(Clone)]
+struct Queue {
+    tx: mpsc::Sender<Packet>,
+    dropped: Arc<AtomicU64>,
+    longest: Arc<AtomicUsize>,
+}
+impl Queue {
+    fn new(size: usize) -> (Queue, mpsc::Receiver<Packet>) {
+        let (tx, rx) = mpsc::channel(size);
+        (Queue { tx, dropped: Default::default(), longest: Default::default() }, rx)
+    }
+    fn push(&self, p: Packet) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(p) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        self.longest.fetch_max(self.tx.max_capacity() - self.tx.capacity(), Ordering::Relaxed);
+    }
+    /// The line for connect.log since the last one, also when nothing was dropped.
+    fn line(&self) -> String {
+        let (dropped, longest) = (self.dropped.swap(0, Ordering::Relaxed), self.longest.swap(0, Ordering::Relaxed));
+        format!("dropped {dropped}, longest queue {longest} of {}", self.tx.max_capacity())
+    }
+}
 struct Peer {
     socket: Arc<UdpSocket>,
     turn: Arc<Mutex<Option<Arc<Turn>>>>,
@@ -207,10 +232,13 @@ struct Peer {
     live: Arc<AtomicBool>,
     reader: Option<std::thread::JoinHandle<()>>,
     /// Where relayed packets that arrive over TLS join the UDP ones.
-    packets: mpsc::Sender<Packet>,
+    packets: Queue,
+    /// Wi-Fi priority, on the route that answered.
+    marks: Marks,
 }
 impl Peer {
-    fn new(socket: UdpSocket) -> (Self, mpsc::Receiver<Packet>) {
+    /// `public`: ask for this socket's public address and send it there when it arrives.
+    fn new(socket: UdpSocket, public: Option<mpsc::Sender<SocketAddr>>) -> (Self, mpsc::Receiver<Packet>) {
         // A key frame arrives as a burst of a few hundred kilobytes within milliseconds. The
         // system's default receive buffer (64 KB on Windows) overflowed whenever the reader thread
         // was descheduled, and that loss on this machine looked like loss on the link.
@@ -219,15 +247,27 @@ impl Peer {
         let turn = Arc::new(Mutex::new(None::<Arc<Turn>>));
         let live = Arc::new(AtomicBool::new(true));
         let (s, t, l) = (socket.clone(), turn.clone(), live.clone());
-        let (tx, rx) = mpsc::channel(1024);
-        let packets = tx.clone();
+        let (packets, rx) = Queue::new(1024);
+        let queue = packets.clone();
+        let asked = public.map(|tell| {
+            let weak = Arc::downgrade(&socket);
+            (stun::Query::start(move |b, server| weak.upgrade().is_some_and(|s| { let _ = s.send_to(b, server); true })), tell)
+        });
         let reader = std::thread::spawn(move || {
+            crate::priority::raise();
             let _ = s.set_read_timeout(Some(Duration::from_millis(30)));
             let mut b = [0; 2048];
             while l.load(Ordering::Relaxed) {
                 let Ok((n, from)) = s.recv_from(&mut b) else {
                     continue;
                 };
+                // Before the relay's packets: both services can share one address.
+                if let Some((query, tell)) = asked.as_ref().filter(|_| stun::is_stun(&b[..n])) {
+                    if let Some(a) = query.on_packet(&b[..n]) {
+                        let _ = tell.try_send(a);
+                        continue;
+                    }
+                }
                 let relay = t.lock().unwrap().clone();
                 let packet = if let Some(t) = relay.filter(|t| t.server == from) {
                     t.on_packet(&b[..n]).map(|(peer, data)| Packet {
@@ -245,7 +285,7 @@ impl Peer {
                     None
                 };
                 if let Some(p) = packet {
-                    let _ = tx.try_send(p);
+                    queue.push(p);
                 }
             }
         });
@@ -258,11 +298,25 @@ impl Peer {
                 live,
                 reader: Some(reader),
                 packets,
+                marks: Marks::new(marks::Class::Live),
             },
             rx,
         )
     }
+    /// The route the stream uses from now on.
+    fn on_route(&mut self, addr: SocketAddr, via: bool) {
+        self.confirmed = Some((addr, via));
+        let relay = via.then(|| self.turn.lock().unwrap().as_ref().map(|t| t.server)).flatten();
+        self.marks.path(&self.socket, addr, relay);
+    }
     fn send(&self, b: &[u8]) {
+        if self.confirmed.is_some() {
+            self.marks.send(&self.socket, marks::Class::of(b), || self.send_out(b));
+        } else {
+            self.marks.plain(&self.socket, || self.send_out(b));
+        }
+    }
+    fn send_out(&self, b: &[u8]) {
         let turn = self.turn.lock().unwrap().clone();
         let targets = self
             .confirmed
@@ -530,6 +584,10 @@ pub fn packed(frame: [usize; 2], stream: [usize; 2]) -> bool {
     frame[1] % 2 == 0 && stream[1] > 0 && frame[0] * stream[1] * 4 < frame[1] * stream[0] * 3
 }
 
+fn marks_note(id: &str, change: marks::Change) {
+    crate::connlog::note(&crate::connlog::short_label(id), "marks", change.line(), 0);
+}
+
 /// A Wi-Fi line for connect.log.
 fn wlan_note(line: &str) {
     crate::connlog::note("wlan", "client", line.trim_start_matches("wlan: "), 0);
@@ -558,8 +616,10 @@ pub async fn run_with(
         tokio::spawn(async move { relay::credentials(&computer, guest.as_ref(), false).await })
     });
     let direct = conn.direct_host.clone();
-    let discover_public = options.discover_public;
-    let (socket, cands) = tokio::task::spawn_blocking(move || {
+    // A host that takes the public address later gets the start at once; it follows when it's known.
+    let late = options.discover_public && conn.caps.iter().any(|c| c == "latecand");
+    let discover_public = options.discover_public && !late;
+    let (socket, mut cands) = tokio::task::spawn_blocking(move || {
         let socket = UdpSocket::bind("0.0.0.0:0").map_err(|_| "Could not open a stream socket")?;
         let route = UdpSocket::bind("0.0.0.0:0").map_err(|_| "Could not inspect local route")?;
         let remote = direct
@@ -582,10 +642,11 @@ pub async fn run_with(
     })
     .await
     .map_err(|_| "Stream socket setup failed")??;
-    let (peer, mut packets) = Peer::new(socket);
+    let (public_tx, mut public_rx) = mpsc::channel::<SocketAddr>(1);
+    let (peer, mut packets) = Peer::new(socket, late.then_some(public_tx));
     let mut peer = peer;
-    let start_message=|w:u32,h:u32,display:&str,chroma444:bool,fps:u32,kbps:u32|json!({"t":"stream.start","w":w,"h":h,"fps":fps,"maxKbps":kbps,"codecs":*options.codecs.lock().unwrap(),"audio":options.audio,"cands":cands,"display":display,"chroma":if chroma444 {"444"} else {""}});
-    control::send(&mut conn.socket,start_message(options.width,options.height,&options.display,options.chroma444,options.fps,options.max_kbps)).await?;
+    let start_message=|cands:&[String],w:u32,h:u32,display:&str,chroma444:bool,fps:u32,kbps:u32|json!({"t":"stream.start","w":w,"h":h,"fps":fps,"maxKbps":kbps,"codecs":*options.codecs.lock().unwrap(),"audio":options.audio,"cands":cands,"display":display,"chroma":if chroma444 {"444"} else {""},"lateCands":late});
+    control::send(&mut conn.socket,start_message(&cands,options.width,options.height,&options.display,options.chroma444,options.fps,options.max_kbps)).await?;
     // What the stream is now, so a restart for full colour or a new rate keeps what was picked since.
     let (mut now_size,mut now_display)=((options.width,options.height),options.display.clone());
     let (mut now_chroma,mut now_rate)=(options.chroma444,(options.fps,options.max_kbps));
@@ -629,6 +690,10 @@ pub async fn run_with(
     let mut ready_at: Option<Instant> = None;
     // The host's own relayed addresses: a stream to one of them is relayed too.
     let mut host_relays: Vec<SocketAddr> = vec![];
+    // The host's public addresses that came after its stream.ready, or before it: with their session.
+    let mut late_targets: Vec<(u64, SocketAddr)> = vec![];
+    let files = yielding::Stream::open(&conn.computer.id);
+    let (mut rtt_least, mut mbps) = (u16::MAX, 0f32);
     let mut paths = PathTimes::default();
     let mut direct_paths = relay::DirectTimes::default();
     let mut test_at = Instant::now();
@@ -668,7 +733,7 @@ pub async fn run_with(
             } else {
                 // The new stream.ready carries a new session, which resets the receiver.
                 ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.stop"})).await?;
-                ctl(&mut conn.socket,control_down.is_some(),start_message(now_size.0,now_size.1,&now_display,now_chroma,now_rate.0,now_rate.1)).await?;
+                ctl(&mut conn.socket,control_down.is_some(),start_message(&cands,now_size.0,now_size.1,&now_display,now_chroma,now_rate.0,now_rate.1)).await?;
                 // The old session is over from here: its goodbye, which can beat the new
                 // stream.ready here, must not end the stream (owner, 2026-12-13).
                 receiver=None;session_id=None;high_seq=None;restart_at=Some(Instant::now());
@@ -799,9 +864,20 @@ pub async fn run_with(
                             receiver=Some(Receiver::new(&key,id));session_id=Some(id);high_seq=None;received=0;inputs=Default::default();
                         }
                         if let Some(cands)=v["cands"].as_array(){peer.targets=cands.iter().filter_map(Value::as_str).filter_map(|s|s.parse().ok()).filter(SocketAddr::is_ipv4).take(32).collect();}
+                        for (_,a) in late_targets.iter().filter(|(s,_)|*s==id as u64) {if !peer.targets.contains(a) {peer.targets.push(*a);}}
                         if let (Some(host),Some(port))=(&conn.direct_host,v["port"].as_u64().and_then(|p|u16::try_from(p).ok())){if let Ok(ip)=host.parse(){let a=SocketAddr::new(ip,port);if !peer.targets.contains(&a){peer.targets.push(a);}}}
                         peer.permit();ready_at.get_or_insert_with(Instant::now);
                     }
+                    "stream.cand" if v["public"]==true=>if let (Some(a),Some(of))=(v["c"].as_str().and_then(|s|s.parse::<SocketAddr>().ok()).filter(SocketAddr::is_ipv4),v["session"].as_u64()) {
+                        if late_targets.len()>=16 {late_targets.remove(0);}
+                        late_targets.push((of,a));
+                        if session_id.map(u64::from)==Some(of) && peer.targets.len()<32 && !peer.targets.contains(&a) {
+                            crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream","host_public_address",start.elapsed().as_millis() as u64);
+                            peer.targets.push(a);peer.permit();
+                            // Through a relay by now: the new address is tried at once.
+                            test_at=Instant::now()-Duration::from_secs(60);
+                        }
+                    },
                     "stream.cand"=>if let Some(c)=v["c"].as_str().and_then(|s|s.parse::<SocketAddr>().ok()).filter(SocketAddr::is_ipv4){if host_relays.len()<32 && !host_relays.contains(&c){host_relays.push(c);}if peer.targets.len()<32 && !peer.targets.contains(&c){crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"turn","host_candidate",0);peer.targets.push(c);peer.permit();}},
                     "stream.displays"=>events.emit(Event::Displays(v))?,
                     "rumble"=>if let Some(slot)=v["id"].as_u64().and_then(|i|rumble.get_mut(i as usize)){
@@ -844,7 +920,7 @@ pub async fn run_with(
                 stats_bytes=stats_bytes.saturating_add(packet.data.len() as u64);
                 let route=Some((packet.from,packet.relayed));
                 let test_reply=h.typ==Type::Probe && h.flags & secpar_stream::header::PATH_TEST!=0;
-                if !test_reply && peer.confirmed!=route && switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(2)) {peer.confirmed=route;crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if packet.relayed{"relay"}else{"direct"},start.elapsed().as_millis() as u64);events.emit(Event::Status(if relayed_by(&host_relays,(packet.from,packet.relayed)){"Relay"}else{"Direct"}.into()))?;}
+                if !test_reply && peer.confirmed!=route && switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(2)) {peer.on_route(packet.from,packet.relayed);rtt_least=u16::MAX;crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if packet.relayed{"relay"}else{"direct"},start.elapsed().as_millis() as u64);events.emit(Event::Status(if relayed_by(&host_relays,(packet.from,packet.relayed)){"Relay"}else{"Direct"}.into()))?;}
                 last_packet=Instant::now();received_authenticated=true;
                 if high_seq.is_none() && matches!(h.typ,Type::Video|Type::Fec){report_base=h.seq;high_seq=Some(h.seq);}
                 if let Some(high)=high_seq.as_mut(){*high=(*high).max(h.seq);received=received.saturating_add(1);}
@@ -869,7 +945,7 @@ pub async fn run_with(
                         }
                     },
                     Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{let ms=((now-echo)/1000).min(u16::MAX as u64) as u16;if !packet.relayed && peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)){if !host_relays.contains(&packet.from){direct_paths.answer(packet.from,ms);}}else{paths.other(ms);}}},
-                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());up_loss.on_answer(&plain[16..]);if let Some(again)=inputs.on_answer(&plain[16..],Instant::now()){emit(r,&peer,Type::Input,again)?;}let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_window.add(now-echo);delay.answer(now,now-echo,peer_t,plain.get(32..).unwrap_or_default());r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
+                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let (sent,lost)=up_loss.on_answer(&plain[16..]);if let Some(change)=peer.marks.report(&peer.socket,sent,lost) {marks_note(&conn.computer.id,change);}if let Some(again)=inputs.on_answer(&plain[16..],Instant::now()){emit(r,&peer,Type::Input,again)?;}let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_least=rtt_least.min(rtt);rtt_window.add(now-echo);delay.answer(now,now-echo,peer_t,plain.get(32..).unwrap_or_default());r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
                     Type::Cursor if plain.len()>=5=>events.emit(Event::Cursor{x:i16::from_be_bytes(plain[..2].try_into().unwrap()),y:i16::from_be_bytes(plain[2..4].try_into().unwrap()),visible:plain[4]!=0})?,
                     // A stream this device just asked to restart (full colour, another screen) says goodbye
                     // on its way out; the new one follows on the control connection.
@@ -879,12 +955,17 @@ pub async fn run_with(
                 }
             },
             Some(relayed)=turn_rx.recv()=>own_relay=relayed,
+            Some(public)=public_rx.recv()=>{
+                crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream","public_address",start.elapsed().as_millis() as u64);
+                cands.push(public.to_string());
+                ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.cand","c":public.to_string(),"public":true})).await?;
+            },
             _=tick.tick()=>{
                 events.flush()?;
                 if stats_at.elapsed()>=Duration::from_millis(500) {
                     let seconds=stats_at.elapsed().as_secs_f32();
                     let down_loss=if stats_expected==0 {0} else {(stats_missing as u64*1000/stats_expected as u64).min(1000) as u16};
-                    events.emit(Event::Stats{rtt_ms:rtt_known.then_some(rtt),mbps:stats_bytes as f32*8./seconds/1_000_000.,received_fps:stats_frames as f32/seconds,down_loss,up_loss:up_loss.permille(),arrival:delay.arrival()})?;
+                    events.emit(Event::Stats{rtt_ms:rtt_known.then_some(rtt),mbps:{mbps=stats_bytes as f32*8./seconds/1_000_000.;mbps},received_fps:stats_frames as f32/seconds,down_loss,up_loss:up_loss.permille(),arrival:delay.arrival()})?;
                     (stats_expected,stats_missing)=(0,0);
                     log_bytes+=stats_bytes;log_frames+=stats_frames;
                     stats_at=Instant::now();stats_bytes=0;stats_frames=0;
@@ -897,6 +978,7 @@ pub async fn run_with(
                     crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stats",&format!("{:.0} fps in, {:.1} Mbps, rtt {rtt} ms, lost {}, hidden {}, key asks {log_keys}, resends {log_resends}",log_frames as f32/secs,log_bytes as f32*8./secs/1_000_000.,dropped.saturating_sub(log_dropped),hidden.saturating_sub(log_hidden)),start.elapsed().as_millis() as u64);
                     if let Some(line)=rtt_window.take() {crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"net",&line,start.elapsed().as_millis() as u64);}
                     (log_at,log_bytes,log_frames,log_dropped,log_keys,log_resends,log_hidden)=(Instant::now(),0,0,dropped,0,0,hidden);
+                    crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"queue",&peer.packets.line(),start.elapsed().as_millis() as u64);
                     if link_at.elapsed()>=Duration::from_secs(30) {
                         link_at=Instant::now();
                         let toward=peer.confirmed.map(|(a,_)|a.ip()).or_else(||conn.direct_host.as_deref().and_then(|h|h.parse().ok()));
@@ -926,7 +1008,16 @@ pub async fn run_with(
                     if queue_route!=peer.confirmed {queue_route=peer.confirmed;queue.reset(Instant::now());}
                     for (capture_us,arrived) in r.assembler.arrivals.drain(..){queue.add(capture_us,arrived);}
                     if probe_at.elapsed()>Duration::from_millis(if peer.confirmed.is_some(){500}else{200}){probe_at=Instant::now();let mut body=(start.elapsed().as_micros() as u64).to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());emit(r,&peer,Type::Probe,&body)?;}
-                    if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};stats_expected=stats_expected.saturating_add(expected);stats_missing=stats_missing.saturating_add(expected.saturating_sub(received));if expected>received{lost_at=Some(Instant::now());}let mut body=[0;17];body[16]=options.sound_on.is_some_and(|on|!on()) as u8|(peer.confirmed.is_some_and(|(a,_)|wired.toward(a.ip())) as u8)<<1;if lost_at.is_some_and(|t|t.elapsed()<TWICE_FOR){body[16]|=secpar_stream::sound::TWICE;}body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());body[12..14].copy_from_slice(&queue.take_ms().to_be_bytes());body[14..16].copy_from_slice(&(expected.min(u16::MAX as u32) as u16).to_be_bytes());emit(r,&peer,Type::Report,&body)?;report_base=high_seq.unwrap_or(0);received=0;}
+                    if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};stats_expected=stats_expected.saturating_add(expected);stats_missing=stats_missing.saturating_add(expected.saturating_sub(received));if expected>received{lost_at=Some(Instant::now());}let mut body=[0;17];body[16]=options.sound_on.is_some_and(|on|!on()) as u8|(peer.confirmed.is_some_and(|(a,_)|wired.toward(a.ip())) as u8)<<1;if lost_at.is_some_and(|t|t.elapsed()<TWICE_FOR){body[16]|=secpar_stream::sound::TWICE;}body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());let queue_ms=queue.take_ms();body[12..14].copy_from_slice(&queue_ms.to_be_bytes());
+                        if peer.confirmed.is_some() {if let Some(change)=peer.marks.report(&peer.socket,0,0) {marks_note(&conn.computer.id,change);}}
+                        files.report(yielding::Report{
+                            remote:peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)||!is_local(c.0.ip())),
+                            // A still picture needs little now and more the moment it moves.
+                            kbps:((mbps*1000.) as u32).max(2_000),
+                            loss_permille:(loss.min(1000) as u16).max(up_loss.permille().unwrap_or(0)),
+                            queue_ms:queue_ms.max(rtt.saturating_sub(rtt_least)),full_ms:20,
+                        });
+                        body[14..16].copy_from_slice(&(expected.min(u16::MAX as u32) as u16).to_be_bytes());emit(r,&peer,Type::Report,&body)?;report_base=high_seq.unwrap_or(0);received=0;}
                     if (r.assembler.needs_keyframe() || r.assembler.recover || events.needs_keyframe()) && idr_at.elapsed()>Duration::from_millis(250){idr_at=Instant::now();log_keys+=1;
                         // Only a lost frame on a refreshing stream: [1], a refresh sweep heals it. Anything else needs a key frame.
                         let sweep=!(r.assembler.needs_keyframe()||events.needs_keyframe());
@@ -953,7 +1044,7 @@ pub async fn run_with(
                         to=paths.other_faster().then_some((addr,true));
                     }
                     if let Some(route)=to {
-                        peer.confirmed=Some(route);switched_at=Some(Instant::now());paths=PathTimes::default();direct_paths=Default::default();
+                        peer.on_route(route.0,route.1);rtt_least=u16::MAX;switched_at=Some(Instant::now());paths=PathTimes::default();direct_paths=Default::default();
                         crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if route.1{"switched_relay"}else{"switched_direct"},start.elapsed().as_millis() as u64);
                         events.emit(Event::Status(if route.1{"Relay"}else{"Direct"}.into()))?;
                         // a normal probe on the new path moves the host's stream there
@@ -977,7 +1068,7 @@ pub async fn run_with(
                             log.note("turn",if creds.is_some(){"credentials"}else{"no_credentials"},0);
                             let Some(c)=creds.take() else {break};
                             let packets=packets.clone();
-                            allocated=relay::open(c,socket.clone(),slot.clone(),peers.clone(),live.clone(),move|peer,data|{let _=packets.try_send(Packet{data,from:peer.into(),relayed:true});}).await;
+                            allocated=relay::open(c,socket.clone(),slot.clone(),peers.clone(),live.clone(),move|peer,data|packets.push(Packet{data,from:peer.into(),relayed:true})).await;
                             if allocated.is_some() || guest.is_some() {break;}
                         }
                         log.note("turn",if allocated.is_some(){"allocated"}else{"not_allocated"},log.began().elapsed().as_millis() as u64);
@@ -1017,6 +1108,23 @@ mod guest_tests {
         for end in [json!({"code":"guest_ended"}),json!({"code":"busy"}),json!({"code":"locked"}),json!({"code":"unsupported","of":"clip"}),json!({})] {
             assert!(soft_error(&end).is_none(),"{end} must end the session");
         }
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    #[test]
+    fn a_full_queue_counts_what_it_drops() {
+        let (q,mut rx)=Queue::new(4);
+        let packet=||Packet{data:vec![],from:"192.0.2.1:9".parse().unwrap(),relayed:false};
+        for _ in 0..3 {q.push(packet());}
+        assert_eq!(q.line(),"dropped 0, longest queue 3 of 4");
+        for _ in 0..3 {q.push(packet());}
+        assert_eq!(q.line(),"dropped 2, longest queue 4 of 4");
+        while rx.try_recv().is_ok() {}
+        q.push(packet());
+        assert_eq!(q.line(),"dropped 0, longest queue 1 of 4");
     }
 }
 

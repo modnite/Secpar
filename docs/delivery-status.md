@@ -1553,3 +1553,22 @@ Not tested on AMD or Intel graphics.
 
 - Stats for nerds has a pin on desktop and Android. Pinned, the delay and video numbers stay over the
   stream with the bar open or closed, clicks go through them, and the choice is remembered.
+
+## 2026-12-24: faster start, Wi-Fi priority, transfers beside a stream (not released)
+
+All apps and hosts:
+
+- A stream starts without waiting for either side's public address; it follows when it is known
+  (`latecand`, docs/remote-protocol.md). Older versions on either end wait as before.
+- Packets are marked for Wi-Fi priority after a short trial per network (docs/stream-protocol.md).
+- File transfers make way for a stream on the same link. On a 20 Mbps test link with a 10 Mbps
+  stream, the stream's median delay stayed at 0 ms instead of 30 ms, and the copy ran at 8.4 Mbps
+  instead of 9.3.
+
+Desktop app: `connect.log` gets a `queue` line every 10 s with packets dropped on this device, and
+the thread that reads packets runs ahead of ordinary work.
+
+Windows host: NVIDIA's two-pass mode can be switched on with `SECPAR_NVENC_TWO_PASS=1`. It is off
+until the card test (`two_pass_on_this_card`) shows a better picture without cost to games.
+
+Checked with unit and local network tests. Not yet tried between real devices or on real Wi-Fi.

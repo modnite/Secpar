@@ -42,6 +42,8 @@ class StreamController(
     private val timeoutMs: Long = 8_000,
     /** Called before every `stream.start`: opens a fresh socket and returns its candidates. */
     private val prepare: suspend () -> List<String> = { emptyList() },
+    /** The public address known so far when the host takes one later, null when it doesn't. */
+    private val late: () -> List<String>? = { null },
     /** Whether the host changes a running stream's rate and colour (`liverate`). */
     private val live: () -> Boolean = { false },
 ) {
@@ -86,7 +88,8 @@ class StreamController(
         timeout = scope.launch {
             val cands = prepare()
             repeat(maxOf(1, (timeoutMs / ASK_EVERY_MS).toInt())) {
-                send(Msg.StreamStart(r.w, r.h, r.fps, codecs, r.maxKbps, r.audio, cands, r.display, if (r.fullColour) "444" else ""))
+                val known = late()
+                send(Msg.StreamStart(r.w, r.h, r.fps, codecs, r.maxKbps, r.audio, cands + known.orEmpty(), r.display, known != null, if (r.fullColour) "444" else ""))
                 delay(ASK_EVERY_MS)
                 if (session != null) return@launch
             }

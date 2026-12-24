@@ -9,6 +9,7 @@ use super::input::Dedup;
 use super::{audio, cursor, now_us, Com};
 use crate::proto::{ClientMsg, ServerMsg};
 use secpar_network::link::{self, Link};
+use secpar_network::{stun, yielding};
 use crate::prs::frame::{packetize, Codec, FrameHeader};
 use crate::prs::{Crypt, Dir, Header, Type};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -32,6 +33,8 @@ const IDR_EVERY: Duration = Duration::from_millis(250);
 /// Hole punching (docs/remote-protocol.md): PROBE every phone candidate this often, for this long.
 const PUNCH_EVERY: Duration = Duration::from_millis(100);
 const PUNCH_FOR: Duration = Duration::from_secs(10);
+/// How long `stream.ready` waits for the public address when the client can't take it later.
+const PUBLIC_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct Params {
@@ -60,6 +63,8 @@ pub struct Params {
     pub cam: crate::cam::Slot,
     /// Whose stream this is, for the bitrate it starts at.
     pub device: String,
+    /// The client takes public addresses later, so the answer doesn't wait for them.
+    pub late_cands: bool,
 }
 
 /// What `stream.rate` changes on a running stream.
@@ -80,6 +85,13 @@ pub const STREAM_PORT: u16 = 48998;
 
 /// Pushes an agent message to the phone (`cursor.shape`, a new `stream.ready`).
 pub type Notify = Arc<dyn Fn(ServerMsg) + Send + Sync>;
+/// This socket's own public address, asked for as the stream starts.
+struct Asking {
+    query: Arc<stun::Query>,
+    /// Tells a client that takes the address after `stream.ready`.
+    late: Option<Box<dyn Fn(SocketAddr) + Send + Sync>>,
+}
+
 /// Applies one deduplicated input event.
 pub type InputSink = Box<dyn FnMut(ClientMsg) + Send>;
 
@@ -127,6 +139,9 @@ pub struct Shared {
     mic: Option<(crate::mic::Slot, Option<secpar_host_core::guest_policy::Gate>)>,
     /// Where CAM packets go, and the friend's gate that may take the camera away.
     cam: Option<(crate::cam::Slot, Option<secpar_host_core::guest_policy::Gate>)>,
+    asking: OnceLock<Asking>,
+    /// File transfers make way for this stream.
+    files: Option<yielding::Stream>,
 }
 
 fn hdr(typ: Type, frame_id: u32) -> Header {
@@ -160,6 +175,8 @@ impl Shared {
             spread: Default::default(),
             mic: None,
             cam: None,
+            asking: OnceLock::new(),
+            files: None,
         }
     }
 
@@ -238,6 +255,45 @@ impl Shared {
         self.link.device_relay(a);
         self.punch([a]);
         self.link.permit_in_background(&self.sock, a);
+    }
+
+    /// The phone's own public address, found after it asked for the stream: only something to punch to.
+    pub fn add_public(self: &Arc<Self>, a: SocketAddr) {
+        self.punch([a]);
+        self.punch_one(a);
+        self.link.permit_in_background(&self.sock, a);
+    }
+
+    /// Asks for this socket's public address. Holds the socket only while the stream does: the
+    /// fixed port must be free again for the next one.
+    fn ask_public(self: &Arc<Self>, late: Option<Box<dyn Fn(SocketAddr) + Send + Sync>>) {
+        let weak = Arc::downgrade(self);
+        let query = stun::Query::start(move |b, server| {
+            weak.upgrade().filter(|sh| !sh.stopped()).is_some_and(|sh| {
+                let _ = sh.sock.send_to(b, server);
+                true
+            })
+        });
+        let _ = self.asking.set(Asking { query, late });
+    }
+
+    /// The public address, if its answer comes within `most`. Only before the control thread
+    /// reads the socket.
+    fn answered(&self, most: Duration) -> Option<SocketAddr> {
+        let query = &self.asking.get()?.query;
+        let (until, mut buf) = (Instant::now() + most, [0u8; 2048]);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let _ = self.sock.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+            if let Ok((n, _)) = self.sock.recv_from(&mut buf) {
+                if let Some(a) = query.on_packet(&buf[..n]) {
+                    return Some(a);
+                }
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+        }
     }
 
     /// One frame's packets, spread over at most ~4 ms so a burst doesn't overflow Wi-Fi queues
@@ -397,6 +453,12 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
         }
         // Errors include Windows' WSAECONNRESET after an ICMP "port unreachable": keep going.
         let Ok((n, mut from)) = sh.sock.recv_from(&mut buf) else { continue };
+        if let Some(a) = sh.asking.get().filter(|_| stun::is_stun(&buf[..n])).and_then(|q| q.query.on_packet(&buf[..n]).map(|a| (q, a))) {
+            if let (Asking { late: Some(tell), .. }, a) = a {
+                tell(a);
+            }
+            continue;
+        }
         let Some((peer, relayed)) = sh.link.unwrap(from, &buf[..n]) else { continue }; // else a TURN answer, delivered to the waiting request
         from = peer;
         let pkt = relayed.as_deref().unwrap_or(&buf[..n]);
@@ -421,6 +483,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 let prev = sh.peer.lock().unwrap().replace(from);
                 if prev != Some(from) {
                     crate::log::line(&format!("stream: phone at {from}{}", if prev.is_some() { " (moved)" } else { "" }));
+                    sh.link.on_path(&sh.sock, from);
                 }
                 let first = prev.is_none();
                 if first {
@@ -454,6 +517,14 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                     };
                     if let Some(ms) = sh.spread.on_report(seen) {
                         crate::log::line(&format!("stream: packets now spread over {ms} ms (loss {loss}‰, queue {} ms)", seen.queue_ms));
+                    }
+                    if let Some(change) = sh.link.on_report(&sh.sock, packets, loss) {
+                        crate::log::line(&format!("stream: {}", change.line()));
+                    }
+                    if let Some(files) = &sh.files {
+                        let remote = seen.relayed || !secpar_host_core::uplink::is_local(from.ip());
+                        let kbps = sh.target.lock().unwrap().kbps;
+                        files.report(yielding::Report { remote, kbps, loss_permille: loss, queue_ms: seen.queue_ms, full_ms: 10 });
                     }
                     br.set_peer(from.ip());
                     br.set_relayed(sh.link.crosses_relay(&from));
@@ -1943,7 +2014,18 @@ impl StreamSession {
         shared._stream_slot = Some(permit);
         shared.mic = Some((p.mic.clone(), p.gate.clone()));
         shared.cam = Some((p.cam.clone(), p.gate.clone()));
+        shared.files = Some(yielding::Stream::open(&p.device));
         let sh = Arc::new(shared);
+        let asked = Instant::now();
+        if !bind.is_loopback() {
+            let to = notify.clone();
+            sh.ask_public(p.late_cands.then(|| -> Box<dyn Fn(SocketAddr) + Send + Sync> {
+                Box::new(move |a| {
+                    crate::log::line(&format!("stream: public address {a} after {} ms", asked.elapsed().as_millis()));
+                    to(ServerMsg::StreamCand { c: a.to_string(), public: true, session: Some(session) });
+                })
+            }));
+        }
 
         // A display already streaming to another viewer: join its pipeline. Otherwise a video
         // thread opens one, reports the codec and size it got, then waits for its first viewer.
@@ -1972,16 +2054,33 @@ impl StreamSession {
                 }
             });
         }
-        // While the encoder opens: this socket's public address, for the phone to punch towards.
-        let reflexive = (!bind.is_loopback()).then(|| crate::remote::stun::public_addr(&sh.sock)).flatten();
-        let (info, (packed, colour_off)) = match &join {
+        // While the encoder opens: this socket's public address, for the phone to punch towards. One
+        // that isn't here by then follows `stream.ready`; a client that can't take it later waits.
+        let mut opened = join.as_ref().map(|(_, info)| {
             // What its own encoder will carry; the video thread says so if it turns out otherwise.
-            Some((_, info)) => (info.clone(), full_colour_for(p.chroma444, p.max_kbps, info.picture, info.fps, info.no_colour)),
-            None => match rx.recv() {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => return Err(e),
-                Err(_) => return Err(err("capture_failed", "video pipeline crashed")),
-            },
+            Ok((info.clone(), full_colour_for(p.chroma444, p.max_kbps, info.picture, info.fps, info.no_colour)))
+        });
+        let mut reflexive = None;
+        let crashed = || err("capture_failed", "video pipeline crashed");
+        let (info, (packed, colour_off)) = loop {
+            if opened.is_none() {
+                opened = match rx.try_recv() {
+                    Ok(r) => Some(r),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(crashed())),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                };
+            }
+            let looking = reflexive.is_none() && sh.asking.get().is_some();
+            match opened.take() {
+                Some(Err(e)) => return Err(e),
+                Some(Ok(r)) if !looking || p.late_cands || asked.elapsed() >= PUBLIC_WAIT => break r,
+                still => opened = still,
+            }
+            if looking {
+                reflexive = sh.answered(Duration::from_millis(5));
+            } else if opened.is_none() {
+                opened = Some(rx.recv().unwrap_or_else(|_| Err(crashed())));
+            }
         };
         let lan = crate::commands::rank_ips(crate::win::sys::adapters().0);
         let cands = host_cands(&lan, port, p.public, reflexive);
@@ -2056,6 +2155,11 @@ impl StreamSession {
     /// A phone candidate from `stream.cand`: punch towards it too, restarting the window.
     pub fn add_cand(&self, a: SocketAddr) {
         self.sh.add_cand(a);
+    }
+
+    /// The phone's public address, sent after `stream.start`.
+    pub fn add_public(&self, a: SocketAddr) {
+        self.sh.add_public(a);
     }
 
     pub fn shared(&self) -> Arc<Shared> {

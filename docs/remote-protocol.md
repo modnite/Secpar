@@ -77,6 +77,10 @@ The phone stores it with the paired PC.
   - the UPnP public address with port 47998, when mapped;
   - the STUN-reflexive address.
 - **`stream.cand`** (phone → host over the agent) adds one candidate later: `{"t":"stream.cand","c":"ip:port"}`. Its main use is the phone's TURN relayed address.
+- **Public addresses later:** a host lists the capability `latecand`, and a client answers with `"lateCands":true` in `stream.start`. Then neither side waits for its STUN answer: `stream.start` and `stream.ready` carry what is known by then, and the public address follows as soon as it arrives.
+  - Client: `{"t":"stream.cand","c":"ip:port","public":true}`. The host punches to it and permits it on its relay. It does not open a relay for it, which a `stream.cand` without `public` does.
+  - Host: `{"t":"stream.cand","c":"ip:port","public":true,"session":N}`. It can arrive before the `stream.ready` it belongs to, so the client keeps it by `session`. A stream that runs through a relay tries the address at once.
+  - Without both, each side waits for its public address as before, 2 s at most.
 - **Host punching:** until the first authenticated PROBE arrives, the host sends a PROBE to every phone candidate every 100 ms for 10 s. A new `stream.cand` restarts that window.
 - **Phone:**
   - sends PROBE to every host candidate, and to the agent's host address with the `port` from `stream.ready`, every 100 ms;

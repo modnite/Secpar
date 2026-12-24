@@ -109,6 +109,8 @@ sealed interface Msg {
         val cands: List<String> = emptyList(),
         /** A display id from [StreamDisplays]; empty = the one set on the PC. */
         val display: String = "",
+        /** The public address follows in [StreamCand], and so may the computer's (hosts that list `latecand`). */
+        val lateCands: Boolean = false,
         /** "444": this device can show full colour packed into a double-height frame. */
         val chroma: String = "",
     ) : Msg
@@ -127,7 +129,13 @@ sealed interface Msg {
         /** Why full colour is off when it was asked for: "bitrate", "encoder" or "size". */
         val colour: String? = null,
     ) : Msg
-    @Serializable @SerialName("stream.cand") data class StreamCand(val c: String) : Msg
+    @Serializable @SerialName("stream.cand") data class StreamCand(
+        val c: String,
+        /** Only an address to punch to, found after the stream was asked for. Otherwise [c] is a relay's. */
+        val public: Boolean = false,
+        /** The stream it belongs to, from the computer: it may arrive before that stream's [StreamReady]. */
+        val session: Long? = null,
+    ) : Msg
     @Serializable @SerialName("remote") data class Remote(val url: String, val dev: String, val ticket: String) : Msg
     @Serializable @SerialName("stream.stop") data object StreamStop : Msg
     @Serializable @SerialName("stream.error") data class StreamError(val code: String, val msg: String = "") : Msg

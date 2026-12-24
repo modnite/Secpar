@@ -184,6 +184,7 @@ impl Backend {
         let identity =
             Identity::open(&directory).map_err(|_| "Could not open Secpar host identity")?;
         secpar_host_core::start_rate::load(directory.join("rates.json"));
+        secpar_network::marks::load(directory.join("marks"));
         // An account failure must not interrupt existing manually paired devices.
         let account = crate::account::open(&directory, &identity.fingerprint());
         if let Ok(account) = &account { tokio::spawn(account.clone().run()); }
@@ -474,7 +475,7 @@ impl Handlers for Backend {
         Box::pin(async move { pc })
     }
     fn caps(&self) -> Vec<String> {
-        let mut caps: Vec<String> = ["stream", "input", "clip", "media", "files", "fsbrowse", "fsbatch", "power", "pathprobe", "liverate"].map(String::from).to_vec();
+        let mut caps: Vec<String> = ["stream", "input", "clip", "media", "files", "fsbrowse", "fsbatch", "power", "pathprobe", "liverate", "latecand"].map(String::from).to_vec();
         if { let st = self.store.lock().unwrap(); st.config().allow_files && st.config().allow_file_edits } {
             caps.push("fsedit".into());
         }
@@ -584,14 +585,14 @@ struct State {
     generation: u64,
     /// Candidates the device sent while the stream was still starting (portal, encoder, STUN can
     /// take longer than the 3 s after which a client asks for a relay); given to the stream once it runs.
-    early: Vec<std::net::SocketAddr>,
+    early: Vec<(std::net::SocketAddr, bool)>,
 }
 impl State {
     /// Keeps a candidate that came before the stream was running, for [Stream::add_candidate] once it
     /// is (at most 32, each once). Ignored when no stream is starting.
-    fn hold_early(&mut self, peer: std::net::SocketAddr) {
-        if self.starting && self.early.len() < 32 && !self.early.contains(&peer) {
-            self.early.push(peer);
+    fn hold_early(&mut self, peer: std::net::SocketAddr, public: bool) {
+        if self.starting && self.early.len() < 32 && !self.early.contains(&(peer, public)) {
+            self.early.push((peer, public));
         }
     }
 }
@@ -751,9 +752,9 @@ impl OwnerSession {
                 Ok((stream, ready)) => {
                     RUNNING.started(&device, stream.ender());
                     out.send(ready);
-                    for peer in std::mem::take(&mut s.early) {
+                    for (peer, public) in std::mem::take(&mut s.early) {
                         eprintln!("secpar: stream: candidate {peer} from while starting");
-                        stream.add_candidate(peer);
+                        stream.add_candidate(peer, public);
                     }
                     s.stream = Some(stream);
                 }
@@ -797,11 +798,11 @@ impl Session for OwnerSession {
         match msg {
             // Another screen: the same stream settings, started again on that screen.
             ClientMsg::StreamDisplay { id } => {
-                let Some(ClientMsg::StreamStart { w, h, fps, codecs, max_kbps, audio, cands, chroma, .. }) = self.last_start.clone() else {
+                let Some(ClientMsg::StreamStart { w, h, fps, codecs, max_kbps, audio, cands, chroma, late_cands, .. }) = self.last_start.clone() else {
                     return Some(ServerMsg::error("bad_request", "No stream to move", Some("stream.display")));
                 };
                 self.stop();
-                self.on_msg(ClientMsg::StreamStart { w, h, fps, codecs, max_kbps, audio, cands, chroma, display: id })
+                self.on_msg(ClientMsg::StreamStart { w, h, fps, codecs, max_kbps, audio, cands, chroma, display: id, late_cands })
             }
             ClientMsg::MediaSub { on } => {
                 if let Some(task) = self.media_task.take() {
@@ -871,9 +872,10 @@ impl Session for OwnerSession {
                 };
                 let out = self.out.clone();
                 let alive = self.sending.start(&id);
+                let pace = secpar_network::yielding::Transfer::new(&self.device, !out.local());
                 tokio::task::spawn_blocking(move || {
                     let Some(key) = files::parse_uuid(&id) else { return };
-                    match files::stream(&path, &key, offset, &mut |f| alive.load(std::sync::atomic::Ordering::Acquire) && out.send_bin_blocking(f)) {
+                    match files::stream(&path, &key, offset, &pace, &mut |f| alive.load(std::sync::atomic::Ordering::Acquire) && out.send_bin_blocking(f)) {
                         Ok(sha256) => out.send_after_bin_blocking(ServerMsg::FileEnd { id, sha256 }),
                         Err(_) => out.send(ServerMsg::FileError { id, code: "denied".into() }),
                     };
@@ -952,6 +954,7 @@ impl Session for OwnerSession {
                 cands,
                 chroma,
                 display,
+                late_cands,
             } => {
                 // Settings › Picture on this computer: a quality limit caps what the device asks
                 // for, and the encoder choice is tried first.
@@ -980,6 +983,7 @@ impl Session for OwnerSession {
                     pads: self.pads.clone(),
                     gate: self.gate.clone(),
                     chroma444: chroma == "444",
+                    late_cands,
                     display,
                     displays: Vec::new(),
                     mic: self.mic.clone(),
@@ -1020,13 +1024,19 @@ impl Session for OwnerSession {
                 }
                 None
             }
-            ClientMsg::StreamCand { c } => {
+            ClientMsg::StreamCand { c, public } => {
+                // A stream started again on another screen is told of it from the beginning.
+                if let Some(ClientMsg::StreamStart { cands, .. }) = self.last_start.as_mut().filter(|_| public) {
+                    if cands.len() < 16 && !cands.contains(&c) {
+                        cands.push(c.clone());
+                    }
+                }
                 if let Ok(peer) = c.parse() {
                     let mut state = self.state.lock().unwrap();
                     if let Some(stream) = state.stream.as_ref() {
-                        stream.add_candidate(peer)
+                        stream.add_candidate(peer, public)
                     } else {
-                        state.hold_early(peer);
+                        state.hold_early(peer, public);
                     }
                 }
                 None
@@ -1207,14 +1217,14 @@ mod tests {
     fn candidates_from_while_starting_are_kept_for_the_stream() {
         let a: std::net::SocketAddr = "203.0.113.7:3478".parse().unwrap();
         let mut s = State::default();
-        s.hold_early(a);
+        s.hold_early(a, false);
         assert!(s.early.is_empty(), "no stream starting: nothing to keep it for");
         s.starting = true;
-        s.hold_early(a);
-        s.hold_early(a);
-        assert_eq!(s.early, [a], "kept once");
+        s.hold_early(a, false);
+        s.hold_early(a, false);
+        assert_eq!(s.early, [(a, false)], "kept once");
         for port in 0..100 {
-            s.hold_early(std::net::SocketAddr::from(([10, 0, 0, 1], port)));
+            s.hold_early(std::net::SocketAddr::from(([10, 0, 0, 1], port)), true);
         }
         assert_eq!(s.early.len(), 32, "bounded");
     }

@@ -208,6 +208,7 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
                 FileSender(UUID.fromString(p.id), p.name, p.size, { ctx.contentResolver.openInputStream(Uri.parse(p.uri))!! }, { c.send(it) }, c::sendBinary,
                     onProgress = { pr -> val bytes = (pr * p.size).toLong(); val s = rate.update(bytes); set(p.id) { it.copy(done = bytes, speed = s) } },
                     backlog = c::backlog, dir = p.dir,
+                    pace = Yielding.Transfer(pcId) { !Yielding.isLocal(c.connectedHost) },
                 ).run {
                     when (val r = withTimeoutOrNull(15_000) { ready.await() }) {
                         is Msg.FileReady -> r.offset

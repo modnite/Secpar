@@ -3,6 +3,7 @@
 //! allocation on the same socket, which peers arrive through it, and the relay packet-rate gate.
 //! Std only: no platform API, so Windows, Linux and macOS hosts use the same code.
 
+use crate::marks::{Change, Class, Marks};
 use crate::turn::{self, Turn};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -15,7 +16,6 @@ pub const RELAY_PPS: u64 = 3_000;
 /// Phone candidates kept per stream.
 pub const MAX_CANDS: usize = 16;
 
-#[derive(Default)]
 pub struct Link {
     cands: Mutex<Vec<SocketAddr>>,
     punch_until: Mutex<Option<Instant>>,
@@ -31,6 +31,24 @@ pub struct Link {
     tls_inbox: Mutex<Option<SocketAddr>>,
     /// Relay setups in progress (UDP or TLS): the stream must outlive them.
     setting_up: std::sync::atomic::AtomicUsize,
+    /// Wi-Fi priority for the packets to the device.
+    marks: Marks,
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Link {
+            cands: Mutex::default(),
+            punch_until: Mutex::default(),
+            turn: Mutex::default(),
+            via_relay: Mutex::default(),
+            device_relays: Mutex::default(),
+            gate: Mutex::default(),
+            tls_inbox: Mutex::default(),
+            setting_up: Default::default(),
+            marks: Marks::new(Class::Video),
+        }
+    }
 }
 
 /// Counts a relay setup in progress for as long as it lives.
@@ -114,11 +132,24 @@ impl Link {
     pub fn transmit(&self, sock: &UdpSocket, to: SocketAddr, pkt: &[u8]) -> bool {
         if let (Some(t), SocketAddr::V4(v4)) = (self.turn(), to) {
             if self.is_relayed(&to) {
-                t.send_raw(sock, &t.wrap(v4, pkt));
+                self.marks.send(sock, Class::of(pkt), || t.send_raw(sock, &t.wrap(v4, pkt)));
                 return true;
             }
         }
-        sock.send_to(pkt, to).is_ok()
+        self.marks.send(sock, Class::of(pkt), || sock.send_to(pkt, to).is_ok())
+    }
+
+    /// The device answered from `peer`: the stream goes there from now on.
+    pub fn on_path(&self, sock: &UdpSocket, peer: SocketAddr) {
+        let relay = self.turn().filter(|_| self.is_relayed(&peer)).map(|t| t.server);
+        self.marks.path(sock, peer, relay);
+    }
+
+    /// The device's report: of `packets` it should have got since the last one, `loss` ‰ are
+    /// missing. Some: what that says about marked packets on this network.
+    pub fn on_report(&self, sock: &UdpSocket, packets: u16, loss: u16) -> Option<Change> {
+        let packets = packets as u32;
+        self.marks.report(sock, packets, packets * loss as u32 / 1000)
     }
 
     /// The relay copy of a punching packet: for public candidates not (yet) reached through it.

@@ -30,6 +30,19 @@ class StreamControllerTest {
     private var live = false
     private fun ready(codec: String = "hevc", w: Int = 1920, session: Long = 7) = Msg.StreamReady(codec, w, w * 9 / 16, 60, 5000, session, "a2V5")
 
+    @Test fun aPublicAddressFoundWhileAskingGoesIntoTheNextAsk() = scope.run {
+        var known = emptyList<String>()
+        val c = StreamController(scope, { sent += it; true }, incoming, { r, f -> FakePipeline(r, f) }, listOf("h264"),
+            prepare = { listOf("192.168.1.7:4000") }, late = { known })
+        c.start(StreamRequest(1920, 1080, 60, 8_000)); runCurrent()
+        known = listOf("203.0.113.5:4000")
+        advanceTimeBy(1_600); runCurrent()
+        val asks = sent.filterIsInstance<Msg.StreamStart>()
+        assertEquals(listOf(listOf("192.168.1.7:4000"), listOf("192.168.1.7:4000", "203.0.113.5:4000")), asks.map { it.cands })
+        assertTrue(asks.all { it.lateCands })
+        c.stop()
+    }
+
     @Test fun startReadyReceivingThenStopOnLeave() = scope.run {
         c.start(StreamRequest(2400, 1080, 120, 40_000)); runCurrent()
         assertEquals(Msg.StreamStart(2400, 1080, 120, listOf("hevc", "h264"), 40_000), sent.single())
