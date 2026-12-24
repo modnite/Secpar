@@ -200,6 +200,11 @@ impl Video {
     }
 }
 
+/// For a picture that came and could not be read: an error once that is all the camera gives.
+fn unread(out: &Out, opened: Instant) -> Result<(), String> {
+    silent(out, opened).map_or(Ok(()), Err)
+}
+
 /// Why no picture has come, `opened` being when the camera could first give one.
 fn silent(out: &Out, opened: Instant) -> Option<String> {
     match out.last.filter(|t| *t > opened) {
@@ -469,7 +474,10 @@ fn run_sdl(id: SDL_CameraID, out: &mut Out, stop: &AtomicBool) -> Result<(), Str
         // SAFETY: the frame stays valid until it is released just after.
         let rgb = if out.due() { unsafe { picture(frame, out.size) } } else { None };
         unsafe { SDL_ReleaseCameraFrame(camera.0, frame) };
-        let Some(rgb) = rgb else { continue };
+        let Some(rgb) = rgb else {
+            unread(out, opened)?;
+            continue;
+        };
         // SDL goes on with black pictures for a camera that was unplugged. One that is really black
         // (a scene in OBS) is still in the system's list.
         if rgb.as_raw().iter().any(|v| *v != 0) {
@@ -728,7 +736,10 @@ fn run_from(source: &str, out: &mut Out, stop: &AtomicBool) -> Result<(), String
         let (w, h, stride) = (info.width() as i32, info.height() as i32, info.stride()[0] as usize);
         let picture = fit(w, h, stride, &map, out.size);
         drop(map);
-        let Some(picture) = picture else { continue };
+        let Some(picture) = picture else {
+            unread(out, opened)?;
+            continue;
+        };
         if !out.send(&picture)? {
             return Ok(());
         }
@@ -854,6 +865,21 @@ mod tests {
             got += 1;
         }
         assert!(got >= 60, "{got} of 90 pictures went out");
+    }
+
+    /// A camera whose pictures can't be read says so, once it had time for a good one.
+    #[test]
+    fn pictures_that_cannot_be_read_end_in_an_error() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut out = super::Out::new(tx);
+        let now = std::time::Instant::now();
+        assert_eq!(super::unread(&out, now), Ok(()));
+        let Some(long_ago) = now.checked_sub(super::FIRST_PICTURE + super::STALLED + std::time::Duration::from_secs(1)) else { return };
+        assert_eq!(super::unread(&out, long_ago), Err("The camera sent no picture".into()));
+        out.last = Some(now);
+        assert_eq!(super::unread(&out, long_ago), Ok(()));
+        out.last = long_ago.checked_add(std::time::Duration::from_millis(500));
+        assert_eq!(super::unread(&out, long_ago), Err("The camera stopped".into()));
     }
 
     /// Over the internet the camera is H.264, starts with a full picture and gives another when the
