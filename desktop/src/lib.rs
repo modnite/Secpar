@@ -1582,6 +1582,7 @@ impl App {
                 secpar_client::connlog::note("video", "drawn", &format!("decoded {:.0} fps, drawn {:.0} fps, paced skips {}, picture {}x{}, window {:.0}x{:.0} scale {:.2}",
                     output.decoded.saturating_sub(logged_decoded) as f32 / secs, logged_drawn as f32 / secs, output.skipped,
                     self.dimensions[0], self.dimensions[1], window.x, window.y, ctx.pixels_per_point()), 0);
+                if let Some(text) = self.decoder.as_ref().and_then(video::Worker::pacing) { secpar_client::connlog::note("video", "pacing", &text, 0); }
                 self.video_log = (Instant::now(), output.decoded, 0);
             }
             let span = start.elapsed().as_secs_f32();
@@ -1888,7 +1889,7 @@ impl App {
             }
         }
         let pads_on = self.command.is_some() && self.texture.is_some();
-        self.pads.set_stream(pads_on, self.focused, { let ctx = ctx.clone(); move || ctx.request_repaint() });
+        self.pads.set_stream(pads_on, self.focused, { let ctx = ctx.clone(); move || present::draw_once(&ctx) });
         if self.pad_unsupported && self.notice.is_none() && self.pads.connected() > 0 {
             self.notice = Some("No controller support on that computer".into());
         }
@@ -2203,7 +2204,8 @@ impl App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(design::c().bg)
+                    // The stream covers the panel, so its colour would only be painted over.
+                    .fill(if self.command.is_some() && self.texture.is_some() { Color32::TRANSPARENT } else { design::c().bg })
                     .inner_margin(if self.command.is_none() {
                         egui::Margin::symmetric(20, 16)
                     } else {
@@ -2219,8 +2221,13 @@ impl App {
                     let (_, rect) = ui.allocate_space(available);
                     let picture = egui::Rect::from_center_size(rect.center(), display);
                     self.video_rect=Some(picture);self.video_area=Some(rect);self.video_layer=Some(ui.layer_id());
-                    ui.painter().rect_filled(rect, 0., Color32::BLACK);
-                    match self.gpu.clone().filter(|_| self.gpu_live) {
+                    let gpu = self.gpu.clone().filter(|_| self.gpu_live);
+                    if gpu.as_ref().is_some_and(gpu::covers) {
+                        for bar in letterbox::bars(rect, picture) { ui.painter().rect_filled(bar, 0., Color32::BLACK); }
+                    } else {
+                        ui.painter().rect_filled(rect, 0., Color32::BLACK);
+                    }
+                    match gpu {
                         Some(handle) => { ui.painter().add(gpu::callback(handle, picture)); }
                         None => {
                             ui.painter().image(

@@ -14,6 +14,19 @@ pub const PUSH: f32 = 160.;
 /// A bar thinner than this (points) is not worth leaving into.
 pub const MIN_BAR: f32 = 4.;
 
+/// The black around `picture` in `window`. The bars reach a little under the picture, which is drawn
+/// after them, so no seam shows where its edge falls between two pixels.
+pub fn bars(window: Rect, picture: Rect) -> impl Iterator<Item = Rect> {
+    const UNDER: f32 = 2.;
+    let inner = picture.shrink(UNDER).intersect(window);
+    [
+        Rect::from_min_max(window.min, pos2(window.max.x, inner.min.y)),
+        Rect::from_min_max(pos2(window.min.x, inner.max.y), window.max),
+        Rect::from_min_max(pos2(window.min.x, inner.min.y), pos2(inner.min.x, inner.max.y)),
+        Rect::from_min_max(pos2(inner.max.x, inner.min.y), pos2(window.max.x, inner.max.y)),
+    ].into_iter().filter(|bar| bar.is_positive())
+}
+
 #[derive(Default)]
 pub struct Escape {
     push: Vec2,
@@ -74,6 +87,22 @@ pub fn off_screen(host: (i32, i32), size: [usize; 2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bars_and_the_picture_cover_the_window() {
+        let window = Rect::from_min_size(pos2(0., 30.), Vec2::new(900., 670.));
+        for size in [Vec2::new(900., 506.25), Vec2::new(300.3, 670.), Vec2::new(900., 670.)] {
+            let picture = Rect::from_center_size(window.center(), size);
+            let bars: Vec<_> = bars(window, picture).collect();
+            for x in 0..90 {
+                for y in 0..67 {
+                    let p = window.min + Vec2::new(x as f32 * 10. + 5., y as f32 * 10. + 5.);
+                    assert!(picture.contains(p) || bars.iter().any(|b| b.contains(p)), "{p:?} of {size:?}");
+                }
+            }
+            assert!(bars.iter().all(|b| window.contains_rect(*b) && !b.contains(picture.center())));
+        }
+    }
     use eframe::egui::vec2;
 
     fn window(size: Vec2) -> Rect { Rect::from_min_size(Pos2::ZERO, size) }
