@@ -1,7 +1,9 @@
 name: Mac client builds (Intel and Apple Silicon)
 # The Secpar desktop client for both Mac architectures, built from main. Both build on the Intel
 # runner pool (Apple Silicon runners often never pick up a job for this repository): arm64 is
-# cross-compiled, and the tests run natively in the x64 job. The Intel app runs from macOS 10.15,
+# cross-compiled, and the tests run natively in the x64 job. When GitHub has no Intel Mac to give, a
+# dispatch can name another runner and one architecture; on Apple Silicon the x64 tests run under
+# Rosetta. The Intel app runs from macOS 10.15,
 # the Apple Silicon one from 11. Hosting on a Mac is not part of main yet (PR 4).
 on:
   workflow_dispatch:
@@ -16,6 +18,16 @@ on:
         type: string
         required: true
         default: '1'
+      arch:
+        description: Architecture to build
+        type: choice
+        options: [both, arm64, x64]
+        default: both
+      runner:
+        description: GitHub-hosted Mac to build on
+        type: choice
+        options: [macos-15-intel, macos-26-intel, macos-15, macos-26]
+        default: macos-15-intel
   pull_request:
     paths:
       - crates/**
@@ -24,25 +36,21 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: macos-${{ github.event.pull_request.number || inputs.ref }}
+  group: macos-${{ github.event.pull_request.number || format('{0}-{1}-{2}', inputs.ref, inputs.arch, inputs.runner) }}
   cancel-in-progress: true
 jobs:
   macos:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-            minos: '11[.]0'
-          - arch: x64
-            target: x86_64-apple-darwin
-            minos: '10[.]15'
+        arch: ${{ fromJSON((inputs.arch == 'arm64' || inputs.arch == 'x64') && format('["{0}"]', inputs.arch) || '["arm64","x64"]') }}
     name: macOS ${{ matrix.arch }}
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 60
     env:
       CARGO_TARGET_DIR: /tmp/secpar-target
+      TARGET: ${{ matrix.arch == 'arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
+      MINOS: ${{ matrix.arch == 'arm64' && '11[.]0' || '10[.]15' }}
       MACOSX_DEPLOYMENT_TARGET: '10.15'
     steps:
       - uses: actions/checkout@v4
@@ -55,27 +63,29 @@ jobs:
           for suffix in 2 3 4 5; do
             sudo ifconfig lo0 inet "127.0.0.$suffix" netmask 255.255.255.255 alias
           done
-      - name: Test
-        if: matrix.arch == 'x64'
-        run: |
-          for manifest in crates/secpar-stream/Cargo.toml crates/secpar-network/Cargo.toml crates/secpar-client/Cargo.toml crates/secpar-update/Cargo.toml desktop/Cargo.toml; do
-            cargo test --locked --manifest-path "$manifest"
-          done
       - name: Build and package
         run: |
-          test "$(uname -m)" = x86_64
-          rustup target add ${{ matrix.target }}
-          cargo build --release --locked --target ${{ matrix.target }} --manifest-path desktop/Cargo.toml
-          CARGO_TARGET_DIR=/tmp/secpar-target/${{ matrix.target }} python3 desktop/package.py macos
+          rustup target add "$TARGET"
+          cargo build --release --locked --target "$TARGET" --manifest-path desktop/Cargo.toml
+          CARGO_TARGET_DIR="/tmp/secpar-target/$TARGET" python3 desktop/package.py macos
       - name: Check the app's minimum macOS
         run: |
-          binary="$CARGO_TARGET_DIR/${{ matrix.target }}/release/secpar-desktop"
+          binary="$CARGO_TARGET_DIR/$TARGET/release/secpar-desktop"
           lipo -archs "$binary"
           build=$(vtool -show-build "$binary")
           echo "$build"
-          echo "$build" | grep -Eq 'minos ${{ matrix.minos }}$'
+          echo "$build" | grep -Eq "minos $MINOS\$"
       - uses: actions/upload-artifact@v4
         with:
           name: Secpar-macOS-${{ matrix.arch }}
           path: dist-desktop/Secpar-Desktop-development-macos-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
+      # After the upload and with a limit, so a hang leaves the app and a log behind.
+      - name: Test
+        timeout-minutes: 30
+        if: matrix.arch == 'x64'
+        run: |
+          rustup target add "$TARGET"
+          for manifest in crates/secpar-stream/Cargo.toml crates/secpar-network/Cargo.toml crates/secpar-client/Cargo.toml crates/secpar-update/Cargo.toml desktop/Cargo.toml; do
+            cargo test --locked --target "$TARGET" --manifest-path "$manifest"
+          done
