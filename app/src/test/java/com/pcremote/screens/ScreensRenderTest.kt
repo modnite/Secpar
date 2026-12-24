@@ -148,7 +148,8 @@ class ScreensRenderTest {
     }
 
     private fun overlay(menu: Boolean, perf: Boolean, open: com.pcremote.stream.MenuPage? = null, x: Int = 0, colour: String? = null,
-                        screens: Int = 0, others: List<com.pcremote.stream.OtherComputer> = emptyList(), switching: String? = null, note: String? = null, oldHost: Boolean = false, pinned: Boolean = false): @Composable () -> Unit = {
+                        screens: Int = 0, others: List<com.pcremote.stream.OtherComputer> = emptyList(), switching: String? = null, note: String? = null, oldHost: Boolean = false, pinned: Boolean = false,
+                        names: List<String>? = null, set: ToolbarState.() -> Unit = {}): @Composable () -> Unit = {
         val state = ToolbarState().apply {
             connected = true; pcName = "Studio computer"; showPerf = perf; statsPinned = pinned
             perfText = "6 ms · 1280 × 720 · 60 fps · 18.4 Mb/s"
@@ -157,8 +158,9 @@ class ScreensRenderTest {
             rttHistory = listOf(6, 7, 6, 5, 9, 6, 6, 8, 6, 6, 7, 6)
             micOffered = true; camOffered = true; filesOffered = true; canPip = true
             colourNotice = colour
-            displays = (1..screens).map { com.pcremote.agent.DisplayInfo("$it", "Display $it") }; display = "1"
+            displays = (1..screens).map { com.pcremote.agent.DisplayInfo("$it", names?.get(it - 1) ?: "Display $it") }; display = "1"
             computers = others; this.switching = switching; notice = note
+            set()
         }
         val acts = object : ToolbarActions {
             override fun shortcut(s: com.pcremote.stream.Shortcut) {}
@@ -179,6 +181,46 @@ class ScreensRenderTest {
         }
     }
 
+    // ---- stress: long names, many of everything ----
+    private val LONG = "The old tower under the desk in the upstairs office that nobody ever dares to turn off"
+    private val EIGHT = (1..8).map { "$it: Acme UltraWide Professional 49-inch curved display on the left arm" }
+    private val PCS17 = (1..17).map { com.pcremote.stream.OtherComputer("s$it", if (it == 1) LONG else if (it == 2) "書斎のとても長い名前のデスクトップコンピューター" else "Computer $it", if (it % 3 == 0) null else 1200 + it) }
+    private val FAR = listOf(com.pcremote.stream.OtherComputer("r1", LONG, null, "person@server.long.domain.example"),
+        com.pcremote.stream.OtherComputer("r2", "Den", null, "someone_else@another.server.long.domain.example"))
+
+    private val HUGE = "a_really_long_file_name_".repeat(9).take(196) + ".mp4"
+    private fun fs(n: Int, fail: String? = null) = object : com.pcremote.modes.FsSource {
+        override val listProblem = fail
+        override suspend fun list(path: String): List<com.pcremote.agent.FsEntry>? {
+            if (fail != null) return null
+            fun f(name: String, dir: Boolean = false, size: Long = 0) = com.pcremote.agent.FsEntry(name, "C:/x/$name", dir, size, 1_760_000_000)
+            return if (n == 0) emptyList() else listOf(f(HUGE.dropLast(4), true), f(HUGE, size = 4_812_345_678_901), f("تقرير المبيعات السنوي النهائي.pdf", size = 1234),
+                f("とても長い日本語のファイル名の資料まとめ最終版その二修正済み.docx", size = 98_765_432)) + (5..n).map { f("File $it.txt", size = it * 1000L) }
+        }
+        override suspend fun edit(m: com.pcremote.agent.Msg): String? = null
+        override fun download(path: String): Any = Unit
+    }
+    private fun browse(n: Int, start: String = "C:/x", fail: String? = null): @Composable () -> Unit = {
+        Box(Modifier.fillMaxSize().background(com.pcremote.ui.theme.LocalMidnight.current.bg)) {
+            com.pcremote.modes.Browser(fs(n, fail), true, start = start, onUpload = { _, _ -> })
+        }
+    }
+    private val noActs = object : com.pcremote.modes.TransferActs {
+        override fun pause(id: String) {}
+        override fun resume(id: String) {}
+        override fun cancel(id: String) {}
+        override fun clearFinished() {}
+    }
+    private fun transfers(many: Boolean): @Composable () -> Unit = {
+        fun t(i: String, name: String, out: Boolean, s: com.pcremote.modes.Transfer.Status, done: Long = 0, speed: Double = 0.0, note: String = "", again: Boolean = true) =
+            com.pcremote.modes.Transfer(i, name, out, 4_812_345_678, done, s, speed, note, again)
+        val st = com.pcremote.modes.Transfer.Status.ACTIVE
+        val list = if (!many) emptyList() else listOf(t("1", "Trip/$HUGE", true, st, 1_612_345_678, 123_456.0), t("2", "تقرير المبيعات السنوي النهائي.pdf", false, st, 4_812_345_678, 99_123_456.0),
+            t("3", "Holiday.mp4", true, com.pcremote.modes.Transfer.Status.PAUSED, 912_345_678), t("4", "Refused.zip", true, com.pcremote.modes.Transfer.Status.FAILED, note = "Refused by the computer", again = false),
+            t("5", "Dropped.zip", true, com.pcremote.modes.Transfer.Status.FAILED), t("6", HUGE, false, com.pcremote.modes.Transfer.Status.DONE, 4_812_345_678)) +
+            (7..30).map { t("$it", "File $it.txt", true, com.pcremote.modes.Transfer.Status.QUEUED) }
+        Box(Modifier.fillMaxSize().background(com.pcremote.ui.theme.LocalMidnight.current.bg)) { com.pcremote.modes.Transfers(list, noActs, {}, {}) }
+    }
     private val MICS = listOf("" to "Automatic (earpiece)", "speaker" to "Speakerphone", "b" to "Bottom microphone", "t" to "Top microphone",
         "back" to "Back microphone", "h" to "Headset microphone", "u" to "USB: Blue Yeti Stereo Microphone", "bt" to "Bluetooth: WH-1000XM5")
         .map { com.pcremote.stream2.Source(it.first, it.second) }
@@ -294,6 +336,35 @@ class ScreensRenderTest {
         "stream-pinned-quality" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.RESOLUTION, x = 90, pinned = true),
         "stream-pinned-page" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.STATS, x = 400, pinned = true),
         "stream-sound" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.AUDIO, x = 200),
+        "stress-displays8" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.DISPLAYS, x = 90, screens = 8, names = EIGHT, others = PCS17 + FAR),
+        "stress-friends" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.DISPLAYS, x = 90, others = FAR.mapIndexed { i, o -> o.copy(connecting = i == 0) }),
+        "stress-pcs17" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.DISPLAYS, x = 90, others = PCS17),
+        "stress-bar" to overlay(menu = false, perf = true, screens = 8, names = EIGHT, others = PCS17) { rttHistory = listOf(1200, 1350, 9999) },
+        "stress-waiting" to overlay(menu = false, perf = true, screens = 1, others = PCS17) { rttHistory = emptyList(); perfText = "" },
+        "stress-switching" to overlay(menu = false, perf = true, screens = 1, others = PCS17, switching = "Connecting to $LONG…"),
+        "stress-switching-closed" to overlay(menu = false, perf = false, screens = 1, others = PCS17, switching = "Connecting to $LONG…"),
+        "stress-note" to overlay(menu = false, perf = true, note = "Could not connect to $LONG"),
+        "stress-resize" to overlay(menu = false, perf = false) { resizeNotice = true },
+        "stress-keyboard" to overlay(menu = false, perf = true) { keyboardOpen = true },
+        "stress-quality" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.RESOLUTION, x = 90),
+        "stress-sound" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.AUDIO, x = 150),
+        "stress-more" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.MORE, x = 400),
+        "stress-pinned" to overlay(menu = false, perf = true, pinned = true),
+        "stress-stats" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.STATS, x = 400),
+        // The list a menu shows went empty while it was open.
+        "stress-gone" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.DISPLAYS, x = 90),
+        "stress-nearby" to { com.pcremote.modes.NearbyAsks.clear(); com.pcremote.modes.NearbyAsks.take(com.pcremote.agent.Msg.NearbyAsk("r2", LONG)); Box(Modifier.fillMaxSize()) { overlay(menu = false, perf = true)(); com.pcremote.modes.NearbyAskBanner(null, Modifier.align(androidx.compose.ui.Alignment.TopCenter).padding(top = 56.dp, start = 12.dp, end = 12.dp)) } },
+        "stress-failed" to { com.pcremote.stream2.Failure(com.pcremote.stream2.StreamUi.Failed("busy", ""), {}) {} },
+        "stress-sheet" to { Box(Modifier.fillMaxSize()) { overlay(menu = false, perf = true) { filesOffered = true; filesOpen = true }(); com.pcremote.modes.StreamFilesSheet("none", true) {} } },
+        "files-browse" to browse(40),
+        "files-empty" to browse(0),
+        "files-root" to browse(3, start = ""),
+        "files-denied" to browse(0, fail = "Access is denied. (os error 5)"),
+        "files-transfers" to transfers(true),
+        "files-transfers-empty" to transfers(false),
+        "mode-gone" to { com.pcremote.modes.ModeScaffold(com.pcremote.R.string.pcr_mode_files, null, {}) {} },
+        "mode-remote" to { com.pcremote.modes.RemoteScreen("none") {} },
+        "mode-pad" to { com.pcremote.modes.PadScreen("none") {} },
         "dropdown-mic-settings" to devicesOpen("Microphone"),
         // No dropdown open: the page with both tests as they look then.
         "device-test-on" to deviceTest("on"),
@@ -319,6 +390,9 @@ class ScreensRenderTest {
         assumeTrue(System.getenv("SECPAR_SCREENS") != null)
         System.setProperty("roborazzi.test.record", "true")
         RuntimeEnvironment.setQualifiers(qualifiers)
+        // SECPAR_SCREENS_FONT=1.3 renders with Android's larger text; files get it in their names.
+        val font = System.getenv("SECPAR_SCREENS_FONT")?.toFloatOrNull() ?: 1f
+        RuntimeEnvironment.setFontScale(font)
         val only = System.getenv("SECPAR_SCREENS_ONLY")?.split(',')
         // SECPAR_SCREENS_THEME=light|oled|dark and SECPAR_SCREENS_ACCENT=mint|blue|… render that look,
         // with Settings showing it chosen; files get the theme and accent in their names.
@@ -344,7 +418,7 @@ class ScreensRenderTest {
                 Thread.sleep(50); ShadowLooper.idleMainLooper()
                 // A hint opens with a short animation: let the clock run past it.
                 if (name.contains("hint")) repeat(10) { ShadowLooper.idleMainLooper(100, java.util.concurrent.TimeUnit.MILLISECONDS) }
-                captureScreenRoboImage("build/screens/$name-$device$look.png")
+                captureScreenRoboImage("build/screens/$name-$device$look${if (font != 1f) "-x$font" else ""}.png")
             }
         }
     }
