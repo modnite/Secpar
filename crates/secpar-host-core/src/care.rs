@@ -39,8 +39,10 @@ impl Failures {
 }
 
 /// An encoder that won't change its bitrate while it runs is opened again for a new one, with a key
-/// frame, so no more often than this.
-const REOPEN_EVERY: Duration = Duration::from_secs(5);
+/// frame, so not for every change. A link that can no longer carry the picture can't wait long.
+fn reopen_after(current: u32, wanted: u32) -> Duration {
+    Duration::from_secs(if wanted > current { 15 } else if wanted as u64 * 4 > current as u64 * 3 { 5 } else { 1 })
+}
 
 /// Bitrate changes for one viewer's encoder.
 #[derive(Default)]
@@ -58,7 +60,7 @@ impl Rates {
         if current == wanted {
             return (current, false);
         }
-        let recent = self.reopened.is_some_and(|t| now.saturating_duration_since(t) < REOPEN_EVERY);
+        let recent = self.reopened.is_some_and(|t| now.saturating_duration_since(t) < reopen_after(current, wanted));
         // The video thread comes by about every millisecond, and asking costs the encoder a flush.
         if recent && self.refused {
             return (current, false);
@@ -152,6 +154,8 @@ mod tests {
         assert_eq!(r.follow(t + ms(100), 3500, 4000, |_| false), (3500, false));
         assert_eq!(r.follow(t + ms(101), 3500, 4000, |_| panic!("asked again too soon")), (3500, false));
         assert_eq!(r.follow(t + ms(5000), 3500, 2500, |_| false), (2500, true));
+        assert_eq!(r.follow(t + ms(7000), 2500, 3000, |_| false), (2500, false), "a raise waits");
+        assert_eq!(r.follow(t + ms(7001), 2500, 1000, |_| false), (1000, true), "a deep cut does not");
         assert_eq!(r.follow(t + ms(20000), 2500, 2500, |_| panic!("nothing changed")), (2500, false));
     }
 }

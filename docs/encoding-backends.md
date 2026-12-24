@@ -32,12 +32,13 @@ key frames.
 Intel's runtime refuses a bitrate change that alters the encoder's buffer, and older ones refuse any
 in HEVC with constant bitrate (read in Intel's published Media SDK 22.5.4 and oneVPL 23.2.3). The
 bridge sizes the buffer once, for twice the opening bitrate, and tries a change when it opens;
-HEVC falls back to variable bitrate with the peak at the target. Past twice the opening bitrate, or
-when the driver refuses, the host opens the encoder again, at most every five seconds.
+HEVC falls back to variable bitrate with the peak at the target. Past twice the opening bitrate, below an eighth of it, or
+when the driver refuses, the host opens the encoder again, with a wait between: 1 s for a deep cut, 5 s for a small one and 15 s for a raise.
 `scripts/test-quick-sync-bridge.sh` runs the bridge on Linux against a simulated runtime with those rules.
 
 An encoder that fails twice in a row is replaced by FFmpeg's for the same GPU. When the graphics driver
-restarts, the host opens the screen and every encoder again, for up to 15 seconds. A saved encoder
+restarts, the host opens the screen and every encoder again, for up to 15 seconds. A second restart
+within two minutes means H.264 without sweeps, a third ends the stream. A saved encoder
 that isn't the captured display's GPU gives way to that GPU's own.
 
 Each viewer has an encoder, up to three. A picture goes to all of them first and the

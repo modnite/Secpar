@@ -731,8 +731,8 @@ impl Video {
             return false;
         }
         // The same encoder failed twice: Intel's and AMD's are tried through FFmpeg before giving up.
-        let settings = super::encode::Settings { through_ffmpeg: fails > 1, ..settings.clone() };
-        match self.encoder(lane.packed, lane.applied.kbps, &settings) {
+        lane.through_ffmpeg |= fails > 1;
+        match self.encoder(lane.packed, lane.applied.kbps, &lane.settings(settings)) {
             Ok(enc) => {
                 lane.enc = enc;
                 lane.key_all = true; // a new encoder starts with a key frame
@@ -753,13 +753,14 @@ impl Video {
     }
 
     /// After that: the same display, size and format on a new device, with an encoder for every lane.
-    /// The driver can take a few seconds to come back.
+    /// The driver can take a few seconds to come back, and so can an external display. The colour each
+    /// lane had stays: what its viewers can show, its link and the encoder's speed decided that.
     fn revive(&mut self, lanes: &mut [Lane], want: (u32, u32), settings: &super::encode::Settings) -> bool {
         crate::log::line("stream: the graphics driver restarted; opening the screen and the encoder again");
         let t0 = Instant::now();
         let kbps = lanes[0].target().kbps;
         let codecs = [self.codec, Codec::H264].map(|c| codec_name(c).to_string()).to_vec();
-        let p = Params { display: self.shown.id.clone(), w: want.0, h: want.1, codecs, encoder: settings.clone(), ..lanes[0].members[0].p.clone() };
+        let p = Params { display: self.shown.id.clone(), w: want.0, h: want.1, fps: self.fps, chroma444: lanes[0].packed, codecs, encoder: settings.clone(), ..lanes[0].members[0].p.clone() };
         while t0.elapsed() < Duration::from_secs(15) {
             std::thread::sleep(Duration::from_millis(250));
             if lanes.iter().all(|l| l.members.iter().all(|m| m.sh.stopped())) {
@@ -767,7 +768,10 @@ impl Video {
             }
             let Ok(mut v) = Video::open(&p, kbps) else { continue };
             let Some(opened) = v.first.take() else { continue };
-            v.fps = self.fps;
+            // The main display stands in for a missing one, but only when the right one stays away.
+            if v.shown.id != self.shown.id && t0.elapsed() < Duration::from_secs(10) {
+                continue;
+            }
             v.no_colour |= self.no_colour;
             let mut fresh = vec![opened];
             for l in &lanes[1..] {
@@ -781,10 +785,12 @@ impl Video {
             }
             *self = v;
             for (l, o) in lanes.iter_mut().zip(fresh) {
+                let off = l.colour_off.filter(|_| !o.packed && !l.packed);
                 l.replace(o);
-                l.fails = Default::default();
-                l.thin = Thin::default();
+                l.colour_off = off.or(l.colour_off);
+                (l.fails, l.rates, l.through_ffmpeg) = Default::default();
                 l.pending = false;
+                l.members.iter_mut().for_each(|m| m.cursor = None);
                 self.announce(l, true);
             }
             lanes[0].applied.kbps = kbps;
@@ -951,6 +957,8 @@ impl Video {
         let mut next_due = Instant::now();
         let mut started = false;
         let mut source_clock = false;
+        // When the graphics driver restarted during this stream.
+        let mut restarts: Vec<Instant> = Vec::new();
         // When the loop last came round: a pass that takes far longer than a frame is logged.
         let mut last_pass = Instant::now();
         let mut img: Option<Arc<capture::FrameTexture>> = None;
@@ -999,7 +1007,17 @@ impl Video {
                 continue;
             }
             if self.device_lost() {
-                if !self.revive(&mut lanes, want, &settings) {
+                // A restart soon after another may be our own doing: a format this GPU chokes on. Each
+                // one also blanks the host's screen, and Windows gives up after a few.
+                restarts.retain(|t: &Instant| t.elapsed() < Duration::from_secs(120));
+                restarts.push(Instant::now());
+                if restarts.len() == 2 {
+                    crate::log::line("stream: the graphics driver restarted twice; going on in H.264 without gradual refresh");
+                    secpar_host_core::broken::mark(codec_name(self.codec));
+                    self.codec = Codec::H264;
+                    settings.no_refresh = true;
+                }
+                if restarts.len() > 2 || !self.revive(&mut lanes, want, &settings) {
                     failed = true;
                     break;
                 }
@@ -1010,6 +1028,9 @@ impl Video {
                 (img, conv) = (None, [None, None]);
                 notch_applied = 0;
                 *group.info.lock().unwrap() = self.info();
+                for m in lanes.iter().flat_map(|l| l.members.iter()) {
+                    self.show_to(m, &shape);
+                }
                 last_pass = Instant::now();
             }
             if lanes.len() < before {
@@ -1207,7 +1228,7 @@ impl Video {
                 if std::mem::take(&mut l.reopen) {
                     // The new encoder opens while the old one still exists, so a refusal can fall back.
                     let t0 = Instant::now();
-                    match self.open_lane(l.packed, l.colour_off, t.kbps, &settings) {
+                    match self.open_lane(l.packed, l.colour_off, t.kbps, &l.settings(&settings)) {
                         Ok(o) => {
                             l.replace(o);
                             crate::log::line(&format!("stream: new encoder in {:.0} ms", t0.elapsed().as_secs_f64() * 1000.));
@@ -1563,6 +1584,8 @@ struct Lane {
     key_all: bool,
     fails: secpar_host_core::care::Failures,
     rates: secpar_host_core::care::Rates,
+    /// The GPU's native encoder kept failing: this lane's is opened through FFmpeg from now on.
+    through_ffmpeg: bool,
     /// Frame ids are per lane: each viewer sees one lane's frames, in order.
     frame_id: u32,
 }
@@ -1595,7 +1618,7 @@ impl Lane {
         let mut l = Lane {
             enc, packed, colour_off, thin: Thin::default(), reopen: false, tell: false, repeat: false, members, applied: Target { kbps: 0, fec: 0, notch: 0 }, prepared: Default::default(), prepared_packets: None, times: Default::default(),
             pending: false, held: false, sweep_remaining: 0, settle_left: 0, last_new: None,
-            last_send: Instant::now() - Duration::from_secs(1), key_all: false, fails: Default::default(), rates: Default::default(), frame_id,
+            last_send: Instant::now() - Duration::from_secs(1), key_all: false, fails: Default::default(), rates: Default::default(), through_ffmpeg: false, frame_id,
         };
         l.applied = l.target();
         l
@@ -1677,6 +1700,10 @@ impl Lane {
     fn replace(&mut self, Opened { enc, packed, colour_off }: Opened) {
         (self.enc, self.packed, self.colour_off) = (enc, packed, colour_off);
         self.reset();
+    }
+
+    fn settings(&self, host: &super::encode::Settings) -> super::encode::Settings {
+        super::encode::Settings { through_ffmpeg: self.through_ffmpeg, ..host.clone() }
     }
 
     /// Keeps the running encoder after a new one wouldn't open. False when that one no longer fits

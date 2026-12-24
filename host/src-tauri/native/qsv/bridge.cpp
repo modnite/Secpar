@@ -330,8 +330,9 @@ struct Encoder {
 
     mfxStatus bitrate(unsigned kbps) {
         if (!kbps) return MFX_ERR_INVALID_VIDEO_PARAM;
-        // The host opens another encoder for these. This one goes on as it was.
-        if (control == Rate::Fixed || kbps > most_kbps) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
+        // The host opens another encoder for these. This one goes on as it was. Far below the opening
+        // rate the buffer would let one busy picture block a bad link for half a second.
+        if (control == Rate::Fixed || kbps > most_kbps || kbps < most_kbps / 16) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
         // A running sweep ends first (a tenth of a second); its last reset brings the new rate.
         if (sweep_left) { kbps_now = kbps; return MFX_ERR_NONE; }
         // Waiting frames finish under the old rate first.

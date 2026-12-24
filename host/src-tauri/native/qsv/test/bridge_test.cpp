@@ -190,14 +190,14 @@ static void the_bitrate_follows_the_link() {
         rt = {}; rt.hevc_cbr_fixed = strict;
         for (auto& c : rate_that_works) for (auto& r : c) r = Rate::Cbr;
         Stream s(codec); s.frames(3);
-        for (unsigned kbps : {7000u, 900u, 12000u, 16000u}) {
+        for (unsigned kbps : {7000u, 1000u, 12000u, 16000u}) {
             CHECK(secpar_qsv_bitrate(s.enc, kbps) == 0);
             s.frames(3);
             CHECK(rt.kbps == kbps && s.out.back().kbps == kbps);
         }
         for (size_t i = 1; i < s.out.size(); i++) CHECK(!s.out[i].key);
         // Past what its buffer was made for: the host opens another. This one goes on.
-        CHECK(secpar_qsv_bitrate(s.enc, 16001) < 0);
+        CHECK(secpar_qsv_bitrate(s.enc, 16001) < 0 && secpar_qsv_bitrate(s.enc, 999) < 0);
         s.frames(3);
         CHECK(rt.kbps == 16000);
         CHECK(rt.method == (strict && codec == 2 ? MFX_RATECONTROL_VBR : MFX_RATECONTROL_CBR));
@@ -210,7 +210,7 @@ static void the_bitrate_follows_the_link() {
     rt = {};
     int status = 0;
     void* enc = secpar_qsv_open(&device, 1, 2560, 1440, 120, 100000, 1, true, &status);
-    CHECK(enc && secpar_qsv_bitrate(enc, 150000) == 0 && rt.kbps > 149990 && secpar_qsv_bitrate(enc, 3000) == 0 && rt.kbps > 2990);
+    CHECK(enc && secpar_qsv_bitrate(enc, 150000) == 0 && rt.kbps > 149990 && secpar_qsv_bitrate(enc, 13000) == 0 && rt.kbps > 12990);
     secpar_qsv_close(enc);
 }
 static void a_runtime_that_never_changes_the_bitrate_still_streams() {
