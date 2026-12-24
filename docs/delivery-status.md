@@ -1537,3 +1537,14 @@ built from the same commit, were added to the release later the same evening.
 Not yet verified on real hardware: the relay changes on a real relay, the shorter spread on a wired
 network, a switch between two real computers, performance hints on a phone, the new codec work on
 AMD, Intel and Mac, and Linux hosts on AMD or NVIDIA graphics or KDE.
+
+## 2026-12-24: HEVC on Windows without Microsoft's extension (merged, not released)
+
+PR #153, merged after 4.4.0. The Windows app asks the graphics driver for HEVC directly, then tries
+Media Foundation, then stays on H.264.
+
+Checked on an NVIDIA RTX 2060 without the extension: every picture matched the reference decoder
+for plain 1080p, full colour, a refresh sweep and size changes. A lost picture damaged 5 pictures.
+At 60 fps a 1080p picture is ready in 1.7 ms on average, full colour in 3.3 ms (one took 16 ms).
+
+Not tested on AMD or Intel graphics.
