@@ -382,8 +382,8 @@ struct State {
     stopped: bool,
     /// The decoder is still being created (a hardware decoder takes tens of milliseconds).
     warming: bool,
-    /// The decoder works through the frames kept while it was created.
-    catching_up: bool,
+    /// Since when the decoder works through the frames kept while it was created.
+    catching_up: Option<Instant>,
     /// The host sends full colour (4:4:4) in frames twice as tall.
     full_colour: bool,
     /// The decoder can't do those: full colour is to be turned off.
@@ -409,6 +409,8 @@ impl State {
 const BACKLOG: usize = 8;
 /// Frames kept while the decoder starts: about two seconds, the newest keyframe onward.
 const WARMING_LIMIT: usize = 120;
+/// How long the decoder may take to work through them.
+const CATCH_UP: Duration = Duration::from_secs(1);
 impl State {
     fn submit(&mut self, frame: VideoFrame) {
         if self.stopped {return;}
@@ -427,9 +429,9 @@ impl State {
             }
             if self.waiting_key {self.request_key = true; return;}
         }
-        if self.queue.len() < BACKLOG {self.catching_up=false;}
-        if self.queue.len() >= if self.catching_up {WARMING_LIMIT} else {BACKLOG} {
-            self.catching_up=false;
+        if self.queue.len() < BACKLOG {self.catching_up=None;}
+        if self.queue.len() >= if self.is_catching_up() {WARMING_LIMIT} else {BACKLOG} {
+            self.catching_up=None;
             self.queue.clear();
             self.waiting_key = true;
             self.generation += 1;
@@ -452,8 +454,10 @@ impl State {
     fn opened(&mut self) {
         self.warming=false;
         if let Some(at)=self.queue.iter().rposition(|f|f.header.keyframe) {self.queue.drain(..at);}
-        self.catching_up=!self.queue.is_empty();
+        self.catching_up=(!self.queue.is_empty()).then(Instant::now);
     }
+    /// One that hasn't caught up after a while never will: the stream would only stay late.
+    fn is_catching_up(&self)->bool {self.catching_up.is_some_and(|at|at.elapsed()<CATCH_UP)}
     /// The next picture where the window waits for vsync. On a display at the stream's own rate one
     /// pair of pictures would otherwise keep the stream a frame late for good.
     fn next_image(&mut self)->Option<Picture> {
@@ -596,7 +600,7 @@ impl Worker {
                     if state.stopped { break; }
                     let fault = decoder.async_fault();
                     // The kept frames come all at once: more than the decoder takes in one go.
-                    if fault.is_none() && state.catching_up && decoder.busy() {
+                    if fault.is_none() && state.is_catching_up() && decoder.busy() {
                         drop(state);std::thread::sleep(Duration::from_millis(2));continue;
                     }
                     let frame = if fault.is_none() { state.queue.pop_front() } else { None };
@@ -979,6 +983,15 @@ mod tests {
         assert_eq!((state.images.len(),state.skipped),(0,1));
         for _ in 0..20 {state.images.push_back(picture());assert!(state.next_image().is_some());assert!(state.images.is_empty());}
         assert_eq!(state.skipped,1);
+    }
+    #[test]
+    fn a_decoder_that_does_not_catch_up_starts_afresh() {
+        let mut state = State { waiting_key: true, warming: true, ..Default::default() };
+        for id in 1..30 { state.submit(frame(id,id==1)); }
+        state.opened();
+        state.catching_up=Instant::now().checked_sub(CATCH_UP);
+        state.submit(frame(30,false));
+        assert!(state.queue.is_empty() && state.waiting_key && state.request_key);
     }
     #[test]
     fn worker_decodes_real_video_and_stops_while_idle() {
