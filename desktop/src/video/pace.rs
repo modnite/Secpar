@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 /// to drain on its own, but never more than about 100 ms at 60 Hz: the stream is meant to have no
 /// standing delay. (It was 30; with no display clock on Windows, jitter kept a picture waiting
 /// so often that one was thrown away every second or two on a laptop on Wi-Fi, 2026-12-19.)
-const BEHIND_LIMIT: u32 = 6;
+pub const BEHIND_LIMIT: u32 = 6;
 
 pub struct Pacer {
     #[cfg(target_os = "macos")]
@@ -30,9 +30,9 @@ pub struct Pacer {
 }
 
 pub enum Release {
-    /// Show the front picture now. `again`: another one waits, ask after this long (None: nothing
+    /// Show the front picture now, after dropping `skip` older ones. `again`: another one waits, ask after this long (None: nothing
     /// waits, or the display link wakes the window itself).
-    Now { skip_one: bool, again: Option<Duration> },
+    Now { skip: usize, again: Option<Duration> },
     /// Keep it: a picture was already shown this refresh. Ask again after this long (None: the
     /// display link wakes the window itself).
     Later(Option<Duration>),
@@ -103,15 +103,15 @@ impl Pacer {
         self.released_at = Some(now);
         // Still another picture waiting after this one: the stream is a frame behind the display.
         self.behind = if waiting > 1 { self.behind + 1 } else { 0 };
-        let skip_one = self.behind >= BEHIND_LIMIT;
-        if skip_one { self.behind = 0; }
+        let skip = if slower(self.period(fps), fps) { waiting - 1 } else { usize::from(self.behind >= BEHIND_LIMIT) };
+        if skip > 0 { self.behind = 0; }
+        let left = waiting - 1 - skip;
         #[cfg(target_os = "macos")]
         if let Some(link) = &self.link {
-            link.wake(waiting > 1 && !skip_one);
-            return Release::Now { skip_one, again: None };
+            link.wake(left > 0);
+            return Release::Now { skip, again: None };
         }
-        let left = waiting - 1 - usize::from(skip_one);
-        Release::Now { skip_one, again: (left > 0).then(|| self.next_refresh(fps, now)) }
+        Release::Now { skip, again: (left > 0).then(|| self.next_refresh(fps, now)) }
     }
 
     /// Time until another picture may be shown, without a display link.
@@ -122,6 +122,12 @@ impl Pacer {
         let wait = self.period(fps).mul_f32(0.9).saturating_sub(self.released_at.map_or(Duration::ZERO, |at| now.duration_since(at)));
         wait.max(Duration::from_millis(1))
     }
+}
+
+/// The display refreshes less often than the stream has pictures (90 or 120 fps on 60 Hz). Some have to
+/// go then, and going through them in order showed each two or three pictures late: the newest is shown.
+fn slower(refresh: Duration, fps: u32) -> bool {
+    refresh.as_secs_f64() * fps.clamp(24, 240) as f64 > 1.05
 }
 
 fn needed() -> bool {
@@ -327,7 +333,7 @@ mod tests {
     fn a_pair_of_pictures_is_shown_on_two_refreshes() {
         let mut pace = pacer();
         // The first asks for a frame for the second itself: nothing else draws one.
-        assert!(matches!(pace.release(2, 60), Release::Now { skip_one: false, again: Some(_) }));
+        assert!(matches!(pace.release(2, 60), Release::Now { skip: 0, again: Some(_) }));
         // The second of the pair, a moment later: held for the next refresh.
         match pace.release(1, 60) { Release::Later(Some(wait)) => assert!(wait <= Duration::from_millis(15)), _ => panic!("shown twice in one refresh") }
         std::thread::sleep(Duration::from_millis(16));
@@ -339,10 +345,18 @@ mod tests {
         let mut skipped = 0;
         for _ in 0..(BEHIND_LIMIT * 2) {
             pace.released_at = None;
-            if let Release::Now { skip_one: true, again: None } = pace.release(2, 60) { skipped += 1; }
+            if let Release::Now { skip: 1, again: None } = pace.release(2, 60) { skipped += 1; }
         }
         assert_eq!(skipped, 2);
         pace.released_at = None;
-        assert!(matches!(pace.release(1, 60), Release::Now { skip_one: false, again: None }));
+        assert!(matches!(pace.release(1, 60), Release::Now { skip: 0, again: None }));
+    }
+    #[test]
+    fn only_a_display_slower_than_the_stream_skips_to_the_newest() {
+        let hz = |n: f64| Duration::from_secs_f64(1.0 / n);
+        assert!(slower(hz(60.), 120) && slower(hz(60.), 90) && slower(hz(50.), 60));
+        assert!(!slower(hz(60.), 60) && !slower(hz(59.94), 60) && !slower(hz(144.), 120) && !slower(hz(75.), 60));
+        // Timed pacing, without a display clock, follows the stream.
+        assert!(!slower(pacer().period(90), 90) && !slower(pacer().period(60), 60));
     }
 }

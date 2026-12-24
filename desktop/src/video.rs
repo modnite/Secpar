@@ -302,6 +302,8 @@ struct State {
     stopped: bool,
     /// The decoder is still being created (a hardware decoder takes tens of milliseconds).
     warming: bool,
+    /// Pictures taken in a row with another one still waiting.
+    behind: u32,
     fps:u32,
     decoded: u64,
     /// Pictures dropped by the pacer to win back a frame of latency.
@@ -351,6 +353,17 @@ impl State {
         self.waiting_key = false;
         if frame.header.keyframe { self.request_key = false; }
         self.queue.push_back(frame);
+    }
+    /// The next picture where the window waits for vsync. On a display at the stream's own rate one
+    /// pair of pictures would otherwise keep the stream a frame late for good.
+    fn next_image(&mut self)->Option<Picture> {
+        let mut image=self.images.pop_front()?;
+        self.behind=if self.images.is_empty() {0} else {self.behind+1};
+        if self.behind>=pace::BEHIND_LIMIT {
+            self.behind=0;
+            if let Some(newer)=self.images.pop_front() {image=newer;self.skipped+=1;}
+        }
+        Some(image)
     }
     /// The picture captured at `capture_us` is ready.
     fn finish(&mut self, capture_us: u64, image: &mut Picture) {
@@ -627,10 +640,10 @@ impl Worker {
         let mut state = self.state.0.lock().unwrap();
         let request_key = state.take_key_request();
         let (image, again) = match &self.pacer {
-            None => { let image = state.images.pop_front(); (image, (!state.images.is_empty()).then_some(Duration::ZERO)) }
+            None => { let image = state.next_image(); (image, (!state.images.is_empty()).then_some(Duration::ZERO)) }
             Some(pacer) => match pacer.lock().unwrap().release(state.images.len(), state.fps) {
-                pace::Release::Now { skip_one, again } => {
-                    if skip_one && state.images.len() > 1 { state.images.pop_front(); state.skipped += 1; }
+                pace::Release::Now { skip, again } => {
+                    for _ in 0..skip { if state.images.len() > 1 { state.images.pop_front(); state.skipped += 1; } }
                     (state.images.pop_front(), again)
                 }
                 pace::Release::Later(wait) => (None, wait),
@@ -757,6 +770,17 @@ mod tests {
         for id in 30..400 { state.submit(frame(id,false)); }
         assert!(state.queue.len()<=WARMING_LIMIT);
         assert!(state.waiting_key && state.request_key);
+    }
+    #[test]
+    fn a_pair_of_pictures_does_not_leave_the_stream_a_frame_late_where_vsync_paces() {
+        let picture=||Picture::from_nv12([2,2],(&[16;4],2),(&[128;2],2)).unwrap();
+        let mut state=State::default();
+        state.images.push_back(picture());
+        // The display takes one a refresh, and one arrives a refresh.
+        for _ in 0..pace::BEHIND_LIMIT {state.images.push_back(picture());assert!(state.next_image().is_some());}
+        assert_eq!((state.images.len(),state.skipped),(0,1));
+        for _ in 0..20 {state.images.push_back(picture());assert!(state.next_image().is_some());assert!(state.images.is_empty());}
+        assert_eq!(state.skipped,1);
     }
     #[test]
     fn worker_decodes_real_video_and_stops_while_idle() {
