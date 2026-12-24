@@ -58,14 +58,14 @@ impl Input {
     }
     /// The virtual devices, made on first use. None when /dev/uinput cannot be used: input then
     /// goes to the portal as before.
-    fn desk(&mut self) -> Option<&(Desk, Desk)> {
+    fn desk(&mut self) -> Option<&mut (Desk, Desk)> {
         if self.desk.is_none() && !self.desk_failed {
             match Desk::keyboard().and_then(|k| Ok((k, Desk::pointer()?))) {
                 Ok(devices) => self.desk = Some(devices),
                 Err(_) => self.desk_failed = true,
             }
         }
-        self.desk.as_ref()
+        self.desk.as_mut()
     }
     /// Releases what is held on the virtual devices.
     fn release_desk(&mut self) {
@@ -251,18 +251,21 @@ impl Input {
                     .await
             }
             ClientMsg::MouseScroll { dx, dy } => {
-                if dy != 0 {
-                    p.remote
-                        .notify_pointer_axis_discrete(s, Axis::Vertical, -dy, Default::default())
-                        .await
-                        .map_err(|_| "Could not send scroll input.")?;
-                }
-                if dx != 0 {
-                    p.remote
-                        .notify_pointer_axis_discrete(s, Axis::Horizontal, dx, Default::default())
-                        .await
-                } else {
-                    Ok(())
+                match portal_scroll(steps_are_pixels(), dx, dy) {
+                    Scroll::Steps(x, y) => {
+                        if y != 0 {
+                            p.remote
+                                .notify_pointer_axis_discrete(s, Axis::Vertical, y, Default::default())
+                                .await
+                                .map_err(|_| "Could not send scroll input.")?;
+                        }
+                        if x != 0 {
+                            p.remote.notify_pointer_axis_discrete(s, Axis::Horizontal, x, Default::default()).await
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Scroll::Smooth(x, y) => p.remote.notify_pointer_axis(s, x, y, Default::default()).await,
                 }
             }
             ClientMsg::Key { vk, down } => {
@@ -330,6 +333,35 @@ impl Input {
                 .await;
         }
     }
+}
+/// One scroll as the portal takes it: right and down are positive.
+#[derive(Debug, PartialEq)]
+enum Scroll {
+    /// Wheel notches.
+    Steps(i32, i32),
+    /// Pixels, as from a touchpad.
+    Smooth(f64, f64),
+}
+/// A scroll message (120 a notch, up positive) for the portal. The portal counts whole notches as
+/// steps; anything finer goes as smooth scrolling, 10 pixels a notch as GNOME counts them.
+/// KDE Plasma up to 6.8 scrolls one pixel a step and turns vertical smooth scrolling round, so there
+/// the message's units go as steps: 120 pixels a notch.
+fn portal_scroll(steps_are_pixels: bool, dx: i32, dy: i32) -> Scroll {
+    if steps_are_pixels {
+        Scroll::Steps(dx, -dy)
+    } else if dx % 120 == 0 && dy % 120 == 0 {
+        Scroll::Steps(dx / 120, -dy / 120)
+    } else {
+        Scroll::Smooth(dx as f64 / 12., -dy as f64 / 12.)
+    }
+}
+/// Whether this desktop's portal treats a wheel step as a pixel (KDE Plasma).
+fn steps_are_pixels() -> bool {
+    static KDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KDE.get_or_init(|| is_kde(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()))
+}
+fn is_kde(desktop: &str) -> bool {
+    desktop.split(':').any(|name| name.eq_ignore_ascii_case("kde"))
 }
 /// A compositor position on the virtual pointer's range.
 fn desk_pos(pos: (f64, f64), logical: (u32, u32)) -> (i32, i32) {
@@ -484,6 +516,18 @@ pub fn virtual_key(code:u32)->Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_wheel_notch_is_one_portal_step() {
+        assert_eq!(portal_scroll(false, 0, 120), Scroll::Steps(0, -1));
+        assert_eq!(portal_scroll(false, -240, 0), Scroll::Steps(-2, 0));
+        assert_eq!(portal_scroll(false, 6, 60), Scroll::Smooth(0.5, -5.));
+        assert_eq!(portal_scroll(true, 3, 120), Scroll::Steps(3, -120), "Plasma scrolls a pixel a step");
+    }
+    #[test]
+    fn kde_is_known_by_name() {
+        assert!(is_kde("KDE") && is_kde("cachyos:KDE"));
+        assert!(!is_kde("GNOME") && !is_kde("ubuntu:GNOME") && !is_kde(""));
+    }
     #[test]
     fn typed_characters_become_us_keys_for_the_lock_screen() {
         assert_eq!(char_key('a'), Some((30, false)));

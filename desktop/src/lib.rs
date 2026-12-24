@@ -47,6 +47,8 @@ mod wayland_keys;
 mod x11_keys;
 #[cfg(target_os = "macos")]
 mod mac_keys;
+#[cfg(any(target_os = "macos", test))]
+mod mac_rules;
 #[cfg(windows)]
 mod keyhook;
 mod stream_menu;
@@ -342,7 +344,7 @@ struct App {
     #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     host_session: logs::HostSession,
     client: client_settings::Settings,
-    shortcut_key: Option<Key>,
+    shortcut_key: Option<input::Chord>,
     hosting: hosting::Panel,
     /// Computers on the same network, reached from the sign-in screen.
     nearby: nearby::Page,
@@ -1252,7 +1254,9 @@ impl App {
             keyboard_allowed:self.keyboard_allowed()}.yes();
         #[cfg(feature="ui-review")]
         let wanted=wanted && std::env::var_os("SECPAR_REVIEW_HOOK").is_some();
-        let (active,events,notice)=self.mac_keys.update(wanted,self.client.escape,ctx);
+        let before=self.client.mac_keys_allowed;
+        let (active,events,notice)=self.mac_keys.update(wanted,self.client.escape,&mut self.client.mac_keys_allowed,ctx);
+        if self.client.mac_keys_allowed!=before {self.client.save();}
         if let Some(notice)=notice {self.notice=Some(notice.into());}
         if active!=self.mac_hooked {
             self.mac_hooked=active;
@@ -1654,10 +1658,8 @@ impl eframe::App for App {
         {
             self.focused=raw.focused;
             self.manage_mac_keys(ctx);
-            // The tap has the exact key order, including Cmd. Do not send egui's duplicates.
-            if self.mac_hooked {
-                raw.events.retain(|event|!matches!(event,UiEvent::Key{..}|UiEvent::Copy|UiEvent::Cut|UiEvent::Paste(_)|UiEvent::Text(_)));
-            }
+            // The tap has the exact key order, including Cmd.
+            if self.mac_hooked {mac_rules::strip(raw);self.shortcut_key=None;}
         }
         self.focused = raw.focused;
         #[cfg(windows)]
@@ -1686,7 +1688,7 @@ impl eframe::App for App {
             self.shortcut_key = None;
             return;
         }
-        if let Some((shortcut, key)) = raw.events.iter().find_map(|e| input::shortcut(e, self.client.escape)) {
+        if let Some((shortcut, key)) = input::pressed(&raw.events, self.client.escape, self.shortcut_key) {
             self.shortcut_key = Some(key);
             self.escape(ctx, match shortcut {
                 input::Shortcut::Fullscreen => keys::Escape::Fullscreen,
@@ -1696,8 +1698,8 @@ impl eframe::App for App {
             });
         }
         if let Some(key) = self.shortcut_key {
-            let released = raw.events.iter().any(|e| matches!(e,UiEvent::Key{key:k,pressed:false,..} if *k==key));
-            raw.events.retain(|e| !matches!(e,UiEvent::Key{key:k,..} if *k==key));
+            let released = raw.events.iter().any(|e| matches!(e,UiEvent::Key{key:k,physical_key:p,pressed:false,..} if key.is(*k,*p)));
+            raw.events.retain(|e| !matches!(e,UiEvent::Key{key:k,physical_key:p,..} if key.is(*k,*p)));
             if released { self.shortcut_key=None; }
         }
         let ready = self.texture.is_some() && self.command.is_some();
@@ -1753,9 +1755,9 @@ impl eframe::App for App {
                     }
                     for m in self.input.event(&event){self.send(Command::Input(m));}
                 }
-                UiEvent::PointerButton{pressed,..} if self.relative => {
+                UiEvent::PointerButton{pressed,modifiers,..} if self.relative => {
                     if *pressed {self.remote_keyboard=true;}
-                    for m in self.input.modifiers(raw.modifiers){self.send(Command::Input(m));}
+                    for m in self.input.modifiers(*modifiers){self.send(Command::Input(m));}
                     for m in self.input.event(&event){self.send(Command::Input(m));}
                 }
                 UiEvent::MouseWheel{..} if self.relative => {
@@ -1776,13 +1778,13 @@ impl eframe::App for App {
                     for m in self.input.release_buttons() {self.send(Command::Input(m));}
                     local.push(event);
                 }
-                UiEvent::PointerButton{pos,pressed,..} => {
+                UiEvent::PointerButton{pos,pressed,modifiers,..} => {
                     self.pointer_in_video=hit(*pos);
                     if self.pointer_in_video {
                         // A click on the picture after the release shortcut gives the game the mouse back.
                         if *pressed {self.remote_keyboard=true;self.host_released=false;if !self.input.enabled {self.input.free();}}
                         if let Some(m)=input::Input::absolute(*pos,self.video_rect.unwrap()){self.send(Command::Input(m));}
-                        for m in self.input.modifiers(raw.modifiers){self.send(Command::Input(m));}
+                        for m in self.input.modifiers(*modifiers){self.send(Command::Input(m));}
                         for m in self.input.event(&event){self.send(Command::Input(m));}
                     } else {
                         if *pressed { self.remote_keyboard=false;for m in self.input.release(){self.send(Command::Input(m));} }
@@ -1794,8 +1796,10 @@ impl eframe::App for App {
                     if !self.input.enabled {self.input.free();}
                     for m in self.input.event(&event){self.send(Command::Input(m));}
                 }
-                UiEvent::Key{..} if self.remote_keyboard => {
-                    for m in self.input.modifiers(raw.modifiers){self.send(Command::Input(m));}
+                // The modifiers as they were at the key, not at the end of the frame: a quick Shift+A
+                // can be over by then.
+                UiEvent::Key{modifiers,..} if self.remote_keyboard => {
+                    for m in self.input.modifiers(*modifiers){self.send(Command::Input(m));}
                     for m in self.input.event(&event){self.send(Command::Input(m));}
                 }
                 UiEvent::Copy|UiEvent::Cut|UiEvent::Paste(_) if self.remote_keyboard=>{
