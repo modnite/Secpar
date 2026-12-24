@@ -278,6 +278,12 @@ impl Backend {
         if let Self::Hardware(hardware)=self {return hardware.gone();}
         false
     }
+    /// The frames that follow were kept while the decoder opened: how long they take says nothing.
+    fn catching_up(&mut self,on:bool) {
+        #[cfg(target_os="linux")]
+        if let Self::Hardware(hardware)=self {hardware.catching_up=on;}
+        let _=on;
+    }
     /// The decoder has taken all it can for now.
     fn busy(&self)->bool {
         #[cfg(target_os="linux")]
@@ -603,6 +609,7 @@ impl Worker {
                     if fault.is_none() && state.is_catching_up() && decoder.busy() {
                         drop(state);std::thread::sleep(Duration::from_millis(2));continue;
                     }
+                    decoder.catching_up(state.is_catching_up());
                     let frame = if fault.is_none() { state.queue.pop_front() } else { None };
                     (frame, fault, state.generation, state.fps)
                 };
@@ -1127,6 +1134,27 @@ mod tests {
         assert_eq!(worker.output().decoded,0);
         for id in 5..10 {send(id,false);}
         assert!(worker.output().decoded>=4);
+    }
+    /// Frames 8 deep wait for each other: that is not a slow decoder.
+    #[cfg(target_os="linux")]
+    #[test]
+    fn catching_up_does_not_count_as_slow() {
+        let packet=openh264::encoder::Encoder::new().unwrap().encode(&openh264::formats::YUVBuffer::from_rgb_source(openh264::formats::RgbSliceU8::new(&[90;128*128*3],(128,128)))).unwrap().to_vec();
+        // 10 ms a frame keeps up with 60 fps, but the last of 8 waits 80.
+        let run=|catching_up:bool| {
+            let mut hardware=linux::Hardware::open("openh264dec ! identity sleep-time=10000").unwrap();
+            hardware.enable_async_output(|_,_,_|{},||{});
+            hardware.catching_up=catching_up;
+            let until=Instant::now()+Duration::from_millis(2600);let mut n=0;
+            while Instant::now()<until {
+                if hardware.busy() {std::thread::sleep(Duration::from_millis(1));continue;}
+                hardware.decode_timed(&packet,n*16_667,60,0,false).unwrap();n+=1;
+            }
+            assert!(n>50);
+            hardware.async_fault()==Some(AsyncFault::Slow)
+        };
+        assert!(run(false),"the same load does count once the stream runs");
+        assert!(!run(true));
     }
     #[cfg(target_os="linux")]
     #[test]
