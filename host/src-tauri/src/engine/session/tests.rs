@@ -577,20 +577,6 @@ fn source_clock_samples_the_new_frame_when_capture_is_faster_than_the_stream() {
 }
 
 #[test]
-fn a_second_viewers_frame_waits_for_the_first_to_leave() {
-    let t = Instant::now() + Duration::from_secs(1);
-    let mut busy = None;
-    // One viewer: never moved.
-    assert_eq!(next_window(&mut busy, t, 40), t);
-    let next_frame = t + Duration::from_micros(16_667);
-    // A second viewer's frame from the same capture goes 4 ms later, not on top of it.
-    let second = next_window(&mut busy, t, 40);
-    assert_eq!(second, t + Duration::from_millis(4));
-    // The next refresh is far enough on to need no shift.
-    assert_eq!(next_window(&mut busy, next_frame, 40), next_frame);
-}
-
-#[test]
 fn the_send_slot_follows_the_encoder_but_stays_between_5_and_10_ms() {
     let ms = Duration::from_millis;
     let t = Instant::now();

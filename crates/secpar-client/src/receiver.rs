@@ -107,6 +107,7 @@ pub struct Assembler {
     gaps: HashMap<u32, (Instant, Option<Instant>, u8)>,
     /// Round-trip time to the host, for when to ask again and when to give up.
     pub rtt: Duration,
+    rtts: std::collections::VecDeque<Duration>,
     /// Frames handed out later than [`HELD_LINE`] after their first packet (waiting for a resend
     /// of their own or an older frame's packets): (how many, total wait, longest wait). The delay a
     /// far viewer feels on top of the network; taken by the session's 10 s log line.
@@ -133,6 +134,7 @@ impl Default for Assembler {
             concealed: 0,
             gaps: HashMap::new(),
             rtt: Duration::from_millis(50),
+            rtts: Default::default(),
             waits: (0, Duration::ZERO, Duration::ZERO),
         }
     }
@@ -142,15 +144,42 @@ impl Default for Assembler {
 /// are one or two packets, so a Wi-Fi burst loses them whole: 30 ms gave up before the second ask.
 const GAP_WAIT: Duration = Duration::from_millis(120);
 /// The longest the last picture stays up while a refresh sweep heals a loss: a host that never
-/// sweeps (or a sweep lost too) shows the picture again rather than freezing.
+/// sweeps (or a sweep lost too) shows the picture again rather than freezing. At least half a second
+/// more than a round trip, which is what a sweep takes to get here.
 const HEAL_LIMIT: Duration = Duration::from_millis(700);
 /// Asking again for a sweep that hasn't come: the request, or the sweep, can be lost in the same
-/// Wi-Fi hiccup, and on a still screen nothing else would ever repaint the broken area.
+/// Wi-Fi hiccup, and on a still screen nothing else would ever repaint the broken area. On a far
+/// path not before the first one can be here: asking again starts the sweep over.
 const HEAL_RETRY: Duration = Duration::from_millis(300);
+/// Round trips the repair times are judged by.
+const RTT_SAMPLES: usize = 4;
 fn newer(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
 }
 impl Assembler {
+    /// A round trip was measured. The smallest of the last few counts: one answer held up in the same
+    /// Wi-Fi burst that lost a frame would have made that frame wait up to 900 ms on a 30 ms path.
+    pub fn on_rtt(&mut self, sample: Duration) {
+        if self.rtts.len() >= RTT_SAMPLES {
+            self.rtts.pop_front();
+        }
+        self.rtts.push_back(sample);
+        self.rtt = self.rtts.iter().copied().min().unwrap_or(sample);
+    }
+    fn heal_retry(&self) -> Duration {
+        HEAL_RETRY.max((self.rtt + Duration::from_millis(200)).min(Duration::from_millis(1_500)))
+    }
+    fn heal_limit(&self) -> Duration {
+        HEAL_LIMIT.max((self.rtt + Duration::from_millis(500)).min(Duration::from_millis(1_500)))
+    }
+    /// A complete key frame needs nothing before it: older frames still waiting for packets are
+    /// given up, where it used to wait behind them for as long as a repair may take.
+    fn skip_to_key(&mut self, id: u32) {
+        let before = self.pending.len() + self.held.len();
+        self.pending.retain(|other, _| newer(*other, id));
+        self.held.retain(|(f, _)| !newer(id, f.id));
+        self.dropped += (before - self.pending.len() - self.held.len()) as u64;
+    }
     /// How long a frame may wait for lost packets: two round trips and a margin.
     fn window(&self) -> Duration {
         (self.rtt * 2 + Duration::from_millis(40)).clamp(WINDOW_FLOOR, Duration::from_millis(300)).max(self.resend())
@@ -170,7 +199,7 @@ impl Assembler {
             .map(|(id, _)| *id)
             .collect();
         stale.sort_by(oldest_first);
-        if let Some((id, _)) = self.unhealed.filter(|(_, at)| now.saturating_duration_since(*at) >= HEAL_RETRY) {
+        if let Some((id, _)) = self.unhealed.filter(|(_, at)| now.saturating_duration_since(*at) >= self.heal_retry()) {
             self.recover = true;
             self.unhealed = Some((id, now));
         }
@@ -280,7 +309,9 @@ impl Assembler {
                 if !self.need_key && !key && now.saturating_duration_since(arrived) < GAP_WAIT.max(self.resend()) {
                     break;
                 }
-                self.lost(id.wrapping_sub(1), now);
+                if !key {
+                    self.lost(id.wrapping_sub(1), now);
+                }
                 self.dropped += u64::from(id.wrapping_sub(last).wrapping_sub(1));
             }
             let (mut f, arrived) = self.held.remove(0);
@@ -301,7 +332,7 @@ impl Assembler {
             self.need_key = false;
             self.refreshing = f.header.refresh;
             if f.header.keyframe {
-                (self.healing, self.unhealed, self.heal_until) = (None, None, None);
+                (self.healing, self.unhealed, self.heal_until, self.recover) = (None, None, None, false);
             }
             if let Some((lost, _)) = self.unhealed {
                 // Any sweep that began after the lost frame makes the picture independent of it.
@@ -313,7 +344,7 @@ impl Assembler {
                 }
             }
             if let Some((_, since)) = self.healing {
-                if self.unhealed.is_none() || now.saturating_duration_since(since) > HEAL_LIMIT {
+                if self.unhealed.is_none() || now.saturating_duration_since(since) > self.heal_limit() {
                     self.healing = None;
                 } else {
                     f.conceal = true;
@@ -377,7 +408,12 @@ impl Assembler {
         }
         let f = self.pending.remove(&h.frame_id)?;
         match frame::assemble(k, p, f.shards) {
-            Some((header, data)) => self.held.push((VideoFrame { id: h.frame_id, header, data, conceal: false }, f.first)),
+            Some((header, data)) => {
+                if header.keyframe {
+                    self.skip_to_key(h.frame_id);
+                }
+                self.held.push((VideoFrame { id: h.frame_id, header, data, conceal: false }, f.first));
+            }
             None => self.drop_frame(h.frame_id, now),
         }
         self.release(now);

@@ -166,7 +166,8 @@ A host spreads a frame's packets over 3 ms. When the client says it is on a cabl
 
 ### PROBE and connection setup
 - The phone sends PROBE every 200 ms from the socket it will receive on, until it gets the first VIDEO packet, then once a second as keepalive.
-- The host learns the phone's address (and NAT mapping) from the first authenticated PROBE, and only sends media to that address. A new authenticated PROBE from a different address moves the session to that address (network change).
+- The host learns the phone's address (and NAT mapping) from the first authenticated PROBE, and only sends media to that address. A PROBE from a different address moves the session to that address (network change), but only one with a higher sequence number than the last: the client sends the same PROBE to every address, and the first copy to arrive came the fastest way.
+- A client that moves to its own relay tells the host with `stream.cand` first, so the host paces that path as a relay.
 - RTT is measured from the `echo` field.
 
 ### Adaptive bitrate (host)
@@ -177,9 +178,19 @@ A host spreads a frame's packets over 3 ms. When the client says it is on a cabl
 - Through a relay (the host's or the device's) the video stays at or below 22.8 Mbps at 5% FEC, less with more FEC. The relay gate passes 3,000 packets a second, and 400 of those are kept for sound, the pointer, resends and key frames.
 - After a cut for queueing, FEC above 5% counts inside the bitrate, so video and FEC together stay at the rate the cut chose. This ends 10 s after the last such cut, and the video climbs on from where it was.
 - Loss below 0.5% and stable RTT for 1 s → bitrate × 1.10, up to `maxKbps`.
-- Smoothed RTT (EWMA, 1/8 per report) above the session minimum by more than max(30 ms, half the minimum), for 3 reports in a row → treated as congestion (× 0.85). Single jitter spikes don't count.
+- Smoothed RTT (EWMA, 1/8 per report) above the smallest of the last 30-60 s by more than max(30 ms, half the minimum), for 3 reports in a row → treated as congestion (× 0.85). Single jitter spikes don't count.
+- A cut is followed by the next one after the smallest round trip plus 150 ms at the soonest (300 ms to 1 s), once the reports can show what it did.
+- Queueing that four cuts in a row leave level (within 10 ms, at most 150 ms, no loss) is the path's own, such as a longer route to the same address or steady jitter. It becomes the baseline and the bitrate goes back to where it was.
+- A new address, or a change between relay and direct, starts the round trip and loss figures afresh. The bitrate stays. More than 8 reports in a row without a packet stop the climb.
 - Clean for 4 s with at least 3× the floor → one resolution notch back up.
 - Floor 2 Mbps. Still queueing at the floor for 3 s, the stream steps down one resolution notch (1080 → 900 → 720 → 540) and tells the phone with a new `stream.ready`, keeping the same `session`, `port` and `key`.
+
+### Several viewers
+- Each viewer has its own encoder, up to three. When the host can't encode them all in time, the two with the closest bitrates share one, and a viewer gets its own again when somebody leaves.
+- Viewers outside the local network take turns: their frames start one after another within a frame's time instead of together, so they don't fill the upload's queue in one burst. Viewers on the local network don't wait.
+- Resends through a relay leave on their own thread. Live video, input and reports don't wait for them.
+- A NACK for packets the host no longer has is answered with a refresh or a key frame at once.
+- A viewer left alone gets the size and frame rate it asked for when it joined.
 
 ## Packet priority
 

@@ -549,6 +549,8 @@ mod reconnect_tests {
 
 /// How long a running stream waits for its control connection to come back (the host keeps it as long).
 pub const RIDE_OUT: Duration = Duration::from_secs(20);
+/// A control connection that says nothing for this long, though it is asked every 10 s, is dead.
+const CONTROL_SILENT: Duration = Duration::from_secs(25);
 
 /// A control message, dropped while the control connection is coming back under the stream.
 async fn ctl(socket: &mut control::Socket, down: bool, value: Value) -> Result<(), String> {
@@ -769,6 +771,8 @@ pub async fn run_with(
     // control connection comes back underneath it instead of the stream restarting (owner,
     // 2026-12-11). Control messages meanwhile are dropped; a host that gave up says goodbye.
     let mut control_down: Option<Instant> = None;
+    // The last message from the host on the control connection.
+    let mut control_heard = Instant::now();
     // When this device last asked the host to restart the stream (full colour, another screen).
     let mut restart_at: Option<Instant> = None;
     let mut redial: Option<std::pin::Pin<Box<dyn std::future::Future<Output=Result<Connected,String>>+Send>>> = None;
@@ -861,7 +865,9 @@ pub async fn run_with(
                     Ok(c)=>{
                         crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"control","back_under_stream",lost.as_millis() as u64);
                         conn.socket=c.socket;conn.caps=c.caps;
-                        control_down=None;
+                        control_down=None;control_heard=Instant::now();
+                        // The relay offer may have gone into the dead connection.
+                        relay_offered&=peer.confirmed.is_some();
                         // Another format was wanted while the control connection was away.
                         ask_again|=new_format;
                         if clipboard_enabled {ctl(&mut conn.socket,false,json!({"t":"clip.sub","on":true})).await?;}
@@ -876,6 +882,7 @@ pub async fn run_with(
                 }
             }
             message=control::next(&mut conn.socket), if control_down.is_none()=>{
+                control_heard=Instant::now();
                 let v=match message {
                     Ok(v)=>v,
                     Err(e) if session_id.is_some() && !options.device.is_empty() && options.turn.is_none()=>{
@@ -984,7 +991,9 @@ pub async fn run_with(
                 if !test_reply && peer.confirmed!=route && switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(2)) {peer.on_route(packet.from,packet.relayed);rtt_least=u16::MAX;crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if packet.relayed{"relay"}else{"direct"},start.elapsed().as_millis() as u64);events.emit(Event::Status(if relayed_by(&host_relays,(packet.from,packet.relayed)){"Relay"}else{"Direct"}.into()))?;}
                 last_packet=Instant::now();received_authenticated=true;
                 if high_seq.is_none() && matches!(h.typ,Type::Video|Type::Fec){report_base=h.seq;high_seq=Some(h.seq);}
-                if let Some(high)=high_seq.as_mut(){*high=(*high).max(h.seq);received=received.saturating_add(1);}
+                if let Some(high)=high_seq.as_mut(){*high=(*high).max(h.seq);
+                    // A resent packet carries its first number: counted, it hid as much real loss.
+                    if h.seq>report_base {received=received.saturating_add(1);}}
                 match h.typ{
                     Type::Video|Type::Fec=>{
                         let now=Instant::now();
@@ -1011,7 +1020,7 @@ pub async fn run_with(
                         let before=rate.step();let step=rate.answer(Instant::now(),sent,lost,rtt);cam_video|=conn.caps.iter().any(|c|c=="cam264")&&camera::as_video(cam_local,step);let video=cam_video;crate::camera::set(step,video);
                         if step!=before {crate::connlog::note("cam","client",&if video {format!("{} kb/s at {} fps",step.kbps(720),step.video_fps)} else {format!("quality {} at {} fps",step.quality,step.fps)},0);}
                     } else if cam_rate.take().is_some() {crate::camera::set(camera::STEPS[0],false);}
-                    delay.answer(now,now-echo,peer_t,plain.get(32..).unwrap_or_default());r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
+                    delay.answer(now,now-echo,peer_t,plain.get(32..).unwrap_or_default());r.assembler.on_rtt(Duration::from_millis(rtt as u64));paths.current(rtt);}},
                     Type::Cursor if plain.len()>=5=>events.emit(Event::Cursor{x:i16::from_be_bytes(plain[..2].try_into().unwrap()),y:i16::from_be_bytes(plain[2..4].try_into().unwrap()),visible:plain[4]!=0})?,
                     // A stream this device just asked to restart (full colour, another screen) says goodbye
                     // on its way out; the new one follows on the control connection.
@@ -1114,11 +1123,25 @@ pub async fn run_with(
                         peer.on_route(route.0,route.1);rtt_least=u16::MAX;switched_at=Some(Instant::now());paths=PathTimes::default();direct_paths=Default::default();
                         crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if route.1{"switched_relay"}else{"switched_direct"},start.elapsed().as_millis() as u64);
                         events.emit(Event::Status(if route.1{"Relay"}else{"Direct"}.into()))?;
+                        // The host only knows a relay by being told: taken for a direct path, it got key
+                        // frames in one burst and no limit on the bitrate, and dropped packets.
+                        if let (true,Some(c),false,None)=(route.1,own_relay,relay_offered,control_down) {
+                            relay_offered=true;ctl(&mut conn.socket,false,json!({"t":"stream.cand","c":c.to_string()})).await?;
+                        }
                         // a normal probe on the new path moves the host's stream there
                         emit(r,&peer,Type::Probe,&probe())?;
                     }
                 }
                 if ping_at.elapsed()>Duration::from_secs(10){ping_at=Instant::now();ctl(&mut conn.socket,control_down.is_some(),json!({"t":"ping"})).await?;}
+                // The host answers pings. A connection that died without a word (another network, a router's
+                // restart) stays open here for minutes, and the host ends the healthy stream after 30-60 s.
+                if control_down.is_none() && control_heard.elapsed()>CONTROL_SILENT && session_id.is_some() && !options.device.is_empty() && options.turn.is_none() {
+                    crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"control","silent_under_stream",start.elapsed().as_millis() as u64);
+                    events.emit(Event::Status("Reconnecting…".into()))?;
+                    control_down=Some(Instant::now());
+                    let (computer,device)=(conn.computer.clone(),options.device.clone());
+                    redial=Some(Box::pin(async move{Connected::reconnect(computer,&device).await}));
+                }
                 let test_relay=path_test && peer.confirmed.is_some_and(|c|!c.1) && start.elapsed()>Duration::from_secs(8);
                 let waited=if remote {ready_at.is_some_and(|t|t.elapsed()>relay::REMOTE_WAIT)} else {start.elapsed()>relay::LOCAL_WAIT};
                 if !turn_started && has_relay && (test_relay || peer.confirmed.is_none() && waited) {

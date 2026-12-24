@@ -3,20 +3,40 @@
 use super::{revoke_envelope, AgentHandle, MAX_FRAME};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
 use tokio::{
-    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore},
     task::{AbortHandle, JoinSet},
 };
 use tokio_tungstenite::tungstenite::Message;
 
 const MAX_PEERS: usize = 16;
 const QUEUED_BYTES: usize = 16 << 20;
+/// How long the socket may take for a message: this, and its size at about 1 Mbps. A picture on the
+/// clipboard is 11 MB, which no 18 Mbps upload sends in the 5 s that used to be the limit for all
+/// of them; the connection then ended for every device on it.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const SLOWEST_BYTES_PER_SECOND: u64 = 128 << 10;
+/// The Worker answers a ping at once. Without an answer the connection is dead, and devices that
+/// connect meanwhile reach nobody.
+const PING_EVERY: Duration = Duration::from_secs(15);
+const SILENT_FOR: Duration = Duration::from_secs(40);
+/// Messages one device may have waiting; its session waits for a place.
+const WAITING: usize = 4;
+/// Up to this size a message goes before the other devices' file chunks and pictures.
+const SMALL: usize = 16 << 10;
 
 struct Queued {
     message: Message,
     _permit: OwnedSemaphorePermit,
+    _place: Option<OwnedSemaphorePermit>,
 }
 fn queued(message: Message, budget: &Arc<Semaphore>) -> Option<Queued> {
     if message.len() > MAX_FRAME + 64 {
@@ -29,6 +49,7 @@ fn queued(message: Message, budget: &Arc<Semaphore>) -> Option<Queued> {
     Some(Queued {
         message,
         _permit: permit,
+        _place: None,
     })
 }
 struct Peer {
@@ -96,10 +117,74 @@ fn envelope(cid: u32, message: Message) -> Option<Message> {
     }
 }
 async fn write(writer: &mut (impl Sink<Message> + Unpin), message: Message) -> bool {
+    let most = WRITE_TIMEOUT + Duration::from_secs(message.len() as u64 / SLOWEST_BYTES_PER_SECOND);
     matches!(
-        tokio::time::timeout(WRITE_TIMEOUT, writer.send(message)).await,
+        tokio::time::timeout(most, writer.send(message)).await,
         Ok(Ok(()))
     )
+}
+
+/// What waits for the socket, per device. They used to share one queue of 32 messages: a file
+/// transfer filled it with 8 MB, and everyone else's input and sign-in waited behind that.
+#[derive(Default)]
+struct Outgoing {
+    state: Mutex<Waiting>,
+    more: Notify,
+    writing: AtomicBool,
+}
+#[derive(Default)]
+struct Waiting {
+    /// Closes, revocations and pings: before everything else.
+    first: VecDeque<Message>,
+    peers: BTreeMap<u32, VecDeque<Queued>>,
+    /// The device served last; the next one in turn goes now.
+    last: u32,
+}
+impl Outgoing {
+    fn first(&self, message: Message) {
+        self.state.lock().unwrap().first.push_back(message);
+        self.more.notify_one();
+    }
+    fn push(&self, cid: u32, message: Queued) {
+        self.state.lock().unwrap().peers.entry(cid).or_default().push_back(message);
+        self.more.notify_one();
+    }
+    /// The device is gone, and what waited for it with it.
+    fn forget(&self, cid: u32) {
+        self.state.lock().unwrap().peers.remove(&cid);
+    }
+    fn take(&self) -> Option<(Message, Option<Queued>)> {
+        let mut s = self.state.lock().unwrap();
+        if let Some(m) = s.first.pop_front() {
+            return Some((m, None));
+        }
+        let after = s.last;
+        let turn = |small: bool| {
+            let ready = |(cid, q): (&u32, &VecDeque<Queued>)| q.front().filter(|q| !small || q.message.len() <= SMALL).map(|_| *cid);
+            s.peers.range(after.saturating_add(1)..).find_map(ready).or_else(|| s.peers.iter().find_map(ready))
+        };
+        let cid = turn(true).or_else(|| turn(false))?;
+        s.last = cid;
+        let q = s.peers.get_mut(&cid)?;
+        let next = q.pop_front()?;
+        if q.is_empty() {
+            s.peers.remove(&cid);
+        }
+        Some((next.message.clone(), Some(next)))
+    }
+    /// Writes what waits, until a write fails.
+    async fn run(&self, writer: &mut (impl Sink<Message> + Unpin)) {
+        loop {
+            while let Some((message, _held)) = self.take() {
+                self.writing.store(true, Ordering::Relaxed);
+                if !write(writer, message).await {
+                    return;
+                }
+                self.writing.store(false, Ordering::Relaxed);
+            }
+            self.more.notified().await;
+        }
+    }
 }
 
 /// Serve one already-authenticated host WebSocket. The platform owns TLS,
@@ -119,15 +204,16 @@ pub async fn serve<E>(
             return "a write failed or timed out";
         }
     }
-    let (out, mut out_rx) = mpsc::channel::<Queued>(32);
+    let out = Arc::new(Outgoing::default());
+    let mut writing = std::pin::pin!(out.run(&mut writer));
     let input_budget = Arc::new(Semaphore::new(QUEUED_BYTES));
     let output_budget = Arc::new(Semaphore::new(QUEUED_BYTES));
     let mut peers = HashMap::<u32, Peer>::new();
     let mut tasks = JoinSet::new();
     let mut generation = 0u64;
     let mut ping = tokio::time::interval_at(
-        tokio::time::Instant::now() + Duration::from_secs(60),
-        Duration::from_secs(60),
+        tokio::time::Instant::now() + PING_EVERY,
+        PING_EVERY,
     );
     let mut last_rx = tokio::time::Instant::now();
     // Why the Worker connection ended, for the host log (every phone on it goes with it).
@@ -146,7 +232,8 @@ pub async fn serve<E>(
                     Some(Incoming::Open(cid)) => {
                         if peers.contains_key(&cid) || peers.len() >= MAX_PEERS {
                             peers.remove(&cid);
-                            if !write(&mut writer,close(cid)).await { break "a write failed or timed out"; }
+                            out.forget(cid);
+                            out.first(close(cid));
                             continue;
                         }
                         let (tx,mut rx) = mpsc::channel::<Queued>(8);
@@ -154,15 +241,16 @@ pub async fn serve<E>(
                         let current = generation;
                         let (agent,out,budget) = (agent.clone(),out.clone(),output_budget.clone());
                         let abort = tasks.spawn(async move {
-                            let close_out = out.clone();
-                            let close_budget = budget.clone();
+                            let places = Arc::new(Semaphore::new(WAITING));
+                            let (close_out, close_budget) = (out.clone(), budget.clone());
                             let input = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)).map(|q|q.message);
                             let output = Box::pin(futures_util::sink::unfold(out,move |out,message| {
-                                let budget = budget.clone();
+                                let (budget,places) = (budget.clone(),places.clone());
                                 async move {
-                                    if let Some(message) = envelope(cid,message) {
-                                        let value = queued(message,&budget).ok_or(())?;
-                                        out.send(value).await.map_err(|_|())?;
+                                    if let Some(message) = envelope(cid,message).filter(|m|m.len()<=MAX_FRAME+64) {
+                                        let place = places.acquire_owned().await.map_err(|_|())?;
+                                        let permit = budget.acquire_many_owned(message.len().max(1) as u32).await.map_err(|_|())?;
+                                        out.push(cid,Queued {message,_permit:permit,_place:Some(place)});
                                     }
                                     Ok::<_,()>(out)
                                 }
@@ -172,7 +260,7 @@ pub async fn serve<E>(
                             // separate control queue could overtake an auth error.
                             let message = close(cid);
                             if let Ok(permit) = close_budget.acquire_many_owned(message.len() as u32).await {
-                                let _ = close_out.send(Queued {message,_permit:permit}).await;
+                                close_out.push(cid,Queued {message,_permit:permit,_place:None});
                             }
                             (cid,current)
                         });
@@ -182,7 +270,8 @@ pub async fn serve<E>(
                         // The Worker closed this phone: end its session, then confirm.
                         if peers.remove(&cid).is_some() {
                             tokio::task::yield_now().await;
-                            if !write(&mut writer,close(cid)).await { break "a write failed or timed out"; }
+                            out.forget(cid);
+                            out.first(close(cid));
                         }
                     }
                     Some(Incoming::Data(cid,message)) => {
@@ -190,22 +279,25 @@ pub async fn serve<E>(
                         let accepted = queued(message,&input_budget).is_some_and(|q|peer.input.try_send(q).is_ok());
                         if !accepted {
                             peers.remove(&cid);
-                            if !write(&mut writer,close(cid)).await { break "a write failed or timed out"; }
+                            out.forget(cid);
+                            out.first(close(cid));
                         }
                     }
                     None => {} // Includes the Worker's plain "pong".
                 }
             }
-            Some(message) = control_rx.recv() => if !write(&mut writer,message).await { break "a write failed or timed out"; },
-            Some(value) = out_rx.recv() => if !write(&mut writer,value.message).await { break "a write failed or timed out"; },
+            Some(message) = control_rx.recv() => out.first(message),
+            // Beside the reading: one device's large message used to hold up everyone's input.
+            () = &mut writing => break "a write failed or timed out",
             Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Ok((cid,current)) = done {
                     if peers.get(&cid).is_some_and(|p|p.generation==current) { peers.remove(&cid); }
                 }
             }
             _ = ping.tick() => {
-                if last_rx.elapsed()>Duration::from_secs(150) { break "nothing arrived for 150 s"; }
-                if !write(&mut writer,Message::text("ping")).await { break "a write failed or timed out"; }
+                // A ping behind a large message hasn't left yet; that write has its own limit.
+                if last_rx.elapsed()>SILENT_FOR && !out.writing.load(Ordering::Relaxed) { break "nothing arrived for 40 s"; }
+                out.first(Message::text("ping"));
             }
         }
     };
@@ -446,5 +538,47 @@ mod tests {
         assert!(f.agent.registered().is_empty());
         assert_eq!(f.dropped.load(Ordering::SeqCst), 1);
         assert!(f.agent.ctx.relay.lock().unwrap().is_none());
+    }
+    #[test]
+    fn devices_take_turns_and_small_messages_go_before_file_chunks() {
+        let (out, budget) = (Outgoing::default(), Arc::new(Semaphore::new(QUEUED_BYTES)));
+        let push = |cid: u32, tag: u8, len: usize| out.push(cid, queued(Message::binary(vec![tag; len]), &budget).unwrap());
+        for tag in 0..3 {
+            push(1, tag, 256 << 10);
+            push(2, 10 + tag, 256 << 10);
+        }
+        push(3, 20, 40);
+        push(3, 21, 40);
+        out.first(close(9));
+        let mut order = vec![];
+        while let Some((m, _)) = out.take() {
+            order.push(match m { Message::Binary(b) => b[0], _ => 99 });
+        }
+        assert_eq!(order, [99, 20, 21, 0, 10, 1, 11, 2, 12]);
+        assert_eq!(budget.available_permits(), QUEUED_BYTES);
+        assert!(out.state.lock().unwrap().peers.is_empty());
+    }
+
+    /// A socket that takes 100 ms for a large message, like a home upload.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_transfer_doesnt_hold_up_another_devices_answers() {
+        let (tx, mut sent) = mpsc::channel::<Message>(1);
+        let mut writer = Box::pin(futures_util::sink::unfold(tx, |tx, message: Message| async move {
+            tokio::time::sleep(Duration::from_millis(message.len() as u64 / 2_600)).await;
+            tx.send(message).await.map(|_| tx)
+        }));
+        let out = Arc::new(Outgoing::default());
+        let run = out.clone();
+        let task = tokio::spawn(async move { run.run(&mut writer).await });
+        let budget = Arc::new(Semaphore::new(QUEUED_BYTES));
+        for _ in 0..WAITING {
+            out.push(1, queued(Message::binary(vec![1; 256 << 10]), &budget).unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let asked = tokio::time::Instant::now();
+        out.push(2, queued(Message::text("answer"), &budget).unwrap());
+        while sent.recv().await != Some(Message::text("answer")) {}
+        assert!(asked.elapsed() <= Duration::from_millis(110), "{:?}", asked.elapsed());
+        task.abort();
     }
 }

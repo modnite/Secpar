@@ -69,6 +69,7 @@ impl Viewer {
     /// A `stream.ready` when the picture differs from the last one this viewer got (or `always`: the
     /// answer to `stream.rate`). `off`: why full colour is off, for a viewer who asked for it.
     fn announce(&mut self, size: (u32, u32), packed: bool, fps: u32, off: Option<&str>, always: bool) {
+        self.shared.every.store(1_000_000 / fps.max(1), Ordering::Relaxed);
         if self.announced == (size, packed, fps) && !always {
             return;
         }
@@ -93,7 +94,9 @@ impl Viewer {
 /// two cables, see [`secpar_host_core::spread`]).
 pub(super) fn pace(shared: &Shared, packets: &[(Header, Vec<u8>)]) {
     let count = packets.len().div_ceil(shared.spread.ms() as usize + 1).max(1);
-    let start = Instant::now();
+    let every = Duration::from_micros(shared.every.load(Ordering::Relaxed) as u64);
+    let shares = shared.peer.lock().unwrap().is_some_and(|p| !shared.link.crosses_relay(&p) && !secpar_host_core::uplink::is_local(p.ip()));
+    let start = shared.turn.next(Instant::now(), packets.len(), every, shares);
     for (index, chunk) in packets.chunks(count).enumerate() {
         if let Some(wait) = (start + Duration::from_millis(index as u64)).checked_duration_since(Instant::now()) {
             std::thread::sleep(wait)
@@ -237,9 +240,12 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                     let watching: usize = lanes.iter().map(|l| l.viewers.len()).sum();
                     eprintln!("secpar: a viewer joined the shared stream ({watching} watching)");
                 }
+                let watched_by = |lanes: &[Lane]| lanes.iter().map(|l| l.viewers.len()).sum::<usize>();
+                let viewers = watched_by(&lanes);
                 for l in &mut lanes {
                     l.viewers.retain(Viewer::keep);
                 }
+                let left = watched_by(&lanes) < viewers;
                 stuck |= !lead_lane(&mut capture, &mut lanes, stuck);
                 let before = lanes.len();
                 lanes.retain(|l| {
@@ -252,6 +258,11 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                 if lanes.len() < before {
                     stuck = false;
                     eprintln!("secpar: {} encoders after a viewer left", lanes.len());
+                }
+                // Viewers that share an encoder because there were too many: with one less, there
+                // is room again.
+                if left && lanes.len() < secpar_host_core::lanes::MAX_LANES {
+                    part(&mut capture, &mut lanes, &mut no_colour);
                 }
                 if listening.is_some() {
                     let mut t = targets.lock().unwrap();
@@ -453,6 +464,19 @@ fn seat(capture: &mut Capture, lanes: &mut Vec<Lane>, v: Viewer, no_colour: &mut
             lanes[i].viewers.push(v);
             eprintln!("secpar: the viewer shares encoder {} ({} kbps)", i + 1, lanes[i].kbps);
         }
+    }
+}
+
+/// Gives a viewer that shares an encoder its own.
+fn part(capture: &mut Capture, lanes: &mut Vec<Lane>, no_colour: &mut bool) {
+    let shares: Vec<Vec<u32>> = lanes.iter().map(|l| l.viewers.iter().map(|v| v.shared.kbps.load(Ordering::Relaxed)).collect()).collect();
+    let Some((i, n)) = secpar_host_core::lanes::split(&shares) else { return };
+    let mut v = lanes[i].viewers.remove(n);
+    (v.started, v.key_asked) = (false, false);
+    let (who, seen) = (v.shared.clone(), lanes[i].frame);
+    seat(capture, lanes, v, no_colour);
+    if let Some((i, _)) = locate(lanes, &who) {
+        lanes[i].frame = secpar_host_core::lanes::later_id(lanes[i].frame, seen); // clients drop older ids
     }
 }
 
