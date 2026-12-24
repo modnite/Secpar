@@ -45,7 +45,9 @@ class VideoDecoder(
     private val inputs = ArrayDeque<Int>()
     @Volatile private var mc: MediaCodec? = null
     private var configureScheduled = false
-    private var retried = false
+    private var tries = 0
+    /** The system has no decoder free, another app holds it: that says nothing about the format. */
+    @Volatile var noneFree = false; private set
     private val stall = StallWatch()
     private val reopens = Reopens()
     /** [decoded] when the decoder now running was opened. */
@@ -182,7 +184,7 @@ class VideoDecoder(
                 val ask = synchronized(lock) {
                     inputs.clear()
                     configureScheduled = false
-                    retried = false
+                    tries = 0
                     frames.reopening(System.nanoTime() / 1000)
                 }
                 if (ask && !dead) onNeedKeyframe()
@@ -228,6 +230,7 @@ class VideoDecoder(
             decodedAtOpen = decoded
             synchronized(lock) { frames.opened(System.nanoTime() / 1000) }
             mc = c
+            noneFree = false
             configuring = null
             name = info.name
             displayHandler.post {
@@ -240,11 +243,11 @@ class VideoDecoder(
             Log.i(TAG, "decoder ${info.name} $codec ${width}x$height@$fps lowLatency=${info.lowLatency}")
         } catch (e: Exception) {
             runCatching { configuring?.release() }
-            // The view can still be held for a moment by the decoder before this one.
-            if (!retried) {
-                retried = true
-                Log.w(TAG, "decoder ${info.name} did not start; trying once more", e)
-                handler.postDelayed({ configure(first) }, 100)
+            noneFree = e is MediaCodec.CodecException && (e.isTransient || e.errorCode == MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE)
+            // The view or the video chip can still be held for a moment by the decoder before this one.
+            if (++tries <= if (noneFree) 10 else 1) {
+                Log.w(TAG, "decoder ${info.name} did not start; trying again", e)
+                handler.postDelayed({ configure(first) }, 100L * minOf(tries, 3))
                 return
             }
             fail("decoder ${info.name}: ${e.message}")

@@ -199,7 +199,7 @@ class PrsPipeline(
     override val stats: StateFlow<Stats> get() = receiver.stats
     val route get() = sock.route
     /** The decoder never showed a picture of this stream: the format is at fault, not a moment's trouble. */
-    val undecodable get() = !closed && !played && surface.isValid
+    val undecodable get() = !closed && !played && !decoder.noneFree && surface.isValid
     override val played get() = decodedBefore || decoder.decoded > 0
     val codec get() = shown.codec
     val decoderName get() = decoder.name
