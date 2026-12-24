@@ -9,6 +9,8 @@ pub mod capture;
 mod convert;
 #[cfg(target_os = "linux")]
 mod clipboard;
+#[cfg(all(test, target_os = "linux"))]
+mod fake_va;
 #[cfg(target_os = "linux")]
 pub mod files;
 pub mod identity;
