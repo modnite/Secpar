@@ -273,10 +273,15 @@ pub struct Audio {
     received_packets: u64,
     decode_errors: u64,
 }
+/// The desktop's sound service has worked since Secpar started.
+#[cfg(target_os = "linux")]
+static HAD_SERVICE: AtomicBool = AtomicBool::new(false);
 impl Audio {
     pub fn new() -> Result<Self, String> {
         #[cfg(target_os = "linux")]
-        return Self::open_desktop_service().or_else(|pulse| {
+        return Self::open_desktop_service().inspect(|_| HAD_SERVICE.store(true, Ordering::Relaxed)).or_else(|pulse| {
+            // The service is restarting. Taking the sound card meanwhile would keep it from coming back.
+            if HAD_SERVICE.load(Ordering::Relaxed) { return Err(pulse); }
             Self::open_cpal().map_err(|alsa| format!("{pulse}. {alsa}"))
         });
         #[cfg(not(target_os = "linux"))]

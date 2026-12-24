@@ -1663,6 +1663,7 @@ impl eframe::App for App {
             // egui's duplicate keyboard events or trigger the escape chord twice.
             if self.wayland_hooked {
                 raw.events.retain(|event|!matches!(event,UiEvent::Key{..}|UiEvent::Copy|UiEvent::Cut|UiEvent::Paste(_)|UiEvent::Text(_)));
+                self.shortcut_key=None;
             }
         }
         #[cfg(target_os="macos")]

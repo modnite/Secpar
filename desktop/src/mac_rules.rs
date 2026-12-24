@@ -113,6 +113,30 @@ pub fn strip(raw: &mut eframe::egui::RawInput) {
     }
 }
 
+/// Which keyboards have the ISO layout. The key tap asks, the window's thread finds out.
+#[derive(Default)]
+pub struct Boards {
+    known: Vec<(i16, bool)>,
+    asked: Option<i16>,
+}
+impl Boards {
+    /// A keyboard not looked up yet counts as the first one.
+    pub fn iso(&mut self, board: i16) -> bool {
+        if let Some((_, iso)) = self.known.iter().find(|(known, _)| *known == board) { return *iso; }
+        self.asked = Some(board);
+        self.known.first().is_some_and(|(_, iso)| *iso)
+    }
+    pub fn learn(&mut self, attached: impl Fn() -> i16, iso: impl Fn(i16) -> bool) {
+        if self.known.is_empty() {
+            let board = attached();
+            self.known.push((board, iso(board)));
+        }
+        if let Some(board) = self.asked.take() {
+            if !self.known.iter().any(|(known, _)| *known == board) { self.known.push((board, iso(board))); }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +198,18 @@ mod tests {
         strip(&mut raw);
         assert_eq!(raw.modifiers, Modifiers::default());
         assert!(matches!(raw.events[..], [Event::PointerButton { modifiers, .. }] if modifiers == Modifiers::default()));
+    }
+    #[test]
+    fn a_new_keyboard_is_looked_up_once_and_counts_as_the_first_until_then() {
+        let looked = std::cell::Cell::new(0);
+        let is_iso = |board| { looked.set(looked.get() + 1); board == 41 };
+        let mut boards = Boards::default();
+        boards.learn(|| 41, is_iso);
+        assert!(boards.iso(41));
+        assert!(boards.iso(40), "not looked up yet");
+        boards.learn(|| 41, is_iso);
+        assert!(!boards.iso(40) && boards.iso(41));
+        boards.learn(|| 41, is_iso);
+        assert_eq!(looked.get(), 2);
     }
 }

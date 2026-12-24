@@ -790,6 +790,9 @@ mod tests {
         assert_eq!(state.overflows,0);
         let mut state=State::default();
         for id in 0..=BACKLOG as u32 {state.submit(frame(id,id==0));}
+        assert_eq!(state.overflows,0,"a burst");
+        state.behind=Instant::now().checked_sub(BEHIND);
+        state.submit(frame(BACKLOG as u32+1,false));
         assert_eq!(state.overflows,1);
     }
     fn frame(id:u32,key:bool) -> VideoFrame {

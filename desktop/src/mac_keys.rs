@@ -10,7 +10,7 @@
 //! The tap runs on a thread of its own with its own run loop, so a busy window cannot stall typing
 //! on the whole Mac: keys pass through whenever the window has not checked in for two seconds.
 use crate::keys::{EscapeKeys, Filter, Output};
-use crate::mac_rules::{modifier_down, position, vk, Access};
+use crate::mac_rules::{Boards, modifier_down, position, vk, Access};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,7 @@ extern "C" {
 extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
     fn KBGetLayoutType(keyboard: i16) -> u32;
+    fn LMGetKbdType() -> u8;
 }
 #[repr(C)]
 struct CFDictionaryKeyCallBacks { _private: [usize; 6] }
@@ -75,6 +76,7 @@ struct Shared {
     escape: EscapeKeys,
     filter: Option<Filter>,
     out: Vec<Output>,
+    boards: Boards,
     wake: Option<Box<dyn Fn() + Send>>,
 }
 impl Shared {
@@ -105,8 +107,7 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, info: *mut c_void) -> Ref 
     let (code, keyboard) = unsafe {
         (CGEventGetIntegerValueField(event, FIELD_KEYCODE) as u16, CGEventGetIntegerValueField(event, FIELD_KEYBOARD) as i16)
     };
-    // SAFETY: a plain lookup by keyboard type.
-    let iso = unsafe { KBGetLayoutType(keyboard) } == ISO;
+    let iso = s.boards.iso(keyboard);
     let Some(vk) = vk(position(code, iso)) else { return event };
     let presses: Vec<bool> = match kind {
         KEY_DOWN => vec![true],
@@ -200,13 +201,16 @@ impl Keyboard {
             if step.start {
                 *allowed = true;
                 let wake = ctx.clone();
-                self.start(Box::new(move || wake.request_repaint()));
+                self.start(Box::new(move || crate::present::draw_once(&wake)));
             }
         }
         let Some(shared) = &self.shared else { return (false, vec![], notice) };
         // SAFETY: plain query.
         let wanted = wanted && unsafe { IsSecureEventInputEnabled() } == 0 && revive();
         let mut s = shared.lock().unwrap();
+        // Looked up here and not in the tap: these calls belong on the window's thread.
+        // SAFETY: plain lookups.
+        s.boards.learn(|| unsafe { LMGetKbdType() } as i16, |board| unsafe { KBGetLayoutType(board) } == ISO);
         let mut out = std::mem::take(&mut s.out);
         if s.escape != escape || (!wanted && s.active) {
             if let Some(mut filter) = s.filter.take() {
