@@ -253,6 +253,8 @@ fun StreamScreen(
     var rideOver by remember { mutableStateOf(false) }
     LaunchedEffect(reconnecting) { rideOver = false; if (reconnecting) { delay(RIDE_OUT_MS); rideOver = true } }
     val riding = reconnecting && !rideOver && pipe != null
+    var wasOnline by remember { mutableStateOf(false) }
+    LaunchedEffect(agent) { if (agent is AgentState.Online) wasOnline = true }
     val ready = (agent is AgentState.Online || riding) && surface != null
     DisposableEffect(controller, ready, surfaces) {
         if (ready) {
@@ -803,9 +805,15 @@ fun StreamScreen(
                 TypingField(send, toolbar.bar) { toolbar.barTick++ }
             }
         }
-        (ui as? StreamUi.Failed)?.let { f ->
+        ((ui as? StreamUi.Failed) ?: connectionFailure(agent, wasOnline, rideOver)?.takeIf { front }?.let { StreamUi.Failed(it, "") })?.let { f ->
             if (!front) { LaunchedEffect(f) { onBack() }; return@let }
-            Failure(f, retry = { attempt++ }, back = onBack)
+            Failure(f, retry = {
+                attempt++
+                if (agent !is AgentState.Online) {
+                    rideOver = false; wasOnline = false
+                    scope.launch { session.conn.hello(session.pc.token, android.os.Build.MODEL) }
+                }
+            }, back = onBack)
         }
     }
 }
@@ -820,6 +828,9 @@ internal fun Failure(f: StreamUi.Failed, retry: () -> Unit, back: () -> Unit) {
         "busy" -> R.string.pcr_s2_err_busy
         "connection_limit" -> R.string.secpar_connection_limit
         "no_decoder" -> R.string.pcr_s2_err_no_decoder
+        "unreachable" -> R.string.pcr_conn_unreachable
+        "removed" -> R.string.pcr_conn_revoked
+        "cert" -> R.string.pcr_cert_mismatch
         else -> R.string.pcr_s2_err_timeout
     }
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
@@ -871,6 +882,19 @@ private fun HostCursor(pipe: PrsPipeline?, pointer: LocalPointer, shape: HostPoi
         }
         }
     }
+}
+
+/**
+ * What to say when the control connection is why nothing streams, or null while it may still come by
+ * itself: a first connection that failed isn't tried again, a lost one is for as long as the page is open.
+ */
+internal fun connectionFailure(agent: AgentState, wasOnline: Boolean, rideOver: Boolean): String? = when ((agent as? AgentState.Failed)?.reason) {
+    null -> "unreachable".takeIf { rideOver && agent is AgentState.Connecting }
+    com.pcremote.agent.FailReason.UNREACHABLE -> "unreachable".takeIf { rideOver || !wasOnline }
+    com.pcremote.agent.FailReason.DISCONNECTED -> null // the page is closing
+    com.pcremote.agent.FailReason.REVOKED, com.pcremote.agent.FailReason.UNAUTHORIZED -> "removed"
+    com.pcremote.agent.FailReason.CERT_MISMATCH -> "cert"
+    else -> "unreachable"
 }
 
 private data class Pic(val left: Int, val top: Int, val w: Int, val h: Int)
