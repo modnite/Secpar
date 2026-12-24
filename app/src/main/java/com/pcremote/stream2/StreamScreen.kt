@@ -32,6 +32,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.motionEventSpy
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
@@ -81,6 +82,7 @@ private fun offeredCodecs(settings: SettingsModel): List<String> =
     CodecPicker.offer(CodecPicker.supported(), settings.codec, settings.failedCodec(com.pcremote.BuildConfig.VERSION_CODE))
 
 /** Screen mode on our own engine: fullscreen video, trackpad or direct touch, keyboard, PC cursor. */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 fun StreamScreen(
     pcId: String,
@@ -711,10 +713,10 @@ fun StreamScreen(
                 shapeNow != null -> androidx.compose.ui.input.pointer.PointerIcon(hostPointer.icon(shapeNow, iconStep / 8f))
                 else -> androidx.compose.ui.input.pointer.PointerIcon.Default
             }
-            Box(Modifier.fillMaxSize().pointerHoverIcon(hoverIcon).freeMouse(
+            val touchpad = remember { TouchpadWatch() }
+            Box(Modifier.fillMaxSize().pointerHoverIcon(hoverIcon).motionEventSpy(touchpad::see).freeMouse(
                 androidx.compose.ui.geometry.Rect(pic.left.toFloat(),pic.top.toFloat(),(pic.left+pic.w).toFloat(),(pic.top+pic.h).toFloat()),
-                                if (e.touchesTaken()) { view = false; hold?.cancel(); emit(trackpad.cancel() + direct.cancel()); continue }
-                zoom,desktop,{capture.forwarding},{hardwarePointerInView=it;capture.pointerInPicture(it)},{capture.pictureClicked()}
+                zoom,desktop,{capture.forwarding},{hardwarePointerInView=it;capture.pointerInPicture(it)},{capture.pictureClicked()},touchpad
             ).pointerInput(toolbar.trackpad, pic, pointer, streaming.w, streaming.h) {
                 kotlinx.coroutines.coroutineScope {
                     val gestures = this
@@ -727,7 +729,8 @@ fun StreamScreen(
                         awaitPointerEventScope {
                             while (true) {
                                 val e = awaitPointerEvent()
-                                if (e.changes.any { it.type == androidx.compose.ui.input.pointer.PointerType.Mouse }) continue
+                                if (e.changes.any { it.type == androidx.compose.ui.input.pointer.PointerType.Mouse } || touchpad.active) continue
+                                if (e.touchesTaken()) { view = false; hold?.cancel(); emit(trackpad.cancel() + direct.cancel()); continue }
                                 hardwarePointerInView = false
                                 val t = e.changes.firstOrNull()?.uptimeMillis ?: 0L
                                 val down = e.changes.filter { it.pressed }
@@ -912,3 +915,7 @@ private const val BACK_AGAIN_MS = 3_000L
 /** Asks for a camera on the host, in the size chosen in Settings when the host has it. */
 private fun camStart(agent: Any?, settings: com.pcremote.settings.SettingsModel) = Msg.DevStart("cam",
     if (settings.camHeight == 1080 && (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("cam1080") == true) 1080 else null)
+/** Touch and mouse, a captured mouse, a captured touchpad, controller sticks. */
+private const val UNBUFFERED = android.view.InputDevice.SOURCE_CLASS_POINTER or android.view.InputDevice.SOURCE_CLASS_TRACKBALL or
+    android.view.InputDevice.SOURCE_CLASS_POSITION or android.view.InputDevice.SOURCE_CLASS_JOYSTICK
+
