@@ -60,8 +60,9 @@ internal class AAudioOut private constructor(private val rate: Int, private val 
     override fun play() { check(AAudioNative.start(h) >= 0) { "AAudio start failed" } }
     override fun reset() {
         underrunsBefore += AAudioNative.underruns(h)
-        AAudioNative.close(h)
-        h = AAudioNative.open(rate, bufferFrames)
+        release()
+        val opened = AAudioNative.open(rate, bufferFrames)
+        synchronized(this) { h = opened }
         check(h != 0L && AAudioNative.mmapUsed(h)) { "AAudio reopen failed" } // the player restarts and may fall back
     }
     override fun playedFrames() = AAudioNative.framesRead(h)
@@ -70,12 +71,17 @@ internal class AAudioOut private constructor(private val rate: Int, private val 
     // the write position forward: every later write lands behind it, silently.
     override fun behind() = AAudioNative.framesWritten(h) < AAudioNative.framesRead(h)
     override fun underruns() = underrunsBefore + AAudioNative.underruns(h)
-    override fun describe(): String {
+    // The stream menu asks from the UI thread; a stream closed meanwhile would crash the app.
+    @Synchronized override fun describe(): String {
+        if (h == 0L) return "AAudio MMAP, not open"
         val latency = AAudioNative.latencyUs(h)
         return "AAudio MMAP, burst ${AAudioNative.burst(h) * 1000 / rate} ms" +
             (if (latency >= 0) ", output delay ${latency / 1000} ms" else "")
     }
-    override fun release() { if (h != 0L) AAudioNative.close(h); h = 0 }
+    override fun release() {
+        val old = synchronized(this) { h.also { h = 0 } }
+        if (old != 0L) AAudioNative.close(old)
+    }
 
     companion object {
         fun open(rate: Int, bufferFrames: Int): AAudioOut? {
