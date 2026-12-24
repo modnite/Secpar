@@ -18,5 +18,6 @@ class SoundPauseTest {
         assertEquals(1, Receiver.reportBytes(1, 0, 0, 0, 0, muted = true)[16].toInt())
         assertEquals(2, Receiver.reportBytes(1, 0, 0, 0, 0, wired = true)[16].toInt())
         assertEquals(3, Receiver.reportBytes(1, 0, 0, 0, 0, muted = true, wired = true)[16].toInt())
+        assertEquals(4, Receiver.reportBytes(1, 0, 0, 0, 0, twice = true)[16].toInt())
     }
 }

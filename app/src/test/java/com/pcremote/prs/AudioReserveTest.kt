@@ -22,4 +22,15 @@ class AudioReserveTest {
         assertEquals(30, r.ms)
         assertEquals(1440, r.frames(48_000))
     }
+
+    @Test fun aSilentHostDoesNotGrowIt() {
+        val r = AudioReserve()
+        r.ranDry(1_000_000)
+        r.ranDry(5_000_000)
+        assertEquals(50, r.ms)
+        r.hostWasSilent()
+        assertEquals(30, r.ms)
+        r.ranDry(9_000_000)
+        assertEquals("the one before still counts", 50, r.ms)
+    }
 }
