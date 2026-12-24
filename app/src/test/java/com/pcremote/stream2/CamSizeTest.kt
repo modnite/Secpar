@@ -39,4 +39,13 @@ class CamSizeTest {
         assertEquals(false, CamCapture.upsideDown(90, 90, back))
         assertEquals(listOf(false, false), listOf(0, 180).map { CamCapture.upsideDown(0, it, external) })
     }
+
+    @Test fun theMicrophoneLevelFillsTheBarFromSixtyDecibels() {
+        val loud = ByteArray(1920); loud[101] = 0x80.toByte() // one sample of -32768
+        assertEquals(1f, MicCapture.peak(loud), 0f)
+        assertEquals(0f, MicCapture.peak(ByteArray(1920)), 0f)
+        assertEquals(0f, com.pcremote.settings.levelBar(0f), 0f)
+        assertEquals(0.5f, com.pcremote.settings.levelBar(0.0316f), 0.01f)
+        assertEquals(1f, com.pcremote.settings.levelBar(1f), 0f)
+    }
 }

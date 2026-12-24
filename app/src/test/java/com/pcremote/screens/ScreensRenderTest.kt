@@ -213,6 +213,15 @@ class ScreensRenderTest {
         home(HomeTab.SETTINGS, cards, AccountUi(ready = true))()
     }
 
+    private fun deviceTest(state: String): @Composable () -> Unit = {
+        com.pcremote.settings.ReviewDeviceTest.state = state
+        androidx.compose.runtime.DisposableEffect(state) { onDispose { com.pcremote.settings.ReviewDeviceTest.state = "" } }
+        Column(Modifier.fillMaxSize().background(com.pcremote.ui.theme.LocalMidnight.current.bg).padding(16.dp)) {
+            com.pcremote.settings.DeviceRow("Microphone", false, "", MICS[0].label, MICS.map { it.label }) {}
+            com.pcremote.settings.DeviceRow("Camera", true, "", CAMS[0].label, CAMS.map { it.label }) {}
+        }
+    }
+
     @Composable private fun devicesAlone(top: Boolean) {
         com.pcremote.ui.components.ReviewHint.open = "dropdown:Microphone"
         Column(Modifier.fillMaxSize().background(com.pcremote.ui.theme.LocalMidnight.current.bg).padding(20.dp)) {
@@ -286,6 +295,11 @@ class ScreensRenderTest {
         "stream-pinned-page" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.STATS, x = 400, pinned = true),
         "stream-sound" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.AUDIO, x = 200),
         "dropdown-mic-settings" to devicesOpen("Microphone"),
+        // No dropdown open: the page with both tests as they look then.
+        "device-test-on" to deviceTest("on"),
+        "device-test-wait" to deviceTest("wait"),
+        "device-test-quiet" to deviceTest("quiet"),
+        "device-test-error" to deviceTest("error"),
         "dropdown-cam-settings" to devicesOpen("Camera"),
         "dropdown-mic-stream" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.MIC_SOURCE, x = 200),
         "dropdown-cam-stream" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.CAM_SOURCE, x = 200),

@@ -403,9 +403,9 @@ fun StreamScreen(
     }
     // Capture from the source chosen in Settings or the stream bar.
     val startMic: () -> MicCapture = {
-        MicCapture(ctx, settings.micSource, { currentPipe?.sendMic(it) }) { reason ->
+        MicCapture(ctx, settings.micSource, { currentPipe?.sendMic(it) }, { reason ->
             scope.launch { session.send(Msg.DevStop("mic")); micStopped(reason) }
-        }
+        })
     }
     val startCam: () -> CamCapture = {
         CamCapture(ctx, settings.camSource, { currentPipe?.camStep ?: com.pcremote.prs.CamRate.STEPS[0] }, { currentPipe?.sendCam(it) }) { reason ->

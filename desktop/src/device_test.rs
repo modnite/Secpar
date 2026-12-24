@@ -84,7 +84,8 @@ pub fn button(ui: &mut egui::Ui, camera: bool, source: &str, cleaning: mic::Clea
     if slot.as_ref().is_some_and(|r| { let r = r.lock().unwrap(); r.stop && r.problem.is_none() }) {
         *slot = None;
     }
-    let on = slot.is_some();
+    // After a problem the button tries again.
+    let on = slot.as_ref().is_some_and(|r| r.lock().unwrap().problem.is_none());
     let clicked = ui.button(if on { "Stop" } else { "Test" }).clicked();
     let changed = slot.as_ref().is_some_and(|r| r.lock().unwrap().what != what);
     if clicked || changed {
