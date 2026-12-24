@@ -131,6 +131,8 @@ pub struct Shared {
     times: Mutex<secpar_stream::delay::HostTimes>,
     /// The client isn't playing the sound, by its last report.
     muted: AtomicBool,
+    /// The client lost packets lately and wants its sound twice, by its last report.
+    twice: AtomicBool,
     /// How long this viewer's packets are spread over.
     spread: secpar_host_core::spread::Spread,
     /// Where MIC packets go, and the friend's gate that may take the microphone away.
@@ -169,6 +171,7 @@ impl Shared {
             host_delay: Mutex::default(),
             times: Mutex::default(),
             muted: AtomicBool::new(false),
+            twice: AtomicBool::new(false),
             spread: Default::default(),
             mic: None,
             cam: None,
@@ -505,6 +508,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
             }
             Type::Report => {
                 sh.muted.store(secpar_host_core::sound::report_muted(&p), Ordering::Relaxed);
+                sh.twice.store(secpar_host_core::sound::report_twice(&p), Ordering::Relaxed);
                 if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
                     let host = sh.host_delay.lock().unwrap().take_ms();
                     let seen = secpar_host_core::spread::Seen {
@@ -2139,7 +2143,10 @@ impl StreamSession {
                         audio::run(audio::Wasapi::open, feed.stop(), |opus, us| feed.send(opus, us));
                     });
                 });
-                let _ = sound.play(&ash.stop, &ash.muted, |n, packet| ash.send(hdr(Type::Audio, n), packet));
+                let _ = sound.play(&ash.stop, &ash.muted, &ash.twice, |n, packet, before| {
+                    let (flags, packet) = secpar_stream::sound::packet(packet, before);
+                    ash.send(Header { flags, ..hdr(Type::Audio, n) }, &packet)
+                });
             }));
         }
         Ok((ready.msg(info.picture, packed, colour_off.filter(|_| p.chroma444)), StreamSession { sh, threads, rect: p.rect.clone(), cap: None }))

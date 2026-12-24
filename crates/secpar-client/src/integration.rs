@@ -55,7 +55,7 @@ async fn streams_with_packet_loss_and_sends_authenticated_input() {
         let (mut audio_notice,mut clipboard,mut negotiated)=(false,false,false);
         loop {
             let event=ev_rx.recv().await.unwrap();
-            if let Event::Audio{ref packet,..}=event {assert_eq!(packet,&vec![1,2,3]);heard_audio=true;}
+            if let Event::Audio{ref sound,..}=event {assert_eq!(sound.opus,[1,2,3]);heard_audio=true;}
             if let Event::AudioUnavailable(ref msg)=event {assert_eq!(msg,"Synthetic audio source unavailable");audio_notice=true;}
             if let Event::Clipboard(ref text)=event {assert_eq!(text,"Host clipboard fixture");clipboard=true;}
             if let Event::StreamInfo{width,height,fps}=event {assert_eq!((width,height,fps),(320,240,60));negotiated=true;}
@@ -140,8 +140,8 @@ async fn paused_ui(direct:bool) {
         let video_sink:Option<Arc<dyn Fn(crate::receiver::VideoFrame)+Send+Sync>>=direct.then(||Arc::new(move|frame:crate::receiver::VideoFrame| {
             assert_eq!(frame.data,vec![93;128]);decoded.fetch_add(1,Ordering::Relaxed);
         }) as Arc<dyn Fn(crate::receiver::VideoFrame)+Send+Sync>);
-        let client=tokio::spawn(session::run(connection,Options{discover_public:false,clipboard:false,audio:true,audio_sink:Some(Arc::new(move|packet,_|{
-            assert_eq!(packet,vec![1,2,3]);heard.fetch_add(1,Ordering::Relaxed);
+        let client=tokio::spawn(session::run(connection,Options{discover_public:false,clipboard:false,audio:true,audio_sink:Some(Arc::new(move|sound|{
+            assert_eq!(sound.opus,[1,2,3]);heard.fetch_add(1,Ordering::Relaxed);
         })),video_sink,..Default::default()},rx,events));
         if direct {while video_packets.load(Ordering::Relaxed)==0 {tokio::task::yield_now().await;}}
         else {loop {if matches!(ui.recv().await,Some(Event::Video(_))){break;}}}

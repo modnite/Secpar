@@ -34,7 +34,7 @@ fun stripText(s: StripStats): String {
     if (s.decoder.isNotEmpty()) {
         // As the desktop strip: decoded against drawn shows frames the screen never got.
         val decoder = if (s.fullColour) "${s.decoder} · 4:4:4" else s.decoder
-        parts += if (s.decodedFps >= 0) String.format(Locale.ROOT, "%.0f decoded · %.0f drawn fps · %s", s.decodedFps, s.drawnFps, decoder) else decoder
+        parts += if (s.decodedFps >= 0) String.format(Locale.ROOT, "%.0f decoded · %.0f drawn fps   ·   %s", s.decodedFps, s.drawnFps, decoder) else decoder
     }
     lossText(s.downLossPct, s.upLossPct)?.let { parts += it }
     return parts.joinToString("   ·   ")

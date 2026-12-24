@@ -353,6 +353,11 @@ pub async fn dispatch(app: Arc<App>, cmd: String, args: Value) -> Result<Value, 
             }
             to_value(result?)
         }
+        // How far install_update's download is, and whether Setup gave up on what it was given.
+        "update_progress" => {
+            let (done, total, failed) = crate::update::progress();
+            Ok(serde_json::json!({"done": done, "total": total, "failed": failed}))
+        }
         _ => Err(format!("unknown command {cmd}")),
     }
 }

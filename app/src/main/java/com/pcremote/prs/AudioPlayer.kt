@@ -24,6 +24,12 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
     private var previousLeft = 0
     private var previousRight = 0
     private var gapCaptureUs: Long? = null
+    /** Packets missing before the one at [gapCaptureUs]. */
+    private var gapPackets = 0
+    private val guess = PcmGuess()
+    private var guessedPackets = 0
+    /** When the last real packet was written, in µs. */
+    private var heardAtUs = 0L
     private var firstBufferedAtUs: Long? = null
     private var lastPacketId: Int? = null
     private var lastCaptureUs = 0L
@@ -55,7 +61,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
     /** Audio held before playback restarts after a run-dry; grows on a jittery path. */
     private val reserve = AudioReserve()
     private var trimmedPackets = 0
-    internal fun diagnostics() = "submitted=$submittedPackets decoded=$decodedFrames accepted=$acceptedFrames overflow=${overflowPackets.get()} firstOverflow=[$firstOverflow] stale=$staleFrames incomplete=$incompleteWrites timelineMisses=$timelineMisses recoveries=$recoveries audioFailures=$audioFailures recoveryDrops=$recoveryDrops pending=${pending.get()} codecTimestampOffsetUs=$codecTimestampOffsetUs"
+    internal fun diagnostics() = "submitted=$submittedPackets decoded=$decodedFrames accepted=$acceptedFrames overflow=${overflowPackets.get()} firstOverflow=[$firstOverflow] stale=$staleFrames incomplete=$incompleteWrites timelineMisses=$timelineMisses recoveries=$recoveries audioFailures=$audioFailures recoveryDrops=$recoveryDrops filledMs=${guessedPackets * 10} pending=${pending.get()} codecTimestampOffsetUs=$codecTimestampOffsetUs"
     /** Output device and counters, for the stream menu's Audio page. */
     fun details(): String {
         val output = runCatching { track?.describe() }.getOrNull()
@@ -143,7 +149,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         track = AAudioOut.open(RATE, AAUDIO_BUFFER_FRAMES) ?: TrackOut(RATE, bufferBytes(min), PRIME_FRAMES)
         Log.i(TAG, "start decoder=${codec!!.name} output=[${track!!.describe()}] primeFrames=$PRIME_FRAMES")
         pump = exec.scheduleWithFixedDelay({
-            if (!dead) runCatching { drain(codec!!, track!!, 0) }
+            if (!dead) runCatching { drain(codec!!, track!!, 0); fillGap(track!!) }
                 .onFailure { recoverAudio(it) }
         }, 5, 5, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
@@ -154,7 +160,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         if (System.nanoTime() < retryAfterNs) { recoveryDrops++; return }
         inputAgeUs = captureToLocalUs(packet.captureUs)?.let { System.nanoTime() / 1000 - it } ?: 0
         if (lastPacketId?.let { packet.id - it <= 0 } == true) return
-        if (lastPacketId?.let { packet.id - it > 1 } == true) gapCaptureUs = packet.captureUs
+        lastPacketId?.let { if (packet.id - it > 1) { gapCaptureUs = packet.captureUs; gapPackets = packet.id - it - 1 } }
         if (lastPacketId?.let { SoundPause.before(it, lastCaptureUs, packet.id, packet.captureUs) } == true) pauseCaptureUs = packet.captureUs
         lastPacketId = packet.id; lastCaptureUs = packet.captureUs
         if (codec == null) start()
@@ -185,7 +191,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         drain(c, t, 1_000)
         if (System.nanoTime() - statsAt >= 5_000_000_000) {
             val queued = queuedFrames(t)
-            Log.i(TAG, "queuedMs=${queued * 1000 / RATE} underruns=${t.underruns()} shortWrites=${writer.shortWrites} zeroWrites=${writer.zeroWrites} inputWaits=$inputWaits pendingPackets=${pending.get()} overflowPackets=${overflowPackets.get()} recoveries=$recoveries audioFailures=$audioFailures recoveryDrops=$recoveryDrops trimmed=$trimmedPackets staleFrames=$staleFrames captureAgeMs=${lastQueuedAgeUs / 1000} inputAgeMs=${inputAgeUs / 1000} decodedAgeMs=${decodedAgeUs / 1000} codecTimestampOffsetMs=${codecTimestampOffsetUs / 1000} timelineMisses=$timelineMisses output=[${t.describe()}]")
+            Log.i(TAG, "queuedMs=${queued * 1000 / RATE} underruns=${t.underruns()} shortWrites=${writer.shortWrites} zeroWrites=${writer.zeroWrites} inputWaits=$inputWaits pendingPackets=${pending.get()} overflowPackets=${overflowPackets.get()} recoveries=$recoveries audioFailures=$audioFailures recoveryDrops=$recoveryDrops trimmed=$trimmedPackets filledMs=${guessedPackets * 10} staleFrames=$staleFrames captureAgeMs=${lastQueuedAgeUs / 1000} inputAgeMs=${inputAgeUs / 1000} decodedAgeMs=${decodedAgeUs / 1000} codecTimestampOffsetMs=${codecTimestampOffsetUs / 1000} timelineMisses=$timelineMisses output=[${t.describe()}]")
             statsAt = System.nanoTime()
         }
     }
@@ -215,16 +221,22 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
                 if (decision.discard) { staleFrames++; continue }
                 if (pauseCaptureUs?.let { hostCaptureUs >= it } == true) {
                     pauseCaptureUs = null
+                    if (guess.count > 0) reserve.hostWasSilent()
                     // Start afresh before writing: what is written behind the output's position is lost.
                     if (playing && (queued == 0L || t.behind())) resetOutput(t, "host-silent", decodedAgeUs, queued)
                 }
                 // A low-latency output reads at exactly the incoming rate, so a backlog from startup or a
                 // network burst would stay for good. Skip a packet instead; the next one is blended in.
                 if (playing) reserve.playing(nowUs)
-                if (playing && t.trims && queued > TRIM_ABOVE_FRAMES.coerceAtLeast(reserve.frames(RATE) + RATE / 100)) { trimmedPackets++; gapCaptureUs = hostCaptureUs; continue }
+                if (playing && t.trims && queued > TRIM_ABOVE_FRAMES.coerceAtLeast(reserve.frames(RATE) + RATE / 100)) { trimmedPackets++; gapCaptureUs = hostCaptureUs; gapPackets = 0; continue }
                 if (muted) java.util.Arrays.fill(pcm, 0, info.size, 0)
                 else if (volume < 1f) PcmGain.apply(pcm, info.size, volume)
-                if (gapCaptureUs?.let { hostCaptureUs >= it } == true) {
+                val afterGap = gapCaptureUs?.let { hostCaptureUs >= it } == true
+                // Of the lost packets, those already guessed while waiting aren't played again.
+                if (afterGap && playing) while (guess.count < minOf(gapPackets, PcmGuess.MAX) && queuedFrames(t) < FILL_BELOW_FRAMES) {
+                    if (!writeGuess(t, fade = gapPackets > PcmGuess.MAX)) break
+                }
+                if (afterGap || (guess.count > 0 && playing)) {
                     PcmFade.bridge(pcm, info.size, previousLeft, previousRight)
                     gapCaptureUs = null
                 } else if (fading) PcmFade.bridge(pcm, info.size)
@@ -243,7 +255,10 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
                     if (healthySinceNs == 0L) healthySinceNs = nowNs
                     if (nowNs - healthySinceNs >= 1_000_000_000L) failureStreak = 0
                 }
-                if (!dead && playing && t.behind()) { reserve.ranDry(System.nanoTime() / 1000); resetOutput(t, "output-behind", decodedAgeUs); continue }
+                val counted = guess.count > 0
+                guess.heard(pcm, info.size)
+                heardAtUs = System.nanoTime() / 1000
+                if (!dead && playing && t.behind()) { if (!counted) reserve.ranDry(System.nanoTime() / 1000); resetOutput(t, "output-behind", decodedAgeUs); continue }
                 if (!dead && accepted * 4 < info.size) { incompleteWrites++; staleFrames++; resetOutput(t, "incomplete-write", decodedAgeUs); continue }
                 if (info.size >= 4) {
                     previousLeft = PcmFade.sample(pcm, info.size - 4)
@@ -259,6 +274,24 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         }
     }
 
+    /** Nothing arrived and the output is about to run dry: a guess instead of a click. */
+    private fun fillGap(t: PcmOut) {
+        val nowUs = System.nanoTime() / 1000
+        if (!playing || guess.count >= PcmGuess.MAX || nowUs - heardAtUs < LATE_US || t.behind() || queuedFrames(t) >= PcmGuess.FRAMES) return
+        val first = guess.count == 0
+        if (writeGuess(t, fade = true) && first) reserve.ranDry(nowUs)
+    }
+
+    private fun writeGuess(t: PcmOut, fade: Boolean): Boolean {
+        val data = guess.next(fade) ?: return false
+        val deadlineUs = System.nanoTime() / 1000 + WRITE_WAIT_US
+        writer.write(data, data.size, { !dead && System.nanoTime() / 1000 <= deadlineUs }, { Thread.sleep(1) }) { d, offset, size -> t.write(d, offset, size) }
+        previousLeft = PcmFade.sample(data, data.size - 4)
+        previousRight = PcmFade.sample(data, data.size - 2)
+        guessedPackets++
+        return true
+    }
+
     private fun queuedFrames(t: PcmOut) = if (playing) (t.queuedFrames() ?: (writer.writtenFrames - t.playedFrames())).coerceAtLeast(0) else writer.writtenFrames
 
     // AudioTrack resumes when fresh PCM arrives. Flushing on its cumulative
@@ -270,6 +303,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         playing = false
         fading = true
         previousLeft = 0; previousRight = 0
+        guess.clear()
         firstBufferedAtUs = null
         recoveries++
     }
@@ -285,6 +319,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         previousLeft = 0; previousRight = 0
         firstBufferedAtUs = null
         gapCaptureUs = null; pauseCaptureUs = null
+        guess.clear()
     }
 
     private fun recoverAudio(failure: Throwable) {
@@ -312,6 +347,10 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         private const val AAUDIO_BUFFER_FRAMES = RATE / 10
         /** Above this a low-latency output drops a packet: about 30 to 40 ms stays queued. */
         private const val TRIM_ABOVE_FRAMES = RATE * 40 / 1000
+        /** No packet for this long, with less than 10 ms left to play, counts as a gap. */
+        private const val LATE_US = 15_000L
+        /** Lost packets aren't filled in on top of this much: the sound would only come later. */
+        private const val FILL_BELOW_FRAMES = RATE * 50 / 1000
         /** How long a write waits for room in the output. */
         private const val WRITE_WAIT_US = 40_000L
 

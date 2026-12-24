@@ -44,11 +44,13 @@ pub struct Settings {
     pub accent:design::Accent,
     /// The colour picked for the Custom accent.
     pub accent_custom:[u8;3],
+    /// Stats for nerds stays over the stream, whatever else is clicked.
+    pub stats_pinned:bool,
     #[serde(skip)] pub active_decoder:Option<String>,
     #[serde(skip)] note:String,
 }
 impl Default for Settings {
-    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,active_decoder:None,note:String::new()}}
+    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,stats_pinned:false,active_decoder:None,note:String::new()}}
 }
 /// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
 pub(crate) const CONTROLLERS:[(&str,&str);3]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense")];

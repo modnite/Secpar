@@ -232,14 +232,15 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                                         style = com.pcremote.ui.theme.displayStyle(16), maxLines = 1, softWrap = false)
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    if (update.busy) CircularProgressIndicator(Modifier.size(11.dp), color = c.textDim, strokeWidth = 1.5.dp)
-                                    Text(update.line(), color = when { update.failed -> c.warn; update.release != null -> c.accent; else -> c.textDim },
+                                    if (update.busy && !update.downloading) CircularProgressIndicator(Modifier.size(11.dp), color = c.textDim, strokeWidth = 1.5.dp)
+                                    Text(update.line(), color = when { update.failed -> c.warn; update.release != null && !update.busy -> c.accent; else -> c.textDim },
                                         style = MaterialTheme.typography.bodySmall)
                                 }
                             }
                             if (updateReady) PrimaryButton("Install ${update.release?.version?.replace('-', ' ').orEmpty()}", updates, compact = true)
                             else GhostButton("Check now", { com.pcremote.update.Updater.checkNow(ctx) }, compact = true, enabled = !update.busy)
                         }
+                        com.pcremote.update.DownloadBar(update)
                         LinkRow(R.string.pcr_help) { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(HELP_URL))) }
                         LinkRow(R.string.pcr_source) { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(REPO_URL))) }
                     }

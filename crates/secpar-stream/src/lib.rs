@@ -6,6 +6,7 @@ pub mod frame;
 mod gf;
 pub mod header;
 pub mod nack;
+pub mod sound;
 pub mod timing;
 pub mod delay;
 pub mod uplink;

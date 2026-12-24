@@ -39,6 +39,8 @@ data class AudioPacket(val id: Int, val captureUs: Long, val opus: ByteArray)
 data class Cursor(val x: Int, val y: Int, val visible: Boolean)
 data class Stats(val rttMs: Int = 0, val lossPct: Float = 0f, val kbps: Int = 0, val fps: Int = 0, val dropped: Int = 0, val jitterMs: Int = 0, val decodeMs: Int = 0,
     val invalidPackets: Int = 0, val processPeakMs: Int = 0, val packetBacklog: Int = 0, val socketDrops: Int = 0, val audioMissing: Int = 0, val audioReordered: Int = 0,
+    /** Lost sound packets that came inside the next one. */
+    val audioSpares: Int = 0,
     /** Loss host to here over the last stats sample, and here to host (-1 from hosts before 4.3.2). */
     val downLossPct: Float = 0f, val upLossPct: Float = -1f,
     /** The delay up to a frame's arrival, once it is known. */
@@ -113,6 +115,8 @@ class Receiver(
     private var lastAudioId: Int? = null
     private var audioMissing = 0
     private var audioReordered = 0
+    private var audioSpares = 0
+    private var lostAtUs: Long? = null
     private var statFrames = 0
     private var statBytes = 0L
     private var invalidPackets = 0
@@ -218,14 +222,18 @@ class Receiver(
         statBytes += len
         when (h.typ) {
             Prs.VIDEO, Prs.FEC -> { lastVideoUs = nowUs; assembler.onShard(h, plain, nowUs) }
-            Prs.AUDIO -> if (plain.size > 8) {
-                val gap = lastAudioId?.let { h.frameId - it - 1 }
+            Prs.AUDIO -> for (piece in PairedSound.pieces(h.frameId, h.flags, plain)) {
+                val gap = lastAudioId?.let { piece.id - it - 1 }
+                if (piece.id != h.frameId) { // the spare of the packet before: only needed if that one is missing
+                    if (gap == null || gap < 0) continue
+                    audioSpares++
+                }
                 if (gap != null) {
                     if (gap >= 0) audioMissing += gap
                     else audioReordered++
                 }
-                if (lastAudioId == null || h.frameId - lastAudioId!! > 0) lastAudioId = h.frameId
-                listener.onAudio(AudioPacket(h.frameId, ByteBuffer.wrap(plain).getLong(0), plain.copyOfRange(8, plain.size)))
+                if (gap == null || gap >= 0) lastAudioId = piece.id
+                listener.onAudio(piece)
             }
             Prs.CURSOR -> if (plain.size >= 5) {
                 val b = ByteBuffer.wrap(plain)
@@ -279,7 +287,7 @@ class Receiver(
             val secs = (nowUs - lastStatsUs) / 1e6
             _stats.value = Stats((rttUs / 1000).toInt(), lossPermille / 10f, (statBytes * 8 / 1000 / secs).toInt(),
                 (statFrames / secs).toInt(), assembler.dropped, (jitterUs / 1000).toInt(), decodeMs,
-                invalidPackets, (processPeakUs / 1000).toInt(), transport.backlog(), transport.droppedPackets(), audioMissing = audioMissing, audioReordered = audioReordered,
+                invalidPackets, (processPeakUs / 1000).toInt(), transport.backlog(), transport.droppedPackets(), audioMissing = audioMissing, audioReordered = audioReordered, audioSpares = audioSpares,
                 downLossPct = if (statExpected > 0) (statMissing * 1000 / statExpected).coerceAtMost(1000) / 10f else 0f, upLossPct = upLoss.pct(), arrival = delay.arrival())
             statExpected = 0; statMissing = 0
             listener.onStats(_stats.value)
@@ -326,10 +334,12 @@ class Receiver(
             expected = maxSeq - periodStartSeq
             if (expected > 0) { statExpected += expected; statMissing += (expected - periodReceived).coerceAtLeast(0) }
             lossPermille = if (expected <= 0) 0 else ((expected - periodReceived).coerceAtLeast(0) * 1000L / expected).toInt().coerceAtMost(1000)
+            if (expected > periodReceived) lostAtUs = lastReportUs
             periodStartSeq = maxSeq; periodReceived = 0
         }
         val queueMs = queue.takeMs()
-        send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt(), queueMs, expected, !soundOn, wired))
+        send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt(), queueMs, expected, !soundOn, wired,
+            twice = lostAtUs?.let { lastReportUs - it < PairedSound.TWICE_FOR_US } == true))
         transport.onArrivals(0, 0)
         listener.onLink(maxOf(lossPermille, (upLoss.pct() * 10).toInt()), queueMs, (rttUs / 1000).toInt())
     }
@@ -355,10 +365,11 @@ class Receiver(
     companion object {
         /** Bytes 12-13: frame queueing delay, ms ([QueueDelay]); hosts before 4.2.0-r22 ignore it. */
         /** [packets]: how many packets the report covers, so the host judges loss by packets, not by sparse reports.
-         * Byte 16, bit 0 ([muted]): the sound isn't played here, so the host sends none. Bit 1 ([wired]): this device is on a cable. */
-        fun reportBytes(lastFrame: Int, lossPermille: Int, jitterMs: Int, decodeMs: Int, rttMs: Int, queueMs: Int = 0, packets: Int = 0, muted: Boolean = false, wired: Boolean = false): ByteArray =
+         * Byte 16, bit 0 ([muted]): the sound isn't played here, so the host sends none. Bit 1 ([wired]): this device is on a cable.
+         * Bit 2 ([twice]): packets went missing lately, so every sound packet should also carry the one before it. */
+        fun reportBytes(lastFrame: Int, lossPermille: Int, jitterMs: Int, decodeMs: Int, rttMs: Int, queueMs: Int = 0, packets: Int = 0, muted: Boolean = false, wired: Boolean = false, twice: Boolean = false): ByteArray =
             ByteBuffer.allocate(17).putInt(lastFrame).putShort(lossPermille.toShort())
                 .putShort(jitterMs.coerceIn(0, 65535).toShort()).putShort(decodeMs.coerceIn(0, 65535).toShort())
-                .putShort(rttMs.coerceIn(0, 65535).toShort()).putShort(queueMs.coerceIn(0, 65535).toShort()).putShort(packets.coerceIn(0, 65535).toShort()).put(((if (muted) 1 else 0) or (if (wired) 2 else 0)).toByte()).array()
+                .putShort(rttMs.coerceIn(0, 65535).toShort()).putShort(queueMs.coerceIn(0, 65535).toShort()).putShort(packets.coerceIn(0, 65535).toShort()).put(((if (muted) 1 else 0) or (if (wired) 2 else 0) or (if (twice) PairedSound.TWICE else 0)).toByte()).array()
     }
 }

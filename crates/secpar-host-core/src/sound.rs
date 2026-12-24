@@ -47,6 +47,12 @@ pub fn report_muted(report: &[u8]) -> bool {
     report.get(16).is_some_and(|flags| flags & 1 != 0)
 }
 
+/// Whether a client's REPORT asks for every sound packet twice (byte 16, bit 2; absent from clients
+/// that don't know such packets).
+pub fn report_twice(report: &[u8]) -> bool {
+    report.get(16).is_some_and(|flags| flags & 4 != 0)
+}
+
 enum Event {
     /// An AUDIO packet's plaintext: `captureUs` u64, then one Opus packet.
     Packet(Arc<[u8]>),
@@ -128,15 +134,20 @@ pub struct Listener {
 }
 impl Listener {
     /// Passes the sound on until `stop`, or until the capture ends (with its error, if any).
-    /// `send(number, plaintext)` returns whether the packet went out. Numbers count only sent
+    /// `send(number, plaintext, before)` returns whether the packet went out. Numbers count only sent
     /// packets, so a jump in capture time without one in the numbers tells a client that the host
-    /// was silent, not that packets were lost. Nothing goes to a viewer while `muted`.
-    pub fn play(&self, stop: &AtomicBool, muted: &AtomicBool, mut send: impl FnMut(u32, &[u8]) -> bool) -> Result<(), String> {
+    /// was silent, not that packets were lost. Nothing goes to a viewer while `muted`. While `twice`,
+    /// `before` is the packet sent before this one, to go out with it again.
+    pub fn play(&self, stop: &AtomicBool, muted: &AtomicBool, twice: &AtomicBool, mut send: impl FnMut(u32, &[u8], Option<&[u8]>) -> bool) -> Result<(), String> {
         let mut number = 0u32;
+        let mut before = None::<Arc<[u8]>>;
         while !stop.load(Ordering::Relaxed) {
             match self.rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(Event::Packet(p)) => {
-                    if !muted.load(Ordering::Relaxed) && send(number, &p) { number = number.wrapping_add(1); }
+                    if muted.load(Ordering::Relaxed) { continue; }
+                    let again = before.as_deref().filter(|_| twice.load(Ordering::Relaxed));
+                    let sent = send(number, &p, again);
+                    if sent { number = number.wrapping_add(1); before = Some(p); }
                 }
                 Ok(Event::Failed(e)) => return Err(e),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -191,7 +202,7 @@ mod tests {
         let b = h.join(|_| panic!("a capture is already running"));
         feeds[0].send(b"opus", 7);
         let (stop, on, off) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(true));
-        a.play(&stop, &on, |n, p| {
+        a.play(&stop, &on, &on, |n, p, _| {
             assert_eq!((n, p), (0, [&7u64.to_be_bytes()[..], b"opus"].concat().as_slice()));
             stop.store(true, Ordering::Relaxed);
             true
@@ -200,7 +211,7 @@ mod tests {
         let b = std::thread::scope(|s| {
             stop.store(false, Ordering::Relaxed);
             let (stop, off) = (&stop, &off);
-            let playing = s.spawn(move || { b.play(stop, off, |_, _| panic!("muted")).unwrap(); b });
+            let playing = s.spawn(move || { b.play(stop, off, off, |_, _, _| panic!("muted")).unwrap(); b });
             std::thread::sleep(Duration::from_millis(50));
             stop.store(true, Ordering::Relaxed);
             playing.join().unwrap()
@@ -217,7 +228,7 @@ mod tests {
         assert!(!feeds[0].stop().load(Ordering::Relaxed));
         feeds[0].send(b"new", 2);
         stop.store(false, Ordering::Relaxed);
-        c.play(&stop, &on, |_, p| { assert_eq!(&p[8..], b"new"); stop.store(true, Ordering::Relaxed); true }).unwrap();
+        c.play(&stop, &on, &on, |_, p, _| { assert_eq!(&p[8..], b"new"); stop.store(true, Ordering::Relaxed); true }).unwrap();
     }
     #[test]
     fn a_failed_capture_tells_every_viewer_and_a_new_viewer_starts_again() {
@@ -226,11 +237,31 @@ mod tests {
         let (a, b) = (h.join(|f| feed = Some(f)), h.join(|_| panic!()));
         feed.take().unwrap().fail("no output");
         let (stop, muted) = (AtomicBool::new(false), AtomicBool::new(false));
-        for l in [&a, &b] { assert_eq!(l.play(&stop, &muted, |_, _| true), Err("no output".into())); }
+        for l in [&a, &b] { assert_eq!(l.play(&stop, &muted, &muted, |_, _, _| true), Err("no output".into())); }
         let mut started = false;
         let c = h.join(|_| started = true); // the feed is dropped at once: capture ended
         assert!(started);
-        assert_eq!(c.play(&stop, &muted, |_, _| true), Ok(()));
+        assert_eq!(c.play(&stop, &muted, &muted, |_, _, _| true), Ok(()));
+    }
+    #[test]
+    fn a_viewer_that_lost_packets_gets_each_one_twice() {
+        let h = hub();
+        let mut feed = None;
+        let l = h.join(|f| feed = Some(f));
+        let feed = feed.unwrap();
+        for n in 0..4u64 { feed.send(&[n as u8 + 1], n * 10_000); }
+        let (stop, muted, twice) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let mut got = Vec::new();
+        l.play(&stop, &muted, &twice, |n, p, before| {
+            assert_eq!(p[8], n as u8 + 1);
+            got.push(before.map(|b| b[8]));
+            twice.store(n >= 1, Ordering::Relaxed);
+            stop.store(n == 3, Ordering::Relaxed);
+            true
+        }).unwrap();
+        assert_eq!(got, [None, None, Some(2), Some(3)]);
+        assert!(report_twice(&[&[0; 16][..], &[4]].concat()) && !report_twice(&[&[0; 16][..], &[3]].concat()));
+        assert!(!report_twice(&[0xff; 16]));
     }
     #[test]
     fn only_reports_that_say_so_are_muted() {

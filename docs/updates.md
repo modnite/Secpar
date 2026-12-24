@@ -1,54 +1,49 @@
 # Application updates
 
-Android Preview 16 and Windows Desktop Development 6 add app-level update flows.
-Existing older previews need one manual upgrade to obtain this updater.
+## How a check works
 
-Both apps check the Secpar GitHub release list on launch and every six hours.
-They select their own product and architecture, handle numeric preview versions,
-ignore drafts, and never select a legacy host/client-only package. Stable desktop
-builds ignore development releases. Current previews follow the preview channel.
+Every app reads `https://secpar.win/releases.json` (about 2 KB, written by
+`cloud/site/generate-downloads.mjs` on each release). It only says which version is newest for each
+system. The file, its size and its SHA-256 come from that one release on GitHub. If the website or
+that release doesn't answer, the app asks GitHub for its release list, as it did up to 4.4.0.
+Checks run on start, every hour, and on coming back to the app after 15 minutes. Nothing installs
+until someone presses Install.
 
-Android: Settings → Check for updates opens the update screen. Background checks
-also post an update notification. Download & install verifies the GitHub SHA-256
-and exact length, package ID, increasing Android version code and the installed
-signing certificate. Android's system installer requires confirmation. The screen
-works even when notifications are denied; no installation starts from a background
-check. Allow Secpar under Install unknown apps when Android requests it.
+## Downloads
 
-Desktop: Updates appears in the toolbar, changing to Update available when a
-newer compatible release exists. Download update checks the exact length and
-GitHub SHA-256 before enabling Install update. Installation opens the native
-installer with its normal system approval; a client stream must first disconnect.
-The Windows installer updates the whole single Secpar app, including the hosting
-service, and restarts that service. Review the warning and keep another route to
-the PC available before updating remotely. The bundled legacy service's silent
-update timer is disabled when the unified desktop UI is present.
+`crates/secpar-update` holds the code the desktop app and the Windows host share; Android has the
+same rules in `Download.kt`. A download grows as `<name>.part`. A cut connection goes on where it
+stopped, at once or at the next press. 30 seconds without new data end a try, four empty tries in a
+row end the download, and there is no limit on the whole. A wrong SHA-256 starts over once. Old
+downloads are deleted when the app starts.
 
-Development 7 keeps Check for updates and Download update on one row. Download
-stays greyed out when no eligible update exists, while busy, or once downloaded.
+## Patches
 
-Downloads use public HTTPS GitHub release metadata and its asset digest. This
-provides transport/integrity verification, not independent publisher signing for
-the current unsigned Windows installer. Android additionally requires its existing
-APK signing identity. Release publishing access must remain restricted.
+A release can carry `<file>-from-<version>.patch` for the three versions before it. The updater
+rebuilds the whole update file from the patch and the installed files, checking the SHA-256 of each
+installed file, of the patch and of the result, and then installs it the usual way. If an installed
+file has changed or anything fails, it downloads the whole file. 4.4.1 is the first version that can
+take patches, so 4.4.2 is the first release that has any.
 
-Linux and macOS use the same discovery code but reserve unified package names;
-old client-only archives are deliberately ineligible. Native installation on those
-platforms remains part of the unfinished unified host/client packages. They are
-not being advertised as completed auto-updating products.
+**Release step**, once every platform's file is in one folder and before uploading:
 
-Release preparation: bump Android versionName/versionCode and the desktop tag in
-desktop/build.rs (or provide SECPAR_RELEASE_TAG at build time). Desktop public
-Windows asset: Secpar-Windows-x64-setup.exe. Android asset: Secpar-previewN.apk
-(or Secpar.apk for stable). GitHub must expose the SHA-256 asset digest before
-clients can offer a release. Verify release assets after upload. Never publish
-an installer that updates only an internal desktop component.
+    cargo run --release --features tool --manifest-path crates/secpar-update/Cargo.toml -- <folder> vX.Y.Z
 
-Validation: 195 Android unit tests; the Updates activity launches in the isolated
-emulator. Desktop tests cover product/channel/architecture asset filtering and
-rejection of invalid or corrupted downloads using a loopback HTTP server. Native
-system installation/relaunch still requires user validation; development work does
-not replace the user's live installation.
+It downloads the last three releases, makes each patch, tries it, and writes the good ones into the
+folder. Upload them with the rest. If it reports a failure, upload the release without patches.
+Every release after that must keep the installer's trailer format (`setup/src/payload.rs`) readable.
+
+## When an update fails
+
+- Windows, installed: Setup puts the old version back and notes the version in
+  `HKLM\Software\modnite\Secpar\FailedVersion`. The app shows "4.4.1 didn't install".
+- Portable copies: the new version is unpacked into `.secpar-update` in the copy's folder and
+  started once with `--warmup`. Then the files trade places by renaming. An error, or a power cut
+  halfway, puts the old files back. Only files listed in `secpar-files.txt` are ever removed.
+- Mac: the new app is started once before it takes the old one's place.
+- AppImage and Arch package: if installing fails, the old version opens again and says so.
+- Android checks the package name, version code and signing key itself. From Android 12 on it
+  installs without a second question, and never while a stream is open.
 
 ## Windows Setup and Microsoft Defender
 

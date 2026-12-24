@@ -33,14 +33,22 @@ import java.io.File
 data class Release(val version: String, val apkUrl: String, val sha256: String = "", val size: Long = 0)
 const val CHECKING = "Checking…"
 const val CHECK_FAILED = "Couldn't check for updates"
+private const val NOT_INSTALLED = "Update not installed"
+private const val IN_STREAM = "In a stream"
 const val RATE_LIMITED = "Too many checks, try later"
 
 /** `failed`: the last check that was asked for failed, and `message` says why. `checkedAt`: when a
  *  check last answered, so "Up to date" is only said after one did. */
 data class UpdateState(val release: Release? = null, val message: String = "", val busy: Boolean = false,
-    val failed: Boolean = false, val checkedAt: Long? = null) {
+    val failed: Boolean = false, val checkedAt: Long? = null, val done: Long = 0, val total: Long = 0) {
+    /** A download is running; `total` is 0 otherwise. */
+    val downloading get() = busy && total > 0
+    val fraction get() = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+    fun amount(): String = String.format(java.util.Locale.ROOT, "%.1f of %.1f MB", done / 1e6, total / 1e6)
+
     /** One line for where updates stand, said the same way in Settings and on the updates screen. */
     fun line(): String = when {
+        downloading && release != null -> "Downloading ${release.version.replace('-', ' ')}"
         busy || failed -> message
         release != null -> "Update ready"
         checkedAt != null -> "Up to date"
@@ -50,10 +58,21 @@ data class UpdateState(val release: Release? = null, val message: String = "", v
 
 /** Automatic discovery; installation always requires an explicit user action. */
 object Updater {
-    private const val LATEST = "https://api.github.com/repos/modnite/Secpar/releases?per_page=100"
+    /** About 2 KB: the newest version for each system. It only says that a version exists; the APK
+     *  and its checksum come from that release on GitHub. */
+    private const val SITE = "https://secpar.win/releases.json"
+    private const val RELEASES = "https://api.github.com/repos/modnite/Secpar/releases"
+    private const val PREFS = "updates"
+    private const val INSTALLING = "installing"
     private const val JOB = 47_01
     private const val CHANNEL = "updates"
-    private val http by lazy { OkHttpClient.Builder().callTimeout(3, java.util.concurrent.TimeUnit.MINUTES).build() }
+    private val http by lazy { OkHttpClient.Builder().callTimeout(1, java.util.concurrent.TimeUnit.MINUTES).build() }
+    /** No limit on a whole download, only on 30 seconds without new data. */
+    private val slow by lazy { http.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS).readTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build() }
+    /** Open stream screens. Installing closes the app, so it waits for them. */
+    private val streams = java.util.concurrent.atomic.AtomicInteger()
+    fun streamOpened() { streams.incrementAndGet() }
+    fun streamClosed() { streams.decrementAndGet() }
     private val mutableState = kotlinx.coroutines.flow.MutableStateFlow(UpdateState())
     val state: kotlinx.coroutines.flow.StateFlow<UpdateState> = mutableState
     private val pendingConfirmation = kotlinx.coroutines.flow.MutableStateFlow<Intent?>(null)
@@ -120,7 +139,32 @@ object Updater {
         return false
     }
 
-    /** Every 6 h while the phone has a network, plus once now. Debug builds never self-update. */
+    /** The tag of the newest Android release in the website's file. */
+    internal fun siteTag(json: String): String? = runCatching {
+        val version = Json.parseToJsonElement(json).jsonObject["android"]!!.jsonObject["version"]!!.jsonPrimitive.content
+        "v$version".takeIf { Regex("v\\d+\\.\\d+\\.\\d+(?:-r\\d+)?").matches(it) }
+    }.getOrNull()
+
+    private fun text(url: String): String = execute(Request.Builder().url(url).header("Accept", "application/vnd.github+json, application/json").build()).use {
+        if (it.code == 403 || it.code == 429) throw RateLimited()
+        check(it.isSuccessful); it.body.string()
+    }
+
+    /** The newest release above this version: the website's small file first, then that one release
+     *  on GitHub. GitHub's list of every release is asked only when one of them doesn't answer. */
+    private fun find(): Release? {
+        val previews = BuildConfig.VERSION_NAME.contains("secpar")
+        if (!previews) {
+            val tag = runCatching { siteTag(text(SITE)) }.getOrNull()
+            if (tag != null) {
+                if (!isNewer(tag, BuildConfig.VERSION_NAME)) return null
+                runCatching { parse(text("$RELEASES/tags/$tag")) }.getOrNull()?.let { return it }
+            }
+        }
+        return select(text("$RELEASES?per_page=100"), previews)?.takeIf { isNewer(it.version, BuildConfig.VERSION_NAME) }
+    }
+
+    /** Every hour while the phone has a network, plus once now. Debug builds never self-update. */
     fun schedule(ctx: Context) {
         if (BuildConfig.DEBUG) return
         val js = ctx.getSystemService(JobScheduler::class.java)
@@ -150,13 +194,7 @@ object Updater {
         if (!quiet) mutableState.value = mutableState.value.copy(message = CHECKING, busy = true, failed = false)
         scope.launch {
             try {
-                val body = execute(Request.Builder().url(LATEST).header("Accept", "application/vnd.github+json").build())
-                    .use {
-                        if (it.code == 403 || it.code == 429) throw RateLimited()
-                        check(it.isSuccessful); it.body.string()
-                    }
-                val r = select(body, BuildConfig.VERSION_NAME.contains("secpar"))
-                val newer = r?.takeIf { isNewer(it.version, BuildConfig.VERSION_NAME) }
+                val newer = find()
                 mutableState.value = UpdateState(newer, checkedAt = System.currentTimeMillis())
                 // No notification: the Updates pill turning mint is the one sign of an update.
             } catch (e: Exception) {
@@ -178,51 +216,71 @@ object Updater {
             mutableState.value = state.value.copy(message = "Allow installs from Secpar, then try again", failed = true)
             return
         }
+        if (streams.get() > 0) {
+            mutableState.value = state.value.copy(message = IN_STREAM, failed = true)
+            return
+        }
         if (!operation.compareAndSet(false, true)) return
-        mutableState.value = state.value.copy(busy = true, failed = false, message = "Downloading…")
+        mutableState.value = state.value.copy(busy = true, failed = false, message = "Installing…", done = 0, total = r.size)
         scope.launch {
-            val apk = File(ctx.cacheDir, "secpar-update.apk")
+            val apk = File(ctx.cacheDir, "secpar-update-${r.version}.apk")
             try {
-                val digest = java.security.MessageDigest.getInstance("SHA-256")
-                var total = 0L
-                execute(Request.Builder().url(r.apkUrl).build()).use { resp ->
-                    check(resp.isSuccessful) { "Download failed" }
-                    apk.outputStream().use { out -> resp.body.byteStream().use { input ->
-                        val buffer = ByteArray(65536)
-                        while (true) {
-                            val n = input.read(buffer); if (n < 0) break
-                            total += n; check(total <= r.size) { "Unexpected download size" }
-                            digest.update(buffer, 0, n); out.write(buffer, 0, n)
-                        }
-                    } }
+                // One update is kept, finished or not. "secpar-update.apk" is what 4.4.0 left.
+                ctx.cacheDir.listFiles()?.filter { it.name.startsWith("secpar-update") && !it.name.startsWith(apk.name) }?.forEach { it.delete() }
+                var shown = 0L
+                Download(slow).run(r.apkUrl, r.sha256, r.size, apk) { done ->
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - shown >= 100 || done == r.size) { shown = now; mutableState.value = state.value.copy(done = done) }
                 }
-                check(total == r.size && digest.digest().joinToString("") { "%02x".format(it) } == r.sha256) { "Download verification failed" }
+                mutableState.value = state.value.copy(total = 0)
                 val flags = if (Build.VERSION.SDK_INT >= 28) android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES else @Suppress("DEPRECATION") android.content.pm.PackageManager.GET_SIGNATURES
                 val downloaded = ctx.packageManager.getPackageArchiveInfo(apk.path, flags) ?: error("Invalid APK")
                 val installed = ctx.packageManager.getPackageInfo(ctx.packageName, flags)
                 fun version(p: android.content.pm.PackageInfo) = if (Build.VERSION.SDK_INT >= 28) p.longVersionCode else @Suppress("DEPRECATION") p.versionCode.toLong()
                 fun signers(p: android.content.pm.PackageInfo) = (if (Build.VERSION.SDK_INT >= 28) p.signingInfo!!.apkContentsSigners else @Suppress("DEPRECATION") p.signatures!!).map { it.toCharsString() }.toSet()
-                check(downloaded.packageName == ctx.packageName && version(downloaded) > version(installed)) { "Wrong app or older update" }
-                check(signers(installed).isNotEmpty() && signers(installed) == signers(downloaded)) { "Update signing key does not match" }
-                install(ctx, apk)
-                mutableState.value = state.value.copy(busy = false, message = "Confirm the install")
-            } catch (_: Exception) {
-                mutableState.value = state.value.copy(busy = false, failed = true, message = "Update failed")
-            } finally { apk.delete(); operation.set(false) }
+                if (downloaded.packageName != ctx.packageName || version(downloaded) <= version(installed)
+                    || signers(installed).isEmpty() || signers(installed) != signers(downloaded)) {
+                    apk.delete()
+                    error("Wrong app, older update or another signing key")
+                }
+                // A stream may have been opened during the download. The file stays for the next press.
+                if (streams.get() > 0) throw Download.Failed(IN_STREAM)
+                install(ctx, apk, r.version)
+                apk.delete()
+                // Android closes the app now, or answers through UpdateReceiver.
+            } catch (e: Exception) {
+                mutableState.value = state.value.copy(busy = false, failed = true, total = 0, message = (e as? Download.Failed)?.message ?: NOT_INSTALLED)
+            } finally { operation.set(false) }
         }
     }
 
-    private fun install(ctx: Context, apk: File) {
+    /** Android's answer to an install that didn't close the app. */
+    internal fun answered(ctx: Context, message: String, failed: Boolean) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(INSTALLING).apply()
+        mutableState.value = state.value.copy(busy = false, failed = failed, message = message)
+    }
+
+    /** Whether the version running now was installed without Android's own screen, asked once. */
+    internal fun takeInstalled(ctx: Context): Boolean {
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val version = prefs.getString(INSTALLING, null)
+        prefs.edit().remove(INSTALLING).apply()
+        return version == BuildConfig.VERSION_NAME
+    }
+
+    private fun install(ctx: Context, apk: File, version: String) {
         val pi = ctx.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(ctx.packageName)
-            if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+            // Update was tapped already. Android may still ask, and then UpdateReceiver shows it.
+            if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
         }
         val id = pi.createSession(params)
         pi.openSession(id).use { s ->
             s.openWrite("base.apk", 0, apk.length()).use { out -> apk.inputStream().use { it.copyTo(out) }; s.fsync(out) }
             val status = PendingIntent.getBroadcast(ctx, id, Intent(ctx, UpdateReceiver::class.java),
                 PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0))
+            if (Build.VERSION.SDK_INT >= 31) ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(INSTALLING, version).commit()
             s.commit(status.intentSender)
         }
     }
@@ -243,12 +301,25 @@ class UpdateReceiver : BroadcastReceiver() {
         when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                 @Suppress("DEPRECATION") val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
+                Updater.answered(ctx, "Confirm the install", failed = false)
                 Updater.confirm(confirm)
                 Updater.notify(ctx, ctx.getString(R.string.pcr_update_tap), confirm)
             }
             PackageInstaller.STATUS_SUCCESS -> {}
-            else -> Updater.notify(ctx, "Update not installed", Intent(ctx, UpdatesActivity::class.java))
+            else -> {
+                Updater.answered(ctx, NOT_INSTALLED, failed = true)
+                Updater.notify(ctx, NOT_INSTALLED, Intent(ctx, UpdatesActivity::class.java))
+            }
         }
+    }
+}
+
+/** After an update that Android installed without its own screen, which would have offered to open
+ *  the app again: a notification does. */
+class UpdatedReceiver : BroadcastReceiver() {
+    override fun onReceive(ctx: Context, intent: Intent) {
+        if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED || !Updater.takeInstalled(ctx)) return
+        Updater.notify(ctx, "${BuildConfig.VERSION_NAME.replace('-', ' ')} is installed", Intent(ctx, com.pcremote.MainActivity::class.java))
     }
 }
 

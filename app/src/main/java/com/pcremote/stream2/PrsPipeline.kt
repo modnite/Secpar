@@ -91,7 +91,7 @@ class PrsPipeline(
                     if (rttMax > 0) Log.i("PcrNet", "rtt $rttMin-$rttMax ms jitter ${if (jitterN > 0) "%.1f".format(jitterSum.toFloat() / jitterN) else "0"} ms")
                     rttMin = Int.MAX_VALUE; rttMax = 0; jitterSum = 0; jitterN = 0
                 }
-                if (reports % 10 == 0) Log.i("PcrReceive", "fps=${stats.fps} kbps=${stats.kbps} loss=${stats.lossPct} rttMs=${stats.rttMs} jitterMs=${stats.jitterMs} assemblyDrops=${stats.dropped} invalid=${stats.invalidPackets} processPeakMs=${stats.processPeakMs} backlog=${stats.packetBacklog} socketDrops=${stats.socketDrops} audioMissing=${stats.audioMissing} audioReordered=${stats.audioReordered}")
+                if (reports % 10 == 0) Log.i("PcrReceive", "fps=${stats.fps} kbps=${stats.kbps} loss=${stats.lossPct} rttMs=${stats.rttMs} jitterMs=${stats.jitterMs} assemblyDrops=${stats.dropped} invalid=${stats.invalidPackets} processPeakMs=${stats.processPeakMs} backlog=${stats.packetBacklog} socketDrops=${stats.socketDrops} audioMissing=${stats.audioMissing} audioReordered=${stats.audioReordered} audioSpares=${stats.audioSpares}")
             }
         }
         receiver = Receiver(sock, Crypt(Base64.decode(ready.key, Base64.DEFAULT), ready.session.toInt()), listener)

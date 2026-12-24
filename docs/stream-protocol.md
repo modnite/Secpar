@@ -75,7 +75,7 @@ All integers are big-endian.
 |---|---|---|---|
 | 1 | VIDEO | host→phone | one data shard (exactly `SHARD` = 1152 bytes, see below) |
 | 2 | FEC | host→phone | one parity shard (1152 bytes) |
-| 3 | AUDIO | host→phone | `captureUs` u64 ‖ one Opus packet (48 kHz stereo, 10 ms) |
+| 3 | AUDIO | host→phone | `captureUs` u64 ‖ one Opus packet (48 kHz stereo, 10 ms); with header flag bit 0, the packet before it too (see Audio) |
 | 4 | INPUT | phone→host | UTF-8 JSON array of input events (see below) |
 | 5 | REPORT | phone→host | 17 bytes, see below |
 | 6 | IDR | phone→host | empty: "send a keyframe" |
@@ -108,10 +108,13 @@ All integers are big-endian.
 - **Keyframe on loss:** after a dropped frame the phone sends IDR, at most once per 250 ms, and the host answers with a keyframe. There are no periodic keyframes.
 
 ### Audio
-- One Opus packet per datagram, with no FEC (Opus packet loss concealment covers gaps).
+- One Opus packet per datagram. While the client's REPORT asks for its sound twice (flags bit 2), a packet also carries the one sent before it: header `flags` bit 0 is set and the plaintext is `captureUs` u64 ‖ how much older the spare is, in µs, u32 ‖ the spare's length u16 ‖ the spare ‖ this packet's Opus. The host leaves the spare out when it is more than 100 ms older or the two don't fit in one datagram.
+- Clients ask for that from the first lost packet until 60 s after the last one, so a clean link carries each packet once.
+- A lost packet with no spare is filled with a guess (the codec's own on desktop, the last pitch period on Android) for up to 40 ms, then fades out. The same goes when nothing arrives and the output is about to run dry.
 - The host captures and encodes its sound once for all viewers. After 2 s of silence it stops encoding and sending; when sound returns it first sends 20 ms of silence, then the sound from its first sample.
 - `frameId` counts only packets sent. A `captureUs` that jumps while `frameId` goes on by one means the host was silent (or the client muted), not that packets were lost, so clients don't count the buffer running dry there as jitter.
 - The phone plays packets as they arrive, with a 20–60 ms adaptive buffer.
+- Desktop clients play 1% faster while their queue never runs below 10 ms (30 ms for a minute after it ran dry, more after repeated ones), so sound that piled up during a pause gets back in step with the picture. Silent packets are left out first.
 
 ### Microphone (phone→host)
 A client can send its microphone to the host, which shows it to apps as a microphone of its own. The host lists `mic` in `welcome.caps` only when its owner allows it (Hosting settings) and, for a friend, when the friend's grant carries `mic`.
@@ -155,7 +158,7 @@ The same `dev.start`/`dev.ready`/`dev.stop` exchange with `"kind":"cam"`. The ho
 | `rttMs` | u16 | from PROBE echo |
 | `queueMs` | u16 | frame queueing delay above the recent minimum (0: not measured) |
 | `packets` | u16 | packets the report period covers (0: not counted; older clients) |
-| `flags` | u8 | bit 0: the client isn't playing the sound (muted or volume 0), so the host sends no AUDIO packets. Bit 1: the client is on a cable. Absent from older clients |
+| `flags` | u8 | bit 0: the client isn't playing the sound (muted or volume 0), so the host sends no AUDIO packets. Bit 1: the client is on a cable. Bit 2: the client lost packets in the last minute and wants every AUDIO packet to carry the one before it. Absent from older clients |
 
 A host spreads a frame's packets over 3 ms. When the client says it is on a cable, the host is too, and the path is direct on the local network, it goes to 2 ms after 10 s without a lost packet or a late frame, and to 1 ms after 10 s more. The first loss, resend or report with 5 ms or more of network queueing puts it back to 3 ms for the rest of the stream.
 

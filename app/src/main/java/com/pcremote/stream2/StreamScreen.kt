@@ -105,7 +105,7 @@ fun StreamScreen(
             pcName = session.pc.name; connecting = session.pc.name
             sizeW = settings.resolution.first; sizeH = settings.resolution.second
             this.shareClipboard = settings.shareClipboard; audioOn = settings.playHostAudio
-            fullColour = settings.fullColour
+            fullColour = settings.fullColour; statsPinned = settings.statsPinned
             decoder = settings.decoder; codec = settings.codec
             hevcDecoder = runCatching { "hevc" in CodecPicker.supported() }.getOrDefault(true)
             fps = settings.frameRate; bitrateMbps = settings.bitrateMbps
@@ -118,7 +118,7 @@ fun StreamScreen(
     // Taking over from another computer: the bar stays open or closed, and muted stays muted.
     LaunchedEffect(front) {
         if (front) switch?.before?.takeIf { it !== toolbar }?.let {
-            toolbar.showPerf = it.showPerf; toolbar.muted = it.muted; toolbar.volume = it.volume
+            toolbar.showPerf = it.showPerf; toolbar.statsPinned = it.statsPinned; toolbar.muted = it.muted; toolbar.volume = it.volume
             toolbar.trackpad = it.trackpad; toolbar.buttonHidden = it.buttonHidden
         }
     }
@@ -527,6 +527,7 @@ fun StreamScreen(
                 currentController.setRate(r.fps, r.maxKbps)
             }
             override fun setVolume(v: Float) { pipe?.setVolume(v) }
+            override fun setStatsPinned(on: Boolean) { settings.statsPinned = on }
             override fun selectSize(w: Int, h: Int) {
                 settings.resolution = w to h
                 currentController.selectSize(w, h); resize.asked(System.currentTimeMillis()); resizeTick++
