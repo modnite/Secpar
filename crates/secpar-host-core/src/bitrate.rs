@@ -40,6 +40,18 @@ const COUNTED_MIN_PACKETS: u32 = 200;
 /// With counts, loss alone (no queueing) only cuts above this; below it is radio loss that FEC
 /// and resends answer, and a lower rate wouldn't make it go away.
 pub const RANDOM_LOSS_CUT_PERMILLE: u32 = 100;
+/// Loss that heavy for this long is put to the test ([`Bitrate::full_unseen`]) with a cut to
+/// [`TEST_CUT`]; one that turned out random isn't tested again for [`TEST_AGAIN`].
+const TEST_AFTER: Duration = Duration::from_millis(1_500);
+const TEST_CUT: f64 = 0.7;
+const TEST_AGAIN: Duration = Duration::from_secs(30);
+/// A link found full counts as that until loss is down to this, and for this long at most.
+const FULL_UNTIL_PERMILLE: u32 = 50;
+const FULL_MOST: Duration = Duration::from_secs(10);
+/// The most parity on a full link once the bitrate is close to the floor. From 20 % up every frame
+/// carries several parity packets ([`secpar_stream::frame::packetize`]); on the four packets of a
+/// frame at 2 Mbps that was more than the picture itself, and filled a 4 Mbps link.
+const FULL_FEC: u8 = 15;
 
 /// Frames the client had to ask packets of again, over [`REPAIR_WINDOW`], that raise FEC on a far
 /// path. Each one held the picture a whole round trip (2026-12-19: 1 in 5 frames waited ~4 frames
@@ -250,6 +262,26 @@ pub struct Bitrate {
     queue_bias: u16,
     /// Cuts for queueing without a rise between them.
     series: Option<Series>,
+    /// Since when loss has been heavy, and the cut that tests what it comes from.
+    heavy_since: Option<Duration>,
+    test: Option<Test>,
+    test_after: Duration,
+    /// A test found the link full: since when, and the bitrate before it.
+    full: Option<(Duration, u32)>,
+    /// Parity stays at [`FULL_FEC`] until then.
+    little_fec: Duration,
+}
+
+/// A cut made to see whether loss comes from a full link.
+#[derive(Clone, Copy)]
+struct Test {
+    at: Duration,
+    /// Before the cut: the bitrate, and the packets sent and lost in [`COUNTED_REPORTS`].
+    kbps: u32,
+    sent: u32,
+    lost: u32,
+    /// The reports since show the cut.
+    shown: bool,
 }
 
 /// See [`Bitrate::over_baseline`].
@@ -305,6 +337,11 @@ impl Bitrate {
             queues: Default::default(),
             queue_bias: 0,
             series: None,
+            heavy_since: None,
+            test: None,
+            test_after: Duration::ZERO,
+            full: None,
+            little_fec: Duration::ZERO,
         }
     }
 
@@ -431,6 +468,7 @@ impl Bitrate {
         self.nacked.clear();
         self.queues.clear();
         (self.queue_bias, self.series) = (0, None);
+        (self.heavy_since, self.test, self.test_after, self.full) = (None, None, now, None);
     }
 
     /// The queueing figure without what no cut changes. The client measures delay against the
@@ -723,7 +761,11 @@ impl Bitrate {
         let loss = if sum_expected == 0 { 0 } else { sum_lost * 1000 / sum_expected };
         let line = self.min_rtt as f64 + 30f64.max(self.min_rtt as f64 / 2.0);
         self.high_rtt = if self.min_rtt != u16::MAX && self.srtt > line { self.high_rtt.saturating_add(1) } else { 0 };
-        let congested = (self.high_rtt >= 3 && !self.measures_queue) || self.high_queue >= 2;
+        let queueing = (self.high_rtt >= 3 && !self.measures_queue) || self.high_queue >= 2;
+        let congested = queueing || self.full_unseen(now, judged.then_some(loss), sum_expected, sum_lost);
+        if queueing {
+            self.test = None; // no need to guess
+        }
         self.congested = congested;
         let can_cut = self.last_cut.is_none_or(|t| now.saturating_sub(t) >= self.cut_every());
         // FEC follows the measured loss: about twice it, in 5% steps, 5-50%.
@@ -746,7 +788,7 @@ impl Bitrate {
                 self.t.fec = self.t.fec.max(fec_for(loss));
             }
             // Like WebRTC's loss controller: climb below 2%, hold from 2% to the cut line.
-            if self.empty > EMPTY_REPORTS {
+            if self.empty > EMPTY_REPORTS || self.test.is_some() {
                 self.good_since = None;
             } else if (!judged || loss < 20) && !congested && queue_ms < QUEUE_LINE_MS {
                 let since = *self.good_since.get_or_insert(now);
@@ -782,6 +824,68 @@ impl Bitrate {
         }
         let repair = self.repair(now);
         self.t.fec = self.t.fec.max(self.fec_floor()).max(repair);
+        if congested && self.t.kbps <= self.floor() / 2 * 3 {
+            self.little_fec = now + TIGHT_FOR;
+        }
+        if now < self.little_fec {
+            self.t.fec = self.t.fec.min(FULL_FEC);
+        }
+    }
+
+    /// Whether heavy loss comes from a full link that shows no queueing. The client measures
+    /// queueing against the smallest delay it has seen, and a stream that starts on a link too thin
+    /// for it never sees an empty one: its figure stays near zero, the bitrate stopped at
+    /// [`LOSS_CUT_ABOVE`] and no picture ever came. So a cut puts it to the test: a full link then
+    /// delivers as much as before, while loss that has nothing to do with the bitrate takes the same
+    /// part of less. `loss` is None while there are too few packets to judge it.
+    fn full_unseen(&mut self, now: Duration, loss: Option<u32>, sent: u32, lost: u32) -> bool {
+        let heavy = loss.is_some_and(|l| l > RANDOM_LOSS_CUT_PERMILLE);
+        if heavy {
+            self.heavy_since.get_or_insert(now);
+        } else if loss.is_some() {
+            self.heavy_since = None;
+        }
+        if let Some((since, kbps)) = self.full {
+            if loss.is_some_and(|l| l <= FULL_UNTIL_PERMILLE) {
+                self.full = None;
+            } else if now.saturating_sub(since) >= FULL_MOST {
+                // Less didn't help: it was random after all.
+                self.t.kbps = self.t.kbps.max(kbps);
+                (self.full, self.tight, self.test_after) = (None, None, now + TEST_AGAIN);
+            }
+            return self.full.is_some() && loss.is_some();
+        }
+        let all = self.window.len() == COUNTED_REPORTS;
+        match self.test {
+            Some(t) if !t.shown => {
+                if now.saturating_sub(t.at) >= self.cut_every() {
+                    self.window.clear();
+                    self.test = Some(Test { shown: true, ..t });
+                }
+            }
+            Some(t) if all => {
+                (self.test, self.heavy_since) = (None, None);
+                // Half way between what random loss and a full link would deliver, for what was really
+                // sent: a picture that moves more or less in the meantime proves nothing.
+                let (before, after) = (t.sent - t.lost, sent - lost);
+                let random = before as f64 * sent as f64 / t.sent as f64;
+                if sent * 10 <= t.sent * 9 && after as f64 >= (before as f64 + random) / 2.0 {
+                    self.full = Some((now, t.kbps));
+                    return true;
+                }
+                self.t.kbps = self.t.kbps.max(t.kbps);
+                self.test_after = now + TEST_AGAIN;
+            }
+            Some(_) => {}
+            None => {
+                let long = self.heavy_since.is_some_and(|t| now.saturating_sub(t) >= TEST_AFTER);
+                if heavy && long && all && now >= self.test_after && self.t.kbps <= LOSS_CUT_ABOVE && self.t.kbps > self.floor() {
+                    self.test = Some(Test { at: now, kbps: self.t.kbps, sent, lost, shown: false });
+                    self.cut(now, TEST_CUT);
+                }
+            }
+        }
+        false
     }
 
     fn cut(&mut self, now: Duration, by: f64) {
@@ -845,6 +949,55 @@ mod tests {
 
     fn ms(v: u64) -> Duration {
         Duration::from_millis(v)
+    }
+
+    /// Reports of a minute, with no queueing in them; `lost` says how much of the kbps sent is lost (0-1).
+    fn blind(b: &mut Bitrate, lost: impl Fn(u64, f64) -> f64) -> Vec<Target> {
+        (1..=600u64)
+            .map(|i| {
+                let t = b.target();
+                let sent = t.kbps as f64 * (100 + t.fec as u32) as f64 / 100.;
+                b.on_report_counted(ms(i * 100), (lost(i, sent) * 1000.) as u16, 60, 0, 0, (sent * 100. / 8. / 1200.) as u16);
+                b.target()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_link_that_was_full_from_the_start_is_found_by_its_loss() {
+        for link in [4_000., 5_000., 6_500.] {
+            let mut b = Bitrate::new(30_000, 0);
+            let at = blind(&mut b, |_, sent| (1. - link / sent).max(0.));
+            let over = at[100..].iter().filter(|t| t.kbps as f64 * (100. + t.fec as f64) / 100. > link * 1.2).count();
+            assert!(over < 25, "{link}: {over} of 500 reports well above the link");
+            assert!(at[100..].iter().all(|t| t.kbps > FLOOR_KBPS * 9 / 10));
+        }
+    }
+
+    #[test]
+    fn heavy_loss_that_no_bitrate_cures_costs_little() {
+        for part in [0.12, 0.2] {
+            let mut b = Bitrate::new(30_000, 0);
+            let at = blind(&mut b, |_, _| part);
+            let mean = at[100..].iter().map(|t| t.kbps as u64).sum::<u64>() / 500;
+            assert!(mean > 5_600, "{part}: {mean}");
+        }
+        // Loss that only looked like a full link during the test: the bitrate comes back.
+        let mut b = Bitrate::new(30_000, 0);
+        let at = blind(&mut b, |i, sent| if i < 60 { (1. - 5_000. / sent).max(0.12) } else { 0.12 });
+        assert!(at[60..100].iter().any(|t| t.kbps < 4_000), "taken for full");
+        assert!(at[250].kbps >= 5_000, "{:?}", at[250]);
+    }
+
+    #[test]
+    fn parity_leaves_a_full_thin_link_room() {
+        let mut b = Bitrate::new(2_500, 0);
+        for i in 1..=100u64 {
+            b.on_report_counted(ms(i * 100), 80, 100, if i < 50 { 90 } else { 5 }, 0, 40);
+            if (20..50).contains(&i) {
+                assert!(b.target().fec <= FULL_FEC, "{:?}", b.target());
+            }
+        }
     }
 
     #[test]
