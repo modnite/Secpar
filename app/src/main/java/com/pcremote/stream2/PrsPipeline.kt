@@ -39,6 +39,8 @@ class PrsPipeline(
     private val appVsyncOffsetNs: Long = 0,
     /** Full colour is too much for this device: of 30 or more frames a second, under 80% shown, for 10 seconds. */
     private val onFullColourTooSlow: () -> Unit = {},
+    /** Full colour can't be drawn here. The format is fine: the stream goes on in normal colour. */
+    private val onFullColourFailed: () -> Unit = {},
     /** A friend's computer has no relay key: the account's TURN credentials instead. */
     guestTurn: com.pcremote.remote.TurnServer? = null,
     /** The host answers path-test probes: a direct stream also opens the relay, unannounced, to time it. */
@@ -137,7 +139,7 @@ class PrsPipeline(
     private fun newDecoder(r: Msg.StreamReady): VideoDecoder {
         packed?.release()
         // Full colour: the frames are twice the picture's height, decoded into the renderer.
-        val renderer = if (r.chroma == "444") com.pcremote.prs.PackedRenderer(surface, r.w, r.h) { onDecoderFailed() } else null
+        val renderer = if (r.chroma == "444") com.pcremote.prs.PackedRenderer(surface, r.w, r.h) { onFullColourFailed() } else null
         packed = renderer
         Log.i(TAG, "colour ${if (renderer != null) "full colour (4:4:4)" else "4:2:0"} ${r.w}x${r.h}")
         // A renderer with its own input takes the decoder's output directly; otherwise frame by frame.

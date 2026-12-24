@@ -352,7 +352,14 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                         let frame = match capture.lane_frame(lanes[i].id, wait) {
                             Ok(Some(f)) => f,
                             Ok(None) => break,
-                            Err(error) => return Some(error),
+                            Err(error) => {
+                                // Our encoders are named "encoder" and "encoder<lane>". The next stream
+                                // takes another format when one of them is what failed.
+                                if error.starts_with("encoder") {
+                                    secpar_host_core::broken::mark(&info.codec_name);
+                                }
+                                return Some(error);
+                            }
                         };
                         let l = &mut lanes[i];
                         let fh = FrameHeader { refresh: false, len: frame.data.len() as u32, capture_us: frame.capture_us, keyframe: frame.key, codec: info.codec };

@@ -187,6 +187,9 @@ fun StreamScreen(
                 onFullColourTooSlow = { scope.launch {
                     if (dropFullColour.get()?.invoke() == true) toolbar.colourNotice = "Full colour off · too slow to draw here"
                 } },
+                onFullColourFailed = { scope.launch {
+                    if (dropFullColour.get()?.invoke() == true) toolbar.colourNotice = "Full colour off" else failed()
+                } },
                 guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
                 pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true,
                 context = ctx.applicationContext, pcId = session.pc.id)

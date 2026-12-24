@@ -422,6 +422,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
     let (mut wait, mut next_punch) = (Duration::ZERO, start);
     let (mut last_rx, mut last_idr, mut probe_seq) = (Instant::now(), None::<Instant>, None::<u32>);
     let mut last_sweep = None::<Instant>;
+    let mut rtt_ms = 0u16;
     let mut dedup = Dedup::default();
     let (mut input_pkts, mut input_log) = (0u64, Instant::now());
     let (mut resent, mut resent_log) = (0u64, Instant::now());
@@ -510,6 +511,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 sh.muted.store(secpar_host_core::sound::report_muted(&p), Ordering::Relaxed);
                 sh.twice.store(secpar_host_core::sound::report_twice(&p), Ordering::Relaxed);
                 if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
+                    rtt_ms = rtt;
                     let host = sh.host_delay.lock().unwrap().take_ms();
                     let seen = secpar_host_core::spread::Seen {
                         from, relayed: sh.link.crosses_relay(&from), wired: secpar_host_core::spread::report_wired(&p),
@@ -543,7 +545,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 last_sweep = Some(Instant::now());
                 sh.sweep.store(true, Ordering::Relaxed);
             }
-            Type::Idr if p.first() != Some(&1) && last_idr.is_none_or(|t| t.elapsed() >= IDR_EVERY) => {
+            Type::Idr if p.first() != Some(&1) && last_idr.is_none_or(|t| t.elapsed() >= secpar_host_core::bitrate::key_spacing(rtt_ms)) => {
                 last_idr = Some(Instant::now());
                 sh.idr.store(true, Ordering::Relaxed);
                 if secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_request");}
@@ -683,7 +685,7 @@ impl Video {
             // The client's first codec that opens, unless the GPU can only run it in its slow mode
             // and a later one runs in its fast mode (HEVC on older Intel GPUs: about 30 fps).
             let mut slow=None;
-            for codec in p.codecs.iter().filter_map(|c|parse_codec(c)) {
+            for codec in secpar_host_core::broken::usable(&p.codecs).iter().filter_map(|c|parse_codec(c)) {
                 match Encoder::selected(&dev,luid,codec,frame,fps,kbps,&p.encoder) {
                     Ok(found) if found.fast()=>{encoder=Some((found,packed));break 'tries;}
                     Ok(found)=>{if slow.is_none(){slow=Some(found);}}
@@ -725,8 +727,7 @@ impl Video {
     fn recover(&self, lane: &mut Lane, e: &windows::core::Error, settings: &super::encode::Settings) -> bool {
         lane.fails += 1;
         crate::log::line(&format!("stream: encode failed ({}): {}", lane.fails, e.message()));
-        if lane.fails > 3 {
-            crate::log::line("stream: the encoder keeps failing; ending the stream");
+        if lane.fails > if self.codec == Codec::H264 { 3 } else { 1 } {
             return false;
         }
         match self.encoder(lane.packed, lane.applied.kbps, settings) {
@@ -740,6 +741,31 @@ impl Video {
                 false
             }
         }
+    }
+
+    /// The encoder keeps failing in a newer format: everyone goes on in H.264, which every client
+    /// decodes. False when that is what failed, or H.264 doesn't open either.
+    fn fall_back(&mut self, lanes: &mut [Lane], settings: &super::encode::Settings) -> bool {
+        if self.codec == Codec::H264 {
+            crate::log::line("stream: the encoder keeps failing; ending the stream");
+            return false;
+        }
+        crate::log::line(&format!("stream: {:?} keeps failing on this GPU; going on in H.264", self.codec));
+        secpar_host_core::broken::mark(codec_name(self.codec));
+        self.codec = Codec::H264;
+        for l in lanes.iter_mut() {
+            match self.open_lane(l.packed, l.colour_off, l.applied.kbps, settings) {
+                Ok(o) => l.replace(o),
+                Err(e) => {
+                    crate::log::line(&format!("stream: H.264 did not open: {}", e.message()));
+                    return false;
+                }
+            }
+            l.fails = 0;
+            self.announce(l, true);
+        }
+        self.retains = lanes.first().is_some_and(|l| l.enc.retains_conversion_input());
+        true
     }
 
     fn converter(&self, input: (u32, u32), packed: bool) -> Option<Convert> {
@@ -887,6 +913,8 @@ impl Video {
         let mut st = Pace::new();
         let Some(opened) = self.first.take() else { return };
         let mut lanes = vec![Lane::new(opened, first)];
+        // The encoder gave up for good: the viewers are told.
+        let mut failed = false;
         let mut notch_applied = lanes[0].applied.notch;
         self.announce(&mut lanes[0], false);
         for m in &lanes[0].members {
@@ -1108,6 +1136,7 @@ impl Video {
                         Ok(o) => l.replace(o),
                         Err(e) => {
                             crate::log::line(&format!("stream: no encoder at the new size: {}", e.message()));
+                            failed = true;
                             break 'stream;
                         }
                     }
@@ -1257,6 +1286,11 @@ impl Video {
                     if !jobs.is_empty() {
                         let t0 = Instant::now();
                         if !self.encode(&mut lanes, &jobs, interval, &mut st, &settings) {
+                            if self.fall_back(&mut lanes, &settings) {
+                                *group.info.lock().unwrap() = self.info();
+                                continue 'stream;
+                            }
+                            failed = true;
                             break 'stream;
                         }
                         cost.1 += t0.elapsed();
@@ -1312,6 +1346,11 @@ impl Video {
             if !jobs.is_empty() {
                 let t0 = Instant::now();
                 if !self.encode(&mut lanes, &jobs, interval, &mut st, &settings) {
+                    if self.fall_back(&mut lanes, &settings) {
+                        *group.info.lock().unwrap() = self.info();
+                        continue 'stream;
+                    }
+                    failed = true;
                     break 'stream;
                 }
                 // Only new pictures count towards the encoder's speed: a still screen lets the GPU
@@ -1368,6 +1407,10 @@ impl Video {
         }
         group.close(true);
         for m in lanes.iter().flat_map(|l| l.members.iter()) {
+            if failed {
+                // Without this the last picture stayed up with the pointer still moving over it.
+                (m.notify)(ServerMsg::StreamError { code: "no_encoder".into(), msg: "The video encoder stopped working".into() });
+            }
             m.sh.stop.store(true, Ordering::Relaxed);
         }
     }

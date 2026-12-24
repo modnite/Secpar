@@ -646,6 +646,14 @@ impl Drop for Bitrate {
     }
 }
 
+/// How far apart key frames asked for by a client go out. The client asks every 250 ms until one
+/// arrives, so on a link with a long round trip several more went out before it could see the
+/// first; each is many times a normal frame and filled the link further (25 in 10 s at a round
+/// trip of half a second, 2026-12-24).
+pub fn key_spacing(rtt_ms: u16) -> Duration {
+    Duration::from_millis((rtt_ms as u64 * 5 / 4).clamp(250, 1_500))
+}
+
 /// [`Bitrate::fec_floor`] for a path whose smallest round trip is `min_rtt` ms.
 pub fn fec_floor_for(min_rtt: u16) -> u8 {
     match min_rtt {
@@ -672,6 +680,14 @@ pub fn notch_size(w: u32, h: u32, notch: u8) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_frames_wait_out_the_round_trip() {
+        assert_eq!(key_spacing(0), Duration::from_millis(250));
+        assert_eq!(key_spacing(30), Duration::from_millis(250));
+        assert_eq!(key_spacing(500), Duration::from_millis(625));
+        assert_eq!(key_spacing(u16::MAX), Duration::from_millis(1_500));
+    }
 
     fn ms(v: u64) -> Duration {
         Duration::from_millis(v)

@@ -56,6 +56,19 @@ class FrameAssemblerTest {
         assertEquals(1, frames.size)
     }
 
+    @Test fun aResendOnASlowLinkStillArrivesInTime() {
+        a.rttUs = 500_000
+        packetize(1, true, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 0) }
+        val second = packetize(2, false, ByteArray(5000) { it.toByte() })
+        second.drop(2).forEach { (h, d) -> a.onShard(h, d, 0) }
+        packetize(3, false, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 16_000) }
+        a.tick(520_000); assertEquals("gave up before a resend could be here", 0, idrs)
+        second.take(2).forEach { (h, d) -> a.onShard(h, d, 530_000) }
+        a.tick(531_000)
+        assertEquals(listOf(1, 2, 3), frames.map { it.id })
+        assertEquals(0, a.dropped)
+    }
+
     @Test fun aFrameThatNeverArrivedHoldsBackLaterOnesUntilAKeyframe() {
         fun whole(id: Int, key: Boolean, at: Long) = packetize(id, key, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, at) }
         whole(1, true, 0)
