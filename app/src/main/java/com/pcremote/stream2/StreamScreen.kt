@@ -183,8 +183,9 @@ fun StreamScreen(
                 // again rather than leaving the computer; the control connection reconnects by
                 // itself, and a computer that is really gone shows the failure with Retry and Back.
                 { m -> session.send(m) }, {
-                    // Remembered, so the next stream does not start with the same failure.
-                    if (ready.codec != "h264" && created.undecodable) settings.codecFailed(ready.codec, com.pcremote.BuildConfig.VERSION_CODE)
+                    // Remembered, so the next stream does not start with the same failure. Not for a stream
+                    // behind another: this device may only have no room for a second decoder.
+                    if (shown && created.codec != "h264" && created.undecodable) settings.codecFailed(created.codec, com.pcremote.BuildConfig.VERSION_CODE)
                     failed()
                 }, onEnded = { if (pipe === created && !moving.get()) scope.launch { attempt++ } },
                 // The control connection may be just as dead without having noticed.

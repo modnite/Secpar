@@ -61,7 +61,9 @@ class PrsPipeline(
     /** Unpacks full-colour frames onto the view; null for normal colour. */
     @Volatile private var packed: com.pcremote.prs.PackedRenderer? = null
     /** What the decoder was set up for. */
-    private var shown = ready
+    @Volatile private var shown = ready
+    /** The decoder before the current one decoded the same format. */
+    @Volatile private var decodedBefore = false
     private val receiver: Receiver
     @Volatile private var closed = false
     private val files = com.pcremote.modes.Yielding.Stream(pcId)
@@ -85,9 +87,10 @@ class PrsPipeline(
             private var reports = 0
             // Round trips over the ten reports between log lines: lowest, highest and jitter.
             private var rttMin = Int.MAX_VALUE; private var rttMax = 0; private var rttLast = -1; private var jitterSum = 0; private var jitterN = 0
-            override fun onFrame(f: Frame) = decoder.submit(f)
+            // One of the format before can still arrive after the host changed it, and the other way round.
+            override fun onFrame(f: Frame) { if (ofFormat(f.header.codec, shown.codec)) decoder.submit(f) }
             override fun onAudio(a: AudioPacket) = audio.play(a)
-            override fun onBye() = onEnded()
+            override fun onBye() { if (!closed) onEnded() }
             override fun onSilent() = this@PrsPipeline.onSilent()
             override fun onGone(answered: Boolean) = this@PrsPipeline.onGone(answered)
             override fun onStats(stats: Stats) {
@@ -196,7 +199,9 @@ class PrsPipeline(
     override val stats: StateFlow<Stats> get() = receiver.stats
     val route get() = sock.route
     /** The decoder never showed a picture of this stream: the format is at fault, not a moment's trouble. */
-    val undecodable get() = !closed && decoder.decoded == 0 && surface.isValid
+    val undecodable get() = !closed && !played && surface.isValid
+    override val played get() = decodedBefore || decoder.decoded > 0
+    val codec get() = shown.codec
     val decoderName get() = decoder.name
     /** Where the delay comes from, part by part. */
     fun delayParts(s: Stats) = com.pcremote.prs.Delay.parts(s.arrival, decoder.decodeOnlyMs, decoder.displayMs)
@@ -252,9 +257,10 @@ class PrsPipeline(
     override fun reconfigure(ready: Msg.StreamReady) {
         // Only the rate changed: the decoder goes on.
         val same = shown.codec == ready.codec && shown.w == ready.w && shown.h == ready.h && shown.chroma == ready.chroma
-        shown = ready
-        if (same) return decoder.rate(ready.fps)
+        if (same) { shown = ready; return decoder.rate(ready.fps) }
+        decodedBefore = played && shown.codec == ready.codec
         decoder.release() // frees the surface before the new decoder configures on the next keyframe
+        shown = ready
         decoder = newDecoder(ready)
         receiver.requestIdr()
     }
@@ -274,4 +280,12 @@ class PrsPipeline(
     }
 
     private companion object { const val TAG = "PcrPipeline" }
+}
+
+/** Whether a frame marked [codec] (docs/stream-protocol.md: 1 H.264, 2 HEVC, 3 AV1) is of the format called [name]. */
+internal fun ofFormat(codec: Int, name: String): Boolean = when (codec) {
+    1 -> name == "h264"
+    2 -> name == "hevc"
+    3 -> name == "av1"
+    else -> true
 }
