@@ -36,6 +36,11 @@ fn list(found: &'static Mutex<Found>, ask: fn() -> Vec<String>, ctx: Option<&efr
     f.names.clone()
 }
 
+/// Whether the system has answered yet, so an empty list means there are none.
+pub fn looked(camera: bool) -> bool {
+    (if camera { &CAMERAS } else { &MICS }).lock().unwrap().asked.is_some()
+}
+
 /// Microphones by name, as last found.
 pub fn microphones(ctx: Option<&eframe::egui::Context>) -> Vec<String> {
     #[cfg(feature = "ui-review")]
