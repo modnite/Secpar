@@ -18,6 +18,8 @@ fn checked(status:i32)->windows::core::Result<()> {
 pub(super) struct Encoder {raw:NonNull<c_void>,kbps:Cell<u32>,
     /// A client lost a frame: the next one starts a refresh sweep.
     sweep:bool,
+    /// The running sweep's mark; a runtime that leaves it out goes back to key frames for good.
+    mark:secpar_host_core::care::SweepMark,unmarked:bool,key_next:bool,codec:Codec,fps:u32,
     /// The last encode's stages in µs: copy in, submit, GPU wait, -, copy out, -.
     stages:[u64;6]}
 impl Encoder {
@@ -29,7 +31,7 @@ impl Encoder {
         let raw=unsafe {secpar_qsv_open(dev.as_raw(),codec as u32,w,h,fps,kbps,preset,allow_refresh,&mut status)};
         checked(status)?;
         let raw=NonNull::new(raw).ok_or_else(||Error::new(HRESULT(0x80004005u32 as i32),"Quick Sync is unavailable"))?;
-        Ok(Self{raw,kbps:Cell::new(kbps),sweep:false,stages:[0;6]})
+        Ok(Self{raw,kbps:Cell::new(kbps),sweep:false,mark:Default::default(),unmarked:false,key_next:false,codec,fps,stages:[0;6]})
     }
     pub fn set_bitrate(&self,kbps:u32)->windows::core::Result<()> {
         // SAFETY: encode and configuration run serially on this session's video thread.
@@ -39,7 +41,7 @@ impl Encoder {
     pub fn bitrate(&self)->u32 {self.kbps.get()}
     pub fn stages(&self)->[u64;6] {self.stages}
     // SAFETY (these three): a live encoder owned by this wrapper.
-    pub fn refreshing(&self)->bool {unsafe {secpar_qsv_refresh(self.raw.as_ptr())}}
+    pub fn refreshing(&self)->bool {!self.unmarked&&unsafe {secpar_qsv_refresh(self.raw.as_ptr())}}
     /// False on GPUs without the fixed-function encoder (much slower).
     pub fn fast(&self)->bool {unsafe {secpar_qsv_low_power(self.raw.as_ptr())}}
     /// 2 when two frames are in flight (no low power), each with its own input surface.
@@ -49,7 +51,8 @@ impl Encoder {
     /// Hands a frame to the GPU and returns; [`Encoder::collect`] waits for what comes out.
     pub fn submit(&mut self,tex:&ID3D11Texture2D,capture_us:u64,idr:bool)->windows::core::Result<()> {
         self.stages=[0;6];
-        let mode=if idr {1} else if std::mem::take(&mut self.sweep) {2} else {0};
+        let mode=if std::mem::take(&mut self.key_next)||idr {1} else if std::mem::take(&mut self.sweep) {2} else {0};
+        if mode==2 {self.mark.begin((self.fps/10).max(4))} else if mode==1 {self.sweep=false}
         // SAFETY: texture and bridge are live; the bridge copies the texture to its own surface.
         checked(unsafe {secpar_qsv_submit(self.raw.as_ptr(),tex.as_raw(),capture_us,mode,self.stages.as_mut_ptr())})
     }
@@ -65,6 +68,10 @@ impl Encoder {
             if data.is_null()||len==0 {return Err(Error::from_hresult(HRESULT(0x80004005u32 as i32)))}
             // SAFETY: as above, `len` bytes at `data`.
             let data=unsafe {std::slice::from_raw_parts(data,len as usize)}.to_vec();
+            if self.mark.frame(key||secpar_stream::frame::recovery_frames(self.codec,&data).is_some()) {
+                crate::log::line("stream: this Intel driver doesn't mark refresh sweeps; recovering with key frames instead");
+                (self.unmarked,self.key_next)=(true,true);
+            }
             out.push(Encoded{data,key,capture_us:stamp,refresh:self.refreshing()});
         }
     }
