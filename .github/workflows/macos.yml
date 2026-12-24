@@ -63,13 +63,6 @@ jobs:
           for suffix in 2 3 4 5; do
             sudo ifconfig lo0 inet "127.0.0.$suffix" netmask 255.255.255.255 alias
           done
-      - name: Test
-        if: matrix.arch == 'x64'
-        run: |
-          rustup target add "$TARGET"
-          for manifest in crates/secpar-stream/Cargo.toml crates/secpar-network/Cargo.toml crates/secpar-client/Cargo.toml crates/secpar-update/Cargo.toml desktop/Cargo.toml; do
-            cargo test --locked --target "$TARGET" --manifest-path "$manifest"
-          done
       - name: Build and package
         run: |
           rustup target add "$TARGET"
@@ -87,3 +80,12 @@ jobs:
           name: Secpar-macOS-${{ matrix.arch }}
           path: dist-desktop/Secpar-Desktop-development-macos-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
+      # After the upload and with a limit, so a hang leaves the app and a log behind.
+      - name: Test
+        timeout-minutes: 30
+        if: matrix.arch == 'x64'
+        run: |
+          rustup target add "$TARGET"
+          for manifest in crates/secpar-stream/Cargo.toml crates/secpar-network/Cargo.toml crates/secpar-client/Cargo.toml crates/secpar-update/Cargo.toml desktop/Cargo.toml; do
+            cargo test --locked --target "$TARGET" --manifest-path "$manifest"
+          done
