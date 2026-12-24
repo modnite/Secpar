@@ -9,8 +9,11 @@ pub struct Settings {
     /// This stream's encoder turned out too slow with gradual refresh: open without it.
     #[serde(skip)]
     pub no_refresh:bool,
+    /// The native Quick Sync or AMF encoder kept failing in this stream: use FFmpeg's.
+    #[serde(skip)]
+    pub through_ffmpeg:bool,
 }
-impl Default for Settings {fn default()->Self {Self{backend:"auto".into(),preset:"fast".into(),no_refresh:false}}}
+impl Default for Settings {fn default()->Self {Self{backend:"auto".into(),preset:"fast".into(),no_refresh:false,through_ffmpeg:false}}}
 impl Settings {
     pub fn validate(&self)->Result<(),String> {
         if !["auto","nvenc","amf","qsv","ffmpeg-nvenc","ffmpeg-amf","ffmpeg-qsv","media-foundation"].contains(&self.backend.as_str()) {
@@ -35,6 +38,12 @@ impl Settings {
 /// Saved choices from before the native AMF and Quick Sync encoders name the same GPUs.
 pub fn native(backend:&str)->&str {
     match backend {"ffmpeg-nvenc"=>"nvenc","ffmpeg-amf"=>"amf","ffmpeg-qsv"=>"qsv",other=>other}
+}
+/// The encoder to open: the saved one, or the GPU's own when that is another vendor's. A laptop with
+/// two GPUs shows some displays on one and some on the other, so one saved choice can't fit both.
+pub fn fitting<'a>(saved:&'a str,gpus:&'static str)->&'a str {
+    let one_vendors=|id:&str|["nvenc","amf","qsv"].contains(&id);
+    if one_vendors(saved)&&one_vendors(gpus) {gpus} else {saved}
 }
 pub fn automatic(dev:&ID3D11Device)->&'static str {
     // SAFETY: the live D3D device retains its DXGI adapter; no raw pointer ownership changes.
@@ -90,6 +99,13 @@ fn choices_for_vendor(vendor: u32) -> Vec<Choice> {
         assert_eq!(native("ffmpeg-qsv"),"qsv");
         assert_eq!(native("ffmpeg-amf"),"amf");
         assert_eq!(native("auto"),"auto");
+    }
+    #[test]fn a_saved_encoder_of_another_vendor_gives_way_to_the_gpus_own() {
+        assert_eq!(fitting("nvenc","qsv"),"qsv");
+        assert_eq!(fitting("qsv","nvenc"),"nvenc");
+        assert_eq!(fitting("qsv","qsv"),"qsv");
+        assert_eq!(fitting("nvenc","unsupported"),"nvenc");
+        assert_eq!(fitting("media-foundation","qsv"),"media-foundation");
     }
     #[test]fn presets_reach_every_level() {
         let at=|p:&str|Settings{preset:p.into(),..Default::default()};

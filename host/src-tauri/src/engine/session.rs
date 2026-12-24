@@ -725,12 +725,14 @@ impl Video {
     /// After a failed encode: logs it and opens the lane's encoder again, so one bad frame does
     /// not end the stream. False when the encoder can't be reopened or keeps failing.
     fn recover(&self, lane: &mut Lane, e: &windows::core::Error, settings: &super::encode::Settings) -> bool {
-        lane.fails += 1;
-        crate::log::line(&format!("stream: encode failed ({}): {}", lane.fails, e.message()));
-        if lane.fails > if self.codec == Codec::H264 { 3 } else { 1 } {
+        let fails = lane.fails.failed();
+        crate::log::line(&format!("stream: encode failed ({fails}): {}", e.message()));
+        if self.device_lost() || fails > if self.codec == Codec::H264 { 3 } else { 1 } {
             return false;
         }
-        match self.encoder(lane.packed, lane.applied.kbps, settings) {
+        // The same encoder failed twice: Intel's and AMD's are tried through FFmpeg before giving up.
+        let settings = super::encode::Settings { through_ffmpeg: fails > 1, ..settings.clone() };
+        match self.encoder(lane.packed, lane.applied.kbps, &settings) {
             Ok(enc) => {
                 lane.enc = enc;
                 lane.key_all = true; // a new encoder starts with a key frame
@@ -741,6 +743,56 @@ impl Video {
                 false
             }
         }
+    }
+
+    /// The graphics driver restarted (or was updated, or the GPU went away): nothing made on this
+    /// device works again.
+    fn device_lost(&self) -> bool {
+        // SAFETY: a live device; the call only reads its state.
+        self.cap.lost() || unsafe { self.dev.GetDeviceRemovedReason() }.is_err()
+    }
+
+    /// After that: the same display, size and format on a new device, with an encoder for every lane.
+    /// The driver can take a few seconds to come back.
+    fn revive(&mut self, lanes: &mut [Lane], want: (u32, u32), settings: &super::encode::Settings) -> bool {
+        crate::log::line("stream: the graphics driver restarted; opening the screen and the encoder again");
+        let t0 = Instant::now();
+        let kbps = lanes[0].target().kbps;
+        let codecs = [self.codec, Codec::H264].map(|c| codec_name(c).to_string()).to_vec();
+        let p = Params { display: self.shown.id.clone(), w: want.0, h: want.1, codecs, encoder: settings.clone(), ..lanes[0].members[0].p.clone() };
+        while t0.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(250));
+            if lanes.iter().all(|l| l.members.iter().all(|m| m.sh.stopped())) {
+                return false;
+            }
+            let Ok(mut v) = Video::open(&p, kbps) else { continue };
+            let Some(opened) = v.first.take() else { continue };
+            v.fps = self.fps;
+            v.no_colour |= self.no_colour;
+            let mut fresh = vec![opened];
+            for l in &lanes[1..] {
+                match v.open_lane(l.packed, l.colour_off, l.applied.kbps, settings) {
+                    Ok(o) => fresh.push(o),
+                    Err(_) => break,
+                }
+            }
+            if fresh.len() < lanes.len() {
+                continue;
+            }
+            *self = v;
+            for (l, o) in lanes.iter_mut().zip(fresh) {
+                l.replace(o);
+                l.fails = Default::default();
+                l.thin = Thin::default();
+                l.pending = false;
+                self.announce(l, true);
+            }
+            lanes[0].applied.kbps = kbps;
+            crate::log::line(&format!("stream: going on after {:.1} s", t0.elapsed().as_secs_f64()));
+            return true;
+        }
+        crate::log::line("stream: the graphics driver didn't come back; ending the stream");
+        false
     }
 
     /// The encoder keeps failing in a newer format: everyone goes on in H.264, which every client
@@ -761,7 +813,7 @@ impl Video {
                     return false;
                 }
             }
-            l.fails = 0;
+            l.fails = Default::default();
             self.announce(l, true);
         }
         self.retains = lanes.first().is_some_and(|l| l.enc.retains_conversion_input());
@@ -860,10 +912,10 @@ impl Video {
                 Ok(outs) => {
                     secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Encode, timing);
                     l.made_now(&outs);
+                    l.fails.made(outs.len());
                     l.prepared.extend(outs);
                     l.pending = false;
                     l.held = !j.repeat && !l.enc.fast();
-                    l.fails = 0;
                     l.repeat = j.repeat;
                 }
                 Err(e) => {
@@ -946,6 +998,20 @@ impl Video {
                 }
                 continue;
             }
+            if self.device_lost() {
+                if !self.revive(&mut lanes, want, &settings) {
+                    failed = true;
+                    break;
+                }
+                interval = stream_interval(self.fps, self.cap.refresh_rate());
+                budget = Budget::new(interval);
+                work_budget = budget.current;
+                source_clock = false;
+                (img, conv) = (None, [None, None]);
+                notch_applied = 0;
+                *group.info.lock().unwrap() = self.info();
+                last_pass = Instant::now();
+            }
             if lanes.len() < before {
                 crate::log::line(&format!("stream: {} encoders after a viewer left", lanes.len()));
             }
@@ -971,7 +1037,7 @@ impl Video {
                     let changed_display = new_display.is_some();
                     let kbps = lanes[0].target().kbps;
                     // same codec (the decoder is set up for it), then the current notch below
-                    let p = Params { display: new_display.unwrap_or_else(|| self.shown.id.clone()), w: want.0, h: want.1, codecs: vec![codec_name(self.codec).into()], ..mp };
+                    let p = Params { display: new_display.unwrap_or_else(|| self.shown.id.clone()), w: want.0, h: want.1, codecs: vec![codec_name(self.codec).into()], encoder: settings.clone(), ..mp };
                     if let Ok(mut v) = Video::open(&p, kbps) {
                         crate::log::line(&format!("stream: switched to {}", v.shown.id));
                         let Some(opened) = v.first.take() else { break };
@@ -1068,8 +1134,7 @@ impl Video {
                 // new encoder and a few frames of a still desktop ran 11-14 ms on the main PC's NVENC
                 // (8 ms after), and losing gradual refresh there turned every loss into a key
                 // frame, which pulsed on a lossy link.
-                // A busy stream: three in four frames are new pictures, at least 30 a second.
-                let busy = cost.2 >= 90 && cost.2 * 4 >= cost.3 * 3;
+                let busy = secpar_host_core::care::busy(cost.2, cost.3, cost.1, cost.0.elapsed());
                 let (full, plain) = (lanes.iter().any(|l| l.packed), lanes.iter().any(|l| !l.packed));
                 if full && plain && busy && secpar_host_core::lanes::overloaded(avg, interval) {
                     // Two conversions and an encoder at twice the height: everyone gets 4:2:0.
@@ -1113,7 +1178,7 @@ impl Video {
                 }
                 cost = (Instant::now(), Duration::ZERO, 0, 0);
             }
-            let targets: Vec<Target> = lanes.iter().map(Lane::target).collect();
+            let mut targets: Vec<Target> = lanes.iter().map(Lane::target).collect();
             // Fewer pixels when this host's encoder can't keep the frame rate (above). The picture
             // is one size for every lane: they share the capture and its conversion.
             let notch = targets.iter().map(|t| t.notch).max().unwrap_or(0).max(speed_notch);
@@ -1128,22 +1193,37 @@ impl Video {
                 lanes.iter_mut().for_each(|l| l.reopen = true);
             }
             let mut opened = false;
-            for (l, t) in lanes.iter_mut().zip(&targets) {
+            for (l, t) in lanes.iter_mut().zip(&mut targets) {
+                if !l.reopen {
+                    let (enc, rates) = (&l.enc, &mut l.rates);
+                    (t.kbps, l.reopen) = rates.follow(Instant::now(), l.applied.kbps, t.kbps, |kbps| match enc.set_bitrate(kbps) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            crate::log::line(&format!("stream: the encoder won't go to {kbps} kbps while it runs ({})", e.message()));
+                            false
+                        }
+                    });
+                }
                 if std::mem::take(&mut l.reopen) {
                     // The new encoder opens while the old one still exists, so a refusal can fall back.
                     let t0 = Instant::now();
                     match self.open_lane(l.packed, l.colour_off, t.kbps, &settings) {
-                        Ok(o) => l.replace(o),
+                        Ok(o) => {
+                            l.replace(o);
+                            crate::log::line(&format!("stream: new encoder in {:.0} ms", t0.elapsed().as_secs_f64() * 1000.));
+                        }
+                        Err(e) if l.stay(self.size) => {
+                            crate::log::line(&format!("stream: no new encoder ({}); the running one goes on", e.message()));
+                            t.kbps = l.applied.kbps;
+                        }
+                        Err(_) if self.device_lost() => continue 'stream,
                         Err(e) => {
                             crate::log::line(&format!("stream: no encoder at the new size: {}", e.message()));
                             failed = true;
                             break 'stream;
                         }
                     }
-                    crate::log::line(&format!("stream: new encoder in {:.0} ms", t0.elapsed().as_secs_f64() * 1000.));
                     (opened, l.tell) = (true, true);
-                } else if t.kbps != l.applied.kbps {
-                    let _ = l.enc.set_bitrate(t.kbps);
                 }
                 if std::mem::take(&mut l.tell) {
                     self.announce(l, true);
@@ -1286,7 +1366,7 @@ impl Video {
                     if !jobs.is_empty() {
                         let t0 = Instant::now();
                         if !self.encode(&mut lanes, &jobs, interval, &mut st, &settings) {
-                            if self.fall_back(&mut lanes, &settings) {
+                            if self.device_lost() || self.fall_back(&mut lanes, &settings) {
                                 *group.info.lock().unwrap() = self.info();
                                 continue 'stream;
                             }
@@ -1346,7 +1426,7 @@ impl Video {
             if !jobs.is_empty() {
                 let t0 = Instant::now();
                 if !self.encode(&mut lanes, &jobs, interval, &mut st, &settings) {
-                    if self.fall_back(&mut lanes, &settings) {
+                    if self.device_lost() || self.fall_back(&mut lanes, &settings) {
                         *group.info.lock().unwrap() = self.info();
                         continue 'stream;
                     }
@@ -1481,7 +1561,8 @@ struct Lane {
     last_send: Instant,
     /// The next frame is a key frame for everyone in the lane (a viewer started or moved in).
     key_all: bool,
-    fails: u32,
+    fails: secpar_host_core::care::Failures,
+    rates: secpar_host_core::care::Rates,
     /// Frame ids are per lane: each viewer sees one lane's frames, in order.
     frame_id: u32,
 }
@@ -1514,7 +1595,7 @@ impl Lane {
         let mut l = Lane {
             enc, packed, colour_off, thin: Thin::default(), reopen: false, tell: false, repeat: false, members, applied: Target { kbps: 0, fec: 0, notch: 0 }, prepared: Default::default(), prepared_packets: None, times: Default::default(),
             pending: false, held: false, sweep_remaining: 0, settle_left: 0, last_new: None,
-            last_send: Instant::now() - Duration::from_secs(1), key_all: false, fails: 0, frame_id,
+            last_send: Instant::now() - Duration::from_secs(1), key_all: false, fails: Default::default(), rates: Default::default(), frame_id,
         };
         l.applied = l.target();
         l
@@ -1596,6 +1677,18 @@ impl Lane {
     fn replace(&mut self, Opened { enc, packed, colour_off }: Opened) {
         (self.enc, self.packed, self.colour_off) = (enc, packed, colour_off);
         self.reset();
+    }
+
+    /// Keeps the running encoder after a new one wouldn't open. False when that one no longer fits
+    /// the picture's size, or a viewer can't show its colour.
+    fn stay(&mut self, (w, h): (u32, u32)) -> bool {
+        let packed = self.enc.size == (w, h * 2);
+        if !(packed || self.enc.size == (w, h)) || (packed && !self.members.iter().all(|m| m.p.chroma444)) {
+            return false;
+        }
+        self.colour_off = if packed { None } else { self.colour_off.or(Some("encoder")) };
+        self.packed = packed;
+        true
     }
 
     /// One more viewer. It starts on this lane's next key frame, past the ids it has seen.
