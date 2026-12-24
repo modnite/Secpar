@@ -366,16 +366,18 @@ pub fn run(index: usize, out: &mut super::Out, stop: &AtomicBool) -> Result<(), 
             continue;
         }
         let picture = if let Some(layout) = layout {
-            if !to_rgb(layout, w, h, !graph.top_down, &raw, &mut rgb) {
-                continue;
-            }
-            super::fit(w as i32, h as i32, w * 3, &rgb, out.size)
+            let read = to_rgb(layout, w, h, !graph.top_down, &raw, &mut rgb);
+            read.then(|| super::fit(w as i32, h as i32, w * 3, &rgb, out.size)).flatten()
         } else {
-            let Ok(picture) = image::load_from_memory_with_format(&raw, image::ImageFormat::Jpeg) else { continue };
-            let picture = picture.into_rgb8();
-            super::fit(picture.width() as i32, picture.height() as i32, picture.width() as usize * 3, picture.as_raw(), out.size)
+            image::load_from_memory_with_format(&raw, image::ImageFormat::Jpeg).ok().and_then(|picture| {
+                let picture = picture.into_rgb8();
+                super::fit(picture.width() as i32, picture.height() as i32, picture.width() as usize * 3, picture.as_raw(), out.size)
+            })
         };
-        let Some(picture) = picture else { continue };
+        let Some(picture) = picture else {
+            super::unread(out, opened)?;
+            continue;
+        };
         if !out.send(&picture)? {
             return Ok(());
         }
