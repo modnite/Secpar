@@ -82,6 +82,7 @@ jobs:
             cargo test --locked --manifest-path "$manifest"
           done
           cargo test --locked --manifest-path crates/secpar-host-linux/Cargo.toml
+          scripts/test-quick-sync-bridge.sh
           cargo build --release --locked --manifest-path desktop/Cargo.toml
           python3 desktop/package.py linux
           python3 desktop/packaging/test_mac_info.py
