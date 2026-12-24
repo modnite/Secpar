@@ -741,7 +741,7 @@ impl App {
                             });
                         });
                         design::scroll(ui, menu_scroll((ctx.content_rect().height()-130.-PIN).max(80.)),|ui|{
-                            let details=self.audio.as_ref().map(|a|a.details());
+                            let details=self.audio.as_ref().map(|a|a.details()).filter(|d|!d.is_empty());
                             egui::Frame::new().inner_margin(egui::Margin{left:FOOTER_LEFT as i8,right:FOOTER_LEFT as i8,top:4,bottom:4}).show(ui,|ui|{
                                 ui.spacing_mut().item_spacing.y=4.;
                                 delay_rows(ui,&self.delay);

@@ -26,6 +26,8 @@ mod previews;
 mod gpu;
 mod audio;
 mod audio_worker;
+#[cfg(any(target_os = "macos", test))]
+mod allowed;
 mod cam;
 mod device_test;
 mod mic;
@@ -1017,10 +1019,7 @@ impl App {
     fn open_audio(&mut self) {
         self.audio_error=None;
         self.audio_route.output(None);
-        self.audio=if self.client.audio {match audio_worker::Worker::start() {
-            Ok(output)=>Some(output),
-            Err(error)=>{secpar_client::connlog::note("audio","client",&format!("output failed: {error}"),0);self.audio_error=Some(error);None}
-        }} else {secpar_client::connlog::note("audio","client","off in settings",0);None};
+        self.audio=if self.client.audio {Some(audio_worker::Worker::start())} else {secpar_client::connlog::note("audio","client","off in settings",0);None};
         self.audio_route.output(self.audio.as_ref());
     }
     fn capture(&mut self, ctx: &egui::Context, on: bool) {
@@ -1320,7 +1319,11 @@ impl App {
     fn ask_codecs(&mut self) {self.send(Command::Codecs(self.client.codecs()));}
     /// The HEVC decoder gave up. A broken one is not tried again with this version of the app.
     fn note_hevc_fault(&mut self,fault:video::HevcFault) {
-        secpar_client::connlog::note("video","codec",if fault==video::HevcFault::Slow {"HEVC too slow here, asking for H.264"} else {"HEVC failed here, asking for H.264"},0);
+        secpar_client::connlog::note("video","codec",match fault {
+            video::HevcFault::Slow=>"HEVC too slow here, asking for H.264",
+            video::HevcFault::Lost=>"HEVC stopped for now, asking for H.264",
+            video::HevcFault::Broken=>"HEVC failed here, asking for H.264",
+        },0);
         if fault==video::HevcFault::Broken {self.client.hevc_failed=env!("CARGO_PKG_VERSION").into();self.client.save();}
     }
     fn ensure_video_decoder(&mut self,ctx:&egui::Context) {
@@ -1339,9 +1342,7 @@ impl App {
                 None=>{},
             }
         }
-        if self.audio.as_ref().is_some_and(|audio|audio.failed()) {
-            self.audio_route.output(None);self.audio=None;self.audio_error=Some("Audio output stopped".into());
-        }
+        self.audio_error=self.audio.as_ref().and_then(|audio|audio.problem());
         if let Some(problem)=self.mic.as_ref().and_then(|m|m.problem()) {
             self.mic=None;self.mic_asked=false;self.send(Command::Mic(false));self.say(icons::Icon::Mic,device_text("Microphone",problem));
         }
@@ -2067,11 +2068,12 @@ impl App {
                             }
                             if self.client.audio {
                                 ui.menu_button("Audio", |ui| {
-                                    if let Some(audio) = self.audio.as_ref() {
-                                        let details = audio.details();
+                                    if let Some(error) = &self.audio_error { ui.label(error); }
+                                    let details = self.audio.as_ref().map(|a| a.details()).filter(|d| !d.is_empty());
+                                    if let Some(details) = details {
                                         ui.label(&details);
                                         if ui.button(design::copy_label(ui, "audio-details", "Copy details")).clicked() { design::copy(ui.ctx(), "audio-details", details); }
-                                    } else if let Some(error) = &self.audio_error { ui.label(error); }
+                                    }
                                     if ui.button("Reopen system output").clicked() { self.open_audio(); ui.close(); }
                                 });
                             }

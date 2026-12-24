@@ -31,3 +31,15 @@ pub fn raise() {
         setpriority(0, 0, -10); // PRIO_PROCESS
     }
 }
+
+/// Puts the calling thread back among ordinary work.
+#[cfg(target_os = "macos")]
+pub fn lower() {
+    // SAFETY: only touches the calling thread's class.
+    unsafe {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+        }
+        pthread_set_qos_class_self_np(0x15, 0); // QOS_CLASS_DEFAULT
+    }
+}
