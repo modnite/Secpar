@@ -92,7 +92,11 @@ interface FsSource {
     suspend fun list(path: String): List<FsEntry>?
     suspend fun edit(m: Msg): String?
     fun download(path: String): Any
+    /** Counts downloads the computer refused. */
+    val refusals: kotlinx.coroutines.flow.StateFlow<Int> get() = NO_REFUSALS
 }
+
+private val NO_REFUSALS: kotlinx.coroutines.flow.StateFlow<Int> = MutableStateFlow(0)
 
 /** What a row of Transfers can do. The layout review fixture fakes it. */
 interface TransferActs {
@@ -105,6 +109,7 @@ interface TransferActs {
 class TransferHub private constructor(private val ctx: Context, val pcId: String) : FsSource, TransferActs {
     // A task that fails must never take the app down with it.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CoroutineExceptionHandler { _, e -> Log.w("TransferHub", "transfer task failed", e) })
+    override val refusals = MutableStateFlow(0)
     private val _transfers = MutableStateFlow<List<Transfer>>(emptyList())
     val transfers: StateFlow<List<Transfer>> = _transfers
     private val pending = PendingUploads(prefsKv(ctx), pcId)
@@ -353,7 +358,8 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
             is Msg.Error -> if (m.of == "fs.list") {
                 listProblem = m.msg.ifBlank { m.code }
                 listing?.complete(Msg.FsList("", emptyList()))
-            } else if (m.of in EDITS) editing?.complete(editProblem(m.of!!, m.code))
+            } else if (m.of == "fs.get") refusals.update { it + 1 }
+            else if (m.of in EDITS) editing?.complete(editProblem(m.of!!, m.code))
             else -> {}
         }
     }

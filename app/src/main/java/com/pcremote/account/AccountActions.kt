@@ -20,10 +20,13 @@ class AccountActions(
     val power: (OwnedComputer, com.pcremote.agent.Msg) -> Unit = { _, _ -> },
     val cancelConnect: () -> Unit = {},
     val dismissError: () -> Unit = {},
+    /** The error banner's Retry: what failed, once more. */
+    val retry: () -> Unit = {},
     val friend: (FriendAction, String) -> Unit = { _, _ -> },
     val note: (String) -> Unit = {},
     val search: (String) -> Unit = {},
-    val setVisible: (Boolean) -> Unit = {},
+    /** With a callback that gets null, or the words to show. */
+    val setVisible: (Boolean, (String?) -> Unit) -> Unit = { _, _ -> },
     /** A new profile photo (from Avatars.prepare), or null to remove it, and a callback with null or the words to show. */
     val setPhoto: (ByteArray?, (String?) -> Unit) -> Unit = { _, _ -> },
     val friendSetting: (String, String?, String?) -> Unit = { _, _, _ -> },

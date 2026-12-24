@@ -200,6 +200,11 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", upload
     var problem by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     LaunchedEffect(path) { onPath(path) }
+    val refused = stringResource(R.string.pcr_files_get_failed)
+    LaunchedEffect(hub) {
+        val before = hub.refusals.value
+        hub.refusals.collect { if (it != before) problem = refused }
+    }
     LaunchedEffect(path, reload) {
         if (reload == 0) entries = null
         failed = false

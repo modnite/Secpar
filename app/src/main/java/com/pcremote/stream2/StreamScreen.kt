@@ -569,7 +569,13 @@ fun StreamScreen(
             override fun setStatsPinned(on: Boolean) { settings.statsPinned = on }
             override fun selectSize(w: Int, h: Int) {
                 settings.resolution = w to h
-                currentController.selectSize(w, h); resize.asked(System.currentTimeMillis()); resizeTick++
+                currentController.selectSize(w, h)
+                // Automatic follows the size; otherwise the old size's limit stayed.
+                if (settings.bitrateMbps == 0) request(ctx, settings).let { r ->
+                    moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
+                    currentController.setRate(r.fps, r.maxKbps)
+                }
+                resize.asked(System.currentTimeMillis()); resizeTick++
             }
         }
     }
