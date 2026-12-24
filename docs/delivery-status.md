@@ -1575,9 +1575,9 @@ Checked with unit and local network tests. Not yet tried between real devices or
 
 ## 2026-12-24: 4.4.1
 
-Windows, Linux and Android first. The Apple Silicon file was added
-later the same day; the Intel one follows when GitHub's Mac runners deliver it. It has the three entries above, all 17 items of the second optimization
-review, and friends' computers in the stream bar.
+Windows, Linux and Android first. The Mac files were added later the same
+day. It has the three entries above, all 17 items of the second optimization review, and friends'
+computers in the stream bar.
 
 - Switching: friends' computers are in the Display list, with the request sent and withdrawn there.
 - Sound: a client that loses packets gets every sound packet twice, gaps up to 40 ms are filled, and
