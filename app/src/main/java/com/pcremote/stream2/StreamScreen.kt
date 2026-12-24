@@ -715,7 +715,7 @@ fun StreamScreen(
                 androidx.compose.ui.geometry.Rect(pic.left.toFloat(),pic.top.toFloat(),(pic.left+pic.w).toFloat(),(pic.top+pic.h).toFloat()),
                                 if (e.touchesTaken()) { view = false; hold?.cancel(); emit(trackpad.cancel() + direct.cancel()); continue }
                 zoom,desktop,{capture.forwarding},{hardwarePointerInView=it;capture.pointerInPicture(it)},{capture.pictureClicked()}
-            ).pointerInput(toolbar.trackpad, pic) {
+            ).pointerInput(toolbar.trackpad, pic, pointer, streaming.w, streaming.h) {
                 kotlinx.coroutines.coroutineScope {
                     val gestures = this
                     var hold: Job? = null
