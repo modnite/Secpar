@@ -145,10 +145,12 @@ fun StreamScreen(
     }
     // One back gesture is easy to make by accident mid-game, so the first one only says how to
     // leave, on the stream's fading notice line, and a second within 3 s disconnects (owner, 2026-12-18).
+    var lost by remember { mutableStateOf<StreamUi.Failed?>(null) }
     var backAt by remember { androidx.compose.runtime.mutableLongStateOf(0L) }
     BackHandler(front) {
         val now = android.os.SystemClock.uptimeMillis()
-        if (backAt != 0L && now - backAt < BACK_AGAIN_MS) onBack()
+        // Nothing streams yet, or it failed: the screen's own Cancel or Back.
+        if (!toolbar.connected || lost != null || backAt != 0L && now - backAt < BACK_AGAIN_MS) onBack()
         else { backAt = now; toolbar.notice = "Back again to disconnect" }
     }
 
@@ -237,9 +239,13 @@ fun StreamScreen(
     val reconnecting = agent is AgentState.Connecting ||
         (agent as? AgentState.Failed)?.reason == com.pcremote.agent.FailReason.UNREACHABLE
     var rideOver by remember { mutableStateOf(false) }
-    LaunchedEffect(reconnecting) { rideOver = false; if (reconnecting) { delay(RIDE_OUT_MS); rideOver = true } }
+    LaunchedEffect(reconnecting, attempt) { rideOver = false; if (reconnecting) { delay(RIDE_OUT_MS); rideOver = true } }
     val riding = reconnecting && !rideOver && pipe != null
+    lost = if (front) connectionLost(agent, rideOver, running = pipe != null) else null
     val ready = (agent is AgentState.Online || riding) && surface != null
+    // A reconnect takes the computer's offers away for a moment; the bar keeps its controls meanwhile.
+    var caps by remember { mutableStateOf(emptySet<String>()) }
+    (agent as? AgentState.Online)?.let { caps = it.caps }
     DisposableEffect(controller, ready) {
         if (ready) {
             val base = request(ctx, settings).copy(display = savedDisplay(ctx, pcId))
@@ -380,7 +386,7 @@ fun StreamScreen(
     }
     // This device's microphone on the computer, as on the desktop: the menu row asks, the computer
     // answers dev.ready, then MIC packets flow on the stream until either side stops it.
-    toolbar.micOffered = (agent as? AgentState.Online)?.caps?.contains("mic") == true && MicCapture.supported
+    toolbar.micOffered = "mic" in caps && MicCapture.supported
     val mic = remember { java.util.concurrent.atomic.AtomicReference<MicCapture?>() }
     val currentPipe by rememberUpdatedState(pipe)
     val micStopped: (String?) -> Unit = { reason ->
@@ -394,7 +400,7 @@ fun StreamScreen(
     }
     // The camera the same way (cap `cam`): the stream bar's Camera glyph asks, dev.ready starts it.
     val camSupported = remember { CamCapture.supported(ctx) }
-    toolbar.camOffered = (agent as? AgentState.Online)?.caps?.contains("cam") == true && camSupported
+    toolbar.camOffered = "cam" in caps && camSupported
     val cam = remember { java.util.concurrent.atomic.AtomicReference<CamCapture?>() }
     val camStopped: (String?) -> Unit = { reason ->
         cam.getAndSet(null)?.stop()
@@ -761,16 +767,17 @@ fun StreamScreen(
                 }
             })
         }
+        // Under the open bar, and under its menus.
+        if (!inPip && zoom.isZoomed) ZoomChip(zoom.scale, Modifier.align(Alignment.TopCenter).padding(top = if (toolbar.showPerf || toolbar.resizeNotice) 60.dp else 12.dp), zoom::reset)
         // The bar sits over the video: dark in every theme, with the chosen accent (as on the desktop).
         if (!inPip) com.pcremote.ui.theme.MidnightTheme(dark = true, accent = LocalMidnight.current.accentChoice,
             customAccent = LocalMidnight.current.customAccent) {
             StreamOverlay(toolbar, actions) { capture.setUiOpen(it) }
         }
         // Files on this computer, over the stream (owner, 2026-12-15). A friend's guest stream has none.
-        val online = agent as? AgentState.Online
-        toolbar.filesOffered = !com.pcremote.guest.GuestSessions.isGuest(pcId) && online?.caps?.contains("fsbrowse") == true
+        toolbar.filesOffered = !com.pcremote.guest.GuestSessions.isGuest(pcId) && "fsbrowse" in caps
         if (!toolbar.filesOffered) toolbar.filesOpen = false
-        if (!inPip && toolbar.filesOpen) com.pcremote.modes.StreamFilesSheet(pcId, online?.caps?.contains("fsedit") == true) { toolbar.filesOpen = false }
+        if (!inPip && toolbar.filesOpen) com.pcremote.modes.StreamFilesSheet(pcId, "fsedit" in caps) { toolbar.filesOpen = false }
         // On the lock or sign-in screen: one tap and a fingerprint types the PIN
         val locked by session.conn.locked.collectAsState()
         val unlock = com.pcremote.modes.rememberUnlocker(pcId, session::send, session.conn.incoming)
@@ -780,17 +787,31 @@ fun StreamScreen(
                 icon = R.drawable.lucide_fingerprint)
         }
         if (!inPip) com.pcremote.modes.NearbyAskBanner(session.conn, Modifier.align(Alignment.TopCenter).padding(top = 56.dp, start = 12.dp, end = 12.dp))
-        if (!inPip && zoom.isZoomed) ZoomChip(zoom.scale, Modifier.align(Alignment.TopCenter).padding(top = 12.dp), zoom::reset)
         if (!inPip && toolbar.keyboardOpen && streaming != null) {
             Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(c.surface.copy(alpha = 0.9f))) {
                 TypingField(send, toolbar.bar) { toolbar.barTick++ }
             }
         }
-        (ui as? StreamUi.Failed)?.let { f ->
+        (lost ?: ui as? StreamUi.Failed)?.let { f ->
             if (!front) { LaunchedEffect(f) { onBack() }; return@let }
-            Failure(f, retry = { attempt++ }, back = onBack)
+            Failure(f, retry = {
+                attempt++
+                if (agent !is AgentState.Online) scope.launch { session.conn.hello(session.pc.token, android.os.Build.MODEL) }
+            }, back = onBack)
         }
     }
+}
+
+/**
+ * The connection itself is over, which no `stream.error` says: refused, or away for longer than a
+ * running stream waits ([rideOver]), or never reached at all. Without it the screen went on connecting.
+ */
+internal fun connectionLost(agent: AgentState, rideOver: Boolean, running: Boolean): StreamUi.Failed? = when (val why = (agent as? AgentState.Failed)?.reason) {
+    null -> if (agent is AgentState.Connecting && rideOver) StreamUi.Failed("timeout", "") else null
+    com.pcremote.agent.FailReason.DISCONNECTED -> null // leaves with its own notice
+    com.pcremote.agent.FailReason.UNREACHABLE -> if (rideOver || !running) StreamUi.Failed("timeout", "") else null
+    com.pcremote.agent.FailReason.CERT_MISMATCH -> StreamUi.Failed("cert_mismatch", "")
+    else -> StreamUi.Failed(why.name.lowercase(), "")
 }
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
@@ -803,6 +824,8 @@ internal fun Failure(f: StreamUi.Failed, retry: () -> Unit, back: () -> Unit) {
         "busy" -> R.string.pcr_s2_err_busy
         "connection_limit" -> R.string.secpar_connection_limit
         "no_decoder" -> R.string.pcr_s2_err_no_decoder
+        "revoked", "unauthorized" -> R.string.pcr_conn_revoked
+        "cert_mismatch" -> R.string.pcr_cert_mismatch
         else -> R.string.pcr_s2_err_timeout
     }
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
