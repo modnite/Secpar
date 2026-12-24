@@ -1519,8 +1519,8 @@ Intel/AMD encoders from 4.3.0. The Defender step was verified on Windows (2026-1
 
 ## 2026-12-23: 4.4.0
 
-The 21 items of the optimization review, on Windows, Linux and Android first. The Mac build
-follows on the same release when GitHub's Mac runners deliver it.
+The 21 items of the optimization review, on Windows, Linux and Android first. The Mac files,
+built from the same commit, were added to the release later the same evening.
 
 - Streams: relayed video stays inside the relay's packet limit; a stream starts near the last good
   bitrate for that network; FEC comes out of the video's share after a queueing cut; lost key and
