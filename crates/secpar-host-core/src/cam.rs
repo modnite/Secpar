@@ -12,6 +12,8 @@ pub const HEIGHT: u32 = 720;
 pub const MOST_CHUNKS: u16 = 2048;
 /// A frame not complete this long after its first piece is given up.
 const GIVE_UP: Duration = Duration::from_millis(250);
+/// A frame fewer than this many behind the last one shown is a late one (half a second of them).
+const LATE: u32 = 16;
 
 struct Partial {
     count: u16,
@@ -36,8 +38,13 @@ impl Assembler {
         if count == 0 || count > MOST_CHUNKS || frag >= count || data.is_empty() || data.len() > CHUNK {
             return None;
         }
-        if self.last.is_some_and(|last| frame <= last) {
-            return None;
+        if let Some(last) = self.last.filter(|last| frame <= *last) {
+            if last - frame < LATE {
+                return None;
+            }
+            // Far below the last one: the client switched cameras, and each camera counts from 0.
+            self.partial.clear();
+            self.last = None;
         }
         let now = Instant::now();
         let before = self.partial.len();
@@ -117,6 +124,22 @@ mod tests {
         for (i, p) in one.iter().enumerate().skip(1) {
             assert_eq!(a.push(1, i as u16, n, p), None, "frame 1 is older than what was shown");
         }
+    }
+
+    #[test]
+    fn another_camera_counting_from_zero_is_shown_at_once() {
+        let mut a = Assembler::default();
+        let mut show = |frame: u32| {
+            let pieces = split(1, &jpeg(3000));
+            let mut got = None;
+            for (i, p) in pieces.iter().enumerate() {
+                got = a.push(frame, i as u16, pieces.len() as u16, p);
+            }
+            got.is_some()
+        };
+        assert!((0..900).all(&mut show), "the first camera");
+        assert!(!show(890), "a late frame of the same camera stays ignored");
+        assert!((0..30).all(&mut show), "the camera switched to");
     }
 
     #[test]
