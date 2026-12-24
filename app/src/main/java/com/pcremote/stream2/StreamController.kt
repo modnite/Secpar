@@ -131,6 +131,12 @@ class StreamController(
         ask()
     }
 
+    /** Not one packet of the stream arrived. */
+    fun unanswered() {
+        timeout?.cancel(); teardown(); send(Msg.StreamStop)
+        _ui.value = StreamUi.Failed("timeout", "")
+    }
+
     fun sendInput(m: Msg) { pipeline?.sendInput(m) }
 
     /** Switches the running stream to another display; later restarts (codec fallback, retry) keep it. */

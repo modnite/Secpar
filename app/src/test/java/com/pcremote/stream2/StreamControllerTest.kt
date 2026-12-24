@@ -58,6 +58,15 @@ class StreamControllerTest {
         assertEquals(Msg.StreamStop, sent.last())
     }
 
+    @Test fun aStreamThatNeverArrivesCanBeAskedForAgain() = scope.run {
+        c.start(StreamRequest(1920, 1080, 60, 20_000)); runCurrent()
+        incoming.tryEmit(ready()); runCurrent()
+        c.unanswered()
+        assertTrue(made.single().closed); assertEquals(Msg.StreamStop, sent.last())
+        assertEquals(StreamUi.Failed("timeout", ""), c.ui.value)
+        c.stop()
+    }
+
     @Test fun resolutionChangeReconfiguresSamePipeline() = scope.run {
         c.start(StreamRequest(1920, 1080, 60, 20_000)); runCurrent()
         incoming.tryEmit(ready()); runCurrent()

@@ -168,6 +168,7 @@ fun StreamScreen(
     // that goodbye, and any from a stream already replaced, must not leave the computer.
     val moving = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     // Set once the controller exists: its own pipelines report when full colour is too slow.
+    val currentStream = remember { java.util.concurrent.atomic.AtomicReference<StreamController?>() }
     val dropFullColour = remember { java.util.concurrent.atomic.AtomicReference<(() -> Boolean)?>() }
     val controller = remember(attempt) {
         StreamController(scope, session::send, session.conn.incoming, { ready, failed ->
@@ -183,6 +184,11 @@ fun StreamScreen(
                     if (ready.codec != "h264" && created.undecodable) settings.codecFailed(ready.codec, com.pcremote.BuildConfig.VERSION_CODE)
                     failed()
                 }, onEnded = { if (pipe === created && !moving.get()) scope.launch { attempt++ } },
+                // The control connection may be just as dead without having noticed.
+                onSilent = { session.conn.check() },
+                onGone = { answered -> scope.launch {
+                    if (pipe === created) { if (answered) attempt++ else currentStream.get()?.unanswered() }
+                } },
                 appVsyncOffsetNs = (ctx as? Activity)?.window?.decorView?.display?.appVsyncOffsetNanos ?: 0L,
                 onFullColourTooSlow = { scope.launch {
                     if (dropFullColour.get()?.invoke() == true) toolbar.colourNotice = "Full colour off · too slow to draw here"
@@ -216,6 +222,7 @@ fun StreamScreen(
         }, late = { if (late()) listOfNotNull(asked.get()?.public) else null }, live = { (session.conn.state.value as? com.pcremote.agent.AgentState.Online)?.caps?.contains("liverate") == true })
     }
     dropFullColour.set(controller::dropFullColour)
+    currentStream.set(controller)
     controller.onColourNotice = { line -> scope.launch { toolbar.colourNotice = line } }
     val ui by controller.ui.collectAsState()
 
@@ -306,6 +313,13 @@ fun StreamScreen(
     LaunchedEffect(pipe) {
         val p = pipe ?: return@LaunchedEffect
         while (true) { p.setWired(NetLink.wired(ctx)); delay(5_000) }
+    }
+    DisposableEffect(session) {
+        val stop = NetLink.onChange(ctx) {
+            android.util.Log.i("PcrLink", "the network changed")
+            pipe?.networkChanged(); session.conn.check()
+        }
+        onDispose { stop() }
     }
     // The bar shows the short form, as the desktop does; the full line is on the Stats for nerds page
     // (the desktop's tooltip on the same numbers).

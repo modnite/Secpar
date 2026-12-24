@@ -220,7 +220,7 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
         if (peer != null && System.nanoTime() < holdUntilNs) return
         val relayed = lastRelayed
         _route.value = if (relayed || f in hostRelays) "Relay" else "Direct"
-        if (f != peer || relayed != viaRelay) { Log.i(TAG, "peer ${if (peer == null) "found" else "moved"}: $f${if (relayed) " (relay)" else ""}"); peer = f; viaRelay = relayed; path++; marksPath() }
+        if (f != peer || relayed != viaRelay) { runCatching { Log.i(TAG, "peer ${if (peer == null) "found" else "moved"}: $f${if (relayed) " (relay)" else ""}") }; peer = f; viaRelay = relayed; path++; marksPath() }
     }
 
     private fun relayed() = viaRelay || peer in hostRelays
@@ -252,6 +252,14 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
         peer = to; viaRelay = relay; path++; marksPath()
         holdUntilNs = System.nanoTime() + 2_000_000_000L
         _route.value = if (relay) "Relay" else "Direct"
+    }
+
+    override fun lost() {
+        val p = peer ?: return
+        // An address learned from its packets is in no list.
+        if (p !in hostRelays) targets = (targets + p).distinct()
+        peer = null; viaRelay = false; holdUntilNs = 0
+        _route.value = "Connecting"
     }
 
     override fun close() {

@@ -36,6 +36,10 @@ class PrsPipeline(
     sendAgent: (Msg) -> Unit,
     private val onDecoderFailed: () -> Unit,
     private val onEnded: () -> Unit,
+    /** No packets from the computer for a moment. */
+    private val onSilent: () -> Unit = {},
+    /** No way to the computer any more, or none from the start. */
+    private val onGone: (answered: Boolean) -> Unit = {},
     private val appVsyncOffsetNs: Long = 0,
     /** Full colour is too much for this device: of 30 or more frames a second, under 80% shown, for 10 seconds. */
     private val onFullColourTooSlow: () -> Unit = {},
@@ -84,6 +88,8 @@ class PrsPipeline(
             override fun onFrame(f: Frame) = decoder.submit(f)
             override fun onAudio(a: AudioPacket) = audio.play(a)
             override fun onBye() = onEnded()
+            override fun onSilent() = this@PrsPipeline.onSilent()
+            override fun onGone(answered: Boolean) = this@PrsPipeline.onGone(answered)
             override fun onStats(stats: Stats) {
                 kbps = stats.kbps
                 stats.rttMs.takeIf { it > 0 }?.let { r ->
@@ -223,6 +229,7 @@ class PrsPipeline(
     private var muted = false
     fun setMuted(on: Boolean) { muted = on; audio.setMuted(on); soundOn() }
     fun setVolume(v: Float) { audio.volume = v; soundOn() }
+    fun networkChanged() = receiver.networkChanged()
     fun setWired(on: Boolean) { receiver.wired = on }
     private fun soundOn() { receiver.soundOn = !muted && audio.volume > 0f }
     fun sendMic(payload: ByteArray) { if (!closed) receiver.sendMic(payload) }

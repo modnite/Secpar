@@ -209,7 +209,11 @@ class ReceiverTest {
         val times: MutableList<Long> = java.util.Collections.synchronizedList(ArrayList())
         override fun send(b: ByteArray) { times += System.nanoTime(); sent += b }
         override fun receive(buf: ByteArray, timeoutMs: Int) = -1
+        var confirms = 0
+        var lost = 0
         var relayOpen = false
+        override fun confirm() { confirms++ }
+        override fun lost() { lost++ }
         override fun otherPathReady() = relayOpen
         override fun sendOther(b: ByteArray) { sent += b }
         override fun close() {}
@@ -219,7 +223,13 @@ class ReceiverTest {
     private val host = Crypt(key, 99)
     private val t = FakeTransport()
     private val frames = ArrayList<Frame>()
-    private val r = Receiver(t, Crypt(key, 99), object : ReceiverListener { override fun onFrame(f: Frame) { frames += f } }, clock = { camAt })
+    private val gone = ArrayList<Boolean>()
+    private var silent = 0
+    private val r = Receiver(t, Crypt(key, 99), object : ReceiverListener {
+        override fun onFrame(f: Frame) { frames += f }
+        override fun onSilent() { silent++ }
+        override fun onGone(answered: Boolean) { gone += answered }
+    }, clock = { camAt })
     private var camAt = 0L
     private var hostSeq = 0
 
@@ -482,6 +492,39 @@ class ReceiverTest {
 
     private fun answer(sentUs: Long, now: Long, flags: Int = 0) =
         fromHost(Header(Prs.PROBE, flags = flags), ByteBuffer.allocate(16).putLong(now).putLong(sentUs).array(), now)
+
+    @Test fun aDeadPathIsLookedForAgainAndThenGivenUp() {
+        r.watch(0); answer(1_000, 2_000)
+        r.watch(1_900_000); assertEquals(0, t.lost)
+        r.watch(2_100_000); r.watch(2_200_000)
+        assertEquals("every address once", 1, t.lost); assertEquals(1, silent)
+        // The new way answers: the stream stays there, and what was missed is painted again.
+        r.step(2_200_000); answer(2_200_000, 2_250_000); r.flush()
+        assertEquals(2, t.confirms); assertEquals(1, sentOf(Prs.IDR).size)
+        r.watch(4_000_000); assertEquals(1, t.lost)
+        r.watch(9_300_000); r.watch(9_400_000)
+        assertEquals("told once", listOf(true), gone)
+    }
+
+    @Test fun packetsThatStillComeDoNotHideThatNothingGetsThere() {
+        val sound = ByteBuffer.allocate(9).putLong(1L).put(1).array()
+        r.watch(0); answer(1_000, 2_000)
+        for (i in 1..40) { fromHost(Header(Prs.AUDIO, frameId = i), sound, i * 100_000L); r.watch(i * 100_000L) }
+        assertEquals(1, t.lost)
+        val before = t.confirms
+        fromHost(Header(Prs.AUDIO, frameId = 41), sound, 4_100_000); answer(2_500_000, 4_100_000)
+        assertEquals("sent before the search began", before, t.confirms)
+        answer(4_000_000, 4_150_000)
+        assertEquals(before + 1, t.confirms)
+    }
+
+    @Test fun aNewNetworkIsTriedAtOnceAndNoAnswerAtAllIsTold() {
+        r.networkChanged(); r.step(0); assertEquals("nothing found yet", 0, t.lost)
+        r.watch(0); r.watch(19_000_000); assertTrue(gone.isEmpty())
+        r.watch(20_000_000); assertEquals(listOf(false), gone)
+        answer(1_000, 20_000_000)
+        r.networkChanged(); r.step(20_010_000); assertEquals(1, t.lost)
+    }
 
     /** The relay's answers take numbers from the stream's own count: each one read as a lost packet. */
     @Test fun pathTestAnswersAreNotLoss() {
