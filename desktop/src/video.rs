@@ -10,6 +10,10 @@ mod linux;
 #[cfg(windows)]
 mod dxva;
 #[cfg(windows)]
+mod dxva_hevc;
+#[cfg(any(windows,test))]
+mod hevc;
+#[cfg(windows)]
 pub use dxva::adapter_ids;
 #[cfg(windows)]
 pub mod dxgl;
@@ -946,6 +950,29 @@ mod tests {
         }
         fn decode_all(hw:&mut dxva::Hardware,frames:&[Vec<u8>])->Vec<Picture> {
             frames.iter().filter_map(|f|hw.decode(Codec::H264,f).expect("hardware decode")).collect()
+        }
+        /// HEVC through the driver: a box that moves 8 pixels a frame is where it should be in every
+        /// picture, also when pictures refer to later ones, and a lost picture breaks nothing for good.
+        #[test]
+        fn hevc_decodes_without_the_windows_extension() {
+            let Some(mut hw)=gpu() else {return};
+            let moving=hevc::frames(include_bytes!("video/moving.h265"));
+            let red=|p:&Picture,x:usize|{let c=p.rgb_at(x,112,crate::picture::Matrix::Bt709);c[0]>c[2]};
+            let mut shown=0;
+            for (n,frame) in moving.iter().enumerate() {
+                let picture=hw.decode(Codec::Hevc,frame).unwrap().unwrap();
+                assert_eq!(picture.size,[426,240]);
+                let left=8*n;
+                assert!(red(&picture,left+8) && red(&picture,left+56),"frame {n}: the box");
+                assert!(!red(&picture,left+72) && (left<8 || !red(&picture,left-8)),"frame {n}: around the box");
+                shown+=1;
+            }
+            assert_eq!(shown,24);
+            for frame in hevc::frames(include_bytes!("video/reorder.h265")) {assert!(hw.decode(Codec::Hevc,&frame).unwrap().is_some());}
+            for (n,frame) in moving.iter().enumerate() {if n!=6 {assert!(hw.decode(Codec::Hevc,frame).unwrap().is_some());}}
+            // The key frame puts everything right again.
+            let picture=hw.decode(Codec::Hevc,&moving[0]).unwrap().unwrap();
+            assert!(red(&picture,8) && !red(&picture,80));
         }
         fn mean_abs_diff(a:&[u8],b:&[u8])->f64 {
             assert_eq!(a.len(),b.len());

@@ -1,4 +1,5 @@
-//! Hardware video decoding through Media Foundation's DXVA decoders (H.264, HEVC, AV1).
+//! Hardware video decoding through Media Foundation's DXVA decoders (H.264, HEVC, AV1), and for
+//! HEVC first straight through the graphics driver (dxva_hevc.rs).
 //!
 //! The decoder MFT runs with a Direct3D 11 device manager, so the GPU's fixed-function
 //! decoder produces NV12 surfaces. We copy the visible part to a staging texture and hand
@@ -117,6 +118,8 @@ pub struct Hardware {
     pub gpu_out: bool,
     splitter: Option<super::dxgl::Splitter>,
     mft: Option<Mft>,
+    /// HEVC without Media Foundation; `None` inside when the driver can't.
+    direct: Option<Option<super::dxva_hevc::Direct>>,
     pub adapter: String,
     /// Tests: make the next N frames fail as if the data were undecodable.
     #[cfg(test)]
@@ -159,13 +162,16 @@ impl Hardware {
             MFCreateDXGIDeviceManager(&mut token, &mut manager).map_err(|_| ())?;
             let manager = manager.ok_or(())?;
             manager.ResetDevice(&dev, token).map_err(|_| ())?;
-            Ok(Hardware { dev, ctx, manager, staging: None, gpu_out: false, splitter: None, mft: None, adapter: name, #[cfg(test)] inject_invalid: 0, _mf: mf })
+            Ok(Hardware { dev, ctx, manager, staging: None, gpu_out: false, splitter: None, mft: None, direct: None, adapter: name, #[cfg(test)] inject_invalid: 0, _mf: mf })
         }
     }
 
     /// Creates the decoder for `codec` ahead of the first frame, so the first keyframe is not
     /// held up (and the queue behind it dropped) while Media Foundation sets up.
     pub fn prepare(&mut self, codec: Codec) -> Result<(), ()> {
+        if codec == Codec::Hevc && self.direct().is_some() {
+            return Ok(());
+        }
         if self.mft.as_ref().is_none_or(|m| m.codec != codec) {
             self.mft = None;
             self.mft = Some(self.create(codec).map_err(|_| ())?);
@@ -173,8 +179,37 @@ impl Hardware {
         Ok(())
     }
 
+    fn direct(&mut self) -> Option<&mut super::dxva_hevc::Direct> {
+        let (dev, ctx) = (&self.dev, &self.ctx);
+        self.direct.get_or_insert_with(|| super::dxva_hevc::Direct::open(dev, ctx)).as_mut()
+    }
+
     /// Decodes one access unit. `Ok(None)` while the decoder is still waiting for input.
     pub fn decode(&mut self, codec: Codec, bytes: &[u8]) -> Result<Option<Picture>, DecodeError> {
+        if codec == Codec::Hevc && self.direct().is_some() {
+            let decoded = self.direct().ok_or(DecodeError::Device)?.decode(bytes);
+            #[allow(unused_mut)]
+            let mut result = match decoded {
+                Ok(Some((texture, index, visible))) => self.show(&texture, index, visible).map(Some),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            };
+            #[cfg(test)]
+            if self.inject_invalid > 0 {
+                self.inject_invalid -= 1;
+                result = Err(DecodeError::Invalid);
+            }
+            if result.is_err() {
+                // SAFETY: valid device.
+                if unsafe { self.dev.GetDeviceRemovedReason() }.is_err() {
+                    return Err(DecodeError::Device);
+                }
+                if let Some(d) = self.direct() {
+                    d.flush();
+                }
+            }
+            return result;
+        }
         if self.mft.as_ref().is_none_or(|m| m.codec != codec) {
             self.mft = None;
             self.mft = Some(self.create(codec).map_err(|_| DecodeError::Device)?);
@@ -398,6 +433,14 @@ impl Hardware {
             }
             let texture = ID3D11Texture2D::from_raw(raw);
             let index = dxgi.GetSubresourceIndex().map_err(|_| DecodeError::Invalid)?;
+            self.show(&texture, index, visible)
+        }
+    }
+
+    /// The `visible` part of a decoded surface as a `Picture`.
+    fn show(&mut self, texture: &ID3D11Texture2D, index: u32, visible: (u32, u32, u32, u32)) -> Result<Picture, DecodeError> {
+        // SAFETY: the surface belongs to our device; the staging map is released before return.
+        unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
             let (x, y, w, h) = fit_area(visible, (desc.Width, desc.Height));
@@ -410,7 +453,7 @@ impl Hardware {
                         self.gpu_out = false;
                     }
                 }
-                if let Some(frame) = self.splitter.as_ref().and_then(|s| s.split(&self.ctx, &texture, index)) {
+                if let Some(frame) = self.splitter.as_ref().and_then(|s| s.split(&self.ctx, texture, index)) {
                     return Ok(Picture::on_gpu([w as usize, h as usize], frame));
                 }
             }
@@ -432,7 +475,7 @@ impl Hardware {
                 self.staging = Some(Staging { texture: staging.ok_or(DecodeError::Device)?, size: (desc.Width, desc.Height) });
             }
             let staging = &self.staging.as_ref().unwrap().texture;
-            self.ctx.CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, index, None);
+            self.ctx.CopySubresourceRegion(staging, 0, 0, 0, 0, texture, index, None);
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             self.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).map_err(|_| DecodeError::Device)?;
             let pitch = map.RowPitch as usize;

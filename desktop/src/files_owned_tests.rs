@@ -300,8 +300,10 @@ async fn a_second_refusal_is_shown_and_does_not_loop() {
 async fn an_unreachable_computer_says_so_in_plain_words() {
     let host = start_host(Mode::Normal).await;
     let mut gone = saved(&host, TOKEN);
-    // Nothing listens on this port.
-    gone.port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // Nothing listens on this port. It stays taken, or another test's listener could get it.
+    let unused = tokio::net::TcpSocket::new_v4().unwrap();
+    unused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    gone.port = unused.local_addr().unwrap().port();
     tokio::task::spawn_blocking(move || {
         let mut p = panel();
         p.wait_for(ACCOUNT_ID, "Office");
@@ -312,6 +314,7 @@ async fn an_unreachable_computer_says_so_in_plain_words() {
     })
     .await
     .unwrap();
+    drop(unused);
 }
 
 #[tokio::test(flavor = "multi_thread")]
