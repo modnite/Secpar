@@ -1548,3 +1548,22 @@ for plain 1080p, full colour, a refresh sweep and size changes. A lost picture d
 At 60 fps a 1080p picture is ready in 1.7 ms on average, full colour in 3.3 ms (one took 16 ms).
 
 Not tested on AMD or Intel graphics.
+
+## 2026-12-24: faster start, Wi-Fi priority, transfers beside a stream (not released)
+
+All apps and hosts:
+
+- A stream starts without waiting for either side's public address; it follows when it is known
+  (`latecand`, docs/remote-protocol.md). Older versions on either end wait as before.
+- Packets are marked for Wi-Fi priority after a short trial per network (docs/stream-protocol.md).
+- File transfers make way for a stream on the same link. On a 20 Mbps test link with a 10 Mbps
+  stream, the stream's median delay stayed at 0 ms instead of 30 ms, and the copy ran at 8.4 Mbps
+  instead of 9.3.
+
+Desktop app: `connect.log` gets a `queue` line every 10 s with packets dropped on this device, and
+the thread that reads packets runs ahead of ordinary work.
+
+Windows host: NVIDIA's two-pass mode can be switched on with `SECPAR_NVENC_TWO_PASS=1`. It is off
+until the card test (`two_pass_on_this_card`) shows a better picture without cost to games.
+
+Checked with unit and local network tests. Not yet tried between real devices or on real Wi-Fi.
