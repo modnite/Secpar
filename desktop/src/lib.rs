@@ -1320,7 +1320,11 @@ impl App {
     fn ask_codecs(&mut self) {self.send(Command::Codecs(self.client.codecs()));}
     /// The HEVC decoder gave up. A broken one is not tried again with this version of the app.
     fn note_hevc_fault(&mut self,fault:video::HevcFault) {
-        secpar_client::connlog::note("video","codec",if fault==video::HevcFault::Slow {"HEVC too slow here, asking for H.264"} else {"HEVC failed here, asking for H.264"},0);
+        secpar_client::connlog::note("video","codec",match fault {
+            video::HevcFault::Slow=>"HEVC too slow here, asking for H.264",
+            video::HevcFault::Lost=>"HEVC stopped for now, asking for H.264",
+            video::HevcFault::Broken=>"HEVC failed here, asking for H.264",
+        },0);
         if fault==video::HevcFault::Broken {self.client.hevc_failed=env!("CARGO_PKG_VERSION").into();self.client.save();}
     }
     fn ensure_video_decoder(&mut self,ctx:&egui::Context) {
