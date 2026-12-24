@@ -301,6 +301,7 @@ class ScreensRenderTest {
         "device-test-quiet" to deviceTest("quiet"),
         "device-test-error" to deviceTest("error"),
         "dropdown-cam-settings" to devicesOpen("Camera"),
+        "dropdown-none-settings" to devicesOpen(""),
         "dropdown-mic-stream" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.MIC_SOURCE, x = 200),
         "dropdown-cam-stream" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.CAM_SOURCE, x = 200),
         // The pickers alone, so every size shows them whatever the page scroll: near the top (list below)
@@ -349,6 +350,8 @@ class ScreensRenderTest {
     }
 
     @Test fun phone() = render("phone", "w393dp-h852dp-port-xxhdpi")
+    @Test fun tallPhone() { if (System.getenv("SECPAR_SCREENS_ONLY") != null) render("tall", "w393dp-h1700dp-port-xhdpi") }
+    @Test fun tallSmall() { if (System.getenv("SECPAR_SCREENS_ONLY") != null) render("tallsmall", "w320dp-h1900dp-port-xhdpi") }
     @Test fun smallPhone() = render("small", "w320dp-h568dp-port-xhdpi")
     @Test fun landscape() = render("land", "w852dp-h393dp-land-xxhdpi")
     @Test fun smallLandscape() = render("smallland", "w640dp-h360dp-land-xhdpi")

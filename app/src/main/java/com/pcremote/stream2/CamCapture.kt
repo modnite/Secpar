@@ -85,6 +85,10 @@ class CamCapture(
     /** This device's encoder failed: JPEG from here on. */
     private var noEncoder = false
     private var wantFull = false
+    private var usb: UsbCam? = null
+    /** Android's question about the USB camera is on the screen. */
+    private var asking = false
+    private val decoding = java.util.concurrent.atomic.AtomicBoolean()
 
     init { out.starts(); handler.post(::first) }
 
@@ -99,8 +103,9 @@ class CamCapture(
         runCatching { camera?.close() }; camera = null
         runCatching { reader?.close() }; reader = null
         encoder?.close(); encoder = null
+        usb?.close(); usb = null; asking = false
         waiting?.let { runCatching { manager.unregisterAvailabilityCallback(it) } }; waiting = null
-        handler.removeCallbacks(watch)
+        handler.removeCallbacks(watch); handler.removeCallbacks(back)
     }
 
     private fun end() {
@@ -121,8 +126,8 @@ class CamCapture(
         holds = runCatching { ONE.tryAcquire(3, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
         if (!running) return
         // A chosen camera that is not here is never replaced: the front one must not come on by itself.
-        id = if (source.isEmpty()) pick(manager) ?: return fail("This device has no camera Secpar can use")
-            else source.takeIf { usable(manager, it) } ?: return fail("not connected")
+        id = if (source.isEmpty()) pick(manager) ?: UsbCams.list(context).firstOrNull()?.id ?: return fail("This device has no camera Secpar can use")
+            else source.takeIf { if (UsbCams.isUsb(it)) UsbCams.find(context, it) != null else usable(manager, it) } ?: return fail("not connected")
         open()
     }
 
@@ -135,6 +140,7 @@ class CamCapture(
         // It gave pictures since: a new stop.
         if (goneAtMs < pictureAtMs) { goneAtMs = now; why = reason }
         if (now - goneAtMs > COME_BACK_MS) return fail(why)
+        if (UsbCams.isUsb(id!!)) { handler.postDelayed(back, 1000); return }
         val back = object : CameraManager.AvailabilityCallback() {
             override fun onCameraAvailable(cameraId: String) { if (cameraId == id && running && waiting === this) handler.postDelayed(::again, 500) }
         }
@@ -142,6 +148,16 @@ class CamCapture(
         // Called at once for a camera that is free already.
         runCatching { manager.registerAvailabilityCallback(back, handler) }
         handler.postDelayed(watch, COME_BACK_MS)
+    }
+
+    /** A USB camera that stopped: looks for it every second. */
+    private val back = object : Runnable {
+        override fun run() {
+            if (!running) return
+            if (UsbCams.find(context, id!!) != null) return open()
+            if (SystemClock.elapsedRealtime() - goneAtMs > COME_BACK_MS) return fail(why)
+            handler.postDelayed(this, 1000)
+        }
     }
 
     private fun again() {
@@ -156,6 +172,7 @@ class CamCapture(
             if (!running) return
             if (waiting != null) return fail(why)
             val now = SystemClock.elapsedRealtime()
+            if (asking) { handler.postDelayed(this, 1000); return }
             if (pictureAtMs < openedAtMs && now - openedAtMs > FIRST_PICTURE_MS) return lost("This device's camera sent no picture")
             if (pictureAtMs >= openedAtMs && now - pictureAtMs > STALLED_MS) return lost("This device's camera stopped")
             handler.postDelayed(this, 1000)
@@ -165,6 +182,7 @@ class CamCapture(
     @SuppressLint("MissingPermission") // asked for before a CamCapture exists
     private fun open() {
         val id = id ?: return
+        if (UsbCams.isUsb(id)) return openUsb(id)
         val size = size(manager, id, height) ?: return lost("This device's camera stopped")
         val images = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 3)
         reader = images
@@ -187,6 +205,45 @@ class CamCapture(
         } catch (e: Exception) {
             lost("This device's camera could not be opened")
         }
+    }
+
+    private fun openUsb(id: String) {
+        val device = UsbCams.find(context, id) ?: return lost("The USB camera is not connected")
+        openedAtMs = SystemClock.elapsedRealtime()
+        asking = true
+        handler.postDelayed(watch, 1000)
+        var mine: UsbCam? = null
+        mine = UsbCam(context, device, height, handler, { asking = false; openedAtMs = SystemClock.elapsedRealtime() }, { jpeg ->
+            // One at a time: what comes while a picture is worked on is left out.
+            if (decoding.compareAndSet(false, true)) handler.post { try { if (usb != null && usb === mine) picture(jpeg) } finally { decoding.set(false) } }
+        }) { why -> if (usb === mine) { usb = null; if (why == UsbCam.REFUSED) fail(why) else lost(why) } }
+        usb = mine
+    }
+
+    /** A USB camera's picture. */
+    private fun picture(jpeg: ByteArray) {
+        if (!running) return
+        pictureAtMs = SystemClock.elapsedRealtime()
+        val step = out.step
+        val video = out.video && !noEncoder
+        if (!pace.due(System.nanoTime() / 1000, if (video) step.videoFps else step.fps)) return
+        if (video && !out.room) return
+        upsideDown = false
+        val whole = Uvc.whole(jpeg)
+        val bitmap = BitmapFactory.decodeByteArray(whole, 0, whole.size) ?: return
+        val w = bitmap.width and 1.inv(); val h = bitmap.height and 1.inv()
+        if (video && video(nv21(bitmap, w, h), w, h, step)) { bitmap.recycle(); return }
+        encoder?.close(); encoder = null
+        val part = crop(w, h)
+        val scale = Matrix().apply { setScale(width.toFloat() / part.width(), height.toFloat() / part.height()) }
+        val fit = if (w == width && h == height) bitmap else Bitmap.createBitmap(bitmap, part.left, part.top, part.width(), part.height(), scale, true)
+        val made = ByteArrayOutputStream(96 * 1024)
+        val ok = fit.compress(Bitmap.CompressFormat.JPEG, step.quality, made)
+        if (fit !== bitmap) fit.recycle()
+        bitmap.recycle()
+        if (!ok) return
+        val bytes = made.toByteArray()
+        out.send(ByteBuffer.allocate(8 + bytes.size).putLong(System.currentTimeMillis() * 1000).put(bytes).array())
     }
 
     /**
@@ -338,7 +395,29 @@ class CamCapture(
 
         /** Whether this device has a camera that can be sent at all. */
         fun supported(context: Context): Boolean =
-            pick(context.getSystemService(Context.CAMERA_SERVICE) as CameraManager) != null
+            pick(context.getSystemService(Context.CAMERA_SERVICE) as CameraManager) != null || UsbCams.list(context).isNotEmpty()
+
+        /** The top left [w] x [h] (even) of a bitmap as NV21, full-range BT.601 as cameras give it. */
+        fun nv21(b: Bitmap, w: Int, h: Int): ByteArray {
+            val px = IntArray(w * h)
+            b.getPixels(px, 0, w, 0, 0, w, h)
+            val out = ByteArray(w * h * 3 / 2)
+            for (i in px.indices) {
+                val p = px[i]
+                out[i] = ((19595 * (p shr 16 and 255) + 38470 * (p shr 8 and 255) + 7471 * (p and 255) + 32768) shr 16).toByte()
+            }
+            var at = w * h
+            for (y in 0 until h step 2) for (x in 0 until w step 2) {
+                val i = y * w + x
+                val a = px[i]; val c = px[i + 1]; val d = px[i + w]; val e = px[i + w + 1]
+                val r = (a shr 16 and 255) + (c shr 16 and 255) + (d shr 16 and 255) + (e shr 16 and 255)
+                val g = (a shr 8 and 255) + (c shr 8 and 255) + (d shr 8 and 255) + (e shr 8 and 255)
+                val l = (a and 255) + (c and 255) + (d and 255) + (e and 255)
+                out[at++] = (((32768 * r - 27439 * g - 5329 * l + (1 shl 17)) shr 18) + 128).coerceIn(0, 255).toByte()
+                out[at++] = (((-11059 * r - 21709 * g + 32768 * l + (1 shl 17)) shr 18) + 128).coerceIn(0, 255).toByte()
+            }
+            return out
+        }
 
         /** YUV_420_888 (any strides) to NV21, which [YuvImage] compresses. */
         fun nv21(image: Image): ByteArray {
