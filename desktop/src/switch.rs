@@ -102,9 +102,7 @@ pub(super) fn open_session(ctx: &egui::Context, mut options: Options, start: Sta
     let (tx, mut rx) = mpsc::channel(256);
     let (ui_tx, ev_rx) = mpsc::channel(8);
     std::thread::spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
+        let runtime = match secpar_client::priority::runtime()
         {
             Ok(r) => r,
             Err(_) => {

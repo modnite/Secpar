@@ -86,6 +86,12 @@ impl Drop for Inner {
     }
 }
 
+/// Keeps the display and the Mac awake until told, or until this app is gone, also after a crash.
+#[cfg(any(target_os = "macos", test))]
+fn caffeinate_args(app: u32) -> [String; 4] {
+    ["-d".into(), "-i".into(), "-w".into(), app.to_string()]
+}
+
 /// macOS: the system's own `caffeinate`, held while this runs.
 #[cfg(target_os = "macos")]
 struct Inner(std::process::Child);
@@ -93,7 +99,7 @@ struct Inner(std::process::Child);
 #[cfg(target_os = "macos")]
 impl Inner {
     fn new() -> Option<Self> {
-        std::process::Command::new("caffeinate").args(["-d", "-i"]).spawn().ok().map(Inner)
+        std::process::Command::new("caffeinate").args(caffeinate_args(std::process::id())).spawn().ok().map(Inner)
     }
 }
 
@@ -136,5 +142,13 @@ mod windows_tests {
         let held = super::KeepAwake::new();
         assert!(held.is_some());
         std::thread::sleep(std::time::Duration::from_secs(20));
+    }
+}
+
+#[cfg(test)]
+mod caffeinate_tests {
+    #[test]
+    fn it_goes_when_the_app_does() {
+        assert_eq!(super::caffeinate_args(4321).join(" "), "-d -i -w 4321");
     }
 }
