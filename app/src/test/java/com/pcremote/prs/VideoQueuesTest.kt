@@ -10,15 +10,26 @@ class VideoQueuesTest {
     @Test fun overflowWaitsForAKeyframeAndDoesNotFeedBrokenDependencies() {
         val queue = VideoInputQueue(60)
         assertTrue(queue.offer(frame(0, true), 1_000).accepted)
-        // A burst of frames released together after a Wi-Fi hold fits (100 ms at 60 fps).
-        for (i in 1..5) assertTrue(queue.offer(frame(i), 1_000L + i * 1_000).accepted)
-        val overflow = queue.offer(frame(6), 7_000)
+        // A burst of frames released together after a Wi-Fi hold fits (400 ms at 60 fps).
+        for (i in 1..23) assertTrue(queue.offer(frame(i), 1_000L + i * 100).accepted)
+        val overflow = queue.offer(frame(24), 7_000)
         assertFalse(overflow.accepted); assertTrue(overflow.requestKey)
         assertNull(queue.poll(8_000))
-        val dependent = queue.offer(frame(7), 9_000)
+        val dependent = queue.offer(frame(25), 9_000)
         assertFalse(dependent.accepted); assertFalse(dependent.requestKey)
-        assertTrue(queue.offer(frame(8, true, 10_000), 10_000).accepted)
-        assertEquals(8, queue.poll(11_000)?.id)
+        assertTrue(queue.offer(frame(26, true, 10_000), 10_000).accepted)
+        assertEquals(26, queue.poll(11_000)?.id)
+    }
+
+    @Test fun framesHeldBehindALostOneAreDecodedWhenTheyAreReleasedTogether() {
+        // They were complete up to 300 ms ago and waited for a resend, so their age says nothing
+        // about the decoder. Counting it threw every such burst away and froze the picture.
+        val queue = VideoInputQueue(60)
+        queue.offer(frame(0, true), 1_000)
+        assertEquals(0, queue.poll(2_000)?.id)
+        for (i in 1..18) assertTrue(queue.offer(frame(i, time = i * 16_667L), 310_000).accepted)
+        for (i in 1..18) assertEquals(i, queue.poll(310_000L + i * 5_000)?.id)
+        assertFalse(queue.needsKey(401_000))
     }
 
     @Test fun stalledInputIsExpiredEvenWithOnlyOneQueuedFrame() {
@@ -26,9 +37,9 @@ class VideoQueuesTest {
         queue.offer(frame(0, true), 1_000)
         assertNotNull(queue.poll(80_000)) // a 79 ms hold is ridden out now
         queue.offer(frame(1, true, 90_000), 90_000)
-        assertNull(queue.poll(191_000))
-        assertTrue(queue.needsKey(191_000))
-        assertFalse(queue.offer(frame(2, time = 192_000), 192_000).accepted)
+        assertNull(queue.poll(341_000))
+        assertTrue(queue.needsKey(341_000))
+        assertFalse(queue.offer(frame(2, time = 342_000), 342_000).accepted)
     }
 
     @Test fun recoveryRequestsAreRetriedButRateLimited() {

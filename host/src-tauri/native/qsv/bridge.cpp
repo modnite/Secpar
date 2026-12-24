@@ -13,20 +13,23 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <vector>
 
 namespace {
 
-/// One input surface and the bitstream its frame is written to.
-struct Slot {
+/// One input surface. The encoder may keep it after the call (`surface.Data.Locked`).
+struct Input {
     ID3D11Texture2D* texture = nullptr;
     mfxFrameSurface1 surface{};
+};
+/// One frame's output.
+struct Output {
     mfxBitstream bits{};
     std::vector<mfxU8> buffer;
     mfxSyncPoint sync = nullptr;
-    uint64_t stamp = 0;
 };
 
 // The runtime asks for its own (reconstruction, bitstream) frames through the allocator as well.
@@ -38,7 +41,7 @@ mfxStatus MFX_CDECL handle(mfxHDL, mfxMemId mid, mfxHDL* out) {
     if (!mid || !out) return MFX_ERR_INVALID_HANDLE;
     // D3D11: the texture and its array index.
     auto* pair = reinterpret_cast<mfxHDLPair*>(out);
-    pair->first = static_cast<Slot*>(mid)->texture;
+    pair->first = static_cast<Input*>(mid)->texture;
     pair->second = nullptr;
     return MFX_ERR_NONE;
 }
@@ -58,9 +61,18 @@ struct Encoder {
     mfxExtCodingOption3 co3{};
     mfxExtVideoSignalInfo signal{};
     mfxExtBuffer* ext[5]{}; // four from params(), and the reset option in reset()
-    Slot slots[2];
-    unsigned count = 1, next = 0;
+    /// Frames the encoder may keep before the first comes out. HEVC without low power answers "more
+    /// data" to the first ones and gives their output with a later frame.
+    static constexpr unsigned MOST_KEPT = 4;
+    Input inputs[2 + MOST_KEPT];
+    Output outputs[2 + MOST_KEPT];
+    /// Frames in flight.
+    unsigned count = 1;
+    /// Outputs handed to the GPU, oldest first, and the frames taken in without one yet.
     std::deque<unsigned> queued;
+    unsigned kept = 0;
+    /// Capture times of the frames taken in, oldest first (they come out in the same order).
+    std::deque<uint64_t> stamps;
     std::vector<unsigned char> bytes;
     unsigned codec = 1, w = 0, h = 0, fps = 60;
     /// Fixed-function (VDENC) encoding. Older GPUs without it are much slower.
@@ -76,7 +88,7 @@ struct Encoder {
             MFXClose(session);
         }
         if (loader) MFXUnload(loader);
-        for (auto& slot : slots) if (slot.texture) slot.texture->Release();
+        for (auto& input : inputs) if (input.texture) input.texture->Release();
         if (context) context->Release();
         if (device) device->Release();
     }
@@ -205,7 +217,7 @@ struct Encoder {
         return status >= MFX_ERR_NONE && co2_out.IntRefType == MFX_REFRESH_VERTICAL && co2_out.IntRefCycleSize > 0;
     }
 
-    mfxStatus texture(Slot& slot) {
+    mfxStatus texture(Input& slot) {
         D3D11_TEXTURE2D_DESC d{};
         d.Width = par.mfx.FrameInfo.Width; d.Height = par.mfx.FrameInfo.Height;
         d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_NV12; d.SampleDesc.Count = 1;
@@ -216,11 +228,14 @@ struct Encoder {
         }
         slot.surface.Info = par.mfx.FrameInfo;
         slot.surface.Data.MemId = &slot;
+        return MFX_ERR_NONE;
+    }
+
+    void room(Output& slot) {
         const size_t size = std::max<size_t>(static_cast<size_t>(par.mfx.BufferSizeInKB) * par.mfx.BRCParamMultiplier * 1000 * 4,
                                              static_cast<size_t>(w) * h * 3 / 2);
         slot.buffer.resize(size);
         slot.bits.Data = slot.buffer.data(); slot.bits.MaxLength = static_cast<mfxU32>(size);
-        return MFX_ERR_NONE;
     }
 
     mfxStatus open(ID3D11Device* dev, unsigned kind, unsigned width, unsigned height, unsigned rate_fps, unsigned kbps,
@@ -251,14 +266,27 @@ struct Encoder {
             par.mfx.BRCParamMultiplier = std::max<mfxU16>(actual.mfx.BRCParamMultiplier, 1);
         }
         for (unsigned i = 0; i < count; i++) {
-            status = texture(slots[i]);
+            status = texture(inputs[i]);
             if (status != MFX_ERR_NONE) return status;
         }
         return MFX_ERR_NONE;
     }
 
+    /// Brings out the frames the encoder still keeps: a reset would lose them.
+    mfxStatus flush() {
+        while (kept) {
+            const mfxStatus status = encode(nullptr, nullptr);
+            if (status == MFX_ERR_MORE_DATA) break; // nothing kept after all
+            if (status < MFX_ERR_NONE) return status;
+        }
+        while (kept) { stamps.pop_back(); kept--; }
+        return MFX_ERR_NONE;
+    }
+
     /// Reapplies the parameters without a new sequence (bitrate, start or end of a sweep).
     mfxStatus reset(unsigned kbps) {
+        const mfxStatus out = flush();
+        if (out < MFX_ERR_NONE) return out;
         params(kbps, target_usage, refresh);
         // Init already validated these; Reset keeps the same session, so the picture stays.
         mfxExtEncoderResetOption keep{}; keep.Header.BufferId = MFX_EXTBUFF_ENCODER_RESET_OPTION; keep.Header.BufferSz = sizeof(keep);
@@ -281,7 +309,7 @@ struct Encoder {
     mfxStatus drain(uint64_t* stamp, bool* key, uint64_t* timings) {
         const unsigned index = queued.front();
         queued.pop_front();
-        Slot& slot = slots[index];
+        Output& slot = outputs[index];
         auto before = std::chrono::steady_clock::now();
         mfxStatus status = MFXVideoCORE_SyncOperation(session, slot.sync, 1000);
         slot.sync = nullptr;
@@ -292,7 +320,7 @@ struct Encoder {
         catch (...) { return MFX_ERR_MEMORY_ALLOC; }
         if (timings) timings[4] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
         *key = (slot.bits.FrameType & (MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_I)) != 0;
-        *stamp = slot.stamp;
+        *stamp = stamps.front(); stamps.pop_front();
         slot.bits.DataOffset = slot.bits.DataLength = 0;
         return MFX_ERR_NONE;
     }
@@ -307,7 +335,7 @@ struct Encoder {
         if (!source) return MFX_ERR_NULL_PTR;
         early = false;
         // A slot whose frame is still out has to come back first.
-        if (queued.size() == count) {
+        if (queued.size() + kept >= count && !queued.empty()) {
             const mfxStatus status = drain(&early_stamp, &early_key, timings);
             if (status != MFX_ERR_NONE) return status;
             early = true;
@@ -318,7 +346,7 @@ struct Encoder {
     /// 1 when a frame came out, 0 when it is still in flight (two frames in flight), below 0 on error.
     int collect(uint64_t* out_stamp, bool* key, uint64_t* timings) {
         if (early) { early = false; *out_stamp = early_stamp; *key = early_key; return 1; }
-        if (queued.size() < count) return 0;
+        if (queued.empty() || queued.size() + kept < count) return 0;
         const mfxStatus status = drain(out_stamp, key, timings);
         return status == MFX_ERR_NONE ? 1 : status;
     }
@@ -335,27 +363,49 @@ struct Encoder {
             const mfxStatus status = reset(kbps_now);
             if (status < MFX_ERR_NONE) { refresh = false; return status; }
         }
-        Slot& slot = slots[next];
+        Input* free = nullptr;
+        for (auto& input : inputs) {
+            if (input.surface.Data.Locked) continue;
+            if (!input.texture) { const mfxStatus status = texture(input); if (status != MFX_ERR_NONE) return status; }
+            free = &input;
+            break;
+        }
+        if (!free) return MFX_ERR_MORE_SURFACE;
+        Input& slot = *free;
         auto before = std::chrono::steady_clock::now();
         D3D11_BOX box{0, 0, 0, w, h, 1};
         context->CopySubresourceRegion(slot.texture, 0, 0, 0, 0, source, 0, &box);
         if (timings) timings[0] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
         slot.surface.Data.TimeStamp = stamp;
-        slot.stamp = stamp;
         mfxEncodeCtrl control{};
         if (mode == 1) control.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
         before = std::chrono::steady_clock::now();
+        stamps.push_back(stamp);
+        kept++;
+        mfxStatus status = encode(mode == 1 ? &control : nullptr, &slot.surface);
+        if (status == MFX_ERR_MORE_DATA && kept <= MOST_KEPT) status = MFX_ERR_NONE; // it keeps this one for now
+        if (timings) timings[1] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
+        return status < MFX_ERR_NONE ? status : MFX_ERR_NONE;
+    }
+
+    /// One call to the encoder, with a frame or (null) for one it kept. Any output joins `queued`.
+    mfxStatus encode(mfxEncodeCtrl* control, mfxFrameSurface1* surface) {
+        unsigned index = 0;
+        while (index < std::size(outputs) && std::find(queued.begin(), queued.end(), index) != queued.end()) index++;
+        if (index == std::size(outputs)) return MFX_ERR_NOT_ENOUGH_BUFFER;
+        Output& out = outputs[index];
+        if (out.buffer.empty()) room(out);
+        out.sync = nullptr;
         mfxStatus status;
         for (int tries = 0;; tries++) {
-            status = MFXVideoENCODE_EncodeFrameAsync(session, mode == 1 ? &control : nullptr, &slot.surface, &slot.bits, &slot.sync);
+            status = MFXVideoENCODE_EncodeFrameAsync(session, control, surface, &out.bits, &out.sync);
             if (status != MFX_WRN_DEVICE_BUSY || tries == 100) break;
             Sleep(1);
         }
-        if (timings) timings[1] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
         if (status < MFX_ERR_NONE) return status;
-        if (!slot.sync) return MFX_ERR_ABORTED;
-        queued.push_back(next);
-        next = (next + 1) % count;
+        if (!out.sync) return MFX_ERR_ABORTED;
+        queued.push_back(index);
+        if (kept) kept--;
         return MFX_ERR_NONE;
     }
 };

@@ -351,7 +351,7 @@ impl Stream {
                     height: options.height,
                     fps: options.fps,
                     kbps: bitrate.target().kbps,
-                    codecs: options.codecs.clone(),
+                    codecs: secpar_host_core::broken::usable(&options.codecs),
                     encoder: options.encoder.clone(),
                     preset: options.preset.clone(),
                     chroma444: full_colour,
@@ -476,6 +476,7 @@ impl Stream {
         std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
             let mut up = secpar_stream::uplink::Counter::default();
+            let (mut last_idr, mut rtt_ms) = (None::<Instant>, 0u16);
             let mut seen = None::<u64>;
             let mut last_rx = Instant::now();
             let begun = Instant::now();
@@ -560,13 +561,15 @@ impl Stream {
                             }
                         }
                     }
-                    Type::Idr => {
+                    Type::Idr if last_idr.is_none_or(|t| t.elapsed() >= secpar_host_core::bitrate::key_spacing(rtt_ms)) => {
+                        last_idr = Some(Instant::now());
                         rx_shared.idr.store(true, Ordering::Relaxed);
                     }
                     Type::Report => {
                         rx_shared.muted.store(secpar_host_core::sound::report_muted(&p), Ordering::Relaxed);
                         rx_shared.twice.store(secpar_host_core::sound::report_twice(&p), Ordering::Relaxed);
                         if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
+                            rtt_ms = rtt;
                             let host = rx_shared.host_delay.lock().unwrap().take_ms();
                             let seen = secpar_host_core::spread::Seen {
                                 from, relayed: rx_shared.link.crosses_relay(&from), wired: secpar_host_core::spread::report_wired(&p),

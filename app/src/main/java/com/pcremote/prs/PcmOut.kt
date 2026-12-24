@@ -18,6 +18,8 @@ internal interface PcmOut {
     /** Frames the device has taken since this output opened or was last reset. */
     fun playedFrames(): Long
     fun underruns(): Int
+    /** Frames the output can hold; 0 when it doesn't say. */
+    fun capacityFrames(): Int = 0
     fun describe(): String
     fun release()
     /** Frames waiting in the output by its own counters, or null to count from the player's writes. */
@@ -104,6 +106,7 @@ internal class TrackOut(rate: Int, bufferBytes: Int, startFrames: Int) : PcmOut 
     override fun reset() { track.pause(); track.flush(); head = PlaybackHead() }
     override fun playedFrames() = head.frames(track.playbackHeadPosition)
     override fun underruns() = track.underrunCount
+    override fun capacityFrames() = track.bufferSizeInFrames
     override fun describe(): String {
         val device = runCatching { track.routedDevice?.let { d -> d.productName?.toString().orEmpty().ifBlank { "device ${d.type}" } } }.getOrNull()
         return "AudioTrack, ${device ?: "no device"}, buffer ${track.bufferSizeInFrames * 1000 / track.sampleRate} ms"

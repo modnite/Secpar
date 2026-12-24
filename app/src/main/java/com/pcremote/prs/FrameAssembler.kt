@@ -126,7 +126,12 @@ class FrameAssembler(
     }
 
     /** How long a frame may wait for lost packets: two round trips and a margin. */
-    private fun windowUs() = (2 * rttUs + 40_000).coerceIn(WINDOW_FLOOR_US, 300_000)
+    private fun windowUs() = maxOf((2 * rttUs + 40_000).coerceIn(WINDOW_FLOOR_US, 300_000), resendUs())
+
+    /** When a resend asked for at once can be here. On a link with a round trip over 300 ms the usual
+     *  window closed before any resend arrived, so every loss cost a key frame, which takes a
+     *  round trip as well and is many times larger. */
+    private fun resendUs() = (rttUs * 5 / 4 + 40_000).coerceAtMost(900_000)
 
     /** The wait before ask number [asked] + 1: from 1.5 round trips (at least 20 ms), doubling. */
     private fun askAgainUs(asked: Int) = maxOf(rttUs * 3 / 2, 20_000) shl (asked - 1).coerceIn(0, 4)
@@ -211,7 +216,7 @@ class FrameAssembler(
             // device fell behind. This one would decode against a picture never received and smear
             // until the next keyframe. Wait a moment for it, then count it lost.
             if (started && first.id - lastDone > 1) {
-                if (!needKey && !first.header.keyframe && nowUs - first.firstUs < GAP_WAIT_US) break
+                if (!needKey && !first.header.keyframe && nowUs - first.firstUs < maxOf(GAP_WAIT_US, resendUs())) break
                 dropped += first.id - lastDone - 1
                 if (!refreshing) needKey = true else lostOnRefresh(first.id - 1, nowUs)
             }
