@@ -363,7 +363,12 @@ fun StreamScreen(
     }
     DisposableEffect(activity, controller, front) {
         if (!front) return@DisposableEffect onDispose {}
-        activity?.onStreamHidden = { controller.stop(); onBack() }
+        activity?.onStreamHidden = {
+            stopStream()
+            // This page stays until its exit animation has run, which waits for the app to be seen again.
+            if (!com.pcremote.guest.GuestSessions.isGuest(pcId)) session.conn.close()
+            onBack()
+        }
         onDispose { activity?.onStreamHidden = null }
     }
     val captureView = remember { java.util.concurrent.atomic.AtomicReference<android.view.View?>() }
