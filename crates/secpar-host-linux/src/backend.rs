@@ -386,7 +386,7 @@ impl Backend {
                     (false, _) => json!({"ok":false,"setup":true,"text":"Controllers need setup on this computer."}),
                 };
                 let mic = if crate::mic::available() { json!({"ok":true}) } else { json!({"ok":false,"text":crate::mic::missing()}) };
-                let cam = if crate::cam::available() { json!({"ok":true}) } else { json!({"ok":false,"text":crate::cam::missing()}) };
+                let cam = if crate::cam::available() { json!({"ok":true}) } else { json!({"ok":false,"text":crate::cam::missing(),"setup":crate::cam::installed()}) };
                 Ok(json!({"config":self.store.lock().unwrap().config(),"displays":[],"encoders":encoders,"pad":pad,"mic":mic,"cam":cam,"relay":secpar_host_core::community_relay::status()}))
             }
             "set_config" => {
@@ -1139,8 +1139,12 @@ impl OwnerSession {
                 return None; // the one under way answers
             }
         }
+        let name = match &self.gate {
+            Some(gate) => gate.handle(),
+            None => self.device.clone(),
+        };
         let (slot, out, devices) = (self.cam.clone(), self.out.clone(), self.devices.clone());
-        std::thread::spawn(move || match crate::cam::Cam::start() {
+        std::thread::spawn(move || match crate::cam::Cam::start(&name) {
             Ok(cam) => {
                 let mut d = devices.lock().unwrap();
                 d[1].1 = false;

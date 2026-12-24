@@ -59,6 +59,8 @@ enum Command {
     Friend { id: String, keyboard: Option<bool>, mouse: Option<bool>, connect: Option<&'static str> },
     /// Linux: the udev rule and modules for virtual controllers, after the system password prompt.
     SetupControllers,
+    /// Linux: the module and rights for virtual cameras, after the system password prompt.
+    SetupCameras,
     /// Linux: Wake on LAN for the network cards, after the system password prompt.
     SetupWake,
 }
@@ -131,6 +133,10 @@ impl Panel {
                                     .and_then(|v| serde_json::from_value(v).map_err(|_| "Invalid friends response".to_string())),
                             ),
                             Command::SetupControllers => match tokio::task::spawn_blocking(setup_controllers).await.unwrap_or_else(|_| Err("Controller setup stopped".into())) {
+                                Ok(()) => Event::State(snapshot().await),
+                                Err(e) => Event::Error(e),
+                            },
+                            Command::SetupCameras => match tokio::task::spawn_blocking(setup_cameras).await.unwrap_or_else(|_| Err("Camera setup stopped".into())) {
                                 Ok(()) => Event::State(snapshot().await),
                                 Err(e) => Event::Error(e),
                             },
@@ -821,7 +827,17 @@ impl Panel {
         if value {
             for kind in ["mic", "cam"] {
                 if self.settings[kind]["ok"].as_bool() == Some(false) {
-                    ui.label(egui::RichText::new(self.settings[kind]["text"].as_str().unwrap_or("")).size(12.).color(design::c().muted));
+                    let setup = kind == "cam" && self.settings[kind]["setup"].as_bool() == Some(true);
+                    let text = egui::RichText::new(self.settings[kind]["text"].as_str().unwrap_or("")).size(12.).color(design::c().muted);
+                    if !setup { ui.label(text); continue; }
+                    ui.horizontal(|ui| {
+                        ui.label(text);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled(!self.busy, egui::Button::new("Set up cameras").min_size(egui::vec2(0., design::CONTROL))).clicked() {
+                                self.send(Command::SetupCameras);
+                            }
+                        });
+                    });
                 }
             }
         }
@@ -920,6 +936,41 @@ fn setup_controllers() -> Result<(), String> {
 #[cfg(not(target_os = "linux"))]
 fn setup_controllers() -> Result<(), String> {
     Err("Controller setup is only needed on Linux".into())
+}
+
+/// Root part of the camera setup: the v4l2loopback module now and at boot, one device for the
+/// module's own start, and leave for the person at the seat to add one for each client. Options that
+/// are there already (for OBS) stay.
+#[cfg(any(target_os = "linux", test))]
+const CAMERA_SETUP: &str = r#"set -e
+mkdir -p /etc/udev/rules.d /etc/modules-load.d /etc/modprobe.d
+printf '%s\n' 'KERNEL=="v4l2loopback", TAG+="uaccess"' > /etc/udev/rules.d/60-secpar-camera.rules
+echo v4l2loopback > /etc/modules-load.d/secpar-camera.conf
+grep -rqs '^options v4l2loopback' /etc/modprobe.d /usr/lib/modprobe.d || echo 'options v4l2loopback card_label="Secpar Camera" exclusive_caps=1' > /etc/modprobe.d/secpar-camera.conf
+modprobe v4l2loopback
+udevadm control --reload
+udevadm trigger --action=change --sysname-match=v4l2loopback
+if ! grep -qs '^Secpar' /sys/class/video4linux/*/name && command -v v4l2loopback-ctl >/dev/null; then
+v4l2loopback-ctl add -x 1 -n "Secpar Camera"
+fi
+udevadm settle --timeout=5 || true"#;
+
+/// Runs [CAMERA_SETUP] as root through pkexec, like the controller setup.
+#[cfg(target_os = "linux")]
+fn setup_cameras() -> Result<(), String> {
+    let pkexec = ["/usr/bin/pkexec", "/bin/pkexec"].into_iter().find(|p| std::path::Path::new(p).exists())
+        .ok_or("This system has no pkexec. Install polkit, or see docs/linux.md for the commands.")?;
+    let status = std::process::Command::new(pkexec).args(["/bin/sh", "-c", CAMERA_SETUP]).status()
+        .map_err(|_| "Could not ask for the administrator password")?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(126) | Some(127) => Err("Camera setup was cancelled".into()),
+        _ => Err("Camera setup failed".into()),
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn setup_cameras() -> Result<(), String> {
+    Err("Camera setup is only needed on Linux".into())
 }
 
 /// Wake on LAN, kept across restarts: a udev rule turns on magic-packet wake for wired cards (ethtool)
@@ -1026,6 +1077,8 @@ mod controller_setup_tests {
         if std::path::Path::new("/bin/sh").exists() {
             let ok = std::process::Command::new("/bin/sh").args(["-n", "-c", super::CONTROLLER_SETUP]).status().unwrap().success();
             assert!(ok, "the setup script must parse");
+            let ok = std::process::Command::new("/bin/sh").args(["-n", "-c", super::CAMERA_SETUP]).status().unwrap().success();
+            assert!(ok, "the camera setup script must parse");
         }
     }
 }

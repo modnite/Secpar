@@ -2,49 +2,140 @@
 //! packets carry, decoded by GStreamer and written to a v4l2loopback device, which apps (browsers,
 //! video calls, OBS) list as a webcam.
 //!
-//! The device itself comes from the v4l2loopback kernel module, which only root can load, so Secpar
-//! uses one the owner made with `card_label="Secpar Camera"` (or the module's unnamed default).
+//! The devices come from the v4l2loopback kernel module, which only root can load. Hosting's "Set up
+//! cameras" loads it and lets the person at the seat add devices, so that every client gets one with
+//! its own name. Without that, clients share the devices the owner made.
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::AppSrc;
 use secpar_host_core::cam::{Assembler, HEIGHT, WIDTH};
-use std::path::PathBuf;
-use std::sync::{mpsc, Arc, atomic::{AtomicBool, Ordering}};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{mpsc, Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::time::{Duration, Instant};
 
-/// The v4l2loopback device to write to: one labelled Secpar first, else the module's default label.
-fn device() -> Option<PathBuf> {
-    if !std::path::Path::new("/sys/module/v4l2loopback").exists() {
-        return None;
+/// Devices that clients of this process write to now.
+static IN_USE: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+
+/// The loopback devices Secpar may write to, (node, name): its own, and the module's unnamed default.
+fn devices() -> Vec<(PathBuf, String)> {
+    if !Path::new("/sys/module/v4l2loopback").exists() {
+        return vec![];
     }
-    let mut found: Vec<(bool, String)> = std::fs::read_dir("/sys/class/video4linux")
-        .ok()?
+    std::fs::read_dir("/sys/class/video4linux")
+        .into_iter()
+        .flatten()
         .flatten()
         .filter_map(|entry| {
-            let name = std::fs::read_to_string(entry.path().join("name")).ok()?;
-            let node = entry.file_name().to_string_lossy().into_owned();
-            let ours = name.contains("Secpar");
-            (ours || name.starts_with("Dummy video device")).then_some((ours, node))
+            let name = std::fs::read_to_string(entry.path().join("name")).ok()?.trim().to_string();
+            (name.starts_with("Secpar") || name.starts_with("Dummy video device")).then(|| (Path::new("/dev").join(entry.file_name()), name))
         })
-        .collect();
-    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    found.first().map(|(_, node)| PathBuf::from("/dev").join(node))
+        .collect()
 }
 
-/// Whether this computer can show a client's camera: a v4l2loopback device and the GStreamer
-/// elements that decode into it.
+/// The name a client's camera has in apps. The module takes 31 bytes.
+fn label(client: &str) -> String {
+    let mut client = client.trim().to_string();
+    while client.len() > 31 - "Secpar Camera ()".len() {
+        client.pop();
+    }
+    match client.trim_end() {
+        "" => "Secpar Camera".into(),
+        client => format!("Secpar Camera ({client})"),
+    }
+}
+
+/// Which free device a client gets: the one with its own name, else one without a client's name, else
+/// any other.
+fn pick(devices: &[(PathBuf, String)], in_use: &[PathBuf], label: &str) -> Option<PathBuf> {
+    let rank = |name: &str| if name == label { 0 } else if name == "Secpar Camera" { 1 } else if name.starts_with("Secpar") { 2 } else { 3 };
+    let mut free: Vec<_> = devices.iter().filter(|(path, _)| !in_use.contains(path)).collect();
+    free.sort_by_key(|(path, name)| (rank(name), path.clone()));
+    free.first().map(|(path, _)| path.clone())
+}
+
+fn ctl() -> Option<&'static str> {
+    ["/usr/bin/v4l2loopback-ctl", "/usr/sbin/v4l2loopback-ctl", "/bin/v4l2loopback-ctl"].into_iter().find(|p| Path::new(p).exists())
+}
+
+/// Whether this person may add loopback devices.
+fn can_add() -> bool {
+    ctl().is_some() && std::fs::OpenOptions::new().read(true).write(true).open("/dev/v4l2loopback").is_ok()
+}
+
+/// Adds a device; it is ready once udev let this person write to it.
+fn add(label: &str) -> Option<PathBuf> {
+    let out = Command::new(ctl()?).args(["add", "-x", "1", "-n", label]).output().ok()?;
+    let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).split_whitespace().find(|w| w.starts_with("/dev/video"))?);
+    let until = Instant::now() + Duration::from_secs(2);
+    while std::fs::OpenOptions::new().read(true).write(true).open(&path).is_err() {
+        if Instant::now() > until {
+            remove(&path);
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Some(path)
+}
+
+/// Fails while an app has the device open. It then stays, and the same client gets it again.
+fn remove(path: &Path) {
+    if let Some(ctl) = ctl() {
+        let _ = Command::new(ctl).arg("delete").arg(path).output();
+    }
+}
+
+/// A device that one client writes to.
+struct Device {
+    path: PathBuf,
+    added: bool,
+}
+
+impl Device {
+    fn claim(client: &str) -> Result<Device, String> {
+        let label = label(client);
+        let mut in_use = IN_USE.lock().unwrap();
+        let there = devices();
+        let own = there.iter().any(|(path, name)| *name == label && !in_use.contains(path));
+        let added = if !own && can_add() { add(&label) } else { None };
+        let (path, added) = match added {
+            Some(path) => (path, true),
+            None => {
+                let path = pick(&there, &in_use, &label).ok_or_else(|| if there.is_empty() { missing() } else { "Another device is using the camera here" })?;
+                // One left behind because an app had it open.
+                (path, own && label != "Secpar Camera" && can_add())
+            }
+        };
+        in_use.push(path.clone());
+        Ok(Device { path, added })
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        if self.added {
+            remove(&self.path);
+        }
+        IN_USE.lock().unwrap().retain(|p| *p != self.path);
+    }
+}
+
+/// Whether this computer can show a client's camera: a v4l2loopback device, or leave to add one, and
+/// the GStreamer elements that decode into it.
 pub fn available() -> bool {
-    device().is_some()
+    (!devices().is_empty() || can_add())
         && gst::init().is_ok()
         && ["v4l2sink", "jpegdec", "videoconvert", "videoscale"].iter().all(|e| gst::ElementFactory::find(e).is_some())
 }
 
+/// Whether the module is on this computer, so that "Set up cameras" can load it.
+pub fn installed() -> bool {
+    Path::new("/sys/module/v4l2loopback").exists()
+        || ["/usr/sbin/modinfo", "/sbin/modinfo", "/usr/bin/modinfo"].into_iter().find(|p| Path::new(p).exists()).is_some_and(|p| Command::new(p).args(["-n", "v4l2loopback"]).output().is_ok_and(|o| o.status.success()))
+}
+
 /// The reason [available] is false, for Hosting settings.
 pub fn missing() -> &'static str {
-    if std::path::Path::new("/sys/module/v4l2loopback").exists() {
-        // Loaded for another app, such as OBS: loading it again does nothing, but it can take one more.
-        return "Cameras need one more loopback device: sudo v4l2loopback-ctl add -x 1 -n \"Secpar Camera\"";
-    }
-    "Cameras need the v4l2loopback module: sudo modprobe v4l2loopback card_label=\"Secpar Camera\" exclusive_caps=1"
+    if installed() { "Cameras aren't set up" } else { "Cameras need the v4l2loopback package" }
 }
 
 /// One client's camera. Dropping it stops writing to the device.
@@ -56,8 +147,9 @@ pub struct Cam {
 }
 
 impl Cam {
-    pub fn start() -> Result<Cam, String> {
-        let device = device().ok_or_else(|| missing().to_string())?;
+    /// `client`: the device whose camera this is; apps show the name.
+    pub fn start(client: &str) -> Result<Cam, String> {
+        let device = Device::claim(client)?;
         let (frames, rx) = mpsc::sync_channel::<Vec<u8>>(2);
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -65,7 +157,7 @@ impl Cam {
             let stop = stop.clone();
             std::thread::Builder::new()
                 .name("secpar-cam".into())
-                .spawn(move || show(&device, rx, &stop, ready_tx))
+                .spawn(move || show(&device.path, rx, &stop, ready_tx))
                 .map_err(|_| "Could not start the camera thread".to_string())?
         };
         let started = ready_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|_| Err("The camera did not start".into()));
@@ -135,4 +227,29 @@ fn show(device: &std::path::Path, frames: mpsc::Receiver<Vec<u8>>, stop: &Atomic
     }
     let _ = src.end_of_stream();
     let _ = pipeline.set_state(gst::State::Null);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_fit_the_module() {
+        assert_eq!(label("Phone"), "Secpar Camera (Phone)");
+        assert_eq!(label("  "), "Secpar Camera");
+        assert_eq!(label("A laptop with a long name"), "Secpar Camera (A laptop with a)");
+        assert!(label("ééééééééééééééééééééé").len() <= 31);
+    }
+
+    #[test]
+    fn two_clients_never_share_a_device() {
+        let d = |n: u8, name: &str| (PathBuf::from(format!("/dev/video{n}")), name.to_string());
+        let all = [d(4, "Dummy video device (0x0000)"), d(2, "Secpar Camera"), d(3, "Secpar Camera (Phone)")];
+        let mut in_use = vec![];
+        for (client, want) in [("Phone", Some(3)), ("Laptop", Some(2)), ("Tablet", Some(4)), ("Other", None)] {
+            let got = pick(&all, &in_use, &label(client));
+            assert_eq!(got, want.map(|n: u8| PathBuf::from(format!("/dev/video{n}"))), "{client}");
+            in_use.extend(got);
+        }
+    }
 }
