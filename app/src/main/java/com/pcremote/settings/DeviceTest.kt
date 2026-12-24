@@ -92,8 +92,11 @@ internal fun DeviceRow(label: String, camera: Boolean, source: String, value: St
             val stop: () -> Unit
             if (camera) {
                 val small = BitmapFactory.Options().apply { inSampleSize = 2 }
-                val cam = CamCapture(ctx, source, { CamStep(70, 15) }, { packet ->
-                    BitmapFactory.decodeByteArray(packet, 8, packet.size - 8, small)?.let { b -> main.post { if (open) picture = b } }
+                val cam = CamCapture(ctx, source, 720, object : com.pcremote.stream2.CamOut {
+                    override val step = CamStep(70, 15)
+                    override fun send(packet: ByteArray) {
+                        BitmapFactory.decodeByteArray(packet, 8, packet.size - 8, small)?.let { b -> main.post { if (open) picture = b } }
+                    }
                 }, failed)
                 stop = cam::stop
             } else {

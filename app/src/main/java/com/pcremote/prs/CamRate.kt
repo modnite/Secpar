@@ -1,7 +1,13 @@
 package com.pcremote.prs
 
-/** JPEG quality and pictures a second for the camera sent to the host. */
-data class CamStep(val quality: Int, val fps: Int)
+/**
+ * What the camera's pictures should be: as JPEG their quality and pictures a second, as H.264 the
+ * bitrate (of 1280x720, see [kbps]) and pictures a second.
+ */
+data class CamStep(val quality: Int, val fps: Int, private val base: Int = 5000, val videoFps: Int = 30) {
+    /** The H.264 bitrate for pictures of this height. Twice the pixels need less than twice the bits. */
+    fun kbps(height: Int): Int = if (height > 720) base * 9 / 5 else base
+}
 
 /**
  * Follows the loss and the queue on the way up, as crates/secpar-stream/src/camera.rs does (same
@@ -59,8 +65,22 @@ class CamRate(near: Boolean, nowUs: Long) {
     }
 
     companion object {
-        /** From about 14 Mbps down to about 2 Mbps. */
-        val STEPS = listOf(CamStep(70, 30), CamStep(60, 30), CamStep(50, 30), CamStep(45, 24), CamStep(40, 20), CamStep(35, 15), CamStep(30, 10))
+        /** From about 14 Mbps down to about 2 Mbps as JPEG, 5 down to 0.6 as H.264. */
+        val STEPS = listOf(
+            CamStep(70, 30, 5000, 30), CamStep(60, 30, 4000, 30), CamStep(50, 30, 3000, 30), CamStep(45, 24, 2200, 30),
+            CamStep(40, 20, 1500, 24), CamStep(35, 15, 1000, 20), CamStep(30, 10, 600, 15),
+        )
+
+        /**
+         * Whether the camera goes out as H.264 to a host that takes it: always over the internet, and
+         * on the local network once JPEG does not fit.
+         */
+        fun asVideo(near: Boolean, step: CamStep): Boolean = !near || step.quality <= STEPS[2].quality
+
+        /** Whether a packet (captureUs, then a picture) is H.264 (Annex B) and not JPEG. */
+        fun isVideo(p: ByteArray): Boolean =
+            p.size > 13 && p[8].toInt() == 0 && p[9].toInt() == 0 && p[10].toInt() == 0 && p[11].toInt() == 1
+
         private const val REMOTE = 3
         private const val HOLD_US = 5_000_000L
         private const val LONGEST_HOLD_US = 60_000_000L

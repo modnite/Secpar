@@ -567,7 +567,7 @@ fn listed() -> Vec<(String, String)> {
                 return None;
             }
             let name = read("name");
-            if name.contains("Secpar Camera") {
+            if name.contains("Secpar Camera") || raw(&name) {
                 return None;
             }
             let path = format!("/dev/{node}");
@@ -588,20 +588,88 @@ fn listed() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Nodes of Intel's laptop camera units (IPU3, 6 and 7). What they give is the sensor's raw data, a
+/// dozen nodes for one camera; the camera itself comes through libcamera, see [programs].
+#[cfg(target_os = "linux")]
+fn raw(name: &str) -> bool {
+    name.contains("ISYS Capture") || name.starts_with("ipu3-cio2") || name.starts_with("ipu3-imgu")
+}
+
+/// Cameras that PipeWire has and V4L2 doesn't: newer laptops' built-in ones, which need libcamera, and
+/// programs that offer one. (GStreamer source, name.) `known`: the V4L2 cameras' numbers.
+#[cfg(target_os = "linux")]
+fn programs(known: &[u64]) -> Vec<(String, String)> {
+    use gstreamer::prelude::*;
+    let Some(provider) = gstreamer::init().ok().and_then(|_| gstreamer::DeviceProviderFactory::by_name("pipewiredeviceprovider")) else { return Vec::new() };
+    let by_serial = gstreamer::ElementFactory::make("pipewiresrc").build().is_ok_and(|e| e.has_property("target-object"));
+    let mut found: Vec<(String, String)> = provider
+        .devices()
+        .iter()
+        .filter(|d| d.has_classes("Video/Source"))
+        .filter_map(|d| {
+            let about = d.properties()?;
+            let get = |key: &str| about.value(key).ok().and_then(|v| v.transform::<String>().ok()?.get::<String>().ok()).unwrap_or_default();
+            if get("device.api") == "v4l2" || !get("api.v4l2.path").is_empty() || shared(&get("device.devids"), known) {
+                return None;
+            }
+            let name = d.display_name().to_string();
+            if name.contains("Secpar Camera") {
+                return None;
+            }
+            // Without the caps PipeWire doesn't take it for a camera: "target not found".
+            let node = if by_serial { format!("target-object={}", get("object.serial")) } else { format!("path={}", get("object.id")) };
+            let source = format!("pipewiresrc {node} ! video/x-raw;image/jpeg");
+            Some((source, if name.is_empty() { "Camera".into() } else { name }))
+        })
+        .collect();
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    found
+}
+
+/// Whether PipeWire's list of a camera's device numbers has one of `known`: a webcam that both
+/// V4L2 and libcamera show.
+#[cfg(target_os = "linux")]
+fn shared(ids: &str, known: &[u64]) -> bool {
+    ids.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).any(|n: u64| known.contains(&n))
+}
+
+/// Every camera here: (GStreamer source, name), V4L2's first. Names that repeat get a number.
+#[cfg(target_os = "linux")]
+fn sources() -> Vec<(String, String)> {
+    let nodes = listed();
+    let known: Vec<u64> = nodes.iter().filter_map(|(path, _)| Some(std::os::unix::fs::MetadataExt::rdev(&std::fs::metadata(path).ok()?))).collect();
+    numbered(nodes.into_iter().map(|(path, name)| (format!("v4l2src device={path}"), name)).chain(programs(&known)).collect())
+}
+
+#[cfg(target_os = "linux")]
+fn numbered(cameras: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (source, name) in cameras {
+        let mut label = name.clone();
+        let mut n = 2;
+        while out.iter().any(|o| o.1 == label) {
+            label = format!("{name} {n}");
+            n += 1;
+        }
+        out.push((source, label));
+    }
+    out
+}
+
 /// The cameras here, by name.
 #[cfg(target_os = "linux")]
 pub fn cameras() -> Vec<String> {
-    listed().into_iter().map(|(_, name)| name).collect()
+    sources().into_iter().map(|(_, name)| name).collect()
 }
 
 #[cfg(target_os = "linux")]
 fn run(out: &mut Out, source: &str, stop: &AtomicBool) -> Result<(), String> {
     gstreamer::init().map_err(|_| "The camera system could not start".to_string())?;
-    let (paths, names): (Vec<_>, Vec<_>) = listed().into_iter().unzip();
+    let (from, names): (Vec<_>, Vec<_>) = sources().into_iter().unzip();
     let at = choose(&names, source)?;
     out.camera.clone_from(&names[at]);
-    secpar_client::connlog::note("cam", "client", &format!("opening {} ({})", names[at], paths[at]), 0);
-    run_from(&format!("v4l2src device={}", paths[at]), out, stop)
+    secpar_client::connlog::note("cam", "client", &format!("opening {} ({})", names[at], from[at]), 0);
+    run_from(&from[at], out, stop)
 }
 
 /// [run] from any GStreamer source description (tests use a test picture), decoded to RGB at up to
@@ -615,7 +683,7 @@ fn run_from(source: &str, out: &mut Out, stop: &AtomicBool) -> Result<(), String
          ! appsink name=sink max-buffers=1 drop=true sync=false",
         out.size.0, out.size.1
     ))
-    .map_err(|_| "The camera system could not start (GStreamer's V4L2 or video plugins are missing)".to_string())?
+    .map_err(|_| "The camera system could not start (GStreamer's V4L2, PipeWire or video plugins are missing)".to_string())?
     .downcast::<gstreamer::Pipeline>()
     .map_err(|_| "The camera system could not start".to_string())?;
     let sink = pipeline
@@ -671,6 +739,26 @@ fn run_from(source: &str, out: &mut Out, stop: &AtomicBool) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::crop;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn laptop_cameras_are_listed_once_and_without_their_raw_nodes() {
+        for name in ["Intel IPU6 ISYS Capture 0", "Intel IPU7 ISYS Capture 12", "ipu3-cio2 1", "ipu3-imgu 0 viewfinder"] {
+            assert!(super::raw(name), "{name}");
+        }
+        for name in ["Integrated Camera: Integrated C", "Intel MIPI Camera", "HD Webcam C920", "OBS Virtual Camera"] {
+            assert!(!super::raw(name), "{name}");
+        }
+        // A webcam as /dev/video0 (81:0) and through libcamera.
+        let known = [81 << 8];
+        assert!(super::shared("20736", &known));
+        assert!(super::shared("[ 20737, 20736 ]", &known));
+        assert!(!super::shared("20737", &known));
+        assert!(!super::shared("", &known));
+        let two = |name: &str| ("s".to_string(), name.to_string());
+        let names: Vec<_> = super::numbered(vec![two("A"), two("B"), two("A"), two("A 2"), two("A")]).into_iter().map(|c| c.1).collect();
+        assert_eq!(names, ["A", "B", "A 2", "A 2 2", "A 3"]);
+    }
 
     /// SDL leaves its camera out of the build when video is off; then nothing can be sent.
     #[cfg(not(target_os = "linux"))]

@@ -190,6 +190,7 @@ fun StreamScreen(
                 guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
                 pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true,
                 camSpare = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("camspare") == true,
+                cam264 = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("cam264") == true,
                 context = ctx.applicationContext, pcId = session.pc.id)
             hostPublic.filter { it.first == ready.session }.forEach { created.addPublic(it.second) }
             created.setMuted(toolbar.muted || !shown); created.setVolume(toolbar.volume)
@@ -398,7 +399,7 @@ fun StreamScreen(
         if (toolbar.camOn) { toolbar.camOn = false; reason?.let { toolbar.notice = if ("camera" in it) it else "Camera: $it" } }
     }
     val askCam = rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted && toolbar.camOn) session.send(Msg.DevStart("cam"))
+        if (granted && toolbar.camOn) session.send(camStart(agent, settings))
         else camStopped("allow Secpar to use the camera in Android's settings")
     }
     // Capture from the source chosen in Settings or the stream bar.
@@ -407,8 +408,19 @@ fun StreamScreen(
             scope.launch { session.send(Msg.DevStop("mic")); micStopped(reason) }
         })
     }
+    // The host's answer says what size its camera has.
+    val camHeight = remember { java.util.concurrent.atomic.AtomicInteger(720) }
+    val camOut = remember { object : CamOut {
+        private val now get() = currentPipe?.camOut
+        override val step get() = now?.step ?: com.pcremote.prs.CamRate.STEPS[0]
+        override val video get() = now?.video ?: false
+        override val room get() = now?.room ?: false
+        override fun full() = now?.full() ?: false
+        override fun starts() { now?.starts() }
+        override fun send(packet: ByteArray) { now?.send(packet) }
+    } }
     val startCam: () -> CamCapture = {
-        CamCapture(ctx, settings.camSource, { currentPipe?.camStep ?: com.pcremote.prs.CamRate.STEPS[0] }, { currentPipe?.sendCam(it) }) { reason ->
+        CamCapture(ctx, settings.camSource, camHeight.get(), camOut) { reason ->
             scope.launch { session.send(Msg.DevStop("cam")); camStopped(reason) }
         }
     }
@@ -422,8 +434,10 @@ fun StreamScreen(
                 m is Msg.DevStop && m.kind == "mic" -> micStopped(m.msg)
                 m is Msg.DevReady && m.kind == "cam" -> if (toolbar.camOn && cam.get() == null) {
                     toolbar.camLive = true
+                    camHeight.set(if (m.h == 1080) 1080 else 720)
                     cam.set(startCam())
                 }
+                m is Msg.DevKey && m.kind == "cam" -> currentPipe?.askCamFull()
                 m is Msg.DevStop && m.kind == "cam" -> camStopped(m.msg)
                 // The host lets go of the device at once; capture here stops with it.
                 m is Msg.Access -> { if ("mic" in m.off) micStopped(null); if ("cam" in m.off) camStopped(null) }
@@ -439,7 +453,7 @@ fun StreamScreen(
         mic.getAndSet(null)?.stop(); toolbar.micLive = false
         if (pipe != null && online && toolbar.micOn) session.send(Msg.DevStart("mic"))
         cam.getAndSet(null)?.stop(); toolbar.camLive = false
-        if (pipe != null && online && toolbar.camOn) session.send(Msg.DevStart("cam"))
+        if (pipe != null && online && toolbar.camOn) session.send(camStart(agent, settings))
     }
     // Android takes the camera from an app nobody sees; it comes back on with the app.
     val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
@@ -509,7 +523,7 @@ fun StreamScreen(
             override fun setCam(on: Boolean) {
                 if (!on) { session.send(Msg.DevStop("cam")); camStopped(null); return }
                 if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.CAMERA)
-                    == android.content.pm.PackageManager.PERMISSION_GRANTED) session.send(Msg.DevStart("cam"))
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED) session.send(camStart(agent, settings))
                 else askCam.launch(android.Manifest.permission.CAMERA)
             }
             override fun selectDisplay(id: String) {
@@ -871,3 +885,7 @@ private fun saveDisplay(ctx: Context, pcId: String, id: String) =
 /** How long a running stream waits for its control connection to come back. */
 private const val RIDE_OUT_MS = 20_000L
 private const val BACK_AGAIN_MS = 3_000L
+
+/** Asks for a camera on the host, in the size chosen in Settings when the host has it. */
+private fun camStart(agent: Any?, settings: com.pcremote.settings.SettingsModel) = Msg.DevStart("cam",
+    if (settings.camHeight == 1080 && (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("cam1080") == true) 1080 else null)

@@ -126,6 +126,8 @@ class Receiver(
     @Volatile var pathTest = false
     /** The host takes spare packets for camera pictures (`camspare`). */
     @Volatile var camSpare = false
+    /** The host takes the camera as H.264 (`cam264`). */
+    @Volatile var cam264 = false
     private val paths = PathTimes()
     private val direct = DirectTimes()
     private var pathTestAtUs = 0L
@@ -193,12 +195,15 @@ class Receiver(
 
     /** What the camera's pictures should be now. */
     @Volatile var camStep = CamRate.STEPS[0]; private set
+    /** Whether they go out as H.264. Stays so until the camera starts again ([camStarts]). */
+    @Volatile var camVideo = false; private set
+    private val camFull = java.util.concurrent.atomic.AtomicBoolean()
     private var camRate: CamRate? = null
     private val camSpares = CamSpares()
     @Volatile private var camSparePercent = 0
     private var rttLeastUs = Long.MAX_VALUE
     @Volatile private var camSentUs = Long.MIN_VALUE / 2
-    private val camWaiting = java.util.concurrent.atomic.AtomicReference<ByteArray?>()
+    private val camWaiting = java.util.concurrent.LinkedBlockingDeque<ByteArray>()
     private val camBusy = java.util.concurrent.atomic.AtomicBoolean()
     // sender-thread state
     private var camNumber = 0
@@ -207,19 +212,35 @@ class Receiver(
     private var camPiece = 0
 
     /**
-     * One camera frame ([Prs.CAM]): `payload` is captureUs then a JPEG, sent in pieces of one shard
-     * each. The pieces go over four 5 ms turns: seventy at once filled Wi-Fi and router queues, and
-     * input waited behind them. A picture that is still waiting when the next one comes is not sent.
+     * One camera frame ([Prs.CAM]): `payload` is captureUs then a JPEG or H.264, sent in pieces of one
+     * shard each. The pieces go over four 5 ms turns: seventy at once filled Wi-Fi and router queues,
+     * and input waited behind them. What is still waiting when a JPEG comes is not sent; H.264
+     * pictures need the ones before them, so those wait in line.
      */
     fun sendCam(payload: ByteArray) {
         if (payload.isEmpty() || payload.size > 2048 * Prs.SHARD) return
         camSentUs = clock()
-        camWaiting.set(payload)
+        if (!CamRate.isVideo(payload)) camWaiting.clear()
+        else if (camWaiting.size >= CAM_LINE) { camFull.set(true); return }
+        camWaiting.add(payload)
         if (camBusy.compareAndSet(false, true)) later(::sendCamTurn)
     }
 
+    /** Room for another H.264 picture: with two in line the next is left out before it is made. */
+    val camRoom get() = camWaiting.size < 2
+
+    fun camStarts() {
+        camFull.set(false)
+        camVideo = cam264 && CamRate.asVideo(rttLeastUs < NEAR_US, camStep)
+    }
+
+    /** The host missed a picture that the next ones need. */
+    fun askCamFull() = camFull.set(true)
+    /** Whether a full picture was asked for since the last call. */
+    fun camFullAsked() = camFull.getAndSet(false)
+
     private fun sendCamTurn() {
-        val picture = camPicture ?: camWaiting.getAndSet(null)?.let(::camPackets)?.also { camPicture = it; camPiece = 0; camNumber++ }
+        val picture = camPicture ?: camWaiting.poll()?.let(::camPackets)?.also { camPicture = it; camPiece = 0; camNumber++ }
         if (picture != null) {
             val until = minOf(picture.size, camPiece + (picture.size + CAM_TURNS - 1) / CAM_TURNS)
             for (i in camPiece until until) send(Header(Prs.CAM, frameId = camNumber, frag = i, count = camCount), picture[i])
@@ -230,7 +251,7 @@ class Receiver(
         }
         camBusy.set(false)
         // One that came in between saw this still busy.
-        if (camWaiting.get() != null && camBusy.compareAndSet(false, true)) later(::sendCamTurn)
+        if (camWaiting.isNotEmpty() && camBusy.compareAndSet(false, true)) later(::sendCamTurn)
     }
 
     /** The picture's pieces, then its spare packets. */
@@ -248,6 +269,7 @@ class Receiver(
         if (nowUs - camSentUs > 2_000_000) { camRate = null; camStep = if (rttLeastUs < NEAR_US) CamRate.STEPS[0] else CamRate.STEPS[3]; return }
         val rate = camRate ?: CamRate(rttLeastUs < NEAR_US, nowUs).also { camRate = it }
         camStep = rate.answer(nowUs, sent, lost, (rttUs / 1000).toInt())
+        if (cam264 && CamRate.asVideo(rttLeastUs < NEAR_US, camStep)) camVideo = true
     }
 
     /** Converts a host capture timestamp to our clock (PROBE-estimated offset). */
@@ -423,6 +445,8 @@ class Receiver(
     companion object {
         /** An answer this quick comes from the same network, where the camera may start at its best. */
         private const val NEAR_US = 6_000L
+        /** H.264 pictures that wait to be sent, at most. */
+        private const val CAM_LINE = 8
         private const val CAM_TURNS = 4
         /** Bytes 12-13: frame queueing delay, ms ([QueueDelay]); hosts before 4.2.0-r22 ignore it. */
         /** [packets]: how many packets the report covers, so the host judges loss by packets, not by sparse reports.

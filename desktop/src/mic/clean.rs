@@ -3,14 +3,17 @@
 use super::FRAME;
 use sonora::config::{EchoCanceller, HighPassFilter, MaxProcessingRate, NoiseSuppression, NoiseSuppressionLevel, Pipeline};
 use sonora::{AudioProcessing, Config, StreamConfig};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Mutex;
 
 /// 10 ms of what was played: samples a second, one channel.
 type Block = (u32, Vec<f32>);
 static LISTENING: AtomicBool = AtomicBool::new(false);
-static PLAYED: Mutex<Option<SyncSender<Block>>> = Mutex::new(None);
+/// One for each microphone being cleaned: while one takes over from another, or is tested in
+/// Settings during a stream, there are two.
+static PLAYED: Mutex<Vec<(u64, SyncSender<Block>)>> = Mutex::new(Vec::new());
+static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a microphone wants to know what is played. Asked for every sample.
 pub(crate) fn listening() -> bool {
@@ -20,8 +23,8 @@ pub(crate) fn listening() -> bool {
 /// 10 ms that go to the speakers now. Never waits: it runs in the sound output.
 pub(crate) fn played(rate: u32, block: Vec<f32>) {
     if let Ok(to) = PLAYED.try_lock() {
-        if let Some(to) = to.as_ref() {
-            let _ = to.try_send((rate, block));
+        for (_, to) in to.iter() {
+            let _ = to.try_send((rate, block.clone()));
         }
     }
 }
@@ -30,7 +33,7 @@ pub(crate) fn played(rate: u32, block: Vec<f32>) {
 /// music that must stay as it is.
 pub(crate) fn is_virtual(name: &str) -> bool {
     let name = name.to_lowercase();
-    ["virtual", "cable", "voicemeeter", "vb-audio", "broadcast", "obs", "steam streaming", "krisp", "osmo", "loopback", "blackhole", "soundflower", "easy effects", "easyeffects", "rnnoise", "noise", "null sink", "remap", "droidcam", "iriun", "sonar", "wave link", "stereo mix"]
+    ["virtual", "cable", "voicemeeter", "vb-audio", "broadcast", "obs", "steam streaming", "krisp", "loopback", "blackhole", "soundflower", "easy effects", "easyeffects", "rnnoise", "noise", "null sink", "remap", "droidcam", "iriun", "sonar", "wave link", "stereo mix"]
         .iter()
         .any(|w| name.contains(w))
 }
@@ -38,11 +41,21 @@ pub(crate) fn is_virtual(name: &str) -> bool {
 pub(crate) struct Clean {
     apm: AudioProcessing,
     played: Receiver<Block>,
+    id: u64,
     scratch: Vec<f32>,
 }
 
 impl Clean {
     pub(crate) fn new() -> Clean {
+        let (tx, played) = sync_channel(50);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut all = PLAYED.lock().unwrap_or_else(|e| e.into_inner());
+        all.push((id, tx));
+        LISTENING.store(true, Ordering::Relaxed);
+        Clean::hearing(played, id)
+    }
+
+    fn hearing(played: Receiver<Block>, id: u64) -> Clean {
         let config = Config {
             pipeline: Pipeline { maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz, multi_channel_render: false, multi_channel_capture: false, ..Default::default() },
             high_pass_filter: Some(HighPassFilter::default()),
@@ -52,10 +65,7 @@ impl Clean {
         };
         let mono = StreamConfig::new(48_000, 1);
         let apm = AudioProcessing::builder().config(config).capture_config(mono).render_config(mono).build();
-        let (tx, played) = sync_channel(50);
-        *PLAYED.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-        LISTENING.store(true, Ordering::Relaxed);
-        Clean { apm, played, scratch: Vec::new() }
+        Clean { apm, played, id, scratch: Vec::new() }
     }
 
     /// Cleans one 20 ms frame in place.
@@ -76,8 +86,9 @@ impl Clean {
 
 impl Drop for Clean {
     fn drop(&mut self) {
-        LISTENING.store(false, Ordering::Relaxed);
-        *PLAYED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut all = PLAYED.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|(id, _)| *id != self.id);
+        LISTENING.store(!all.is_empty(), Ordering::Relaxed);
     }
 }
 
@@ -112,7 +123,9 @@ mod tests {
     fn what_the_speakers_play_goes_and_the_voice_stays() {
         let _one = super::super::ONE.lock().unwrap_or_else(|e| e.into_inner());
         for rate in [48_000u32, 44_100] {
-            let mut clean = Clean::new();
+            // Its own way in: other tests play sound too.
+            let (tx, rx) = sync_channel(50);
+            let mut clean = Clean::hearing(rx, u64::MAX);
             let far = |i: usize| speech(i, 7) + 0.3 * speech(i, 3);
             let delay = 48 * 90;
             let echo = |i: usize| if i < delay + 400 { 0. } else { 0.4 * far(i - delay) + 0.15 * far(i - delay - 311) };
@@ -123,7 +136,7 @@ mod tests {
                     for b in 0..4 {
                         let n = (rate / 100) as usize;
                         let from = (f * 2 + b) * n;
-                        played(rate, (from..from + n).map(|i| far((i as f64 * 48_000. / rate as f64) as usize)).collect());
+                        let _ = tx.try_send((rate, (from..from + n).map(|i| far((i as f64 * 48_000. / rate as f64) as usize)).collect()));
                     }
                 }
                 // The voice speaks in the last 5 seconds.
@@ -161,9 +174,24 @@ mod tests {
         assert!(less > 8., "only {less:.0} dB less noise");
     }
 
+    /// Another microphone (one that takes over, or a test in Settings) takes nothing from this one.
+    #[test]
+    fn every_microphone_hears_what_is_played() {
+        let _one = super::super::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let mark = |c: &Clean| c.played.try_iter().filter(|b| b.1 == [0.125]).count();
+        let first = Clean::new();
+        let second = Clean::new();
+        played(48_000, vec![0.125]);
+        assert_eq!((mark(&first), mark(&second)), (1, 1));
+        drop(second);
+        assert!(listening());
+        played(48_000, vec![0.125]);
+        assert_eq!(mark(&first), 1);
+    }
+
     #[test]
     fn programs_that_give_clean_sound_are_known_by_name() {
-        for name in ["Microphone (NVIDIA Broadcast)", "CABLE Output (VB-Audio Virtual Cable)", "VoiceMeeter Out B1", "Osmo Cam Microphone"] {
+        for name in ["Microphone (NVIDIA Broadcast)", "CABLE Output (VB-Audio Virtual Cable)", "VoiceMeeter Out B1", "Virtual Microphone"] {
             assert!(is_virtual(name), "{name}");
         }
         for name in ["Microphone Array (Realtek(R) Audio)", "Headset Microphone (Arctis Nova 7 Wireless)", "Blue Yeti", "MacBook Pro Microphone"] {

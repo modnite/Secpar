@@ -8,6 +8,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -231,6 +232,29 @@ class ReceiverTest {
         val rest = sentOf(Prs.CAM).drop(12).groupBy { it.first.frameId }
         assertTrue("${rest.size} of 50", rest.size in 1..10)
         assertEquals(List(rest.size) { 10 }, rest.values.map { it.size })
+    }
+
+    @Test fun h264PicturesWaitInLineAndAreNeverSkipped() {
+        val picture = ByteArray(3000).also { it[11] = 1; it[12] = 0x41 }
+        assertTrue(r.camRoom)
+        repeat(12) { r.sendCam(picture) }
+        assertTrue("too many: the next one is a full one", r.camFullAsked())
+        assertFalse(r.camFullAsked())
+        Thread.sleep(700); r.flush()
+        val numbers = sentOf(Prs.CAM).map { it.first.frameId }.distinct()
+        assertTrue("$numbers", numbers.size in 8..10)
+        assertEquals((1..numbers.size).toList(), numbers)
+        assertTrue(r.camRoom)
+        r.askCamFull(); assertTrue(r.camFullAsked())
+    }
+
+    @Test fun h264IsForTheInternetAndHostsThatTakeIt() {
+        r.camStarts(); assertFalse("an older host", r.camVideo)
+        r.cam264 = true
+        r.camStarts(); assertTrue("nothing says it is near", r.camVideo)
+        assertFalse(CamRate.asVideo(true, CamRate.STEPS[1]))
+        assertTrue(CamRate.asVideo(true, CamRate.STEPS[2]))
+        assertEquals(listOf(5000, 9000), listOf(720, 1080).map { CamRate.STEPS[0].kbps(it) })
     }
 
     @Test fun cameraPicturesFollowTheWayUp() {
