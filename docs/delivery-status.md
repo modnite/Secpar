@@ -1519,8 +1519,8 @@ Intel/AMD encoders from 4.3.0. The Defender step was verified on Windows (2026-1
 
 ## 2026-12-23: 4.4.0
 
-The 21 items of the optimization review, on Windows, Linux and Android first. The Mac build
-follows on the same release when GitHub's Mac runners deliver it.
+The 21 items of the optimization review, on Windows, Linux and Android first. The Mac files,
+built from the same commit, were added to the release later the same evening.
 
 - Streams: relayed video stays inside the relay's packet limit; a stream starts near the last good
   bitrate for that network; FEC comes out of the video's share after a queueing cut; lost key and
@@ -1538,7 +1538,18 @@ Not yet verified on real hardware: the relay changes on a real relay, the shorte
 network, a switch between two real computers, performance hints on a phone, the new codec work on
 AMD, Intel and Mac, and Linux hosts on AMD or NVIDIA graphics or KDE.
 
-After 4.4.0, not released yet:
+## 2026-12-24: HEVC on Windows without Microsoft's extension (merged, not released)
+
+PR #153, merged after 4.4.0. The Windows app asks the graphics driver for HEVC directly, then tries
+Media Foundation, then stays on H.264.
+
+Checked on an NVIDIA RTX 2060 without the extension: every picture matched the reference decoder
+for plain 1080p, full colour, a refresh sweep and size changes. A lost picture damaged 5 pictures.
+At 60 fps a 1080p picture is ready in 1.7 ms on average, full colour in 3.3 ms (one took 16 ms).
+
+Not tested on AMD or Intel graphics.
+
+## 2026-12-24: Stats for nerds pin (PR #158, not released)
 
 - Stats for nerds has a pin on desktop and Android. Pinned, the delay and video numbers stay over the
   stream with the bar open or closed, clicks go through them, and the choice is remembered.

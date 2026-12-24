@@ -56,7 +56,7 @@ class ToolbarState {
     var filesOffered by mutableStateOf(false)
     /** The Files sheet is open over the stream (owner, 2026-12-15). */
     var filesOpen by mutableStateOf(false)
-    /** Your other computers that are online, under the displays. */
+    /** Your other computers that are online, then your friends', under the displays. */
     var computers by mutableStateOf<List<OtherComputer>>(emptyList())
     /** "Connecting to Office…" while a switch is on its way. */
     var switching by mutableStateOf<String?>(null)
@@ -85,7 +85,11 @@ class ToolbarState {
 }
 
 /** A computer the Display menu can move the stream to, with its last round trip in ms. */
-data class OtherComputer(val id: String, val name: String, val ping: Int?)
+data class OtherComputer(val id: String, val name: String, val ping: Int?,
+    /** The friend whose computer it is, by username. */
+    val friend: String? = null,
+    /** It is being connected to; picking it again calls that off. */
+    val connecting: Boolean = false)
 
 interface ToolbarActions {
     fun switchComputer(id: String) {}

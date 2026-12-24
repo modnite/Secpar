@@ -115,6 +115,12 @@ jobs:
         with:
           path: D:\Secpar-CI\release\encoder
           key: ${{ steps.encoder-cache.outputs.cache-primary-key }}
+      - name: Test Setup (swapping files, undoing a failed update)
+        run: |
+          (Get-Process -Id $PID).PriorityClass = 'BelowNormal'
+          $env:CARGO_TARGET_DIR = 'D:\Secpar-CI\release\target-setup-test'
+          cargo test --locked --manifest-path setup/Cargo.toml --bin secpar-setup
+          if ($LASTEXITCODE) { throw 'Setup tests failed' }
       - name: Build the installer
         run: |
           # The PC may be streaming: the build and everything it starts yields to it.

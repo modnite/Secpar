@@ -97,7 +97,7 @@ fun StreamScreen(
     val scope = rememberCoroutineScope()
     val haptics = rememberHaptics()
     val agent by session.conn.state.collectAsState()
-    com.pcremote.guest.GuestSessionEffects(session, onBack)
+    com.pcremote.guest.GuestSessionEffects(session, front, onBack)
     var shareClipboard by remember { mutableStateOf(settings.shareClipboard) }
     com.pcremote.modes.ClipboardSync(session, agent, shareClipboard && front)
     val toolbar = remember {
@@ -123,9 +123,9 @@ fun StreamScreen(
         }
     }
     toolbar.computers = if (front) switch?.others.orEmpty() else emptyList()
-    toolbar.switching = switch?.connecting?.takeIf { front }?.let(ComputerSwitch::connecting)
+    toolbar.switching = switch?.connecting?.takeIf { front }
     LaunchedEffect(front, switch?.failed) {
-        if (front) switch?.failed?.let { toolbar.notice = ComputerSwitch.failed(it); switch.failedShown() }
+        if (front) switch?.failed?.let { toolbar.notice = it; switch.failedShown() }
     }
 
     // Leaving the stream ends the session: with "Auto-send logs" on, the log goes.

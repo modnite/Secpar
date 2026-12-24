@@ -9,10 +9,15 @@
 #![windows_subsystem = "windows"]
 
 mod defender;
+mod firewall;
 mod install;
 mod payload;
+mod report;
+mod service;
+mod swap;
 mod window;
 
+use report::{Report, Stage};
 use egui::{Color32, CornerRadius, RichText, Stroke};
 use std::sync::{Arc, Mutex};
 
@@ -50,7 +55,8 @@ fn main() {
     };
     // The elevated half of a window install or removal: do the work and report by exit code.
     if args.first().is_some_and(|a| a == "--apply") {
-        std::process::exit(apply(&exe, payload.as_ref(), mode, &args[1..], |_| {}));
+        let report = args.iter().find_map(|a| a.strip_prefix("--report=")).and_then(Report::open);
+        std::process::exit(apply(&exe, payload.as_ref(), mode, &args[1..], report.as_ref()));
     }
     if args.iter().any(|a| is_installer_switch(a)) {
         std::process::exit(silent(&exe, payload.as_ref(), mode, &args));
@@ -102,7 +108,7 @@ fn silent(exe: &std::path::Path, payload: Option<&payload::Payload>, mode: Mode,
         apply_args.push(format!("--folder={}", args[at..].join(" ")[3..].trim()));
     }
     if install::elevated() {
-        return apply(exe, payload, mode, &apply_args, |_| {});
+        return apply(exe, payload, mode, &apply_args, None);
     }
     let params = std::iter::once("--apply".to_string()).chain(apply_args.iter().map(|a| quote(a))).collect::<Vec<_>>().join(" ");
     match install::run_elevated(&params) {
@@ -118,8 +124,8 @@ fn quote(arg: &str) -> String {
     if arg.contains(' ') { format!("\"{}\"", arg.trim_end_matches('\\')) } else { arg.to_string() }
 }
 
-/// Installs or removes Secpar in this (elevated) process. 0 is success.
-fn apply(exe: &std::path::Path, payload: Option<&payload::Payload>, mode: Mode, args: &[String], progress: impl FnMut(f32)) -> i32 {
+/// Installs or removes Secpar in this (elevated) process. 0 is success, 3 an update that was undone.
+fn apply(exe: &std::path::Path, payload: Option<&payload::Payload>, mode: Mode, args: &[String], report: Option<&Report>) -> i32 {
     let Some(payload) = payload else {
         log("no files appended to this copy of Setup");
         return 2;
@@ -131,19 +137,30 @@ fn apply(exe: &std::path::Path, payload: Option<&payload::Payload>, mode: Mode, 
                 desktop_shortcut: !args.iter().any(|a| a == "--no-shortcut"),
                 update: args.iter().any(|a| a == "--update"),
             };
-            install::install(exe, payload, &options, progress)
+            install::install(exe, payload, &options, |stage, done| {
+                if let Some(report) = report {
+                    report.progress(stage, done);
+                }
+            })
         }
-        Mode::Install => Err("This copy of Secpar Setup has no installer inside it.".into()),
-        Mode::Uninstall => install::uninstall(exe, payload),
+        Mode::Install => Err("This copy of Secpar Setup has no installer inside it.".to_string().into()),
+        Mode::Uninstall => install::uninstall(exe, payload).map_err(install::Failure::from),
     };
     match result {
         Ok(()) => {
             log(if mode == Mode::Install { "installed" } else { "removed" });
             0
         }
-        Err(err) => {
-            log(&err);
-            1
+        Err(failure) => {
+            let (message, code) = match failure {
+                install::Failure::Stopped(message) => (message, 1),
+                install::Failure::PutBack(message) => (message, 3),
+            };
+            log(&message);
+            if let Some(report) = report {
+                report.failed(&message);
+            }
+            code
         }
     }
 }
@@ -170,8 +187,8 @@ enum Step {
 struct Setup {
     mode: Mode,
     step: Arc<Mutex<Step>>,
-    /// How far the files are, when this process does the work itself (0 to 1).
-    done: Arc<Mutex<Option<f32>>>,
+    /// How far the half with administrator rights is, while it works.
+    report: Option<Arc<Report>>,
     /// The installed version and folder, when Secpar is already here.
     existing: Option<(String, String)>,
     /// This copy carries the app's files (false only for an empty build under review).
@@ -211,7 +228,12 @@ impl Setup {
         Self {
             mode,
             step: Arc::new(Mutex::new(step)),
-            done: Arc::default(),
+            report: review.as_deref().filter(|p| p.ends_with("installing")).and_then(|_| Report::create()).map(|r| {
+                if let Some(writer) = Report::open(r.name()) {
+                    writer.progress(Stage::Files, 0.42);
+                }
+                Arc::new(r)
+            }),
             existing,
             has_files,
             folder,
@@ -224,7 +246,7 @@ impl Setup {
 
     fn start(&mut self, ctx: &egui::Context) {
         *self.step.lock().unwrap() = Step::Working;
-        *self.done.lock().unwrap() = None;
+        self.report = Report::create().map(Arc::new);
         self.started = ctx.input(|i| i.time);
         let mut args = Vec::new();
         if self.mode == Mode::Install {
@@ -237,28 +259,29 @@ impl Setup {
                 args.push(format!("--folder={}", self.folder.trim()));
             }
         }
-        let (step, done, mode, ctx) = (self.step.clone(), self.done.clone(), self.mode, ctx.clone());
+        if let Some(report) = &self.report {
+            args.push(format!("--report={}", report.name()));
+        }
+        let (step, report, mode, ctx) = (self.step.clone(), self.report.clone(), self.mode, ctx.clone());
         std::thread::spawn(move || {
             let result = if install::elevated() {
-                // Already administrator: do it here, with a real progress bar.
+                // Already administrator: do it here.
                 let exe = std::env::current_exe().unwrap_or_default();
                 let payload = payload::read(&exe).ok().flatten();
-                let progress_ctx = ctx.clone();
-                Ok(apply(&exe, payload.as_ref(), mode, &args, move |f| {
-                    *done.lock().unwrap() = Some(f);
-                    progress_ctx.request_repaint();
-                }) as u32)
+                let writer = report.as_ref().and_then(|r| Report::open(r.name()));
+                Ok(apply(&exe, payload.as_ref(), mode, &args, writer.as_ref()) as u32)
             } else {
                 let params = std::iter::once("--apply".to_string()).chain(args.iter().map(|a| quote(a))).collect::<Vec<_>>().join(" ");
                 install::run_elevated(&params)
             };
+            let why = report.as_ref().and_then(|r| r.message());
             *step.lock().unwrap() = match result {
                 Ok(0) => Step::Done,
                 Ok(2) => Step::Failed("This copy of Setup is damaged. Download it again from secpar.win.".into()),
-                Ok(_) => Step::Failed(format!(
+                Ok(_) => Step::Failed(why.unwrap_or_else(|| format!(
                     "Setup stopped before it finished. Try again, or restart the PC first. Details are in {}.",
                     std::env::temp_dir().join("secpar-setup.log").display()
-                )),
+                ))),
                 Err(message) => Step::Failed(message),
             };
             ctx.request_repaint();
@@ -369,11 +392,11 @@ fn field(ui: &mut egui::Ui, text: &mut String, width: f32, enabled: bool) -> egu
 
 /// Progress: a mint bar filling a dark track when Setup knows how far it is, otherwise a mint
 /// run sliding along it.
-fn progress(ui: &mut egui::Ui, time: f64, done: Option<f32>) {
+fn progress(ui: &mut egui::Ui, time: f64, done: Option<(Stage, f32)>) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.), egui::Sense::hover());
     ui.painter().rect_filled(rect, 3, RAISED);
     let bar = match done {
-        Some(f) => egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * f.clamp(0., 1.), rect.height())),
+        Some((_, f)) => egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * f.clamp(0., 1.), rect.height())),
         None => {
             let run = rect.width() * 0.32;
             let phase = ((time * 0.7) % 1.) as f32;
@@ -384,7 +407,16 @@ fn progress(ui: &mut egui::Ui, time: f64, done: Option<f32>) {
     if bar.width() > 0. {
         ui.painter().rect_filled(bar, 3, ACCENT);
     }
-    ui.ctx().request_repaint();
+    if let Some((stage, done)) = done {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(stage.label()).size(13.).color(MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("{:.0}%", done * 100.)).size(13.).color(MUTED));
+            });
+        });
+    }
+    // The sliding bar needs smooth frames; a real one only has to keep up with the numbers.
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(if done.is_some() { 100 } else { 33 }));
 }
 
 impl window::Page for Setup {
@@ -435,6 +467,8 @@ impl window::Page for Setup {
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
             ui.spacing_mut().item_spacing = egui::vec2(10., 10.);
             let installed = self.existing.as_ref().map(|e| e.0.clone()).unwrap_or_else(|| VERSION.to_string());
+            // Permission has been given once the other half reports.
+            let working = self.report.as_ref().is_some_and(|r| r.read().is_some());
             let (title, text): (&str, String) = match (&step, updating) {
                 (Step::Ready, _) if removing => ("Uninstall Secpar", format!(
                     "This removes Secpar {installed} from this PC. Your settings, pairings and friends stay, in case you install it again.")),
@@ -446,6 +480,7 @@ impl window::Page for Setup {
                     "Secpar {VERSION} is already on this PC. This installs it again. Your settings, pairings and friends stay as they are.")),
                 (Step::Ready, true) => ("Update Secpar", format!(
                     "Secpar {installed} is on this PC. This updates it to {VERSION}. Your settings, pairings and friends stay as they are.")),
+                (Step::Working, _) if working => (if updating { "Updating Secpar" } else { "Installing Secpar" }, String::new()),
                 (Step::Working, false) => ("Installing Secpar", "This takes a few seconds. Windows asks for permission first.".into()),
                 (Step::Working, true) => ("Updating Secpar", "This takes a few seconds. Windows asks for permission first.".into()),
                 (Step::Done, _) => ("Secpar is ready", format!("Secpar {VERSION} is installed. Open it to connect to your computers or set up hosting.")),
@@ -483,7 +518,7 @@ impl window::Page for Setup {
                     let width = ui.available_width();
                     field(&mut ui, &mut shown, width, false);
                 }
-                Step::Working => progress(&mut ui, ctx.input(|i| i.time) - self.started, *self.done.lock().unwrap()),
+                Step::Working => progress(&mut ui, ctx.input(|i| i.time) - self.started, self.report.as_ref().and_then(|r| r.read())),
                 _ => {}
             }
             // The actions, bottom right.

@@ -301,7 +301,8 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
             }
         }
         // Another computer is on its way; this stream stays until it is there.
-        state.switching?.let {
+        // An open menu says it itself, on the computer's row.
+        state.switching?.takeIf { !open }?.let {
             Row(Modifier.padding(top = 8.dp).widthIn(max = maxWidth).clip(RoundedCornerShape(13.dp))
                 .background(MenuColors.stripFill).padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 // Still in the screenshot tests: a turning one never lets them settle.
@@ -398,9 +399,13 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
                     state.displays.forEach { display -> StreamMenuRow(R.drawable.lucide_monitor, display.name, checked = display.id == state.display) {
                         state.display = display.id; a.selectDisplay(display.id); close()
                     } }
-                    if (state.computers.isNotEmpty()) PanelHeading("Computers")
-                    state.computers.forEach { pc ->
-                        StreamMenuRow(R.drawable.lucide_monitor, pc.name, value = pc.ping?.let { "$it ms" }) { a.switchComputer(pc.id); close() }
+                    val (theirs, yours) = state.computers.partition { it.friend != null }
+                    for ((heading, list) in listOf("Computers" to yours, com.pcremote.account.FriendsConnect.HEADING to theirs)) {
+                        if (list.isNotEmpty()) PanelHeading(heading)
+                        list.forEach { pc ->
+                            val value = if (pc.connecting) com.pcremote.account.FriendsConnect.CANCEL else pc.friend?.let { "@$it" } ?: pc.ping?.let { "$it ms" }
+                            StreamMenuRow(R.drawable.lucide_monitor, pc.name, value = value) { a.switchComputer(pc.id); close() }
+                        }
                     }
                 }
                 MenuPage.STATS -> {
@@ -585,7 +590,7 @@ internal fun StreamMenuRow(icon: Int, label: String, value: String? = null, arro
         Icon(painterResource(icon), null, tint = color, modifier = Modifier.size(MenuTokens.ICON.dp))
         Spacer(Modifier.width((MenuTokens.LABEL_X - MenuTokens.ICON_X - MenuTokens.ICON).dp))
         Text(label, color = color, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-        if (value != null) Text(value, color = MenuColors.muted, fontSize = 12.sp, maxLines = 1)
+        if (value != null) Text(value, color = MenuColors.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 8.dp).widthIn(max = 90.dp))
         if (trailing) {
             // the value ends 30 from the row edge; the 18 icon is centred 15 from it
             val end = (MenuTokens.TRAILING_CENTRE - MenuTokens.TRAILING_ICON / 2).dp

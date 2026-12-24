@@ -12,7 +12,11 @@ fn row(ui:&mut egui::Ui,kind:Icon,label:&str,value:&str,arrow:bool,checked:bool,
     let color=if danger {RED}else{TEXT};
     icon(ui,kind,Rect::from_min_size(rect.min+egui::vec2(9.,7.),egui::vec2(20.,20.)),color);
     let right=rect.right()-12.;
-    let value_width=if value.is_empty(){0.}else{ui.painter().layout_no_wrap(value.to_string(),FontId::proportional(12.),MUTED).size().x+8.};
+    // A long value leaves the label at least half the row.
+    let mut job=egui::text::LayoutJob::simple_singleline(value.to_string(),FontId::proportional(12.),MUTED);
+    job.wrap=egui::text::TextWrapping::truncate_at_width(rect.width()*0.4);
+    let value_text=ui.painter().layout_job(job);
+    let value_width=if value.is_empty(){0.}else{value_text.size().x+8.};
     let end=right-value_width-if arrow||checked {24.}else{0.};
     let mut job=egui::text::LayoutJob::simple_singleline(label.to_string(),FontId::proportional(14.),color);
     job.wrap=egui::text::TextWrapping::truncate_at_width((end-rect.left()-39.).max(20.));
@@ -22,7 +26,10 @@ fn row(ui:&mut egui::Ui,kind:Icon,label:&str,value:&str,arrow:bool,checked:bool,
         icon(ui,if checked {Icon::Check}else{Icon::Chevron},Rect::from_center_size(
             egui::pos2(right-6.,rect.center().y),egui::vec2(18.,18.)),if checked {design::c().stream_accent}else{MUTED});
     }
-    if !value.is_empty(){ui.painter().text(egui::pos2(right-if arrow||checked {18.}else{0.},rect.center().y),Align2::RIGHT_CENTER,value,FontId::proportional(12.),MUTED);}
+    if !value.is_empty(){
+        let size=value_text.size();
+        ui.painter().galley(egui::pos2(right-if arrow||checked {18.}else{0.}-size.x,rect.center().y-size.y/2.),value_text,MUTED);
+    }
     response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(),label));
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -440,8 +447,10 @@ impl App {
     /// Under the bar: the computer being connected to, or for a moment the one that did not answer.
     fn switch_line(&mut self,ctx:&egui::Context,at:Pos2) {
         if self.switch_failed.as_ref().is_some_and(|(_,since)|since.elapsed()>=switch::NOTE_SHOW) {self.switch_failed=None;}
+        // An open menu says it itself, on the computer's row.
+        if self.stream_menu_open && self.switching.is_some() {return;}
         let (text,failed)=match (&self.switching,&self.switch_failed) {
-            (Some(next),_)=>(connecting_text(Some(&next.name)),None),
+            (Some(next),_)=>(next.line(),None),
             (None,Some((text,since)))=>(text.clone(),Some(*since)),
             (None,None)=>return,
         };
@@ -694,13 +703,22 @@ impl App {
                                     }
                                 }
                             }
-                            // Your other computers that are online: picking one moves this stream there.
+                            // Your other computers that are online, then your friends': picking one moves this
+                            // stream there. The one being connected to can be called off.
                             if !others.is_empty() {
                                 if !self.displays.is_empty() {divider(ui);} else {ui.add_space(4.);}
-                                heading(ui,"Computers");
+                                let mut group=None;
                                 for other in others {
-                                    let ping=other.ping.map(|ms|format!("{ms} ms")).unwrap_or_default();
-                                    if row(ui,Icon::Display,&other.name,&ping,false,false,false).clicked(){switch_to=Some(other.clone());}
+                                    let theirs=other.friend.is_some();
+                                    if group!=Some(theirs) {
+                                        if group.is_some() {divider(ui);}
+                                        heading(ui,if theirs {"Friends' computers"} else {"Computers"});
+                                        group=Some(theirs);
+                                    }
+                                    let value=if self.switching.as_ref().is_some_and(|s|s.id==other.id) {"Cancel".into()}
+                                        else if let Some(friend)=&other.friend {format!("@{friend}")}
+                                        else {other.ping.map(|ms|format!("{ms} ms")).unwrap_or_default()};
+                                    if row(ui,Icon::Display,&other.name,&value,false,false,false).clicked(){switch_to=Some(other.clone());}
                                 }
                             }
                         });

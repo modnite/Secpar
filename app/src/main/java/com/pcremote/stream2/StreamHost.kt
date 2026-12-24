@@ -18,15 +18,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.pcremote.account.AccountRuntime
+import com.pcremote.account.FriendComputer
+import com.pcremote.account.FriendsConnect
+import com.pcremote.account.GuestPhase
 import com.pcremote.account.OwnedComputer
 import com.pcremote.account.OwnedPcAccess
 import com.pcremote.agent.PcStore
+import com.pcremote.guest.GuestSessions
+import com.pcremote.home.ComputerList
 import com.pcremote.stream.OtherComputer
 import com.pcremote.stream.ToolbarState
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** Switching to another of your computers from the stream bar. */
+/** Switching to another of your computers, or a friend's, from the stream bar. */
 object ComputerSwitch {
     /** How long the account and the computer get to hand over a credential, and the next stream to show a picture. */
     const val CREDENTIAL_WAIT_MS = 30_000L
@@ -38,6 +43,15 @@ object ComputerSwitch {
             OwnedPcAccess.routeFor(it.id) != route && it.certificateFp != streamedFp }
             .map { OtherComputer(it.id, it.name, ping(it)) }
 
+    /** Friends' computers that can be opened now, without the one with [streamed] as its id. */
+    fun friends(computers: List<FriendComputer>, streamed: String?): List<OtherComputer> =
+        computers.filter { it.id != streamed }.sortedBy { it.ownerHandle.lowercase() }
+            .map { OtherComputer(it.id, it.name, null, it.ownerHandle) }
+
+    /** The line under the bar: a friend who is asked first may take a while to answer. */
+    fun line(name: String, friend: FriendComputer?, answered: Boolean) =
+        if (friend != null && friend.connect != "always" && !answered) FriendsConnect.waiting(friend.ownerHandle) else connecting(name)
+
     fun connecting(name: String) = "Connecting to $name…"
     fun failed(name: String) = "Could not connect to $name"
 }
@@ -45,15 +59,18 @@ object ComputerSwitch {
 /** What the streams of one [StreamHost] share: the bar's list of computers and a switch on its way. */
 class StreamSwitch(
     val others: List<OtherComputer>,
-    /** The computer being connected to, while the stream on screen stays. */
+    /** What the bar says while a computer is being connected to; the stream on screen stays. */
     val connecting: String?,
-    /** A switch that failed; shown once. */
+    /** Why a switch failed; shown once. */
     val failed: String?,
     val failedShown: () -> Unit,
     val pick: (String) -> Unit,
     /** The bar of the stream before, so the next one looks and sounds the same. */
     val before: ToolbarState?,
 )
+
+/** The computer picked in the bar: one of yours, or a friend's. */
+private class Wanted(val id: String, val name: String, val own: OwnedComputer?, val friend: FriendComputer?)
 
 /**
  * The stream on screen, and during a switch the next one behind it. The next computer connects
@@ -68,12 +85,12 @@ fun StreamHost(pcId: String, pings: Map<String, List<Int>>, onBack: () -> Unit) 
     val leave by rememberUpdatedState(onBack)
     var current by remember { mutableStateOf(pcId) }
     var next by remember { mutableStateOf<String?>(null) }
-    var wanted by remember { mutableStateOf<OwnedComputer?>(null) }
+    var wanted by remember { mutableStateOf<Wanted?>(null) }
     var failed by remember { mutableStateOf<String?>(null) }
     val bars = remember { mutableMapOf<String, ToolbarState>() }
     var before by remember { mutableStateOf<ToolbarState?>(null) }
-    fun giveUp() {
-        failed = wanted?.name
+    fun giveUp(why: String? = null) {
+        failed = why ?: wanted?.let { ComputerSwitch.failed(it.name) }
         wanted = null; next = null
     }
     Immersive()
@@ -83,13 +100,28 @@ fun StreamHost(pcId: String, pings: Map<String, List<Int>>, onBack: () -> Unit) 
     LaunchedEffect(current) { account.refresh() }
     LaunchedEffect(wanted) {
         val computer = wanted ?: return@LaunchedEffect
-        account.cancelConnection() // a computer picked just before
-        account.connect(computer) { route -> if (wanted?.id == computer.id) next = route }
-        // connect() ends without a route when the computer or the account said no.
-        withTimeoutOrNull(ComputerSwitch.CREDENTIAL_WAIT_MS) {
-            account.state.first { it.connecting != computer.id }
+        fun ready(route: String) { if (wanted === computer) next = route }
+        var why: String? = null
+        try {
+            if (computer.friend != null) {
+                account.cancelFriendConnection() // a computer picked just before
+                account.dismissError()
+                account.connectFriend(computer.friend, ComputerList.connectPermissions(computer.friend), ::ready)
+                // The account ends the wait for an answer itself, and says why.
+                why = account.state.first { it.guest?.computerId != computer.id }.error
+            } else if (computer.own != null) {
+                account.cancelConnection()
+                account.connect(computer.own, ::ready)
+                // connect() ends without a route when the computer or the account said no.
+                withTimeoutOrNull(ComputerSwitch.CREDENTIAL_WAIT_MS) {
+                    account.state.first { it.connecting != computer.id }
+                }
+            }
+        } finally {
+            // Also when another one was picked or the stream was left: a late answer opens nothing.
+            if (next == null) { if (computer.friend != null) account.cancelFriendConnection() else account.cancelConnection() }
         }
-        if (next == null) { account.cancelConnection(); account.dismissError(); giveUp(); return@LaunchedEffect }
+        if (next == null) { account.dismissError(); giveUp(why); return@LaunchedEffect }
         val shown = withTimeoutOrNull(ComputerSwitch.PICTURE_WAIT_MS) { snapshotFlow { next }.first { it == null } }
         if (shown == null) giveUp()
     }
@@ -97,8 +129,14 @@ fun StreamHost(pcId: String, pings: Map<String, List<Int>>, onBack: () -> Unit) 
     val others = ComputerSwitch.others(state.computers, current, fp) { pc ->
         PcStore.get(ctx).all().firstOrNull { it.fingerprint == pc.certificateFp }?.let { pings[it.id]?.lastOrNull() }
     }
-    val switch = StreamSwitch(others, wanted?.name, failed, { failed = null }, { id ->
-        if (wanted?.id != id) { failed = null; next = null; wanted = state.computers.firstOrNull { it.id == id } }
+    val streamed = remember(current) { GuestSessions.find(current)?.computerId }
+    val all = (others + ComputerSwitch.friends(state.friendComputers, streamed)).map { if (it.id == wanted?.id) it.copy(connecting = true) else it }
+    val line = wanted?.let { ComputerSwitch.line(it.name, it.friend, answered = next != null || state.guest?.phase == GuestPhase.OPENING) }
+    val switch = StreamSwitch(all, line, failed, { failed = null }, { id ->
+        val again = wanted?.id == id
+        failed = null; next = null
+        wanted = if (again) null else state.computers.firstOrNull { it.id == id }?.let { Wanted(id, it.name, it, null) }
+            ?: state.friendComputers.firstOrNull { it.id == id }?.let { Wanted(id, it.name, null, it) }
     }, before)
     Box(Modifier.fillMaxSize()) {
         for (id in listOfNotNull(current, next)) key(id) {

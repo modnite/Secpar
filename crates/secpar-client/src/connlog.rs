@@ -69,8 +69,13 @@ impl Log {
             let _ = fs::remove_file(&old);
             let _ = fs::rename(&self.path, &old);
         }
-        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&self.path) {
-            let _ = writeln!(file, "{line}");
+        // A virus scanner on Windows can hold a new file for a moment, and the line would be lost.
+        for wait in [5, 20, 80, 0] {
+            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&self.path) {
+                let _ = writeln!(file, "{line}");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait));
         }
     }
 }
@@ -330,6 +335,24 @@ mod tests {
             let a: Vec<char> = alphabet.chars().collect();
             (0..len).map(|_| a[(self.next() % a.len() as u64) as usize]).collect()
         }
+    }
+
+    #[test]
+    fn a_line_survives_a_file_that_cannot_be_opened_for_a_moment() {
+        let dir = temp("held");
+        let path = dir.join("connect.log");
+        // A folder in the file's place cannot be opened for writing on any system.
+        fs::create_dir_all(&path).unwrap();
+        let held = path.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            fs::remove_dir(&held).unwrap();
+        });
+        Log::new(path.clone(), ROTATE_AT).write("first");
+        release.join().unwrap();
+        let text = fs::read_to_string(&path);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(text.unwrap(), "first\n");
     }
 
     #[test]

@@ -68,6 +68,8 @@ class ScreensRenderTest {
     }
     private val OTHERS = listOf(com.pcremote.stream.OtherComputer("o1", "Living room PC", 9), com.pcremote.stream.OtherComputer("o2", "Travel laptop with a very long name", 15),
         com.pcremote.stream.OtherComputer("o3", "Office", null))
+    private val FRIENDS = listOf(com.pcremote.stream.OtherComputer("f1", "Jamie's desktop", null, "jamie"),
+        com.pcremote.stream.OtherComputer("f2", "Studio computer with a long name", null, "riley_with_a_long_username_30"))
     private val user = AccountUser(owner, "player")
     private val signedIn = AccountUi(ready = true, user = user, computers = listOf(
         OwnedComputer(id(1), "Studio computer", "windows", "b".repeat(64), true, true),
@@ -266,6 +268,9 @@ class ScreensRenderTest {
         "stream-computers-none" to overlay(menu = false, perf = true, screens = 1),
         "stream-switching" to overlay(menu = false, perf = true, screens = 1, others = OTHERS, switching = "Connecting to Living room PC…"),
         "stream-switching-closed" to overlay(menu = false, perf = false, screens = 1, others = OTHERS, switching = "Connecting to Living room PC…"),
+        "stream-friends" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.DISPLAYS, x = 150, screens = 2, others = OTHERS + FRIENDS),
+        "stream-friends-only" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.DISPLAYS, x = 150, screens = 1, others = FRIENDS.map { it.copy(connecting = it.id == "f2") }, switching = "Waiting for @riley_with_a_long_username_30"),
+        "stream-friend-refused" to overlay(menu = false, perf = true, screens = 1, others = FRIENDS, note = "@riley did not allow it."),
         "stream-switch-failed" to overlay(menu = false, perf = true, screens = 1, others = OTHERS, note = "Could not connect to Living room PC"),
         "stream-quality" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.RESOLUTION, x = 90),
         "stream-more" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.MORE, x = 400),
