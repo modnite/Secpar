@@ -157,6 +157,14 @@ impl SharedCapture {
                 // A coarse DXGI timeout both delays publication and can hold up
                 // work submitted through the shared immediate context.
                 let frame = capture.next(acquire_wait);
+                // A device the driver dropped (a GPU reset, a driver update) never captures again.
+                // Trying it forever left viewers on the last picture with the pointer still moving.
+                // Stopped, the next open makes a new device.
+                if capture.dup.is_none() && unsafe { source.dev.GetDeviceRemovedReason() }.is_err() {
+                    source.stopped.store(true, Ordering::Release);
+                    source.changed.notify_all();
+                    break;
+                }
                 let reinit = std::mem::take(&mut capture.reinit);
                 if reinit || frame.is_some() {
                     let mut latest = source.latest.lock().unwrap();
@@ -227,6 +235,8 @@ impl SharedCapture {
             self.source.display.clone(),
         )
     }
+    /// Its device is gone: nothing more comes until the display is opened again.
+    pub fn lost(&self) -> bool { self.source.stopped.load(Ordering::Acquire) }
     pub fn refresh_rate(&self) -> Option<(u32,u32)> { self.source.latest.lock().unwrap().refresh }
     pub fn size(&self) -> Option<(u32, u32)> {
         Some(self.source.latest.lock().unwrap().size)

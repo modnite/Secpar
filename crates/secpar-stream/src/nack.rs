@@ -10,8 +10,13 @@ use std::collections::VecDeque;
 
 /// Fragment indices one NACK may carry (fits one packet's plaintext).
 pub const MAX_FRAGS: usize = 400;
-/// Frames a host keeps for resending: about 400 ms at 60 fps.
-pub const HISTORY_FRAMES: usize = 24;
+/// Frames a host keeps for resending. A packet is asked for a whole round trip after it was sent,
+/// and a client waits up to 900 ms for it: 24 frames were 400 ms at 60 fps and 200 ms at 120, so on
+/// a far path the host had already forgotten what it was asked for.
+pub const HISTORY_FRAMES: usize = 128;
+/// The newest frames stay whatever their size; older ones go once all of them hold this much.
+const KEEP_FRAMES: usize = 24;
+const HISTORY_BYTES: usize = 12 << 20;
 
 pub fn encode(frame_id: u32, frags: &[u16]) -> Vec<u8> {
     let mut b = Vec::with_capacity(4 + 2 * frags.len().min(MAX_FRAGS));
@@ -35,6 +40,7 @@ pub fn decode(b: &[u8]) -> Option<(u32, Vec<u16>)> {
 #[derive(Default)]
 pub struct History {
     frames: VecDeque<(u32, Vec<Option<Vec<u8>>>)>,
+    bytes: usize,
 }
 
 impl History {
@@ -43,15 +49,17 @@ impl History {
         let i = match self.frames.iter().rposition(|(id, _)| *id == frame_id) {
             Some(i) => i,
             None => {
-                if self.frames.len() >= HISTORY_FRAMES {
-                    self.frames.pop_front();
+                while self.frames.len() >= HISTORY_FRAMES || (self.frames.len() >= KEEP_FRAMES && self.bytes > HISTORY_BYTES) {
+                    let Some((_, old)) = self.frames.pop_front() else { break };
+                    self.bytes -= old.iter().flatten().map(Vec::len).sum::<usize>();
                 }
                 self.frames.push_back((frame_id, vec![None; count as usize]));
                 self.frames.len() - 1
             }
         };
         if let Some(slot) = self.frames[i].1.get_mut(frag as usize) {
-            *slot = Some(sealed.to_vec());
+            self.bytes += sealed.len();
+            self.bytes -= slot.replace(sealed.to_vec()).map_or(0, |old| old.len());
         }
     }
 
@@ -90,5 +98,28 @@ mod tests {
         }
         assert!(h.take(1, &[0]).is_empty(), "frame 1 aged out");
         assert_eq!(h.take(2 + HISTORY_FRAMES as u32 - 1, &[0]), vec![b"x".to_vec()]);
+    }
+
+    #[test]
+    fn history_covers_a_far_round_trip_and_stays_small() {
+        // 120 fps, 30 Mbps: 27 packets a frame. A packet lost on a 700 ms round trip is still there.
+        let mut h = History::default();
+        for id in 0..500u32 {
+            for frag in 0..27 {
+                h.record(id, frag, 27, &[0; 1200]);
+            }
+        }
+        assert_eq!(h.take(499 - 84, &[3]).len(), 1);
+        // Large frames: what is kept stays near the limit, and never under 24 frames.
+        let mut h = History::default();
+        for id in 0..200u32 {
+            for frag in 0..150 {
+                h.record(id, frag, 150, &[0; 1200]);
+                h.record(id, frag, 150, &[0; 1200]); // sealed twice counts once
+            }
+        }
+        assert_eq!(h.bytes, h.frames.iter().flat_map(|f| f.1.iter().flatten()).map(Vec::len).sum::<usize>());
+        assert!(h.bytes <= HISTORY_BYTES + 150 * 1200, "{}", h.bytes);
+        assert!(h.frames.len() >= 60, "{} frames", h.frames.len());
     }
 }
