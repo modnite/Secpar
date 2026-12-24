@@ -218,10 +218,13 @@ impl Shared {
     }
 
     /// Sends the packets a client lost again, as they were sealed the first time.
-    fn resend(&self, frame_id: u32, frags: &[u16]) -> usize {
+    fn resend(&self, frame_id: u32, frags: &[u16], may: impl FnOnce(usize) -> bool) -> usize {
         let Some(to) = self.peer() else { return 0 };
         let pkts = self.history.lock().unwrap().take(frame_id, frags);
         let n = pkts.len();
+        if n == 0 || !may(pkts.iter().map(Vec::len).sum()) {
+            return 0;
+        }
         self.link.resend(&self.sock, to, pkts);
         n
     }
@@ -548,9 +551,10 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 if let Some((frame_id, frags)) = secpar_stream::nack::decode(&p) {
                     br.on_nack(start.elapsed(), frame_id);
                     sh.spread.on_nack();
-                    let sent = sh.resend(frame_id, &frags);
+                    let sent = sh.resend(frame_id, &frags, |bytes| br.may_resend(start.elapsed(), bytes));
                     resent += sent as u64;
-                    // Not here: never sent, because this viewer's sending was behind, or too long ago.
+                    // Not here: never sent, because this viewer's sending was behind, or too long ago. Or
+                    // the link is full of resends as it is.
                     // A sweep at once spares the client the wait for a resend that can't come.
                     if sent == 0 && sh.peer().is_some() && last_sweep.is_none_or(|t: Instant| t.elapsed() >= secpar_host_core::bitrate::key_spacing(rtt_ms)) {
                         last_sweep = Some(Instant::now());

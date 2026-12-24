@@ -120,13 +120,15 @@ impl Shared {
         }
     }
     /// Sends the packets a client lost again, as they were sealed the first time.
-    /// False when it has nothing of that frame.
-    fn resend(&self, frame_id: u32, frags: &[u16]) -> bool {
+    /// False when it has nothing of that frame, or they `may` not go out now.
+    fn resend(&self, frame_id: u32, frags: &[u16], may: impl FnOnce(usize) -> bool) -> bool {
         let Some(peer) = *self.peer.lock().unwrap() else { return true };
         let pkts = self.history.lock().unwrap().take(frame_id, frags);
-        let found = !pkts.is_empty();
+        if pkts.is_empty() || !may(pkts.iter().map(Vec::len).sum()) {
+            return false;
+        }
         self.link.resend(&self.socket, peer, pkts);
-        found
+        true
     }
     /// A path-test PROBE's answer, to where it came from and marked the same way.
     fn probe_reply_to(&self, to: SocketAddr, echo: &[u8]) {
@@ -604,8 +606,9 @@ impl Stream {
                             bitrate.on_nack(begun.elapsed(), frame_id);
                             rx_shared.spread.on_nack();
                             // Not here: never sent, because this viewer's sending was behind, or too long ago.
+                            // Or the link is full of resends as it is.
                             // A key frame at once spares the client the wait for a resend that can't come.
-                            if !rx_shared.resend(frame_id, &frags) && last_idr.is_none_or(|t| t.elapsed() >= secpar_host_core::bitrate::key_spacing(rtt_ms)) {
+                            if !rx_shared.resend(frame_id, &frags, |bytes| bitrate.may_resend(begun.elapsed(), bytes)) && last_idr.is_none_or(|t| t.elapsed() >= secpar_host_core::bitrate::key_spacing(rtt_ms)) {
                                 last_idr = Some(Instant::now());
                                 rx_shared.idr.store(true, Ordering::Relaxed);
                             }

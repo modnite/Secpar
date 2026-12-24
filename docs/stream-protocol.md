@@ -189,7 +189,7 @@ A host spreads a frame's packets over 3 ms. When the client says it is on a cabl
 - Each viewer has its own encoder, up to three. When the host can't encode them all in time, the two with the closest bitrates share one, and a viewer gets its own again when somebody leaves.
 - Viewers outside the local network take turns: their frames start one after another within a frame's time instead of together, so they don't fill the upload's queue in one burst. Viewers on the local network don't wait.
 - Resends through a relay leave on their own thread. Live video, input and reports don't wait for them.
-- A NACK for packets the host no longer has is answered with a refresh or a key frame at once.
+- A NACK for packets the host no longer has is answered with a refresh or a key frame at once. So is one that would take resends past a fifth of the bitrate (saved up over half a second): on a full link they only add to the queue.
 - A viewer left alone gets the size and frame rate it asked for when it joined.
 
 ## Packet priority

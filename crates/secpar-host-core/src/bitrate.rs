@@ -54,6 +54,11 @@ const REPAIR_MAX_FEC: u8 = 35;
 /// The raised FEC holds this long after the last frame that waited, then eases off 5% per step.
 const REPAIR_HOLD: Duration = Duration::from_secs(15);
 const REPAIR_EASE_EVERY: Duration = Duration::from_secs(5);
+/// Lost packets sent again take at most this part of the bitrate, saved up over [`RESEND_SAVED`].
+/// On a link that is already full they came on top of the video, were lost as well and were asked
+/// for again: more resent than sent, for good.
+const RESEND_SHARE: f64 = 0.2;
+const RESEND_SAVED: Duration = Duration::from_millis(500);
 
 /// Full colour (4:4:4) is sent as a frame twice the picture's height, so it needs about twice the
 /// bits for the same sharpness. Below about 0.07 bits per encoded pixel a 4:2:0 picture looks much
@@ -236,6 +241,9 @@ pub struct Bitrate {
     /// doesn't take it away while frames still wait.
     repair_fec: u8,
     repair_changed: Option<Duration>,
+    /// Bytes that may be sent again now ([`Bitrate::may_resend`]), and when that was worked out.
+    resend_left: f64,
+    resend_at: Duration,
     /// The client's queueing figure in the last [`FLAT_REPORTS`] reports, newest last.
     queues: std::collections::VecDeque<u16>,
     /// The part of that figure that cuts didn't change: a longer way or jitter, not a queue.
@@ -292,6 +300,8 @@ impl Bitrate {
             last_wait: None,
             repair_fec: 0,
             repair_changed: None,
+            resend_left: 0.0,
+            resend_at: Duration::ZERO,
             queues: Default::default(),
             queue_bias: 0,
             series: None,
@@ -523,6 +533,20 @@ impl Bitrate {
         while self.nacked.len() > 64 {
             self.nacked.pop_front();
         }
+    }
+
+    /// Whether `bytes` the client asked for again may go out now, within [`RESEND_SHARE`]. One request
+    /// may go over what is left, so a large frame isn't refused for good.
+    pub fn may_resend(&mut self, now: Duration, bytes: usize) -> bool {
+        let per_second = self.t.kbps as f64 * 125.0 * RESEND_SHARE;
+        let most = per_second * RESEND_SAVED.as_secs_f64();
+        self.resend_left = (self.resend_left + per_second * now.saturating_sub(self.resend_at).as_secs_f64()).min(most);
+        self.resend_at = now;
+        if self.resend_left <= 0.0 {
+            return false;
+        }
+        self.resend_left = (self.resend_left - bytes as f64).max(-most);
+        true
     }
 
     /// The FEC that recent resends call for (0: none), stepped as [`REPAIR_FRAMES`] describes.
@@ -821,6 +845,24 @@ mod tests {
 
     fn ms(v: u64) -> Duration {
         Duration::from_millis(v)
+    }
+
+    #[test]
+    fn resends_stay_a_part_of_the_bitrate() {
+        // 10 Mbps: 250 kB a second may go out again.
+        let mut b = Bitrate::new(10_000, 0);
+        let sent = |b: &mut Bitrate, from: u64, packets: usize| -> usize {
+            (0..500).filter(|i| b.may_resend(ms(from + i * 10), packets * 1200)).count() * packets * 1200
+        };
+        // One packet in fifty lost: all of them go out again.
+        assert_eq!(sent(&mut b, 1_000, 2), 500 * 2 * 1200);
+        // A full link, where everything is asked for again and again.
+        let flood = sent(&mut b, 6_000, 40);
+        assert!((1_100_000..1_600_000).contains(&flood), "{flood} bytes in 5 s");
+        // A lost key frame larger than that goes out once the link has been quiet, and isn't paid off for long.
+        assert!(b.may_resend(ms(12_000), 400_000));
+        assert!(!b.may_resend(ms(12_100), 1_200));
+        assert!(b.may_resend(ms(12_600), 1_200));
     }
 
     #[test]
