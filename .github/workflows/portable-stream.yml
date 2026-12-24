@@ -84,6 +84,7 @@ jobs:
           cargo test --locked --manifest-path crates/secpar-host-linux/Cargo.toml
           cargo build --release --locked --manifest-path desktop/Cargo.toml
           python3 desktop/package.py linux
+          python3 desktop/packaging/test_mac_info.py
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'pull_request'
         with:
@@ -109,7 +110,7 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_TARGET_DIR: /tmp/secpar-target
-      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      MACOSX_DEPLOYMENT_TARGET: '10.15'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -149,6 +150,12 @@ jobs:
             cargo build --release --locked --manifest-path desktop/Cargo.toml
             python3 desktop/package.py macos
           fi
+      - name: Check the app's minimum macOS
+        run: |
+          binary="$CARGO_TARGET_DIR/${{ matrix.arch == 'arm64' && 'aarch64-apple-darwin/' || '' }}release/secpar-desktop"
+          build=$(vtool -show-build "$binary")
+          echo "$build"
+          echo "$build" | grep -Eq "minos ${{ matrix.arch == 'arm64' && '11[.]0' || '10[.]15' }}\$"
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'pull_request'
         with:

@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 25
     env:
       CARGO_TARGET_DIR: /tmp/secpar-target
-      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      MACOSX_DEPLOYMENT_TARGET: '10.15'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,6 +48,12 @@ jobs:
             cargo build --release --locked --manifest-path desktop/Cargo.toml
             python3 desktop/package.py macos
           fi
+      - name: Check the app's minimum macOS
+        run: |
+          binary="$CARGO_TARGET_DIR/${{ inputs.cross_compile && 'aarch64-apple-darwin/' || '' }}release/secpar-desktop"
+          build=$(vtool -show-build "$binary")
+          echo "$build"
+          echo "$build" | grep -Eq "minos 11[.]0\$"
       - uses: actions/upload-artifact@v4
         with:
           name: Secpar-Desktop-development-macOS-arm64

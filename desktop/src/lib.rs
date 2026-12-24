@@ -66,6 +66,8 @@ mod tray;
 #[cfg(target_os = "linux")]
 #[path = "tray_linux.rs"]
 mod tray;
+#[cfg(any(target_os = "macos", test))]
+mod mac_update;
 mod updates;
 mod logs;
 mod sources;
