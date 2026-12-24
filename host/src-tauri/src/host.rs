@@ -102,7 +102,7 @@ impl Handlers for Host {
     }
 
     fn caps(&self) -> Vec<String> {
-        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe", "liverate", "latecand"].map(String::from).to_vec();
+        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe", "liverate", "latecand", "camspare"].map(String::from).to_vec();
         let edits = { let st = self.store.lock().unwrap(); st.config().allow_files && st.config().allow_file_edits };
         if edits {
             c.push("fsedit".into());
@@ -118,6 +118,10 @@ impl Handlers for Host {
         }
         if cam && crate::pad::cam_available() {
             c.push("cam".into());
+            c.push("cam264".into());
+            if crate::pad::cam_hd_available() {
+                c.push("cam1080".into());
+            }
         }
         c
     }
@@ -202,7 +206,9 @@ fn gate_blocked(gate: &Gate, last: &mut Option<std::time::Instant>) -> bool {
 impl HostSession {
     /// `dev.start` for the microphone or the camera: checks this PC's setting and the friend's
     /// permission, then adds the device on a thread of its own (Windows takes a moment to set it up).
-    fn dev_start(&mut self, kind: &str) -> Option<ServerMsg> {
+    /// `h`: the camera's height, 1080 or None for 720.
+    fn dev_start(&mut self, kind: &str, h: Option<u32>) -> Option<ServerMsg> {
+        let h = h.filter(|h| kind == "cam" && *h == 1080 && crate::pad::cam_hd_available());
         let stop = |code: &str, msg: &str| Some(ServerMsg::DevStop { kind: kind.into(), code: code.into(), msg: msg.into() });
         let (allowed, what) = {
             let st = self.store.lock().unwrap();
@@ -223,10 +229,10 @@ impl HostSession {
         let index = usize::from(kind == "cam");
         {
             let mut devices = self.devices.lock().unwrap();
-            let ready = if kind == "cam" { self.cam.lock().unwrap().is_some() } else { self.mic.lock().unwrap().is_some() };
+            let ready = if kind == "cam" { self.cam.lock().unwrap().as_ref().is_some_and(|c| c.height == h) } else { self.mic.lock().unwrap().is_some() };
             if ready {
                 devices[index].wanted = true;
-                return Some(ServerMsg::DevReady { kind: kind.into() });
+                return Some(ServerMsg::DevReady { kind: kind.into(), h });
             }
             if !ok {
                 return stop("no_device", why);
@@ -242,9 +248,17 @@ impl HostSession {
             None => self.store.lock().unwrap().device_name(&self.device).unwrap_or_default(),
         };
         let (mic, cam, out, kind, devices) = (self.mic.clone(), self.cam.clone(), self.notify.clone(), kind.to_string(), self.devices.clone());
+        // One of the other size leaves Windows first.
+        let old = if kind == "cam" { self.cam.lock().unwrap().take() } else { None };
         std::thread::spawn(move || {
+            drop(old);
             let made: Result<Option<Box<dyn Send>>, String> = if kind == "cam" {
-                crate::cam::Cam::start(&name).map(|c| {
+                let to = out.clone();
+                let ask = move || {
+                    let to = to.lock().unwrap().clone();
+                    to.send(ServerMsg::DevKey { kind: "cam".into() });
+                };
+                crate::cam::Cam::start(&name, h, ask).map(|c| {
                     let mut devices = devices.lock().unwrap();
                     devices[index].starting = false;
                     // Turned off while it was being made: it goes again at once.
@@ -260,7 +274,7 @@ impl HostSession {
             let out = out.lock().unwrap().clone();
             match made {
                 Ok(None) => {
-                    out.send(ServerMsg::DevReady { kind });
+                    out.send(ServerMsg::DevReady { kind, h });
                 }
                 Ok(Some(unwanted)) => drop(unwanted),
                 Err(error) => {
@@ -731,7 +745,7 @@ impl Session for HostSession {
                 });
                 None
             }
-            ClientMsg::DevStart { kind } => self.dev_start(&kind),
+            ClientMsg::DevStart { kind, h } => self.dev_start(&kind, h),
             ClientMsg::DevStop { kind } => {
                 self.dev_stop(&kind);
                 None

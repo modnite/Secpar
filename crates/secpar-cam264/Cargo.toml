@@ -1,0 +1,17 @@
+[package]
+name = "secpar-cam264"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+description = "Client cameras as H.264 video"
+publish = false
+
+[dependencies]
+openh264 = "0.9.8"
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+
+[profile.dev.package.jpeg-encoder]
+opt-level = 3

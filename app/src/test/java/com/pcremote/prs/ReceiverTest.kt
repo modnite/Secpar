@@ -8,6 +8,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -233,6 +234,29 @@ class ReceiverTest {
         assertEquals(List(rest.size) { 10 }, rest.values.map { it.size })
     }
 
+    @Test fun h264PicturesWaitInLineAndAreNeverSkipped() {
+        val picture = ByteArray(3000).also { it[11] = 1; it[12] = 0x41 }
+        assertTrue(r.camRoom)
+        repeat(12) { r.sendCam(picture) }
+        assertTrue("too many: the next one is a full one", r.camFullAsked())
+        assertFalse(r.camFullAsked())
+        Thread.sleep(700); r.flush()
+        val numbers = sentOf(Prs.CAM).map { it.first.frameId }.distinct()
+        assertTrue("$numbers", numbers.size in 8..10)
+        assertEquals((1..numbers.size).toList(), numbers)
+        assertTrue(r.camRoom)
+        r.askCamFull(); assertTrue(r.camFullAsked())
+    }
+
+    @Test fun h264IsForTheInternetAndHostsThatTakeIt() {
+        r.camStarts(); assertFalse("an older host", r.camVideo)
+        r.cam264 = true
+        r.camStarts(); assertTrue("nothing says it is near", r.camVideo)
+        assertFalse(CamRate.asVideo(true, CamRate.STEPS[1]))
+        assertTrue(CamRate.asVideo(true, CamRate.STEPS[2]))
+        assertEquals(listOf(5000, 9000), listOf(720, 1080).map { CamRate.STEPS[0].kbps(it) })
+    }
+
     @Test fun cameraPicturesFollowTheWayUp() {
         var received = 0; var high = 0
         fun answer(now: Long, lost: Int) {
@@ -245,6 +269,14 @@ class ReceiverTest {
         }
         assertEquals(CamRate.STEPS[0], after(1_000_000, 3, 0))
         assertEquals(CamRate.STEPS[6], after(10_000_000, 4, 80))
+        // Packets get lost: spare ones go along, once the host says it takes them.
+        r.flush(); Thread.sleep(50); t.sent.clear()
+        r.sendCam(ByteArray(3000)); Thread.sleep(100); r.flush()
+        assertEquals(listOf(0, 1, 2), sentOf(Prs.CAM).map { it.first.frag })
+        t.sent.clear(); r.camSpare = true
+        r.sendCam(ByteArray(3000)); Thread.sleep(100); r.flush()
+        assertEquals(listOf(0, 1, 2, 3), sentOf(Prs.CAM).map { it.first.frag })
+        assertEquals(listOf(3, 3, 3, 3), sentOf(Prs.CAM).map { it.first.count })
     }
 
     private class PathTransport : Transport {

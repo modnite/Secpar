@@ -37,6 +37,30 @@ func CreateSecparCam(
 	autoAttachLocalhost bool,
 	name *C.char,
 ) bool {
+	return createCam(serverHandle, outDeviceHandle, busID, autoAttachLocalhost, name, secparcam.SD)
+}
+
+// CreateSecparCamHd is CreateSecparCam for a camera of 1920x1080.
+//
+//export CreateSecparCamHd
+func CreateSecparCamHd(
+	serverHandle C.USBServerHandle,
+	outDeviceHandle *C.SecparCamHandle,
+	busID uint32,
+	autoAttachLocalhost bool,
+	name *C.char,
+) bool {
+	return createCam(serverHandle, outDeviceHandle, busID, autoAttachLocalhost, name, secparcam.HD)
+}
+
+func createCam(
+	serverHandle C.USBServerHandle,
+	outDeviceHandle *C.SecparCamHandle,
+	busID uint32,
+	autoAttachLocalhost bool,
+	name *C.char,
+	size secparcam.Size,
+) bool {
 	sh := cgo.Handle(serverHandle)
 	shw, ok := sh.Value().(*usbServerHandleWrapper)
 	if !ok {
@@ -46,7 +70,7 @@ func CreateSecparCam(
 	if bus == nil {
 		return false
 	}
-	d := secparcam.New(&device.CreateOptions{}, goStringOrEmpty(name))
+	d := secparcam.New(&device.CreateOptions{}, goStringOrEmpty(name), size)
 	devCtx, err := bus.Add(d)
 	if err != nil {
 		return false
@@ -71,7 +95,7 @@ func CreateSecparCam(
 	return true
 }
 
-// SecparCamFrame hands the camera one JPEG picture of 1280x720.
+// SecparCamFrame hands the camera one JPEG picture of its size.
 //
 //export SecparCamFrame
 func SecparCamFrame(handle C.SecparCamHandle, jpeg *C.uint8_t, size uint32) bool {
@@ -83,7 +107,7 @@ func SecparCamFrame(handle C.SecparCamHandle, jpeg *C.uint8_t, size uint32) bool
 	if !ok {
 		return false
 	}
-	if size == 0 || jpeg == nil || size > secparcam.MaxFrame {
+	if size == 0 || jpeg == nil || size > secparcam.HD.MaxFrame() {
 		return false
 	}
 	cam.Frame(slices.Clone(unsafe.Slice((*byte)(unsafe.Pointer(jpeg)), size)))

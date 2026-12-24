@@ -5,6 +5,7 @@ package secparcam
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"testing"
 	"time"
 
@@ -18,7 +19,7 @@ func read(c *Cam) []byte {
 }
 
 func TestAFrameGoesOutInPayloadsWithOneFIDAndEOFLast(t *testing.T) {
-	c := New(nil, "Phone")
+	c := New(nil, "Phone", SD)
 	frame := bytes.Repeat([]byte{0xAB}, PayloadSize*2+100)
 	frame[0], frame[1] = 0xFF, 0xD8
 	c.Frame(frame)
@@ -53,7 +54,7 @@ func TestAFrameGoesOutInPayloadsWithOneFIDAndEOFLast(t *testing.T) {
 }
 
 func TestProbeAndCommitAnswer(t *testing.T) {
-	c := New(nil, "")
+	c := New(nil, "", SD)
 	if _, ok := c.HandleControl(0x21, requestSetCur, controlProbe<<8, interfaceStreaming, probeSize, make([]byte, probeSize)); !ok {
 		t.Fatal("probe SET_CUR not handled")
 	}
@@ -64,7 +65,7 @@ func TestProbeAndCommitAnswer(t *testing.T) {
 }
 
 func TestDescriptorLengthsAddUp(t *testing.T) {
-	d := New(nil, "").GetDescriptor()
+	d := New(nil, "", SD).GetDescriptor()
 	sum := func(i int) int {
 		n := 0
 		for _, cd := range d.Interfaces[i].ClassDescriptors {
@@ -84,7 +85,7 @@ func TestDescriptorLengthsAddUp(t *testing.T) {
 
 // Each client's camera is its own USB device to Windows, so it keeps that client's name.
 func TestEachNameGetsItsOwnSerial(t *testing.T) {
-	a, b := New(nil, "Laptop"), New(nil, "Phone")
+	a, b := New(nil, "Laptop", SD), New(nil, "Phone", SD)
 	if a.descriptor.Device.ISerialNumber == 0 {
 		t.Fatal("no serial number string")
 	}
@@ -92,7 +93,27 @@ func TestEachNameGetsItsOwnSerial(t *testing.T) {
 	if sa == "" || sa == sb {
 		t.Fatalf("serials %q and %q", sa, sb)
 	}
-	if SerialNumber(" laptop ") != sa {
+	if SerialNumber(" laptop ", SD) != sa {
 		t.Fatal("the same name must keep its serial")
+	}
+}
+
+func TestA1080pCameraSaysSoAndIsItsOwnDevice(t *testing.T) {
+	c := New(nil, "Laptop", HD)
+	frame := c.descriptor.Interfaces[1].ClassDescriptors[2].Payload
+	if w, h := int(frame[3])|int(frame[4])<<8, int(frame[5])|int(frame[6])<<8; w != 1920 || h != 1080 {
+		t.Fatalf("offers %dx%d", w, h)
+	}
+	if got := binary.LittleEndian.Uint32(c.probe[18:]); got != 1920*1080*2 {
+		t.Fatalf("largest frame %d", got)
+	}
+	if SerialNumber("Laptop", HD) == SerialNumber("Laptop", SD) {
+		t.Fatal("Windows would keep the 720p camera's sizes")
+	}
+	big := make([]byte, SD.MaxFrame()+1)
+	New(nil, "", SD).Frame(big)
+	c.Frame(big)
+	if c.newest == nil {
+		t.Fatal("a large 1080p frame was refused")
 	}
 }

@@ -9,6 +9,7 @@ publish = false
 secpar-host-core = { path = "../secpar-host-core" }
 secpar-thumb = { path = "../secpar-thumb" }
 secpar-stream = { path = "../secpar-stream" }
+secpar-cam264 = { path = "../secpar-cam264" }
 secpar-network = { path = "../secpar-network", features = ["tls", "mdns"] }
 secpar-clipboard = { path = "../secpar-clipboard" }
 base64 = "0.23.1"

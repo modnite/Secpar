@@ -43,6 +43,8 @@ class PrsPipeline(
     guestTurn: com.pcremote.remote.TurnServer? = null,
     /** The host answers path-test probes: a direct stream also opens the relay, unannounced, to time it. */
     pathProbe: Boolean = false,
+    camSpare: Boolean = false,
+    cam264: Boolean = false,
     /** For performance hints; without it the stream runs without them. */
     private val context: android.content.Context? = null,
     /** Whose stream this is: file transfers with the same computer make way for it. */
@@ -96,6 +98,8 @@ class PrsPipeline(
         }
         receiver = Receiver(sock, Crypt(Base64.decode(ready.key, Base64.DEFAULT), ready.session.toInt()), listener)
         receiver.pathTest = pathProbe
+        receiver.cam264 = cam264
+        receiver.camSpare = camSpare
         audio = AudioPlayer(receiver::audioCaptureToLocalUs)
         decoder = newDecoder(ready)
         thread(name = "pcr-rx", priority = Thread.MAX_PRIORITY) {
@@ -219,7 +223,16 @@ class PrsPipeline(
     private fun soundOn() { receiver.soundOn = !muted && audio.volume > 0f }
     fun sendMic(payload: ByteArray) { if (!closed) receiver.sendMic(payload) }
     fun sendCam(payload: ByteArray) { if (!closed) receiver.sendCam(payload) }
-    val camStep get() = receiver.camStep
+    /** Where a [CamCapture]'s pictures go. */
+    val camOut = object : CamOut {
+        override val step get() = receiver.camStep
+        override val video get() = receiver.camVideo
+        override val room get() = receiver.camRoom
+        override fun full() = receiver.camFullAsked()
+        override fun starts() = receiver.camStarts()
+        override fun send(packet: ByteArray) = sendCam(packet)
+    }
+    fun askCamFull() = receiver.askCamFull()
     val cursor: StateFlow<Cursor> get() = receiver.cursor
     val cursorKnown: StateFlow<Boolean> get() = receiver.cursorKnown
 

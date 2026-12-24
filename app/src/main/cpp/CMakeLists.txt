@@ -11,3 +11,6 @@ target_link_libraries(secparaudio aaudio log)
 # The error correction's arithmetic on the processor's vector instructions.
 add_library(secparfec SHARED secpar_fec.c)
 target_compile_options(secparfec PRIVATE -O3)
+
+# The picture transfers of USB webcams, which Android's own USB calls have no way for.
+add_library(secparusbcam SHARED secpar_usbcam.c)

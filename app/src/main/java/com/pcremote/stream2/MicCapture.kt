@@ -30,6 +30,8 @@ class MicCapture(
     private val source: String,
     private val send: (ByteArray) -> Unit,
     private val failed: (String) -> Unit,
+    /** The loudest sample of each 20 ms, 0 to 1, for Settings. */
+    private val level: ((Float) -> Unit)? = null,
 ) {
     @Volatile private var running = true
     private val thread = Thread(::run, "pcr-mic").apply { priority = Thread.MAX_PRIORITY; start() }
@@ -93,6 +95,7 @@ class MicCapture(
                     } else got += n
                 }
                 if (!running) break
+                level?.invoke(peak(pcm))
                 val input = encoder.dequeueInputBuffer(10_000)
                 if (input >= 0) {
                     encoder.getInputBuffer(input)!!.apply { clear(); put(pcm) }
@@ -152,6 +155,13 @@ class MicCapture(
         private const val COME_BACK_MS = 15_000L
         private const val FRAME_SAMPLES = 960
         private const val FRAME_BYTES = FRAME_SAMPLES * 2
+
+        /** The loudest of 16-bit little-endian samples, 0 to 1. */
+        fun peak(pcm: ByteArray): Float {
+            var most = 0
+            for (i in 0 until pcm.size - 1 step 2) most = maxOf(most, kotlin.math.abs((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)))
+            return most / 32768f
+        }
 
         /** Whether this device can send its microphone at all (an Opus encoder, Android 10+). */
         val supported: Boolean by lazy {

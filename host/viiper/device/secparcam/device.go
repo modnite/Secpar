@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Package secparcam is a USB Video Class 1.1 camera for VIIPER: MJPEG at 1280x720, 30 fps,
+// Package secparcam is a USB Video Class 1.1 camera for VIIPER: MJPEG at 1280x720 or 1920x1080, 30 fps,
 // over a bulk endpoint. Windows binds its in-box usbvideo.sys, so apps see an ordinary webcam
 // with no driver of Secpar's own. Secpar hands it the remote device's camera frames as JPEG
 // (Frame); the computer reads them out as it streams.
@@ -45,6 +45,7 @@ const (
 
 // Cam is the camera device. Frame feeds it; Windows reads it.
 type Cam struct {
+	size       Size
 	descriptor usb.Descriptor
 
 	mu      sync.Mutex
@@ -57,8 +58,8 @@ type Cam struct {
 }
 
 // New makes a camera. name, when not empty, is shown after "Secpar Camera".
-func New(o *device.CreateOptions, name string) *Cam {
-	c := &Cam{descriptor: descriptor(name), fresh: make(chan struct{}, 1)}
+func New(o *device.CreateOptions, name string, size Size) *Cam {
+	c := &Cam{size: size, descriptor: descriptor(name, size), fresh: make(chan struct{}, 1)}
 	if o != nil {
 		if o.IDVendor != nil {
 			c.descriptor.Device.IDVendor = *o.IDVendor
@@ -67,13 +68,13 @@ func New(o *device.CreateOptions, name string) *Cam {
 			c.descriptor.Device.IDProduct = *o.IDProduct
 		}
 	}
-	c.probe = defaultProbe()
+	c.probe = c.defaultProbe()
 	return c
 }
 
-// Frame hands over one JPEG picture of Width x Height. Older pictures not yet sent are dropped.
+// Frame hands over one JPEG picture of the camera's size. Older pictures not yet sent are dropped.
 func (c *Cam) Frame(jpeg []byte) {
-	if len(jpeg) < 4 || len(jpeg) > MaxFrame {
+	if len(jpeg) < 4 || uint32(len(jpeg)) > c.size.MaxFrame() {
 		return
 	}
 	c.mu.Lock()
@@ -85,13 +86,13 @@ func (c *Cam) Frame(jpeg []byte) {
 	}
 }
 
-func defaultProbe() [probeSize]byte {
+func (c *Cam) defaultProbe() [probeSize]byte {
 	var p [probeSize]byte
 	binary.LittleEndian.PutUint16(p[0:], 0x0001) // bmHint: frame interval fixed
-	p[2] = 1                                      // bFormatIndex
-	p[3] = 1                                      // bFrameIndex
+	p[2] = 1                                     // bFormatIndex
+	p[3] = 1                                     // bFrameIndex
 	binary.LittleEndian.PutUint32(p[4:], FrameInterval)
-	binary.LittleEndian.PutUint32(p[18:], MaxFrame)
+	binary.LittleEndian.PutUint32(p[18:], c.size.MaxFrame())
 	binary.LittleEndian.PutUint32(p[22:], PayloadSize)
 	binary.LittleEndian.PutUint32(p[26:], clockFrequency)
 	p[30] = 0x03 // bmFramingInfo: FID and EOF are used
@@ -176,7 +177,7 @@ func (c *Cam) HandleControl(bmRequestType, bRequest uint8, wValue, wIndex, wLeng
 	switch bRequest {
 	case requestSetCur:
 		// One format, one size, one rate: whatever is asked, the answer is the same.
-		c.probe = defaultProbe()
+		c.probe = c.defaultProbe()
 		if selector == controlCommit {
 			c.sending = nil
 		}

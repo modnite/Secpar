@@ -45,6 +45,8 @@ struct Buffer {
     hurry: Hurry,
     /// The frame played just before the front of `pcm`.
     last: [f32; 2],
+    /// What went out last, up to 10 ms, for the microphone's echo canceller.
+    played: Vec<f32>,
 }
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 enum Hurry { #[default] No, Yes, /// Until the read position is back on a sample.
@@ -173,6 +175,16 @@ impl Buffer {
         }
     }
     fn frame(&mut self, rate: u32) -> [f32; 2] {
+        let out = self.next(rate);
+        if crate::mic::clean::listening() {
+            self.played.push((out[0] + out[1]) * 0.5);
+            if self.played.len() >= (rate / 100) as usize {
+                crate::mic::clean::played(rate, std::mem::take(&mut self.played));
+            }
+        }
+        out
+    }
+    fn next(&mut self, rate: u32) -> [f32; 2] {
         self.rendered_frames += 1;
         if self.refilling {
             if self.queued_ms() < self.reserve_ms { return [0.; 2]; }

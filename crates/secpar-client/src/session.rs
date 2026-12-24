@@ -43,8 +43,8 @@ pub enum Command {
     /// ([Event::Mic] on): (packet number, `captureUs` u64 then 20 ms of Opus). A channel of its
     /// own, so a busy microphone never crowds out input. Dropping the sender ends the feed.
     MicFeed(mpsc::Receiver<(u32, Vec<u8>)>),
-    /// Start or stop sending this device's camera (hosts that list `cam`).
-    Cam(bool),
+    /// Start sending this device's camera at this height (720 or 1080), or stop (hosts that list `cam`).
+    Cam(Option<u32>),
     /// Where the camera's frames come from once the host made its camera ready ([Event::Cam] on):
     /// (frame number, `captureUs` u64 then one 1280x720 JPEG). Dropping the sender ends the feed.
     CamFeed(mpsc::Receiver<(u32, Vec<u8>)>),
@@ -94,7 +94,8 @@ pub enum Event {
     /// the host's reason when it gave one.
     Mic { on: bool, reason: Option<String> },
     /// The same for the camera.
-    Cam { on: bool, reason: Option<String> },
+    /// `height`: of the host's camera, 720 or 1080.
+    Cam { on: bool, height: u32, reason: Option<String> },
     /// The stream runs in the bundled component on the managed engine, so this
     /// window keeps its normal page instead of showing a picture of its own.
     Managed(bool),
@@ -584,33 +585,45 @@ pub fn packed(frame: [usize; 2], stream: [usize; 2]) -> bool {
     frame[1] % 2 == 0 && stream[1] > 0 && frame[0] * stream[1] * 4 < frame[1] * stream[0] * 3
 }
 
+/// `dev.start` with the height of the camera to make, or `dev.stop`.
+fn cam_message(on: Option<u32>, caps: &[String]) -> Value {
+    match on {
+        None => json!({"t":"dev.stop","kind":"cam"}),
+        Some(1080) if caps.iter().any(|c| c == "cam1080") => json!({"t":"dev.start","kind":"cam","h":1080}),
+        Some(_) => json!({"t":"dev.start","kind":"cam"}),
+    }
+}
+
 /// The camera picture on its way out. Its pieces go over a few ticks: seventy packets at once filled
 /// Wi-Fi and router queues, and input waited behind them.
 #[derive(Default)]
 struct CamOut {
     number: u32,
     picture: Vec<u8>,
+    /// For hosts that list `camspare`, while packets get lost ([camera::Spares]).
+    spares: Vec<Vec<u8>>,
     sent: usize,
     burst: usize,
 }
 impl CamOut {
     /// Ticks (5 ms) one picture goes out over.
     const TICKS: usize = 4;
-    fn take(&mut self, number: u32, picture: Vec<u8>) {
+    fn take(&mut self, number: u32, picture: Vec<u8>, spare_percent: u8) {
         let count = picture.len().div_ceil(CAM_PIECE);
         // The host refuses a picture in more pieces than this.
         if count > 2048 { return; }
-        *self = CamOut { number, burst: count.div_ceil(Self::TICKS), picture, sent: 0 };
+        let spares = camera::spares(&picture, spare_percent);
+        *self = CamOut { number, burst: (count + spares.len()).div_ceil(Self::TICKS), picture, spares, sent: 0 };
     }
     fn next(&mut self, r: &mut Receiver, peer: &Peer) -> Result<(), String> { self.send(r, peer, self.burst) }
     fn send(&mut self, r: &mut Receiver, peer: &Peer, most: usize) -> Result<(), String> {
         let count = self.picture.len().div_ceil(CAM_PIECE);
-        for (i, piece) in self.picture.chunks(CAM_PIECE).enumerate().skip(self.sent).take(most) {
+        for (i, piece) in self.picture.chunks(CAM_PIECE).chain(self.spares.iter().map(Vec::as_slice)).enumerate().skip(self.sent).take(most) {
             let packet = r.seal_piece(Type::Cam, self.number, i as u16, count as u16, piece).ok_or("Stream packet sequence exhausted; reconnect to rekey")?;
             peer.send(&packet);
             self.sent = i + 1;
         }
-        if self.sent == count { self.picture.clear(); self.sent = 0; }
+        if self.sent == count + self.spares.len() { self.picture.clear(); self.spares.clear(); self.sent = 0; }
         Ok(())
     }
 }
@@ -737,6 +750,10 @@ pub async fn run_with(
     let (mut mic_numbers, mut cam_numbers) = (camera::Numbers::default(), camera::Numbers::default());
     let mut cam_out = CamOut::default();
     let mut cam_rate = None::<camera::Rate>;
+    // Whether the camera goes out as H.264. It stays so until the camera starts again.
+    let mut cam_video = false;
+    let mut cam_local = false;
+    let mut cam_spares = camera::Spares::default();
     let mut rumble=[(0u8,0u8);4];
     let (mut stats_at,mut stats_bytes,mut stats_frames,mut rtt_known)=(Instant::now(),0u64,0u32,false);
     // Every 10 s into the connection log ("Send logs"): what this device received and asked for.
@@ -797,8 +814,14 @@ pub async fn run_with(
                 },
                 Some(Command::Mic(on))=>ctl(&mut conn.socket,control_down.is_some(),json!({"t":if on {"dev.start"} else {"dev.stop"},"kind":"mic"})).await?,
                 Some(Command::MicFeed(feed))=>{mic_numbers.restart();mic_feed=Some(feed)},
-                Some(Command::Cam(on))=>ctl(&mut conn.socket,control_down.is_some(),json!({"t":if on {"dev.start"} else {"dev.stop"},"kind":"cam"})).await?,
-                Some(Command::CamFeed(feed))=>{cam_numbers.restart();cam_feed=Some(feed)},
+                Some(Command::Cam(on))=>ctl(&mut conn.socket,control_down.is_some(),cam_message(on,&conn.caps)).await?,
+                Some(Command::CamFeed(feed))=>{
+                    cam_numbers.restart();cam_feed=Some(feed);
+                    cam_local=peer.confirmed.is_some_and(|c|!relayed_by(&host_relays,c)&&is_local(c.0.ip()));
+                    let rate=cam_rate.get_or_insert_with(||camera::Rate::new(cam_local,Instant::now()));
+                    cam_video=conn.caps.iter().any(|c|c=="cam264")&&camera::as_video(cam_local,rate.step());
+                    crate::camera::set(rate.step(),cam_video);
+                },
                 Some(Command::NearbyAnswer(id,allow))=>ctl(&mut conn.socket,control_down.is_some(),json!({"t":"nearby.answer","id":id,"allow":allow})).await?,
                 Some(Command::ClipboardSharing(on))=>{
                     clipboard_enabled=on;
@@ -825,7 +848,8 @@ pub async fn run_with(
                 Some((number,frame))=>if let Some(r)=receiver.as_mut(){
                     // What is left of the picture before this one goes first.
                     cam_out.send(r,&peer,usize::MAX)?;
-                    cam_out.take(cam_numbers.number(number),frame);
+                    let spare=if conn.caps.iter().any(|c|c=="camspare") {cam_spares.percent(Instant::now())} else {0};
+                    cam_out.take(cam_numbers.number(number),frame,spare);
                     cam_out.next(r,&peer)?;
                 },
                 None=>cam_feed=None,
@@ -925,19 +949,20 @@ pub async fn run_with(
                     },
                     "dev.ready" if v["kind"]=="mic"=>events.emit(Event::Mic{on:true,reason:None})?,
                     "dev.stop" if v["kind"]=="mic"=>events.emit(Event::Mic{on:false,reason:v["msg"].as_str().map(str::to_string)})?,
-                    "dev.ready" if v["kind"]=="cam"=>events.emit(Event::Cam{on:true,reason:None})?,
-                    "dev.stop" if v["kind"]=="cam"=>events.emit(Event::Cam{on:false,reason:v["msg"].as_str().map(str::to_string)})?,
+                    "dev.ready" if v["kind"]=="cam"=>events.emit(Event::Cam{on:true,height:if v["h"]==1080 {1080} else {720},reason:None})?,
+                    "dev.key" if v["kind"]=="cam"=>crate::camera::ask_full(),
+                    "dev.stop" if v["kind"]=="cam"=>events.emit(Event::Cam{on:false,height:0,reason:v["msg"].as_str().map(str::to_string)})?,
                     // A host that predates the microphone: never end the stream over it.
                     // The error does not say which device: both stop, and only one that was asked for says why.
                     "error" if matches!(v["of"].as_str(),Some("dev.start"|"dev.stop"))=>{
                         events.emit(Event::Mic{on:false,reason:v["msg"].as_str().map(str::to_string)})?;
-                        events.emit(Event::Cam{on:false,reason:v["msg"].as_str().map(str::to_string)})?;
+                        events.emit(Event::Cam{on:false,height:0,reason:v["msg"].as_str().map(str::to_string)})?;
                     },
                     "access"=>{
                         // The host lets go of the device at once; capture here stops with it.
                         let off=|kind:&str|v["off"].as_array().is_some_and(|a|a.iter().any(|x|x==kind));
                         if off("mic") {events.emit(Event::Mic{on:false,reason:None})?;}
-                        if off("cam") {events.emit(Event::Cam{on:false,reason:None})?;}
+                        if off("cam") {events.emit(Event::Cam{on:false,height:0,reason:None})?;}
                         if let Some(text)=access_notice(&v){events.emit(Event::Notice(text))?;}
                     },
                     "error" if v["of"]=="stream.rate"=>{live_refused=true;ask_again=true;},
@@ -981,11 +1006,11 @@ pub async fn run_with(
                         }
                     },
                     Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{let ms=((now-echo)/1000).min(u16::MAX as u64) as u16;if !packet.relayed && peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)){if !host_relays.contains(&packet.from){direct_paths.answer(packet.from,ms);}}else{paths.other(ms);}}},
-                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let (sent,lost)=up_loss.on_answer(&plain[16..]);if let Some(change)=peer.marks.report(&peer.socket,sent,lost) {marks_note(&conn.computer.id,change);}if let Some(again)=inputs.on_answer(&plain[16..],Instant::now()){emit(r,&peer,Type::Input,again)?;}let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_least=rtt_least.min(rtt);rtt_window.add(now-echo);if cam_feed.is_some() {
-                        let rate=cam_rate.get_or_insert_with(||camera::Rate::new(peer.confirmed.is_some_and(|c|!relayed_by(&host_relays,c)&&is_local(c.0.ip())),Instant::now()));
-                        let before=rate.step();let step=rate.answer(Instant::now(),sent,lost,rtt);crate::camera::set(step);
-                        if step!=before {crate::connlog::note("cam","client",&format!("quality {} at {} fps",step.quality,step.fps),0);}
-                    } else if cam_rate.take().is_some() {crate::camera::set(camera::STEPS[0]);}
+                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let (sent,lost)=up_loss.on_answer(&plain[16..]);if let Some(change)=peer.marks.report(&peer.socket,sent,lost) {marks_note(&conn.computer.id,change);}if let Some(again)=inputs.on_answer(&plain[16..],Instant::now()){emit(r,&peer,Type::Input,again)?;}let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_least=rtt_least.min(rtt);rtt_window.add(now-echo);cam_spares.answer(Instant::now(),sent,lost);if cam_feed.is_some() {
+                        let rate=cam_rate.get_or_insert_with(||camera::Rate::new(cam_local,Instant::now()));
+                        let before=rate.step();let step=rate.answer(Instant::now(),sent,lost,rtt);cam_video|=conn.caps.iter().any(|c|c=="cam264")&&camera::as_video(cam_local,step);let video=cam_video;crate::camera::set(step,video);
+                        if step!=before {crate::connlog::note("cam","client",&if video {format!("{} kb/s at {} fps",step.kbps(720),step.video_fps)} else {format!("quality {} at {} fps",step.quality,step.fps)},0);}
+                    } else if cam_rate.take().is_some() {crate::camera::set(camera::STEPS[0],false);}
                     delay.answer(now,now-echo,peer_t,plain.get(32..).unwrap_or_default());r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
                     Type::Cursor if plain.len()>=5=>events.emit(Event::Cursor{x:i16::from_be_bytes(plain[..2].try_into().unwrap()),y:i16::from_be_bytes(plain[2..4].try_into().unwrap()),visible:plain[4]!=0})?,
                     // A stream this device just asked to restart (full colour, another screen) says goodbye

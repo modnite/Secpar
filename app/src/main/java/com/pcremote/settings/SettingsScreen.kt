@@ -93,6 +93,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     var clipboard by remember { mutableStateOf(model.shareClipboard) }
     var micSource by remember { mutableStateOf(model.micSource) }
     var camSource by remember { mutableStateOf(model.camSource) }
+    var camHeight by remember { mutableStateOf(model.camHeight) }
     val ctx = LocalContext.current
     val c = LocalMidnight.current
 
@@ -151,12 +152,19 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                     val cams = remember { com.pcremote.stream2.CamSources.list(ctx) }
                     GroupText(if (cams.size > 1) "Microphone and camera" else "Microphone") {
                         Hint("The microphone sent when you turn it on in the stream bar.") {
-                            FlatDropdown(if (cams.size > 1) "Microphone" else "", mics.firstOrNull { it.id == micSource }?.label ?: mics.first().label, mics.map { it.label },
-                                { i -> micSource = mics[i].id; model.micSource = micSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp))
+                            DeviceRow(if (cams.size > 1) "Microphone" else "", false, micSource, mics.firstOrNull { it.id == micSource }?.label ?: mics.first().label, mics.map { it.label }) { i ->
+                                micSource = mics[i].id; model.micSource = micSource
+                            }
                         }
                         if (cams.size > 1) Hint("The camera sent when you turn it on in the stream bar.") {
-                            FlatDropdown("Camera", cams.firstOrNull { it.id == camSource }?.label ?: "Not connected", cams.map { it.label },
-                                { i -> camSource = cams[i].id; model.camSource = camSource }, Modifier.fillMaxWidth().padding(end = 8.dp, top = 6.dp, bottom = 8.dp))
+                            DeviceRow("Camera", true, camSource, cams.firstOrNull { it.id == camSource }?.label ?: "Not connected", cams.map { it.label }) { i ->
+                                camSource = cams[i].id; model.camSource = camSource
+                            }
+                        }
+                        if (cams.size > 1) Hint("The size of the camera's picture on the other computer. 1080p needs about twice the bandwidth.") {
+                            PillsRow("Camera size", listOf("720p", "1080p"), if (camHeight == 1080) 1 else 0) { i ->
+                                camHeight = if (i == 1) 1080 else 720; model.camHeight = camHeight
+                            }
                         }
                     }
                     GroupText("Touch") {

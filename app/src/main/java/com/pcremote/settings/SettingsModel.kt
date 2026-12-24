@@ -106,6 +106,11 @@ class SettingsModel(private val kv: KeyValue) {
         get() = kv.get("pcremote_cam_source").orEmpty()
         set(v) = kv.put("pcremote_cam_source", v)
 
+    /** The height of the camera's picture on the host, 720 or 1080. */
+    var camHeight: Int
+        get() = if (kv.get("pcremote_cam_height") == "1080") 1080 else 720
+        set(v) = kv.put("pcremote_cam_height", v.toString())
+
     var pointerSpeed: Float
         get() = float(K_POINTER, 1f)
         set(v) = kv.put(K_POINTER, v.coerceIn(0.5f, 3f).toString())

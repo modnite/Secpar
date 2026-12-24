@@ -583,8 +583,12 @@ fn row_label(ui: &mut egui::Ui, label: egui::Label) {
 
 /// One settings row: the label at the left, its control at the right edge.
 pub fn row<R>(ui: &mut egui::Ui, label: &str, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    row_with(ui, label, 0., contents)
+}
+/// A row whose value has something `extra` wide beside it.
+pub fn row_with<R>(ui: &mut egui::Ui, label: &str, extra: f32, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let width = ui.available_width();
-    let value = value_width(ui);
+    let value = value_width(ui) + extra;
     ui.allocate_ui_with_layout(egui::vec2(width, CONTROL + 8.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.allocate_ui_with_layout(egui::vec2((width - value - 8.).max(60.), CONTROL), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             row_label(ui, egui::Label::new(label).truncate());

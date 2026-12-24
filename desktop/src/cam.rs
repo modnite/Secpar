@@ -2,11 +2,11 @@
 //! the camera chosen in Settings or the stream bar, or the first found when none is. It is read
 //! through SDL (Media Foundation on Windows, AVFoundation on macOS), DirectShow for Windows' virtual
 //! cameras, which Media Foundation never lists, or GStreamer's V4L2 source on Linux. Pictures are
-//! cropped to 16:9, scaled to 1280x720 and sent as JPEG, up to 30 a second. The host's virtual camera
-//! takes MJPEG as it is, so it never re-encodes.
+//! cropped to 16:9, scaled to 1280x720 (1920x1080 when chosen in Settings and the host can) and sent
+//! as JPEG or H.264, up to 30 a second.
 #[cfg(not(target_os = "linux"))]
 use sdl3_sys::{camera::*, init::*, pixels::*, surface::*};
-use secpar_stream::camera::Pace;
+use secpar_stream::camera::{Pace, Step, STEPS};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,15 +36,30 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// Starts capturing into `feed`: (frame number, `captureUs` u64 then JPEG). Problems (no
-    /// camera, permission denied) show up in [Capture::problem] and capture stops.
-    pub fn start(feed: mpsc::Sender<(u32, Vec<u8>)>, source: String) -> Capture {
+    /// Starts capturing into `feed`: (frame number, `captureUs` u64 then JPEG or H.264). `height`: of
+    /// the host's camera, 720 or 1080. Problems (no camera, permission denied) show up in
+    /// [Capture::problem] and capture stops.
+    pub fn start(feed: mpsc::Sender<(u32, Vec<u8>)>, source: String, height: u32) -> Capture {
+        let mut out = Out::new(feed);
+        if height == 1080 {
+            out.size = (1920, 1080);
+        }
+        out.stream = true;
+        Self::with(out, source)
+    }
+
+    /// The same for looking at it here: always small JPEGs.
+    pub fn test(feed: mpsc::Sender<(u32, Vec<u8>)>, source: String) -> Capture {
+        Self::with(Out::new(feed), source)
+    }
+
+    fn with(mut out: Out, source: String) -> Capture {
         let stop = Arc::new(AtomicBool::new(false));
         let problem = Arc::new(Mutex::new(None));
         let (halt, tell) = (stop.clone(), problem.clone());
         let started = std::thread::Builder::new().name("secpar-cam".into()).spawn(move || {
             let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(error) = keep_sending(&mut Out::new(feed), &source, &halt, run) {
+            if let Err(error) = keep_sending(&mut out, &source, &halt, run) {
                 secpar_client::connlog::note("cam", "client", &error, 0);
                 *tell.lock().unwrap() = Some(error);
             }
@@ -74,6 +89,11 @@ struct Out {
     number: u32,
     pace: Pace,
     last: Option<Instant>,
+    /// What the host's camera takes.
+    size: (u32, u32),
+    /// Follows the stream's step and format; a test here does not.
+    stream: bool,
+    video: Video,
     /// The camera that was opened, so that one which stops is not replaced by another.
     camera: String,
     /// For the log: since when, pictures sent, bytes, pictures the network had no room for.
@@ -83,22 +103,58 @@ struct Out {
 impl Out {
     fn new(feed: mpsc::Sender<(u32, Vec<u8>)>) -> Out {
         let now = Instant::now();
-        Out { feed, started: now, number: 0, pace: Pace::default(), last: None, camera: String::new(), log: (now, 0, 0, 0) }
+        Out { feed, started: now, number: 0, pace: Pace::default(), last: None, size: (WIDTH, HEIGHT), stream: false, video: Video::default(), camera: String::new(), log: (now, 0, 0, 0) }
     }
 
     /// Whether the picture that is here now goes out.
     fn due(&mut self) -> bool {
-        self.pace.due(Instant::now(), secpar_client::camera::step().fps)
+        let (step, video) = self.step();
+        self.pace.due(Instant::now(), if video { step.video_fps } else { step.fps })
     }
 
-    /// Sends one 1280x720 RGB picture. False once nobody takes them any more.
+    fn step(&self) -> (Step, bool) {
+        if !self.stream {
+            return (STEPS[2], false);
+        }
+        let (step, video) = secpar_client::camera::step();
+        (step, video && !self.video.failed)
+    }
+
+    /// Sends one RGB picture of [Out::size]. False once nobody takes them any more.
     fn send(&mut self, picture: &image::RgbImage) -> Result<bool, String> {
-        let step = secpar_client::camera::step();
+        let (step, video) = self.step();
         if self.last.is_none() {
             secpar_client::connlog::note("cam", "client", "first picture", 0);
         }
         self.last = Some(Instant::now());
-        let packet = encode(self.started.elapsed().as_micros() as u64, picture.as_raw(), step.quality)?;
+        if self.feed.is_closed() {
+            return Ok(false);
+        }
+        // No room for it: with H.264 it must not be made at all, as the next one would need it.
+        if self.feed.capacity() == 0 {
+            self.log.3 += 1;
+            return Ok(true);
+        }
+        let mut packet = Vec::with_capacity(128 * 1024);
+        packet.extend_from_slice(&(self.started.elapsed().as_micros() as u64).to_be_bytes());
+        let mut done = false;
+        if video {
+            match self.video.encode(picture, step) {
+                Ok(Some(data)) => {
+                    packet.extend_from_slice(&data);
+                    done = true;
+                }
+                Ok(None) => return Ok(true),
+                // This one and the rest go as JPEG.
+                Err(e) => {
+                    secpar_client::connlog::note("cam", "client", &e, 0);
+                    self.video.failed = true;
+                }
+            }
+        }
+        if !done {
+            encode(picture, step.quality, &mut packet)?;
+        }
         let bytes = packet.len();
         match self.feed.try_send((self.number, packet)) {
             Ok(()) => {
@@ -113,10 +169,34 @@ impl Out {
         let seconds = self.log.0.elapsed().as_secs_f32();
         if seconds >= 30. {
             let (_, sent, bytes, skipped) = std::mem::replace(&mut self.log, (Instant::now(), 0, 0, 0));
-            let line = format!("{:.1} fps, {:.1} Mbps, quality {}, {skipped} skipped", sent as f32 / seconds, bytes as f32 * 8. / seconds / 1e6, step.quality);
+            let what = if video { "H.264".into() } else { format!("quality {}", step.quality) };
+            let line = format!("{}p, {:.1} fps, {:.1} Mbps, {what}, {skipped} skipped", self.size.1, sent as f32 / seconds, bytes as f32 * 8. / seconds / 1e6);
             secpar_client::connlog::note("cam", "client", &line, 0);
         }
         Ok(true)
+    }
+}
+
+/// The camera as H.264.
+#[derive(Default)]
+struct Video {
+    encoder: Option<(secpar_cam264::Encoder, Step)>,
+    failed: bool,
+}
+
+impl Video {
+    /// None: left out to stay within the bitrate.
+    fn encode(&mut self, picture: &image::RgbImage, step: Step) -> Result<Option<Vec<u8>>, String> {
+        let (w, h) = (picture.width() as usize, picture.height() as usize);
+        let planes = secpar_cam264::Planes::from_rgb(picture.as_raw(), w, h).ok_or("The camera picture could not be encoded")?;
+        // Always taken, so that an old request makes no second full picture.
+        let full = secpar_client::camera::full_asked();
+        if self.encoder.as_ref().is_none_or(|(_, s)| *s != step) {
+            self.encoder = Some((secpar_cam264::Encoder::new(w, h, step.video_fps, step.kbps(h as u32))?, step));
+        } else if full {
+            self.encoder.as_mut().unwrap().0.full_picture();
+        }
+        self.encoder.as_mut().unwrap().0.encode(&planes)
     }
 }
 
@@ -330,12 +410,12 @@ fn run(out: &mut Out, source: &str, stop: &AtomicBool) -> Result<(), String> {
 fn run_sdl(id: SDL_CameraID, out: &mut Out, stop: &AtomicBool) -> Result<(), String> {
     // SAFETY: every pointer SDL hands out is checked and released by its guard.
     let camera = unsafe {
-        // Ask for 720p at 30; SDL picks the nearest the camera has.
+        // Ask for the size that is sent at 30; SDL picks the nearest the camera has.
         let spec = SDL_CameraSpec {
             format: SDL_PIXELFORMAT_UNKNOWN,
             colorspace: Default::default(),
-            width: WIDTH as i32,
-            height: HEIGHT as i32,
+            width: out.size.0 as i32,
+            height: out.size.1 as i32,
             framerate_numerator: 30,
             framerate_denominator: 1,
         };
@@ -387,7 +467,7 @@ fn run_sdl(id: SDL_CameraID, out: &mut Out, stop: &AtomicBool) -> Result<(), Str
             continue;
         }
         // SAFETY: the frame stays valid until it is released just after.
-        let rgb = if out.due() { unsafe { picture(frame) } } else { None };
+        let rgb = if out.due() { unsafe { picture(frame, out.size) } } else { None };
         unsafe { SDL_ReleaseCameraFrame(camera.0, frame) };
         let Some(rgb) = rgb else { continue };
         // SDL goes on with black pictures for a camera that was unplugged. One that is really black
@@ -408,12 +488,12 @@ fn run_sdl(id: SDL_CameraID, out: &mut Out, stop: &AtomicBool) -> Result<(), Str
     Ok(())
 }
 
-/// One camera frame as the 1280x720 RGB picture that is sent, whatever the camera gives: NV12,
+/// One camera frame as the RGB picture that is sent, whatever the camera gives: NV12,
 /// YUY2 or MJPG are first turned into plain RGB by SDL, then cropped and scaled here. SDL's own
 /// blitters must never see a camera frame: they take YUV only partly, and an NV12 frame that is
 /// already 1280x720 divides by zero inside SDL (the client closed the moment the camera came on).
 #[cfg(not(target_os = "linux"))]
-unsafe fn picture(frame: *mut SDL_Surface) -> Option<image::RgbImage> {
+unsafe fn picture(frame: *mut SDL_Surface, size: (u32, u32)) -> Option<image::RgbImage> {
     let rgb = Surface(SDL_ConvertSurface(frame, SDL_PIXELFORMAT_RGB24));
     if rgb.0.is_null() {
         return None;
@@ -423,31 +503,28 @@ unsafe fn picture(frame: *mut SDL_Surface) -> Option<image::RgbImage> {
         return None;
     }
     let data = std::slice::from_raw_parts((*rgb.0).pixels as *const u8, pitch * h as usize);
-    fit(w, h, pitch, data)
+    fit(w, h, pitch, data, size)
 }
 
-/// The middle 16:9 of a `w` x `h` RGB picture whose rows are `stride` bytes apart, as 1280x720.
-fn fit(w: i32, h: i32, stride: usize, data: &[u8]) -> Option<image::RgbImage> {
+/// The middle 16:9 of a `w` x `h` RGB picture whose rows are `stride` bytes apart, scaled to `size`.
+fn fit(w: i32, h: i32, stride: usize, data: &[u8], size: (u32, u32)) -> Option<image::RgbImage> {
     let (x, y, cw, ch) = crop(w, h);
     if cw < 1 || ch < 1 {
         return None;
     }
     let part = (x as usize, y as usize, cw as usize, ch as usize);
-    let picture = secpar_stream::picture::scale(data, stride, part, WIDTH as usize, HEIGHT as usize)?;
-    image::RgbImage::from_raw(WIDTH, HEIGHT, picture)
+    let picture = secpar_stream::picture::scale(data, stride, part, size.0 as usize, size.1 as usize)?;
+    image::RgbImage::from_raw(size.0, size.1, picture)
 }
 
-/// JPEG of one 1280x720 RGB picture, after the 8-byte `captureUs`. Colour at half size (4:2:0), as
+/// JPEG of one RGB picture, added to `packet`. Colour at half size (4:2:0), as
 /// webcams and Android send it: a third smaller than with full colour.
-fn encode(capture_us: u64, rgb: &[u8], quality: u8) -> Result<Vec<u8>, String> {
-    let mut packet = Vec::with_capacity(128 * 1024);
-    packet.extend_from_slice(&capture_us.to_be_bytes());
-    let mut encoder = jpeg_encoder::Encoder::new(&mut packet, quality);
+fn encode(picture: &image::RgbImage, quality: u8, packet: &mut Vec<u8>) -> Result<(), String> {
+    let mut encoder = jpeg_encoder::Encoder::new(packet, quality);
     encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
     encoder
-        .encode(rgb, WIDTH as u16, HEIGHT as u16, jpeg_encoder::ColorType::Rgb)
-        .map_err(|_| "The camera picture could not be encoded".to_string())?;
-    Ok(packet)
+        .encode(picture.as_raw(), picture.width() as u16, picture.height() as u16, jpeg_encoder::ColorType::Rgb)
+        .map_err(|_| "The camera picture could not be encoded".to_string())
 }
 
 /// Whether the V4L2 device at `path` can be read as a camera. A device that can't be asked (busy, no
@@ -490,7 +567,7 @@ fn listed() -> Vec<(String, String)> {
                 return None;
             }
             let name = read("name");
-            if name.contains("Secpar Camera") {
+            if name.contains("Secpar Camera") || raw(&name) {
                 return None;
             }
             let path = format!("/dev/{node}");
@@ -511,33 +588,102 @@ fn listed() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Nodes of Intel's laptop camera units (IPU3, 6 and 7). What they give is the sensor's raw data, a
+/// dozen nodes for one camera; the camera itself comes through libcamera, see [programs].
+#[cfg(target_os = "linux")]
+fn raw(name: &str) -> bool {
+    name.contains("ISYS Capture") || name.starts_with("ipu3-cio2") || name.starts_with("ipu3-imgu")
+}
+
+/// Cameras that PipeWire has and V4L2 doesn't: newer laptops' built-in ones, which need libcamera, and
+/// programs that offer one. (GStreamer source, name.) `known`: the V4L2 cameras' numbers.
+#[cfg(target_os = "linux")]
+fn programs(known: &[u64]) -> Vec<(String, String)> {
+    use gstreamer::prelude::*;
+    let Some(provider) = gstreamer::init().ok().and_then(|_| gstreamer::DeviceProviderFactory::by_name("pipewiredeviceprovider")) else { return Vec::new() };
+    let by_serial = gstreamer::ElementFactory::make("pipewiresrc").build().is_ok_and(|e| e.has_property("target-object"));
+    let mut found: Vec<(String, String)> = provider
+        .devices()
+        .iter()
+        .filter(|d| d.has_classes("Video/Source"))
+        .filter_map(|d| {
+            let about = d.properties()?;
+            let get = |key: &str| about.value(key).ok().and_then(|v| v.transform::<String>().ok()?.get::<String>().ok()).unwrap_or_default();
+            if get("device.api") == "v4l2" || !get("api.v4l2.path").is_empty() || shared(&get("device.devids"), known) {
+                return None;
+            }
+            let name = d.display_name().to_string();
+            if name.contains("Secpar Camera") {
+                return None;
+            }
+            // Without the caps PipeWire doesn't take it for a camera: "target not found".
+            let node = if by_serial { format!("target-object={}", get("object.serial")) } else { format!("path={}", get("object.id")) };
+            let source = format!("pipewiresrc {node} ! video/x-raw;image/jpeg");
+            Some((source, if name.is_empty() { "Camera".into() } else { name }))
+        })
+        .collect();
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    found
+}
+
+/// Whether PipeWire's list of a camera's device numbers has one of `known`: a webcam that both
+/// V4L2 and libcamera show.
+#[cfg(target_os = "linux")]
+fn shared(ids: &str, known: &[u64]) -> bool {
+    ids.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).any(|n: u64| known.contains(&n))
+}
+
+/// Every camera here: (GStreamer source, name), V4L2's first. Names that repeat get a number.
+#[cfg(target_os = "linux")]
+fn sources() -> Vec<(String, String)> {
+    let nodes = listed();
+    let known: Vec<u64> = nodes.iter().filter_map(|(path, _)| Some(std::os::unix::fs::MetadataExt::rdev(&std::fs::metadata(path).ok()?))).collect();
+    numbered(nodes.into_iter().map(|(path, name)| (format!("v4l2src device={path}"), name)).chain(programs(&known)).collect())
+}
+
+#[cfg(target_os = "linux")]
+fn numbered(cameras: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (source, name) in cameras {
+        let mut label = name.clone();
+        let mut n = 2;
+        while out.iter().any(|o| o.1 == label) {
+            label = format!("{name} {n}");
+            n += 1;
+        }
+        out.push((source, label));
+    }
+    out
+}
+
 /// The cameras here, by name.
 #[cfg(target_os = "linux")]
 pub fn cameras() -> Vec<String> {
-    listed().into_iter().map(|(_, name)| name).collect()
+    sources().into_iter().map(|(_, name)| name).collect()
 }
 
 #[cfg(target_os = "linux")]
 fn run(out: &mut Out, source: &str, stop: &AtomicBool) -> Result<(), String> {
     gstreamer::init().map_err(|_| "The camera system could not start".to_string())?;
-    let (paths, names): (Vec<_>, Vec<_>) = listed().into_iter().unzip();
+    let (from, names): (Vec<_>, Vec<_>) = sources().into_iter().unzip();
     let at = choose(&names, source)?;
     out.camera.clone_from(&names[at]);
-    secpar_client::connlog::note("cam", "client", &format!("opening {} ({})", names[at], paths[at]), 0);
-    run_from(&format!("v4l2src device={}", paths[at]), out, stop)
+    secpar_client::connlog::note("cam", "client", &format!("opening {} ({})", names[at], from[at]), 0);
+    run_from(&from[at], out, stop)
 }
 
 /// [run] from any GStreamer source description (tests use a test picture), decoded to RGB at up to
-/// 1280x720.
+/// the size that is sent.
 #[cfg(target_os = "linux")]
 fn run_from(source: &str, out: &mut Out, stop: &AtomicBool) -> Result<(), String> {
     use gstreamer::prelude::*;
     let pipeline = gstreamer::parse::launch(&format!(
         "{source} ! decodebin ! videoconvert ! videoscale ! videorate drop-only=true \
-         ! video/x-raw,format=RGB,width=[1,1280],height=[1,720],pixel-aspect-ratio=1/1,framerate=[1/1,60/1] \
-         ! appsink name=sink max-buffers=1 drop=true sync=false"
+         ! video/x-raw,format=RGB,width=[1,{}],height=[1,{}],pixel-aspect-ratio=1/1,framerate=[1/1,60/1] \
+         ! appsink name=sink max-buffers=1 drop=true sync=false",
+        out.size.0, out.size.1
     ))
-    .map_err(|_| "The camera system could not start (GStreamer's V4L2 or video plugins are missing)".to_string())?
+    .map_err(|_| "The camera system could not start (GStreamer's V4L2, PipeWire or video plugins are missing)".to_string())?
     .downcast::<gstreamer::Pipeline>()
     .map_err(|_| "The camera system could not start".to_string())?;
     let sink = pipeline
@@ -580,7 +726,7 @@ fn run_from(source: &str, out: &mut Out, stop: &AtomicBool) -> Result<(), String
         let Ok(info) = gstreamer_video::VideoInfo::from_caps(caps) else { continue };
         let Ok(map) = buffer.map_readable() else { continue };
         let (w, h, stride) = (info.width() as i32, info.height() as i32, info.stride()[0] as usize);
-        let picture = fit(w, h, stride, &map);
+        let picture = fit(w, h, stride, &map, out.size);
         drop(map);
         let Some(picture) = picture else { continue };
         if !out.send(&picture)? {
@@ -593,6 +739,26 @@ fn run_from(source: &str, out: &mut Out, stop: &AtomicBool) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::crop;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn laptop_cameras_are_listed_once_and_without_their_raw_nodes() {
+        for name in ["Intel IPU6 ISYS Capture 0", "Intel IPU7 ISYS Capture 12", "ipu3-cio2 1", "ipu3-imgu 0 viewfinder"] {
+            assert!(super::raw(name), "{name}");
+        }
+        for name in ["Integrated Camera: Integrated C", "Intel MIPI Camera", "HD Webcam C920", "OBS Virtual Camera"] {
+            assert!(!super::raw(name), "{name}");
+        }
+        // A webcam as /dev/video0 (81:0) and through libcamera.
+        let known = [81 << 8];
+        assert!(super::shared("20736", &known));
+        assert!(super::shared("[ 20737, 20736 ]", &known));
+        assert!(!super::shared("20737", &known));
+        assert!(!super::shared("", &known));
+        let two = |name: &str| ("s".to_string(), name.to_string());
+        let names: Vec<_> = super::numbered(vec![two("A"), two("B"), two("A"), two("A 2"), two("A")]).into_iter().map(|c| c.1).collect();
+        assert_eq!(names, ["A", "B", "A 2", "A 2 2", "A 3"]);
+    }
 
     /// SDL leaves its camera out of the build when video is off; then nothing can be sent.
     #[cfg(not(target_os = "linux"))]
@@ -634,7 +800,7 @@ mod tests {
                     }
                 };
                 assert!(!frame.is_null(), "{} {w}x{h}", format.0);
-                let picture = unsafe { super::picture(frame) };
+                let picture = unsafe { super::picture(frame, (super::WIDTH, super::HEIGHT)) };
                 unsafe { SDL_DestroySurface(frame) };
                 let picture = picture.unwrap_or_else(|| panic!("{} {w}x{h} gave no picture", format.0));
                 assert_eq!(picture.dimensions(), (super::WIDTH, super::HEIGHT));
@@ -688,6 +854,51 @@ mod tests {
             got += 1;
         }
         assert!(got >= 60, "{got} of 90 pictures went out");
+    }
+
+    /// Over the internet the camera is H.264, starts with a full picture and gives another when the
+    /// host asks; a full queue leaves pictures out before they are made.
+    #[test]
+    fn the_camera_goes_out_as_video_when_the_stream_says_so() {
+        use secpar_stream::camera::{is_full, is_video, STEPS};
+        let _one = super::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        for size in [(1280, 720), (1920, 1080)] {
+            let picture = image::RgbImage::from_fn(size.0, size.1, |x, y| image::Rgb([(x / 8) as u8, (y / 8) as u8, 90]));
+            let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+            let mut out = super::Out::new(tx);
+            (out.size, out.stream) = (size, true);
+            let mut decoder = secpar_cam264::Decoder::new().unwrap();
+            secpar_client::camera::set(STEPS[3], true);
+            secpar_client::camera::full_asked();
+            let mut next = |out: &mut super::Out| {
+                assert_eq!(out.send(&picture), Ok(true));
+                let packet = rx.try_recv().unwrap();
+                let video = packet.1[8..].to_vec();
+                assert!(is_video(&video));
+                let shown = decoder.decode(&video).unwrap();
+                assert_eq!((shown.w as u32, shown.h as u32), size);
+                (packet.0, is_full(&video))
+            };
+            assert_eq!(next(&mut out), (0, true));
+            assert_eq!(next(&mut out), (1, false));
+            secpar_client::camera::ask_full();
+            assert_eq!(next(&mut out), (2, true));
+            assert_eq!(next(&mut out), (3, false));
+            secpar_client::camera::set(STEPS[4], true);
+            assert_eq!(next(&mut out), (4, true), "another bitrate starts over");
+            for _ in 0..4 {
+                assert_eq!(out.send(&picture), Ok(true));
+            }
+            assert_eq!((rx.try_recv().unwrap().0, rx.try_recv().unwrap().0), (5, 6));
+            assert!(rx.try_recv().is_err());
+            // On the local network: JPEG again.
+            secpar_client::camera::set(STEPS[0], false);
+            assert_eq!(out.send(&picture), Ok(true));
+            let packet = rx.try_recv().unwrap();
+            assert_eq!((packet.0, &packet.1[8..10]), (7, &[0xFF, 0xD8][..]));
+            drop(rx);
+            assert_eq!(out.send(&picture), Ok(false));
+        }
     }
 
     #[test]
@@ -770,7 +981,7 @@ mod tests {
         for name in super::cameras().into_iter().filter(|n| words.split(',').any(|w| !w.is_empty() && n.contains(w))) {
             let (tx, mut rx) = tokio::sync::mpsc::channel(512);
             let started = std::time::Instant::now();
-            let capture = super::Capture::start(tx, name.clone());
+            let capture = super::Capture::test(tx, name.clone());
             let (mut first, mut frames, mut bytes, mut last) = (None, 0u32, 0usize, Vec::new());
             while started.elapsed().as_secs() < 12 && capture.problem().is_none() {
                 while let Ok((_, frame)) = rx.try_recv() {

@@ -75,6 +75,19 @@ uhid
 
 followed by `modprobe uinput uhid`, `udevadm control --reload` and `udevadm trigger` for both devices. On a system without polkit, do the same by hand as root.
 
+### Cameras from devices
+
+The host offers `cam` when it can write to a v4l2loopback device. Install the module first (`v4l2loopback-dkms` and `v4l2loopback-utils` on Arch, Debian and Ubuntu), then press **Set up cameras** in Hosting settings. It loads the module now and at boot, and lets the person signed in at the seat add devices, so every client's camera gets its own device named after it. Without v4l2loopback-utils the clients share the devices that are there, one each. As root by hand:
+
+```
+# /etc/udev/rules.d/60-secpar-camera.rules
+KERNEL=="v4l2loopback", TAG+="uaccess"
+# /etc/modules-load.d/secpar-camera.conf
+v4l2loopback
+# /etc/modprobe.d/secpar-camera.conf
+options v4l2loopback card_label="Secpar Camera" exclusive_caps=1
+```
+
 ### Wake on LAN
 
 The host lists the MAC addresses of its network cards (those with a `device` link in `/sys/class/net`, so not bridges, Docker or VPN interfaces) in `welcome`, and Android keeps them for **Wake**. For a wired card to answer a magic packet while asleep, the Arch package installs `/usr/lib/udev/rules.d/60-secpar-wake.rules` (`ethtool -s <card> wol g`) and `/usr/lib/NetworkManager/conf.d/60-secpar-wake.conf` (`ethernet.wake-on-lan=magic`). Without them (an AppImage install), or with the older rule that also woke Wi-Fi, Hosting settings show **Wake on LAN: Set up**. It writes the same files under `/etc` through `pkexec` and turns wake on for wired cards straight away. Secpar does not turn on Wi-Fi wake and turns it off when it sets up wake: with Wi-Fi wake on, a Linux laptop (Intel 7260) froze in deep sleep and needed a hard reset.
