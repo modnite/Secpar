@@ -16,7 +16,7 @@ Remote desktop for Windows, macOS, Linux and Android. Sign in with the same acco
 | macOS 11+ on Apple Silicon | `Secpar-macOS-AppleSilicon.tar.gz` | Client, experimental host |
 | Android and Android TV | `Secpar.apk` | Client |
 
-Each package is one app. On Windows and Linux the same app hosts this computer and connects to others. The apps check for updates and install them when you choose to. The Mac app is not signed or notarized yet: right-click it and choose Open the first time.
+Each package is one app. On Windows and Linux the same app hosts this computer and connects to others. The apps check for updates and install them when you choose to. The Mac app is not signed or notarized yet, so macOS blocks it the first time. See [how to open it](https://secpar.win/help/#mac).
 
 ## What it does
 
@@ -24,7 +24,7 @@ Each package is one app. On Windows and Linux the same app hosts this computer a
 - Friends: add people by username, or as name@server on another Secpar server. Add a profile photo in Settings › General. For each friend, choose Ask first or Any time, and allow keyboard, mouse, files, microphone and camera separately. Changes reach a connected friend within seconds, and their stream says what changed. Friends are kept on your account, so they follow you to every device.
 - Files and clipboard: browse a computer's files and copy them either way, from its card or beside the stream. Drop files on the stream to send them. Copied text is shared while you are connected.
 - Screens: switch between a computer's screens from the stream bar, go straight to another of your computers or a friend's from the same list, or open a screen in its own window. On Windows, a virtual display adds a screen for a computer with no monitor, at the size you pick in Settings › Host.
-- Microphone and camera: send this device's microphone or camera to the computer you stream from. Apps there see Secpar Microphone and Secpar Camera.
+- Microphone and camera: send this device's microphone or camera to the computer you stream from. Apps there see Secpar Microphone and Secpar Camera. The camera is sent in 720p or 1080p, and computers can take echo and noise out of the microphone. USB webcams work on Android.
 - Games: on a Windows host with NVIDIA graphics, Cap games while streaming in Settings › Host holds games to the stream's frame rate. It is on unless you turn it off. When a game locks the mouse, Ctrl+Alt+E frees it.
 - Stream bar: Quality changes resolution, frame rate, bitrate, codec (HEVC or H.264) and decoder during a stream. More has Ctrl+Alt+Del, the Windows key, Full colour (4:4:4), Stats for nerds (with packet loss both ways and the delay part by part; its pin keeps it over the stream) and Send logs. Full colour keeps coloured text sharp, for about twice the video; when the host has to turn it off, a short line under the bar says why.
 - Appearance: Settings › General › Appearance picks the theme (System, Dark, OLED or Light) and the accent colour (Mint, Blue, Violet, Pink, Orange, Cyan, Lime, Gold, Red or a custom colour), on computers and Android. The stream bar stays dark over the picture and takes the accent.
