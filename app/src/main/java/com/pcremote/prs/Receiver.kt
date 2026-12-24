@@ -196,7 +196,13 @@ class Receiver(
     }
 
     fun sendInput(m: Msg) {
-        val payload = input.payload(m, clock()) // ids assigned in call order
+        val now = clock()
+        synchronized(moves) { moves.offer(m, now).forEach { number(it, now) } }
+    }
+
+    /** Ids are assigned in call order; called under the [moves] lock. */
+    private fun number(m: Msg, nowUs: Long) {
+        val payload = input.payload(m, nowUs)
         later { send(Header(Prs.INPUT), payload) }
     }
 
@@ -379,6 +385,7 @@ class Receiver(
 
     internal fun step(nowUs: Long) {
         assembler.tick(nowUs)
+        synchronized(moves) { moves.due(nowUs)?.let { number(it, nowUs) } }
         repeatInput(input.due(nowUs))
         // fast probing until video flows; back to fast if it stops (network change, host restart)
         if (newNetwork) { newNetwork = false; if (heardUs != null) search(nowUs) }

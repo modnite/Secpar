@@ -630,6 +630,12 @@ fun StreamScreen(
                         if (focused && capture.forwarding && capture.relative) view.requestPointerCapture() else if (!focused) desktop.release()
                     }
                     post { capture.refresh() }
+                    // Movement as it happens: batched, it waits for the next screen refresh. Given back
+                    // with the view, or the rest of the app would keep it.
+                    if (android.os.Build.VERSION.SDK_INT >= 30) addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+                        override fun onViewAttachedToWindow(v: android.view.View) { v.post { if (v.isAttachedToWindow) v.requestUnbufferedDispatch(UNBUFFERED) } }
+                        override fun onViewDetachedFromWindow(v: android.view.View) { v.requestUnbufferedDispatch(android.view.InputDevice.SOURCE_CLASS_NONE) }
+                    })
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(h: SurfaceHolder) { surface = h }
                         override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {}
@@ -907,6 +913,10 @@ private fun savedDisplay(ctx: Context, pcId: String) =
     ctx.getSharedPreferences("pcr_stream2", Context.MODE_PRIVATE).getString("display_$pcId", "").orEmpty()
 private fun saveDisplay(ctx: Context, pcId: String, id: String) =
     ctx.getSharedPreferences("pcr_stream2", Context.MODE_PRIVATE).edit().putString("display_$pcId", id).apply()
+
+/** Touch and mouse, a captured mouse, a captured touchpad, controller sticks. */
+private const val UNBUFFERED = android.view.InputDevice.SOURCE_CLASS_POINTER or android.view.InputDevice.SOURCE_CLASS_TRACKBALL or
+    android.view.InputDevice.SOURCE_CLASS_POSITION or android.view.InputDevice.SOURCE_CLASS_JOYSTICK
 
 /** How long a running stream waits for its control connection to come back. */
 private const val RIDE_OUT_MS = 20_000L
