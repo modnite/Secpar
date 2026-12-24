@@ -263,6 +263,9 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
 
     companion object {
         private const val TAG = "PcrPeer"
-        val CLOUDFLARE_STUN get() = runCatching { InetSocketAddress("stun.cloudflare.com", 3478) }.getOrNull()
+        val CLOUDFLARE_STUN get() = runCatching { InetSocketAddress(ipv4(java.net.InetAddress.getAllByName("stun.cloudflare.com").toList()), 3478) }.getOrNull()
+
+        /** Hosts are reached over IPv4, and Android lists IPv6 first: asked there, the server sees an address nobody can use. */
+        internal fun ipv4(all: List<java.net.InetAddress>) = all.firstOrNull { it is Inet4Address } ?: all.first()
     }
 }
