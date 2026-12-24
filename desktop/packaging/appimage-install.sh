@@ -15,8 +15,13 @@ data_home=${XDG_DATA_HOME:-"$HOME/.local/share"}
 app_home="$data_home/secpar"
 install -d -m 755 "$app_home" "$data_home/applications" "$data_home/icons/hicolor/512x512/apps"
 # Atomic replacement also works while the previous executable is mapped.
-install -m 755 "$APPIMAGE" "$app_home/.Secpar.AppImage-$$"
-mv -f "$app_home/.Secpar.AppImage-$$" "$app_home/Secpar.AppImage"
+if ! install -m 755 "$APPIMAGE" "$app_home/.Secpar.AppImage-$$" || ! mv -f "$app_home/.Secpar.AppImage-$$" "$app_home/Secpar.AppImage"; then
+    # A full disk, most likely. The old copy is untouched, and whoever started this opens it again.
+    rm -f "$app_home/.Secpar.AppImage-$$"
+    exit 1
+fi
+# The new version is in. Nothing after this is a reason to stop.
+set +e
 install -m 644 "$APPDIR/com.secpar.desktop.png" "$data_home/icons/hicolor/512x512/apps/com.secpar.desktop.png"
 quoted=$(printf '%s' "$app_home/Secpar.AppImage" | sed 's/\\/\\\\/g; s/"/\\"/g; s/`/\\`/g; s/\$/\\$/g; s/%/%%/g')
 printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Secpar' "Exec=\"$quoted\"" 'Icon=com.secpar.desktop' 'StartupWMClass=secpar-desktop' 'Terminal=false' 'Categories=Network;RemoteAccess;' > "$data_home/applications/com.secpar.desktop.desktop"
@@ -29,7 +34,6 @@ updates="${XDG_CACHE_HOME:-"$HOME/.cache"}/secpar/updates"
 # its mount and process alive while anything holds the mount: an exec would keep it as the app's
 # parent, and an inherited descriptor (the runtime's fd 1023) would pin it. Close every inherited
 # descriptor and drop this mount's environment before starting the new copy.
-set +e
 app="$app_home/Secpar.AppImage"
 if command -v bash >/dev/null 2>&1; then
     env -u LD_LIBRARY_PATH -u APPDIR -u APPIMAGE -u ARGV0 -u OWD bash -c '

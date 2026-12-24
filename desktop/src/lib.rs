@@ -12,9 +12,8 @@ mod unzip;
 pub use account::answer_link;
 /// A plain system notification, for the answer process that has no window.
 pub fn notice(title: &str, body: &str) { alerts::notice_now(title, body); }
-/// Removes what a portable copy's last update moved aside (Windows keeps a running program's file).
-#[cfg(windows)]
-pub fn remove_old_portable_files() { updates::remove_old_portable_files(); }
+/// Finishes a portable copy's last update, or takes it back if it was cut off.
+pub fn settle_portable_files() { updates::settle_portable_files(); }
 mod card;
 mod awake;
 use std::time::Instant;

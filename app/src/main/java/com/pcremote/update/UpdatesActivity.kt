@@ -20,6 +20,8 @@ import com.pcremote.ui.components.PrimaryButton
 import com.pcremote.ui.theme.LocalMidnight
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import com.pcremote.ui.theme.MidnightShapes
 import androidx.compose.ui.unit.dp
 import com.pcremote.BuildConfig
 import com.pcremote.ui.theme.MidnightTheme
@@ -65,24 +67,41 @@ internal fun UpdatesPage(state: UpdateState, later: () -> Unit, install: () -> U
         Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().safeDrawingPadding().padding(20.dp)
             .verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val release = state.release
-            Text(if (release != null) "Secpar ${release.version} is ready" else "Secpar ${BuildConfig.VERSION_NAME.replace('-', ' ')}",
+            Text(if (state.downloading) state.line() else if (release != null) "Secpar ${release.version} is ready" else "Secpar ${BuildConfig.VERSION_NAME.replace('-', ' ')}",
                 color = c.text, style = com.pcremote.ui.theme.displayStyle(24))
             // One state line: progress, a result or an error. The title already names a waiting update.
-            val line = if (release != null) state.message else state.line()
+            // While it downloads the title says so, and the bar stands in for this line.
+            val line = if (state.downloading) "" else if (release != null) state.message else state.line()
             if (line.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (state.busy) CircularProgressIndicator(Modifier.size(16.dp), color = c.accent, strokeWidth = 2.dp)
                 Text(line, color = if (state.failed) c.warn else c.textDim, style = MaterialTheme.typography.bodyMedium)
             }
+            DownloadBar(state)
             Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
                 if (release != null) {
                     GhostButton("Later", later)
-                    PrimaryButton("Install and restart", install, enabled = !state.busy)
+                    PrimaryButton("Install", install, enabled = !state.busy)
                 } else {
                     GhostButton(if (state.checkedAt == null && !state.failed) "Check now" else "Check again",
                         check, enabled = !state.busy)
                     GhostButton("Close", later)
                 }
             }
+        }
+    }
+}
+
+/** The bar of a running download, with how much of it is there. Nothing at other times. */
+@Composable
+internal fun DownloadBar(state: UpdateState) {
+    if (!state.downloading) return
+    val c = LocalMidnight.current
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        LinearProgressIndicator(progress = { state.fraction }, Modifier.fillMaxWidth().height(6.dp).clip(MidnightShapes.pill),
+            color = c.accent, trackColor = c.surfaceHigh, gapSize = 0.dp, drawStopIndicator = {})
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("${(state.fraction * 100).toInt()}%", color = c.textDim, style = MaterialTheme.typography.bodySmall)
+            Text(state.amount(), color = c.textDim, style = MaterialTheme.typography.bodySmall)
         }
     }
 }

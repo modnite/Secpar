@@ -6,10 +6,10 @@ license = "GPL-3.0"
 publish = false
 
 [dependencies]
-sha2 = "0.10.9"
 secpar-client = { path = "../crates/secpar-client" }
 secpar-network = { path = "../crates/secpar-network", features = ["mdns"] }
 secpar-stream = { path = "../crates/secpar-stream" }
+secpar-update = { path = "../crates/secpar-update" }
 secpar-clipboard = { path = "../crates/secpar-clipboard" }
 base64 = "0.23.1"
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }

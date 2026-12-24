@@ -92,12 +92,15 @@ exec "$APPDIR/usr/bin/secpar-desktop" "$@"
 """)
     (app/"AppRun").chmod(0o755)
     # The portable copy: the same files as a plain folder (no FUSE needed), started with ./secpar.
-    # The mark file tells the app to update by unpacking the next archive over this folder.
+    # The mark file tells the app to update from the next archive.
     portable=Path(temp)/"portable"/"Secpar"
     shutil.copytree(app,portable,symlinks=True)
     shutil.copy2(app/"AppRun",portable/"secpar")
     (portable/"AppRun").unlink()
-    (portable/"secpar-portable").write_text("This copy of Secpar runs without installing. Start it with ./secpar; updates unpack over this folder.\n")
+    (portable/"secpar-portable").write_text("This copy of Secpar runs without installing. Start it with ./secpar; updates replace its files.\n")
+    # Which files are Secpar's: an update removes the ones the next version no longer has.
+    listed=sorted(p.relative_to(portable).as_posix() for p in portable.rglob("*") if p.is_symlink() or not p.is_dir())
+    (portable/"secpar-files.txt").write_text("\n".join([*listed,"secpar-files.txt"])+"\n")
     PORTABLE=DEST.with_name("Secpar-Linux-x64-portable.tar.gz")
     subprocess.run(["tar","--owner=0","--group=0","--numeric-owner","-czf",str(PORTABLE),"-C",str(portable.parent),"Secpar"],check=True)
     print(PORTABLE)

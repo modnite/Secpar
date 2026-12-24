@@ -2,8 +2,10 @@
 //! minisign key built into this exe (`updater.pub`, made with `tauri signer generate`), then run with
 //! `/S /UPDATE`. The installer stops the service, replaces the files and starts it again.
 
+use secpar_update::{fetch, patch, release::{self, Asset}};
 use serde_json::Value;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const LATEST: &str = "https://api.github.com/repos/modnite/Secpar/releases/latest";
 /// base64 of the minisign public key file.
@@ -78,29 +80,18 @@ pub async fn check_and_install(dir: &Path) -> Result<Option<String>, String> {
     Ok(Some(version))
 }
 
-const FEED: &str = "https://api.github.com/repos/modnite/Secpar/releases?per_page=100";
 const INSTALLER: &str = "Secpar-Windows-x64-setup.exe";
 const MAX_INSTALLER: u64 = 100_000_000;
 
-/// The installer a release offers, after every check this process insists on before it runs
-/// the file as SYSTEM.
-#[derive(Debug, PartialEq)]
-pub struct Installer {
-    pub url: String,
-    pub sha256: String,
-    pub size: u64,
-}
-
-/// The app asks for a release by tag. The tag is only a name: the feed is fetched here, and the
+/// The app asks for a release by tag. The tag is only a name: GitHub is asked for it here, and the
 /// release must be a published, stable, newer one with an installer at the exact download address
 /// and a SHA-256 digest from GitHub. With `respin`, the same version is accepted too, so a rebuild
 /// published under an existing number (the owner replaces a release's files) installs without an
 /// admin prompt. Older versions are still refused.
-pub fn vet(releases: &Value, tag: &str, current: &str, respin: bool) -> Result<Installer, String> {
-    let release = releases
-        .as_array()
-        .and_then(|all| all.iter().find(|r| r["tag_name"].as_str() == Some(tag)))
-        .ok_or("That release is not in the feed")?;
+pub fn vet(release: &Value, tag: &str, current: &str, respin: bool) -> Result<Asset, String> {
+    if release["tag_name"].as_str() != Some(tag) {
+        return Err("That is not the release that was asked for".into());
+    }
     if release["draft"].as_bool().unwrap_or(false) || release["prerelease"].as_bool().unwrap_or(false) {
         return Err("That release is not a stable one".into());
     }
@@ -109,53 +100,29 @@ pub fn vet(releases: &Value, tag: &str, current: &str, respin: bool) -> Result<I
     if !crate::commands::is_newer(tag, current) && !same {
         return Err("That release is not newer than this one".into());
     }
-    let asset = release["assets"]
-        .as_array()
-        .and_then(|a| a.iter().find(|a| a["name"].as_str() == Some(INSTALLER)))
-        .ok_or("That release has no Windows installer")?;
-    let url = format!("https://github.com/modnite/Secpar/releases/download/{tag}/{INSTALLER}");
-    if asset["browser_download_url"].as_str() != Some(url.as_str()) {
-        return Err("The installer address is not the expected one".into());
-    }
-    let sha256 = asset["digest"]
-        .as_str()
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .filter(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit()))
-        .ok_or("GitHub gave no checksum for the installer")?
-        .to_ascii_lowercase();
-    let size = asset["size"].as_u64().filter(|s| (1..=MAX_INSTALLER).contains(s)).ok_or("The installer size is not plausible")?;
-    Ok(Installer { url, sha256, size })
+    release::asset(release, INSTALLER, MAX_INSTALLER).ok_or_else(|| "That release has no Windows installer that can be checked".into())
 }
 
-/// GitHub answers a share of anonymous requests with 429 or 5xx in bad spells; four tries with a
-/// growing pause ride those out.
-async fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build().map_err(|_| "Could not start the download")?;
-    let mut attempt = 0u32;
-    loop {
-        attempt += 1;
-        let outcome = client.get(url).header("User-Agent", "secpar-host").header("Accept", "application/vnd.github+json").send().await;
-        let retry = match &outcome {
-            Ok(r) => r.status().is_server_error() || r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS,
-            Err(_) => true,
-        };
-        if retry && attempt < 4 {
-            tokio::time::sleep(std::time::Duration::from_secs(2 * u64::from(attempt))).await;
-            continue;
-        }
-        let mut response = outcome.and_then(|r| r.error_for_status()).map_err(|_| "Could not download the update")?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| "The download was interrupted")? {
-            if bytes.len() as u64 + chunk.len() as u64 > limit {
-                return Err("The download is larger than expected".into());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        return Ok(bytes);
-    }
+static DONE: AtomicU64 = AtomicU64::new(0);
+static TOTAL: AtomicU64 = AtomicU64::new(0);
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+/// The running download: bytes there, bytes in all (0 when nothing is downloading), and whether the
+/// last Setup that was started ended with an error.
+pub fn progress() -> (u64, u64, bool) {
+    let total = TOTAL.load(Ordering::Relaxed);
+    (DONE.load(Ordering::Relaxed).min(total), total, FAILED.load(Ordering::Relaxed))
 }
 
-static INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+async fn get(asset: &Asset, path: &Path) -> Result<(), String> {
+    DONE.store(0, Ordering::Relaxed);
+    TOTAL.store(asset.size, Ordering::Relaxed);
+    let got = fetch::download(asset, path, |done| DONE.store(done, Ordering::Relaxed)).await;
+    TOTAL.store(0, Ordering::Relaxed);
+    got
+}
+
+static INSTALLING: AtomicBool = AtomicBool::new(false);
 
 /// Downloads release `tag`, checks it against the feed's digest and starts its installer silently.
 /// The installer stops this service and the app, replaces the files and starts the service again.
@@ -183,10 +150,10 @@ pub fn take_reopen(dir: &Path) -> bool {
 }
 
 pub async fn install_tag(dir: &Path, tag: &str, respin: bool) -> Result<String, String> {
-    use std::sync::atomic::Ordering;
     if INSTALLING.swap(true, Ordering::SeqCst) {
         return Err("An update is already being installed".into());
     }
+    FAILED.store(false, Ordering::Relaxed);
     let result = install_inner(dir, tag, respin).await;
     if result.is_err() {
         INSTALLING.store(false, Ordering::SeqCst);
@@ -195,24 +162,63 @@ pub async fn install_tag(dir: &Path, tag: &str, respin: bool) -> Result<String, 
 }
 
 async fn install_inner(dir: &Path, tag: &str, respin: bool) -> Result<String, String> {
-    let feed: Value = serde_json::from_slice(&fetch(FEED, 4_000_000).await?).map_err(|_| "Invalid update response")?;
-    let wanted = vet(&feed, tag, env!("CARGO_PKG_VERSION"), respin)?;
-    let exe = fetch(&wanted.url, wanted.size).await?;
-    let digest = ring::digest::digest(&ring::digest::SHA256, &exe);
-    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    if exe.len() as u64 != wanted.size || hex != wanted.sha256 {
-        return Err("The download did not match its checksum. Nothing was installed.".into());
-    }
-    let dir = dir.join("update");
-    let _ = std::fs::remove_dir_all(&dir);
+    let url = release::tag_url(tag).ok_or("That is not a release")?;
+    let found = fetch::json(&url, 1_000_000, 4).await.map_err(|_| "Could not download the update")?;
+    let wanted = vet(&found, tag, env!("CARGO_PKG_VERSION"), respin)?;
+    let data = dir;
+    let dir = data.join("update");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(INSTALLER);
-    std::fs::write(&path, &exe).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("Secpar-{tag}-setup.exe"));
+    let patch_path = dir.join(format!("Secpar-{tag}.patch"));
+    // This version's files stay, so a download goes on where it stopped. Everything else goes.
+    let keep = [path.clone(), fetch::part(&path), patch_path.clone(), fetch::part(&patch_path)];
+    for item in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|i| i.path()).filter(|p| !keep.contains(p)) {
+        let _ = std::fs::remove_file(&item).or_else(|_| std::fs::remove_dir_all(&item));
+    }
+    let mut ready = false;
+    if let Some(small) = release::patch(&found, INSTALLER, env!("CARGO_PKG_VERSION")).filter(|_| !fetch::part(&path).exists() && !fetch::matches(&path, &wanted)) {
+        match get(&small, &patch_path).await {
+            Ok(()) => match rebuild(&patch_path, &path) {
+                Ok(()) => ready = true,
+                Err(why) => crate::log::line(&format!("update: {why}; downloading the whole installer")),
+            },
+            // The whole installer would meet the same trouble. The next press goes on from here.
+            Err(e) if e == "Download interrupted" || e == "Not enough space" => return Err(e),
+            Err(e) => crate::log::line(&format!("update: patch: {e}; downloading the whole installer")),
+        }
+        let _ = std::fs::remove_file(&patch_path);
+    }
+    if !ready {
+        get(&wanted, &path).await?;
+    }
+    crate::log::line(&format!("update: starting Setup for {tag} ({})", if ready { "patched" } else { "whole" }));
+    // The mark's time counts from here, however long the download took.
+    if data.join(REOPEN_MARK).exists() { mark_reopen(data); }
     use std::os::windows::process::CommandExt;
     const DETACHED: u32 = 0x0000_0008 | 0x0000_0200 | 0x0100_0000; // detached, new group, break away from job
     // silent; /UPDATE keeps shortcuts as the user left them
-    std::process::Command::new(&path).args(["/S", "/UPDATE"]).creation_flags(DETACHED).spawn().map_err(|e| e.to_string())?;
+    let mut setup = std::process::Command::new(&path).args(["/S", "/UPDATE"]).creation_flags(DETACHED).spawn().map_err(|e| e.to_string())?;
+    // Setup that works ends this process on the way. One that gives up before that says so here.
+    std::thread::spawn(move || {
+        let failed = !setup.wait().is_ok_and(|s| s.success());
+        if failed { crate::log::line("update: Setup gave up"); }
+        FAILED.store(failed, Ordering::Relaxed);
+        INSTALLING.store(false, Ordering::SeqCst);
+    });
     Ok(tag.trim_start_matches('v').to_string())
+}
+
+/// The installer at `path` from the patch and the files beside this program. Its SHA-256 is in the
+/// patch, whose own was checked against GitHub's, so it is as sure as one downloaded whole.
+fn rebuild(patch_path: &Path, path: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let folder = exe.parent().ok_or("no install folder")?;
+    let bytes = std::fs::read(patch_path).map_err(|e| e.to_string())?;
+    let installer = patch::apply(&bytes, |name| Some(folder.join(name)))?;
+    std::fs::write(path, installer).map_err(|e| {
+        let _ = std::fs::remove_file(path);
+        e.to_string()
+    })
 }
 
 #[cfg(test)]
@@ -241,10 +247,10 @@ mod tests {
 
 
     fn feed(tag: &str) -> Value {
-        json!([{"tag_name": tag, "draft": false, "prerelease": false, "assets": [
+        json!({"tag_name": tag, "draft": false, "prerelease": false, "assets": [
             {"name": INSTALLER, "browser_download_url": format!("https://github.com/modnite/Secpar/releases/download/{tag}/{INSTALLER}"),
              "digest": format!("sha256:{}", "ab".repeat(32)), "size": 3_500_000}
-        ]}])
+        ]})
     }
 
     #[test]
@@ -267,21 +273,21 @@ mod tests {
     fn refuses_what_it_should_not_run_as_system() {
         assert!(vet(&feed("v3.16.0"), "v3.16.0", "3.16.0", false).is_err(), "same version");
         assert!(vet(&feed("v3.15.0"), "v3.15.0", "3.16.0", false).is_err(), "downgrade");
-        assert!(vet(&feed("v3.16.1"), "v3.17.0", "3.16.0", false).is_err(), "tag not in the feed");
+        assert!(vet(&feed("v3.16.1"), "v3.17.0", "3.16.0", false).is_err(), "another release");
         let mut draft = feed("v3.16.1");
-        draft[0]["draft"] = json!(true);
+        draft["draft"] = json!(true);
         assert!(vet(&draft, "v3.16.1", "3.16.0", false).is_err());
         let mut pre = feed("v3.16.1");
-        pre[0]["prerelease"] = json!(true);
+        pre["prerelease"] = json!(true);
         assert!(vet(&pre, "v3.16.1", "3.16.0", false).is_err());
         let mut elsewhere = feed("v3.16.1");
-        elsewhere[0]["assets"][0]["browser_download_url"] = json!("https://example.com/Secpar-Windows-x64-setup.exe");
+        elsewhere["assets"][0]["browser_download_url"] = json!("https://example.com/Secpar-Windows-x64-setup.exe");
         assert!(vet(&elsewhere, "v3.16.1", "3.16.0", false).is_err());
         let mut nosum = feed("v3.16.1");
-        nosum[0]["assets"][0]["digest"] = json!(null);
+        nosum["assets"][0]["digest"] = json!(null);
         assert!(vet(&nosum, "v3.16.1", "3.16.0", false).is_err());
         let mut huge = feed("v3.16.1");
-        huge[0]["assets"][0]["size"] = json!(900_000_000u64);
+        huge["assets"][0]["size"] = json!(900_000_000u64);
         assert!(vet(&huge, "v3.16.1", "3.16.0", false).is_err());
     }
 
