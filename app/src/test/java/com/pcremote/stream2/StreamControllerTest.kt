@@ -17,6 +17,7 @@ class StreamControllerTest {
     private class FakePipeline(val ready: Msg.StreamReady, val fail: () -> Unit) : Pipeline {
         override val stats = MutableStateFlow(Stats())
         val inputs = ArrayList<Msg>(); val resized = ArrayList<Msg.StreamReady>(); var closed = false
+        override var played = false
         override fun sendInput(m: Msg) { inputs += m }
         override fun reconfigure(ready: Msg.StreamReady) { resized += ready }
         override fun close() { closed = true }
@@ -154,5 +155,53 @@ class StreamControllerTest {
         c.start(StreamRequest(1920, 1080, 60, 20_000)); runCurrent()
         incoming.tryEmit(Msg.StreamError("no_encoder", "no GPU encoder")); runCurrent()
         assertEquals(StreamUi.Failed("no_encoder", "no GPU encoder"), c.ui.value)
+    }
+
+    @Test fun aDecoderThatStopsMidStreamGetsOneMoreTry() = scope.run {
+        c.start(StreamRequest(1920, 1080, 60, 20_000)); runCurrent()
+        incoming.tryEmit(ready("hevc")); runCurrent()
+        made.last().played = true
+        made.last().fail(); runCurrent()
+        assertEquals(listOf("hevc", "h264"), (sent.last() as Msg.StreamStart).codecs)
+        incoming.tryEmit(ready("hevc", session = 8)); runCurrent()
+        made.last().played = true
+        made.last().fail(); runCurrent()
+        assertEquals(listOf("h264"), (sent.last() as Msg.StreamStart).codecs)
+    }
+
+    @Test fun theFormatThatFailedIsTheOneTheHostMovedTo() = scope.run {
+        c.start(StreamRequest(1920, 1080, 60, 20_000)); runCurrent()
+        incoming.tryEmit(ready("hevc")); runCurrent()
+        incoming.tryEmit(ready("h264")); runCurrent()
+        made.single().fail(); runCurrent()
+        assertEquals(listOf("hevc"), (sent.last() as Msg.StreamStart).codecs)
+    }
+
+    @Test fun aFailureOfAStreamAlreadyStoppedAsksForNothing() = scope.run {
+        c.start(StreamRequest(1920, 1080, 60, 20_000, fullColour = true)); runCurrent()
+        incoming.tryEmit(ready("hevc")); runCurrent()
+        c.stop()
+        assertEquals(StreamUi.Connecting, c.ui.value)
+        made.single().fail(); c.dropFullColour(); runCurrent(); advanceTimeBy(5_000)
+        assertEquals(1, sent.count { it is Msg.StreamStart })
+        // and one replaced since leaves the new stream alone
+        c.start(StreamRequest(1920, 1080, 60, 20_000)); runCurrent()
+        incoming.tryEmit(ready("hevc", session = 8)); runCurrent()
+        made.first().fail(); runCurrent()
+        assertEquals(false, made.last().closed)
+    }
+
+    @Test fun anAnswerToTheStreamJustStoppedDoesNotCallOffTheNextAsk() = scope.run {
+        val c = StreamController(scope, { sent += it; true }, incoming, { r, f -> FakePipeline(r, f).also { made += it } }, listOf("hevc", "h264"),
+            prepare = { kotlinx.coroutines.delay(100); emptyList() })
+        c.start(StreamRequest(1920, 1080, 60, 20_000)); advanceTimeBy(200); runCurrent()
+        c.setCodecs(listOf("h264")); runCurrent()
+        incoming.tryEmit(ready("hevc")); runCurrent()
+        assertTrue(made.isEmpty())
+        advanceTimeBy(200); runCurrent()
+        assertEquals(listOf("h264"), (sent.last() as Msg.StreamStart).codecs)
+        incoming.tryEmit(ready("h264", session = 8)); runCurrent()
+        assertEquals("h264", made.single().ready.codec)
+        c.stop()
     }
 }
