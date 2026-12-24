@@ -175,3 +175,15 @@ A host spreads a frame's packets over 3 ms. When the client says it is on a cabl
 - Smoothed RTT (EWMA, 1/8 per report) above the session minimum by more than max(30 ms, half the minimum), for 3 reports in a row → treated as congestion (× 0.85). Single jitter spikes don't count.
 - Clean for 4 s with at least 3× the floor → one resolution notch back up.
 - Floor 2 Mbps. Still queueing at the floor for 3 s, the stream steps down one resolution notch (1080 → 900 → 720 → 540) and tells the phone with a new `stream.ready`, keeping the same `session`, `port` and `key`.
+
+## Packet priority
+
+Packets carry a DSCP mark, which Wi-Fi turns into its faster queues: EF (46) for sound, input and control, AF41 (34) for video, parity and the camera. Windows ignores marks set on a socket, so the apps and hosts there add the stream to a qWAVE flow: voice for a client, video for a host.
+
+- A path is marked only after it answered, and starts with a trial of 5 s. At 5 % loss, or 1.5 s without an answer, the marks pause for 5 s and are tried once more. If the loss is as bad without them, they stay on.
+- After a second bad trial they are off for that stream, and that network goes without for a week (`marks` in the settings folder).
+- `SECPAR_NO_MARKS=1` turns them off, to compare a stream with and without.
+
+## File transfers beside a stream
+
+Every sender holds its own file transfers back while a stream shares the link: the same device, or any stream that leaves the local network when the transfer does too. The limit halves when two reports in a row show a full link (delay 10 ms above the least on hosts, 20 ms on clients, or 2 % loss) and grows while they don't. A transfer that leaves the local network starts at a quarter of the stream's rate. On the local network nothing holds it until the link is full.
