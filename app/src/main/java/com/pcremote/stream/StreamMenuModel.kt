@@ -69,6 +69,13 @@ object StreamMenuModel {
     fun panelTop(stripShown: Boolean): Int =
         if (stripShown) com.pcremote.ui.theme.MenuTokens.PANEL_Y_WITH_STRIP else com.pcremote.ui.theme.MenuTokens.PANEL_Y
 
+    /** The strip's numbers with as many to a line as fit in [width] letters, for pinned stats on a low screen. */
+    fun pack(details: String, width: Int = 36): String = details.split("   ·   ").fold(mutableListOf<String>()) { lines, part ->
+        val last = lines.lastOrNull()
+        if (last != null && last.length + 3 + part.length <= width) lines[lines.size - 1] = "$last · $part" else lines.add(part)
+        lines
+    }.joinToString("\n")
+
     /** Text of the audio section on the Stats for nerds page; empty when the details come from the player. */
     fun audioBody(audioOn: Boolean, details: String): String = if (audioOn) details else AUDIO_OFF
 }

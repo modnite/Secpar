@@ -13,6 +13,8 @@ class ToolbarState {
     var perfText by mutableStateOf("")
     /** Every number of the stream, for the Stats for nerds page. */
     var perfDetails by mutableStateOf("")
+    /** Those numbers stay over the stream when the menu closes (saved in settings). */
+    var statsPinned by mutableStateOf(false)
     /** Where the stream's delay comes from: each part's name and ms. */
     var delay by mutableStateOf<List<Pair<String, Float>>>(emptyList())
     /** The stream's recent round trips in ms, oldest first: the ping bars in the stats strip. */
@@ -121,4 +123,5 @@ interface ToolbarActions {
     /** Frame rate and bitrate (Mb/s, 0 = Automatic) for the running stream. */
     fun setRate(fps: Int, bitrateMbps: Int) {}
     fun setVolume(v: Float) {}
+    fun setStatsPinned(on: Boolean) {}
 }

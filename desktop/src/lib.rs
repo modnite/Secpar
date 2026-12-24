@@ -423,6 +423,8 @@ struct App {
     stream_menu_button_bounds: Option<egui::Rect>,
     /// The Send logs button beside the stats strip; the pointer there stays local, like the menu button.
     strip_send_bounds: Option<egui::Rect>,
+    /// The pin of the pinned stats: the only part of them that takes a click.
+    stats_pin_bounds: Option<egui::Rect>,
     brand_scale: f32,
     input: input::Input,
     dimensions: [usize; 2],
@@ -643,6 +645,7 @@ impl App {
             stream_menu_bounds: None,
             stream_menu_button_bounds: None,
             strip_send_bounds: None,
+            stats_pin_bounds: None,
             brand_scale,
             input: Default::default(),
             dimensions: [0, 0],
@@ -731,6 +734,9 @@ impl App {
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("mic-sources")) {app.stream_menu_open=true;app.menu_page=5;app.mic_asked=true;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("cam-sources")) {app.stream_menu_open=true;app.menu_page=6;}
             app.show_stream_stats=std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("stats"));
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("nerds")) {app.stream_menu_open=true;app.menu_page=3;}
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("pinned")) {app.client.stats_pinned=true;}
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("bar-closed")) {app.show_stream_stats=false;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("resolution")) {app.menu_page=4;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("audio")) {app.menu_page=3;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("audio-menu")) {app.stream_menu_open=true;app.menu_page=7;}
@@ -1686,7 +1692,7 @@ impl eframe::App for App {
             }).or_else(||ctx.pointer_latest_pos());
             // The Files panel keeps the pointer over it, and the keyboard while one of its fields is typed in.
             let panel=self.files_panel_open && (ctx.wants_keyboard_input() || pointer.is_some_and(|p|self.files_panel_bounds.is_some_and(|r|r.contains(p))));
-            let local=self.stream_menu_open || panel || pointer.is_some_and(|p|button.contains(p) || self.strip_send_bounds.is_some_and(|r|r.contains(p)));
+            let local=self.stream_menu_open || panel || pointer.is_some_and(|p|button.contains(p) || self.strip_send_bounds.is_some_and(|r|r.contains(p)) || self.stats_pin_bounds.is_some_and(|r|r.contains(p)));
             if local {
                 if self.input.enabled {self.capture(ctx,false);}
                 self.remote_keyboard=false;

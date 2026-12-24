@@ -69,6 +69,11 @@ class SettingsModel(private val kv: KeyValue) {
         get() = bool("pcremote_full_colour", false)
         set(v) = kv.put("pcremote_full_colour", v.toString())
 
+    /** Stats for nerds stays over the stream, whatever else is tapped. */
+    var statsPinned: Boolean
+        get() = bool("pcremote_stats_pinned", false)
+        set(v) = kv.put("pcremote_stats_pinned", v.toString())
+
     /** General: send the logs to the developer by themselves after each stream. Opt-in, off by default. */
     var sendSessionLogs: Boolean
         get() = bool(K_SESSION_LOGS, false)

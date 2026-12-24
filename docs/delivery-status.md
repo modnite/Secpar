@@ -1537,3 +1537,8 @@ follows on the same release when GitHub's Mac runners deliver it.
 Not yet verified on real hardware: the relay changes on a real relay, the shorter spread on a wired
 network, a switch between two real computers, performance hints on a phone, the new codec work on
 AMD, Intel and Mac, and Linux hosts on AMD or NVIDIA graphics or KDE.
+
+After 4.4.0, not released yet:
+
+- Stats for nerds has a pin on desktop and Android. Pinned, the delay and video numbers stay over the
+  stream with the bar open or closed, clicks go through them, and the choice is remembered.
