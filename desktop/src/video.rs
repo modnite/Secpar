@@ -89,7 +89,7 @@ const TEST_COLOURS:[(usize,usize,[u8;3]);4]=[(80,64,[38,197,17]),(240,64,[195,38
 /// shows the wrong picture counts as none.
 fn shows(mut backend:Backend,data:&[u8],size:[usize;2],pixels:&[(usize,usize,[u8;3])])->bool {
     for n in 0..4 {
-        match backend.decode(data,Codec::Hevc,n*16_667,60,0) {
+        match backend.decode(data,Codec::Hevc,n*16_667,60,0,false) {
             Ok(Some(picture))=>return picture.size==size && picture.in_memory().is_some_and(|picture| pixels.iter().all(|(x,y,want)|
                 want.iter().zip(picture.rgb_at(*x,*y,crate::picture::Matrix::Bt709)).all(|(a,b)|(*a as i16-b as i16).abs()<24))),
             Ok(None)=>{}
@@ -264,8 +264,8 @@ impl Backend {
         }
         self.label(codec)
     }
-    fn decode(&mut self,bytes:&[u8],codec:Codec,capture_us:u64,fps:u32,generation:u64)->Result<Option<Picture>,DecodeError> {
-        let _=(capture_us,fps,generation);
+    fn decode(&mut self,bytes:&[u8],codec:Codec,capture_us:u64,fps:u32,generation:u64,conceal:bool)->Result<Option<Picture>,DecodeError> {
+        let _=(capture_us,fps,generation,conceal);
         match self {
             Self::Software(_) if codec!=Codec::H264 => Err(DecodeError::Device),
             Self::Software(decoder)=> {
@@ -275,7 +275,7 @@ impl Backend {
                 Picture::from_i420([w,h],(yuv.y(),sy),(yuv.u(),su),(yuv.v(),sv)).map(Some).ok_or(DecodeError::Dimensions)
             }
             #[cfg(target_os="linux")]
-            Self::Hardware(decoder)=>decoder.decode_timed(bytes,capture_us,fps,generation).map_err(|error|match error {linux::Failure::Backpressure=>DecodeError::Backpressure,linux::Failure::Device=>DecodeError::Device}),
+            Self::Hardware(decoder)=>decoder.decode_timed(bytes,capture_us,fps,generation,conceal).map_err(|error|match error {linux::Failure::Backpressure=>DecodeError::Backpressure,linux::Failure::Device=>DecodeError::Device}),
             #[cfg(windows)]
             Self::Hardware(decoder)=>decoder.decode(codec,bytes),
             #[cfg(target_os="macos")]
@@ -464,7 +464,7 @@ impl Worker {
                     return;
                 }
             };
-            attach(&mut decoder, current, &shared, &ctx);
+            attach(&mut decoder, current, &shared, &ctx, keep);
             {
                 // Start from the newest keyframe that arrived while the decoder was being made.
                 let mut state=lock.lock().unwrap();
@@ -496,7 +496,7 @@ impl Worker {
                 if fault==Some(AsyncFault::Copies) {
                     let reopened=decoder.reopen_copying(current).is_ok();
                     if reopened {
-                        attach(&mut decoder,current,&shared,&ctx);
+                        attach(&mut decoder,current,&shared,&ctx,keep);
                     } else if current==Codec::Hevc {
                         given_up=true;
                         if let Ok(idle)=Backend::new(Preference::Software,Codec::H264) {decoder=idle;}
@@ -521,7 +521,7 @@ impl Worker {
                     // Frames arriving meanwhile wait, as at the start.
                     lock.lock().unwrap().warming=true;
                     match Backend::new(preference,codec) {
-                        Ok(fresh)=>{decoder=fresh;current=codec;attach(&mut decoder,codec,&shared,&ctx);},
+                        Ok(fresh)=>{decoder=fresh;current=codec;attach(&mut decoder,codec,&shared,&ctx,keep);},
                         Err(_) if codec==Codec::Hevc=>{
                             given_up=true;
                             let mut state=lock.lock().unwrap();
@@ -551,7 +551,7 @@ impl Worker {
                     let mut result = if !cfg!(target_os="linux") && decoder.is_hardware() && !started && !nal::has_parameter_sets(codec,&frame.data) {
                         Err(DecodeError::Invalid)
                     } else {
-                        decoder.decode(&frame.data,codec,frame.header.capture_us,rate,generation)
+                        decoder.decode(&frame.data,codec,frame.header.capture_us,rate,generation,conceal)
                     };
                     secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Decode,timing);
                     if !cfg!(target_os="linux") && decoder.is_hardware() && budget.exceeded(began.elapsed()) {
@@ -653,7 +653,8 @@ impl Worker {
     }
 }
 /// Linux decodes on its pipeline's own threads: pictures go to the window from there.
-fn attach(decoder:&mut Backend,codec:Codec,shared:&Arc<(Mutex<State>,Condvar)>,ctx:&Context) {
+/// `keep`: how many wait there at most.
+fn attach(decoder:&mut Backend,codec:Codec,shared:&Arc<(Mutex<State>,Condvar)>,ctx:&Context,keep:usize) {
     #[cfg(target_os="linux")]
     {
         let (label,gpu_label)=(decoder.label(codec),decoder.gpu_label(codec));
@@ -665,7 +666,7 @@ fn attach(decoder:&mut Backend,codec:Codec,shared:&Arc<(Mutex<State>,Condvar)>,c
                     state.finish(capture_us,&mut image);
                     state.backend=Some(if image.gpu.is_some() {gpu_label} else {label});
                     state.images.push_back(image);
-                    if state.images.len()>2 {state.images.pop_front();}
+                    if state.images.len()>keep {state.images.pop_front();state.skipped+=1;}
                     state.decoded+=1;
                     secpar_stream::timing::mark(secpar_stream::timing::Stage::Decoded);
                     drop(state);
@@ -678,7 +679,7 @@ fn attach(decoder:&mut Backend,codec:Codec,shared:&Arc<(Mutex<State>,Condvar)>,c
         }
     }
     #[cfg(not(target_os="linux"))]
-    let _=(decoder,codec,shared,ctx);
+    let _=(decoder,codec,shared,ctx,keep);
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -885,6 +886,17 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         let output=worker.output();assert!(output.hevc_failed.is_none() && output.error.is_none());
         assert_eq!(until_shown(&worker,Codec::H264,&h264,&mut id).unwrap().1,"H.264 · software");
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn a_picture_still_broken_from_a_lost_frame_is_not_shown() {
+        let packet=openh264::encoder::Encoder::new().unwrap().encode(&openh264::formats::YUVBuffer::from_rgb_source(openh264::formats::RgbSliceU8::new(&[90;128*128*3],(128,128)))).unwrap().to_vec();
+        let worker=Worker::spawn_h264(Context::default(),||linux::Hardware::open("openh264dec").map(Backend::Hardware));
+        let send=|id:u32,conceal| {let mut f=frame(id,true);f.header.capture_us=id as u64*16_667;f.data=packet.clone();f.conceal=conceal;worker.submit(f);std::thread::sleep(Duration::from_millis(60));};
+        for id in 0..5 {send(id,true);}
+        assert_eq!(worker.output().decoded,0);
+        for id in 5..10 {send(id,false);}
+        assert!(worker.output().decoded>=4);
     }
     #[cfg(target_os="linux")]
     #[test]
@@ -1120,7 +1132,7 @@ mod tests {
         fn unsupported_formats_are_reported_not_crashed_on() {
             // The software backend only knows H.264.
             let mut soft=Backend::new(Preference::Software,Codec::H264).unwrap();
-            assert_eq!(soft.decode(&[0,0,0,1,0x40,1],Codec::Hevc,0,60,0).err(),Some(DecodeError::Device));
+            assert_eq!(soft.decode(&[0,0,0,1,0x40,1],Codec::Hevc,0,60,0,false).err(),Some(DecodeError::Device));
         }
         #[test]
         fn a_codec_without_an_installed_decoder_is_a_clean_error() {

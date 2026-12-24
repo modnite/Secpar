@@ -11,7 +11,7 @@ use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicBool, Orderin
 #[derive(Debug)]
 pub enum Failure { Backpressure, Device }
 
-struct Pending { pts: u64, capture_us: u64, generation: u64, submitted: Instant, limit: Duration }
+struct Pending { pts: u64, capture_us: u64, generation: u64, conceal: bool, submitted: Instant, limit: Duration }
 
 #[derive(Default)]
 struct DecodeTimes(VecDeque<(Instant, bool)>);
@@ -142,7 +142,8 @@ impl Hardware {
                 if exceeded && !slow.swap(true, Ordering::AcqRel) {
                     wake_worker();
                 }
-                deliver(frame.generation,frame.capture_us,image);
+                // Still broken from a lost frame: decoded, but not to be seen.
+                if !frame.conceal {deliver(frame.generation,frame.capture_us,image);}
                 Ok(gst::FlowSuccess::Ok)
             })();
             if result.is_err() { failed.store(true, Ordering::Release); wake_worker(); }
@@ -150,6 +151,8 @@ impl Hardware {
         }).build());
         self.asynchronous=true;
     }
+    /// How long the oldest frame may take before the decoder counts as stuck.
+    fn patience(&self)->Duration {Duration::from_millis(if self.warmed.load(Ordering::Relaxed) {250} else {2000})}
     pub fn take_progress(&self)->bool {self.progressed.swap(false,Ordering::Relaxed)}
     /// No picture yet, in the first 3 s: a full queue then is the GPU starting up, not a stall.
     pub fn warming(&self)->bool {!self.warmed.load(Ordering::Relaxed) && self.since.elapsed()<Duration::from_secs(3)}
@@ -181,9 +184,9 @@ impl Hardware {
     pub fn decode(&mut self, bytes:&[u8]) -> Result<Option<Picture>, ()> {
         let capture=self.sequence*16_667;
         self.sequence+=1;
-        self.decode_timed(bytes,capture,60,0).map_err(|_| ())
+        self.decode_timed(bytes,capture,60,0,false).map_err(|_| ())
     }
-    pub fn decode_timed(&mut self, bytes:&[u8], capture_us:u64, fps:u32, generation:u64) -> Result<Option<Picture>, Failure> {
+    pub fn decode_timed(&mut self, bytes:&[u8], capture_us:u64, fps:u32, generation:u64, conceal:bool) -> Result<Option<Picture>, Failure> {
         if self.failed.load(Ordering::Relaxed) {return Err(Failure::Device);}
         if let Some(bus)=self.pipeline.bus() {
             if bus.pop_filtered(&[gst::MessageType::Error]).is_some() {return Err(Failure::Device);}
@@ -193,7 +196,7 @@ impl Hardware {
         if self.input.property::<u64>("current-level-buffers")>=8 {return Err(Failure::Backpressure);}
         if self.asynchronous {
             let queued=self.pending.lock().unwrap();
-            if queued.len()>=8 || queued.front().is_some_and(|p|p.submitted.elapsed()>Duration::from_millis(if self.warmed.load(Ordering::Relaxed) {250} else {2000})) {return Err(Failure::Backpressure);}
+            if queued.len()>=8 || queued.front().is_some_and(|p|p.submitted.elapsed()>self.patience()) {return Err(Failure::Backpressure);}
         }
         let epoch=*self.epoch.get_or_insert(capture_us);
         let pts=capture_us.saturating_sub(epoch).saturating_mul(1000)
@@ -205,7 +208,7 @@ impl Hardware {
         data.set_duration(gst::ClockTime::from_nseconds(1_000_000_000/fps.clamp(1,240) as u64));
         if self.asynchronous {
             // Publish metadata before push_buffer: output may run immediately.
-            self.pending.lock().unwrap().push_back(Pending{pts,capture_us,generation,submitted:Instant::now(),limit:Duration::from_secs_f64(1.5 / fps.clamp(1,240) as f64)});
+            self.pending.lock().unwrap().push_back(Pending{pts,capture_us,generation,conceal,submitted:Instant::now(),limit:Duration::from_secs_f64(1.5 / fps.clamp(1,240) as f64)});
         }
         self.input.push_buffer(buffer).map_err(|_| Failure::Device)?;
         if self.asynchronous {return Ok(None);}
