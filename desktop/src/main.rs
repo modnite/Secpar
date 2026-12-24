@@ -56,7 +56,7 @@ fn main() -> eframe::Result {
     #[cfg(windows)]
     {
         let _ = pc_remote_host::win::sys::register_send_verb();
-        secpar_desktop::remove_old_portable_files();
+        secpar_desktop::settle_portable_files();
         // Crash reports for this app (not the hosting service or server above).
         secpar_desktop::crash::install();
     }
@@ -75,6 +75,8 @@ fn main() -> eframe::Result {
     if !secpar_desktop::instance_linux::acquire() {
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    secpar_desktop::settle_portable_files();
     #[cfg(not(windows))]
     secpar_desktop::crash::install();
     // Connection timing log, so a slow connection can be read off a file.

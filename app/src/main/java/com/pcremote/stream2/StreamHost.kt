@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -80,6 +81,10 @@ private class Wanted(val id: String, val name: String, val own: OwnedComputer?, 
 @Composable
 fun StreamHost(pcId: String, pings: Map<String, List<Int>>, onBack: () -> Unit) {
     val ctx = LocalContext.current
+    DisposableEffect(Unit) {
+        com.pcremote.update.Updater.streamOpened()
+        onDispose { com.pcremote.update.Updater.streamClosed() }
+    }
     val account = remember { AccountRuntime.get(ctx).controller }
     val state by account.state.collectAsState()
     val leave by rememberUpdatedState(onBack)

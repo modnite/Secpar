@@ -30,6 +30,7 @@ tauri-build = { version = "2", features = [], optional = true }
 secpar-host-core = { path = "../../crates/secpar-host-core" }
 secpar-thumb = { path = "../../crates/secpar-thumb" }
 secpar-network = { path = "../../crates/secpar-network", features = ["tls"] }
+secpar-update = { path = "../../crates/secpar-update" }
 base64 = "0.23.1"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "alloc"] }
 igd-next = { version = "0.18.0", default-features = false, features = ["aio_tokio"] }

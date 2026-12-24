@@ -1,24 +1,35 @@
 //! Product-specific update discovery and user-approved installation.
 use eframe::egui;
-use serde_json::Value;
-#[cfg(windows)]
-use serde_json::json;
-use sha2::{Digest, Sha256};
+use secpar_update::{fetch, patch, release::{self, Asset}};
+use serde_json::{json, Value};
 use std::{
-    io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
-    sync::{Arc,Mutex,Condvar},
+    sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, Condvar},
 };
 use tokio::sync::mpsc;
-const FEED: &str = "https://api.github.com/repos/modnite/Secpar/releases?per_page=100";
 pub const CURRENT: &str = env!("SECPAR_RELEASE_TAG");
+/// A copy started again after an update that didn't work gets this, and the version if it's known.
+const FAILED: &str = "--update-failed";
 #[derive(Clone, Debug)]
 struct Release {
     tag: String,
-    url: String,
-    hash: String,
-    size: u64,
+    file: Asset,
+    /// From this version to that one, when the release has it.
+    patch: Option<Asset>,
+}
+/// How far a download is: bytes there, and bytes in all (0 when nothing is downloading).
+#[derive(Default)]
+struct Progress { done: AtomicU64, total: AtomicU64 }
+impl Progress {
+    fn set(&self, done: u64, total: u64) {
+        self.done.store(done, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+    }
+    fn get(&self) -> Option<(u64, u64)> {
+        let total = self.total.load(Ordering::Relaxed);
+        (total > 0).then(|| (self.done.load(Ordering::Relaxed).min(total), total))
+    }
 }
 #[derive(Eq, PartialEq, Ord, PartialOrd, Debug)]
 struct Version([u32; 3], bool, u32, u32);
@@ -67,6 +78,7 @@ fn portable_root() -> Option<PathBuf> {
 pub(crate) fn portable() -> bool {
     portable_root().is_some()
 }
+/// The release file for this copy.
 fn asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") if portable() => Some("Secpar-Windows-x64-portable.zip"),
@@ -81,250 +93,273 @@ fn asset_name() -> Option<&'static str> {
         _ => None,
     }
 }
+/// This copy's entry in the website's releases.json (cloud/site/generate-downloads.mjs).
+fn site_key(name: &str) -> &'static str {
+    match name {
+        "Secpar-Windows-x64-setup.exe" => "windows",
+        "Secpar-Windows-x64-portable.zip" => "windows-portable",
+        "Secpar-Linux-x64.AppImage" => "linux",
+        "Secpar-Linux-x64-portable.tar.gz" => "linux-portable",
+        "Secpar-Linux-x64.pkg.tar.zst" => "arch",
+        "Secpar-macOS-Intel.tar.gz" => "mac-x64",
+        _ => "mac-arm64",
+    }
+}
+/// Whether someone on `current` is offered `tag`: newer, and never a preview after a release.
+fn newer(tag: &str, current: &str) -> bool {
+    match (version(tag), version(current)) {
+        (Some(v), Some(current)) => v > current && (v.1 || !current.1),
+        _ => false,
+    }
+}
 fn select(body: &Value, name: &str, current: &str) -> Option<Release> {
-    let current = version(current)?;
     body.as_array()?
         .iter()
+        .filter(|r| !r["draft"].as_bool().unwrap_or(false))
         .filter_map(|r| {
-            if r["draft"].as_bool().unwrap_or(false) {
-                return None;
-            }
-            let tag = r["tag_name"].as_str()?;
-            let v = version(tag)?;
-            if v <= current || (current.1 && !v.1) {
-                return None;
-            }
-            let a = r["assets"]
-                .as_array()?
-                .iter()
-                .find(|a| a["name"].as_str() == Some(name))?;
-            let url = a["browser_download_url"].as_str()?;
-            if url != format!("https://github.com/modnite/Secpar/releases/download/{tag}/{name}") {
-                return None;
-            }
-            let hash = a["digest"].as_str()?.strip_prefix("sha256:")?;
-            if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
-                return None;
-            }
-            let size = a["size"].as_u64()?;
-            if size == 0 || size > 500_000_000 {
-                return None;
-            }
-            Some((
-                v,
-                Release {
-                    tag: tag.into(),
-                    url: url.into(),
-                    hash: hash.to_ascii_lowercase(),
-                    size,
-                },
-            ))
+            let tag = r["tag_name"].as_str().filter(|t| newer(t, current))?;
+            let file = release::asset(r, name, 500_000_000)?;
+            Some((version(tag)?, Release { tag: tag.into(), file, patch: release::patch(r, name, current) }))
         })
         .max_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, r)| r)
 }
-fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .user_agent("Secpar-updater")
-        .build()
-        .map_err(|_| "Could not start updater".into())
-}
-/// GitHub answers a share of anonymous requests with 429 or 5xx during bad spells. Retrying
-/// a few times with a growing pause rides those out instead of failing the whole check.
-async fn get(url: &str, timeout: Option<Duration>, pause: Duration) -> Result<reqwest::Response, String> {
-    let client = client()?;
-    let mut attempt = 0u32;
-    loop {
-        let mut request = client.get(url);
-        if let Some(t) = timeout {
-            request = request.timeout(t);
-        }
-        let outcome = request.send().await;
-        let retry = match &outcome {
-            Ok(r) => r.status().is_server_error() || r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS,
-            Err(_) => true,
-        };
-        attempt += 1;
-        if !retry || attempt >= 4 {
-            return outcome.and_then(|r| r.error_for_status()).map_err(|e| e.to_string());
-        }
-        tokio::time::sleep(pause * attempt).await;
-    }
-}
+/// The website says in 2 KB whether there is anything newer. If there is, GitHub gives that one
+/// release. GitHub's list of every release is only asked when one of them doesn't answer.
 async fn check() -> Result<Option<Release>, String> {
     let Some(name) = asset_name() else {
         return Ok(None);
     };
-    let mut response = get(FEED, Some(Duration::from_secs(20)), Duration::from_secs(2))
-        .await
-        .map_err(|e| if e.contains("403") || e.contains("429") { "Too many checks, try later" } else { "Couldn't check for updates" })?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "Incomplete update response")?
-    {
-        if bytes.len() + chunk.len() > 4_000_000 {
-            return Err("Update response too large".into());
+    if let Some(tag) = fetch::json(release::SITE, 100_000, 2).await.ok().and_then(|site| release::site_tag(&site, site_key(name))) {
+        if !newer(&tag, CURRENT) {
+            return Ok(None);
         }
-        bytes.extend_from_slice(&chunk);
+        if let Some(url) = release::tag_url(&tag) {
+            if let Ok(one) = fetch::json(&url, 1_000_000, 4).await {
+                if let Some(found) = select(&json!([one]), name, CURRENT) {
+                    return Ok(Some(found));
+                }
+            }
+        }
     }
-    let releases = serde_json::from_slice(&bytes).map_err(|_| "Invalid update response")?;
-    Ok(select(&releases, name, CURRENT))
+    let feed = fetch::json(release::FEED, 4_000_000, 4)
+        .await
+        .map_err(|e| if e == "403" || e == "429" { "Too many checks, try later" } else { "Couldn't check for updates" })?;
+    Ok(select(&feed, name, CURRENT))
 }
-async fn download(r: Release) -> Result<PathBuf, String> {
+/// Where downloaded updates wait.
+fn updates_dir() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
-    let directory = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+    return Some(std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
-        .ok_or("No user update directory is available")?.join("secpar/updates");
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))?
+        .join("secpar/updates"));
     #[cfg(not(target_os = "linux"))]
-    let directory = std::env::var_os("LOCALAPPDATA")
+    Some(std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("Secpar/updates");
-    std::fs::create_dir_all(&directory).map_err(|_| "Could not create update folder")?;
+        .join("Secpar/updates"))
+}
+/// The version a downloaded file is for: `Secpar-v4.4.1.exe`, `Secpar-v4.4.1.patch.part`, or with
+/// a long number after the version, as files were named up to 4.4.0.
+fn version_of_download(name: &str) -> Option<Version> {
+    let mut rest = name.strip_prefix("Secpar-")?;
+    for end in [".part", ".patch", ".exe", ".zip", ".tar.gz", ".pkg.tar.zst", ".pkg.tar", ".AppImage", ".tar"] {
+        rest = rest.strip_suffix(end).unwrap_or(rest);
+    }
+    version(rest).or_else(|| rest.rsplit_once('-').filter(|(_, n)| n.len() > 12 && n.bytes().all(|b| b.is_ascii_digit())).and_then(|(tag, _)| version(tag)))
+}
+/// Deletes the downloads `unwanted` picks by version. Files that aren't Secpar's downloads stay.
+fn remove_downloads(directory: &Path, unwanted: impl Fn(&Version) -> bool) {
+    for item in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        if item.file_name().to_str().and_then(version_of_download).is_some_and(|v| unwanted(&v)) {
+            let _ = std::fs::remove_file(item.path());
+        }
+    }
+}
+/// Where an installed file named in a patch is on this computer.
+fn installed_file(path: &str) -> Option<PathBuf> {
+    if let Some(root) = portable_root() { return Some(root.join(path)); }
+    if packaged() { return Some(Path::new("/").join(path)); }
+    #[cfg(target_os = "macos")]
+    return Some(mac_bundle_of(&std::env::current_exe().ok()?)?.join(path.strip_prefix("Secpar.app/")?));
+    // The AppImage is one file, and the patch is made from it.
+    #[cfg(not(target_os = "macos"))]
+    std::env::var_os("APPIMAGE").map(PathBuf::from)
+}
+/// Gets the update ready to install and returns its file: rebuilt from a patch when the release has
+/// one for this version and every installed file is as it came, downloaded whole otherwise.
+async fn download(r: &Release, directory: &Path, locate: impl Fn(&str) -> Option<PathBuf>, progress: &Progress) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(directory).map_err(|_| "Could not create update folder")?;
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
-        let metadata = std::fs::symlink_metadata(&directory).map_err(|_| "Invalid update folder")?;
+        let metadata = std::fs::symlink_metadata(directory).map_err(|_| "Invalid update folder")?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() { return Err("Invalid update folder".into()); }
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).map_err(|_| "Could not protect update folder")?;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).map_err(|_| "Could not protect update folder")?;
     }
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let suffix = if portable() {
-        if cfg!(windows) { "zip" } else { "tar.gz" }
-    } else if cfg!(windows) {
-        "exe"
-    } else if cfg!(target_os = "macos") {
-        "tar.gz"
-    } else if packaged() {
-        "pkg.tar.zst"
-    } else {
-        "AppImage"
-    };
-    let path = directory.join(format!("Secpar-{}-{nonce}.{suffix}", r.tag));
-    let result = async {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|_| "Could not save update")?;
-        let mut response = get(&r.url, None, Duration::from_secs(2))
-            .await
-            .map_err(|_| "Download failed")?;
-        let mut hash = Sha256::new();
-        let mut count = 0u64;
-        while let Some(chunk) = response.chunk().await.map_err(|_| "Download interrupted")? {
-            count += chunk.len() as u64;
-            if count > r.size {
-                return Err("Unexpected download size".into());
+    // Only this version's download is kept, finished or not.
+    if let Some(wanted) = version(&r.tag) { remove_downloads(directory, |v| *v != wanted); }
+    let name = r.file.url.rsplit('/').next().unwrap_or_default();
+    let kinds = [".pkg.tar.zst", ".tar.gz", ".zip", ".exe", ".AppImage"];
+    let kind = kinds.iter().find(|k| name.ends_with(**k)).copied().unwrap_or_default();
+    let whole = directory.join(format!("Secpar-{}{kind}", r.tag));
+    // A download of the whole file that was already under way is finished rather than replaced.
+    if let Some(small) = r.patch.as_ref().filter(|_| !fetch::matches(&whole, &r.file) && !fetch::part(&whole).exists()) {
+        let path = directory.join(format!("Secpar-{}.patch", r.tag));
+        progress.set(0, small.size);
+        let got = fetch::download(small, &path, |done| progress.set(done, small.size)).await;
+        progress.set(0, 0);
+        match got {
+            Ok(()) => {
+                let rebuilt = directory.join(format!("Secpar-{}{}", r.tag, kind.trim_end_matches(".gz").trim_end_matches(".zst")));
+                let made = std::fs::read(&path).map_err(|_| "Could not read the update".to_string())
+                    .and_then(|bytes| patch::apply(&bytes, locate));
+                let _ = std::fs::remove_file(&path);
+                match made {
+                    Ok(bytes) => {
+                        if let Err(e) = std::fs::write(&rebuilt, bytes) {
+                            let _ = std::fs::remove_file(&rebuilt);
+                            return Err(if e.kind() == std::io::ErrorKind::StorageFull { "Not enough space" } else { "Could not save update" }.into());
+                        }
+                        return Ok(rebuilt);
+                    }
+                    Err(why) => eprintln!("update: {why}; downloading the whole file"),
+                }
             }
-            hash.update(&chunk);
-            file.write_all(&chunk)
-                .map_err(|_| "Could not save update")?;
+            // The whole file would meet the same trouble. The next press goes on with the patch.
+            Err(e) if e == "Download interrupted" || e == "Not enough space" => return Err(e),
+            Err(e) => eprintln!("update: patch: {e}; downloading the whole file"),
         }
-        file.sync_all().map_err(|_| "Could not save update")?;
-        if count != r.size || format!("{:x}", hash.finalize()) != r.hash {
-            return Err("Download failed its check".into());
-        }
-        Ok(path.clone())
     }
-    .await;
-    if result.is_err() {
-        let _ = std::fs::remove_file(&path);
-    }
+    progress.set(0, r.file.size);
+    let got = fetch::download(&r.file, &whole, |done| progress.set(done, r.file.size)).await;
+    progress.set(0, 0);
+    got.map(|()| whole)
+}
+/// A portable copy: the new version is unpacked beside the running one and started once to see that
+/// it runs, then the files trade places (secpar_update::swap). Anything that fails before the end
+/// leaves the copy as it was. Settings live in the user's profile, as for an installed copy.
+fn place_portable_update(archive: &Path, root: &Path) -> Result<(), String> {
+    use secpar_update::swap;
+    let staged = swap::staging(root)?;
+    let result = unpack_portable(archive, &staged).and_then(|()| {
+        let program = staged.join(if cfg!(windows) { "secpar-desktop.exe" } else { "secpar" });
+        if !starts(&program) { return Err("The new version doesn't start here".into()); }
+        swap::swap(root)
+    });
+    if result.is_err() { swap::settle(root); }
     result
 }
-/// A portable copy: once this process has ended, the new archive is unpacked over the copy's
-/// folder (its own folder "Secpar" inside it is stripped) and the app opens again. Settings live
-/// in the user's profile, as for an installed copy, so nothing else changes.
-fn launch_portable_update(path: &std::path::Path, root: &std::path::Path) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        const SCRIPT: &str = "n=0; while kill -0 \"$1\" 2>/dev/null; do n=$((n+1)); [ \"$n\" -lt 200 ] || exit 1; sleep 0.1; done
-tar -xzf \"$2\" -C \"$3\" --strip-components=1 || exit 1
-rm -f \"$2\"
-exec setsid -f \"$3/secpar\" --restarted </dev/null >/dev/null 2>&1";
-        std::process::Command::new("/bin/sh")
-            .args(["-c", SCRIPT, "secpar-update", &std::process::id().to_string()])
-            .arg(path).arg(root)
-            .spawn()
-            .map_err(|_| "Could not start the update")?;
-        Ok(())
-    }
+/// Runs a new version once with --warmup, which exits at once: whether it can start here at all.
+fn starts(program: &Path) -> bool {
+    let mut command = std::process::Command::new(program);
+    command.arg("--warmup").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
-        apply_portable_update(path, root)?;
-        let _ = std::fs::remove_file(path);
-        // The new copy waits for this one to close (it is started with --restarted).
-        std::process::Command::new(root.join("secpar-desktop.exe"))
-            .arg("--restarted")
-            .spawn()
-            .map_err(|_| "Could not start the update")?;
-        Ok(())
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // no console window
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let _ = (path, root);
-        Err("Portable copies are made for Windows and Linux".into())
+    let Ok(mut child) = command.spawn() else { return false };
+    // Defender may scan a new program for a while the first time it runs.
+    let until = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            _ => { let _ = child.kill(); return false; }
+        }
     }
 }
-/// Unpacks the portable zip over `root` from this process. Windows lets a running program's file
-/// be renamed but not replaced, so each file that is there already is first moved aside to
-/// `*.old`; the new copy removes those when it starts ([remove_old_portable_files]).
+/// The portable archive's files into `folder`, without the archive's own top folder.
+#[cfg(unix)]
+fn unpack_portable(archive: &Path, folder: &Path) -> Result<(), String> {
+    let out = std::process::Command::new("tar").env("LC_ALL", "C").arg("-xf").arg(archive).arg("-C").arg(folder)
+        .args(["--strip-components=1", "--no-same-owner"]).output().map_err(|_| "Could not unpack the update")?;
+    if out.status.success() { return Ok(()); }
+    Err(if String::from_utf8_lossy(&out.stderr).contains("No space left") { "Not enough space" } else { "Could not unpack the update" }.into())
+}
 #[cfg(windows)]
-fn apply_portable_update(archive: &std::path::Path, root: &std::path::Path) -> Result<(), String> {
+fn unpack_portable(archive: &Path, folder: &Path) -> Result<(), String> {
     let zip = std::fs::read(archive).map_err(|_| "Could not read the update")?;
-    let files = crate::unzip::files(&zip).ok_or("Update file damaged")?;
-    let mut placed = Vec::new();
-    for entry in &files {
-        let target = crate::unzip::target(root, &entry.name).ok_or("Update file damaged")?;
-        placed.push((target, &entry.data));
-    }
-    if !placed.iter().any(|(t, _)| t.file_name().is_some_and(|n| n == "secpar-desktop.exe")) {
-        return Err("Update file damaged".into());
-    }
-    for (target, data) in placed {
+    for entry in crate::unzip::files(&zip).ok_or("Update file damaged")? {
+        let target = crate::unzip::target(folder, &entry.name).ok_or("Update file damaged")?;
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|_| "Could not write the update")?;
+            std::fs::create_dir_all(parent).map_err(|e| secpar_update::swap::place_error(&e))?;
         }
-        if target.exists() {
-            // A name of its own: an older aside may still be held by a program that is closing.
-            let mut aside = target.clone().into_os_string();
-            aside.push(format!(".{}.old", std::process::id()));
-            std::fs::rename(&target, &aside).map_err(|_| "Could not replace Secpar's files")?;
-        }
-        std::fs::write(&target, data).map_err(|_| "Could not write the update")?;
+        std::fs::write(&target, &entry.data).map_err(|e| secpar_update::swap::place_error(&e))?;
     }
     Ok(())
 }
-/// Removes the `*.old` files a portable update left beside the running copy.
-#[cfg(windows)]
-pub fn remove_old_portable_files() {
-    fn sweep(dir: &std::path::Path, depth: u32) {
-        let Ok(items) = std::fs::read_dir(dir) else { return };
-        for item in items.flatten() {
-            let path = item.path();
-            if path.is_dir() && depth < 3 {
-                sweep(&path, depth + 1);
-            } else if path.extension().is_some_and(|e| e == "old") {
-                let _ = std::fs::remove_file(&path);
+/// Opens the version that was just put in place; it waits for this one to close.
+fn start_portable(root: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    let started = std::process::Command::new(root.join("secpar-desktop.exe")).arg("--restarted").spawn();
+    #[cfg(not(windows))]
+    let started = std::process::Command::new("/bin/sh")
+        .args(["-c", "n=0; while kill -0 \"$1\" 2>/dev/null; do n=$((n+1)); [ \"$n\" -lt 200 ] || exit 1; sleep 0.1; done
+exec setsid -f \"$2/secpar\" --restarted </dev/null >/dev/null 2>&1", "secpar-update", &std::process::id().to_string()])
+        .arg(root).spawn();
+    if started.is_err() {
+        secpar_update::swap::undo(root)?;
+        return Err("Could not start the update".into());
+    }
+    Ok(())
+}
+static PUT_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When a portable copy starts: throws away what the last update replaced, or puts it back if that
+/// update was cut off halfway. Only the one running copy may call this.
+pub fn settle_portable_files() {
+    let Some(root) = portable_root() else { return };
+    if secpar_update::swap::settle(&root) { PUT_BACK.store(true, Ordering::Relaxed); }
+    // Up to 4.4.0 the replaced files were left beside the new ones.
+    #[cfg(windows)]
+    {
+        fn sweep(dir: &Path, depth: u32) {
+            let Ok(items) = std::fs::read_dir(dir) else { return };
+            for item in items.flatten() {
+                let path = item.path();
+                if path.is_dir() && depth < 3 {
+                    sweep(&path, depth + 1);
+                } else if path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".old")).and_then(|n| n.rsplit_once('.'))
+                    .is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())) {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         }
-    }
-    if let Some(root) = portable_root() {
         sweep(&root, 0);
     }
 }
-fn launch_installer(path: &std::path::Path) -> Result<(), String> {
-    if let Some(root) = portable_root() {
-        return launch_portable_update(path, &root);
+/// The update that didn't work, for the update row: one that put the old version back before this
+/// start, or one Windows Setup rolled back.
+fn failed_update() -> Option<String> {
+    let mut args = std::env::args().skip_while(|a| a != FAILED);
+    if args.next().is_some() {
+        return Some(match args.next().filter(|v| version(v).is_some()) { Some(v) => format!("{} didn't install", shown(&v)), None => "Update didn't install".into() });
     }
+    #[cfg(windows)]
+    if let Some(v) = rolled_back_version() {
+        let tag = format!("v{v}");
+        if newer(&tag, CURRENT) { return Some(format!("{} didn't install", shown(&tag))); }
+    }
+    PUT_BACK.load(Ordering::Relaxed).then(|| "Update didn't install".into())
+}
+/// Windows Setup notes the version it had to take back out, without the v.
+#[cfg(windows)]
+fn rolled_back_version() -> Option<String> {
+    use windows::{core::w, Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ}};
+    let mut text = [0u16; 64];
+    let mut size = size_of_val(&text) as u32;
+    // SAFETY: the buffer and its size in bytes belong together and outlive the call.
+    let read = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, w!("Software\\modnite\\Secpar"), w!("FailedVersion"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut size)) };
+    read.is_ok().then(|| String::from_utf16_lossy(&text[..(size as usize / 2).saturating_sub(1).min(text.len())]))
+}
+/// Installs `tag` from its downloaded file. A portable copy's files are already in place by now.
+fn launch_installer(path: &Path, tag: &str) -> Result<(), String> {
+    if let Some(root) = portable_root() {
+        return start_portable(&root);
+    }
+    let _ = tag;
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -333,22 +368,28 @@ fn launch_installer(path: &std::path::Path) -> Result<(), String> {
             // Once this process has ended: pacman installs the package after the system password
             // prompt, and Secpar opens again, the old version if the prompt was cancelled.
             const SCRIPT: &str = "n=0; while kill -0 \"$1\" 2>/dev/null; do n=$((n+1)); [ \"$n\" -lt 200 ] || exit 1; sleep 0.1; done
-pkexec /usr/bin/pacman -U --noconfirm \"$2\"
-exec /usr/bin/secpar-desktop --restarted";
+pkexec /usr/bin/pacman -U --noconfirm \"$2\" && exec /usr/bin/secpar-desktop --restarted
+exec /usr/bin/secpar-desktop --restarted --update-failed \"$3\"";
             std::process::Command::new("/bin/sh")
                 .args(["-c", SCRIPT, "secpar-update", &std::process::id().to_string()])
-                .arg(path)
+                .arg(path).arg(tag)
                 .spawn()
                 .map_err(|_| "Could not start the update")?;
             return Ok(());
         }
-        std::process::Command::new(path).args(["--install", "--replace", &std::process::id().to_string()])
+        // The new AppImage installs itself and opens. If it can't, this one opens again.
+        const SCRIPT: &str = "\"$2\" --install --replace \"$1\" && exit 0
+[ -n \"$4\" ] || exit 1
+exec env -u LD_LIBRARY_PATH -u APPDIR -u APPIMAGE -u ARGV0 -u OWD setsid -f \"$4\" --restarted --update-failed \"$3\" </dev/null >/dev/null 2>&1";
+        std::process::Command::new("/bin/sh")
+            .args(["-c", SCRIPT, "secpar-update", &std::process::id().to_string()])
+            .arg(path).arg(tag).arg(std::env::var_os("APPIMAGE").unwrap_or_default())
             .spawn().map_err(|_| "Could not start the update")?;
         Ok(())
     }
     #[cfg(target_os = "macos")]
     {
-        launch_mac_update(path)
+        launch_mac_update(path, tag)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     open::that(path).map_err(|_| "Could not start the installer".into())
@@ -362,10 +403,11 @@ fn mac_bundle_of(exe: &std::path::Path) -> Option<PathBuf> {
 /// macOS: once this process has ended, the new archive's Secpar.app takes the place of the one
 /// running now (under the same name, wherever it was put), and Secpar opens again. The archive
 /// was downloaded by Secpar itself, so it carries no quarantine flag and opens without Gatekeeper
-/// asking again. A folder the user may not write to (a standard account and /Applications) gets
+/// asking again. The new app is started once first, and if anything fails the old one stays and
+/// opens again. A folder the user may not write to (a standard account and /Applications) gets
 /// the archive opened in Finder instead.
 #[cfg(target_os = "macos")]
-fn launch_mac_update(path: &std::path::Path) -> Result<(), String> {
+fn launch_mac_update(path: &Path, tag: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|_| "Could not find Secpar's app")?;
     let bundle = mac_bundle_of(&exe).ok_or("Secpar is not running from Secpar.app. Download the update from secpar.win.")?;
     let folder = bundle.parent().ok_or("Could not find Secpar's folder")?;
@@ -376,19 +418,22 @@ fn launch_mac_update(path: &std::path::Path) -> Result<(), String> {
     }
     let _ = std::fs::remove_dir(&probe);
     const SCRIPT: &str = "n=0; while kill -0 \"$1\" 2>/dev/null; do n=$((n+1)); [ \"$n\" -lt 200 ] || exit 1; sleep 0.1; done
-app=\"$3\"; tmp=$(mktemp -d \"$(dirname \"$app\")/.secpar-update.XXXXXX\") || exit 1
-if tar -xzf \"$2\" -C \"$tmp\" && [ -d \"$tmp/Secpar/Secpar.app\" ]; then
-  rm -rf \"$app.old\"
-  if mv \"$app\" \"$app.old\"; then
-    mv \"$tmp/Secpar/Secpar.app\" \"$app\" || mv \"$app.old\" \"$app\"
+app=\"$3\"; ok=
+if tmp=$(mktemp -d \"$(dirname \"$app\")/.secpar-update.XXXXXX\"); then
+  new=\"$tmp/Secpar/Secpar.app\"
+  if tar -xf \"$2\" -C \"$tmp\" && \"$new/Contents/MacOS/SecparDesktop\" --warmup; then
+    rm -rf \"$app.old\"
+    if mv \"$app\" \"$app.old\"; then
+      if mv \"$new\" \"$app\"; then ok=1; else mv \"$app.old\" \"$app\"; fi
+    fi
   fi
-  rm -rf \"$app.old\"
+  rm -rf \"$tmp\"
 fi
-rm -rf \"$tmp\" \"$2\"
-exec /usr/bin/open \"$app\" --args --restarted";
+if [ -n \"$ok\" ]; then rm -rf \"$app.old\" \"$2\"; exec /usr/bin/open \"$app\" --args --restarted; fi
+exec /usr/bin/open \"$app\" --args --restarted --update-failed \"$4\"";
     std::process::Command::new("/bin/sh")
         .args(["-c", SCRIPT, "secpar-update", &std::process::id().to_string()])
-        .arg(path).arg(&bundle)
+        .arg(path).arg(&bundle).arg(tag)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|_| "Could not start the update")?;
@@ -397,8 +442,11 @@ exec /usr/bin/open \"$app\" --args --restarted";
 enum ResultEvent {
     Checked(Result<Option<Release>, String>),
     BackgroundChecked(Result<Option<Release>,String>),
+    /// Ready to install: the update's file, and for a portable copy its files are in place too.
     Downloaded(Result<PathBuf, String>),
-    Installed(Result<String, String>),
+    /// The hosting service could not install it. When it can, the installer closes this window.
+    #[cfg(windows)]
+    InstallFailed(String),
 }
 pub struct Panel {
     tx: mpsc::UnboundedSender<ResultEvent>,
@@ -408,8 +456,12 @@ pub struct Panel {
     ready: Option<PathBuf>,
     busy: bool,
     /// The silent install failed, so the downloaded installer is offered instead.
+    #[cfg(windows)]
     fallback: bool,
     message: String,
+    progress: Arc<Progress>,
+    /// What the last update that didn't work left to say, until the next try.
+    notice: Option<String>,
     /// Install and restart was pressed before the package finished downloading.
     install_when_ready: bool,
     /// The last check failed: its message is shown in place of "Up to date".
@@ -435,8 +487,11 @@ impl Panel {
             stop:Arc::default(),
             ready: None,
             busy: false,
+            #[cfg(windows)]
             fallback: false,
             message: String::new(),
+            progress: Arc::default(),
+            notice: failed_update(),
             install_when_ready: false,
             failed: false,
             checked: None,
@@ -458,12 +513,19 @@ impl Panel {
                 "checking" => { panel.busy = true; panel.message = "Checking…".into(); }
                 "failed" => { panel.failed = true; panel.message = "Couldn't check for updates".into(); }
                 "limit" => { panel.failed = true; panel.message = "Too many checks, try later".into(); }
-                _ => panel.release = Some(Release { tag: "v4.2.18".into(), url: String::new(), hash: String::new(), size: 100 }),
+                _ => {
+                    panel.release = Some(Release { tag: "v4.2.18".into(), file: Asset { url: String::new(), sha256: String::new(), size: 100 }, patch: None });
+                    if state == "downloading" { panel.busy = true; panel.progress.set(6_600_000, 10_628_543); }
+                    if state == "installing" { panel.busy = true; panel.message = "Installing…".into(); }
+                    if state == "undone" { panel.notice = Some("4.2.18 didn't install".into()); }
+                }
             }
         }
         if !cfg!(feature="ui-review") {
             let tx=panel.tx.clone();let stop=panel.stop.clone();
             std::thread::spawn(move|| {
+                // What this version and older ones were installed from isn't needed any more.
+                if let (Some(directory), Some(current)) = (updates_dir(), version(CURRENT)) { remove_downloads(&directory, |v| *v <= current); }
                 let Ok(runtime)=tokio::runtime::Builder::new_current_thread().enable_all().build() else {return};
                 loop {
                     if *stop.0.lock().unwrap(){break;}
@@ -506,15 +568,18 @@ impl Panel {
     fn start_silent_install(&mut self, ctx: &egui::Context) {
         let Some(release) = self.release.clone() else { return };
         self.busy = true;
+        self.notice = None;
         self.message = "Installing…".into();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        let progress = self.progress.clone();
         std::thread::spawn(move || {
-            let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
-                .map_err(|_| "Could not start updater".to_string())
-                .and_then(|rt| rt.block_on(crate::local_host::call_for("install_update", json!({"tag": release.tag, "reopen": true}), 240)))
-                .map(|v| v.as_str().unwrap_or_default().to_string());
-            let _ = tx.send(ResultEvent::Installed(result));
+            let why = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt.block_on(silent_install(&release.tag, &progress, &ctx)),
+                Err(_) => "Could not start updater".into(),
+            };
+            progress.set(0, 0);
+            let _ = tx.send(ResultEvent::InstallFailed(why));
             ctx.request_repaint();
         });
     }
@@ -555,14 +620,10 @@ impl Panel {
                 }
                 ResultEvent::Downloaded(Ok(path)) => {
                     self.ready = Some(path);
-                    self.message = "Downloaded".into();
+                    self.message.clear();
                 }
-                ResultEvent::Installed(Ok(version)) => {
-                    // The installer closes this window. Stay busy until it does.
-                    self.busy = true;
-                    self.message = format!("Installing {}…", shown(&version));
-                }
-                ResultEvent::Installed(Err(e)) => {
+                #[cfg(windows)]
+                ResultEvent::InstallFailed(e) => {
                     // The full installer asks for approval on a screen a stream cannot show, and
                     // removes the old version first: only offer it to someone at this PC.
                     self.fallback = true;
@@ -577,10 +638,24 @@ impl Panel {
     /// The bool asks for a spinner beside it.
     fn state(&self) -> (String, egui::Color32, bool) {
         use crate::design;
+        if let (true, Some(_), Some(r)) = (self.busy, self.progress.get(), &self.release) { return (format!("Downloading {}", shown(&r.tag)), design::c().muted, false); }
         if self.busy { return (self.message.clone(), design::c().muted, true); }
         if self.failed { return (self.message.clone(), design::c().warn, false); }
+        if let Some(notice) = &self.notice { return (notice.clone(), design::c().warn, false); }
         if self.release.is_some() { return ("Update ready".into(), design::c().accent, false); }
         if self.checked.is_some() { ("Up to date".into(), design::c().muted, false) } else { ("Not checked yet".into(), design::c().muted, false) }
+    }
+    /// The bar of a running download, with how much of it is there.
+    fn progress_ui(&self, ui: &mut egui::Ui) {
+        use crate::design;
+        let Some((done, total)) = self.progress.get().filter(|_| self.busy) else { return };
+        design::progress(ui, done as f32 / total as f32);
+        ui.horizontal(|ui| {
+            let small = |text: String| egui::RichText::new(text).size(12.).color(design::c().muted);
+            ui.label(small(format!("{}%", done * 100 / total)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(small(amount(done, total))));
+        });
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
     /// Settings, General, About: the logo, the version, the update check and help.
     pub fn about_ui(&mut self, ui: &mut egui::Ui, wordmark: egui::TextureId) {
@@ -603,12 +678,13 @@ impl Panel {
                     // The one mint button on this page, and only while an update waits.
                     let size = egui::vec2(104., design::CONTROL);
                     if let Some(r) = &self.release {
-                        if ui.add(design::pill(&format!("Install {}", shown(&r.tag)), true).min_size(size)).clicked() { self.open = true; }
+                        if ui.add_enabled(!self.busy, design::pill(&format!("Install {}", shown(&r.tag)), true).min_size(size)).clicked() { self.open = true; }
                     } else if ui.add_enabled(!self.busy, design::pill("Check now", false).min_size(size)).clicked() {
                         self.start_check(ui.ctx());
                     }
                 });
             });
+            self.progress_ui(ui);
             design::row(ui, "Help", |ui| {
                 if ui.add(design::pill("Open help", false).min_size(egui::vec2(104., design::CONTROL))).clicked() { let _ = open::that("https://secpar.win/help/"); }
             });
@@ -637,8 +713,9 @@ impl Panel {
         ui.fonts_mut(|f| f.layout_no_wrap(text, egui::FontId::proportional(13.), egui::Color32::WHITE)).size().x + 34.
     }
     /// The downloaded installer runs; this copy ends where it has to for the files to be replaced.
-    fn install_ready(&mut self, ctx: &egui::Context, path: &std::path::Path) {
-        self.message = match launch_installer(path) {
+    fn install_ready(&mut self, ctx: &egui::Context, path: &Path) {
+        let tag = self.release.as_ref().map(|r| r.tag.clone()).unwrap_or_default();
+        self.message = match launch_installer(path, &tag) {
             Ok(()) => {
                 #[cfg(target_os = "linux")]
                 crate::tray::quit(ctx);
@@ -657,19 +734,32 @@ impl Panel {
                 else if cfg!(windows) && !portable() { "Approve the installer".into() }
                 else { "Restarting…".into() }
             }
-            Err(e) => e,
+            Err(e) => { self.failed = true; e }
         };
     }
     fn start_download(&mut self, ctx: &egui::Context) {
-        let Some(r) = self.release.clone() else { return };
+        let Some(mut r) = self.release.clone() else { return };
+        // On an installed Windows copy patches are the hosting service's job. This is the way round it.
+        if cfg!(windows) && !portable() { r.patch = None; }
         self.busy = true;
         self.install_when_ready = true;
-        self.message = "Downloading…".into();
+        self.failed = false;
+        self.notice = None;
+        self.message = "Installing…".into();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        let progress = self.progress.clone();
         std::thread::spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
-                .map_err(|_| "Could not start updater".into()).and_then(|rt| rt.block_on(download(r)));
+                .map_err(|_| "Could not start updater".to_string())
+                .and_then(|rt| {
+                    let directory = updates_dir().ok_or("No user update directory is available")?;
+                    rt.block_on(download(&r, &directory, installed_file, &progress))
+                })
+                .and_then(|path| match portable_root() {
+                    Some(root) => place_portable_update(&path, &root).map(|()| { let _ = std::fs::remove_file(&path); path }),
+                    None => Ok(path),
+                });
             let _ = tx.send(ResultEvent::Downloaded(result));
             ctx.request_repaint();
         });
@@ -690,19 +780,23 @@ impl Panel {
         let modal = egui::Modal::new(egui::Id::new("updates")).frame(design::surface().inner_margin(20).corner_radius(12)).show(ctx, |ui| {
             ui.set_width(340_f32.min(ctx.content_rect().width() - 64.));
             ui.spacing_mut().item_spacing.y = 8.;
+            // While it downloads the title says so, and the bar stands in for the state line.
+            let downloading = self.busy && self.progress.get().is_some();
             let title = match &self.release {
+                Some(r) if downloading => format!("Downloading {}", shown(&r.tag)),
                 Some(r) => format!("Secpar {} is ready", shown(&r.tag)),
                 None => format!("Secpar {}", shown(CURRENT)),
             };
             ui.label(egui::RichText::new(title).font(design::display(20.)).color(design::c().text));
             // One state line: progress, a result or an error. The title already names a waiting update.
             let (state, colour, spinning) = self.state();
-            if self.release.is_none() || self.busy || self.failed {
+            if !downloading && (self.release.is_none() || self.busy || self.failed || self.notice.is_some()) {
                 ui.horizontal(|ui| {
                     if spinning { ui.add(egui::Spinner::new().size(12.)); }
                     ui.label(egui::RichText::new(state).size(13.).color(colour));
                 });
             }
+            self.progress_ui(ui);
             if self.release.is_some() {
                 if streaming { ui.label(egui::RichText::new("In a stream").size(13.).color(design::c().warn)); }
                 if !watching.is_empty() {
@@ -736,6 +830,34 @@ impl Panel {
         if close || (modal.should_close() && !self.busy) { self.open = false; }
     }
 }
+/// "6.6 of 10.6 MB".
+fn amount(done: u64, total: u64) -> String { format!("{:.1} of {:.1} MB", done as f64 / 1e6, total as f64 / 1e6) }
+/// Has the hosting service download and install `tag`, showing its progress. It ends only when that
+/// failed, with the reason: an install that works closes this window first.
+#[cfg(windows)]
+async fn silent_install(tag: &str, progress: &Progress, ctx: &egui::Context) -> String {
+    use crate::local_host::call_for;
+    // The service gives up on a download that stands still, so this only has to be long enough.
+    let install = call_for("install_update", json!({"tag": tag, "reopen": true}), 6 * 3600);
+    tokio::pin!(install);
+    let mut every = tokio::time::interval(Duration::from_millis(250));
+    let mut started = false;
+    loop {
+        tokio::select! {
+            answer = &mut install, if !started => match answer {
+                Ok(_) => { started = true; progress.set(0, 0); ctx.request_repaint(); }
+                Err(e) => return e,
+            },
+            _ = every.tick() => {
+                // Setup stops the service while it works, so no answer here is no failure.
+                let Ok(now) = call_for("update_progress", json!({}), 5).await else { tokio::time::sleep(Duration::from_secs(1)).await; continue };
+                if started && now["failed"].as_bool() == Some(true) { return format!("{} didn't install", shown(tag)); }
+                if !started { progress.set(now["done"].as_u64().unwrap_or(0), now["total"].as_u64().unwrap_or(0)); }
+                ctx.request_repaint();
+            }
+        }
+    }
+}
 /// A release tag as people read it: "v4.2.8" is "4.2.8", "v4.2.0-r69" is "4.2.0 r69".
 fn shown(tag: &str) -> String {
     let t = tag.trim_start_matches('v');
@@ -745,7 +867,6 @@ fn shown(tag: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     #[cfg(target_os = "macos")]
     #[test]
     fn a_mac_update_replaces_the_app_it_runs_from() {
@@ -821,78 +942,121 @@ mod tests {
     fn stable_beats_same_version_preview() {
         assert!(version("v0.1.0") > version("v0.1.0-secpar-desktop-dev.999"));
     }
-    #[tokio::test]
-    async fn downloaded_bytes_must_match_length_and_hash() {
+    /// A folder of its own with an installed file in it.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("secpar-updates-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    /// Serves each path its bytes, once per connection.
+    async fn serve(files: Vec<(&'static str, Vec<u8>)>) -> (String, Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let _ = rustls::crypto::ring::default_provider().install_default();
-        for valid in [true, false] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/test", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
                 let mut request = [0u8; 4096];
-                let _ = socket.read(&mut request).await;
-                socket
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
-                    )
-                    .await
-                    .unwrap();
-            });
-            let release = Release {
-                tag: "test".into(),
-                url,
-                hash: if valid {
-                    format!("{:x}", Sha256::digest(b"hello"))
-                } else {
-                    "0".repeat(64)
-                },
-                size: 5,
-            };
-            let result = download(release).await;
-            server.await.unwrap();
-            if valid {
-                let path = result.unwrap();
-                assert_eq!(std::fs::read(&path).unwrap(), b"hello");
-                std::fs::remove_file(path).unwrap();
-            } else {
-                assert!(result.is_err());
+                let n = socket.read(&mut request).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&request[..n]).into_owned();
+                let path = text.split(' ').nth(1).unwrap_or_default().trim_start_matches('/').to_string();
+                let body = files.iter().find(|(name, _)| *name == path).map(|(_, b)| b.clone());
+                log.lock().unwrap().push(path);
+                let head = if body.is_some() { "200 OK" } else { "404 Not Found" };
+                let body = body.unwrap_or_default();
+                let _ = socket.write_all(format!("HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
+                let _ = socket.write_all(&body).await;
             }
-        }
+        });
+        (base, asked)
+    }
+    fn asset(base: &str, name: &str, data: &[u8]) -> Asset {
+        Asset { url: format!("{base}/{name}"), sha256: patch::sha256(data), size: data.len() as u64 }
     }
     #[tokio::test]
-    async fn rides_out_server_errors_then_gives_up() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        for (failures, ok) in [(2usize, true), (9, false)] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/feed", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
-                let mut served = 0usize;
-                while let Ok((mut socket, _)) = listener.accept().await {
-                    let mut request = [0u8; 4096];
-                    let _ = socket.read(&mut request).await;
-                    let reply: &[u8] = if served < failures {
-                        b"HTTP/1.1 503 Service Unavailable
-Content-Length: 0
-Connection: close
-
-"
-                    } else {
-                        b"HTTP/1.1 200 OK
-Content-Length: 2
-Connection: close
-
-[]"
-                    };
-                    served += 1;
-                    let _ = socket.write_all(reply).await;
-                }
-                served
-            });
-            let result = get(&url, None, Duration::ZERO).await;
-            assert_eq!(result.is_ok(), ok);
-            server.abort();
+    async fn a_patch_that_does_not_fit_gives_way_to_the_whole_file() {
+        const WHOLE: &str = "Secpar-Windows-x64-portable.zip";
+        let dir = folder("patch");
+        let (updates, installed) = (dir.join("updates"), dir.join("app.exe"));
+        std::fs::write(&installed, b"the version from before").unwrap();
+        // Not a patch at all, so it can't be applied.
+        let (base, asked) = serve(vec![(WHOLE, b"the whole file".to_vec()), ("p", b"no patch".to_vec())]).await;
+        let release = Release { tag: "v9.9.9".into(), file: asset(&base, WHOLE, b"the whole file"), patch: Some(asset(&base, "p", b"no patch")) };
+        let progress = Progress::default();
+        let path = download(&release, &updates, |_| Some(installed.clone()), &progress).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"the whole file");
+        assert_eq!(*asked.lock().unwrap(), ["p", WHOLE]);
+        assert_eq!(progress.get(), None, "the bar goes away once it is there");
+        // Pressing again finds the file complete and asks for nothing.
+        download(&release, &updates, |_| None, &progress).await.unwrap();
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        // A patch missing from the server is no reason to stop either.
+        std::fs::remove_file(&path).unwrap();
+        let gone = Release { patch: Some(asset(&base, "missing", b"x")), ..release };
+        assert!(download(&gone, &updates, |_| None, &progress).await.is_ok());
+        assert_eq!(std::fs::read_dir(&updates).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn old_downloads_go_and_other_files_stay() {
+        let dir = folder("clean");
+        let all = ["Secpar-v4.4.0-1766500000000000000.exe", "Secpar-v4.2.0-r69-1766500000000000000.pkg.tar.zst", "Secpar-v4.4.1.exe.part", "Secpar-v4.4.2.patch.part", "Secpar-v4.4.2.AppImage", "notes.txt", "Secpar-mine.exe"];
+        for f in all { std::fs::write(dir.join(f), "x").unwrap(); }
+        let current = version("v4.4.1").unwrap();
+        remove_downloads(&dir, |v| *v <= current);
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["Secpar-mine.exe", "Secpar-v4.4.2.AppImage", "Secpar-v4.4.2.patch.part", "notes.txt"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_patch_is_offered_only_from_this_version() {
+        let name = "Secpar-Linux-x64.AppImage";
+        let mut r = release("v4.4.2", name);
+        let small = release("v4.4.2", "Secpar-Linux-x64.AppImage-from-4.4.1.patch")["assets"][0].clone();
+        r["assets"].as_array_mut().unwrap().push(small);
+        assert!(select(&json!([r]), name, "v4.4.1").unwrap().patch.is_none(), "not smaller, not worth it");
+        r["assets"][1]["size"] = json!(20);
+        assert_eq!(select(&json!([r]), name, "v4.4.1").unwrap().patch.unwrap().size, 20);
+        assert!(select(&json!([r]), name, "v4.4.0").unwrap().patch.is_none());
+    }
+    #[test]
+    fn progress_reads_as_people_say_it() {
+        assert_eq!(amount(6_600_000, 10_628_543), "6.6 of 10.6 MB");
+    }
+    /// A whole portable update, on real files: a version that starts replaces the old one, and one
+    /// that doesn't leaves it alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_portable_update_only_replaces_a_working_copy_with_a_working_one() {
+        use std::os::unix::fs::PermissionsExt;
+        for (exit, works) in [(0, true), (1, false)] {
+            let dir = folder(if works { "portable-good" } else { "portable-bad" });
+            let (root, made) = (dir.join("copy"), dir.join("made/Secpar"));
+            for (folder, text) in [(&root, "#!/bin/sh\nexit 0 # old\n".to_string()), (&made, format!("#!/bin/sh\nexit {exit} # new\n"))] {
+                std::fs::create_dir_all(folder.join("usr/bin")).unwrap();
+                std::fs::write(folder.join("secpar"), &text).unwrap();
+                std::fs::set_permissions(folder.join("secpar"), std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::write(folder.join("usr/bin/secpar-desktop"), &text).unwrap();
+            }
+            std::fs::write(root.join("mine.txt"), "mine").unwrap();
+            let archive = dir.join("Secpar.tar.gz");
+            assert!(std::process::Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(dir.join("made")).arg("Secpar").status().unwrap().success());
+            assert_eq!(place_portable_update(&archive, &root).is_ok(), works);
+            secpar_update::swap::settle(&root);
+            for file in ["secpar", "usr/bin/secpar-desktop"] {
+                assert_eq!(std::fs::read_to_string(root.join(file)).unwrap().contains("# new"), works);
+            }
+            assert_eq!(std::fs::read_to_string(root.join("mine.txt")).unwrap(), "mine");
+            assert!(!root.join(".secpar-update").exists());
+            // A damaged archive changes nothing.
+            std::fs::write(&archive, "not an archive").unwrap();
+            assert!(place_portable_update(&archive, &root).is_err());
+            assert!(root.join("secpar").exists() && !root.join(".secpar-update").exists());
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 }

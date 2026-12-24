@@ -1,0 +1,38 @@
+[package]
+name = "secpar-update"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+description = "Finding, downloading, patching and swapping in Secpar's updates, shared by the app and the Windows host"
+publish = false
+
+[features]
+# The release tool that makes the patches (src/tool.rs). Never part of the apps.
+tool = ["dep:bsdiff", "dep:flate2", "dep:tar", "dep:zstd", "lzma-rust2/encoder", "dep:rustls", "tokio/rt"]
+
+[[bin]]
+name = "secpar-patch"
+path = "src/tool.rs"
+required-features = ["tool"]
+
+[dependencies]
+lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz", "optimization"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+tokio = { version = "1.53.3", features = ["time"] }
+bsdiff = { version = "0.2.1", optional = true }
+flate2 = { version = "1", optional = true }
+tar = { version = "0.4", optional = true }
+zstd = { version = "0.13", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+
+[dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+bsdiff = "0.2.1"
+lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz", "encoder", "optimization"] }
+tokio = { version = "1.53.3", features = ["rt", "macros", "net", "io-util", "time"] }
+
+[profile.release]
+opt-level = 3

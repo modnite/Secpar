@@ -144,13 +144,17 @@ try {
     & (Join-Path $setupBin 'secpar-pack.exe') (Join-Path $setupBin 'secpar-setup.exe') $stage $installer
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath $installer)) { throw 'Packing the installer failed' }
     # The portable copy: the same files in a zip, to run from any folder without installing.
-    # The mark file tells the app to update by unpacking the next zip over its folder. Hosting
+    # The mark file tells the app to update from the next zip. Hosting
     # needs the installed service, so a portable copy is for connecting to other PCs.
     $portableDir = Join-Path $HostTarget 'release/secpar-portable'
     Remove-Item -LiteralPath $portableDir -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Path (Join-Path $portableDir 'Secpar') -Force | Out-Null
     Copy-Item -Path (Join-Path $stage '*') -Destination (Join-Path $portableDir 'Secpar') -Recurse -Force
-    Set-Content -LiteralPath (Join-Path $portableDir 'Secpar/secpar-portable') -Value 'This copy of Secpar runs without installing. Updates unpack over this folder.'
+    Set-Content -LiteralPath (Join-Path $portableDir 'Secpar/secpar-portable') -Value 'This copy of Secpar runs without installing. Updates replace its files.'
+    # Which files are Secpar's: an update removes the ones the next version no longer has.
+    $portableRoot = (Resolve-Path -LiteralPath (Join-Path $portableDir 'Secpar')).ProviderPath
+    $listed = @(Get-ChildItem -LiteralPath $portableRoot -Recurse -File | ForEach-Object { $_.FullName.Substring($portableRoot.Length + 1).Replace('\', '/') }) + 'secpar-files.txt'
+    [IO.File]::WriteAllText((Join-Path $portableRoot 'secpar-files.txt'), ($listed -join "`n") + "`n")
     $portable = Join-Path $HostTarget 'release/Secpar-Windows-x64-portable.zip'
     Remove-Item -LiteralPath $portable -Force -ErrorAction SilentlyContinue
     # Windows' own tar (bsdtar) writes zip entries with forward slashes, as every unzip tool

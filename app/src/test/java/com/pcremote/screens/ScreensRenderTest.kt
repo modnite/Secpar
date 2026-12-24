@@ -120,6 +120,9 @@ class ScreensRenderTest {
         "checking" to com.pcremote.update.UpdateState(message = com.pcremote.update.CHECKING, busy = true),
         "failed" to com.pcremote.update.UpdateState(message = com.pcremote.update.CHECK_FAILED, failed = true),
         "limit" to com.pcremote.update.UpdateState(message = com.pcremote.update.RATE_LIMITED, failed = true),
+        "downloading" to com.pcremote.update.UpdateState(com.pcremote.update.Release("4.2.18", "u"), busy = true, done = 1_500_000, total = 2_368_339),
+        "installing" to com.pcremote.update.UpdateState(com.pcremote.update.Release("4.2.18", "u"), message = "Installing…", busy = true),
+        "undone" to com.pcremote.update.UpdateState(com.pcremote.update.Release("4.2.18", "u"), message = "Update not installed", failed = true),
         "ready" to com.pcremote.update.UpdateState(com.pcremote.update.Release("4.2.18", "u"), checkedAt = System.currentTimeMillis()),
     )
 
