@@ -151,7 +151,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         track = AAudioOut.open(RATE, AAUDIO_BUFFER_FRAMES) ?: TrackOut(RATE, bufferBytes(min), PRIME_FRAMES)
         Log.i(TAG, "start decoder=${codec!!.name} output=[${track!!.describe()}] primeFrames=$PRIME_FRAMES")
         pump = exec.scheduleWithFixedDelay({
-            if (!dead) runCatching { drain(codec!!, track!!, 0); fillGap(track!!) }
+            if (!dead) runCatching { drain(codec!!, track!!, 0); fillGap(track!!); rest(track!!) }
                 .onFailure { recoverAudio(it) }
         }, 5, 5, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
@@ -300,6 +300,13 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         if (writeGuess(t, fade = true) && first) reserve.ranDry(nowUs)
     }
 
+    /** Nothing to play for a while: the output stops, so the phone's sound hardware can sleep. */
+    private fun rest(t: PcmOut) {
+        if (!playing || System.nanoTime() / 1000 - heardAtUs < REST_AFTER_US) return
+        if (guess.count > 0) reserve.hostWasSilent()
+        resetOutput(t, "idle", 0)
+    }
+
     private fun writeGuess(t: PcmOut, fade: Boolean): Boolean {
         val data = guess.next(fade) ?: return false
         val deadlineUs = System.nanoTime() / 1000 + WRITE_WAIT_US
@@ -365,6 +372,8 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         private const val AAUDIO_BUFFER_FRAMES = RATE / 10
         /** Above this a low-latency output drops a packet: about 30 to 40 ms stays queued. */
         private const val TRIM_ABOVE_FRAMES = RATE * 40 / 1000
+        /** No packet for this long: the host is silent or the sound is off. */
+        private const val REST_AFTER_US = 5_000_000L
         /** No packet for this long, with less than 10 ms left to play, counts as a gap. */
         private const val LATE_US = 15_000L
         /** Lost packets aren't filled in on top of this much: the sound would only come later. */
