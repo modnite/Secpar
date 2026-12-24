@@ -1575,8 +1575,8 @@ Checked with unit and local network tests. Not yet tried between real devices or
 
 ## 2026-12-24: 4.4.1
 
-Windows, Linux and Android first. The Mac files follow on the same release when GitHub's Mac
-runners deliver them. It has the three entries above, all 17 items of the second optimization
+Windows, Linux and Android first. The Apple Silicon file was added
+later the same day; the Intel one follows when GitHub's Mac runners deliver it. It has the three entries above, all 17 items of the second optimization
 review, and friends' computers in the stream bar.
 
 - Switching: friends' computers are in the Display list, with the request sent and withdrawn there.
