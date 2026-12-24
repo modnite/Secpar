@@ -1,5 +1,6 @@
 package com.pcremote.stream2
 
+import com.pcremote.account.FriendComputer
 import com.pcremote.account.OwnedComputer
 import com.pcremote.stream.OtherComputer
 import org.junit.Assert.assertEquals
@@ -18,6 +19,21 @@ class ComputerSwitchTest {
         // From a friend's computer, every one of your own.
         assertEquals(listOf("a", "b"), ComputerSwitch.others(all, "guest:x", null, ping).map { it.id })
         assertEquals(emptyList<OtherComputer>(), ComputerSwitch.others(emptyList(), "owned:a", null, ping))
+    }
+
+    private fun theirs(id: String, handle: String, connect: String = "ask") = FriendComputer(id, "PC $id", "windows", "u-$handle", handle, connect)
+
+    @Test fun listsFriendsComputersWithoutTheOneOnScreen() {
+        val list = listOf(theirs("z", "zoe"), theirs("b", "Bob"))
+        assertEquals(listOf(OtherComputer("b", "PC b", null, "Bob"), OtherComputer("z", "PC z", null, "zoe")), ComputerSwitch.friends(list, null))
+        assertEquals(listOf("z"), ComputerSwitch.friends(list, "b").map { it.id })
+    }
+
+    @Test fun saysWhoItWaitsFor() {
+        assertEquals("Waiting for @bob", ComputerSwitch.line("Den", theirs("a", "bob"), answered = false))
+        assertEquals("Connecting to Den…", ComputerSwitch.line("Den", theirs("a", "bob"), answered = true))
+        assertEquals("Connecting to Den…", ComputerSwitch.line("Den", theirs("a", "bob", "always"), answered = false))
+        assertEquals("Connecting to Den…", ComputerSwitch.line("Den", null, answered = false))
     }
 
     @Test fun namesTheComputer() {

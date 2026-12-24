@@ -184,7 +184,10 @@ impl FriendComputer {
     }
 }
 /// What a friend session needs once the owner said yes. The grant works once for 60 seconds.
+#[derive(Clone)]
 pub struct Grant {
+    /// The account's id for the computer.
+    pub computer: String,
     pub relay: String,
     pub pc: String,
     pub grant: String,
@@ -489,6 +492,10 @@ pub struct Panel {
     pub last_computer: String,
     guest_choice: Option<(FriendComputer, [bool; 5])>,
     guest_waiting: Option<String>,
+    /// The friend's computer asked for, by id. An answer about any other one comes too late.
+    guest_wanted: Option<String>,
+    /// Why a friend's computer did not open, for a request made from a running stream.
+    pub guest_refused: Option<String>,
     /// Set by the window: a session is open, so no second one starts.
     pub session_open: bool,
     /// Taken by the window, which opens the session.
@@ -628,6 +635,8 @@ impl Panel {
                                         selected: std::env::var("SECPAR_REVIEW_PAGE").ok().filter(|p| p.contains("offline-owned")).map(|_| "00000000-0000-4000-8000-000000000012".into()), show_computers: false, friend_selected: std::env::var("SECPAR_REVIEW_PAGE").ok().filter(|p| p.contains("friend-open")).map(|p| if p.contains("offline") { "00000000-0000-4000-8000-000000000104".into() } else { "00000000-0000-4000-8000-000000000101".into() }), computer_filter: String::new(), last_computer: String::new(),
                     guest_choice: None,
                     guest_waiting: None,
+                    guest_wanted: None,
+                    guest_refused: None,
                     session_open: false,
                     guest_grant: None,
                     tx,
@@ -668,6 +677,8 @@ impl Panel {
                         selected: None, show_computers: false, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
             guest_choice: None,
             guest_waiting: None,
+            guest_wanted: None,
+            guest_refused: None,
             session_open: false,
             guest_grant: None,
             busy: false,
@@ -825,14 +836,38 @@ impl Panel {
         match &self.host { Some(Ok(state)) => state.computer.as_deref(), _ => self.local_computer.as_deref() }
     }
     /// Asks the owner's account for access to a friend's computer and connects once it is given.
-    fn connect_friend(&mut self, computer: FriendComputer) {
-        let owner = computer.owner_handle.clone();
+    pub fn connect_friend(&mut self, computer: FriendComputer) {
         let permissions = connect_permissions(&computer);
+        self.request_guest(computer, permissions);
+    }
+    fn request_guest(&mut self, computer: FriendComputer, permissions: Vec<String>) {
+        let (id, owner) = (computer.id.clone(), computer.owner_handle.clone());
+        self.guest_refused = None;
         if self.tx.try_send(Command::RequestGuest { computer, permissions }).is_ok() {
             self.guest_waiting = Some(owner);
+            self.guest_wanted = Some(id);
         } else {
-            self.note = "Still working…".into();
+            self.guest_ended("Still working…".into());
         }
+    }
+    /// Takes back a request for a friend's computer. An answer still on its way is ignored.
+    pub fn cancel_guest(&mut self) {
+        if self.guest_wanted.take().is_some() { let _ = self.tx.try_send(Command::CancelGuest); }
+        self.guest_waiting = None;
+        self.guest_grant = None;
+        self.guest_refused = None;
+    }
+    /// The request ended without a session. During a stream the stream says so, not this page.
+    fn guest_ended(&mut self, note: String) {
+        self.guest_waiting = None;
+        self.guest_wanted = None;
+        if self.session_open { self.guest_refused = Some(note); } else { self.note = note; }
+    }
+    /// Friends' computers that can be opened now, in the order of the Computers page.
+    pub fn friends_computers(&self) -> Vec<&FriendComputer> {
+        let mut list: Vec<_> = self.friend_computers.iter().collect();
+        list.sort_by_key(|c| c.owner_handle.to_lowercase());
+        list
     }
     /// "Computers nearby" was pressed on the sign-in screen.
     pub fn take_nearby(&mut self) -> bool { std::mem::take(&mut self.form.nearby) }
@@ -995,6 +1030,7 @@ impl Panel {
                 });
                 ui.add_space(crate::card::TILE_GAP);
             }
+            let none_of_ours = shown.is_empty();
             for (friend, id, action) in actions {
                 match friend {
                     None => {
@@ -1005,24 +1041,14 @@ impl Panel {
                         let Some(computer) = self.friend_computers.get(index).cloned() else { continue };
                         if action.files {
                             // Browsing a friend's disks is never allowed. Sending files to them is, with the files permission.
-                            let owner = computer.owner_handle.clone();
                             let permissions = if computer.browse { vec!["files".to_string(), "browse".to_string()] } else { vec!["files".to_string()] };
-                            if self.tx.try_send(Command::RequestGuest { computer, permissions }).is_ok() {
-                                self.guest_waiting = Some(owner);
-                            }
+                            self.request_guest(computer, permissions);
                         } else if action.connect {
-                            let owner = computer.owner_handle.clone();
-                            let permissions = connect_permissions(&computer);
-                            if self.tx.try_send(Command::RequestGuest { computer, permissions }).is_ok() {
-                                self.guest_waiting = Some(owner);
-                            } else {
-                                self.note = "Still working…".into();
-                            }
+                            self.connect_friend(computer);
                         }
                     }
                 }
             }
-            let none_of_ours = shown.is_empty();
             // Lock acts at once; the others end what is running there, so they ask first.
             match power_pick {
                 Some((id, name, "lock")) => self.start_power(ui.ctx(), id, name, "lock"),
@@ -1089,6 +1115,8 @@ impl Panel {
                     self.friend_computers.clear();
                     self.guest_choice = None;
                     self.guest_waiting = None;
+                    self.guest_wanted = None;
+                    self.guest_refused = None;
                     self.guest_grant = None;
                     self.people.clear();
                     self.asked = None;
@@ -1125,9 +1153,14 @@ impl Panel {
                 Event::Live { friends, requests } => { self.friends = friends; self.requests = requests; }
                 Event::FriendComputers(list) => self.friend_computers = list,
                 Event::FriendPreview { id, image } => self.friend_frames.push((id, image)),
-                Event::Guest(Guest::Waiting(owner)) => { self.guest_waiting = Some(owner); self.note.clear(); }
-                Event::Guest(Guest::Refused(note)) => { self.guest_waiting = None; self.note = note; }
-                Event::Guest(Guest::Grant(grant)) => { self.guest_waiting = None; self.note.clear(); self.guest_grant = Some(grant); }
+                Event::Guest(Guest::Waiting(owner)) => if self.guest_wanted.is_some() { self.guest_waiting = Some(owner); self.note.clear(); },
+                Event::Guest(Guest::Refused(note)) => if self.guest_wanted.is_some() { self.guest_ended(note); },
+                Event::Guest(Guest::Grant(grant)) => if self.guest_wanted.as_ref() == Some(&grant.computer) {
+                    self.guest_wanted = None;
+                    self.guest_waiting = None;
+                    self.note.clear();
+                    self.guest_grant = Some(grant);
+                },
                 Event::Message(note) => self.note = note,
                 Event::Security(answer) => self.security.answer(answer),
                 Event::Busy(busy) => self.busy = busy,
@@ -1481,8 +1514,7 @@ impl Panel {
                     ui.spinner();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Cancel").clicked() {
-                            let _ = self.tx.try_send(Command::CancelGuest);
-                            self.guest_waiting = None;
+                            self.cancel_guest();
                         }
                     });
                 });
@@ -1500,12 +1532,7 @@ impl Panel {
                     cancel = ui.button("Cancel").clicked();
                 });
                 if ask {
-                    let owner = computer.owner_handle.clone();
-                    if self.tx.try_send(Command::RequestGuest { computer, permissions }).is_ok() {
-                        self.guest_waiting = Some(owner);
-                    } else {
-                        self.note = "Still working…".into();
-                    }
+                    self.request_guest(computer, permissions);
                     self.guest_choice = None;
                 } else if cancel {
                     self.guest_choice = None;
@@ -1745,6 +1772,11 @@ impl Api {
         let kept = permission_list(&value["permissions"]).unwrap_or_else(|| permissions.to_vec());
         Ok((id, state, value["expires_in"].as_u64().unwrap_or(300), kept))
     }
+    /// Takes back a request, so the owner is no longer asked.
+    async fn revoke_request(&self, id: &str) -> Result<(), (StatusCode, String)> {
+        let id = path_id(id).map_err(|note| (StatusCode::BAD_REQUEST, note))?;
+        self.call(Method::POST, &format!("/v1/requests/{id}/revoke"), Some(json!({}))).await.map(|_| ())
+    }
     /// The state of a request and the permissions the owner approved, once there are any.
     async fn request_state(&self, id: &str) -> Result<(String, Option<Vec<String>>), (StatusCode, String)> {
         let id = path_id(id).map_err(|note| (StatusCode::BAD_REQUEST, note))?;
@@ -1764,7 +1796,7 @@ impl Api {
         // Without a relay a friend behind a strict NAT gets no video at all, so a failed call here is
         // tried again and logged rather than quietly joining without one.
         let turn = self.guest_turn().await;
-        Ok(Grant { relay: relay.into(), pc: pc.into(), grant: grant.into(), name: computer.name.clone(), owner_handle: computer.owner_handle.clone(), permissions, turn })
+        Ok(Grant { computer: computer.id.clone(), relay: relay.into(), pc: pc.into(), grant: grant.into(), name: computer.name.clone(), owner_handle: computer.owner_handle.clone(), permissions, turn })
     }
     /// Relay (TURN) credentials for joining a friend's computer: three tries, each failure logged.
     async fn guest_turn(&self) -> Option<secpar_client::session::GuestTurn> {
@@ -2394,7 +2426,11 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                     continue;
                 }
                 if matches!(command,Some(Command::RequestGuest{..})|Some(Command::CancelGuest)) {
-                    pending_guest=None;
+                    if let Some(old)=pending_guest.take() {
+                        // Nobody waits for the answer any more: the owner should not be asked either.
+                        let api=api.clone();
+                        tokio::spawn(async move { let _=api.revoke_request(&old.id).await; });
+                    }
                     if let Some(Command::RequestGuest{computer,permissions})=command {
                         let refused=match api.request_access(&computer.id,&permissions).await {
                             Ok((id,state,expires_in,kept))=>{
