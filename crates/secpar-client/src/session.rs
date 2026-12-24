@@ -6,7 +6,7 @@ use crate::{
     relay,
 };
 use base64::Engine;
-use secpar_network::{iface::is_local, marks::{self, Marks}, stun, turn::Turn, yielding};
+use secpar_network::{iface::is_local, lan_access, marks::{self, Marks}, stun, turn::Turn, yielding};
 use secpar_stream::{camera, Type};
 use serde_json::{json, Value};
 use std::{
@@ -236,6 +236,8 @@ struct Peer {
     packets: Queue,
     /// Wi-Fi priority, on the route that answered.
     marks: Marks,
+    /// Even gaps in what arrives. Only a Mac looks for them.
+    gaps: Arc<Mutex<crate::gaps::Gaps>>,
 }
 impl Peer {
     /// `public`: ask for this socket's public address and send it there when it arrives.
@@ -250,6 +252,8 @@ impl Peer {
         let (s, t, l) = (socket.clone(), turn.clone(), live.clone());
         let (packets, rx) = Queue::new(1024);
         let queue = packets.clone();
+        let gaps = Arc::new(Mutex::new(crate::gaps::Gaps::default()));
+        let seen = gaps.clone();
         let asked = public.map(|tell| {
             let weak = Arc::downgrade(&socket);
             (stun::Query::start(move |b, server| weak.upgrade().is_some_and(|s| { let _ = s.send_to(b, server); true })), tell)
@@ -286,6 +290,9 @@ impl Peer {
                     None
                 };
                 if let Some(p) = packet {
+                    if cfg!(target_os = "macos") {
+                        seen.lock().unwrap().add(Instant::now());
+                    }
                     queue.push(p);
                 }
             }
@@ -300,6 +307,7 @@ impl Peer {
                 reader: Some(reader),
                 packets,
                 marks: Marks::new(marks::Class::Live),
+                gaps,
             },
             rx,
         )
@@ -325,7 +333,7 @@ impl Peer {
             .unwrap_or_else(|| self.targets.iter().map(|p| (*p, false)).collect());
         for (addr, via) in targets {
             if !via {
-                let _ = self.socket.send_to(b, addr);
+                lan_access::sent(addr, self.socket.send_to(b, addr));
             }
             if via || self.confirmed.is_none() {
                 if let (Some(t), SocketAddr::V4(to)) = (&turn, addr) {
@@ -337,7 +345,7 @@ impl Peer {
     /// One packet on one route: `via` true goes through our relay.
     fn send_on(&self, b: &[u8], addr: SocketAddr, via: bool) {
         if !via {
-            let _ = self.socket.send_to(b, addr);
+            lan_access::sent(addr, self.socket.send_to(b, addr));
         } else if let (Some(t), SocketAddr::V4(to)) = (self.turn.lock().unwrap().clone(), addr) {
             t.send_raw(&self.socket, &t.wrap(to, b));
         }
@@ -533,6 +541,7 @@ mod reconnect_tests {
         assert!(!super::kicked("This device was removed on the host PC"));
         assert!(super::host_went_away("Connection closed"));
         assert!(super::host_went_away("Stream packets stopped arriving for 15 seconds"));
+        assert!(super::host_went_away("Stream packets stopped arriving during sleep"));
         assert!(!super::host_went_away("Host did not negotiate H.264"));
         assert!(super::refused("this device is not paired"));
         assert!(!super::refused("Computer is offline"));
@@ -689,6 +698,8 @@ pub async fn run_with(
     let (public_tx, mut public_rx) = mpsc::channel::<SocketAddr>(1);
     let (peer, mut packets) = Peer::new(socket, late.then_some(public_tx));
     let mut peer = peer;
+    // The system can give less than was asked for.
+    if let Ok(bytes)=socket2::SockRef::from(&*peer.socket).recv_buffer_size() {crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"socket",&format!("receive buffer {} KB",bytes/1024),0);}
     let start_message=|cands:&[String],w:u32,h:u32,display:&str,chroma444:bool,fps:u32,kbps:u32|json!({"t":"stream.start","w":w,"h":h,"fps":fps,"maxKbps":kbps,"codecs":*options.codecs.lock().unwrap(),"audio":options.audio,"cands":cands,"display":display,"chroma":if chroma444 {"444"} else {""},"lateCands":late});
     control::send(&mut conn.socket,start_message(&cands,options.width,options.height,&options.display,options.chroma444,options.fps,options.max_kbps)).await?;
     // What the stream is now, so a restart for full colour or a new rate keeps what was picked since.
@@ -724,6 +735,8 @@ pub async fn run_with(
     let mut delay = secpar_stream::delay::Delay::default();
     let mut up_loss = secpar_stream::uplink::Loss::default();
     let mut last_packet = Instant::now();
+    // The last sleep of this computer long enough for the host to notice: when it ended, its length.
+    let (mut clocks,mut woke)=(crate::slept::Watch::default(),None::<(Instant,Duration)>);
     let mut received_authenticated=false;
     let mut turn_started = false;
     // Timing the other path (direct or relay) against the current one; hosts listing `pathprobe`
@@ -762,6 +775,8 @@ pub async fn run_with(
     let mut rtt_window=RttWindow::default();
     // The link line (Wi-Fi signal and rates, or the cable's speed) goes in every 30 s.
     let mut link_at=Instant::now()-Duration::from_secs(25);
+    // On a Mac's Wi-Fi while its AirDrop radio is up.
+    let shared_radio=Arc::new(AtomicBool::new(false));
     let mut wired=secpar_network::iface::Wired::default();
     let mut log_hidden=0u64;
     // The control connection may drop under a running stream (a relay or Wi-Fi blip). The video
@@ -982,7 +997,7 @@ pub async fn run_with(
                 let route=Some((packet.from,packet.relayed));
                 let test_reply=h.typ==Type::Probe && h.flags & secpar_stream::header::PATH_TEST!=0;
                 if !test_reply && peer.confirmed!=route && switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(2)) {peer.on_route(packet.from,packet.relayed);rtt_least=u16::MAX;crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if packet.relayed{"relay"}else{"direct"},start.elapsed().as_millis() as u64);events.emit(Event::Status(if relayed_by(&host_relays,(packet.from,packet.relayed)){"Relay"}else{"Direct"}.into()))?;}
-                last_packet=Instant::now();received_authenticated=true;
+                last_packet=Instant::now();received_authenticated=true;if !packet.relayed {lan_access::worked(packet.from);}
                 if high_seq.is_none() && matches!(h.typ,Type::Video|Type::Fec){report_base=h.seq;high_seq=Some(h.seq);}
                 if let Some(high)=high_seq.as_mut(){*high=(*high).max(h.seq);received=received.saturating_add(1);}
                 match h.typ{
@@ -1045,12 +1060,17 @@ pub async fn run_with(
                     if let Some(line)=rtt_window.take() {crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"net",&line,start.elapsed().as_millis() as u64);}
                     (log_at,log_bytes,log_frames,log_dropped,log_keys,log_resends,log_hidden)=(Instant::now(),0,0,dropped,0,0,hidden);
                     crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"queue",&peer.packets.line(),start.elapsed().as_millis() as u64);
+                    let even=peer.gaps.lock().unwrap().take();
+                    if let Some(line)=even.filter(|_|shared_radio.load(Ordering::Relaxed)) {crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"gaps",&format!("{line}, awdl0 up"),start.elapsed().as_millis() as u64);}
+                    // This device can change networks while the host's address stays the same.
+                    if let Some((addr,via))=peer.confirmed {peer.on_route(addr,via);}
                     if link_at.elapsed()>=Duration::from_secs(30) {
                         link_at=Instant::now();
                         let toward=peer.confirmed.map(|(a,_)|a.ip()).or_else(||conn.direct_host.as_deref().and_then(|h|h.parse().ok()));
                         if let Some(ip)=toward {
                             let label=crate::connlog::short_label(&conn.computer.id);
-                            tokio::task::spawn_blocking(move||if let Some(line)=secpar_network::iface::describe_toward(ip) {crate::connlog::note(&label,"link",line.trim_start_matches("link: "),0);});
+                            let shared=shared_radio.clone();
+                            tokio::task::spawn_blocking(move||if let Some(line)=secpar_network::iface::describe_toward(ip) {shared.store(line.starts_with("link: Wi-Fi ")&&secpar_network::mac_wifi::awdl_up(),Ordering::Relaxed);crate::connlog::note(&label,"link",line.trim_start_matches("link: "),0);});
                         }
                     }
                     // How long frames waited for resends: the delay on top of the network a far viewer feels.
@@ -1058,6 +1078,15 @@ pub async fn run_with(
                         crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"held",&format!("{n} frames waited for resent packets, {} ms avg, {} ms longest",avg.as_millis(),max.as_millis()),start.elapsed().as_millis() as u64);
                     }
                 }
+                let slept=clocks.take();
+                if slept>=crate::slept::HOST_WAITS && session_id.is_some() {
+                    woke=Some((Instant::now(),slept));
+                    crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"sleep",&format!("this computer slept {} s",slept.as_secs()),start.elapsed().as_millis() as u64);
+                }
+                if woke.is_some_and(|(at,slept)|crate::slept::stream_over(slept,at.elapsed(),last_packet.elapsed())) {
+                    return Err("Stream packets stopped arriving during sleep".into());
+                }
+                if woke.is_some_and(|(at,_)|at.elapsed()>Duration::from_secs(15)) {woke=None;}
                 if start.elapsed()>Duration::from_secs(20) && last_packet.elapsed()>Duration::from_secs(15){
                     return Err(if received_authenticated{"Stream packets stopped arriving for 15 seconds"}else{"Host control connected, but no authenticated stream packets arrived"}.into());
                 }

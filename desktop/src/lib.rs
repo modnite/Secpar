@@ -16,6 +16,7 @@ pub fn notice(title: &str, body: &str) { alerts::notice_now(title, body); }
 pub fn settle_portable_files() { updates::settle_portable_files(); }
 mod card;
 mod awake;
+mod window_life;
 use std::time::Instant;
 mod client_settings;
 mod video;
@@ -145,6 +146,8 @@ pub(crate) fn friendly_error(raw: &str) -> Option<&'static str> {
 fn kick_text(name: Option<&str>) -> String {
     format!("Disconnected by {}", name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or("the host"))
 }
+
+const LAN_REFUSED: &str = "Allow Secpar under Local Network in System Settings";
 
 fn connecting_text(name: Option<&str>) -> String {
     format!("Connecting to {}…", name.filter(|n| !n.is_empty()).unwrap_or("the computer"))
@@ -506,6 +509,9 @@ struct App {
     /// The window's size, and its place where the system tells it (Wayland does not), before a
     /// stream shaped it, to go back to afterwards.
     before_stream: Option<(Option<egui::Pos2>, egui::Vec2)>,
+    life: window_life::Life,
+    /// macOS keeps the app off the local network, and the person has not closed the banner yet.
+    lan_refused: bool,
     #[cfg(windows)]
     hook: Option<keyhook::KeyHook>,
     #[cfg(windows)]
@@ -705,6 +711,8 @@ impl App {
             video_rect: None, video_layer: None, remote_keyboard: false, pointer_in_video: false,
             observed_fullscreen: None,
             before_stream: None,
+            life: Default::default(),
+            lan_refused: false,
             #[cfg(windows)]
             hook: None,
             #[cfg(windows)]
@@ -1168,7 +1176,8 @@ impl App {
             keys::Step::Enter => ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true)),
             keys::Step::Leave(saved) => {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-                if let Some(g) = saved {
+                // macOS puts the window back itself.
+                if let Some(g) = saved.filter(|_| !cfg!(target_os = "macos")) {
                     ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(g.pos[0], g.pos[1])));
                     ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(g.size[0], g.size[1])));
                 }
@@ -1186,6 +1195,13 @@ impl App {
         } else if self.focused && self.stream_active() {
             self.input.free();
         }
+    }
+    /// Back to the window the person had before the stream.
+    fn window_before_stream(&mut self, ctx: &egui::Context) {
+        let Some((place, size)) = self.before_stream.take() else { return };
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::vec2(360., 400.)));
+        if let Some(place) = place { ctx.send_viewport_cmd(ViewportCommand::OuterPosition(place)); }
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
     }
     /// The stream is gone: the window returns to normal size and position.
     fn leave_fullscreen_if_idle(&mut self, ctx: &egui::Context) {
@@ -1528,15 +1544,9 @@ impl App {
                     if let Some(handle) = &self.gpu {
                         gpu::clear_stream(handle);
                     }
+                    let full = self.fs.on;
                     self.leave_fullscreen_if_idle(ctx);
-                    // Back to the window the person had before the stream.
-                    if let Some((place, size)) = self.before_stream.take() {
-                        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::vec2(360., 400.)));
-                        if let Some(place) = place {
-                            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(place));
-                        }
-                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-                    }
+                    if self.life.ended(full, cfg!(target_os = "macos"), Instant::now()) { self.window_before_stream(ctx); }
                     self.video_rect = None;self.video_area = None;self.pointer_in_video=false;self.remote_keyboard=false;
                     self.cursor = (0, 0, false);
                     self.cursor_shape = None;
@@ -1860,6 +1870,15 @@ impl App {
             }
         }
         self.leave_fullscreen_if_idle(ctx);
+        match self.life.restore_in(self.command.is_some(), Instant::now()) {
+            Some(Duration::ZERO) => self.window_before_stream(ctx),
+            Some(left) => ctx.request_repaint_after(left),
+            None => {}
+        }
+        if secpar_network::lan_access::take_refused() {
+            secpar_client::connlog::note("network", "local", "macOS keeps this app off the local network", 0);
+            self.lan_refused = true;
+        }
         #[cfg(windows)]
         self.manage_key_hook(ctx);
         #[cfg(any(windows, target_os = "linux"))]
@@ -1928,6 +1947,14 @@ impl App {
         {
             RETURN_TO_COLD_TRAY.store(true, std::sync::atomic::Ordering::Relaxed);
             return;
+        }
+        // The same on a Mac, where Quit (Cmd+Q) still quits at once.
+        #[cfg(target_os = "macos")]
+        if self.life.close_ends_stream(ctx.input(|i| i.viewport().close_requested()), self.command.is_some()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.capture(ctx, false);
+            self.send(Command::Stop);
+            self.stream_menu_open = false;
         }
         // Closing the window during a stream ends the stream; the window stays. Otherwise it goes to the tray.
         #[cfg(any(windows, target_os = "linux"))]
@@ -2162,6 +2189,14 @@ impl App {
                             if ui.add(design::pill("OK", false)).clicked() || left<=0. { self.kick_note=None; }
                         });
                     });
+            }
+            if self.lan_refused {
+                egui::TopBottomPanel::top("lan-refused")
+                    .show_separator_line(false)
+                    .frame(egui::Frame::new().fill(design::c().bg).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 4 }))
+                    .show(ctx,|ui| design::banner(ui, icons::Icon::Display, egui::RichText::new(LAN_REFUSED).size(13.), |ui| {
+                        if ui.add(design::pill("OK", false)).clicked() { self.lan_refused=false; }
+                    }));
             }
             if let Some(error)=self.connection_error.clone() {
                 // A flat notice under the tabs: the message on the left, its actions on the right.
@@ -2518,6 +2553,8 @@ impl App {
             self.send(Command::Input(m));
         }
         self.send(Command::Stop);
+        // The process ends right after this and would take an unsent goodbye with it.
+        if let (true, Some(events)) = (self.command.is_some(), &mut self.events) { window_life::goodbye(events, window_life::GOODBYE); }
         self.command = None;
         self.cancel_switch();
     }
@@ -2571,9 +2608,9 @@ pub(crate) async fn stay_connected(
         secpar_client::connlog::note("reconnect", "client", &format!("host went away: {error}"), 0);
         let gave_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
         // The same system banner as alerts and "Logs sent" (the owner's choice, 2026-12-10).
-        tokio::task::spawn_blocking(|| notice("Secpar", "The host restarted. Reconnecting…"));
+        tokio::task::spawn_blocking(|| notice("Secpar", "Connection lost. Reconnecting…"));
         conn = loop {
-            let _ = events.send(Event::Status("Host restarted. Reconnecting…".into())).await;
+            let _ = events.send(Event::Status("Connection lost. Reconnecting…".into())).await;
             if commands.is_closed() { return Ok(()); }
             match secpar_client::control::Connected::reconnect(computer.clone(), &device_name()).await {
                 Ok(c) => { account::save_learned(&c); break c }
