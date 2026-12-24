@@ -399,10 +399,12 @@ pub fn badge(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
 
 /// The header's update pill, shaped like the hosting badge: a glyph (or a spinner while busy) and
 /// a short state. `tint` colours the glyph, the text and, for an update, the outline.
-pub fn status_pill(ui: &mut egui::Ui, icon: crate::icons::Icon, busy: bool, text: &str, tint: Color32, outlined: bool) -> egui::Response {
+/// `glyph_only`: the narrowest windows have no room for the words, which then show on hover.
+pub fn status_pill(ui: &mut egui::Ui, icon: crate::icons::Icon, busy: bool, text: &str, tint: Color32, outlined: bool, glyph_only: bool) -> egui::Response {
     let font = egui::FontId::proportional(13.);
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.into(), font, tint));
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 34., 32.), egui::Sense::click());
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(if glyph_only { 30. } else { galley.size().x + 34. }, 32.), egui::Sense::click());
+    if glyph_only { response = response.on_hover_text(text); }
     let fill = if response.hovered() { c().surface } else { c().bg };
     ui.painter().rect(rect, 16, fill, Stroke::new(1_f32, if outlined { tint } else { c().line }), egui::StrokeKind::Inside);
     let glyph = egui::Rect::from_center_size(egui::pos2(rect.left() + 15., rect.center().y), egui::vec2(15., 15.));
@@ -411,7 +413,7 @@ pub fn status_pill(ui: &mut egui::Ui, icon: crate::icons::Icon, busy: bool, text
     } else {
         crate::icons::paint(ui, icon, glyph, tint);
     }
-    ui.painter().galley(egui::pos2(rect.left() + 27., rect.center().y - galley.size().y / 2.), galley, tint);
+    if !glyph_only { ui.painter().galley(egui::pos2(rect.left() + 27., rect.center().y - galley.size().y / 2.), galley, tint); }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -430,14 +432,17 @@ pub fn tabs_counted(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], cou
     let mut picked = None;
     ui.spacing_mut().item_spacing.x = 2.;
     let full: f32 = items.iter().map(|(_, l)| ui.fonts_mut(|f| f.layout_no_wrap((*l).into(), bold(13.), c().text)).size().x + 52.).sum();
-    let narrow = full > ui.available_width() - reserve;
+    let room = ui.available_width() - reserve;
+    let narrow = full > room;
+    // The smallest window: the glyphs move together so the last tab stays clear of what is at the right.
+    let glyph_w = if tabs_tight(ui, items, counts, chosen, reserve) { 35. } else { 40. };
     for (index, (icon, label)) in items.iter().enumerate() {
         let on = index == chosen;
         let galley = ui.fonts_mut(|f| f.layout_no_wrap((*label).into(), font.clone(), c().text));
         let glyph_only = narrow && !on;
         let count = counts.get(index).copied().filter(|n| *n > 0).map(|n| ui.fonts_mut(|f| f.layout_no_wrap(n.to_string(), bold(12.), c().accent)));
         let extra = count.as_ref().map_or(0., |g| g.size().x + 6.);
-        let (rect, mut response) = ui.allocate_exact_size(egui::vec2(if glyph_only { 40. + extra } else { galley.size().x + 50. + extra }, 32.), egui::Sense::click());
+        let (rect, mut response) = ui.allocate_exact_size(egui::vec2(if glyph_only { glyph_w + extra } else { galley.size().x + 50. + extra }, 32.), egui::Sense::click());
         if let Some(g) = count {
             let ink = if on { c().on_accent } else { c().accent };
             ui.painter().galley(egui::pos2(rect.right() - 14. - g.size().x, rect.center().y - g.size().y / 2.), g, ink);
@@ -446,7 +451,7 @@ pub fn tabs_counted(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], cou
             response = response.on_hover_text(*label);
             let colour = if response.hovered() { c().text } else { c().muted };
             if response.hovered() { ui.painter().rect_filled(rect, 16, c().surface); }
-            crate::icons::paint(ui, *icon, egui::Rect::from_center_size(egui::pos2(rect.left() + 20., rect.center().y), egui::vec2(15., 15.)), colour);
+            crate::icons::paint(ui, *icon, egui::Rect::from_center_size(egui::pos2(rect.left() + glyph_w / 2., rect.center().y), egui::vec2(15., 15.)), colour);
             response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
             if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { picked = Some(index); }
             continue;
@@ -465,6 +470,15 @@ pub fn tabs_counted(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], cou
     }
     picked
 }
+/// Whether even glyph-only tabs run into the `reserve` at the header's right.
+pub fn tabs_tight(ui: &egui::Ui, items: &[(crate::icons::Icon, &str)], counts: &[usize], chosen: usize, reserve: f32) -> bool {
+    let width = |text: String| ui.fonts_mut(|f| f.layout_no_wrap(text, bold(13.), c().text)).size().x;
+    let tabs: f32 = items.iter().enumerate().map(|(i, (_, label))| {
+        let count = counts.get(i).filter(|n| **n > 0).map_or(0., |n| width(n.to_string()) + 6.);
+        count + 2. + if i == chosen { width((*label).into()) + 50. } else { 40. }
+    }).sum();
+    tabs > ui.available_width() - reserve
+}
 /// A square button showing one Lucide glyph, named on hover and to screen readers.
 pub fn icon_button(ui: &mut egui::Ui, icon: crate::icons::Icon, label: &str) -> egui::Response {
     let response = ui.add(egui::Button::new("").min_size(egui::vec2(CONTROL, CONTROL))).on_hover_text(label);
@@ -476,7 +490,10 @@ pub fn icon_button(ui: &mut egui::Ui, icon: crate::icons::Icon, label: &str) -> 
 /// Named `hover` on hover and to screen readers.
 pub fn close_chip(ui: &mut egui::Ui, text: &str, hover: &str, enabled: bool) -> egui::Response {
     let font = egui::FontId::proportional(13.);
-    let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, c().text));
+    // Never wider than its row, however long the name.
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, c().text);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((ui.max_rect().width() - 52.).max(40.));
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
     let size = egui::vec2(galley.size().x + 10. + 6. + 12. + 8., 26.);
     let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(size, sense);
@@ -864,7 +881,8 @@ pub fn list_heading_for(ui: &mut egui::Ui, text: &str, person: Option<&str>) {
             avatar(ui, person, 16., egui::Sense::hover());
             ui.add_space(2.);
         }
-        ui.label(RichText::new(text.to_uppercase()).size(11.).strong().color(c().muted).extra_letter_spacing(0.6));
+        // Cut to the list: a name at another server is wider than it and pushed the page apart.
+        ui.add(egui::Label::new(RichText::new(text.to_uppercase()).size(11.).strong().color(c().muted).extra_letter_spacing(0.6)).truncate());
     });
     ui.add_space(2.);
 }
@@ -918,10 +936,17 @@ pub fn notice_expired(ui: &egui::Ui, text: &str) -> bool {
 pub fn notice_left(ui: &egui::Ui, text: &str) -> f64 {
     let id = egui::Id::new(("notice-shown", text));
     let now = ui.ctx().input(|i| i.time);
-    let since = ui.ctx().data_mut(|d| *d.get_temp_mut_or(id, now));
+    // When it came up and when it was last drawn. One dismissed with OK leaves its time behind, so
+    // the same words much later are a new notice, not one that already ran out.
+    let since = ui.ctx().data_mut(|d| {
+        let (since, drawn) = d.get_temp::<(f64, f64)>(id).unwrap_or((now, now));
+        let since = if now - drawn > NOTICE_SECS { now } else { since };
+        d.insert_temp(id, (since, now));
+        since
+    });
     let left = NOTICE_SECS - (now - since);
     if left <= 0.0 {
-        ui.ctx().data_mut(|d| d.remove::<f64>(id));
+        ui.ctx().data_mut(|d| d.remove::<(f64, f64)>(id));
     } else if left <= NOTICE_FADE_SECS {
         ui.ctx().request_repaint();
     } else {
@@ -1053,6 +1078,20 @@ mod tests {
         assert_eq!(Palette::new(Theme::Oled, Accent::Mint, super::CUSTOM_DEFAULT).bg, eframe::egui::Color32::BLACK);
         // A colour that already reads is kept as picked.
         assert_eq!(super::readable([10, 255, 182], true).0, eframe::egui::Color32::from_rgb(10, 255, 182));
+    }
+    #[test]
+    fn a_dismissed_notice_shows_again_when_it_happens_again() {
+        let ctx = eframe::egui::Context::default();
+        let left = |at: f64| {
+            let mut left = 0.;
+            let _ = ctx.run(eframe::egui::RawInput { time: Some(at), ..Default::default() }, |ctx| {
+                eframe::egui::CentralPanel::default().show(ctx, |ui| left = super::notice_left(ui, "Disconnected by Studio"));
+            });
+            left
+        };
+        assert_eq!(left(10.), super::NOTICE_SECS);
+        assert!(left(17.5) < 1., "one notice runs out");
+        assert_eq!(left(600.), super::NOTICE_SECS, "a new one with the same words does not start expired");
     }
     #[test]
     fn the_dark_look_stays_when_the_system_is_in_light_mode() {

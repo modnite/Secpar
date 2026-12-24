@@ -282,7 +282,7 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     let room = ui.clip_rect().bottom() - ui.cursor().top();
     // In a short window (640×400) the card shrinks to what is left, with a slimmer band, so
     // Connect stays on screen instead of under the status bar.
-    let height = if room.is_finite() { (room - 16.).min(width * 0.95).max(150.) } else { (width * 9. / 16.).clamp(240., 420.) }.round();
+    let height = if room.is_finite() { (room - 28.).min(width * 0.95).max(150.) } else { (width * 9. / 16.).clamp(240., 420.) }.round();
     let compact = height < 280.;
     let sense = if can_connect { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);

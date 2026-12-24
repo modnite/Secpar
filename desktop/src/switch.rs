@@ -376,6 +376,7 @@ impl App {
         self.remote_keyboard = true;
         self.auto_capture_pending = true;
         self.connection_error = None;
+        self.stream_fault = None;
         self.kick_note = None;
         self.status = "Connecting".into();
         self.pads.reset_session(next.command.clone());

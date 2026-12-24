@@ -691,10 +691,10 @@ impl Panel {
         });
     }
     /// The header's Updates pill, beside Hosting. Pressing it opens the dialog and checks at once.
-    pub fn button(&mut self, ui: &mut egui::Ui) {
+    pub fn button(&mut self, ui: &mut egui::Ui, glyph_only: bool) {
         use crate::design;
         let (text, tint, outlined) = self.button_text();
-        if design::status_pill(ui, crate::icons::Icon::Download, self.busy, &text, tint, outlined).clicked() {
+        if design::status_pill(ui, crate::icons::Icon::Download, self.busy, &text, tint, outlined, glyph_only).clicked() {
             self.open = true;
             if self.release.is_none() { self.start_check(ui.ctx()); }
         }
