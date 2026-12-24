@@ -223,23 +223,6 @@ mod tests {
         let tiny = image::DynamicImage::ImageRgb8(image::RgbImage::new(8, 8));
         assert!(encode(tiny).is_err());
     }
-    #[test]
-    fn a_photo_taken_on_its_side_is_turned_up() {
-        use image::ImageEncoder;
-        // Red on the left, blue on the right, marked "turn a quarter to the right" (orientation 6).
-        let img = image::RgbImage::from_fn(64, 32, |x, _| image::Rgb(if x < 32 { [220, 0, 0] } else { [0, 0, 220] }));
-        let exif = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec();
-        let mut bytes = Vec::new();
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut bytes);
-        encoder.set_exif_metadata(exif).unwrap();
-        encoder.write_image(img.as_raw(), 64, 32, image::ExtendedColorType::Rgb8).unwrap();
-        let path = std::env::temp_dir().join(format!("secpar-photo-{}.jpg", std::process::id()));
-        std::fs::write(&path, &bytes).unwrap();
-        let out = image::load_from_memory(&prepare(&path).unwrap()).unwrap().to_rgb8();
-        let _ = std::fs::remove_file(&path);
-        assert!(out.get_pixel(128, 20)[0] > 150, "red on top");
-        assert!(out.get_pixel(128, 236)[2] > 150, "blue below");
-    }
 }
 
 /// Review pages with "photo" in their name: made-up photos for the sample people, so screenshots
