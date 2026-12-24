@@ -1615,7 +1615,7 @@ real Intel GPU or phone.
 
 ## 2026-12-24: 4.4.2
 
-Windows, Linux and Android first; Mac files are added when their builds pass. It has the entry
+Windows, Linux and Android first, Mac files the same evening. It has the entry
 above and the camera and microphone work (PRs 169, 171 and 173).
 
 - Cameras: switching cameras in a stream shows the new one at once, virtual cameras are read in

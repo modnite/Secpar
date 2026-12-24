@@ -316,6 +316,8 @@ struct State {
     hevc_failed: Option<HevcFault>,
     backend: Option<&'static str>,
     stopped: bool,
+    /// Since when `BACKLOG` frames or more have been waiting.
+    behind: Option<Instant>,
     /// The decoder is still being created (a hardware decoder takes tens of milliseconds).
     warming: bool,
     fps:u32,
@@ -333,11 +335,13 @@ impl State {
         ask
     }
 }
-/// Frames waiting to be decoded before the queue is given up for a key frame. A repaired frame
-/// releases the frames held behind it all at once; at 3 that burst alone wiped the queue and
-/// asked for a key frame: a freeze, a big key frame and a softer picture (a visible pulse).
+/// Frames waiting to be decoded that count as falling behind. A repaired frame releases the
+/// frames held behind it all at once, and on a long round trip that is dozens of them. Decoding
+/// them takes a moment; a key frame instead costs another round trip and a softer picture. So
+/// only a queue that stays this long for `BEHIND` is given up.
 const BACKLOG: usize = 8;
-/// Frames kept while the decoder starts: about two seconds, the newest keyframe onward.
+const BEHIND: Duration = Duration::from_millis(700);
+/// The most frames ever kept, about two seconds: while the decoder starts, the newest keyframe onward.
 const WARMING_LIMIT: usize = 120;
 impl State {
     fn submit(&mut self, frame: VideoFrame) {
@@ -357,8 +361,10 @@ impl State {
             }
             if self.waiting_key {self.request_key = true; return;}
         }
-        if self.queue.len() >= BACKLOG {
+        if self.queue.len() < BACKLOG {self.behind=None;}
+        else if self.queue.len() >= WARMING_LIMIT || self.behind.get_or_insert_with(Instant::now).elapsed() >= BEHIND {
             if !self.warming {self.overflows += 1;}
+            self.behind=None;
             self.queue.clear();
             self.waiting_key = true;
             self.generation += 1;
@@ -785,7 +791,9 @@ mod tests {
     fn overflow_discards_dependent_frames_and_waits_for_a_keyframe() {
         let mut state = State::default();
         let n = BACKLOG as u32;
-        for id in 0..n { state.submit(frame(id,id==0)); }
+        for id in 0..=n { state.submit(frame(id,id==0)); }
+        assert_eq!(state.queue.len(),BACKLOG+1,"only just behind");
+        state.behind=Instant::now().checked_sub(BEHIND);
         state.submit(frame(n,false));
         assert!(state.queue.is_empty());
         assert!(state.request_key);
@@ -795,6 +803,23 @@ mod tests {
         state.submit(frame(6,false));
         assert_eq!(state.queue.iter().map(|f|f.id).collect::<Vec<_>>(),[5,6]);
         assert_eq!(state.generation,1);
+    }
+    #[test]
+    fn a_repaired_run_of_frames_is_decoded_instead_of_thrown_away() {
+        // 60 fps held for a second behind one lost frame, then released at once.
+        let mut state = State::default();
+        for id in 0..60 { state.submit(frame(id,id==0)); }
+        assert_eq!(state.queue.len(),60);
+        assert!(!state.request_key && !state.waiting_key);
+        // The decoder catches up: a later run starts a new count.
+        state.behind=Instant::now().checked_sub(BEHIND);
+        state.queue.drain(..58);
+        for id in 60..120 { state.submit(frame(id,false)); }
+        assert_eq!(state.queue.len(),62);
+        assert_eq!(state.generation,0);
+        // A decoder that takes nothing is still given up on.
+        for id in 120..400 { state.submit(frame(id,false)); }
+        assert!(state.queue.is_empty() && state.request_key);
     }
     #[test]
     fn frames_arriving_while_the_decoder_starts_are_kept_from_the_newest_keyframe() {

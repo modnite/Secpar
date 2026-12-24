@@ -188,12 +188,21 @@ impl Hardware {
         if let Some(bus)=self.pipeline.bus() {
             if bus.pop_filtered(&[gst::MessageType::Error]).is_some() {return Err(Failure::Device);}
         }
-        // Bound both encoded input and frames waiting for the GPU/readback. A
-        // stalled driver still triggers software fallback instead of growing RAM.
-        if self.input.property::<u64>("current-level-buffers")>=8 {return Err(Failure::Backpressure);}
-        if self.asynchronous {
-            let queued=self.pending.lock().unwrap();
-            if queued.len()>=8 || queued.front().is_some_and(|p|p.submitted.elapsed()>Duration::from_millis(if self.warmed.load(Ordering::Relaxed) {250} else {2000})) {return Err(Failure::Backpressure);}
+        // Bound both encoded input and frames waiting for the GPU/readback. A repaired run of
+        // frames arrives faster than the GPU takes them, so a full pipeline is waited for. One
+        // that gives nothing back still triggers software fallback instead of growing RAM.
+        let deadline=Instant::now()+Duration::from_millis(250);
+        loop {
+            let mut full=self.input.property::<u64>("current-level-buffers")>=8;
+            if self.asynchronous {
+                let queued=self.pending.lock().unwrap();
+                if queued.front().is_some_and(|p|p.submitted.elapsed()>Duration::from_millis(if self.warmed.load(Ordering::Relaxed) {250} else {2000})) {return Err(Failure::Backpressure);}
+                full|=queued.len()>=8;
+            }
+            if !full {break;}
+            if self.failed.load(Ordering::Acquire) {return Err(Failure::Device);}
+            if Instant::now()>=deadline {return Err(Failure::Backpressure);}
+            std::thread::sleep(Duration::from_millis(1));
         }
         let epoch=*self.epoch.get_or_insert(capture_us);
         let pts=capture_us.saturating_sub(epoch).saturating_mul(1000)
@@ -272,6 +281,17 @@ mod tests {
     #[test]
     fn missing_driver_or_factory_is_not_reported_as_acceleration() {
         assert!(!verify("secpar_nonexistent_decoder",&fixture()));
+    }
+    #[test]
+    fn a_run_of_frames_waits_for_the_decoder_instead_of_failing() {
+        use std::sync::atomic::AtomicUsize;
+        let mut decoder=Hardware::open("openh264dec").unwrap();
+        let shown=Arc::new(AtomicUsize::new(0));let count=shown.clone();
+        // Slower than the frames come in, as a graphics card is for a repaired run.
+        decoder.enable_async_output(move|_,_,_|{std::thread::sleep(Duration::from_millis(5));count.fetch_add(1,Ordering::Relaxed);},||{});
+        let picture=fixture();
+        for i in 0..60u64 {assert!(decoder.decode_timed(&picture,i*16_667,60,0).is_ok(),"frame {i} was refused");}
+        assert!(shown.load(Ordering::Relaxed)>=40);
     }
     #[test]
     fn gstreamer_path_decodes_real_fixture_without_a_gpu() {
