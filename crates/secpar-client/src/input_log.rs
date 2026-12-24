@@ -15,7 +15,7 @@ use std::{
 /// After the last event, its packet goes out again this long after it.
 const REPEAT_MS: [u64; 4] = [20, 60, 140, 300];
 /// Presses and releases stay in every packet this long, so mouse movement that follows a release
-/// at once doesn't push it out.
+/// at once doesn't push it out. Hosts that say what they saw get them until they have them.
 const HOLD: Duration = Duration::from_millis(300);
 /// At most this many held presses and releases travel in one packet.
 const HELD: usize = 8;
@@ -23,6 +23,7 @@ const HELD: usize = 8;
 const GIVE_UP: Duration = Duration::from_secs(10);
 
 struct Sent {
+    id: u64,
     event: Value,
     at: Instant,
     held: bool,
@@ -31,6 +32,8 @@ struct Sent {
 #[derive(Default)]
 pub struct InputLog {
     id: u64,
+    /// The newest event the host has said it saw; none from hosts that don't say.
+    seen: Option<u64>,
     recent: VecDeque<Sent>,
     packet: Vec<u8>,
     /// When the newest event went out, while its packet still repeats.
@@ -46,11 +49,16 @@ impl InputLog {
         let kind = event["t"].as_str().unwrap_or("");
         let held = matches!(kind, "key" | "mouse.button" | "text" | "pad.off");
         let pad = kind == "pad";
-        self.recent.push_back(Sent { event, at: now, held });
+        self.recent.push_back(Sent { id: self.id, event, at: now, held });
         let mut left = self.recent.len();
+        let seen = self.seen;
+        let stays = |s: &Sent| {
+            let age = now.saturating_duration_since(s.at);
+            s.held && (age < HOLD || (seen.is_some_and(|n| s.id > n) && age < GIVE_UP))
+        };
         self.recent.retain(|s| {
             left -= 1; // events after this one
-            left < 3 || (s.held && now.saturating_duration_since(s.at) < HOLD)
+            left < 3 || stays(s)
         });
         while self.recent.len() > HELD + 3 {
             self.recent.pop_front();
@@ -62,7 +70,7 @@ impl InputLog {
             }
             self.recent.pop_front();
         };
-        self.repeating = (pad || self.recent.iter().any(|s| s.held && now.saturating_duration_since(s.at) < HOLD)).then_some(now);
+        self.repeating = (pad || self.recent.iter().any(stays)).then_some(now);
         self.repeats = 0;
         Some(&self.packet)
     }
@@ -81,6 +89,8 @@ impl InputLog {
     /// hasn't seen its newest event although the timed repeats are over.
     pub fn on_answer(&mut self, tail: &[u8], now: Instant) -> Option<&[u8]> {
         let seen = u64::from_be_bytes(tail.get(8..16)?.try_into().ok()?);
+        let seen = seen.max(self.seen.unwrap_or(0));
+        self.seen = Some(seen);
         let age = now.saturating_duration_since(self.repeating?);
         if seen >= self.id || age > GIVE_UP {
             self.repeating = None;
@@ -138,6 +148,19 @@ mod tests {
         let end = t + Duration::from_millis(400);
         assert_eq!(ids(log.push(mv(), end).unwrap()), [100, 101, 102]);
         assert!(log.due(end + Duration::from_secs(1)).is_none(), "movement alone never repeats");
+    }
+
+    #[test]
+    fn a_release_lost_in_a_long_outage_stays_until_the_host_has_it() {
+        let (mut log, t) = (InputLog::default(), Instant::now());
+        let at = |ms| t + Duration::from_millis(ms);
+        log.on_answer(&answer(0), t);
+        log.push(key(false), t).unwrap();
+        for n in 1..=200 {
+            assert_eq!(ids(log.push(mv(), at(n * 4)).unwrap())[0], 1, "{n}");
+        }
+        log.on_answer(&answer(201), at(900));
+        assert_eq!(ids(log.push(mv(), at(904)).unwrap()), [200, 201, 202]);
     }
 
     #[test]
