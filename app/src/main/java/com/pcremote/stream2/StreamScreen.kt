@@ -339,7 +339,11 @@ fun StreamScreen(
     val currentController by rememberUpdatedState(controller)
     val send: (Msg) -> Unit = { currentController.sendInput(it) }
     val desktop = remember { DesktopInput(send) }
-    com.pcremote.modes.PhysicalPadsEffect(send, session.conn.incoming, (agent as? AgentState.Online)?.caps?.contains("pad") == true && front, keepOnDispose = true)
+    // Controllers go over the stream, so they stay through a control connection that is reconnecting.
+    var padOffered by remember { mutableStateOf(false) }
+    val padNow = (agent as? AgentState.Online)?.caps?.contains("pad")
+    LaunchedEffect(padNow) { padNow?.let { padOffered = it } }
+    com.pcremote.modes.PhysicalPadsEffect(send, session.conn.incoming, padOffered && front, keepOnDispose = true)
     val activity = ctx as? com.pcremote.MainActivity
     // Behind another stream there is as little on top as in a small picture-in-picture window.
     val inPip = !front || activity?.pipVisible == true

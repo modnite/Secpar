@@ -152,4 +152,26 @@ class PhysicalPadsTest {
         val s = PadState(btn = 0x1000, rt = 255, ly = -32768)
         assertEquals(Msg.Pad(2, 0x1000, 0, 255, 0, -32768, 0, 0), s.toMsg(2))
     }
+
+    @Test fun `a tap between two sends still reaches the host`() {
+        val p = pads()
+        p.axes(1, PadAxes(lx = 1f)); p.flush(0)
+        p.key(1, KeyEvent.KEYCODE_BUTTON_A, true); p.key(1, KeyEvent.KEYCODE_BUTTON_A, false)
+        p.flush(8); p.flush(16)
+        assertEquals(listOf(0, 0x1000, 0), pad(0).map { it.btn })
+    }
+
+    @Test fun `nothing to do while no controller moves`() {
+        val p = pads()
+        assertEquals(null, p.nextMs(0))
+        p.key(1, KeyEvent.KEYCODE_BUTTON_A, true)
+        assertEquals(1L, p.nextMs(0))
+        p.flush(0)
+        assertEquals(40L, p.nextMs(0))
+        p.flush(40); p.flush(80)
+        assertEquals("a held state", 250L, p.nextMs(80))
+        p.key(1, KeyEvent.KEYCODE_BUTTON_A, false)
+        for (t in 100L..300L) p.flush(t)
+        assertEquals("let go", null, p.nextMs(300))
+    }
 }
