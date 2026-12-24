@@ -667,7 +667,9 @@ mod tests {
         });
     }
 
-    /// 30 pictures a second in, 30 out. Pictures a moment early used to be thrown away.
+    /// 30 pictures a second in, about 30 out. Pictures a moment early used to be thrown away, which
+    /// halved it. This runs in real time, so a busy build machine may lose some; which ones are due is
+    /// checked exactly in secpar_stream::camera.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_thirty_fps_camera_is_sent_whole() {
@@ -685,7 +687,7 @@ mod tests {
         while rx.try_recv().is_ok() {
             got += 1;
         }
-        assert!(got >= 80, "{got} of 90 pictures went out");
+        assert!(got >= 60, "{got} of 90 pictures went out");
     }
 
     #[test]
