@@ -504,6 +504,7 @@ pub struct Panel {
     tx: mpsc::Sender<Command>,
     events: mpsc::Receiver<Event>,
 }
+const TIP_THIS_PC: &str = "Puts this PC in the Computers list of your other devices.";
 impl Panel {
     pub fn new(ctx: eframe::egui::Context) -> Self {
         #[allow(unused_variables)]
@@ -749,7 +750,9 @@ impl Panel {
                         ui.add_space(4.);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.;
-                            ui.label(egui::RichText::new(format!("@{}", user.handle)).font(design::display(20.)));
+                            // Room for Sign out: a username can be 30 letters.
+                            ui.set_max_width((ui.available_width() - 104.).max(60.));
+                            ui.add(egui::Label::new(egui::RichText::new(format!("@{}", user.handle)).font(design::display(20.))).truncate());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 12.;
                                 let enabled = !self.busy && !picking;
@@ -765,13 +768,15 @@ impl Panel {
                         });
                     });
                     if pick && !self.busy && !picking { self.photo_note = false; self.pick_photo(ui.ctx().clone()); }
-                    if self.photo_note && !self.note.is_empty() {
+                    // Without the row below there is nowhere else to say it.
+                    let here = self.photo_note || !cfg!(any(windows, target_os = "linux"));
+                    if here && !self.note.is_empty() {
                         ui.label(egui::RichText::new(&self.note).size(12.5).color(design::c().muted));
                     }
                     ui.add_space(6.);
                     let mut visible = user.visible;
-                    let changed = ui.add_enabled_ui(!self.busy, |ui| design::switch_row(ui, &mut visible, "Show me in search")).inner;
-                    if changed { self.send(Command::SetVisible(visible)); }
+                    let changed = ui.add_enabled_ui(!self.busy, |ui| design::tip(ui, "People can find your username when they add a friend.", |ui| design::switch_row(ui, &mut visible, "Show me in search"))).inner;
+                    if changed { self.photo_note = false; self.send(Command::SetVisible(visible)); }
                     // This PC's link to the account, where this app can host.
                     if cfg!(any(windows, target_os = "linux")) { self.host_rows(ui); }
                 });
@@ -1229,17 +1234,32 @@ impl Panel {
             Some(Err(_)) => ("Hosting unavailable", None),
             None => ("Checking…", None),
         };
-        design::row(ui, "This PC in Computers", |ui| {
+        let name = "This PC in Computers";
+        let download = action.is_none() && state == "Hosting unavailable" && cfg!(windows);
+        let count = usize::from(action.is_some() || download) + usize::from(cfg!(windows));
+        let text = |ui: &egui::Ui, t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.into(), egui::FontId::proportional(14.), design::c().text).size().x);
+        let value = text(ui, state) + count as f32 * (size.x + 8.);
+        // A narrow window has no room for all of it on one line: then the buttons go under it.
+        let one_line = text(ui, name) + 16. + value <= ui.available_width();
+        let mut buttons = |ui: &mut egui::Ui| {
             if let Some((label, command)) = action {
-                if ui.add_enabled(!self.busy, design::pill(label, false).min_size(size)).clicked() { self.send(command); }
-            } else if state == "Hosting unavailable" && cfg!(windows) {
+                if ui.add_enabled(!self.busy, design::pill(label, false).min_size(size)).clicked() { self.photo_note = false; self.send(command); }
+            } else if download {
                 if ui.add(design::pill("Download", false).min_size(size)).clicked() { let _ = open::that(DOWNLOAD_URL); }
             }
-            if cfg!(windows) && ui.add_enabled(!self.busy, design::pill("Refresh", false).min_size(size)).clicked() { self.send(Command::HostRefresh); }
-            ui.label(egui::RichText::new(state).color(design::c().muted));
-        });
+            if cfg!(windows) && ui.add_enabled(!self.busy, design::pill("Refresh", false).min_size(size)).clicked() { self.photo_note = false; self.send(Command::HostRefresh); }
+        };
+        let extra = if one_line { value } else { text(ui, state) } - design::value_width(ui);
+        let state_label = |ui: &mut egui::Ui| ui.label(egui::RichText::new(state).color(design::c().muted));
+        if one_line {
+            design::tip(ui, TIP_THIS_PC, |ui| design::row_with(ui, name, extra, |ui| { buttons(ui); state_label(ui); }));
+        } else {
+            design::tip(ui, TIP_THIS_PC, |ui| design::row_with(ui, name, extra, |ui| { state_label(ui); }));
+            if count > 0 { ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), size.y + 4.), egui::Layout::right_to_left(egui::Align::Center), |ui| buttons(ui)); }
+        }
         if let Some(Ok(state)) = &self.host { if !state.note.is_empty() { ui.label(egui::RichText::new(&state.note).size(12.).color(design::c().muted)); } }
-        if !self.note.is_empty() { ui.label(egui::RichText::new(&self.note).size(12.).color(design::c().muted)); }
+        // A photo's note is under the photo already.
+        if !self.note.is_empty() && !self.photo_note { ui.label(egui::RichText::new(&self.note).size(12.).color(design::c().muted)); }
     }
     pub fn take_show_computers(&mut self) -> bool { std::mem::take(&mut self.show_computers) }
     /// Requests waiting for an answer: the Friends tab shows this count.

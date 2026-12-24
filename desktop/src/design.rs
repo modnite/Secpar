@@ -127,7 +127,7 @@ const fn base(theme: Theme) -> Palette {
             dark: false, accent: a, on_accent: on, stream_accent: a, stream_on_accent: on,
             bg: Color32::from_rgb(243, 245, 250), surface: Color32::from_rgb(255, 255, 255), raised: Color32::from_rgb(233, 237, 245),
             muted: Color32::from_rgb(86, 96, 119), text: Color32::from_rgb(11, 15, 26), line: Color32::from_rgb(220, 225, 234),
-            bad: Color32::from_rgb(194, 51, 74), ok: Color32::from_rgb(15, 138, 95), warn: Color32::from_rgb(161, 98, 7),
+            bad: Color32::from_rgb(194, 51, 74), ok: Color32::from_rgb(11, 110, 75), warn: Color32::from_rgb(161, 98, 7),
             track: Color32::from_rgb(205, 211, 222), disabled: Color32::from_rgb(210, 215, 225),
             screen: Color32::from_rgb(226, 231, 240), band: Color32::from_rgb(255, 255, 255), field: Color32::from_rgb(243, 245, 250),
             faint: Color32::from_rgb(236, 239, 245), button: Color32::from_rgb(233, 237, 245), button_line: Color32::from_rgb(205, 211, 222),
@@ -170,6 +170,12 @@ impl Palette {
         p.accent = a;
         p.on_accent = on;
         p
+    }
+    /// Behind the chosen row of a dropdown, whose text is the accent: as much of the accent as
+    /// still leaves that text readable (4.5:1).
+    fn selected(&self) -> Color32 {
+        let most = if self.dark { 32 } else { 25 };
+        (0..=most).rev().map(|t| self.surface.lerp_to_gamma(self.accent, t as f32 / 100.)).find(|fill| contrast(self.accent, *fill) >= 4.5).unwrap_or(self.surface)
     }
 }
 
@@ -239,7 +245,7 @@ fn style(ctx: &egui::Context) {
     style.visuals.hyperlink_color = p.accent;
     style.visuals.warn_fg_color = p.warn;
     style.visuals.error_fg_color = p.bad;
-    style.visuals.selection.bg_fill = p.surface.lerp_to_gamma(p.accent, if p.dark { 0.32 } else { 0.25 });
+    style.visuals.selection.bg_fill = p.selected();
     style.visuals.selection.stroke = Stroke::new(1_f32, p.accent);
     style.visuals.widgets.noninteractive.bg_fill = p.surface;
     style.visuals.widgets.noninteractive.weak_bg_fill = p.surface;
@@ -546,6 +552,19 @@ pub fn fit(ui: &egui::Ui, width: f32, text: &str) -> f32 {
     (text_w + 44.).clamp(110., width)
 }
 
+/// `text` cut with … to what a dropdown `width` wide can show: egui lets a long name (a monitor, a
+/// microphone) push the whole row off the page.
+pub fn short(ui: &egui::Ui, width: f32, text: &str) -> String {
+    let wide = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), egui::FontId::proportional(14.), c().text)).size().x;
+    if wide(text) + 44. <= width { return text.into(); }
+    let mut cut: String = text.into();
+    while cut.pop().is_some() {
+        let shown = format!("{}…", cut.trim_end());
+        if wide(&shown) + 44. <= width { return shown; }
+    }
+    "…".into()
+}
+
 /// The dropdown's chevron, the Lucide one, instead of egui's filled triangle.
 pub fn chevron(ui: &egui::Ui, rect: egui::Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
     crate::icons::paint(ui, crate::icons::Icon::ChevronDown, egui::Rect::from_center_size(rect.center(), egui::vec2(14., 14.)), visuals.fg_stroke.color);
@@ -598,6 +617,10 @@ pub fn row_with<R>(ui: &mut egui::Ui, label: &str, extra: f32, contents: impl Fn
     .inner
 }
 
+/// Around a control drawn here once Tab reaches it. egui's own buttons already change then.
+fn focus_ring(ui: &egui::Ui, response: &egui::Response, rect: egui::Rect, round: f32) {
+    if response.has_focus() { ui.painter().rect_stroke(rect, round, Stroke::new(2_f32, c().text), egui::StrokeKind::Outside); }
+}
 /// An on and off switch. Returns true when it was flipped.
 pub fn switch(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
     let (rect, mut response) = ui.allocate_exact_size(egui::vec2(44., 28.), egui::Sense::click());
@@ -611,12 +634,15 @@ pub fn switch(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
     ui.painter().rect_filled(track, 12, if on { c().accent } else { c().track });
     let x = if on { track.right() - 12. } else { track.left() + 12. };
     ui.painter().circle_filled(egui::pos2(x, track.center().y), 9., if on { c().on_accent } else { c().muted });
+    focus_ring(ui, &response, track, 12.);
     response.changed()
 }
 
 /// A row whose value is a switch.
 pub fn switch_row(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
-    row(ui, label, |ui| switch(ui, value, label))
+    // The name gets all the room the switch leaves, or narrow windows cut it for nothing.
+    let spare = 48. - value_width(ui);
+    row_with(ui, label, spare, |ui| switch(ui, value, label))
 }
 
 /// A segmented control: one bordered strip, equal parts, the chosen one filled.
@@ -641,6 +667,7 @@ pub fn segmented(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<u
         let size = if ui.fonts_mut(|f| f.layout_no_wrap((*name).into(), egui::FontId::proportional(13.), c().text).size().x) > part - 8. { 12. } else { 13. };
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *name, if on { bold(size) } else { egui::FontId::proportional(size) }, if on { c().on_accent } else { c().text });
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *name));
+        focus_ring(ui, &response, rect, (round - 3) as f32);
         if response.clicked() && !on {
             picked = Some(index);
         }
@@ -668,6 +695,7 @@ pub fn pills(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<usize
         let f = if on { bold(12.) } else { font.clone() };
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *name, f, if on { c().on_accent } else { c().text });
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *name));
+        focus_ring(ui, &response, rect, 14.);
         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on { picked = Some(index); }
     }
     picked
@@ -702,6 +730,7 @@ pub fn swatches(ui: &mut egui::Ui, colours: &[(Color32, &str)], chosen: usize) -
         } else {
             ui.painter().circle_filled(centre, SWATCH / 2. - if response.hovered() { 2. } else { 4. }, *colour);
         }
+        focus_ring(ui, &response, rect, SWATCH / 2.);
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *name));
         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on { picked = Some(index); }
     }
@@ -778,8 +807,9 @@ pub fn choice_row(ui: &mut egui::Ui, id: &str, label: &str, options: &[&str], ch
     let width = value_width(ui);
     let shown = options.get(chosen).copied().unwrap_or("");
     let mut picked = None;
-    row(ui, label, |ui| {
-        egui::ComboBox::from_id_salt(id).icon(chevron).width(fit(ui, width, shown)).selected_text(shown).show_ui(ui, |ui| {
+    let wide = fit(ui, width, shown);
+    row_with(ui, label, wide - width, |ui| {
+        egui::ComboBox::from_id_salt(id).icon(chevron).width(wide).selected_text(shown).show_ui(ui, |ui| {
             for (i, o) in options.iter().enumerate() {
                 if ui.selectable_label(i == chosen, *o).clicked() && i != chosen { picked = Some(i); }
             }
@@ -795,20 +825,25 @@ pub fn steps_row(ui: &mut egui::Ui, label: &str, steps: &[&str], chosen: usize) 
             let text = steps.get(chosen).copied().unwrap_or("");
             let (value, _) = ui.allocate_exact_size(egui::vec2(76., CONTROL), egui::Sense::hover());
             ui.painter().text(value.left_center(), egui::Align2::LEFT_CENTER, text, display(15.), c().accent);
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(170., CONTROL), egui::Sense::click_and_drag());
+            let (rect, response) = ui.allocate_exact_size(egui::vec2((ui.available_width() - 4.).clamp(60., 170.), CONTROL), egui::Sense::click_and_drag());
             let track = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width() - 16., 6.));
             let n = steps.len().max(2) - 1;
             let at = |i: usize| track.left() + track.width() * i as f32 / n as f32;
             ui.painter().rect_filled(track, 3, c().track);
             ui.painter().rect_filled(egui::Rect::from_min_max(track.min, egui::pos2(at(chosen), track.max.y)), 3, c().accent);
             ui.painter().circle_filled(egui::pos2(at(chosen), track.center().y), 8., c().accent);
+            focus_ring(ui, &response, egui::Rect::from_center_size(egui::pos2(at(chosen), track.center().y), egui::vec2(16., 16.)), 8.);
             response.widget_info(|| egui::WidgetInfo::slider(true, chosen as f64, label));
             let mut picked = None;
             if let Some(pos) = response.interact_pointer_pos().filter(|_| response.clicked() || response.dragged()) {
                 let i = (((pos.x - track.left()) / track.width()) * n as f32).round().clamp(0., n as f32) as usize;
                 if i != chosen { picked = Some(i); }
             }
-            if response.hovered() {
+            if response.has_focus() {
+                // The arrows move the knob instead of the focus.
+                ui.memory_mut(|m| m.set_focus_lock_filter(response.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+            }
+            if response.hovered() || response.has_focus() {
                 let delta = ui.input(|i| (i.key_pressed(egui::Key::ArrowRight) as i32) - (i.key_pressed(egui::Key::ArrowLeft) as i32));
                 let i = (chosen as i32 + delta).clamp(0, n as i32) as usize;
                 if i != chosen { picked = Some(i); }
@@ -908,7 +943,7 @@ pub const NOTICE_SECS: f64 = 8.0;
 /// The last part of a notice's time, over which it fades out.
 pub const NOTICE_FADE_SECS: f64 = 0.6;
 /// True once the notice `text` has been on screen for [NOTICE_SECS]: the caller then clears it as
-/// its c().ok would. Until then it asks for the frame that ends it.
+/// its OK would. Until then it asks for the frame that ends it.
 pub fn notice_expired(ui: &egui::Ui, text: &str) -> bool {
     notice_left(ui, text) <= 0.0
 }
@@ -1045,6 +1080,10 @@ mod tests {
                 assert!(contrast(p.accent, p.bg) >= 4.5, "{theme:?} {accent:?} {custom:?} on page");
                 assert!(contrast(p.accent, p.surface) >= 4.5, "{theme:?} {accent:?} {custom:?} on cards");
                 assert!(contrast(p.text, p.surface) >= 4.5, "{theme:?} text");
+                assert!(contrast(p.accent, p.selected()) >= 4.5, "{theme:?} {accent:?} {custom:?} on the chosen row");
+                for ink in [p.muted, p.ok, p.bad, p.warn, p.danger] {
+                    assert!(contrast(ink, p.surface) >= 4.5 && contrast(ink, p.bg) >= 4.5, "{theme:?} {ink:?}");
+                }
                 // The stream bar is dark in every theme.
                 assert_eq!(p.stream_accent, accent.dark(custom).0);
                 assert!(contrast(p.stream_on_accent, p.stream_accent) >= 4.5);
@@ -1053,6 +1092,26 @@ mod tests {
         assert_eq!(Palette::new(Theme::Oled, Accent::Mint, super::CUSTOM_DEFAULT).bg, eframe::egui::Color32::BLACK);
         // A colour that already reads is kept as picked.
         assert_eq!(super::readable([10, 255, 182], true).0, eframe::egui::Color32::from_rgb(10, 255, 182));
+    }
+    #[test]
+    fn the_keyboard_reaches_a_slider_and_a_long_name_is_cut() {
+        use eframe::egui::{self, Event, Key};
+        let ctx = egui::Context::default();
+        super::configure(&ctx);
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let mut step = 2;
+        for press in [None, Some(Key::Tab), None, Some(Key::ArrowRight), None, Some(Key::ArrowRight), None] {
+            let input = egui::RawInput { events: press.map(key).into_iter().collect(), focused: true, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(i) = super::steps_row(ui, "Bitrate", &["a", "b", "c", "d", "e", "f"], step) { step = i; }
+                    assert_eq!(super::short(ui, 200., "System default"), "System default");
+                    let cut = super::short(ui, 200., "Headset Microphone (Arctis Nova 7 Wireless)");
+                    assert!(cut.starts_with("Headset") && cut.ends_with('…'));
+                });
+            });
+        }
+        assert_eq!(step, 4);
     }
     #[test]
     fn the_dark_look_stays_when_the_system_is_in_light_mode() {
