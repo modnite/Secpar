@@ -209,6 +209,9 @@ class ReceiverTest {
         val times: MutableList<Long> = java.util.Collections.synchronizedList(ArrayList())
         override fun send(b: ByteArray) { times += System.nanoTime(); sent += b }
         override fun receive(buf: ByteArray, timeoutMs: Int) = -1
+        var relayOpen = false
+        override fun otherPathReady() = relayOpen
+        override fun sendOther(b: ByteArray) { sent += b }
         override fun close() {}
     }
 
@@ -475,6 +478,31 @@ class ReceiverTest {
         r.step(1_000_000)
         assertEquals(1, r.stats.value.audioMissing)
         assertEquals(1, r.stats.value.audioReordered)
+    }
+
+    private fun answer(sentUs: Long, now: Long, flags: Int = 0) =
+        fromHost(Header(Prs.PROBE, flags = flags), ByteBuffer.allocate(16).putLong(now).putLong(sentUs).array(), now)
+
+    /** The relay's answers take numbers from the stream's own count: each one read as a lost packet. */
+    @Test fun pathTestAnswersAreNotLoss() {
+        val sound = ByteBuffer.allocate(9).putLong(1L).put(1).array()
+        r.pathTest = true; t.relayOpen = true
+        packetize(1, true, ByteArray(100)).forEach { (h, d) -> fromHost(h, d, 1_000) }
+        var id = 0
+        fun some(now: Long) = repeat(10) { fromHost(Header(Prs.AUDIO, frameId = id++), sound, now) }
+        some(1_100_000); r.step(1_100_000)
+        // In its place, ahead of the packets before it, and after the report that misses it.
+        some(1_150_000); answer(1_100_000, 1_150_000, Prs.PATH_TEST); some(1_150_000); r.step(1_650_000)
+        assertEquals(0f, r.stats.value.downLossPct, 0f); r.step(2_150_000)
+        val late = hostSeq++
+        some(2_200_000); r.step(2_260_000)
+        fromHost(Header(Prs.PROBE, flags = Prs.PATH_TEST), ByteBuffer.allocate(16).putLong(1).putLong(2_150_000).array(), 2_270_000, late)
+        some(2_300_000); r.step(2_800_000)
+        assertEquals(0f, r.stats.value.downLossPct, 0f)
+        // A packet really lost still shows.
+        hostSeq += 2
+        some(2_900_000); r.step(3_400_000)
+        assertTrue(r.stats.value.downLossPct > 0f)
     }
 
 }

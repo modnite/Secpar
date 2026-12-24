@@ -132,6 +132,8 @@ class Receiver(
     private val direct = DirectTimes()
     private var pathTestAtUs = 0L
     private var switchedAtUs = Long.MIN_VALUE / 2
+    /** Path-test answers that left a hole in the packet numbers, or will: not packets lost on the way here. */
+    private var testHoles = 0
 
     fun run() {
         val buf = ByteArray(2048)
@@ -280,6 +282,11 @@ class Receiver(
         val (h, plain) = crypt.open(Crypt.HOST_TO_PHONE, buf, len) ?: run { invalidPackets++; return }
         // A path-test reply came on the other path: timed, but the stream stays where it is.
         if (h.typ == Prs.PROBE && (h.flags and Prs.PATH_TEST) != 0) {
+            // Its number is one of the stream's. One that comes ahead, or after its report went out, leaves a hole there.
+            if (maxSeq >= 0) {
+                if (h.seq - maxSeq > 0) testHoles = if (transport.directPaths().isEmpty()) 1 else testHoles + 1
+                else if (h.seq - periodStartSeq > 0) { periodReceived++; testHoles = 0 }
+            }
             if (plain.size >= 16) {
                 val echo = ByteBuffer.wrap(plain).getLong(8)
                 if (echo != 0L && nowUs - echo in 0..10_000_000) {
@@ -397,6 +404,7 @@ class Receiver(
         } else {
             if (nowUs - pathTestAtUs < 1_000_000 || !transport.otherPathReady()) return
             pathTestAtUs = nowUs
+            testHoles = 1
             test(transport::sendOther)
             if (!paths.otherFaster()) return
             transport.switchPath()
@@ -412,6 +420,7 @@ class Receiver(
         var expected = 0
         if (maxSeq >= 0) {
             expected = maxSeq - periodStartSeq
+            minOf(testHoles, expected - periodReceived).takeIf { it > 0 }?.let { testHoles -= it; periodReceived += it }
             if (expected > 0) { statExpected += expected; statMissing += (expected - periodReceived).coerceAtLeast(0) }
             lossPermille = if (expected <= 0) 0 else ((expected - periodReceived).coerceAtLeast(0) * 1000L / expected).toInt().coerceAtMost(1000)
             if (expected > periodReceived) lostAtUs = lastReportUs
