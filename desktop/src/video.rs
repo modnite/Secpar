@@ -249,16 +249,15 @@ impl Backend {
         Err(())
     }
     /// Closes a hardware decoder that failed and opens a new one. False when none opens; the software
-    /// decoder is in its place then, idle.
-    fn reopen(&mut self,codec:Codec,give_up:impl Fn()->bool)->bool {
+    /// decoder is in its place then, idle. `stopped_after` waits, unless the worker is to stop.
+    fn reopen(&mut self,codec:Codec,stopped_after:impl Fn(Duration)->bool)->bool {
         #[cfg(target_os="linux")]
         let setup=match self {Self::Hardware(hardware)=>hardware.setup(),Self::Software(_)=>return false};
         // The old one goes first: it may hold what the new one needs.
         match Decoder::new() {Ok(idle)=>*self=Self::Software(idle),Err(_)=>return false}
         // A driver that restarts, or a computer waking up, has no decoder for a moment.
         for wait in [0,150,300] {
-            std::thread::sleep(Duration::from_millis(wait));
-            if give_up() {return false;}
+            if stopped_after(Duration::from_millis(wait)) {return false;}
             #[cfg(target_os="linux")]
             let fresh=linux::Hardware::open_with(codec,&setup.0,setup.1).ok().map(Self::Hardware);
             #[cfg(not(target_os="linux"))]
@@ -744,7 +743,10 @@ impl Worker {
                             if again || colour {
                                 eprintln!("video_decoder reopen reason={error:?} full_colour_off={colour}");
                                 secpar_client::connlog::note("video","decoder",if colour {"failed, asking for the stream without full colour"} else {"failed, opened again"},0);
-                                let reopened=decoder.reopen(current,||lock.lock().unwrap().stopped);
+                                let reopened=decoder.reopen(current,|wait| {
+                                    let state=lock.lock().unwrap();
+                                    ready.wait_timeout_while(state,wait,|s|!s.stopped).unwrap().0.stopped
+                                });
                                 if reopened {attach(&mut decoder,current,&shared,&ctx,keep);}
                                 let mut state=lock.lock().unwrap();
                                 state.opened();
