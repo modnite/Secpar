@@ -26,6 +26,8 @@ internal interface PcmOut {
     fun queuedFrames(): Long? = null
     /** The output reads ahead of what was written: whatever is written now has already played. */
     fun behind(): Boolean = false
+    /** The sound now goes to another device than the one this output was opened for. */
+    fun moved(nowUs: Long): Boolean = false
     /** Whether the player trims its queue by dropping packets (outputs read at the exact rate). */
     val trims: Boolean get() = false
 }
@@ -109,9 +111,11 @@ internal class TrackOut(rate: Int, bufferBytes: Int, startFrames: Int) : PcmOut 
             else it.setBufferSizeInFrames(usedFrames(it.bufferSizeInFrames))
         }
     private var head = PlaybackHead()
+    private val route = OutputRoute()
 
     override fun write(data: ByteArray, offset: Int, size: Int) = track.write(data, offset, size, AudioTrack.WRITE_NON_BLOCKING)
     override fun play() = track.play()
+    override fun moved(nowUs: Long) = route.moved(nowUs) { runCatching { track.routedDevice?.id }.getOrNull() }
     override fun reset() { track.pause(); track.flush(); head = PlaybackHead() }
     override fun playedFrames() = head.frames(track.playbackHeadPosition)
     override fun underruns() = track.underrunCount
@@ -127,4 +131,24 @@ internal class TrackOut(rate: Int, bufferBytes: Int, startFrames: Int) : PcmOut 
          *  more, which the player never queues, so only as much as it does queue is used. */
         internal fun usedFrames(allocated: Int) = minOf(allocated, (AudioPlayer.RATE * AudioPlayout.MAX_LATENCY_US / 1_000_000).toInt())
     }
+}
+
+/** Tells when the system moved a playing track to another device for good (Bluetooth connected or gone). */
+internal class OutputRoute {
+    private var device: Int? = null
+    private var other: Int? = null
+    private var askedUs: Long? = null
+
+    /** Asks [current] every few seconds. A move has to be seen twice: a notification can move the sound for a moment. */
+    fun moved(nowUs: Long, current: () -> Int?): Boolean {
+        if (nowUs - (askedUs ?: nowUs.also { askedUs = it }) < ASK_EVERY_US) return false
+        askedUs = nowUs
+        val now = current() ?: return false
+        if (device == null) device = now
+        val settled = now != device && now == other
+        other = now
+        return settled
+    }
+
+    companion object { const val ASK_EVERY_US = 3_000_000L }
 }

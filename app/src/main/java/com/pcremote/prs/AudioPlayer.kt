@@ -152,7 +152,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         track = AAudioOut.open(RATE, AAUDIO_BUFFER_FRAMES) ?: TrackOut(RATE, bufferBytes(min), PRIME_FRAMES)
         Log.i(TAG, "start decoder=${codec!!.name} output=[${track!!.describe()}] primeFrames=$PRIME_FRAMES")
         pump = exec.scheduleWithFixedDelay({
-            if (!dead) runCatching { drain(codec!!, track!!, 0); fillGap(track!!); rest(track!!) }
+            if (!dead) runCatching { drain(codec!!, track!!, 0); fillGap(track!!); rest(track!!); followRoute() }
                 .onFailure { recoverAudio(it) }
         }, 5, 5, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
@@ -308,6 +308,15 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         if (!playing || System.nanoTime() / 1000 - heardAtUs < REST_AFTER_US) return
         if (guess.count > 0) reserve.hostWasSilent()
         resetOutput(t, "idle", 0)
+    }
+
+    /** A track keeps the buffer made for its first device: too small for Bluetooth, needlessly large
+     *  after it. Opened again it fits, and AAudio gets another try. */
+    private fun followRoute() {
+        if (!playing || track?.moved(System.nanoTime() / 1000) != true) return
+        Log.i(TAG, "output moved to another device")
+        closeAudio()
+        start()
     }
 
     private fun writeGuess(t: PcmOut, fade: Boolean): Boolean {

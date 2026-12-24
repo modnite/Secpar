@@ -14,6 +14,23 @@ class SoundOutputTest {
         assertEquals(1920, TrackOut.usedFrames(1920))
     }
 
+    /** What [OutputRoute] says when asked every 3 s while the track plays on [devices]. */
+    private fun moves(vararg devices: Int?): List<Boolean> {
+        val route = OutputRoute()
+        route.moved(0) { error("asked at once") }
+        return devices.mapIndexed { i, d -> route.moved((i + 1) * OutputRoute.ASK_EVERY_US) { d } }
+    }
+
+    @Test fun `a track moved to another device for good is opened again`() {
+        assertEquals(listOf(false, false, false, true), moves(3, 3, 9, 9))
+        assertEquals(listOf(false, false, false), moves(null, 3, 3))
+    }
+
+    @Test fun `a short detour is not a move`() {
+        assertEquals(listOf(false, false, false, false), moves(3, 9, 3, 3))
+        assertEquals("between devices", listOf(false, false, false), moves(3, null, 3))
+    }
+
     /** One packet every 10 ms for [seconds]; [waiting] is what waits before each. Returns the packets left out. */
     private fun run(b: SoundBacklog, seconds: Int, waiting: (Int) -> Long) =
         (0 until seconds * 100).count { b.skip(waiting(it), 2400, it * 10_000L) }
