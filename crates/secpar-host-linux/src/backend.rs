@@ -495,6 +495,7 @@ impl Handlers for Backend {
         }
         if self.store.lock().unwrap().config().allow_cam && crate::cam::available() {
             caps.push("cam".into());
+            caps.extend(["cam264".into(), "cam1080".into()]);
         }
         caps
     }
@@ -992,8 +993,8 @@ impl Session for OwnerSession {
                 });
                 None
             }
-            ClientMsg::DevStart { kind } if kind == "cam" => self.cam_start(),
-            ClientMsg::DevStart { kind } => self.mic_start(&kind),
+            ClientMsg::DevStart { kind, h } if kind == "cam" => self.cam_start(h.filter(|h| *h == 1080)),
+            ClientMsg::DevStart { kind, .. } => self.mic_start(&kind),
             ClientMsg::DevStop { kind } => {
                 if kind == "mic" {
                     self.mic_stop();
@@ -1079,7 +1080,7 @@ impl OwnerSession {
             let mut devices = self.devices.lock().unwrap();
             if self.mic.lock().unwrap().is_some() {
                 devices[0].0 = true;
-                return Some(ServerMsg::DevReady { kind: kind.into() });
+                return Some(ServerMsg::DevReady { kind: kind.into(), h: None });
             }
             if !available {
                 return stop("no_device", crate::mic::missing());
@@ -1105,7 +1106,7 @@ impl OwnerSession {
                 }
                 *slot.lock().unwrap() = Some(mic);
                 drop(d);
-                out.send(ServerMsg::DevReady { kind: "mic".into() });
+                out.send(ServerMsg::DevReady { kind: "mic".into(), h: None });
             }
             Err(error) => {
                 devices.lock().unwrap()[0] = (false, false);
@@ -1115,8 +1116,9 @@ impl OwnerSession {
         });
         None
     }
-    /// `dev.start` for the camera: checks this computer's setting and the friend's gate.
-    fn cam_start(&mut self) -> Option<ServerMsg> {
+    /// `dev.start` for the camera: checks this computer's setting and the friend's gate. `h`:
+    /// 1080, or None for 720.
+    fn cam_start(&mut self, h: Option<u32>) -> Option<ServerMsg> {
         let stop = |code: &str, msg: &str| Some(ServerMsg::DevStop { kind: "cam".into(), code: code.into(), msg: msg.into() });
         if !self.store.lock().unwrap().config().allow_cam {
             return stop("off_on_host", "Off in the host's settings");
@@ -1127,9 +1129,9 @@ impl OwnerSession {
         let available = crate::cam::available();
         {
             let mut devices = self.devices.lock().unwrap();
-            if self.cam.lock().unwrap().is_some() {
+            if self.cam.lock().unwrap().as_ref().is_some_and(|c| c.height == h) {
                 devices[1].0 = true;
-                return Some(ServerMsg::DevReady { kind: "cam".into() });
+                return Some(ServerMsg::DevReady { kind: "cam".into(), h });
             }
             if !available {
                 return stop("no_device", crate::cam::missing());
@@ -1143,8 +1145,14 @@ impl OwnerSession {
             Some(gate) => gate.handle(),
             None => self.device.clone(),
         };
-        let (slot, out, devices) = (self.cam.clone(), self.out.clone(), self.devices.clone());
-        std::thread::spawn(move || match crate::cam::Cam::start(&name) {
+        let (slot, out, devices, notify) = (self.cam.clone(), self.out.clone(), self.devices.clone(), self.notify.clone());
+        // One of the other size gives its device back first.
+        let old = self.cam.lock().unwrap().take();
+        let ask = move || {
+            let to = notify.lock().unwrap().clone();
+            to.send(ServerMsg::DevKey { kind: "cam".into() });
+        };
+        std::thread::spawn(move || match { drop(old); crate::cam::Cam::start(&name, h, ask) } {
             Ok(cam) => {
                 let mut d = devices.lock().unwrap();
                 d[1].1 = false;
@@ -1155,7 +1163,7 @@ impl OwnerSession {
                 }
                 *slot.lock().unwrap() = Some(cam);
                 drop(d);
-                out.send(ServerMsg::DevReady { kind: "cam".into() });
+                out.send(ServerMsg::DevReady { kind: "cam".into(), h });
             }
             Err(error) => {
                 devices.lock().unwrap()[1] = (false, false);
@@ -1305,13 +1313,13 @@ mod tests {
         let mut r = rig("mic", true);
         assert!(!crate::store::Config::default().allow_mic, "off by default");
         assert!(!r.host.caps().iter().any(|c| c == "mic"));
-        let Some(ServerMsg::DevStop { code, .. }) = r.session.on_msg(ClientMsg::DevStart { kind: "mic".into() }) else { panic!("dev.stop") };
+        let Some(ServerMsg::DevStop { code, .. }) = r.session.on_msg(ClientMsg::DevStart { kind: "mic".into(), h: None }) else { panic!("dev.stop") };
         assert_eq!(code, "off_on_host");
         let mut c = r.host.store.lock().unwrap().config();
         c.allow_mic = true;
         r.host.store.lock().unwrap().set_config(c).unwrap();
         assert_eq!(r.host.caps().iter().any(|c| c == "mic"), crate::mic::available());
-        let Some(ServerMsg::DevStop { code, .. }) = r.session.on_msg(ClientMsg::DevStart { kind: "speaker".into() }) else { panic!("dev.stop") };
+        let Some(ServerMsg::DevStop { code, .. }) = r.session.on_msg(ClientMsg::DevStart { kind: "speaker".into(), h: None }) else { panic!("dev.stop") };
         assert_eq!(code, "no_device", "only the microphone and the camera");
         assert_eq!(r.session.on_msg(ClientMsg::DevStop { kind: "mic".into() }), None, "stopping what never started is fine");
         let config = r.host.command("get_config", Value::Null).await.unwrap();
@@ -1323,14 +1331,14 @@ mod tests {
         let mut r = rig("cam", true);
         assert!(!crate::store::Config::default().allow_cam, "off by default");
         assert!(!r.host.caps().iter().any(|c| c == "cam"));
-        let Some(ServerMsg::DevStop { code, kind, .. }) = r.session.on_msg(ClientMsg::DevStart { kind: "cam".into() }) else { panic!("dev.stop") };
+        let Some(ServerMsg::DevStop { code, kind, .. }) = r.session.on_msg(ClientMsg::DevStart { kind: "cam".into(), h: None }) else { panic!("dev.stop") };
         assert_eq!((code.as_str(), kind.as_str()), ("off_on_host", "cam"));
         let mut c = r.host.store.lock().unwrap().config();
         c.allow_cam = true;
         r.host.store.lock().unwrap().set_config(c).unwrap();
         assert_eq!(r.host.caps().iter().any(|c| c == "cam"), crate::cam::available());
         if !crate::cam::available() {
-            let Some(ServerMsg::DevStop { code, msg, .. }) = r.session.on_msg(ClientMsg::DevStart { kind: "cam".into() }) else { panic!("dev.stop") };
+            let Some(ServerMsg::DevStop { code, msg, .. }) = r.session.on_msg(ClientMsg::DevStart { kind: "cam".into(), h: None }) else { panic!("dev.stop") };
             assert_eq!(code, "no_device");
             assert!(msg.contains("v4l2loopback"), "{msg}");
         }

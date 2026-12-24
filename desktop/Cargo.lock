@@ -4071,6 +4071,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "secpar-cam264"
+version = "0.1.0"
+dependencies = [
+ "jpeg-encoder",
+ "openh264",
+]
+
+[[package]]
 name = "secpar-client"
 version = "0.1.0"
 dependencies = [
@@ -4129,6 +4137,7 @@ dependencies = [
  "ring",
  "rustls",
  "sdl3-sys",
+ "secpar-cam264",
  "secpar-client",
  "secpar-clipboard",
  "secpar-host",
@@ -4194,6 +4203,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rustls-platform-verifier",
+ "secpar-cam264",
  "secpar-network",
  "secpar-stream",
  "serde",
@@ -4220,6 +4230,7 @@ dependencies = [
  "png",
  "rcgen",
  "ring",
+ "secpar-cam264",
  "secpar-clipboard",
  "secpar-host-core",
  "secpar-network",

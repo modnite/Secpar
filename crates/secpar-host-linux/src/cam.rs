@@ -7,10 +7,10 @@
 //! its own name. Without that, clients share the devices the owner made.
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::AppSrc;
-use secpar_host_core::cam::{Assembler, HEIGHT, WIDTH};
+use secpar_host_core::cam::{size, Input, Picture};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{mpsc, Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Devices that clients of this process write to now.
@@ -124,7 +124,7 @@ impl Drop for Device {
 pub fn available() -> bool {
     (!devices().is_empty() || can_add())
         && gst::init().is_ok()
-        && ["v4l2sink", "jpegdec", "videoconvert", "videoscale"].iter().all(|e| gst::ElementFactory::find(e).is_some())
+        && ["v4l2sink", "jpegdec", "videoconvert", "videoscale", "funnel"].iter().all(|e| gst::ElementFactory::find(e).is_some())
 }
 
 /// Whether the module is on this computer, so that "Set up cameras" can load it.
@@ -140,93 +140,98 @@ pub fn missing() -> &'static str {
 
 /// One client's camera. Dropping it stops writing to the device.
 pub struct Cam {
-    frames: mpsc::SyncSender<Vec<u8>>,
-    assembler: Assembler,
-    stop: Arc<AtomicBool>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    input: Input,
+    ask: Box<dyn Fn() + Send>,
+    /// 1080, or None for 720.
+    pub height: Option<u32>,
+    // Goes after the input, which writes to it.
+    _device: Device,
 }
 
 impl Cam {
-    /// `client`: the device whose camera this is; apps show the name.
-    pub fn start(client: &str) -> Result<Cam, String> {
+    /// `client`: the device whose camera this is; apps show the name. `ask` asks it for a full picture.
+    pub fn start(client: &str, height: Option<u32>, ask: impl Fn() + Send + 'static) -> Result<Cam, String> {
         let device = Device::claim(client)?;
-        let (frames, rx) = mpsc::sync_channel::<Vec<u8>>(2);
-        let stop = Arc::new(AtomicBool::new(false));
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let worker = {
-            let stop = stop.clone();
-            std::thread::Builder::new()
-                .name("secpar-cam".into())
-                .spawn(move || show(&device.path, rx, &stop, ready_tx))
-                .map_err(|_| "Could not start the camera thread".to_string())?
-        };
-        let started = ready_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|_| Err("The camera did not start".into()));
-        let cam = Cam { frames, assembler: Assembler::default(), stop, worker: Some(worker) };
-        started.map(|_| cam)
+        gst::init().map_err(|_| "Could not initialize GStreamer")?;
+        let sink = gst::ElementFactory::make("v4l2sink")
+            .property("device", device.path.to_string_lossy().as_ref())
+            .property("sync", false)
+            .build()
+            .map_err(|_| "Missing the GStreamer Video4Linux plugin")?;
+        let screen = Screen::start(size(height), sink)?;
+        let input = Input::start(move |picture| screen.show(picture))?;
+        Ok(Cam { input, ask: Box::new(ask), height, _device: device })
     }
 
     /// One CAM packet: the header's frame number, piece and piece count, and its plaintext.
     pub fn push(&mut self, frame: u32, frag: u16, count: u16, payload: &[u8]) {
-        if let Some(jpeg) = self.assembler.push(frame, frag, count, payload) {
-            // A busy decoder skips a frame rather than falling behind.
-            let _ = self.frames.try_send(jpeg);
+        if self.input.push(frame, frag, count, payload) {
+            (self.ask)();
         }
     }
 }
 
 impl Drop for Cam {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-        if self.assembler.dropped > 0 {
-            eprintln!("secpar: cam: {} frames dropped", self.assembler.dropped);
+        let frames = &self.input.frames;
+        if frames.dropped + frames.saved > 0 {
+            eprintln!("secpar: cam: {} frames dropped, {} saved by spare packets", frames.dropped, frames.saved);
         }
     }
 }
 
-fn show(device: &std::path::Path, frames: mpsc::Receiver<Vec<u8>>, stop: &AtomicBool, ready: mpsc::Sender<Result<(), String>>) {
-    let setup = (|| -> Result<(gst::Pipeline, AppSrc), String> {
-        gst::init().map_err(|_| "Could not initialize GStreamer")?;
-        let caps = gst::Caps::builder("image/jpeg").field("width", WIDTH as i32).field("height", HEIGHT as i32).field("framerate", gst::Fraction::new(0, 1)).build();
-        let src = AppSrc::builder().caps(&caps).is_live(true).format(gst::Format::Time).do_timestamp(true).build();
+/// Pictures on their way to the device, as YUY2 of its size.
+struct Screen {
+    pipeline: gst::Pipeline,
+    jpeg: AppSrc,
+    planes: AppSrc,
+    size: (u32, u32),
+}
+
+impl Screen {
+    fn start((w, h): (u32, u32), sink: gst::Element) -> Result<Screen, String> {
         let make = |name: &str| gst::ElementFactory::make(name).build().map_err(|_| format!("Missing the GStreamer element {name}"));
-        let (decode, convert, scale) = (make("jpegdec")?, make("videoconvert")?, make("videoscale")?);
-        let filter = gst::ElementFactory::make("capsfilter")
-            .property("caps", gst::Caps::builder("video/x-raw").field("format", "YUY2").field("width", WIDTH as i32).field("height", HEIGHT as i32).build())
-            .build()
-            .map_err(|_| "Missing the GStreamer element capsfilter")?;
-        let sink = gst::ElementFactory::make("v4l2sink")
-            .property("device", device.to_string_lossy().as_ref())
-            .property("sync", false)
-            .build()
-            .map_err(|_| "Missing the GStreamer Video4Linux plugin")?;
+        let source = |caps: gst::Caps| AppSrc::builder().caps(&caps).is_live(true).format(gst::Format::Time).do_timestamp(true).build();
+        let caps = |name: &str| gst::Caps::builder(name).field("width", w as i32).field("height", h as i32).field("framerate", gst::Fraction::new(0, 1));
+        let jpeg = source(caps("image/jpeg").build());
+        // What a JPEG holds: BT.601, full range.
+        let planes = source(caps("video/x-raw").field("format", "I420").field("colorimetry", "1:4:0:0").build());
         let pipeline = gst::Pipeline::new();
-        let chain = [src.upcast_ref(), &decode, &convert, &scale, &filter, &sink];
-        pipeline.add_many(chain).map_err(|_| "Could not build the camera pipeline")?;
-        gst::Element::link_many(chain).map_err(|_| "Could not link the camera pipeline")?;
-        pipeline.set_state(gst::State::Playing).map_err(|_| "Could not open the virtual camera (is another app writing to it?)")?;
-        Ok((pipeline, src))
-    })();
-    let (pipeline, src) = match setup {
-        Ok(parts) => {
-            let _ = ready.send(Ok(()));
-            parts
+        let both = make("funnel")?;
+        pipeline.add_many([&both, &sink]).map_err(|_| "Could not build the camera pipeline")?;
+        both.link(&sink).map_err(|_| "Could not link the camera pipeline")?;
+        for (src, decode) in [(&jpeg, Some("jpegdec")), (&planes, None)] {
+            let (convert, scale) = (make("videoconvert")?, make("videoscale")?);
+            let filter = gst::ElementFactory::make("capsfilter")
+                .property("caps", gst::Caps::builder("video/x-raw").field("format", "YUY2").field("width", w as i32).field("height", h as i32).build())
+                .build()
+                .map_err(|_| "Missing the GStreamer element capsfilter")?;
+            let decode = decode.map(make).transpose()?;
+            let mut chain = vec![src.clone().upcast::<gst::Element>()];
+            chain.extend(decode);
+            chain.extend([convert, scale, filter]);
+            pipeline.add_many(&chain).map_err(|_| "Could not build the camera pipeline")?;
+            chain.push(both.clone());
+            gst::Element::link_many(&chain).map_err(|_| "Could not link the camera pipeline")?;
         }
-        Err(error) => {
-            let _ = ready.send(Err(error));
-            return;
-        }
-    };
-    while !stop.load(Ordering::Relaxed) {
-        let Ok(jpeg) = frames.recv_timeout(Duration::from_millis(100)) else { continue };
-        if src.push_buffer(gst::Buffer::from_mut_slice(jpeg)).is_err() {
-            break;
-        }
+        let screen = Screen { pipeline, jpeg, planes, size: (w, h) };
+        screen.pipeline.set_state(gst::State::Playing).map_err(|_| "Could not open the virtual camera (is another app writing to it?)")?;
+        Ok(screen)
     }
-    let _ = src.end_of_stream();
-    let _ = pipeline.set_state(gst::State::Null);
+
+    fn show(&self, picture: Picture) {
+        let _ = match picture {
+            Picture::Jpeg(data) => self.jpeg.push_buffer(gst::Buffer::from_mut_slice(data)),
+            Picture::Planes(p) if (p.w as u32, p.h as u32) == self.size => self.planes.push_buffer(gst::Buffer::from_mut_slice(p.data)),
+            Picture::Planes(_) => return,
+        };
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
 }
 
 #[cfg(test)]
@@ -250,6 +255,31 @@ mod tests {
             let got = pick(&all, &in_use, &label(client));
             assert_eq!(got, want.map(|n: u8| PathBuf::from(format!("/dev/video{n}"))), "{client}");
             in_use.extend(got);
+        }
+    }
+
+    /// Both kinds of picture come out as the device takes them, whichever comes after which.
+    #[test]
+    fn jpeg_and_video_reach_the_device_alike() {
+        gst::init().unwrap();
+        for height in [None, Some(1080)] {
+            let (w, h) = size(height);
+            let sink = gstreamer_app::AppSink::builder().sync(false).max_buffers(4).build();
+            let screen = Screen::start((w, h), sink.clone().upcast()).unwrap();
+            let planes = secpar_cam264::Planes::from_rgb(&[200, 60, 40].repeat((w * h) as usize), w as usize, h as usize).unwrap();
+            let jpeg = planes.jpeg(90).unwrap();
+            for picture in [Picture::Jpeg(jpeg.clone()), Picture::Planes(planes.clone()), Picture::Planes(planes), Picture::Jpeg(jpeg)] {
+                screen.show(picture);
+                let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(5)).expect("a picture");
+                let caps = sample.caps().unwrap().structure(0).unwrap().to_owned();
+                assert_eq!((caps.get::<&str>("format"), caps.get::<i32>("width"), caps.get::<i32>("height")), (Ok("YUY2"), Ok(w as i32), Ok(h as i32)));
+                let data = sample.buffer().unwrap().map_readable().unwrap();
+                // Y U Y V in the middle.
+                let at = (h / 2 * w * 2 + w) as usize & !3;
+                for (got, want) in data[at..at + 4].iter().zip([99, 94, 99, 200]) {
+                    assert!(got.abs_diff(want) <= 12, "{:?}", &data[at..at + 4]);
+                }
+            }
         }
     }
 }

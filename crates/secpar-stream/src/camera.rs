@@ -7,23 +7,53 @@ use std::time::{Duration, Instant};
 
 use super::{fec, SHARD};
 
-/// JPEG quality and pictures a second.
+/// What a camera's pictures should be: as JPEG its quality and pictures a second, as H.264 the
+/// bitrate (of 1280x720, see [Step::kbps]) and pictures a second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Step {
     pub quality: u8,
     pub fps: u32,
+    kbps: u32,
+    pub video_fps: u32,
 }
 
-/// From about 14 Mbps down to about 2 Mbps.
+const fn step(quality: u8, fps: u32, kbps: u32, video_fps: u32) -> Step {
+    Step { quality, fps, kbps, video_fps }
+}
+
+/// From about 14 Mbps down to about 2 Mbps as JPEG, 5 down to 0.6 as H.264.
 pub const STEPS: [Step; 7] = [
-    Step { quality: 70, fps: 30 },
-    Step { quality: 60, fps: 30 },
-    Step { quality: 50, fps: 30 },
-    Step { quality: 45, fps: 24 },
-    Step { quality: 40, fps: 20 },
-    Step { quality: 35, fps: 15 },
-    Step { quality: 30, fps: 10 },
+    step(70, 30, 5000, 30),
+    step(60, 30, 4000, 30),
+    step(50, 30, 3000, 30),
+    step(45, 24, 2200, 30),
+    step(40, 20, 1500, 24),
+    step(35, 15, 1000, 20),
+    step(30, 10, 600, 15),
 ];
+
+impl Step {
+    /// The H.264 bitrate for pictures of this height. Twice the pixels need less than twice the bits.
+    pub fn kbps(self, height: u32) -> u32 {
+        if height > 720 { self.kbps * 9 / 5 } else { self.kbps }
+    }
+}
+
+/// Whether the camera goes out as H.264 to a host that takes it: always over the internet, and on the
+/// local network once JPEG does not fit. JPEG needs no picture before it and loses nothing there.
+pub fn as_video(local: bool, step: Step) -> bool {
+    !local || step.quality <= STEPS[2].quality
+}
+
+/// Whether a picture (without its `captureUs`) is H.264 (Annex B) and not JPEG.
+pub fn is_video(picture: &[u8]) -> bool {
+    picture.len() > 5 && picture[..4] == [0, 0, 0, 1]
+}
+
+/// Whether an H.264 picture needs none before it: it starts with its parameter sets.
+pub fn is_full(picture: &[u8]) -> bool {
+    is_video(picture) && picture[4] & 31 == 7
+}
 /// Where a camera starts when the host is not on the local network.
 const REMOTE: usize = 3;
 const HOLD: Duration = Duration::from_secs(5);

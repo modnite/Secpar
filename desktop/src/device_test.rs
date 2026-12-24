@@ -102,7 +102,7 @@ pub fn button(ui: &mut egui::Ui, camera: bool, source: &str, cleaning: mic::Clea
         }
         if camera {
             let (feed, packets) = mpsc::channel(2);
-            watch(running, Device::Cam(cam::Capture::start(feed, source.into())), packets);
+            watch(running, Device::Cam(cam::Capture::test(feed, source.into())), packets);
         } else {
             let (feed, packets) = mpsc::channel(8);
             watch(running, Device::Mic(mic::Capture::start(feed, source.into(), cleaning)), packets);
@@ -212,7 +212,7 @@ mod tests {
         let running = Running::new(String::new());
         // Nothing is there to open; the problem ends it too, so look at the reason.
         let (feed, packets) = mpsc::channel(2);
-        watch(running.clone(), Device::Cam(cam::Capture::start(feed, "no such camera".into())), packets);
+        watch(running.clone(), Device::Cam(cam::Capture::test(feed, "no such camera".into())), packets);
         let start = Instant::now();
         while !running.lock().unwrap().stop {
             assert!(start.elapsed() < Duration::from_secs(20), "still open");

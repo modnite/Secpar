@@ -160,17 +160,18 @@ unsafe fn settings(builder: &ICaptureGraphBuilder2, camera: &IBaseFilter) -> Opt
     }
 }
 
-/// How far a camera's format is from 1280x720 at 30: smaller is better. A bigger picture is scaled
+/// How far a camera's format is from the `want`ed size at 30: smaller is better. A bigger picture is scaled
 /// down, a smaller or slow one is the last resort. `interval` is 100 ns units a picture, 0 unknown.
-fn distance(w: i64, h: i64, interval: i64) -> i64 {
-    const WANT: i64 = 1280 * 720;
-    let size = if w >= 1280 && h >= 720 { w * h - WANT } else { (1 << 30) + WANT - (w * h).min(WANT) };
+fn distance(w: i64, h: i64, interval: i64, want: (u32, u32)) -> i64 {
+    let (ww, wh) = (want.0 as i64, want.1 as i64);
+    let pixels = ww * wh;
+    let size = if w >= ww && h >= wh { w * h - pixels } else { (1 << 30) + pixels - (w * h).min(pixels) };
     // Below 24 pictures a second.
     if interval > 416_667 { size + (1 << 40) } else { size }
 }
 
 /// The camera's formats read here, best first: (format, its place in the camera's list).
-unsafe fn formats(config: &IAMStreamConfig) -> Vec<(GUID, i32)> {
+unsafe fn formats(config: &IAMStreamConfig, want: (u32, u32)) -> Vec<(GUID, i32)> {
     let mut found: Vec<(i64, usize, i32)> = Vec::new();
     unsafe {
         let (mut count, mut size) = (0, 0);
@@ -186,7 +187,7 @@ unsafe fn formats(config: &IAMStreamConfig) -> Vec<(GUID, i32)> {
             let k = &mut *kind;
             if k.formattype == FORMAT_VideoInfo && !k.pbFormat.is_null() && k.cbFormat as usize >= std::mem::size_of::<VIDEOINFOHEADER>() {
                 let info = &*(k.pbFormat as *const VIDEOINFOHEADER);
-                let away = distance(info.bmiHeader.biWidth as i64, (info.bmiHeader.biHeight as i64).abs(), info.AvgTimePerFrame);
+                let away = distance(info.bmiHeader.biWidth as i64, (info.bmiHeader.biHeight as i64).abs(), info.AvgTimePerFrame, want);
                 if let Some(at) = READ.iter().position(|(g, _)| *g == k.subtype) {
                     found.push((away, at, i));
                 }
@@ -290,7 +291,7 @@ unsafe fn open(moniker: &IMoniker, subtype: GUID, place: Option<i32>) -> Result<
 
 /// How many formats the camera behind `moniker` has, and the ones that are read here. None when it
 /// doesn't say.
-unsafe fn offered(moniker: &IMoniker) -> Option<(i32, Vec<(GUID, i32)>)> {
+unsafe fn offered(moniker: &IMoniker, want: (u32, u32)) -> Option<(i32, Vec<(GUID, i32)>)> {
     unsafe {
         let camera: IBaseFilter = moniker.BindToObject(None, None).ok()?;
         let graph: IGraphBuilder = CoCreateInstance(&CLSID_FilterGraph, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -300,7 +301,7 @@ unsafe fn offered(moniker: &IMoniker) -> Option<(i32, Vec<(GUID, i32)>)> {
         let config = settings(&builder, &camera)?;
         let (mut count, mut size) = (0, 0);
         config.GetNumberOfCapabilities(&mut count, &mut size).ok()?;
-        Some((count, formats(&config)))
+        Some((count, formats(&config, want)))
     }
 }
 
@@ -323,7 +324,7 @@ pub fn run(index: usize, out: &mut super::Out, stop: &AtomicBool) -> Result<(), 
     let _com = Com::init();
     let moniker = devices().into_iter().nth(index).map(|(_, m)| m).ok_or(super::NO_CAMERA)?;
     // SAFETY (all three): COM objects are reference counted by their wrappers.
-    let (count, offered) = unsafe { offered(&moniker) }.map_or((None, Vec::new()), |(n, f)| (Some(n), f));
+    let (count, offered) = unsafe { offered(&moniker, out.size) }.map_or((None, Vec::new()), |(n, f)| (Some(n), f));
     let mut problem = None;
     let ways = offered.into_iter().map(|(g, i)| (g, Some(i))).chain([MEDIASUBTYPE_RGB24, MEDIASUBTYPE_YUY2, MEDIASUBTYPE_NV12].map(|g| (g, None)));
     let mut graph = None;
@@ -368,11 +369,11 @@ pub fn run(index: usize, out: &mut super::Out, stop: &AtomicBool) -> Result<(), 
             if !to_rgb(layout, w, h, !graph.top_down, &raw, &mut rgb) {
                 continue;
             }
-            super::fit(w as i32, h as i32, w * 3, &rgb)
+            super::fit(w as i32, h as i32, w * 3, &rgb, out.size)
         } else {
             let Ok(picture) = image::load_from_memory_with_format(&raw, image::ImageFormat::Jpeg) else { continue };
             let picture = picture.into_rgb8();
-            super::fit(picture.width() as i32, picture.height() as i32, picture.width() as usize * 3, picture.as_raw())
+            super::fit(picture.width() as i32, picture.height() as i32, picture.width() as usize * 3, picture.as_raw(), out.size)
         };
         let Some(picture) = picture else { continue };
         if !out.send(&picture)? {
@@ -396,9 +397,11 @@ mod tests {
     #[test]
     fn the_size_nearest_720p_at_full_speed_wins() {
         let thirty = 333_333;
+        let distance = |w, h, interval| distance(w, h, interval, (1280, 720));
         assert!(distance(1280, 720, thirty) < distance(1920, 1080, thirty));
         assert!(distance(1920, 1080, thirty) < distance(1024, 576, thirty));
         assert!(distance(1024, 576, thirty) < distance(1280, 720, 1_000_000), "10 pictures a second");
         assert!(distance(1920, 1080, 0) < distance(640, 480, 0), "a camera that doesn't say how fast");
+        assert!(super::distance(1920, 1080, thirty, (1920, 1080)) < super::distance(1280, 720, thirty, (1920, 1080)));
     }
 }

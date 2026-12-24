@@ -9,6 +9,7 @@ publish = false
 secpar-client = { path = "../crates/secpar-client" }
 secpar-network = { path = "../crates/secpar-network", features = ["mdns"] }
 secpar-stream = { path = "../crates/secpar-stream" }
+secpar-cam264 = { path = "../crates/secpar-cam264" }
 secpar-update = { path = "../crates/secpar-update" }
 secpar-clipboard = { path = "../crates/secpar-clipboard" }
 base64 = "0.23.1"
@@ -86,6 +87,9 @@ opt-level = 3
 [profile.release.package.jpeg-encoder]
 opt-level = 3
 
+[profile.release.package.secpar-cam264]
+opt-level = 3
+
 # Runs for every 10 ms from the microphone.
 [profile.release.package.sonora]
 opt-level = 3
@@ -112,6 +116,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.openh264]
+opt-level = 3
+
+[profile.dev.package.secpar-cam264]
 opt-level = 3
 
 [profile.dev.package.sonora]

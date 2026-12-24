@@ -172,9 +172,10 @@ pub enum ClientMsg {
     /// Download a file or folder from the PC: answered with `file.offer`s.
     #[serde(rename = "fs.get")]
     FsGet { path: String, #[serde(default, skip_serializing_if = "Option::is_none")] batch: Option<u64> },
-    /// Start sending one of this client's devices (`mic`) to the host (cap `mic`).
+    /// Start sending one of this client's devices (`mic`, `cam`) to the host (caps of the same names).
+    /// `h`: the camera's height, 1080 with cap `cam1080`; without it 720.
     #[serde(rename = "dev.start")]
-    DevStart { kind: String },
+    DevStart { kind: String, #[serde(default, skip_serializing_if = "Option::is_none")] h: Option<u32> },
     /// Stop sending it; the host removes its virtual device.
     #[serde(rename = "dev.stop")]
     DevStop { kind: String },
@@ -415,8 +416,12 @@ pub enum ServerMsg {
     #[serde(rename = "fs.list")]
     FsList { path: String, entries: Vec<FsEntry> },
     /// The host's virtual device for `kind` exists: the client may send it now.
+    /// `h`: the height the camera was made with, when it is not 720.
     #[serde(rename = "dev.ready")]
-    DevReady { kind: String },
+    DevReady { kind: String, #[serde(default, skip_serializing_if = "Option::is_none")] h: Option<u32> },
+    /// A picture was lost that the next ones need: the client's camera sends a full one.
+    #[serde(rename = "dev.key")]
+    DevKey { kind: String },
     /// The device stopped or was refused (`code`: off_on_host, not_allowed, no_device, ended).
     #[serde(rename = "dev.stop")]
     DevStop { kind: String, code: String, msg: String },

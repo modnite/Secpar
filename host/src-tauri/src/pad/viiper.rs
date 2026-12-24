@@ -423,8 +423,11 @@ impl Drop for VirtualMic {
     }
 }
 
+type CreateCam = unsafe extern "C" fn(Handle, *mut Handle, u32, u8, *const u8) -> u8;
 struct CamApi {
-    create: unsafe extern "C" fn(Handle, *mut Handle, u32, u8, *const u8) -> u8,
+    create: CreateCam,
+    /// 1920x1080; older libraries have only 1280x720.
+    create_hd: Option<CreateCam>,
     frame: unsafe extern "C" fn(Handle, *const u8, u32) -> u8,
     remove: unsafe extern "C" fn(Handle) -> u8,
 }
@@ -440,7 +443,8 @@ fn cam_api() -> Option<&'static CamApi> {
                 std::mem::transmute(GetProcAddress(lib, PCSTR(concat!($name, "\0").as_ptr()))?)
             };
         }
-        Some(CamApi { create: sym!("CreateSecparCam"), frame: sym!("SecparCamFrame"), remove: sym!("RemoveSecparCam") })
+        let create_hd = GetProcAddress(lib, PCSTR(c"CreateSecparCamHd".as_ptr().cast())).map(|f| std::mem::transmute::<_, CreateCam>(f));
+        Some(CamApi { create_hd, create: sym!("CreateSecparCam"), frame: sym!("SecparCamFrame"), remove: sym!("RemoveSecparCam") })
     })
     .as_ref()
 }
@@ -448,6 +452,11 @@ fn cam_api() -> Option<&'static CamApi> {
 /// Whether this installation can add a virtual camera (Secpar's libVIIPER and the driver).
 pub fn cam_available() -> bool {
     cam_api().is_some() && available()
+}
+
+/// Whether it can also be a 1920x1080 one.
+pub fn cam_hd_available() -> bool {
+    cam_available() && cam_api().is_some_and(|a| a.create_hd.is_some())
 }
 
 /// A USB webcam on this PC that Windows' own video driver picks up as "Secpar Camera".
@@ -458,8 +467,10 @@ pub struct VirtualCam {
 
 impl VirtualCam {
     /// Adds and attaches the camera (about two seconds). `name` goes after "Secpar Camera".
-    pub fn create(name: &str) -> Result<VirtualCam, String> {
+    /// `hd`: 1920x1080 instead of 1280x720.
+    pub fn create(name: &str, hd: bool) -> Result<VirtualCam, String> {
         let api = cam_api().ok_or("This Secpar installation has no virtual camera. Update Secpar.")?;
+        let create = if hd { api.create_hd.ok_or("This Secpar installation has no 1080p camera. Update Secpar.")? } else { api.create };
         if SHARED.get().is_none() {
             Viiper::connect().ok_or("The virtual device driver is not ready. Reinstall Secpar.")?;
         }
@@ -468,10 +479,10 @@ impl VirtualCam {
         let mut bus = server.1.lock().unwrap();
         let mut handle = 0;
         // SAFETY: as for VirtualMic::create.
-        if unsafe { (api.create)(server.0, &mut handle, *bus, 1, name.as_ptr()) } == 0 {
+        if unsafe { create(server.0, &mut handle, *bus, 1, name.as_ptr()) } == 0 {
             let mut fresh = 0;
             if unsafe { (api_or_none().create_bus)(server.0, &mut fresh) } == 0
-                || unsafe { (api.create)(server.0, &mut handle, fresh, 1, name.as_ptr()) } == 0
+                || unsafe { create(server.0, &mut handle, fresh, 1, name.as_ptr()) } == 0
             {
                 return Err("Windows did not accept the virtual camera".into());
             }
@@ -480,7 +491,7 @@ impl VirtualCam {
         Ok(VirtualCam { api, handle })
     }
 
-    /// One 1280x720 JPEG picture.
+    /// One JPEG picture of the camera's size.
     pub fn frame(&self, jpeg: &[u8]) {
         // SAFETY: the handle is live until drop; the slice is valid for the call (the DLL copies it).
         unsafe { (self.api.frame)(self.handle, jpeg.as_ptr(), jpeg.len() as u32) };

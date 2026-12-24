@@ -359,6 +359,8 @@ struct App {
     mic: Option<mic::Capture>,
     /// The person turned this device's camera on for this stream (the host may still refuse).
     cam_asked: bool,
+    /// The height the host made its camera with.
+    cam_made: u32,
     /// The camera being captured and sent, once the host made its virtual camera ready.
     cam: Option<cam::Capture>,
     /// The stream's frames carry 4:4:4 packed.
@@ -602,6 +604,7 @@ impl App {
             mic_asked: false,
             mic: None,
             cam_asked: false,
+            cam_made: 720,
             cam: None,
             events: None,
             computer: None,
@@ -977,7 +980,7 @@ impl App {
             if self.cam.take().is_some() {
                 let (feed,frames)=mpsc::channel(2);
                 self.send(Command::CamFeed(frames));
-                self.cam=Some(cam::Capture::start(feed,self.client.cam_source.clone()));
+                self.cam=Some(cam::Capture::start(feed,self.client.cam_source.clone(),self.cam_made));
             }
         } else {
             if self.client.mic_source == name { return; }
@@ -994,10 +997,10 @@ impl App {
     fn toggle_cam(&mut self) {
         if std::mem::take(&mut self.cam_asked) {
             self.cam=None;
-            self.send(Command::Cam(false));
+            self.send(Command::Cam(None));
         } else {
             self.cam_asked=true;
-            self.send(Command::Cam(true));
+            self.send(Command::Cam(Some(self.client.cam_height)));
         }
     }
     fn send(&mut self, command: Command) {
@@ -1344,7 +1347,7 @@ impl App {
         }
         if let Some(name)=self.mic.as_ref().and_then(|m|m.moved()) {self.say(icons::Icon::Mic,format!("Microphone: {name}"));}
         if let Some(problem)=self.cam.as_ref().and_then(|c|c.problem()) {
-            self.cam=None;self.cam_asked=false;self.send(Command::Cam(false));self.say(icons::Icon::Video,device_text("Camera",problem));
+            self.cam=None;self.cam_asked=false;self.send(Command::Cam(None));self.say(icons::Icon::Video,device_text("Camera",problem));
         }
         self.follow_switch(ctx);
         let mut messages = std::mem::take(&mut self.held_events);
@@ -1389,12 +1392,12 @@ impl App {
                     self.mic=None;
                     if std::mem::take(&mut self.mic_asked) {if let Some(reason)=reason {self.say(icons::Icon::Mic,device_text("Microphone",reason));}}
                 },
-                Event::Cam{on:true,..} => if self.cam_asked && self.cam.is_none() {
+                Event::Cam{on:true,height,..} => {self.cam_made=height; if self.cam_asked && self.cam.is_none() {
                     let (feed,frames)=mpsc::channel(2);
                     self.send(Command::CamFeed(frames));
-                    self.cam=Some(cam::Capture::start(feed,self.client.cam_source.clone()));
-                },
-                Event::Cam{on:false,reason} => {
+                    self.cam=Some(cam::Capture::start(feed,self.client.cam_source.clone(),height));
+                }},
+                Event::Cam{on:false,reason,..} => {
                     self.cam=None;
                     if std::mem::take(&mut self.cam_asked) {if let Some(reason)=reason {self.say(icons::Icon::Video,device_text("Camera",reason));}}
                 },
