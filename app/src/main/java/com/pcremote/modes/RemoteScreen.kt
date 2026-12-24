@@ -185,40 +185,38 @@ internal fun TypingField(send: (Msg) -> Unit, bar: KeyboardBarModel, onBarChange
     val c = LocalMidnight.current
     val focus = remember { FocusRequester() }
     val kb = LocalSoftwareKeyboardController.current
-    var value by remember { mutableStateOf(TextFieldValue(SENTINEL, TextRange(SENTINEL.length))) }
+    val empty = remember { TextFieldValue(SENTINEL, TextRange(SENTINEL.length)) }
+    var value by remember { mutableStateOf(empty) }
     LaunchedEffect(Unit) { focus.requestFocus(); kb?.show() }
     fun key(vk: Int) { bar.key(vk).forEach { send(it.toMsg()) }; onBarChanged() }
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         BasicTextField(
             value = value,
             onValueChange = { nv ->
-                val old = value.text; val new = nv.text
-                when {
-                    new.length < old.length -> repeat(old.length - new.length) { key(0x08) }
-                    new.startsWith(old) -> {
-                        val added = new.substring(old.length).replace("​", "")
-                        if (added.isNotEmpty()) {
-                            if (bar.anyActive()) added.forEach { ch -> charVk(ch)?.let(::key) ?: send(Msg.Text(ch.toString())) }
-                            else send(Msg.Text(added))
-                        }
-                    }
-                }
-                value = TextFieldValue(SENTINEL, TextRange(SENTINEL.length))
+                val (gone, typed) = typedChange(value.text, nv.text)
+                val added = typed.replace("​", "")
+                val chord = added.isNotEmpty() && bar.anyActive()
+                repeat(gone) { key(0x08) }
+                if (chord) added.forEach { ch -> charVk(ch)?.let(::key) ?: send(Msg.Text(ch.toString())) }
+                else if (added.isNotEmpty()) send(Msg.Text(added))
+                // A word the keyboard is still composing stays with it: clearing the field under it
+                // restarts the keyboard on every letter and it could never build a Chinese or Korean one.
+                value = if (nv.composition != null && !chord && nv.text.startsWith(SENTINEL)) nv else empty
             },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Send, autoCorrectEnabled = false),
-            keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSend = { key(0x0D) }),
+            keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSend = { key(0x0D); value = empty }),
             modifier = Modifier.weight(1f).focusRequester(focus).height(1.dp),
         )
-        KeyCap(R.drawable.lucide_delete) { key(0x08) }
+        KeyCap(R.drawable.lucide_delete) { key(0x08); value = empty }
         Spacer(Modifier.width(8.dp))
-        KeyCap(R.drawable.lucide_corner_down_left) { key(0x0D) }
+        KeyCap(R.drawable.lucide_corner_down_left) { key(0x0D); value = empty }
     }
     Text(stringResource(R.string.pcr_remote_typing), color = c.textDim, style = MaterialTheme.typography.bodySmall,
         modifier = Modifier.padding(horizontal = 16.dp))
+}
+
 /** Android took the touch back (a palm, a system gesture): Compose reports those fingers as lifted, already consumed. No tap. */
 internal fun androidx.compose.ui.input.pointer.PointerEvent.touchesTaken() = changes.any { !it.pressed && it.previousPressed && it.isConsumed }
-
-}
 
 /** Letters/digits as virtual keys so sticky Ctrl/Alt combine with them (Ctrl+C, Alt+F4…). */
 private fun charVk(ch: Char): Int? = when (ch) {
