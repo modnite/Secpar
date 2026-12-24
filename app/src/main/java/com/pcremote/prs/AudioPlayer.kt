@@ -31,6 +31,8 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
     /** When the last real packet was written, in µs. */
     private var heardAtUs = 0L
     private var firstBufferedAtUs: Long? = null
+    /** Since when the output has taken nothing at all. */
+    private var fullSinceUs: Long? = null
     private var lastPacketId: Int? = null
     private var lastCaptureUs = 0L
     /** The first packet after the host was silent: the output ran out of sound, not of packets. */
@@ -259,19 +261,35 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
                 guess.heard(pcm, info.size)
                 heardAtUs = System.nanoTime() / 1000
                 if (!dead && playing && t.behind()) { if (!counted) reserve.ranDry(System.nanoTime() / 1000); resetOutput(t, "output-behind", decodedAgeUs); continue }
-                if (!dead && accepted * 4 < info.size) { incompleteWrites++; staleFrames++; resetOutput(t, "incomplete-write", decodedAgeUs); continue }
+                if (!dead && accepted * 4 < info.size) {
+                    // No room in time: only this packet is lost, and the next one is blended in. A reset
+                    // here emptied the output, which takes a Bluetooth one longer than the wait above, so
+                    // the next packet found no room either: sound stayed off for 25 s (2026-12-24).
+                    incompleteWrites++; staleFrames++
+                    gapCaptureUs = hostCaptureUs; gapPackets = 0
+                    if (accepted > 0) fullSinceUs = null
+                    val since = fullSinceUs ?: nowUs.also { if (accepted == 0L) fullSinceUs = it }
+                    check(nowUs - since < STUCK_US) { "Audio output takes no sound" } // opened again
+                    startWhenReady(t)
+                    continue
+                }
+                fullSinceUs = null
                 if (info.size >= 4) {
                     previousLeft = PcmFade.sample(pcm, info.size - 4)
                     previousRight = PcmFade.sample(pcm, info.size - 2)
                 }
                 if (firstBufferedAtUs == null) firstBufferedAtUs = System.nanoTime() / 1000
                 lastQueuedAgeUs = captureUs?.let { (System.nanoTime() / 1000 - it).coerceAtLeast(0) } ?: 0
-                if (!playing && !dead && writer.writtenFrames >= maxOf(PRIME_FRAMES, reserve.frames(RATE))) {
-                    t.play()
-                    playing = true
-                }
+                startWhenReady(t)
             } finally { c.releaseOutputBuffer(outIdx, false) }
         }
+    }
+
+    /** Starts once the reserve is in, or as much of it as this output holds. */
+    private fun startWhenReady(t: PcmOut) {
+        if (playing || dead || writer.writtenFrames < startFrames(maxOf(PRIME_FRAMES, reserve.frames(RATE)), t.capacityFrames())) return
+        t.play()
+        playing = true
     }
 
     /** Nothing arrived and the output is about to run dry: a guess instead of a click. */
@@ -317,7 +335,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         playing = false
         fading = true
         previousLeft = 0; previousRight = 0
-        firstBufferedAtUs = null
+        firstBufferedAtUs = null; fullSinceUs = null
         gapCaptureUs = null; pauseCaptureUs = null
         guess.clear()
     }
@@ -353,6 +371,12 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         private const val FILL_BELOW_FRAMES = RATE * 50 / 1000
         /** How long a write waits for room in the output. */
         private const val WRITE_WAIT_US = 40_000L
+        /** An output that takes nothing for this long is opened again. */
+        private const val STUCK_US = 1_000_000L
+
+        /** Sound to hold before playback starts. An output smaller than the reserve (40 ms against
+         *  up to 60) can never hold it all, and never started. */
+        internal fun startFrames(reserve: Int, capacity: Int) = if (capacity > 0) minOf(reserve, capacity) else reserve
 
         /** Keep the platform's allocation minimum; prime 30 ms before playback. */
         fun bufferBytes(min: Int) = maxOf(min, 30 * BYTES_PER_MS) // the minimum wins over the 60 ms cap: a smaller track stutters

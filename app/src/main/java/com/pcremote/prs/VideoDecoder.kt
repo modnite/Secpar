@@ -42,6 +42,7 @@ class VideoDecoder(
     private val inputs = ArrayDeque<Int>()
     @Volatile private var mc: MediaCodec? = null
     private var configureScheduled = false
+    private var retried = false
     private var choreographer: Choreographer? = null
     private val feedPosted = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var dead = false
@@ -188,6 +189,13 @@ class VideoDecoder(
             Log.i(TAG, "decoder ${info.name} $codec ${width}x$height@$fps lowLatency=${info.lowLatency}")
         } catch (e: Exception) {
             runCatching { configuring?.release() }
+            // The view can still be held for a moment by the decoder before this one.
+            if (!retried) {
+                retried = true
+                Log.w(TAG, "decoder ${info.name} did not start; trying once more", e)
+                handler.postDelayed({ configure(first) }, 100)
+                return
+            }
             fail("decoder ${info.name}: ${e.message}")
         }
     }

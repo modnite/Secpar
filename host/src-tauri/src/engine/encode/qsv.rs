@@ -53,15 +53,20 @@ impl Encoder {
         // SAFETY: texture and bridge are live; the bridge copies the texture to its own surface.
         checked(unsafe {secpar_qsv_submit(self.raw.as_ptr(),tex.as_raw(),capture_us,mode,self.stages.as_mut_ptr())})
     }
+    /// What came out: nothing while the frame is in flight, two when a reset brought out a kept one.
     pub fn collect(&mut self)->windows::core::Result<Vec<Encoded>> {
-        let (mut data,mut len,mut stamp,mut key)=(std::ptr::null(),0,0,false);
-        // SAFETY: the bridge is live; returned bytes stay valid until the next submit/drop.
-        let got=unsafe {secpar_qsv_collect(self.raw.as_ptr(),&mut data,&mut len,&mut stamp,&mut key,self.stages.as_mut_ptr())};
-        checked(got)?;
-        if got==0 {return Ok(vec![])}
-        if data.is_null()||len==0 {return Err(Error::from_hresult(HRESULT(0x80004005u32 as i32)))}
-        let data=unsafe {std::slice::from_raw_parts(data,len as usize)}.to_vec();
-        Ok(vec![Encoded{data,key,capture_us:stamp,refresh:self.refreshing()}])
+        let mut out=Vec::with_capacity(1);
+        loop {
+            let (mut data,mut len,mut stamp,mut key)=(std::ptr::null(),0,0,false);
+            // SAFETY: the bridge is live; returned bytes stay valid until the next submit/collect/drop.
+            let got=unsafe {secpar_qsv_collect(self.raw.as_ptr(),&mut data,&mut len,&mut stamp,&mut key,self.stages.as_mut_ptr())};
+            checked(got)?;
+            if got==0 {return Ok(out)}
+            if data.is_null()||len==0 {return Err(Error::from_hresult(HRESULT(0x80004005u32 as i32)))}
+            // SAFETY: as above, `len` bytes at `data`.
+            let data=unsafe {std::slice::from_raw_parts(data,len as usize)}.to_vec();
+            out.push(Encoded{data,key,capture_us:stamp,refresh:self.refreshing()});
+        }
     }
 }
 impl Drop for Encoder {fn drop(&mut self) {

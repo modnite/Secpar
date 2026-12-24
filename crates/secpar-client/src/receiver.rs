@@ -153,7 +153,13 @@ fn newer(a: u32, b: u32) -> bool {
 impl Assembler {
     /// How long a frame may wait for lost packets: two round trips and a margin.
     fn window(&self) -> Duration {
-        (self.rtt * 2 + Duration::from_millis(40)).clamp(WINDOW_FLOOR, Duration::from_millis(300))
+        (self.rtt * 2 + Duration::from_millis(40)).clamp(WINDOW_FLOOR, Duration::from_millis(300)).max(self.resend())
+    }
+    /// When a resend asked for at once can be here. On a link with a round trip over 300 ms the usual
+    /// window closed before any resend arrived, so every loss cost a key frame, which takes a round
+    /// trip as well and is many times larger.
+    fn resend(&self) -> Duration {
+        (self.rtt * 5 / 4 + Duration::from_millis(40)).min(Duration::from_millis(900))
     }
     pub fn tick(&mut self, now: Instant) {
         let window = self.window();
@@ -271,7 +277,7 @@ impl Assembler {
             // smear until the next key frame. Wait a moment for it, then count it lost.
             let (id, key, arrived) = (first.id, first.header.keyframe, *arrived);
             if let Some(last) = self.last.filter(|last| newer(id, last.wrapping_add(1))) {
-                if !self.need_key && !key && now.saturating_duration_since(arrived) < GAP_WAIT {
+                if !self.need_key && !key && now.saturating_duration_since(arrived) < GAP_WAIT.max(self.resend()) {
                     break;
                 }
                 self.lost(id.wrapping_sub(1), now);
@@ -601,6 +607,25 @@ mod tests {
         }
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].data, vec![37; 5000]);
+    }
+    #[test]
+    fn a_resend_on_a_slow_link_still_arrives_in_time() {
+        let mut a = Assembler::default();
+        a.rtt = Duration::from_millis(500);
+        let now = Instant::now();
+        let feed = |a: &mut Assembler, p: Vec<(Header, Vec<u8>)>, at| p.into_iter().filter_map(|(h, b)| a.push(h, b, at)).map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(feed(&mut a, packets(1, true), now), vec![1]);
+        // Frame 2 lost too much to repair; its packets come again one round trip later.
+        let all = packets(2, false);
+        assert!(feed(&mut a, all[..1].to_vec(), now).is_empty());
+        assert!(feed(&mut a, packets(3, false), now + Duration::from_millis(16)).is_empty());
+        a.tick(now + Duration::from_millis(520));
+        assert!(!a.needs_keyframe(), "gave up before a resend could be here");
+        let mut got = feed(&mut a, all[1..].to_vec(), now + Duration::from_millis(530));
+        while let Some(f) = a.pop() {
+            got.push(f.id);
+        }
+        assert_eq!(got, vec![2, 3]);
     }
     #[test]
     fn a_frame_that_never_arrived_holds_back_later_ones_until_a_key_frame() {

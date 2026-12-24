@@ -1590,3 +1590,43 @@ computers in the stream bar.
 Not yet verified on real hardware: a switch to a real friend's computer, the pin in a live stream,
 sound on a lossy link, Wi-Fi priority, transfers beside a stream between real devices, a whole
 update on macOS, and the first silent Android update (4.4.1 to 4.4.2).
+
+## 2026-12-24: frozen picture on Android from an Intel host
+
+Found in the logs of a phone streaming from an Intel laptop: the picture stopped twice while the
+pointer kept moving and the host kept taking input.
+
+- Slow links, every client: frames held behind a lost one stay long enough for the resend to arrive
+  (up to 0.9 s at a long round trip), and Android decodes them when they are released together
+  instead of throwing them away for their age. Hosts send repeated key frames no closer than one
+  round trip.
+- Intel HEVC on Windows: the encoder may keep up to four frames before it gives the first one back.
+  That was taken for a failure.
+- A Windows host whose encoder keeps failing in HEVC or AV1 goes on in H.264. A Linux host ends the
+  stream with an error and uses another format for the next one. Both skip the failed format until
+  they restart. When no encoder works the client is told, instead of keeping the last picture.
+- Android full colour: waits for the view the old decoder still holds. If full colour can't be drawn
+  the stream goes on in normal colour, and the format is no longer blamed.
+- Android sound: an output that is briefly full loses one packet instead of being emptied, and
+  playback starts when a small output is full.
+
+Checked with unit tests and a simulated oneVPL runtime that keeps 0 to 3 frames. Not yet run on a
+real Intel GPU or phone.
+
+## 2026-12-24: 4.4.2
+
+Windows, Linux and Android first; Mac files are added when their builds pass. It has the entry
+above and the camera and microphone work (PRs 169, 171 and 173).
+
+- Cameras: switching cameras in a stream shows the new one at once, virtual cameras are read in
+  their own format, quality follows the connection, and a camera that stops is opened again for 15
+  seconds. 720p or 1080p, H.264 over the internet, USB webcams on Android, libcamera cameras on Linux.
+- Linux hosts: a camera for each connected device, set up under Settings, Host.
+- Microphones: echo and noise removal on computers, no quiet voice from silent channels, and the
+  system's default is followed unless one is picked.
+- Settings: Test beside a microphone or camera shows its level or picture.
+- First release with patches for the updaters (docs/updates.md).
+
+Not yet verified on real hardware: the frozen picture fix on a real Intel host and phone, 1080p on a
+Windows host, a phone's H.264 camera, a USB webcam on a phone, echo removal in a room, two cameras on
+a Linux host and a laptop camera behind libcamera.

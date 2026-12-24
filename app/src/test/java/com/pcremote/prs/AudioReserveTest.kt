@@ -10,6 +10,12 @@ class AudioReserveTest {
         assertEquals(30, r.ms)
     }
 
+    @Test fun anOutputSmallerThanTheReserveStillStarts() {
+        assertEquals(1920, AudioPlayer.startFrames(2880, 1920)) // 60 ms wanted, 40 ms fits
+        assertEquals(1440, AudioPlayer.startFrames(1440, 1920))
+        assertEquals(1440, AudioPlayer.startFrames(1440, 0)) // size unknown
+    }
+
     @Test fun repeatedRunDriesGrowItUpToTheCapThenCalmGivesItBack() {
         val r = AudioReserve()
         var t = 0L

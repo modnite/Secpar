@@ -202,7 +202,13 @@ class PackedRenderer(private val output: Surface, private val w: Int, private va
         check(EGL14.eglChooseConfig(display, attributes, 0, configs, 0, 1, count, 0) && count[0] > 0) { "no OpenGL ES 3 configuration" }
         context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0)
         check(context != EGL14.EGL_NO_CONTEXT) { "no OpenGL ES 3 context" }
-        surface = EGL14.eglCreateWindowSurface(display, configs[0], output, intArrayOf(EGL14.EGL_NONE), 0)
+        // Turned on in a running stream, the old decoder may still be letting go of the view.
+        val until = System.nanoTime() + VIEW_WAIT_NS
+        while (true) {
+            surface = EGL14.eglCreateWindowSurface(display, configs[0], output, intArrayOf(EGL14.EGL_NONE), 0)
+            if (surface != EGL14.EGL_NO_SURFACE || System.nanoTime() > until || !output.isValid) break
+            Thread.sleep(10)
+        }
         check(surface != EGL14.EGL_NO_SURFACE) { "the view is busy" }
         check(EGL14.eglMakeCurrent(display, surface, surface, context)) { "could not use the view" }
         // The decoder already paces frames to the display; waiting for vsync here again would add a frame of delay.
@@ -372,6 +378,8 @@ class PackedRenderer(private val output: Surface, private val w: Int, private va
         const val NV12 = 0
         const val NV21 = 1
         const val PLANAR = 2
+        /** How long to wait for the view while another decoder still holds it. */
+        const val VIEW_WAIT_NS = 1_000_000_000L
         const val VERTEX = """#version 300 es
 out vec2 coordinate;
 void main() {
