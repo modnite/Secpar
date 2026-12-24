@@ -651,48 +651,24 @@ fun StreamScreen(
             } else Modifier.fillMaxSize(),
         )
         // the PC's pointer (desktop capture leaves it out; the host sends it separately)
-        if (streaming != null && pic != null) {
-            val cur by remember(pipe) { pipe?.cursor ?: MutableStateFlow(Cursor(0, 0, false)) }.collectAsState()
-            val shape = cursorShape
-            val sx = pic.w.toFloat() / streaming.w; val sy = pic.h.toFloat() / streaming.h
-            // trackpad moves draw the pointer here at once; the PC's report takes over once the finger rests
-            val latest by rememberUpdatedState(cur)
-            LaunchedEffect(cur) { pointer.host(cur, android.os.SystemClock.uptimeMillis()) }
-            val local = pointer.shown
-            LaunchedEffect(local) { if (local != null) { delay(LocalPointer.SETTLE_MS + 50); pointer.host(latest, android.os.SystemClock.uptimeMillis()) } }
-            val at = local ?: cur
-            // zoomed trackpad: the view follows the pointer
-            LaunchedEffect(at, toolbar.trackpad) {
-                if (toolbar.trackpad && zoom.isZoomed && at.visible)
-                    zoom.follow(pic.left + at.x * sx, pic.top + at.y * sy, minOf(box.width, box.height) * 0.12f)
-            }
-            Canvas(Modifier.fillMaxSize()) {
-                val cur = at
-                if (!cur.visible || hardwarePointerInView) return@Canvas
-                withTransform({ translate(zoom.tx, zoom.ty); scale(zoom.scale, zoom.scale, Offset.Zero) }) {
-                if (shape != null) {
-                    val img = shape.image
-                    drawImage(img, dstOffset = IntOffset((pic.left + (cur.x - shape.hx) * sx).toInt(), (pic.top + (cur.y - shape.hy) * sy).toInt()),
-                        dstSize = IntSize(maxOf(1, (img.width * sx).toInt()), maxOf(1, (img.height * sy).toInt())))
-                } else {
-                    drawCircle(Color.White, 6.dp.toPx() / zoom.scale, Offset(pic.left + cur.x * sx, pic.top + cur.y * sy))
-                }
-                }
-            }
-        }
+        if (streaming != null && pic != null) HostCursor(pipe, pointer, cursorShape, streaming, pic, zoom, toolbar, box) { hardwarePointerInView }
         // touch input over the whole screen
         if (!inPip && streaming != null && pic != null) {
             // A mouse over the picture shows the host's pointer as this device's own (HostPointer), or
             // none while the host hides it; after a moment hidden (a game) the mouse is captured and
             // sends movements until the host shows its pointer again.
-            val hostCur by remember(pipe) { pipe?.cursor ?: MutableStateFlow(Cursor(0, 0, false)) }.collectAsState()
+            // Only what changes the screen is read here: a moving pointer must not recompose the stream.
+            val hostCur = remember(pipe) { pipe?.cursor ?: MutableStateFlow(Cursor(0, 0, false)) }.collectAsState()
+            val hostVisible by remember(hostCur) { derivedStateOf { hostCur.value.visible } }
             val cursorKnown by remember(pipe) { pipe?.cursorKnown ?: MutableStateFlow(false) }.collectAsState()
             var cursorEverShown by remember(pipe) { mutableStateOf(false) }
-            LaunchedEffect(hostCur.visible) { if (hostCur.visible) cursorEverShown = true }
+            LaunchedEffect(hostVisible) { if (hostVisible) cursorEverShown = true }
             // A pointer on another of the host's screens is hidden here, but no game asked for the mouse.
-            val elsewhere = LetterboxEscape.offScreen(hostCur.x, hostCur.y, streaming.w, streaming.h)
-            LaunchedEffect(hostCur.visible, cursorKnown, cursorEverShown, hardwarePointerInView, elsewhere) {
-                if (hostCur.visible || !cursorKnown || !cursorEverShown || elsewhere) capture.setHostRelative(false)
+            val elsewhere by remember(hostCur, streaming.w, streaming.h) {
+                derivedStateOf { LetterboxEscape.offScreen(hostCur.value.x, hostCur.value.y, streaming.w, streaming.h) }
+            }
+            LaunchedEffect(hostVisible, cursorKnown, cursorEverShown, hardwarePointerInView, elsewhere) {
+                if (hostVisible || !cursorKnown || !cursorEverShown || elsewhere) capture.setHostRelative(false)
                 else if (hardwarePointerInView) {
                     delay(HostPointer.HIDDEN_MS)
                     // Not in the middle of a drag: capturing lets go of the held button. Windows
@@ -709,8 +685,8 @@ fun StreamScreen(
             val shapeNow = cursorShape
             val hoverIcon = when {
                 !hardwarePointerInView || !cursorKnown -> androidx.compose.ui.input.pointer.PointerIcon.Default
-                !hostCur.visible && (!cursorEverShown || elsewhere) -> androidx.compose.ui.input.pointer.PointerIcon.Default
-                !hostCur.visible -> androidx.compose.ui.input.pointer.PointerIcon(
+                !hostVisible && (!cursorEverShown || elsewhere) -> androidx.compose.ui.input.pointer.PointerIcon.Default
+                !hostVisible -> androidx.compose.ui.input.pointer.PointerIcon(
                     android.view.PointerIcon.getSystemIcon(ctx, android.view.PointerIcon.TYPE_NULL))
                 // "This device's look": the system's own pointer of the same kind.
                 shapeNow != null && deviceCursors && HostPointer.systemType(shapeNow.name) != null ->
@@ -853,6 +829,38 @@ internal fun Failure(f: StreamUi.Failed, retry: () -> Unit, back: () -> Unit) {
     }
 }
 
+/** The computer's pointer over the picture. On its own, so a moving pointer redraws only this. */
+@Composable
+private fun HostCursor(pipe: PrsPipeline?, pointer: LocalPointer, shape: HostPointer.Shape?, streaming: StreamUi.Streaming, pic: Pic,
+    zoom: ZoomPan, toolbar: ToolbarState, box: IntSize, mouseHere: () -> Boolean) {
+    val cur by remember(pipe) { pipe?.cursor ?: MutableStateFlow(Cursor(0, 0, false)) }.collectAsState()
+    val sx = pic.w.toFloat() / streaming.w; val sy = pic.h.toFloat() / streaming.h
+    // trackpad moves draw the pointer here at once; the PC's report takes over once the finger rests
+    val latest by rememberUpdatedState(cur)
+    LaunchedEffect(cur) { pointer.host(cur, android.os.SystemClock.uptimeMillis()) }
+    val local = pointer.shown
+    LaunchedEffect(local) { if (local != null) { delay(LocalPointer.SETTLE_MS + 50); pointer.host(latest, android.os.SystemClock.uptimeMillis()) } }
+    val at = local ?: cur
+    // zoomed trackpad: the view follows the pointer
+    LaunchedEffect(at, toolbar.trackpad) {
+        if (toolbar.trackpad && zoom.isZoomed && at.visible)
+            zoom.follow(pic.left + at.x * sx, pic.top + at.y * sy, minOf(box.width, box.height) * 0.12f)
+    }
+    Canvas(Modifier.fillMaxSize()) {
+        val cur = at
+        if (!cur.visible || mouseHere()) return@Canvas
+        withTransform({ translate(zoom.tx, zoom.ty); scale(zoom.scale, zoom.scale, Offset.Zero) }) {
+        if (shape != null) {
+            val img = shape.image
+            drawImage(img, dstOffset = IntOffset((pic.left + (cur.x - shape.hx) * sx).toInt(), (pic.top + (cur.y - shape.hy) * sy).toInt()),
+                dstSize = IntSize(maxOf(1, (img.width * sx).toInt()), maxOf(1, (img.height * sy).toInt())))
+        } else {
+            drawCircle(Color.White, 6.dp.toPx() / zoom.scale, Offset(pic.left + cur.x * sx, pic.top + cur.y * sy))
+        }
+        }
+    }
+}
+
 private data class Pic(val left: Int, val top: Int, val w: Int, val h: Int)
 
 private fun fit(box: IntSize, w: Int, h: Int): Pic? {
@@ -925,7 +933,3 @@ private const val BACK_AGAIN_MS = 3_000L
 /** Asks for a camera on the host, in the size chosen in Settings when the host has it. */
 private fun camStart(agent: Any?, settings: com.pcremote.settings.SettingsModel) = Msg.DevStart("cam",
     if (settings.camHeight == 1080 && (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("cam1080") == true) 1080 else null)
-/** Touch and mouse, a captured mouse, a captured touchpad, controller sticks. */
-private const val UNBUFFERED = android.view.InputDevice.SOURCE_CLASS_POINTER or android.view.InputDevice.SOURCE_CLASS_TRACKBALL or
-    android.view.InputDevice.SOURCE_CLASS_POSITION or android.view.InputDevice.SOURCE_CLASS_JOYSTICK
-
