@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{implement, interface, w, Interface, IUnknown, IUnknown_Vtbl, BOOL, GUID, HRESULT};
-use windows::Win32::Media::DirectShow::{IAMStreamConfig, IBaseFilter, ICaptureGraphBuilder2, ICreateDevEnum, IGraphBuilder, IMediaControl};
+use windows::Win32::Media::DirectShow::{IAMStreamConfig, IBaseFilter, ICaptureGraphBuilder2, ICreateDevEnum, IGraphBuilder, IMediaControl, IMediaFilter};
 use windows::Win32::Media::MediaFoundation::{
     AM_MEDIA_TYPE, CLSID_CaptureGraphBuilder2, CLSID_FilterGraph, CLSID_SystemDeviceEnum, CLSID_VideoInputDeviceCategory, FORMAT_VideoInfo,
     MEDIASUBTYPE_NV12, MEDIASUBTYPE_RGB24, MEDIASUBTYPE_RGB32, MEDIASUBTYPE_YUY2, MEDIATYPE_Video, PIN_CATEGORY_CAPTURE, VIDEOINFOHEADER,
@@ -280,6 +280,9 @@ unsafe fn open(moniker: &IMoniker, subtype: GUID, place: Option<i32>) -> Result<
         let (w, h) = size.filter(|(w, h)| *w > 0 && *h != 0).ok_or("The camera could not be opened")?;
         let control: IMediaControl = graph.cast().map_err(opened)?;
         let graph = Graph { control, newest, subtype, width: w as usize, height: h.unsigned_abs() as usize, top_down: h < 0 };
+        // No clock: pictures pass as they come. OBS stamps its own with the time since Windows started,
+        // and a graph that counts from 0 held the first one back for days.
+        graph.control.cast::<IMediaFilter>().and_then(|f| f.SetSyncSource(None)).map_err(opened)?;
         graph.control.Run().map_err(|_| "The camera could not start".to_string())?;
         Ok(graph)
     }
