@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit
 class PackedRenderer(private val output: Surface, private val w: Int, private val h: Int, private val onError: (String) -> Unit) {
     private val thread = HandlerThread("pcr-full-colour", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
+    private val hold = SurfaceHold.take(output)
 
     private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var context: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -188,7 +189,8 @@ class PackedRenderer(private val output: Surface, private val w: Int, private va
         if (failed) return
         failed = true
         Log.w(TAG, why)
-        onError(why)
+        // The app was left and the view is gone: that says nothing about full colour.
+        if (output.isValid) onError(why)
     }
 
     private fun setUp() {
@@ -203,6 +205,7 @@ class PackedRenderer(private val output: Surface, private val w: Int, private va
         context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0)
         check(context != EGL14.EGL_NO_CONTEXT) { "no OpenGL ES 3 context" }
         // Turned on in a running stream, the old decoder may still be letting go of the view.
+        hold.await(VIEW_WAIT_NS / 1_000_000)
         val until = System.nanoTime() + VIEW_WAIT_NS
         while (true) {
             surface = EGL14.eglCreateWindowSurface(display, configs[0], output, intArrayOf(EGL14.EGL_NONE), 0)
@@ -310,8 +313,7 @@ class PackedRenderer(private val output: Surface, private val w: Int, private va
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
             GLES30.glViewport(0, 0, w, h)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
-            EGL14.eglSwapBuffers(display, surface)
-            drawn++
+            swap()
         } else {
             bindPictureBuffer()
             GLES30.glViewport(0, 0, w, h)
@@ -329,8 +331,13 @@ class PackedRenderer(private val output: Surface, private val w: Int, private va
         GLES30.glViewport(0, 0, size[0], size[1])
         GLES30.glUseProgram(show)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
-        EGL14.eglSwapBuffers(display, surface)
-        drawn++
+        swap()
+    }
+
+    /** Only a picture that reached the view counts: a lost view otherwise looks like a healthy stream. */
+    private fun swap() {
+        if (EGL14.eglSwapBuffers(display, surface)) drawn++
+        else error("the view took no picture (0x${EGL14.eglGetError().toString(16)})")
     }
 
     /** Frees the view for the next renderer or decoder; waits briefly so the view is free on return. */
@@ -347,6 +354,7 @@ class PackedRenderer(private val output: Surface, private val w: Int, private va
                 EGL14.eglTerminate(display)
                 display = EGL14.EGL_NO_DISPLAY
             }
+            hold.free()
             done.countDown()
         }
         done.await(500, TimeUnit.MILLISECONDS)

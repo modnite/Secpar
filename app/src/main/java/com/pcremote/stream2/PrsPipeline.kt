@@ -148,8 +148,10 @@ class PrsPipeline(
         Log.i(TAG, "colour ${if (renderer != null) "full colour (4:4:4)" else "4:2:0"} ${r.w}x${r.h}")
         // A renderer with its own input takes the decoder's output directly; otherwise frame by frame.
         val direct = renderer?.input
-        return VideoDecoder(direct ?: surface, r.codec, r.w, if (renderer != null) r.h * 2 else r.h, r.fps, { onDecoderFailed() }, receiver::requestIdr, appVsyncOffsetNs,
-            if (renderer != null && direct == null) renderer::frame else null, context)
+        return VideoDecoder(direct ?: surface, r.codec, r.w, if (renderer != null) r.h * 2 else r.h, r.fps,
+            // A picture twice as tall can be too much for a decoder that handles the format itself.
+            { if (renderer != null) onFullColourFailed() else onDecoderFailed() }, receiver::requestIdr, appVsyncOffsetNs,
+            if (renderer != null && direct == null) renderer::frame else null, context, surface)
             .also { d ->
                 d.onRendered = { receiver.decodeMs = d.decodeMs }
                 if (renderer != null) {
