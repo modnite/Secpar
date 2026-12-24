@@ -176,7 +176,9 @@ fun PagerDots(count: Int, current: Int) {
 @Composable
 fun FlatField(value: String, onChange: (String) -> Unit, hint: String, modifier: Modifier = Modifier, masked: Boolean = false,
     isError: Boolean = false, mono: Boolean = false,
-    keyboardType: androidx.compose.ui.text.input.KeyboardType = androidx.compose.ui.text.input.KeyboardType.Text) {
+    keyboardType: androidx.compose.ui.text.input.KeyboardType = androidx.compose.ui.text.input.KeyboardType.Text,
+    /** What Enter, or the keyboard's own Go key, does. */
+    onGo: (() -> Unit)? = null) {
     val c = LocalMidnight.current
     val shape = MidnightShapes.control
     var focused by remember { mutableStateOf(false) }
@@ -184,7 +186,9 @@ fun FlatField(value: String, onChange: (String) -> Unit, hint: String, modifier:
         value, onChange, modifier.heightIn(min = 34.dp).onFocusChanged { focused = it.isFocused }.clip(shape).background(c.bg)
             .border(if (focused) 2.dp else 1.dp, if (isError) c.bad else if (focused) c.accent else c.controlBorder, shape),
         singleLine = true,
-        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = keyboardType),
+        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = keyboardType,
+            imeAction = if (onGo != null) androidx.compose.ui.text.input.ImeAction.Go else androidx.compose.ui.text.input.ImeAction.Default),
+        keyboardActions = androidx.compose.foundation.text.KeyboardActions(onGo = onGo?.let { go -> { go() } }),
         textStyle = MaterialTheme.typography.bodyMedium.copy(color = c.text,
             fontFamily = if (mono) androidx.compose.ui.text.font.FontFamily.Monospace else MaterialTheme.typography.bodyMedium.fontFamily),
         cursorBrush = androidx.compose.ui.graphics.SolidColor(c.accent),

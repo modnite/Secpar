@@ -190,13 +190,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val settings = com.pcremote.settings.SettingsModel.get(this)
         com.pcremote.settings.PadKinds.current = settings.padKind
-        val darkBars = settings.theme != com.pcremote.settings.ThemeChoice.LIGHT
-        enableEdgeToEdge(
-            statusBarStyle = if (darkBars) androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
-            else androidx.activity.SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = if (darkBars) androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
-            else androidx.activity.SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
-        )
+        enableEdgeToEdge()
         com.pcremote.account.CrashReports.install(applicationContext)
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) lifecycleScope.launch {
@@ -220,6 +214,12 @@ class MainActivity : ComponentActivity() {
                 com.pcremote.settings.ThemeChoice.LIGHT -> false
                 com.pcremote.settings.ThemeChoice.SYSTEM -> isSystemInDarkTheme()
                 else -> true
+            }
+            // The system bars' icons follow the app's theme, not the device's, and change with it.
+            LaunchedEffect(dark) {
+                val clear = android.graphics.Color.TRANSPARENT
+                val bars = if (dark) androidx.activity.SystemBarStyle.dark(clear) else androidx.activity.SystemBarStyle.light(clear, clear)
+                enableEdgeToEdge(bars, bars)
             }
             val accent = remember(themeTick) { settings.accent }
             val customAccent = remember(themeTick) { settings.accentCustom }
@@ -292,19 +292,20 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 power = { computer, m ->
-                                    account.connect(computer) { _ ->
+                                    fun send(): Unit = account.connect(computer) { _ ->
                                         lifecycleScope.launch {
                                             when (home.sendPower(computer.id, m)) {
                                                 true -> android.widget.Toast.makeText(this@MainActivity, getString(R.string.pcr_pw_sent, computer.name), android.widget.Toast.LENGTH_SHORT).show()
                                                 false -> account.showError(getString(R.string.pcr_pw_unsupported, computer.name))
-                                                null -> account.showError(getString(R.string.pcr_pw_no_answer, computer.name))
+                                                null -> account.showError(getString(R.string.pcr_pw_no_answer, computer.name), ::send)
                                             }
                                         }
                                     }
+                                    send()
                                 },
                                 cancelConnect = account::cancelConnection,
                                 removeComputer = account::removeComputer,
-                                dismissError = { account.dismissError() },
+                                dismissError = { account.dismissError() }, retry = account::retry,
                                 friend = account::friendAction, note = account::showNote,
                                 search = account::search, setVisible = account::setVisible, setPhoto = account::setPhoto,
                                 friendSetting = account::friendSetting, friendInput = account::friendInput, friendBrowse = account::friendBrowse, friendMic = account::friendMic, friendCam = account::friendCam, answer = account::answerRequest,
@@ -348,7 +349,7 @@ class MainActivity : ComponentActivity() {
                             pings = pings,
                             friends = { com.pcremote.account.FriendsPage(shown, accountActions, alertsOn = alertsOn) },
                             settings = { com.pcremote.settings.SettingsPage(settings,
-                                onThemeChanged = { themeTick++; if (settings.theme == com.pcremote.settings.ThemeChoice.LIGHT) recreate() },
+                                onThemeChanged = { themeTick++ },
                                 updates = { startActivity(Intent(this@MainActivity, com.pcremote.update.UpdatesActivity::class.java)) },
                                 updateReady = update.release != null,
                                 account = { com.pcremote.account.AccountGroup(shown, accountActions, alertsOn) {

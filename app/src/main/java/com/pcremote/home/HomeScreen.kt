@@ -55,6 +55,7 @@ import com.pcremote.nav.Mode
 import com.pcremote.ui.components.*
 import com.pcremote.ui.theme.LocalMidnight
 import com.pcremote.ui.theme.MidnightShapes
+import kotlinx.coroutines.launch
 
 @androidx.annotation.DrawableRes
 fun Mode.iconRes(): Int = when (this) {
@@ -114,7 +115,10 @@ fun HomeScreen(
     var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
     // Friends only means something with an account, as on the desktop: signed out, no Friends tab.
     val tabs = if (account.user != null) HomeTab.entries else HomeTab.entries - HomeTab.FRIENDS
-    if (tab !in tabs) tab = HomeTab.COMPUTERS
+    // While the saved login still loads, a tab restored after the system closed the app stays chosen.
+    if (account.ready && tab !in tabs) tab = HomeTab.COMPUTERS
+    // Back goes to Computers first, then out of the app.
+    androidx.activity.compose.BackHandler(tab != HomeTab.COMPUTERS) { tab = HomeTab.COMPUTERS }
     LaunchedEffect(HomeNav.tab) { HomeNav.tab?.let { if (it in tabs) tab = it; HomeNav.tab = null } }
     // Requests waiting for an answer: the Friends tab shows how many.
     val waiting = account.user?.let { u ->
@@ -145,7 +149,10 @@ fun HomeScreen(
         Header(update, a.updates, account, { com.pcremote.settings.SettingsNav.section = 1; tab = HomeTab.SETTINGS },
             tabs = if (headerTabs) ({ HeaderTabs(tab, tabs, counts) { tab = it } }) else null, logo = headerLogo)
         BrandLine()
-        if (tab != HomeTab.SETTINGS) account.error?.let { ErrorBar(it, { acts.dismissError(); acts.refresh() }, acts.dismissError) }
+        if (tab != HomeTab.SETTINGS) account.error?.let {
+            // Signed out, the banner only says why: there is nothing to retry but the sign-out itself.
+            ErrorBar(it, if (account.user != null) acts.retry else if (it == com.pcremote.account.AccountText.SIGN_OUT_FAILED) acts.signOut else null, acts.dismissError)
+        }
         // Fades in and out; the text stays while it fades out.
         var lastNotice by remember { mutableStateOf(notice) }
         if (notice != null) lastNotice = notice
@@ -185,10 +192,10 @@ object HomeNav {
 
 /** Selects the computer another page asked for, once its row is there. */
 @Composable
-private fun TakeChosen(rows: List<ComputerRow>, choose: (String) -> Unit) {
+private fun TakeChosen(rows: List<ComputerRow>, choose: (ComputerRow) -> Unit) {
     val wanted = HomeNav.chosen
     LaunchedEffect(wanted, rows) {
-        if (wanted != null) rows.firstOrNull { it.key.substringAfter(':') == wanted }?.let { choose(it.key); HomeNav.chosen = null }
+        if (wanted != null) rows.firstOrNull { it.key.substringAfter(':') == wanted }?.let { choose(it); HomeNav.chosen = null }
     }
 }
 
@@ -291,13 +298,13 @@ private fun NoticeBar(message: String, icon: Int, dismiss: () -> Unit) {
 
 /** The account's error as a banner: what failed, Retry, and a close glyph. */
 @Composable
-private fun ErrorBar(message: String, retry: () -> Unit, dismiss: () -> Unit) {
+private fun ErrorBar(message: String, retry: (() -> Unit)?, dismiss: () -> Unit) {
     val c = LocalMidnight.current
     Row(Modifier.fillMaxWidth().padding(horizontal = PageMargin, vertical = 4.dp).clip(MidnightShapes.control).background(c.surface)
         .padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(message, color = c.bad, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f).padding(vertical = 8.dp))
-        GhostButton("Retry", retry, compact = true)
+        Text(message, color = if (retry != null) c.bad else c.text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f).padding(vertical = 8.dp))
+        if (retry != null) GhostButton("Retry", retry, compact = true)
         androidx.compose.material3.IconButton(onClick = dismiss, modifier = Modifier.size(44.dp)) {
             Icon(painterResource(R.drawable.lucide_x), stringResource(R.string.pcr_dismiss), tint = c.textDim, modifier = Modifier.size(16.dp))
         }
@@ -323,19 +330,24 @@ private fun ComputersPage(
     // The chosen computer large at the top, with its full card; the others as small tiles under it.
     // Tapping a tile makes it the chosen one, as the list does on the desktop.
     var chosenKey by rememberSaveable { mutableStateOf<String?>(null) }
-    TakeChosen(rows) { chosenKey = it }
-    val hero = rows.firstOrNull { it.key == chosenKey } ?: rows.firstOrNull()
+    var chosenName by rememberSaveable { mutableStateOf<String?>(null) }
+    val grid = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    val scope = rememberCoroutineScope()
+    // The chosen card is at the top: go there, or a tap on a tile further down seems to do nothing.
+    fun choose(row: ComputerRow) { chosenKey = row.key; chosenName = ComputerList.rowName(row); scope.launch { grid.animateScrollToItem(0) } }
+    TakeChosen(rows, ::choose)
+    val hero = ComputerList.chosen(rows, chosenKey, chosenName) ?: rows.firstOrNull()
     val others = rows.filter { it.key != hero?.key }
-    LazyVerticalGrid(columns = GridCells.Fixed(if (landscape) 3 else 2), modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageMargin, end = PageMargin, top = 12.dp, bottom = 24.dp),
+    LazyVerticalGrid(state = grid, columns = GridCells.Fixed(if (landscape) 3 else 2), modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageMargin, end = PageMargin, top = 12.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (account.user == null) item("sign-in", span = { GridItemSpan(maxLineSpan) }) { SignedOut(acts, account.busy, a) }
+        if (account.ready && account.user == null) item("sign-in", span = { GridItemSpan(maxLineSpan) }) { SignedOut(acts, account.busy, a) }
         // Computers come from the account: signed out, the sign-in form is the whole page.
-        if (rows.isEmpty() && account.user != null) item("empty", span = { GridItemSpan(maxLineSpan) }) { EmptyState() }
+        if (rows.isEmpty() && account.user != null && !account.loading) item("empty", span = { GridItemSpan(maxLineSpan) }) { EmptyState() }
         if (hero != null && account.user != null) item(hero.key, span = { GridItemSpan(maxLineSpan) }) {
             CompositionLocalProvider(LocalHero provides true) { FullCard(hero, cards, thumbs, implemented, a, account, acts) }
         }
         if (account.user != null) items(others, key = { it.key }) { row ->
-            MiniTile(row, thumbs, account) { chosenKey = row.key }
+            MiniTile(row, thumbs, account) { choose(row) }
         }
     }
 }
@@ -354,20 +366,23 @@ private fun WideComputersPage(
     val c = LocalMidnight.current
     val rows = remember(cards, account.computers, account.friendComputers) { ComputerList.rows(cards, account.computers, account.friendComputers) }
     if (account.user == null) {
+        if (!account.ready) return
         // Signed out, the sign-in form alone, centred as on the desktop.
         Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 96.dp), contentAlignment = Alignment.TopCenter) {
             Box(Modifier.widthIn(max = 420.dp).fillMaxWidth().padding(horizontal = PageMargin)) { SignedOut(acts, account.busy, a) }
         }
         return
     }
-    if (rows.isEmpty()) { Box(Modifier.padding(PageMargin)) { EmptyState() }; return }
+    if (rows.isEmpty()) { if (!account.loading) Box(Modifier.padding(PageMargin)) { EmptyState() }; return }
     var chosenKey by rememberSaveable { mutableStateOf<String?>(null) }
-    TakeChosen(rows) { chosenKey = it }
+    var chosenName by rememberSaveable { mutableStateOf<String?>(null) }
+    fun choose(row: ComputerRow) { chosenKey = row.key; chosenName = ComputerList.rowName(row) }
+    TakeChosen(rows, ::choose)
     var filter by rememberSaveable { mutableStateOf("") }
-    val hero = rows.firstOrNull { it.key == chosenKey } ?: rows.firstOrNull { rowStatus(it) != ComputerStatus.OFFLINE } ?: rows.first()
+    val hero = ComputerList.chosen(rows, chosenKey, chosenName) ?: rows.firstOrNull { rowStatus(it) != ComputerStatus.OFFLINE } ?: rows.first()
     val long = rows.size >= 5
     val grouped = rows.filter { it !is ComputerRow.Friends } + rows.filterIsInstance<ComputerRow.Friends>().sortedBy { it.computer.ownerHandle.lowercase() }
-    val shown = if (long && filter.isNotBlank()) grouped.filter { rowName(it).contains(filter.trim(), ignoreCase = true) } else grouped
+    val shown = if (long && filter.isNotBlank()) grouped.filter { ComputerList.rowName(it).contains(filter.trim(), ignoreCase = true) } else grouped
     val both = rows.any { it is ComputerRow.Friends }
     // The list and the chosen computer side by side, centred together. The card is as big as the
     // window allows while its Connect stays in view.
@@ -395,21 +410,16 @@ private fun WideComputersPage(
                             }
                         }
                     }
-                    item(row.key) { ListRow(row, thumbs, row.key == hero.key, { chosenKey = row.key }) { connectRow(row, cards, a, acts) } }
+                    item(row.key) { ListRow(row, thumbs, row.key == hero.key, { choose(row) }) { connectRow(row, cards, a, acts) } }
                 }
             }
             Spacer(Modifier.width(gap))
             Column(Modifier.width(cardW).fillMaxHeight().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
-                CompositionLocalProvider(LocalHero provides true) { FullCard(hero, cards, thumbs, implemented, a, account, acts) }
+                // Keyed, so another computer's card never starts with this one's Remove already tapped once.
+                CompositionLocalProvider(LocalHero provides true) { key(hero.key) { FullCard(hero, cards, thumbs, implemented, a, account, acts) } }
             }
         }
     }
-}
-
-private fun rowName(row: ComputerRow) = when (row) {
-    is ComputerRow.Saved -> row.card.name
-    is ComputerRow.FromAccount -> row.computer.name
-    is ComputerRow.Friends -> row.computer.name
 }
 
 private fun rowStatus(row: ComputerRow) = when (row) {
@@ -627,6 +637,8 @@ private fun AccountCard(computer: OwnedComputer, thumb: ImageBitmap?, connecting
     val review = com.pcremote.ui.components.ReviewHint.open
     val menuOpen = remember { mutableStateOf(review == "menu:" + computer.name || review == "remove:" + computer.name) }
     var confirmRemove by remember { mutableStateOf(review == "remove:" + computer.name) }
+    // Closing the menu takes back a first tap on Remove.
+    LaunchedEffect(menuOpen.value) { if (!menuOpen.value) confirmRemove = false }
     if (power) com.pcremote.modes.PowerSheet(computer.name, { acts.power(computer, it) }) { power = false }
     // Power for your own Windows and Linux computers; the host still checks it is you.
     val canPower = computer.online && computer.linked && connecting == null &&
@@ -645,7 +657,7 @@ private fun AccountCard(computer: OwnedComputer, thumb: ImageBitmap?, connecting
         CardTitle(computer.name, ComputerList.platform(computer.platform), status, menu = items.takeIf { it.isNotEmpty() }?.let { list -> { m: Modifier ->
             AnchoredMenu(stringResource(R.string.pcr_more), list, m, menuOpen)
         } })
-        HeroPing(computer.id)
+        if (computer.online) HeroPing(computer.id)
         // Who is on it now.
         if (computer.online && computer.viewers.isNotEmpty()) Text(computer.viewers.joinToString(", "), color = LocalMidnight.current.textDim,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -696,6 +708,8 @@ private fun SavedCard(card: PcCardUi, thumb: ImageBitmap?, implemented: Set<Mode
     val modes = card.modes.filter { it in implemented && it != Mode.SCREEN }
     var renaming by remember { mutableStateOf(false) }
     var confirmForget by remember { mutableStateOf(false) }
+    val menuOpen = remember { mutableStateOf(false) }
+    LaunchedEffect(menuOpen.value) { if (!menuOpen.value) confirmForget = false }
     var power by remember { mutableStateOf(false) }
     if (power) com.pcremote.modes.PowerSheet(card.name, { a.send(card, it) }) { power = false }
     if (renaming) RenameDialog(card.name, { renaming = false }) { a.rename(card, it) }
@@ -713,9 +727,9 @@ private fun SavedCard(card: PcCardUi, thumb: ImageBitmap?, implemented: Set<Mode
     val screenLabel = stringResource(if (tapToWake) R.string.pcr_wake else R.string.pcr_connect) + " " + card.name
     CardFrame({ Screen(thumb.takeIf { card.online }, card.online || tapToWake, screenLabel) { a.primary(card) } }) {
         CardTitle(card.name, ComputerList.platform(card.os.substringBefore(' ')), ComputerList.status(card)) { m ->
-            AnchoredMenu(stringResource(R.string.pcr_more), items, m)
+            AnchoredMenu(stringResource(R.string.pcr_more), items, m, menuOpen)
         }
-        HeroPing(card.id)
+        if (card.online) HeroPing(card.id)
         // Who is on it now, as the account last heard from the computer.
         if (viewers.isNotEmpty()) Text(viewers.joinToString(", "), color = LocalMidnight.current.textDim,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -785,11 +799,12 @@ private fun GlyphTile(@androidx.annotation.DrawableRes icon: Int, label: String,
 @Composable
 private fun RenameDialog(current: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
     var name by remember { mutableStateOf(current) }
+    val save = { onSave(name.trim().ifEmpty { current }); onDismiss() }
     FlatDialog(stringResource(R.string.pcr_rename), onDismiss, actions = {
         GhostButton(stringResource(R.string.pcr_cancel), onDismiss, compact = true)
-        PrimaryButton(stringResource(R.string.pcr_save), { onSave(name.trim().ifEmpty { current }); onDismiss() }, compact = true)
+        PrimaryButton(stringResource(R.string.pcr_save), save, compact = true)
     }) {
-        FlatField(name, { name = it }, current, Modifier.fillMaxWidth())
+        FlatField(name, { name = it }, current, Modifier.fillMaxWidth(), onGo = save)
     }
 }
 

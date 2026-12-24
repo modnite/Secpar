@@ -111,6 +111,29 @@ class ScreensRenderTest {
         }
         return friendsFull.copy(user = user.copy(avatar = "000000000000"))
     }
+    // Stress: the longest names the service takes, long lists, and an account with nothing.
+    private val long80 = "The computer in the living room next to the television that nobody ever turns off"
+    private val far = "sam_with_the_longest_name_yet@secpar.some-very-long-server-name.example.com"
+    private val stressLong = signedIn.copy(user = user.copy(handle = "player_with_a_thirty_char_name"),
+        computers = listOf(OwnedComputer(id(1), long80, "windows", "b".repeat(64), true, true, listOf("riley_with_a_long_username_30", far)),
+            OwnedComputer(id(2), "Unbrokencomputernamewithoutanyspacesthatgoesonandonforeverandeverandneverwrapsok", "linux", null, false, false)),
+        friends = listOf(Friend(id(11), "riley_with_a_long_username_30_", "accepted", owner, mic = true, cam = true), Friend(id(12), far, "accepted", owner),
+            Friend(id(13), far, "pending", id(13)), Friend(id(14), "sent_with_a_long_username_30__", "pending", owner)),
+        friendComputers = listOf(FriendComputer(id(21), long80, "windows", id(12), far, keyboard = true, mouse = true)),
+        requests = listOf(ConnectionRequest(id(41), owner, far, long80, listOf("view"), "pending"),
+            ConnectionRequest(id(42), owner, "rook", "Studio computer", listOf("view"), "pending")),
+        blocked = listOf(AccountUser(id(31), far)))
+    private val stressMany = signedIn.copy(
+        computers = (1..17).map { OwnedComputer(id(100 + it), "Computer $it", if (it % 2 == 0) "linux" else "windows", "%064d".format(it), true, it % 3 != 0) },
+        friends = (1..24).map { Friend(id(200 + it), "friend_number_$it", "accepted", owner) },
+        friendComputers = (1..6).map { FriendComputer(id(300 + it), "Shared PC $it", "windows", id(200 + it), "friend_number_$it") })
+    private val security = SecurityActions(status = { it(Result.success(SecurityStatus(true, 8))) },
+        devices = { it(Result.success(LinkedDevices(listOf(LinkedDevice("a", "Secpar Android (A phone with a rather long model name)", "android", 0, System.currentTimeMillis() / 1000, true, emptyList()),
+            LinkedDevice("b", long80.take(60), "windows", 0, 1, false, emptyList())), listOf(DeviceEvent(long80.take(60), "paired", long80, 1))))) })
+    private val securityDown = SecurityActions(status = { it(Result.failure(AccountException(AccountError.NETWORK))) }, devices = { it(Result.failure(AccountException(AccountError.NETWORK))) })
+    private fun securityPage(acts: SecurityActions): @Composable () -> Unit = {
+        Column(Modifier.fillMaxSize().background(com.pcremote.ui.theme.LocalMidnight.current.bg).padding(20.dp)) { SecurityGroup(acts); LinkedDevicesGroup(acts) } }
+
     private val noop = HomeActions({ _, _ -> }, {}, {}, { _, _ -> }, {})
 
     private val upToDate = com.pcremote.update.UpdateState(checkedAt = System.currentTimeMillis() - 4 * 60_000L)
@@ -243,6 +266,21 @@ class ScreensRenderTest {
         "kick-computers" to home(HomeTab.COMPUTERS, cards.take(2), signedIn, kicked = "Studio computer"),
         "kick-computers-long" to home(HomeTab.COMPUTERS, cards.take(2), signedIn, kicked = "A really long computer name that goes on and on"),
         "kick-friends" to home(HomeTab.FRIENDS, cards, friendsFull, kicked = "Sam's PC"),
+        "x-long-computers" to home(HomeTab.COMPUTERS, emptyList(), stressLong, update = true),
+        "x-long-friend-chosen" to { HomeNav.chosen = id(21); home(HomeTab.COMPUTERS, emptyList(), stressLong)() },
+        "x-long-saved" to home(HomeTab.COMPUTERS, listOf(card("z", long80, true, PrimaryAction.OPEN, locked = true)), signedIn.copy(computers = emptyList())),
+        "x-long-friends" to { com.pcremote.ui.components.ReviewHint.friend = "riley_with_a_long_username_30_"; home(HomeTab.FRIENDS, emptyList(), stressLong)() },
+        "x-long-account" to { com.pcremote.settings.SettingsNav.section = 1; home(HomeTab.SETTINGS, cards, stressLong)() },
+        "x-many-computers" to home(HomeTab.COMPUTERS, emptyList(), stressMany),
+        "x-many-friends" to home(HomeTab.FRIENDS, emptyList(), stressMany),
+        "x-nothing" to home(HomeTab.COMPUTERS, emptyList(), signedIn.copy(computers = emptyList())),
+        "x-loading" to home(HomeTab.COMPUTERS, emptyList(), signedIn.copy(computers = emptyList(), loading = true)),
+        "x-loading-friends" to home(HomeTab.FRIENDS, emptyList(), signedIn.copy(loading = true)),
+        "x-expired" to home(HomeTab.COMPUTERS, emptyList(), AccountUi(ready = true, error = "Your session expired. Sign in again.")),
+        "x-signout-failed" to home(HomeTab.COMPUTERS, emptyList(), AccountUi(ready = true, error = AccountText.SIGN_OUT_FAILED)),
+        "x-error-long" to home(HomeTab.FRIENDS, emptyList(), friendsFull.copy(error = "Enter a username, or username@server for someone on another server.")),
+        "x-security" to securityPage(security),
+        "x-security-down" to securityPage(securityDown),
         "computers-empty" to home(HomeTab.COMPUTERS, emptyList(), AccountUi(ready = true)),
         "friends-signedout" to home(HomeTab.FRIENDS, cards, AccountUi(ready = true)),
         "nearby" to nearby(null, ""),
@@ -319,6 +357,9 @@ class ScreensRenderTest {
         assumeTrue(System.getenv("SECPAR_SCREENS") != null)
         System.setProperty("roborazzi.test.record", "true")
         RuntimeEnvironment.setQualifiers(qualifiers)
+        // SECPAR_SCREENS_FONT=1.3 or 2.0: the phone's font size setting.
+        val font = System.getenv("SECPAR_SCREENS_FONT")?.toFloatOrNull() ?: 1f
+        RuntimeEnvironment.setFontScale(font)
         val only = System.getenv("SECPAR_SCREENS_ONLY")?.split(',')
         // SECPAR_SCREENS_THEME=light|oled|dark and SECPAR_SCREENS_ACCENT=mint|blue|… render that look,
         // with Settings showing it chosen; files get the theme and accent in their names.
@@ -338,16 +379,24 @@ class ScreensRenderTest {
             com.pcremote.ui.components.ReviewHint.open = ""; com.pcremote.ui.components.ReviewHint.friend = ""
             if (name.startsWith("dropdown")) fakeDevices()
             ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+                // An open Popup asks for a frame forever, so frames come from settle's clock, not at once.
+                org.robolectric.shadows.ShadowChoreographer.setPaused(true)
+                org.robolectric.shadows.ShadowChoreographer.setFrameDelay(java.time.Duration.ofMillis(16))
                 scenario.onActivity { it.setContent { MidnightTheme(dark = theme != com.pcremote.settings.ThemeChoice.LIGHT,
                     oled = theme == com.pcremote.settings.ThemeChoice.OLED, accent = accent, customAccent = custom) { content() } } }
-                ShadowLooper.idleMainLooper()
-                Thread.sleep(50); ShadowLooper.idleMainLooper()
+                settle(); Thread.sleep(50); settle()
                 // A hint opens with a short animation: let the clock run past it.
-                if (name.contains("hint")) repeat(10) { ShadowLooper.idleMainLooper(100, java.util.concurrent.TimeUnit.MILLISECONDS) }
-                captureScreenRoboImage("build/screens/$name-$device$look.png")
+                if (name.contains("hint")) settle(60)
+                captureScreenRoboImage("build/screens/$name-$device$look${if (font == 1f) "" else "-font$font"}.png")
+                // Launching the next screen needs frames at once again: close any popup first.
+                scenario.onActivity { it.setContent {} }
+                settle()
+                org.robolectric.shadows.ShadowChoreographer.setPaused(false)
             }
         }
     }
+
+    private fun settle(frames: Int = 12) = repeat(frames) { ShadowLooper.idleMainLooper(16, java.util.concurrent.TimeUnit.MILLISECONDS) }
 
     @Test fun phone() = render("phone", "w393dp-h852dp-port-xxhdpi")
     @Test fun tallPhone() { if (System.getenv("SECPAR_SCREENS_ONLY") != null) render("tall", "w393dp-h1700dp-port-xhdpi") }

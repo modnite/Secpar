@@ -38,7 +38,7 @@ object SignInRules {
         step == SignInStep.SIGN_IN && !emailOk(email) && !handleOk(email.trim()) -> "Enter your username or email address."
         step == SignInStep.SIGN_IN && password.isEmpty() -> "Enter your password."
         step == SignInStep.SIGN_UP && !emailOk(email) -> "Enter a valid email address."
-        step == SignInStep.SIGN_UP && !handleOk(handle) -> "Use a username of 3 to 30 letters, numbers or underscores."
+        step == SignInStep.SIGN_UP && !handleOk(handle.trim()) -> "Use a username of 3 to 30 letters, numbers or underscores."
         step == SignInStep.SIGN_UP && !passwordOk(password) -> "Use a password of 8 to 256 characters."
         step == SignInStep.FORGOT && !emailOk(email) -> "Enter a valid email address."
         step == SignInStep.CODE && !(codeOf(code).length == 6 && codeOf(code).all { it in '0'..'9' }) -> "Enter the six digit code from the email."
@@ -91,6 +91,7 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
         if (note != null) error = note else { custom = origin; go(SignInStep.SIGN_IN) }
     }
     fun submit() {
+        if (busy) return
         error = ""
         if (step == SignInStep.SERVER) {
             val bad = SignInRules.problem(step, false, server, "", "", "")
@@ -111,6 +112,8 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
             else -> send("verify", mapOf("email" to mail, "code" to SignInRules.codeOf(code))) { signIn() }
         }
     }
+    // Back steps out of a form the way its own link does, instead of leaving the app.
+    androidx.activity.compose.BackHandler(step != SignInStep.SIGN_IN) { ticket = ""; code = ""; go(SignInStep.SIGN_IN) }
     val titles = mapOf(SignInStep.SIGN_IN to "Sign in to Secpar", SignInStep.SIGN_UP to "Create an account", SignInStep.FORGOT to "Reset your password",
         SignInStep.TWO_STEP to "Two-step sign-in", SignInStep.SERVER to "Account server")
     // A readable width in landscape and wide windows instead of fields stretched edge to edge.
@@ -120,21 +123,21 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
             color = c.text, style = com.pcremote.ui.theme.displayStyle(24))
         if (info.isNotEmpty()) Text(info, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
         // Signing in takes the username too; signing up and resetting need the email for the code.
-        if (step == SignInStep.SERVER) FlatField(server, { server = it }, "secpar.example.com", Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri)
+        if (step == SignInStep.SERVER) FlatField(server, { server = it }, "secpar.example.com", Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri, onGo = ::submit)
         if (step != SignInStep.CODE && step != SignInStep.TWO_STEP && step != SignInStep.SERVER) FlatField(email, { email = it }, if (step == SignInStep.SIGN_IN) "Username or email" else "Email", Modifier.fillMaxWidth().semantics { contentType = ContentType.EmailAddress },
-            keyboardType = KeyboardType.Email)
+            keyboardType = KeyboardType.Email, onGo = if (step == SignInStep.FORGOT) ::submit else null)
         if (step == SignInStep.SIGN_UP) FlatField(handle, { handle = it }, "Username", Modifier.fillMaxWidth().semantics { contentType = ContentType.NewUsername })
         if (step == SignInStep.CODE) FlatField(code, { code = it }, "Six digit code", Modifier.fillMaxWidth().semantics { contentType = ContentType.SmsOtpCode },
-            keyboardType = KeyboardType.NumberPassword, mono = true)
+            keyboardType = KeyboardType.NumberPassword, mono = true, onGo = if (reset) null else ::submit)
         if (step == SignInStep.TWO_STEP) {
             FlatField(code, { code = it }, "Authenticator or backup code", Modifier.fillMaxWidth().semantics { contentType = ContentType.SmsOtpCode },
-                keyboardType = KeyboardType.Ascii, mono = true)
+                keyboardType = KeyboardType.Ascii, mono = true, onGo = ::submit)
         }
         if (step == SignInStep.SIGN_IN || step == SignInStep.SIGN_UP || (step == SignInStep.CODE && reset)) {
             val newPassword = step != SignInStep.SIGN_IN
             FlatField(password, { password = it }, if (step == SignInStep.CODE) "New password" else "Password",
                 Modifier.fillMaxWidth().semantics { contentType = if (newPassword) ContentType.NewPassword else ContentType.Password },
-                masked = true, keyboardType = KeyboardType.Password)
+                masked = true, keyboardType = KeyboardType.Password, onGo = ::submit)
         }
         if (error.isNotEmpty()) Text(error, color = c.bad, style = MaterialTheme.typography.bodyMedium)
         PrimaryButton(when {
