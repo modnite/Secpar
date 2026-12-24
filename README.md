@@ -16,7 +16,7 @@ Remote desktop for Windows, macOS, Linux and Android. Sign in with the same acco
 | macOS 11+ on Apple Silicon | `Secpar-macOS-AppleSilicon.tar.gz` | Client, experimental host |
 | Android and Android TV | `Secpar.apk` | Client |
 
-Each package is one app. On Windows and Linux the same app hosts this computer and connects to others. The apps check for updates and install them when you choose to. The Mac app is not signed or notarized yet: right-click it and choose Open the first time.
+Each package is one app. On Windows and Linux the same app hosts this computer and connects to others. The apps check for updates and install them when you choose to. The Mac app is not signed or notarized yet, so macOS blocks it the first time. See [how to open it](https://secpar.win/help/#mac).
 
 ## What it does
 
