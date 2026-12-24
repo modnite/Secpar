@@ -1612,3 +1612,21 @@ pointer kept moving and the host kept taking input.
 
 Checked with unit tests and a simulated oneVPL runtime that keeps 0 to 3 frames. Not yet run on a
 real Intel GPU or phone.
+
+## 2026-12-24: 4.4.2
+
+Windows, Linux and Android first; Mac files are added when their builds pass. It has the entry
+above and the camera and microphone work (PRs 169, 171 and 173).
+
+- Cameras: switching cameras in a stream shows the new one at once, virtual cameras are read in
+  their own format, quality follows the connection, and a camera that stops is opened again for 15
+  seconds. 720p or 1080p, H.264 over the internet, USB webcams on Android, libcamera cameras on Linux.
+- Linux hosts: a camera for each connected device, set up under Settings, Host.
+- Microphones: echo and noise removal on computers, no quiet voice from silent channels, and the
+  system's default is followed unless one is picked.
+- Settings: Test beside a microphone or camera shows its level or picture.
+- First release with patches for the updaters (docs/updates.md).
+
+Not yet verified on real hardware: the frozen picture fix on a real Intel host and phone, 1080p on a
+Windows host, a phone's H.264 camera, a USB webcam on a phone, echo removal in a room, two cameras on
+a Linux host and a laptop camera behind libcamera.
