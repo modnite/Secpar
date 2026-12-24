@@ -23,7 +23,7 @@ Each package is one app. On Windows and Linux the same app hosts this computer a
 - Computers: every computer signed in to your account, with a still of its screen and its ping. Your computers come first, then each friend's computers under their username. Connect directly on your network or across the internet, or through a relay when a direct route is blocked: a nearby community relay if there is one, otherwise Secpar's. Up to three devices can stream from one computer at once.
 - Friends: add people by username, or as name@server on another Secpar server. Add a profile photo in Settings › General. For each friend, choose Ask first or Any time, and allow keyboard, mouse, files, microphone and camera separately. Changes reach a connected friend within seconds, and their stream says what changed. Friends are kept on your account, so they follow you to every device.
 - Files and clipboard: browse a computer's files and copy them either way, from its card or beside the stream. Drop files on the stream to send them. Copied text is shared while you are connected.
-- Screens: switch between a computer's screens from the stream bar, go straight to another of your computers from the same list, or open a screen in its own window. On Windows, a virtual display adds a screen for a computer with no monitor, at the size you pick in Settings › Host.
+- Screens: switch between a computer's screens from the stream bar, go straight to another of your computers or a friend's from the same list, or open a screen in its own window. On Windows, a virtual display adds a screen for a computer with no monitor, at the size you pick in Settings › Host.
 - Microphone and camera: send this device's microphone or camera to the computer you stream from. Apps there see Secpar Microphone and Secpar Camera.
 - Games: on a Windows host with NVIDIA graphics, Cap games while streaming in Settings › Host holds games to the stream's frame rate. It is on unless you turn it off. When a game locks the mouse, Ctrl+Alt+E frees it.
 - Stream bar: Quality changes resolution, frame rate, bitrate, codec (HEVC or H.264) and decoder during a stream. More has Ctrl+Alt+Del, the Windows key, Full colour (4:4:4), Stats for nerds (with packet loss both ways and the delay part by part; its pin keeps it over the stream) and Send logs. Full colour keeps coloured text sharp, for about twice the video; when the host has to turn it off, a short line under the bar says why.
@@ -38,7 +38,7 @@ Each package is one app. On Windows and Linux the same app hosts this computer a
 - Privacy: turn off previews and no device or friend gets a still of your screen.
 - Account: two-step sign-in, Linked devices to remove a lost device, and Sign out everywhere, all in Settings › General.
 - Logs: Send and View in Settings › General, and Auto-send logs, which sends them after each session.
-- Updates: the Updates button at the top of the app shows when an update is ready and checks when you select it.
+- Updates: the Updates button at the top of the app shows when an update is ready and checks when you select it. A download continues after a dropped connection, and the old version comes back if an update fails. See [docs/updates.md](docs/updates.md).
 - Tray: hosting runs while Secpar is open or in the tray. Quitting Secpar from the tray ends hosting.
 
 The [help page](https://secpar.win/help/) covers setup, the stream menu, settings and common problems.
