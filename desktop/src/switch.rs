@@ -405,7 +405,7 @@ impl App {
         self.files_panel_open = false;
         self.stream_menu_open = false;
         self.pads.set_stream(false, false, || {});
-        self.notice = None; self.pad_unsupported = false; self.colour_note = None; self.resize_wait = None;
+        self.notice = None; self.pad_unsupported = false; self.colour_note = None; self.codec_recheck = None; self.resize_wait = None;
         self.stream_stats = None; self.stream_loss = None; self.rtt_history.clear();
         self.delay.clear(); delay::reset();
         self.frame_rates = (Instant::now(), 0, 0, 0., 0.);

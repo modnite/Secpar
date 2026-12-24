@@ -64,6 +64,8 @@ impl CodecChoice {
     /// overrides. The software decoder is H.264 only.
     /// Checks this computer's HEVC decoder the first time, so call it off the interface thread.
     pub fn offer(self,decoder:Preference,refused:bool)->Vec<String> {self.offer_if(decoder,refused,hevc)}
+    /// The same without a check: HEVC only where one has passed.
+    pub fn offer_known(self,decoder:Preference,refused:bool)->Vec<String> {self.offer_if(decoder,refused,||hevc_available()==Some(true))}
     fn offer_if(self,decoder:Preference,refused:bool,hevc:impl FnOnce()->bool)->Vec<String> {
         let wanted=match self {Self::Automatic=>!refused,Self::Hevc=>true,Self::H264=>false};
         if wanted && decoder.wants_hardware() && hevc() {vec!["hevc".into(),"h264".into()]} else {vec!["h264".into()]}
