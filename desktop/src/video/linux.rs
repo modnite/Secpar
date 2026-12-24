@@ -70,6 +70,8 @@ impl Hardware {
     /// Pictures come back in memory.
     pub fn open_for(codec: Codec, factory: &str) -> Result<Self, ()> {Self::open_with(codec,factory,false)}
     pub fn reopen_copying(&self) -> Result<Self, ()> {Self::open_for(self.codec,&self.factory)}
+    /// What it was opened with, to open it again (see `open_with`).
+    pub fn setup(&self) -> (String, bool) {(self.factory.clone(), self.keep && crate::gpu::interop_usable())}
     pub(crate) fn open_with(codec: Codec, factory: &str, keep: bool) -> Result<Self, ()> {
         gst::init().map_err(|_| ())?;
         let format=if codec==Codec::Hevc {"h265"} else {"h264"};
@@ -150,6 +152,12 @@ impl Hardware {
             result
         }).build());
         self.asynchronous=true;
+    }
+    /// Full, but still working through what it has.
+    pub fn busy(&self)->bool {
+        if !self.asynchronous || self.failed.load(Ordering::Relaxed) {return false;}
+        let queued=self.pending.lock().unwrap();
+        queued.len()>=8 && queued.front().is_some_and(|p|p.submitted.elapsed()<=self.patience())
     }
     /// How long the oldest frame may take before the decoder counts as stuck.
     fn patience(&self)->Duration {Duration::from_millis(if self.warmed.load(Ordering::Relaxed) {250} else {2000})}

@@ -1320,7 +1320,7 @@ impl App {
     fn ask_codecs(&mut self) {self.send(Command::Codecs(self.client.codecs()));}
     /// The HEVC decoder gave up. A broken one is not tried again with this version of the app.
     fn note_hevc_fault(&mut self,fault:video::HevcFault) {
-        secpar_client::connlog::note("video","codec",if fault==video::HevcFault::Slow {"HEVC too slow here, asking for H.264"} else {"HEVC failed here, asking for H.264"},0);
+        secpar_client::connlog::note("video","codec",match fault {video::HevcFault::Slow=>"HEVC too slow here, asking for H.264",video::HevcFault::Lost=>"HEVC decoder went away, asking for H.264",video::HevcFault::Broken=>"HEVC failed here, asking for H.264"},0);
         if fault==video::HevcFault::Broken {self.client.hevc_failed=env!("CARGO_PKG_VERSION").into();self.client.save();}
     }
     fn ensure_video_decoder(&mut self,ctx:&egui::Context) {
@@ -1554,6 +1554,7 @@ impl App {
         }
         if let Some(decoder) = &self.decoder {
             decoder.set_frame_rate(self.stream_fps);
+            decoder.set_full_colour(self.full_colour);
             let output = decoder.output();
             if let Some(backend)=output.backend {
                 if self.client.active_decoder.as_deref()!=Some(backend) {
@@ -1564,6 +1565,11 @@ impl App {
             if let Some(fault) = output.hevc_failed {
                 self.note_hevc_fault(fault);
                 self.send(Command::Codecs(vec!["h264".into()]));
+            }
+            // The setting stays: the next stream tries again.
+            if output.colour_failed {
+                self.send(Command::FullColour(false));
+                self.colour_note=Some(("Full colour off".into(),Instant::now()));
             }
             if let Some(error) = output.error {
                 secpar_client::connlog::note("video","stopped",&format!("decoder error: {error}"),0);

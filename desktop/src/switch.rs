@@ -335,6 +335,7 @@ impl App {
                 Event::Video(frame) => standby.decoder.submit(frame),
                 event => {
                     if let Event::StreamInfo { fps, .. } = &event { standby.fps = *fps; standby.decoder.set_frame_rate(*fps); }
+                    if let Event::FullColour(on) = &event { standby.decoder.set_full_colour(*on); }
                     hold(&mut standby.held, event);
                 }
             }
@@ -342,6 +343,7 @@ impl App {
         let progress = standby.decoder.progress();
         if progress.request_key { let _ = standby.command.try_send(Command::Keyframe); }
         if progress.hevc_failed.is_some() { let _ = standby.command.try_send(Command::Codecs(vec!["h264".into()])); }
+        if progress.colour_failed { let _ = standby.command.try_send(Command::FullColour(false)); }
         if let Some((owner, id, computer)) = paired { self.account.remember_owned(owner, id, computer); }
         if let Some(fault) = progress.hevc_failed { self.note_hevc_fault(fault); }
         if let Some(why) = ended.or(progress.error) { self.switch_did_fail(&why); }
