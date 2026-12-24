@@ -1538,7 +1538,7 @@ Not yet verified on real hardware: the relay changes on a real relay, the shorte
 network, a switch between two real computers, performance hints on a phone, the new codec work on
 AMD, Intel and Mac, and Linux hosts on AMD or NVIDIA graphics or KDE.
 
-## 2026-12-24: HEVC on Windows without Microsoft's extension (merged, not released)
+## 2026-12-24: HEVC on Windows without Microsoft's extension (in 4.4.1)
 
 PR #153, merged after 4.4.0. The Windows app asks the graphics driver for HEVC directly, then tries
 Media Foundation, then stays on H.264.
@@ -1549,12 +1549,12 @@ At 60 fps a 1080p picture is ready in 1.7 ms on average, full colour in 3.3 ms (
 
 Not tested on AMD or Intel graphics.
 
-## 2026-12-24: Stats for nerds pin (PR #158, not released)
+## 2026-12-24: Stats for nerds pin (PR #158, in 4.4.1)
 
 - Stats for nerds has a pin on desktop and Android. Pinned, the delay and video numbers stay over the
   stream with the bar open or closed, clicks go through them, and the choice is remembered.
 
-## 2026-12-24: faster start, Wi-Fi priority, transfers beside a stream (not released)
+## 2026-12-24: faster start, Wi-Fi priority, transfers beside a stream (in 4.4.1)
 
 All apps and hosts:
 
@@ -1572,3 +1572,21 @@ Windows host: NVIDIA's two-pass mode can be switched on with `SECPAR_NVENC_TWO_P
 until the card test (`two_pass_on_this_card`) shows a better picture without cost to games.
 
 Checked with unit and local network tests. Not yet tried between real devices or on real Wi-Fi.
+
+## 2026-12-24: 4.4.1
+
+Windows, Linux and Android first. The Mac files follow on the same release when GitHub's Mac
+runners deliver them. It has the three entries above, all 17 items of the second optimization
+review, and friends' computers in the stream bar.
+
+- Switching: friends' computers are in the Display list, with the request sent and withdrawn there.
+- Sound: a client that loses packets gets every sound packet twice, gaps up to 40 ms are filled, and
+  desktop clients play 1% faster after a pause until the queue is short again.
+- Windows Setup: unpacks and checks while the old host runs, swaps only changed files, waits for the
+  new host to answer and puts everything back if it doesn't.
+- Updaters: small check file, progress, resume, rollback on every desktop, no second question on
+  Android 12 and later. Patches start with 4.4.2 (docs/updates.md).
+
+Not yet verified on real hardware: a switch to a real friend's computer, the pin in a live stream,
+sound on a lossy link, Wi-Fi priority, transfers beside a stream between real devices, a whole
+update on macOS, and the first silent Android update (4.4.1 to 4.4.2).
