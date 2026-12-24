@@ -45,6 +45,29 @@ static NO_REQUESTS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(
 fn ignored_requests(factory: &str) -> bool {
     NO_REQUESTS.lock().is_ok_and(|l| l.contains(&factory))
 }
+/// VA encoders that get a key frame by having their parameters set again ([`restart_group`]).
+static BY_RESTART: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+/// Before 1.26 the VA encoders answer a key frame request with an intra picture that is no key frame:
+/// clients that wait for one never saw it.
+fn keys_by_restart(factory: &str) -> bool {
+    let (major, minor, ..) = gst::version();
+    (factory.starts_with("vah26") && (major, minor) < (1, 26)) || BY_RESTART.lock().is_ok_and(|l| l.contains(&factory))
+}
+/// A VA encoder starts a new group of pictures, with a key frame, whenever its bitrate is set, to the
+/// same value too. False when the element has no bitrate.
+fn restart_group(encoder: &gst::Element) -> bool {
+    if encoder.find_property("bitrate").is_none() {
+        return false;
+    }
+    let now = encoder.property_value("bitrate");
+    encoder.set_property_from_value("bitrate", &now);
+    true
+}
+/// Encoders that opened here and then kept failing while streaming: tried after all others until
+/// the host restarts.
+static FAILED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+/// An encoder that fails again within this time is replaced instead of opened again.
+const FAILS_AGAIN_WITHIN: Duration = Duration::from_secs(60);
 /// Frames between key frames for `factory` (the VA plugins take at most 1024).
 fn key_interval(factory: &str, fps: u32) -> u32 {
     let every = if ignored_requests(factory) { KEY_EVERY_UNASKED } else { KEY_EVERY };
@@ -71,6 +94,13 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
                     raw: "NV12",
                     properties: format!("bitrate={kbps} key-int-max={} rate-control=cbr", gop("vah265enc")),
                 });
+                // The only one on Intel GPUs without the older encoder (Arc, Core Ultra).
+                result.push(Encoder {
+                    factory: "vah265lpenc",
+                    codec: "hevc",
+                    raw: "NV12",
+                    properties: format!("bitrate={kbps} key-int-max={} rate-control=cbr", gop("vah265lpenc")),
+                });
                 result.push(Encoder {
                     factory: "vaapih265enc",
                     codec: "hevc",
@@ -92,6 +122,12 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
                     codec: "h264",
                     raw: "NV12",
                     properties: format!("bitrate={kbps} key-int-max={} rate-control=cbr", gop("vah264enc")),
+                });
+                result.push(Encoder {
+                    factory: "vah264lpenc",
+                    codec: "h264",
+                    raw: "NV12",
+                    properties: format!("bitrate={kbps} key-int-max={} rate-control=cbr", gop("vah264lpenc")),
                 });
                 result.push(Encoder {
                     factory: "vaapih264enc",
@@ -119,16 +155,28 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
     }
     // The owner's choice is tried first; the others stay behind it so a stream still starts.
     let family = |factory: &str| match factory {
-        "vah264enc" | "vaapih264enc" | "vah265enc" | "vaapih265enc" => "vaapi",
+        f if is_va(f) => "vaapi",
         "nvh264enc" | "nvh265enc" => "nvenc",
         _ => "software",
     };
     if options.encoder != "auto" {
         result.sort_by_key(|e| family(e.factory) != options.encoder.as_str());
     }
+    if let Ok(failed) = FAILED.lock() {
+        result.sort_by_key(|e| failed.contains(&e.factory));
+    }
     // SECPAR_ENCODER=<gstreamer element> forces one encoder (for comparing them on a machine).
     if let Ok(only) = std::env::var("SECPAR_ENCODER") {
         result.retain(|e| e.factory == only);
+    }
+    // The VA encoders' buffer and speed. The buffer is a fixed number of kilobits, two seconds' worth
+    // unless told: after a cut from 8 to 2 Mbps it still held eight seconds of the new rate.
+    let intel = result.iter().any(|e| is_va(e.factory)) && intel_renders();
+    for e in result.iter_mut().filter(|e| e.factory.starts_with("vah26")) {
+        e.properties.push_str(&format!(" cpb-size={}", cpb_kbits(kbps)));
+        if intel {
+            e.properties.push_str(&format!(" target-usage={}", target_usage(&options.preset)));
+        }
     }
     // SECPAR_ENCODER_PROPS="name=value ..." is appended to the encoder's properties (for tuning on a machine).
     if let Ok(extra) = std::env::var("SECPAR_ENCODER_PROPS") {
@@ -138,6 +186,30 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
         }
     }
     result
+}
+/// The smallest buffer the VA encoders take: half a second. Below that they fall back to two seconds.
+fn cpb_kbits(kbps: u32) -> u32 {
+    kbps.div_ceil(2)
+}
+/// Intel's scale for the preset: 1 is the best quality, 7 the fastest, as Windows hosts map them.
+fn target_usage(preset: &str) -> u32 {
+    match preset { "balanced" => 4, "quality" => 1, _ => 7 }
+}
+/// The GPU of the plain `va…` elements is Intel's. AMD's driver reads the same number as a set of flags.
+fn intel_renders() -> bool {
+    static INTEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INTEL.get_or_init(|| {
+        if gst::init().is_err() {
+            return false;
+        }
+        let path = ["vah264enc", "vah264lpenc", "vah265enc", "vah265lpenc"].iter().find_map(|f| {
+            let element = gst::ElementFactory::make(f).build().ok()?;
+            element.find_property("device-path")?;
+            element.property::<Option<String>>("device-path")
+        });
+        let node = path.as_deref().and_then(|p| p.rsplit('/').next()).unwrap_or("renderD128").to_string();
+        std::fs::read_to_string(format!("/sys/class/drm/{node}/device/vendor")).is_ok_and(|v| v.trim() == "0x8086")
+    })
 }
 /// Makes the encoder see a live pipeline. The VA encoders ask upstream whether the source is live when their
 /// input caps arrive, and keep a four frame output delay when it says no. `pipewiresrc` only starts saying yes
@@ -254,7 +326,11 @@ fn encoder_tail(encoder: &Encoder, properties: &str, name: &str) -> String {
 /// `properties` with every `bitrate=` set for `kbps` (openh264enc counts bits a second).
 fn with_bitrate(encoder: &Encoder, kbps: u32) -> String {
     let value = if encoder.factory == "openh264enc" { kbps.clamp(500, 100_000) * 1000 } else { kbps.clamp(500, 100_000) };
-    encoder.properties.split(' ').map(|p| if p.starts_with("bitrate=") { format!("bitrate={value}") } else { p.to_string() }).collect::<Vec<_>>().join(" ")
+    encoder.properties.split(' ').map(|p| match p.split_once('=') {
+        Some(("bitrate", _)) => format!("bitrate={value}"),
+        Some(("cpb-size", _)) => format!("cpb-size={}", cpb_kbits(value)),
+        _ => p.to_string(),
+    }).collect::<Vec<_>>().join(" ")
 }
 /// When each picture went into an encoder: its running time and our clock, both in µs.
 type EncodeTimes = Arc<Mutex<VecDeque<(u64, u64)>>>;
@@ -366,6 +442,8 @@ pub struct Capture {
     /// What this capture was built from, so a size change can build the same chain again.
     source: String,
     options: VideoOptions,
+    /// When the encoder last failed and was opened again.
+    failed: Option<std::time::Instant>,
     /// Our own PipeWire stream, when the chain starts with its appsrc.
     _screen: Option<crate::pwscreen::PwScreen>,
     _portal: Option<Arc<Portal>>,
@@ -416,8 +494,15 @@ impl Capture {
         let mut failures = Vec::new();
         // 4:4:4 first when the client asked for it; normal colour when no encoder takes it.
         let tries: &[bool] = if options.chroma444 && gst::ElementFactory::find("rawvideoparse").is_some() { &[true, false] } else { &[false] };
+        let software = |f: &str| f == "x264enc" || f == "openh264enc";
+        let gpu = options.encoder != "software" && candidates(&options).iter().any(|e| !software(e.factory) && gst::ElementFactory::find(e.factory).is_some());
         for &packed in tries {
         for encoder in candidates(&options) {
+            // A GPU that refuses the taller frame of full colour (H.264 ends at 4096 lines) still encodes
+            // normal colour far faster than the processor manages the taller one.
+            if packed && gpu && only.is_none() && software(encoder.factory) {
+                continue;
+            }
             if only.is_some_and(|o| o != encoder.factory) || gst::ElementFactory::find(encoder.factory).is_none() {
                 continue;
             }
@@ -494,6 +579,7 @@ impl Capture {
                 arrivals,
                 source: source.to_string(),
                 options: options.clone(),
+                failed: None,
                 _screen: screen,
                 _portal: portal.clone(),
             };
@@ -582,6 +668,13 @@ impl Capture {
     /// The encoder made no key frame when asked: from now on it gets one every two seconds, as a
     /// lost picture would otherwise stay broken. True when this stream's chain was built again for it.
     pub fn ignores_requests(&mut self) -> bool {
+        if self.encoder_name.starts_with("vah26") && !keys_by_restart(self.encoder_name) {
+            if let Ok(mut l) = BY_RESTART.lock() {
+                l.push(self.encoder_name);
+            }
+            eprintln!("secpar: {} makes no key frame when asked; its parameters are set again for one", self.encoder_name);
+            return false; // the caller asks again
+        }
         if ignored_requests(self.encoder_name) {
             return false; // already at two seconds
         }
@@ -605,9 +698,12 @@ impl Capture {
         self.new_chain_on(options, true)
     }
     fn new_chain_on(&mut self, options: VideoOptions, card: bool) -> Option<(u32, u32)> {
+        self.new_chain_with(options, Some(self.encoder_name), card)
+    }
+    fn new_chain_with(&mut self, options: VideoOptions, only: Option<&str>, card: bool) -> Option<(u32, u32)> {
         // two captures of one stream would compete for its frames while the new one starts
         let _ = self.pipeline.set_state(gst::State::Paused);
-        match Self::build(&self.source, self.native, options, self._portal.clone(), Some(self.encoder_name), card) {
+        match Self::build(&self.source, self.native, options, self._portal.clone(), only, card) {
             Ok(mut fresh) => {
                 std::mem::swap(self, &mut fresh);
                 std::mem::swap(&mut self.race, &mut fresh.race);
@@ -621,6 +717,60 @@ impl Capture {
             }
         }
     }
+    /// After an encoder failed: the same one opened again, and on a second failure within a minute the
+    /// next one that works, in H.264. True when the stream goes on, with a new chain that starts with
+    /// a key frame and has only its own encoder. False when the error was not the encoder's.
+    pub fn go_on(&mut self, error: &str) -> bool {
+        // Ours are named "encoder" and "encoder<lane>".
+        if !error.starts_with("encoder") {
+            return false;
+        }
+        let options = self.options.clone();
+        let again = self.failed.is_some_and(|t| t.elapsed() < FAILS_AGAIN_WITHIN);
+        if !again && self.new_chain(options.clone()).is_some() {
+            self.failed = Some(std::time::Instant::now());
+            eprintln!("secpar: the encoder failed ({error}); {} opened again", self.encoder_name);
+            return true;
+        }
+        self.replace_encoder(options)
+    }
+    /// Another encoder than the one running, in H.264.
+    fn replace_encoder(&mut self, mut options: VideoOptions) -> bool {
+        let was = self.encoder_name;
+        secpar_host_core::broken::mark(self.codec);
+        if let Ok(mut l) = FAILED.lock() {
+            if !l.contains(&was) {
+                l.push(was);
+            }
+        }
+        options.codecs = vec!["h264".into()];
+        let changed = self.new_chain_with(options, None, true).is_some();
+        eprintln!("secpar: {was} does not work here; {}", if changed { self.encoder_name } else { "no other encoder starts" });
+        changed
+    }
+    /// HEVC that the GPU encodes slower than the frames come (Intel laptops without its fast mode):
+    /// H.264 from here on, when the GPU has it. The chain is as after [`Capture::go_on`].
+    pub fn leave_slow_hevc(&mut self) -> bool {
+        if self.codec != "hevc" {
+            return false;
+        }
+        let options = VideoOptions { codecs: vec!["h264".into()], ..self.options.clone() };
+        let on_gpu = |f: &str| f != "x264enc" && f != "openh264enc" && gst::ElementFactory::find(f).is_some();
+        let faster: Vec<&'static str> = candidates(&options).iter().map(|e| e.factory).filter(|f| on_gpu(f)).collect();
+        let changed = faster.into_iter().any(|f| self.new_chain_with(options.clone(), Some(f), true).is_some());
+        if changed {
+            secpar_host_core::broken::mark("hevc");
+        }
+        changed
+    }
+    /// A bitrate change makes this encoder start over with a key frame.
+    pub fn bitrate_costs_a_key(&self) -> bool {
+        self.encoder_name.starts_with("vah26")
+    }
+    /// What the chain's own encoder was opened with or last told.
+    pub fn kbps(&self) -> u32 {
+        self.options.kbps
+    }
     /// Changes the encoder's bitrate while it runs, and for any chain built after a size change.
     pub fn set_bitrate(&mut self, kbps: u32) {
         self.options.kbps = kbps;
@@ -628,6 +778,9 @@ impl Capture {
         set_encoder_bitrate(&encoder, self.encoder_name, kbps);
     }
     pub fn request_keyframe(&self) {
+        if keys_by_restart(self.encoder_name) && self.pipeline.by_name("encoder").is_some_and(|e| restart_group(&e)) {
+            return;
+        }
         let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
             .all_headers(true)
             .build();
@@ -846,12 +999,14 @@ impl Capture {
         }
     }
     pub fn lane_keyframe(&self, id: u32) {
-        let event = || gstreamer_video::UpstreamForceKeyUnitEvent::builder().all_headers(true).build();
         if id == 0 {
-            let _ = self.sink.send_event(event());
-        } else if let Some(l) = self.lanes.iter().find(|l| l.id == id) {
-            let _ = l.sink.send_event(event());
+            return self.request_keyframe();
         }
+        let Some(l) = self.lanes.iter().find(|l| l.id == id) else { return };
+        if keys_by_restart(self.encoder_name) && l.bin.by_name(&format!("encoder{id}")).is_some_and(|e| restart_group(&e)) {
+            return;
+        }
+        let _ = l.sink.send_event(gstreamer_video::UpstreamForceKeyUnitEvent::builder().all_headers(true).build());
     }
     fn pull_from(&self, sink: &AppSink, times: &EncodeTimes, packed: bool, timeout: Duration) -> Result<Option<EncodedFrame>, String> {
         let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_nseconds(
@@ -946,6 +1101,10 @@ fn set_encoder_bitrate(encoder: &gst::Element, factory: &str, kbps: u32) {
         t if t == u64::static_type() => (value as u64).to_value(),
         _ => return,
     };
+    // Before the bitrate, which is what makes the encoder take both.
+    if factory.starts_with("vah26") && encoder.find_property("cpb-size").is_some() {
+        encoder.set_property("cpb-size", cpb_kbits(kbps));
+    }
     encoder.set_property_from_value("bitrate", &value);
 }
 fn pipeline_error(pipeline: &gst::Pipeline) -> Option<String> {
@@ -1245,6 +1404,82 @@ mod tests {
         let late = (0..60).find(|&i| watch.frame(false, t + Duration::from_millis(i * 33)));
         assert_eq!(late, Some(31), "a second and thirty frames without one");
         assert!(!watch.frame(false, t + Duration::from_secs(9)), "told once");
+    }
+    #[test]
+    fn an_intel_gpu_with_only_low_power_encoders_is_used() {
+        crate::fake_va::alone("capture::tests::low_power_only");
+    }
+    #[test]
+    #[ignore = "run by an_intel_gpu_with_only_low_power_encoders_is_used"]
+    fn low_power_only() {
+        crate::fake_va::register(true);
+        for codec in ["h264", "hevc"] {
+            let mut capture = synthetic(VideoOptions { codecs: vec![codec.into()], fps: 60, ..sample_options() });
+            let encoder = capture.pipeline.by_name("encoder").unwrap();
+            assert_eq!(capture.encoder_name(), if codec == "hevc" { "vah265lpenc" } else { "vah264lpenc" });
+            assert_eq!(encoder.property::<u32>("cpb-size"), 4000, "half a second of 8 Mbps");
+            // A key frame when asked for, which these elements give only by starting over.
+            let keys = |capture: &mut Capture, n: usize| (0..n).filter(|_| capture.next_frame(Duration::from_secs(1)).unwrap().unwrap().key).count();
+            keys(&mut capture, 20);
+            if !keys_by_restart(capture.encoder_name()) {
+                assert!(!capture.ignores_requests());
+            }
+            assert_eq!(keys(&mut capture, 20), 0);
+            capture.request_keyframe();
+            assert_eq!(keys(&mut capture, 10), 1, "{codec}");
+            capture.set_bitrate(2000);
+            assert_eq!((encoder.property::<u32>("bitrate"), encoder.property::<u32>("cpb-size")), (2000, 1000));
+        }
+    }
+    #[test]
+    fn a_failing_gpu_encoder_is_opened_again_and_then_replaced() {
+        crate::fake_va::alone("capture::tests::failing_encoder");
+    }
+    #[test]
+    #[ignore = "run by a_failing_gpu_encoder_is_opened_again_and_then_replaced"]
+    fn failing_encoder() {
+        crate::fake_va::register(false);
+        crate::fake_va::FAIL_AFTER[1].store(10, Ordering::Relaxed);
+        let mut capture = synthetic(sample_options());
+        let error = |capture: &mut Capture| (0..200).find_map(|_| capture.next_frame(Duration::from_millis(100)).err()).expect("the encoder fails");
+        assert!(!capture.go_on("screen: gone"), "not the encoder's");
+        let e = error(&mut capture);
+        assert!(capture.go_on(&e), "{e}");
+        assert_eq!(capture.encoder_name(), "vah264lpenc", "once can be anything");
+        assert!(capture.next_frame(Duration::from_secs(1)).unwrap().unwrap().key);
+        let e = error(&mut capture);
+        assert!(capture.go_on(&e), "{e}");
+        assert_eq!(capture.encoder_name(), "x264enc");
+        for i in 0..30 {
+            assert_eq!(capture.next_frame(Duration::from_secs(1)).unwrap().unwrap().key, i == 0);
+        }
+        assert_eq!(synthetic(sample_options()).encoder_name(), "x264enc", "the next stream does not try it first");
+    }
+    #[test]
+    fn a_gpu_that_refuses_full_colour_is_not_replaced_by_the_processor_for_it() {
+        crate::fake_va::alone("capture::tests::refused_full_colour");
+    }
+    #[test]
+    #[ignore = "run by a_gpu_that_refuses_full_colour_is_not_replaced_by_the_processor_for_it"]
+    fn refused_full_colour() {
+        let options = VideoOptions { chroma444: true, ..sample_options() };
+        assert!(synthetic(options.clone()).packed(), "without a GPU encoder the processor does it");
+        crate::fake_va::register(false);
+        crate::fake_va::REFUSE_LINES.store(300, Ordering::Relaxed);
+        let capture = synthetic(options);
+        assert_eq!((capture.encoder_name(), capture.packed()), ("vah264lpenc", false));
+    }
+    #[test]
+    fn intel_gets_the_preset_and_the_buffer_follows_the_bitrate() {
+        assert_eq!(["fast", "balanced", "quality", ""].map(target_usage), [7, 4, 1, 7]);
+        let options = sample_options();
+        let encoder = candidates(&options).into_iter().find(|e| e.factory == "vah264lpenc").unwrap();
+        assert!(encoder.properties.contains("cpb-size=4000"), "{}", encoder.properties);
+        let lower = with_bitrate(&encoder, 2001);
+        assert!(lower.contains("bitrate=2001") && lower.contains("cpb-size=1001"), "{lower}");
+        // The owner's choice keeps VA encoders together, the one for older GPUs first.
+        let order: Vec<_> = candidates(&VideoOptions { encoder: "vaapi".into(), ..options }).iter().map(|e| e.factory).collect();
+        assert_eq!(order[..3], ["vah264enc", "vah264lpenc", "vaapih264enc"]);
     }
     #[test]
     fn va_chain_budget_includes_every_attempt_that_can_keep_gpu_surfaces() {

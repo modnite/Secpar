@@ -66,6 +66,17 @@ impl Viewer {
         self.shared.send(header(Type::Bye, 0), &[]);
     }
 
+    /// The format its frames come in from now on. True when it was another one.
+    fn speak(&mut self, name: &str) -> bool {
+        match &mut self.ready {
+            ServerMsg::StreamReady { codec, .. } if codec != name => {
+                *codec = name.into();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// A `stream.ready` when the picture differs from the last one this viewer got (or `always`: the
     /// answer to `stream.rate`). `off`: why full colour is off, for a viewer who asked for it.
     fn announce(&mut self, size: (u32, u32), packed: bool, fps: u32, off: Option<&str>, always: bool) {
@@ -113,6 +124,8 @@ struct Lane {
     id: u32,
     viewers: Vec<Viewer>,
     kbps: u32,
+    /// When that was set.
+    rated: Option<Instant>,
     /// Its frames carry 4:4:4 packed; if not, why, for viewers who asked for it.
     packed: bool,
     off: Option<&'static str>,
@@ -126,7 +139,7 @@ struct Lane {
 
 impl Lane {
     fn new(id: u32, viewers: Vec<Viewer>, kbps: u32, packed: bool, off: Option<&'static str>) -> Lane {
-        Lane { id, viewers, kbps, packed, off, key: true, frame: 0, watch: Default::default() }
+        Lane { id, viewers, kbps, rated: None, packed, off, key: true, frame: 0, watch: Default::default() }
     }
 
     /// Takes in another lane's viewers. They start again on this lane's next key frame, with ids
@@ -209,6 +222,61 @@ impl Group {
     }
 }
 
+/// Whether the encoder gets a new bitrate now. With `costly` every change starts it over with a key
+/// frame, and a link that opens up asks for a little more every second: rises wait until they add up.
+fn due(now: u32, wanted: u32, since: Option<Duration>, costly: bool) -> bool {
+    if wanted == 0 || wanted == now {
+        return false;
+    }
+    let since = since.unwrap_or(Duration::MAX);
+    !costly || wanted < now || since >= Duration::from_secs(10) || (since >= Duration::from_secs(2) && wanted as u64 * 5 >= now as u64 * 6)
+}
+
+/// Encoding that takes longer than the frames are apart, two stretches of 3 s in a row. One can be a
+/// game loading.
+#[derive(Default)]
+struct Slow {
+    since: Option<Instant>,
+    frames: u32,
+    spent_us: u64,
+    late: u32,
+}
+impl Slow {
+    fn frame(&mut self, took_us: u64, fps: u32, now: Instant) -> bool {
+        let since = *self.since.get_or_insert(now);
+        (self.frames, self.spent_us) = (self.frames + 1, self.spent_us + took_us);
+        if now.duration_since(since) < Duration::from_secs(3) {
+            return false;
+        }
+        // Few frames are a still screen, whose GPU runs at its lowest clock.
+        let slow = self.frames >= 30 && self.spent_us / self.frames as u64 > 1_000_000 / fps.max(1) as u64;
+        *self = Slow { since: Some(now), late: if slow { self.late + 1 } else { 0 }, ..Default::default() };
+        self.late >= 2
+    }
+}
+
+fn codec_of(name: &str) -> Codec {
+    if name == "hevc" { Codec::Hevc } else { Codec::H264 }
+}
+
+/// After the capture took another encoder by itself: the lanes go on with the new chain, and every
+/// viewer hears about its format and colour.
+fn changed_encoder(capture: &mut Capture, lanes: &mut Vec<Lane>) {
+    if lanes[0].packed && !capture.packed() {
+        lanes[0].off = Some("encoder");
+    }
+    (lanes[0].packed, lanes[0].kbps) = (capture.packed(), capture.kbps());
+    again(capture, lanes);
+    for l in lanes.iter_mut() {
+        for v in &mut l.viewers {
+            // Frames in the new format only from its key frame on.
+            (v.started, v.key_asked) = (false, false);
+            let always = v.speak(capture.codec());
+            v.announce(capture.size(), l.packed, capture.fps(), l.off, always);
+        }
+    }
+}
+
 /// Starts the pipeline for its first viewer on its own thread.
 pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Arc<Portal>, first: Viewer) {
     let group = Arc::new(Group { display, info: Mutex::new(info.clone()), portal, orphaned: AtomicBool::new(false), joining: Mutex::default(), closed: AtomicBool::new(false) });
@@ -219,11 +287,12 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
         // encoder, the others hang off its tee. Each lane's bitrate and key frames follow only
         // its own viewers, so a far-off viewer no longer pulls a nearby one down with it.
         let off = first_reason(&first, &info);
-        let mut lanes = vec![Lane::new(0, vec![first], 0, info.packed, off)];
+        let mut lanes = vec![Lane::new(0, vec![first], capture.kbps(), info.packed, off)];
         let mut no_colour = info.no_colour;
         // A new chain that would not start: not tried again until the viewers change.
         let mut stuck = false;
         let mut load = Load::default();
+        let mut slow = Slow::default();
         // A panic in here must end these streams and say why. It would otherwise end only this
         // thread and leave the sessions open with a picture that never moves.
         let mut stats = Stats::default();
@@ -232,10 +301,14 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
         let listening = (group.portal.cursor == CursorMode::Metadata).then(|| super::cursor::forward(&group.portal.pointer, targets.clone()));
         let mut repeated = Instant::now();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            loop {
+            'stream: loop {
                 let joined = std::mem::take(&mut *group.joining.lock().unwrap());
-                for v in joined {
+                for mut v in joined {
                     stuck = false;
+                    if v.speak(capture.codec()) {
+                        // The format changed while it was on its way in.
+                        v.announce(capture.size(), capture.packed(), capture.fps(), None, true);
+                    }
                     seat(&mut capture, &mut lanes, v, &mut no_colour);
                     let watching: usize = lanes.iter().map(|l| l.viewers.len()).sum();
                     eprintln!("secpar: a viewer joined the shared stream ({watching} watching)");
@@ -331,12 +404,15 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                 {
                     let mut i = group.info.lock().unwrap();
                     (i.size, i.packed, i.fps, i.no_colour) = (capture.size(), capture.packed(), capture.fps(), no_colour);
+                    if i.codec_name != capture.codec() {
+                        (i.codec, i.codec_name) = (codec_of(capture.codec()), capture.codec().into());
+                    }
                 }
                 for l in &mut lanes {
                     // The lowest bitrate this lane's viewers' links take.
                     let wanted = l.viewers.iter().map(|v| v.shared.kbps.load(Ordering::Relaxed)).min().unwrap_or(l.kbps);
-                    if wanted != l.kbps && wanted > 0 {
-                        l.kbps = wanted;
+                    if due(l.kbps, wanted, l.rated.map(|t| t.elapsed()), capture.bitrate_costs_a_key()) {
+                        (l.kbps, l.rated) = (wanted, Some(Instant::now()));
                         capture.set_lane_bitrate(l.id, wanted);
                         eprintln!("secpar: bitrate {wanted} kbps (encoder {})", l.id + 1);
                     }
@@ -364,16 +440,16 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                             Ok(Some(f)) => f,
                             Ok(None) => break,
                             Err(error) => {
-                                // Our encoders are named "encoder" and "encoder<lane>". The next stream
-                                // takes another format when one of them is what failed.
-                                if error.starts_with("encoder") {
-                                    secpar_host_core::broken::mark(&info.codec_name);
+                                if !capture.go_on(&error) {
+                                    return Some(error);
                                 }
-                                return Some(error);
+                                changed_encoder(&mut capture, &mut lanes);
+                                slow = Slow::default();
+                                continue 'stream;
                             }
                         };
                         let l = &mut lanes[i];
-                        let fh = FrameHeader { refresh: false, len: frame.data.len() as u32, capture_us: frame.capture_us, keyframe: frame.key, codec: info.codec };
+                        let fh = FrameHeader { refresh: false, len: frame.data.len() as u32, capture_us: frame.capture_us, keyframe: frame.key, codec: codec_of(capture.codec()) };
                         // The encoder's viewers share its packets, so they carry the most parity any of them needs.
                         let fec = l.viewers.iter().map(|v| v.shared.fec.load(Ordering::Relaxed)).max().unwrap_or(15);
                         let packets: Packets = Arc::new(packetize(l.frame, &fh, &frame.data, fec as usize));
@@ -391,6 +467,12 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                             stats.add(&frame.data, frame.key, frame.capture_us, fec);
                             if let Some(line) = stats.line() {
                                 eprintln!("secpar: video {line}");
+                            }
+                            if lanes.len() == 1 && frame.encode_us > frame.capture_us && slow.frame(frame.encoded_us.saturating_sub(frame.encode_us), capture.fps(), Instant::now()) && capture.leave_slow_hevc() {
+                                eprintln!("secpar: this GPU encodes HEVC slower than {} fps; going on in H.264", capture.fps());
+                                changed_encoder(&mut capture, &mut lanes);
+                                slow = Slow::default();
+                                continue 'stream;
                             }
                             break;
                         }
@@ -882,6 +964,97 @@ mod tests {
         assert_eq!(b.ready(), Some((false, Some("encoder".into()), 30)));
         assert!(b.frames(&mut last_b).0 > 5 && c.frames(&mut last_c).0 > 5);
         let _ = a.ready();
+    }
+
+    #[test]
+    fn viewers_go_on_in_h264_when_hevc_is_slow_or_fails() {
+        crate::fake_va::alone("stream::group::tests::hevc_to_h264");
+    }
+
+    #[test]
+    #[ignore = "run by viewers_go_on_in_h264_when_hevc_is_slow_or_fails"]
+    fn hevc_to_h264() {
+        crate::fake_va::register(true);
+        let options = || VideoOptions { width: 0, height: 0, fps: 30, kbps: 4000, codecs: vec!["hevc".into(), "h264".into()], encoder: "auto".into(), preset: "fast".into(), chroma444: false };
+        let codec = |s: &mut Seen| std::iter::from_fn(|| s.out.msg()).filter_map(|m| match m { ServerMsg::StreamReady { codec, .. } => Some(codec), _ => None }).last();
+        for fails in [false, true] {
+            crate::fake_va::HEVC_MS.store(if fails { 0 } else { 60 }, Ordering::Relaxed);
+            crate::fake_va::FAIL_AFTER[0].store(if fails { 8 } else { 0 }, Ordering::Relaxed);
+            let mut capture = Capture::synthetic(options());
+            assert_eq!(capture.encoder_name(), "vah265lpenc");
+            let (mut a, mut a_seen) = viewer(20_000, false);
+            let (mut b, mut b_seen) = viewer(20_000, false);
+            (a.speak("hevc"), b.speak("hevc"));
+            let mut lanes = vec![Lane::new(0, vec![a], 4000, false, None)];
+            let mut no_colour = false;
+            if fails {
+                seat(&mut capture, &mut lanes, b, &mut no_colour);
+                assert_eq!(lanes.len(), 2);
+            }
+            let (mut slow, begun) = (Slow::default(), Instant::now());
+            let mut told = 0;
+            while capture.codec() == "hevc" {
+                assert!(begun.elapsed() < Duration::from_secs(20));
+                match capture.lane_frame(0, Duration::from_millis(100)) {
+                    Ok(Some(f)) if !fails => {
+                        assert!(f.encode_us > f.capture_us);
+                        if slow.frame(f.encoded_us - f.encode_us, 30, Instant::now()) {
+                            assert!(capture.leave_slow_hevc());
+                            changed_encoder(&mut capture, &mut lanes);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        assert!(capture.go_on(&e), "{e}");
+                        changed_encoder(&mut capture, &mut lanes);
+                        told += 1;
+                    }
+                }
+            }
+            assert_eq!((capture.encoder_name(), told), ("vah264lpenc", if fails { 2 } else { 0 }));
+            assert_eq!(codec(&mut a_seen).as_deref(), Some("h264"));
+            let mut last = None;
+            turn(&mut capture, &mut lanes, &mut no_colour, 30);
+            let (n, key) = a_seen.frames(&mut last);
+            assert!(n > 5 && key, "{n} frames, first a key frame: {key}");
+            if fails {
+                assert_eq!(codec(&mut b_seen).as_deref(), Some("h264"));
+                let (n, key) = b_seen.frames(&mut None);
+                assert!(n > 5 && key, "the other viewer: {n} {key}");
+            }
+            assert_eq!(secpar_host_core::broken::usable(&options().codecs), ["h264"]);
+        }
+    }
+
+    #[test]
+    fn slow_encoding_is_told_from_one_bad_stretch() {
+        let (t0, mut slow) = (Instant::now(), Slow::default());
+        let mut stretch = |n: u64, frames: u64, took_us: u64| (0..=frames).map(|i| slow.frame(took_us, 60, t0 + Duration::from_millis(n * 3000 + i * 3000 / frames))).fold(false, |a, b| a | b);
+        assert!(!stretch(0, 180, 9_000));
+        assert!(!stretch(1, 100, 25_000), "once can be a game loading");
+        assert!(!stretch(2, 180, 9_000));
+        assert!(!stretch(3, 10, 40_000) && !stretch(4, 10, 40_000), "a still screen");
+        assert!(!stretch(5, 100, 25_000));
+        assert!(stretch(6, 100, 25_000));
+    }
+
+    #[test]
+    fn small_rises_wait_when_each_costs_a_key_frame() {
+        let s = |n| Some(Duration::from_secs(n));
+        assert!(due(8000, 5000, s(0), true), "a cut is never late");
+        assert!(!due(8000, 8600, s(3), true) && due(8000, 8600, s(10), true));
+        assert!(!due(8000, 9600, s(1), true) && due(8000, 9600, s(2), true));
+        assert!(due(8000, 8600, s(0), false), "others change in place");
+        assert!(!due(8000, 0, None, true) && !due(8000, 8000, None, true));
+        // A link opening up from 12 to 30 Mbps, a little more every second.
+        let (mut now, mut since, mut changes) = (12_000, 0, 0);
+        for t in 1..=30 {
+            since += 1;
+            if due(now, 12_000 + 600 * t, s(since), true) {
+                (now, since, changes) = (12_000 + 600 * t, 0, changes + 1);
+            }
+        }
+        assert!(changes <= 6 && now >= 25_000, "{changes} key frames, {now} kbps");
     }
 
     #[test]

@@ -36,13 +36,20 @@ impl Encoder {
         settings.validate().map_err(|message|windows::core::Error::new(windows::core::HRESULT(0x80070057u32 as i32),message))?;
         let configured=if settings.backend=="auto" {
             if cfg!(feature="ffmpeg") {settings::automatic(dev)} else {"media-foundation"}
-        } else {settings::native(&settings.backend)};
+        } else {
+            let saved=settings::native(&settings.backend);
+            let fits=if cfg!(feature="ffmpeg") {settings::fitting(saved,settings::automatic(dev))} else {saved};
+            if fits!=saved {crate::log::line(&format!("stream: this display's GPU has no {saved}; using {fits}"));}
+            fits
+        };
         let choice=std::env::var("SECPAR_WINDOWS_ENCODER").unwrap_or_else(|_|configured.into());
         let quality=settings.quality();
         let backend=match choice.as_str() {
             "nvenc"=>Backend::Nvenc(nvenc::Encoder::with_quality(dev,codec,size,fps,kbps,settings.nvenc_preset(),!settings.no_refresh)?),
             #[cfg(not(feature="ffmpeg"))]
             "media-foundation"=>Backend::MediaFoundation(MfEncoder::new(dev,luid,codec,size,fps,kbps)?),
+            #[cfg(feature="ffmpeg")]
+            "qsv"|"amf" if settings.through_ffmpeg=>Backend::Ffmpeg(ffmpeg::Encoder::new(dev,codec,size,fps,kbps,&choice,quality,false)?),
             #[cfg(feature="ffmpeg")]
             "qsv"=>match qsv::Encoder::new(dev,codec,size,fps,kbps,settings.nvenc_preset(),!settings.no_refresh) {
                 Ok(e)=>Backend::Qsv(e),
