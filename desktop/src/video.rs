@@ -37,6 +37,8 @@ pub fn mac_hardware()->mac::Hardware {mac::Hardware::open()}
 mod faults;
 mod nal;
 mod pace;
+/// The window's frame was drawn and its swap returned.
+pub fn frame_swapped() { pace::swapped(Instant::now()); }
 use secpar_stream::frame::Codec;
 #[derive(Clone,Copy,Default,PartialEq,serde::Serialize,serde::Deserialize)]
 pub enum Preference { #[default] Automatic, Software, Vaapi, D3d11, VideoToolbox }
@@ -465,6 +467,7 @@ impl Worker {
         }
         // Paced pictures may wait a refresh, so a pair arriving meanwhile must not push one out.
         let keep: usize = if pacer.is_some() { 3 } else { 2 };
+        let gate = pacer.as_ref().and_then(pace::Pacer::gate);
         let pacer = pacer.map(Mutex::new);
         let shared = state.clone();
         let thread = std::thread::spawn(move || {
@@ -644,13 +647,16 @@ impl Worker {
                         None
                     }
                 };
+                let mut queued = false;
                 let mut state = lock.lock().unwrap();
                 if generation == state.generation && !state.stopped {
-                    if let Some(mut image) = image.filter(|_| !conceal) { state.finish(capture_us,&mut image); let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
+                    if let Some(mut image) = image.filter(|_| !conceal) { queued = true; state.finish(capture_us,&mut image); let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
                         state.backend=Some(if slow_fallback {"H.264 · software (hardware too slow)"} else if on_gpu {decoder.gpu_label(codec)} else {decoder.label(codec)}); }
                 }
                 drop(state);
-                crate::present::draw_once(&ctx);
+                // A picture that has to wait for the next refresh is drawn by that refresh.
+                let wait = queued && gate.as_ref().is_some_and(|gate| !gate.arrived(pace::nanos(Instant::now())));
+                if !wait { crate::present::draw_once(&ctx); }
             }
         });
         Self { state, thread: Some(thread), pacer }
@@ -662,14 +668,16 @@ impl Worker {
         let mut state = self.state.0.lock().unwrap();
         Progress { request_key: state.take_key_request(), error: state.error.take(), decoded: state.decoded, hevc_failed: state.hevc_failed.take() }
     }
+    /// What the pacing did since the last call, for the log (macOS).
+    pub fn pacing(&self) -> Option<String> { self.pacer.as_ref()?.lock().unwrap().report() }
     pub fn output(&self) -> Output {
         let mut state = self.state.0.lock().unwrap();
         let request_key = state.take_key_request();
         let (image, again) = match &self.pacer {
             None => { let image = state.images.pop_front(); (image, (!state.images.is_empty()).then_some(Duration::ZERO)) }
             Some(pacer) => match pacer.lock().unwrap().release(state.images.len(), state.fps) {
-                pace::Release::Now { skip_one, again } => {
-                    if skip_one && state.images.len() > 1 { state.images.pop_front(); state.skipped += 1; }
+                pace::Release::Now { skip, again } => {
+                    for _ in 0..skip { if state.images.len() > 1 { state.images.pop_front(); state.skipped += 1; } }
                     (state.images.pop_front(), again)
                 }
                 pace::Release::Later(wait) => (None, wait),
