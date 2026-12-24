@@ -1130,7 +1130,7 @@ impl Panel {
                 requests.extend(self.view.download_selected());
             }
             let every = self.view.shown().iter().all(|e| self.view.selected.contains(&e.path));
-            if ui.add(design::pill(if every { "Pick none" } else { "Pick all" }, false)).on_hover_text("Ctrl+A").clicked() { self.view.select_all(); }
+            if ui.add(design::pill(if every { "Pick none" } else { "Pick all" }, false)).on_hover_text(if cfg!(target_os = "macos") { "Cmd+A" } else { "Ctrl+A" }).clicked() { self.view.select_all(); }
             if ui.add(design::pill("Clear", false)).on_hover_text("Esc").clicked() { self.view.clear_selection(); }
             if self.view.edit {
                 let picked = self.view.picked();
