@@ -81,7 +81,12 @@ pub struct Panel {
     settings: Value,
     /// Every friend of the account and what each may do. Empty when the host is not linked.
     friend_rows: Vec<FriendRow>,
+    /// Why the last refresh failed. The next one that works clears it.
     error: String,
+    /// Refreshes failed in a row: after the second the host counts as gone.
+    missed: u8,
+    /// Why the last change failed, for as long as a notice stays; true until it was first drawn.
+    failed: Option<(String, bool)>,
     busy: bool,
     refreshing: bool,
     settings_open: bool,
@@ -182,7 +187,7 @@ impl Panel {
         Self {
             tx,
             events: rx,
-            state: sample.then(|| State {
+            state: (sample && review_host() != "down").then(|| State {
                 name: "Studio PC".into(),
                 devices: {
                     let mut devices = vec![
@@ -214,8 +219,11 @@ impl Panel {
             } else {
                 Vec::new()
             },
-            settings: json!({"config":{"autostart":true,"display":"","max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"allow_mic":false,"allow_cam":false,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080","cap_games":std::env::var_os("SECPAR_REVIEW_CAP_GAMES_OFF").is_none(),"relay_for_others":true,"relay_upload_mbps":10,"relay_monthly_gb":100},"relay":{"state":"on","relaying":2,"month_bytes":3_400_000_000u64},"vdd":true,"displays":[],"encoders":review_encoders(),"pad":{"ok":true,"text":"Gamepad ready"},"mic":{"ok":true,"text":"Apps see it as Secpar Microphone"},"cam":{"ok":true,"text":"Apps see it as Secpar Camera"}}),
+            // Nothing until the host answers: a host that never does must not show the sample's values.
+            settings: if !sample || review_host() == "down" { Value::Null } else { json!({"config":{"autostart":true,"display":if std::env::var("SECPAR_REVIEW_STRESS").is_ok_and(|s| s.contains("long")) { "d1" } else { "" },"max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"allow_mic":false,"allow_cam":false,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080","cap_games":std::env::var_os("SECPAR_REVIEW_CAP_GAMES_OFF").is_none(),"relay_for_others":true,"relay_upload_mbps":10,"relay_monthly_gb":100},"relay":{"state":"on","relaying":2,"month_bytes":3_400_000_000u64},"vdd":true,"displays":[{"id":"d1","name":"Generic Ultrawide Gaming Monitor (HDMI 2.1) on NVIDIA GeForce RTX"}],"encoders":review_encoders(),"pad":{"ok":true,"text":"Gamepad ready"},"mic":{"ok":true,"text":"Apps see it as Secpar Microphone"},"cam":{"ok":true,"text":"Apps see it as Secpar Camera"}}) },
             error: String::new(),
+            missed: 0,
+            failed: (sample && review_host() == "failed").then(|| ("Controller setup was cancelled".into(), true)),
             busy: false,
             refreshing: false,
             settings_open: sample
@@ -239,13 +247,17 @@ impl Panel {
                     self.friend_rows = config["friend_rows"].as_array().map(|rows| rows.iter().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect()).unwrap_or_default();
                     self.settings = config;
                     self.error.clear();
+                    self.missed = 0;
                 }
                 Event::State(Err(e)) | Event::Refresh(Err(e)) => {
                     self.error = e;
+                    self.missed = self.missed.saturating_add(1);
+                    // One miss is a busy moment. After two, what it last said is no longer true.
+                    if self.missed >= 2 { self.state = None; }
                 }
                 Event::Friends(Ok(rows)) => self.friend_rows = rows,
-                Event::Friends(Err(e)) => self.error = e,
-                Event::Error(e) => self.error = e,
+                Event::Friends(Err(e)) => self.failed = Some((e, true)),
+                Event::Error(e) => self.failed = Some((e, true)),
                 Event::Removed(note) => self.removed_note = note,
                 Event::Wake(ready) => self.wake_ready = Some(ready),
             }
@@ -286,7 +298,7 @@ impl Panel {
         }
         let refresh=matches!(&command,Command::Refresh);
         if self.tx.try_send(command).is_ok() {
-            if refresh {self.refreshing=true;} else {self.busy=true;}
+            if refresh {self.refreshing=true;} else {self.busy=true;self.failed=None;}
         }
     }
     /// Remove, confirmed in the row itself: its button turns into Cancel and a red Remove, so
@@ -410,8 +422,15 @@ impl Panel {
                 }
             });
         }
-        if !self.error.is_empty() {
+        // With no host the card above already says so.
+        if !self.error.is_empty() && self.state.is_some() {
             ui.colored_label(design::c().warn, &self.error);
+        }
+        if let Some((text, new)) = &mut self.failed {
+            // The row that failed may be far down the page: bring the reason into view once.
+            let shown = ui.colored_label(design::c().warn, text.as_str());
+            if std::mem::take(new) { shown.scroll_to_me(Some(egui::Align::Center)); }
+            if design::notice_expired(ui, text) { self.failed = None; }
         }
         ui.add_space(if self.settings_open { 0. } else { 10. });
         let mut contents = |ui: &mut egui::Ui| {
@@ -478,7 +497,8 @@ impl Panel {
     /// be offered. The screen is picked in the system's sharing prompt, so there is no display row.
     fn linux_settings_ui(&mut self, ui: &mut egui::Ui) {
         let config = self.settings["config"].clone();
-        let pad_ok = self.settings["pad"]["ok"].as_bool().unwrap_or(false);
+        // Said only once the host has answered.
+        let pad_ok = self.settings["pad"]["ok"].as_bool().unwrap_or(self.settings["pad"].is_null());
         let pad_text = self.settings["pad"]["text"].as_str().unwrap_or("Gamepad status unknown").to_string();
         ui.add_enabled_ui(self.state.is_some() && !self.busy, |ui| {
             ui.spacing_mut().item_spacing.y = 8.;
@@ -678,7 +698,7 @@ impl Panel {
             choices.iter().find(|c|c["id"].as_str()==Some(&backend)).and_then(|c|c["name"].as_str()).unwrap_or("Encoder unavailable")
         };
         design::tip(ui,"The GPU encoder that compresses the picture. Applies to the next connection.",|ui| design::row(ui,"Encoder",|ui| {
-            egui::ComboBox::from_id_salt("host-encoder").icon(design::chevron).width(design::fit(ui,width,&(selected).to_string())).selected_text(selected).show_ui(ui,|ui| {
+            egui::ComboBox::from_id_salt("host-encoder").icon(design::chevron).width(design::fit(ui,width,&(selected).to_string())).selected_text(design::short(ui,width,selected.as_ref())).show_ui(ui,|ui| {
                 ui.selectable_value(&mut backend,"auto".into(),"Automatic");
                 for choice in &choices {
                     let id=choice["id"].as_str().unwrap_or("");
@@ -686,8 +706,8 @@ impl Panel {
                     let enabled=choice["available"].as_bool().unwrap_or(false);
                     let response=ui.add_enabled(enabled,egui::Button::new(name).selected(backend==id));
                     if response.clicked() {backend=id.into();}
-                    if let Some(reason) = choice["reason"].as_str().filter(|reason| !reason.is_empty()) {
-                        response.on_hover_text(reason);
+                    if let Some(reason) = choice["reason"].as_str().filter(|reason| !enabled && !reason.is_empty()) {
+                        response.on_disabled_hover_text(reason);
                     }
                 }
             });
@@ -734,7 +754,7 @@ impl Panel {
                 };
                 let displays = self.settings["displays"].clone();
                 design::tip(ui, "The screen devices see when they connect.", |ui| design::row(ui, "Display", |ui| {
-                    egui::ComboBox::from_id_salt("host-display").icon(design::chevron).width(design::fit(ui,width,&(selected).to_string())).selected_text(selected).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("host-display").icon(design::chevron).width(design::fit(ui,width,&(selected).to_string())).selected_text(design::short(ui,width,selected.as_ref())).show_ui(ui, |ui| {
                         ui.selectable_value(&mut display, String::new(), "Primary display");
                         for d in displays.as_array().into_iter().flatten() {
                             if let (Some(id), Some(name)) = (d["id"].as_str(), d["name"].as_str()) {
@@ -814,7 +834,7 @@ impl Panel {
         help: &str,
     ) {
         let mut value = config[key].as_bool().unwrap_or(false);
-        let changed = design::tip(ui, help, |ui| design::row(ui, label, |ui| design::switch(ui, &mut value, label)));
+        let changed = design::tip(ui, help, |ui| design::switch_row(ui, &mut value, label));
         if changed {
             self.send(Command::Patch(json!({ key: value })));
         }
@@ -825,12 +845,12 @@ impl Panel {
         if config["relay_for_others"].as_bool() != Some(true) { return; }
         let upload = [5u64, 10, 25, 50];
         let chosen = upload.iter().position(|v| Some(*v) == config["relay_upload_mbps"].as_u64()).unwrap_or(usize::MAX);
-        if let Some(i) = design::choice_row(ui, "relay-upload", "Upload limit", &["5 Mbps", "10 Mbps", "25 Mbps", "50 Mbps"], chosen) {
+        if let Some(i) = design::tip(ui, "The most upload speed other people's streams may use.", |ui| design::choice_row(ui, "relay-upload", "Upload limit", &["5 Mbps", "10 Mbps", "25 Mbps", "50 Mbps"], chosen)) {
             self.send(Command::Patch(json!({"relay_upload_mbps": upload[i]})));
         }
         let monthly = [50u64, 100, 250, 0];
         let chosen = monthly.iter().position(|v| Some(*v) == config["relay_monthly_gb"].as_u64()).unwrap_or(usize::MAX);
-        if let Some(i) = design::choice_row(ui, "relay-monthly", "Monthly limit", &["50 GB", "100 GB", "250 GB", "None"], chosen) {
+        if let Some(i) = design::tip(ui, "Relaying stops for the month after this much data.", |ui| design::choice_row(ui, "relay-monthly", "Monthly limit", &["50 GB", "100 GB", "250 GB", "None"], chosen)) {
             self.send(Command::Patch(json!({"relay_monthly_gb": monthly[i]})));
         }
         if let Some((good, text)) = relay_status(&self.settings["relay"]) {
@@ -846,7 +866,7 @@ impl Panel {
         if config.get("allow_mic").is_none() && config.get("allow_cam").is_none() { return; }
         let mut value = config["allow_mic"].as_bool() == Some(true) || config["allow_cam"].as_bool() == Some(true);
         let label = "Microphones and cameras";
-        if design::tip(ui, TIP_DEVICES, |ui| design::row(ui, label, |ui| design::switch(ui, &mut value, label))) {
+        if design::tip(ui, TIP_DEVICES, |ui| design::switch_row(ui, &mut value, label)) {
             self.send(Command::Patch(json!({ "allow_mic": value, "allow_cam": value })));
         }
         if value {
@@ -902,6 +922,8 @@ fn review_encoders() -> Value {
     }).collect())
 }
 
+/// Review samples: SECPAR_REVIEW_HOST=down is a host that never answered, =failed a change that failed.
+fn review_host() -> String { if cfg!(feature = "ui-review") { std::env::var("SECPAR_REVIEW_HOST").unwrap_or_default() } else { String::new() } }
 /// Layout review on Linux: the Windows host's settings (SECPAR_REVIEW_WINDOWS_HOST).
 fn review_windows_host() -> bool {
     cfg!(feature = "ui-review") && std::env::var_os("SECPAR_REVIEW_WINDOWS_HOST").is_some()

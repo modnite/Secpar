@@ -269,7 +269,7 @@ fn review_size() -> [f32; 2] {
     if let Ok(size) = std::env::var("SECPAR_REVIEW_SIZE") {
         if let Some((w, h)) = size.split_once('x') {
             if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
-                if (360.0..=1920.0).contains(&w) && (360.0..=1200.0).contains(&h) {
+                if (360.0..=1920.0).contains(&w) && (360.0..=3600.0).contains(&h) {
                     return [w, h];
                 }
             }
@@ -2334,7 +2334,6 @@ impl App {
                     } else if self.page == Page::Friends {
                         self.account.friends_page_ui(ui);
                     } else if matches!(self.page, Page::Settings | Page::ClientSettings | Page::Hosting) {
-                        let settings_scroll=egui::ScrollArea::vertical().id_salt("settings-page").auto_shrink([false, false]);
                         // Sections down the left on a wide window, a segmented strip on a narrow one.
                         let sections = settings_sections();
                         let key = egui::Id::new("settings-section");
@@ -2343,9 +2342,11 @@ impl App {
                         let mut section: usize = ctx.data(|d| d.get_temp(key)).unwrap_or(first).min(sections.len() - 1);
                         let wide = ui.available_width() >= 600.;
                         let mut body = |this: &mut Self, ui: &mut egui::Ui, section: usize| {
+                            // Each section keeps its own place: one shared by all opened Host halfway down.
+                            let settings_scroll = egui::ScrollArea::vertical().id_salt(("settings-page", section)).auto_shrink([false, false]);
                             // View logs fills the General page with its own scrolling text.
                             if sections[section].1 == "General" && this.logs.viewing() { this.logs.viewer_ui(ui); return; }
-                            design::to_window_edge(ui, |ui| design::scroll(ui, settings_scroll.clone(), |ui| {
+                            design::to_window_edge(ui, |ui| design::scroll(ui, settings_scroll, |ui| {
                                 ui.set_width(ui.available_width());
                                 match sections[section].1 {
                                     "Client" => { design::section_title(ui, "Client", ""); if this.client.ui(ui) { this.options=this.client.options(); this.client.save(); } }

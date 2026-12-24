@@ -199,6 +199,21 @@ mod tests {
         assert!(!valid_version("0123"));
     }
     #[test]
+    fn a_photo_taken_sideways_comes_out_upright() {
+        // Red on the left, blue on the right, marked "turn a quarter right" (EXIF 6): red ends on top.
+        let wide = image::RgbImage::from_fn(64, 64, |x, _| if x < 32 { image::Rgb([220, 20, 20]) } else { image::Rgb([20, 20, 220]) });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95).encode_image(&wide).unwrap();
+        let exif = b"\xff\xe1\x00\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        jpeg.splice(2..2, exif.iter().copied());
+        let path = std::env::temp_dir().join(format!("secpar-turned-{}.jpg", std::process::id()));
+        std::fs::write(&path, &jpeg).unwrap();
+        let photo = image::load_from_memory(&prepare(&path).unwrap()).unwrap().to_rgb8();
+        let _ = std::fs::remove_file(&path);
+        assert!(photo.get_pixel(20, 20)[0] > 150 && photo.get_pixel(230, 20)[0] > 150, "red on top");
+        assert!(photo.get_pixel(20, 230)[2] > 150, "blue below");
+    }
+    #[test]
     fn uploads_are_square_small_jpegs() {
         let wide = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1600, 900, image::Rgb([200, 40, 40])));
         let bytes = encode(wide).unwrap();
