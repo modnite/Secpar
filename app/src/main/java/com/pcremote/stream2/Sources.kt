@@ -103,5 +103,5 @@ object CamSources {
             named.sortedBy { order.indexOf(it.first).let { i -> if (i < 0) 9 else i } }.map { Source(it.second, it.third) }
     }
 
-    fun label(ctx: Context, id: String): String = list(ctx).firstOrNull { it.id == id }?.label ?: "Automatic (front)"
+    fun label(ctx: Context, id: String): String = list(ctx).firstOrNull { it.id == id }?.label ?: "Not connected"
 }

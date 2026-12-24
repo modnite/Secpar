@@ -402,12 +402,12 @@ fun StreamScreen(
     }
     // Capture from the source chosen in Settings or the stream bar.
     val startMic: () -> MicCapture = {
-        MicCapture(ctx, settings.micSource, { n, p -> currentPipe?.sendMic(n, p) }) { reason ->
+        MicCapture(ctx, settings.micSource, { currentPipe?.sendMic(it) }) { reason ->
             scope.launch { session.send(Msg.DevStop("mic")); micStopped(reason) }
         }
     }
     val startCam: () -> CamCapture = {
-        CamCapture(ctx, settings.camSource, { n, p -> currentPipe?.sendCam(n, p) }) { reason ->
+        CamCapture(ctx, settings.camSource, { currentPipe?.camStep ?: com.pcremote.prs.CamRate.STEPS[0] }, { currentPipe?.sendCam(it) }) { reason ->
             scope.launch { session.send(Msg.DevStop("cam")); camStopped(reason) }
         }
     }
@@ -424,6 +424,8 @@ fun StreamScreen(
                     cam.set(startCam())
                 }
                 m is Msg.DevStop && m.kind == "cam" -> camStopped(m.msg)
+                // The host lets go of the device at once; capture here stops with it.
+                m is Msg.Access -> { if ("mic" in m.off) micStopped(null); if ("cam" in m.off) camStopped(null) }
                 // A computer that predates the microphone or camera: never end the stream over it.
                 m is Msg.Error && (m.of == "dev.start" || m.of == "dev.stop") -> { micStopped(m.msg.ifEmpty { null }); camStopped(m.msg.ifEmpty { null }) }
             }
@@ -437,6 +439,19 @@ fun StreamScreen(
         if (pipe != null && online && toolbar.micOn) session.send(Msg.DevStart("mic"))
         cam.getAndSet(null)?.stop(); toolbar.camLive = false
         if (pipe != null && online && toolbar.camOn) session.send(Msg.DevStart("cam"))
+    }
+    // Android takes the camera from an app nobody sees; it comes back on with the app.
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val watch = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> cam.getAndSet(null)?.stop()
+                androidx.lifecycle.Lifecycle.Event.ON_START -> if (toolbar.camOn && toolbar.camLive && cam.get() == null) cam.set(startCam())
+                else -> {}
+            }
+        }
+        owner.lifecycle.addObserver(watch)
+        onDispose { owner.lifecycle.removeObserver(watch) }
     }
     DisposableEffect(Unit) {
         onDispose {

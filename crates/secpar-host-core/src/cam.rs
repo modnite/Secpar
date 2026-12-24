@@ -12,6 +12,10 @@ pub const HEIGHT: u32 = 720;
 pub const MOST_CHUNKS: u16 = 2048;
 /// A frame not complete this long after its first piece is given up.
 const GIVE_UP: Duration = Duration::from_millis(250);
+/// A frame number this far behind the newest shown, or behind it this long after, is a client that
+/// started counting again (another camera, a new connection), not a late frame.
+const RESTART: u32 = 60;
+const RESTART_AFTER: Duration = Duration::from_millis(500);
 
 struct Partial {
     count: u16,
@@ -25,7 +29,7 @@ struct Partial {
 pub struct Assembler {
     partial: BTreeMap<u32, Partial>,
     /// The newest frame handed out: older ones that complete later are stale.
-    last: Option<u32>,
+    last: Option<(u32, Instant)>,
     pub dropped: u64,
 }
 
@@ -36,10 +40,14 @@ impl Assembler {
         if count == 0 || count > MOST_CHUNKS || frag >= count || data.is_empty() || data.len() > CHUNK {
             return None;
         }
-        if self.last.is_some_and(|last| frame <= last) {
-            return None;
-        }
         let now = Instant::now();
+        if let Some((last, at)) = self.last.filter(|(last, _)| frame <= *last) {
+            if last - frame < RESTART && now.duration_since(at) < RESTART_AFTER {
+                return None;
+            }
+            self.last = None;
+            self.partial.clear();
+        }
         let before = self.partial.len();
         self.partial.retain(|_, p| now.duration_since(p.first) < GIVE_UP);
         self.dropped += (before - self.partial.len()) as u64;
@@ -62,7 +70,7 @@ impl Assembler {
         let before = self.partial.len();
         self.partial.retain(|n, _| *n > frame);
         self.dropped += (before - self.partial.len()) as u64;
-        self.last = Some(frame);
+        self.last = Some((frame, now));
         let whole: Vec<u8> = p.pieces.into_values().flatten().collect();
         let jpeg = whole.get(8..)?;
         // A JPEG starts FF D8; anything else is not shown.
@@ -117,6 +125,20 @@ mod tests {
         for (i, p) in one.iter().enumerate().skip(1) {
             assert_eq!(a.push(1, i as u16, n, p), None, "frame 1 is older than what was shown");
         }
+    }
+
+    #[test]
+    fn a_client_that_counts_from_zero_again_is_shown_at_once() {
+        let mut a = Assembler::default();
+        let one = split(1, &jpeg(900));
+        assert!(a.push(9000, 0, 1, &one[0]).is_some());
+        assert!(a.push(8999, 0, 1, &one[0]).is_none(), "late");
+        assert!(a.push(0, 0, 1, &one[0]).is_some(), "another camera took over");
+        assert!(a.push(1, 0, 1, &one[0]).is_some());
+        // Too few frames shown to tell by the number: the time tells.
+        assert!(a.push(0, 0, 1, &one[0]).is_none());
+        a.last = a.last.map(|(n, t)| (n, t - RESTART_AFTER));
+        assert!(a.push(0, 0, 1, &one[0]).is_some());
     }
 
     #[test]
