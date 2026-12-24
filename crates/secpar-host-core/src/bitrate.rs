@@ -260,6 +260,8 @@ pub struct Bitrate {
     queues: std::collections::VecDeque<u16>,
     /// The part of that figure that cuts didn't change: a longer way or jitter, not a queue.
     queue_bias: u16,
+    /// What was left of the last figure without that part.
+    queueing_ms: u16,
     /// Cuts for queueing without a rise between them.
     series: Option<Series>,
     /// Since when loss has been heavy, and the cut that tests what it comes from.
@@ -336,6 +338,7 @@ impl Bitrate {
             resend_at: Duration::ZERO,
             queues: Default::default(),
             queue_bias: 0,
+            queueing_ms: 0,
             series: None,
             heavy_since: None,
             test: None,
@@ -500,7 +503,8 @@ impl Bitrate {
                 (self.series, self.high_queue, self.tight) = (None, 0, None);
             }
         }
-        queue_ms.saturating_sub(self.queue_bias)
+        self.queueing_ms = queue_ms.saturating_sub(self.queue_bias);
+        self.queueing_ms
     }
 
     /// A cut for a full queue.
@@ -657,7 +661,10 @@ impl Bitrate {
             self.t.kbps = self.target().kbps;
             self.tight = None;
         }
-        let allowed = self.share.report(self.t.kbps, self.remote, cut);
+        // A cut that only tests where loss comes from says nothing yet.
+        let tested = self.test.is_some_and(|t| t.at == now);
+        let strained = self.congested || self.queueing_ms >= QUEUE_LINE_MS / 2 || self.heavy_since.is_some();
+        let allowed = self.share.report(self.t.kbps, self.remote, cut && !tested, strained);
         if allowed < self.t.kbps {
             self.t.kbps = allowed;
             self.good_since = None;
