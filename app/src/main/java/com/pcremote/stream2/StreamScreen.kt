@@ -75,6 +75,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /** The formats this device asks for, from the Codec setting and what it can decode. */
@@ -156,6 +157,8 @@ fun StreamScreen(
     }
 
     var surface by remember { mutableStateOf<SurfaceHolder?>(null) }
+    // The holder stays the same object when its surface is a new one.
+    var surfaces by remember { mutableIntStateOf(0) }
     var cursorShape by remember { mutableStateOf<HostPointer.Shape?>(null) }
     var cursorShapes by remember { mutableIntStateOf(0) }
     var pipe by remember { mutableStateOf<PrsPipeline?>(null) }
@@ -221,7 +224,7 @@ fun StreamScreen(
                     kotlin.concurrent.thread(name = "pcr-turn-creds") { com.pcremote.remote.TurnCreds.fetch(relay) }
                 if (late) s.findPublic({ com.pcremote.remote.PeerSocket.CLOUDFLARE_STUN }) { c -> session.send(Msg.StreamCand(c, public = true)) }
                 asked.set(s)
-                s.candidates()
+                s.candidates().also { if (!isActive && nextSock.compareAndSet(s, null)) s.close() } // stopped meanwhile
             }
         }, late = { if (late()) listOfNotNull(asked.get()?.public) else null }, live = { (session.conn.state.value as? com.pcremote.agent.AgentState.Online)?.caps?.contains("liverate") == true })
     }
@@ -251,7 +254,7 @@ fun StreamScreen(
     LaunchedEffect(reconnecting) { rideOver = false; if (reconnecting) { delay(RIDE_OUT_MS); rideOver = true } }
     val riding = reconnecting && !rideOver && pipe != null
     val ready = (agent is AgentState.Online || riding) && surface != null
-    DisposableEffect(controller, ready) {
+    DisposableEffect(controller, ready, surfaces) {
         if (ready) {
             val base = request(ctx, settings).copy(display = savedDisplay(ctx, pcId))
             // a friend hears the computer only when the grant has audio
@@ -341,6 +344,9 @@ fun StreamScreen(
     // latest controller: a retry builds a new one, and handlers created earlier must reach it
     val currentController by rememberUpdatedState(controller)
     val send: (Msg) -> Unit = { currentController.sendInput(it) }
+    // As the surface goes, not by an effect a frame later: until then the decoder draws on a dead
+    // surface and fails, and a stream answered then has none to start on.
+    fun stopStream() { currentController.stop(); pipe = null; nextSock.getAndSet(null)?.close() }
     val desktop = remember { DesktopInput(send) }
     // Controllers go over the stream, so they stay through a control connection that is reconnecting.
     var padOffered by remember { mutableStateOf(false) }
@@ -638,9 +644,9 @@ fun StreamScreen(
                         override fun onViewDetachedFromWindow(v: android.view.View) { v.requestUnbufferedDispatch(android.view.InputDevice.SOURCE_CLASS_NONE) }
                     })
                     holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(h: SurfaceHolder) { surface = h }
+                        override fun surfaceCreated(h: SurfaceHolder) { surface = h; surfaces++ }
                         override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {}
-                        override fun surfaceDestroyed(h: SurfaceHolder) { surface = null }
+                        override fun surfaceDestroyed(h: SurfaceHolder) { surface = null; stopStream() }
                     })
                 }
             },
