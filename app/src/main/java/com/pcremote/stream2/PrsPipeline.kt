@@ -24,7 +24,8 @@ import kotlin.concurrent.thread
 
 /**
  * The real chain: [PeerSocket] → [Receiver] → [VideoDecoder] on `surface`, plus Opus audio.
- * Sends to every host candidate until one answers; after 2.5 s of silence, relays through TURN.
+ * Sends to every host candidate until one answers; after 2.5 s of silence (0.7 s for a computer
+ * reached from outside its network), relays through TURN.
  */
 class PrsPipeline(
     ready: Msg.StreamReady,
@@ -42,6 +43,8 @@ class PrsPipeline(
     guestTurn: com.pcremote.remote.TurnServer? = null,
     /** The host answers path-test probes: a direct stream also opens the relay, unannounced, to time it. */
     pathProbe: Boolean = false,
+    /** For performance hints; without it the stream runs without them. */
+    private val context: android.content.Context? = null,
 ) : Pipeline {
     private val audio: AudioPlayer
     @Volatile private lateinit var decoder: VideoDecoder
@@ -85,30 +88,35 @@ class PrsPipeline(
             runCatching { audio.prepare() }.onFailure { Log.w(TAG, "Audio preparation failed", it) }
             if (!closed) receiver.run()
         }
+        val remote = direct == null || guestTurn != null
         if (relay != null || guestTurn != null) relayWorker = thread(name = "pcr-turn-start") {
             val forTest: Boolean
             try {
-                Thread.sleep(2_500)
+                val wait = if (remote) 700L else 2_500L
+                Thread.sleep(wait)
                 // A host that answers path-test probes can time both paths while streaming direct.
                 forTest = sock.confirmed()
                 if (forTest) {
                     if (!pathProbe) return@thread
-                    Thread.sleep(5_500)
+                    Thread.sleep(8_000 - wait)
                     if (closed || sock.viaRelay) return@thread
                 }
+                for (fresh in listOf(false, true)) {
+                    val t = guestTurn ?: relay?.let { TurnCreds.fetch(it, fresh) } ?: run { Log.i(TAG, "no TURN relay configured"); return@thread }
+                    if (closed) return@thread
+                    val relayed = sock.openRelay(t)
+                    if (relayed != null) {
+                        // Told to the host only when there is no direct path: it would open its relay too.
+                        if (forTest || sock.confirmed()) { Log.i(TAG, "relay open for path timing"); return@thread }
+                        StunMsg.hostPort(relayed)?.let { if (!closed) { Log.i(TAG, "relaying via TURN at $it"); sendAgent(Msg.StreamCand(it)) } }
+                        return@thread
+                    }
+                    if (guestTurn != null || closed) break
+                }
+                Log.w(TAG, "TURN allocation failed")
             } catch (_: InterruptedException) {
                 return@thread
             }
-            if (closed) return@thread
-            val t = guestTurn ?: relay?.let { TurnCreds.fetch(it) } ?: run { Log.i(TAG, "no direct path and no TURN relay configured"); return@thread }
-            if (closed) return@thread
-            val server = runCatching { InetSocketAddress(t.host, t.port) }.getOrNull()
-            // UDP first; networks that block it (many offices) still allow TLS on 443.
-            val relayed = server?.let { sock.useTurn(it, t.user, t.pass) }
-                ?: t.tlsHost?.takeIf { !closed }?.let { host -> sock.openTls(host, t.tlsPort)?.let { sock.useTurn(it, t.user, t.pass) } }
-                ?: run { Log.w(TAG, "TURN allocation failed"); return@thread }
-            if (forTest) { Log.i(TAG, "relay open for path timing"); return@thread }
-            StunMsg.hostPort(relayed)?.let { if (!closed) { Log.i(TAG, "relaying via TURN at $it"); sendAgent(Msg.StreamCand(it)) } }
         }
     }
 
@@ -121,7 +129,7 @@ class PrsPipeline(
         // A renderer with its own input takes the decoder's output directly; otherwise frame by frame.
         val direct = renderer?.input
         return VideoDecoder(direct ?: surface, r.codec, r.w, if (renderer != null) r.h * 2 else r.h, r.fps, { onDecoderFailed() }, receiver::requestIdr, appVsyncOffsetNs,
-            if (renderer != null && direct == null) renderer::frame else null)
+            if (renderer != null && direct == null) renderer::frame else null, context)
             .also { d ->
                 d.onRendered = { receiver.decodeMs = d.decodeMs }
                 if (renderer != null) {
@@ -144,7 +152,7 @@ class PrsPipeline(
     fun addCandidate(c: String) {
         val a = StunMsg.parseHostPort(c) ?: return
         Log.i(TAG, "host candidate $c")
-        sock.addTarget(a)
+        sock.addHostRelay(a)
         thread(name = "pcr-turn-permit") { sock.turn?.permit(listOf(a)) }
     }
 
@@ -153,6 +161,8 @@ class PrsPipeline(
     /** The decoder never showed a picture of this stream: the format is at fault, not a moment's trouble. */
     val undecodable get() = !closed && decoder.decoded == 0 && surface.isValid
     val decoderName get() = decoder.name
+    /** Where the delay comes from, part by part. */
+    fun delayParts(s: Stats) = com.pcremote.prs.Delay.parts(s.arrival, decoder.decodeOnlyMs, decoder.displayMs)
     val fullColour get() = packed != null
 
     private var rateDecoder: VideoDecoder? = null
@@ -160,6 +170,9 @@ class PrsPipeline(
     private var decodedAt = 0
     private var drawnAt = 0
     private var rates = -1f to -1f
+
+    /** A picture has reached the surface. */
+    val hasPicture get() = packed?.let { it.drawn > 0 } ?: decoder.drew
 
     /** Decoded and drawn frames per second over the last half second or more, as the desktop strip shows. */
     fun frameRates(): Pair<Float, Float> {
@@ -176,8 +189,11 @@ class PrsPipeline(
     }
     fun audioDetails() = audio.details()
     fun reopenAudio() = audio.reopen()
-    fun setMuted(on: Boolean) = audio.setMuted(on)
-    fun setVolume(v: Float) { audio.volume = v }
+    private var muted = false
+    fun setMuted(on: Boolean) { muted = on; audio.setMuted(on); soundOn() }
+    fun setVolume(v: Float) { audio.volume = v; soundOn() }
+    fun setWired(on: Boolean) { receiver.wired = on }
+    private fun soundOn() { receiver.soundOn = !muted && audio.volume > 0f }
     fun sendMic(number: Int, payload: ByteArray) { if (!closed) receiver.sendMic(number, payload) }
     fun sendCam(number: Int, payload: ByteArray) { if (!closed) receiver.sendCam(number, payload) }
     val cursor: StateFlow<Cursor> get() = receiver.cursor

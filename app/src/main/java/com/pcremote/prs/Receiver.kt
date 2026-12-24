@@ -13,12 +13,19 @@ interface Transport {
     fun receive(buf: ByteArray, timeoutMs: Int): Int
     /** The packet just received authenticated: its source is the peer. */
     fun confirm() {}
-    /** The other path to the peer (direct or our relay) can carry a test probe. */
+    /** The stream runs directly and our relay is open: it can carry a test probe. */
     fun otherPathReady(): Boolean = false
-    /** One packet on the other path. */
+    /** One packet through our relay. */
     fun sendOther(b: ByteArray) {}
-    /** Moves sending to the other path; arrivals on the old one don't move it back for a moment. */
+    /** Moves sending to our relay; arrivals on the old one don't move it back for a moment. */
     fun switchPath() {}
+    /** While the stream runs through a relay: the computer's own addresses, to get back to a direct path. */
+    fun directPaths(): List<java.net.InetSocketAddress> = emptyList()
+    fun sendDirect(b: ByteArray, to: java.net.InetSocketAddress) {}
+    /** Moves sending straight to that address, held as [switchPath] is. */
+    fun switchDirect(to: java.net.InetSocketAddress) {}
+    /** Where the last packet came from, when it came straight from the computer. */
+    fun directSource(): java.net.InetSocketAddress? = null
     /** Changes whenever packets start taking another route. */
     fun pathId(): Int = 0
     fun backlog(): Int = 0
@@ -31,7 +38,9 @@ data class Cursor(val x: Int, val y: Int, val visible: Boolean)
 data class Stats(val rttMs: Int = 0, val lossPct: Float = 0f, val kbps: Int = 0, val fps: Int = 0, val dropped: Int = 0, val jitterMs: Int = 0, val decodeMs: Int = 0,
     val invalidPackets: Int = 0, val processPeakMs: Int = 0, val packetBacklog: Int = 0, val socketDrops: Int = 0, val audioMissing: Int = 0, val audioReordered: Int = 0,
     /** Loss host to here over the last stats sample, and here to host (-1 from hosts before 4.3.2). */
-    val downLossPct: Float = 0f, val upLossPct: Float = -1f)
+    val downLossPct: Float = 0f, val upLossPct: Float = -1f,
+    /** The delay up to a frame's arrival, once it is known. */
+    val arrival: Delay.Arrival? = null)
 
 interface ReceiverListener {
     fun onFrame(f: Frame)
@@ -68,6 +77,11 @@ class Receiver(
     /** Average decode time, fed by the decoder. */
     @Volatile var decodeMs = 0
 
+    /** Whether the sound is played right now; a host sends none while it isn't. */
+    @Volatile var soundOn = true
+    /** This device is on a cable, so a host on one too may send its packets closer together. */
+    @Volatile var wired = false
+
     // receive-thread state
     private var lastProbeUs = Long.MIN_VALUE / 2
     private var lastVideoUs = Long.MIN_VALUE / 2
@@ -87,6 +101,7 @@ class Receiver(
     private var statExpected = 0L
     private var statMissing = 0L
     private val upLoss = UpLoss()
+    private val delay = Delay()
     private var lastFrameId = 0
     private var jitterUs = 0.0
     private var prevArrival = 0L
@@ -102,6 +117,7 @@ class Receiver(
     /** The host answers path-test probes (`pathprobe`): time the other path and move to it when quicker. */
     @Volatile var pathTest = false
     private val paths = PathTimes()
+    private val direct = DirectTimes()
     private var pathTestAtUs = 0L
     private var switchedAtUs = Long.MIN_VALUE / 2
 
@@ -149,9 +165,11 @@ class Receiver(
     }
 
     fun sendInput(m: Msg) {
-        val payload = input.payload(m) // ids assigned in call order
+        val payload = input.payload(m, clock()) // ids assigned in call order
         later { send(Header(Prs.INPUT), payload) }
     }
+
+    private fun repeatInput(payload: ByteArray?) { if (payload != null) later { send(Header(Prs.INPUT), payload) } }
 
     /** One microphone packet ([Prs.MIC]): `payload` is captureUs then 20 ms of Opus. */
     fun sendMic(number: Int, payload: ByteArray) = later { send(Header(Prs.MIC, frameId = number), payload) }
@@ -178,7 +196,10 @@ class Receiver(
         if (h.typ == Prs.PROBE && (h.flags and Prs.PATH_TEST) != 0) {
             if (plain.size >= 16) {
                 val echo = ByteBuffer.wrap(plain).getLong(8)
-                if (echo != 0L && nowUs - echo in 0..10_000_000) paths.other(((nowUs - echo) / 1000).toInt())
+                if (echo != 0L && nowUs - echo in 0..10_000_000) {
+                    val ms = ((nowUs - echo) / 1000).toInt()
+                    if (transport.directPaths().isEmpty()) paths.other(ms) else transport.directSource()?.let { direct.answer(it, ms) }
+                }
             }
             return
         }
@@ -212,8 +233,10 @@ class Receiver(
                 peerT = b.getLong(0)
                 val echo = b.getLong(8)
                 upLoss.onAnswer(plain)
+                repeatInput(input.onAnswer(plain, clock()))
                 if (echo != 0L && nowUs - echo in 0..10_000_000) {
                     rttUs = nowUs - echo
+                    delay.answer(nowUs, rttUs, plain)
                     paths.current((rttUs / 1000).toInt())
                     assembler.rttUs = rttUs
                     // A lifetime minimum freezes the clock estimate after an
@@ -233,6 +256,7 @@ class Receiver(
 
     internal fun step(nowUs: Long) {
         assembler.tick(nowUs)
+        repeatInput(input.due(nowUs))
         // fast probing until video flows; back to fast if it stops (network change, host restart)
         val gap = if (nowUs - lastVideoUs < 1_000_000) 500_000 else 200_000
         if (nowUs - lastProbeUs >= gap) {
@@ -240,20 +264,7 @@ class Receiver(
             send(Header(Prs.PROBE), ByteBuffer.allocate(16).putLong(nowUs).putLong(peerT).array())
         }
         if (nowUs - lastReportUs >= 100_000) { lastReportUs = nowUs; report() }
-        // Every second, a probe on the other path; after a switch, ten seconds before testing again.
-        if (pathTest && nowUs - pathTestAtUs >= 1_000_000 && nowUs - switchedAtUs >= 10_000_000 && transport.otherPathReady()) {
-            pathTestAtUs = nowUs
-            val body = ByteBuffer.allocate(16).putLong(nowUs).putLong(peerT).array()
-            synchronized(sendLock) { upLoss.sentTest(seq); transport.sendOther(crypt.seal(Crypt.PHONE_TO_HOST, Header(Prs.PROBE, flags = Prs.PATH_TEST, seq = seq++), body)) }
-            if (paths.otherFaster()) {
-                transport.switchPath()
-                switchedAtUs = nowUs
-                paths.clear()
-                // A normal probe on the new path moves the host's stream there.
-                lastProbeUs = nowUs
-                send(Header(Prs.PROBE), ByteBuffer.allocate(16).putLong(nowUs).putLong(peerT).array())
-            }
-        }
+        testPaths(nowUs)
         if (nowUs - lastWaitsUs >= 10_000_000) {
             lastWaitsUs = nowUs
             val (n, avg, max) = assembler.takeWaits().let { Triple(it[0], it[1] / 1000, it[2] / 1000) }
@@ -265,12 +276,39 @@ class Receiver(
             _stats.value = Stats((rttUs / 1000).toInt(), lossPermille / 10f, (statBytes * 8 / 1000 / secs).toInt(),
                 (statFrames / secs).toInt(), assembler.dropped, (jitterUs / 1000).toInt(), decodeMs,
                 invalidPackets, (processPeakUs / 1000).toInt(), transport.backlog(), transport.droppedPackets(), audioMissing = audioMissing, audioReordered = audioReordered,
-                downLossPct = if (statExpected > 0) (statMissing * 1000 / statExpected).coerceAtMost(1000) / 10f else 0f, upLossPct = upLoss.pct())
+                downLossPct = if (statExpected > 0) (statMissing * 1000 / statExpected).coerceAtMost(1000) / 10f else 0f, upLossPct = upLoss.pct(), arrival = delay.arrival())
             statExpected = 0; statMissing = 0
             listener.onStats(_stats.value)
             processPeakUs = 0
             lastStatsUs = nowUs; statFrames = 0; statBytes = 0
         }
+    }
+
+    /** Direct: our relay is timed once a second. Relayed: the computer's own addresses are, and one that answers takes over. */
+    private fun testPaths(nowUs: Long) {
+        if (!pathTest || nowUs - switchedAtUs < 10_000_000) return
+        fun probe() = ByteBuffer.allocate(16).putLong(nowUs).putLong(peerT).array()
+        fun test(send: (ByteArray) -> Unit) = synchronized(sendLock) { upLoss.sentTest(seq); send(crypt.seal(Crypt.PHONE_TO_HOST, Header(Prs.PROBE, flags = Prs.PATH_TEST, seq = seq++), probe())) }
+        val own = transport.directPaths()
+        if (own.isNotEmpty()) {
+            if (nowUs - pathTestAtUs >= direct.everyUs) {
+                pathTestAtUs = nowUs
+                direct.round()
+                for (to in own.take(8)) test { transport.sendDirect(it, to) }
+            }
+            transport.switchDirect(paths.currentMs()?.let(direct::good) ?: return)
+        } else {
+            if (nowUs - pathTestAtUs < 1_000_000 || !transport.otherPathReady()) return
+            pathTestAtUs = nowUs
+            test(transport::sendOther)
+            if (!paths.otherFaster()) return
+            transport.switchPath()
+        }
+        switchedAtUs = nowUs
+        paths.clear(); direct.clear()
+        // A normal probe on the new path moves the host's stream there.
+        lastProbeUs = nowUs
+        send(Header(Prs.PROBE), probe())
     }
 
     private fun report() {
@@ -281,7 +319,7 @@ class Receiver(
             lossPermille = if (expected <= 0) 0 else ((expected - periodReceived).coerceAtLeast(0) * 1000L / expected).toInt().coerceAtMost(1000)
             periodStartSeq = maxSeq; periodReceived = 0
         }
-        send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt(), queue.takeMs(), expected))
+        send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt(), queue.takeMs(), expected, !soundOn, wired))
     }
 
     private fun delivered(f: Frame) {
@@ -293,6 +331,7 @@ class Receiver(
         prevArrival = f.receivedUs; prevCapture = f.header.captureUs
         transport.pathId().let { if (it != queuePath) { queuePath = it; queue.reset() } }
         queue.add(f.header.captureUs, f.firstUs)
+        delay.frame(f.receivedUs, f.header.captureUs)
         lastFrameId = f.id; statFrames++
         listener.onFrame(f)
     }
@@ -303,10 +342,11 @@ class Receiver(
 
     companion object {
         /** Bytes 12-13: frame queueing delay, ms ([QueueDelay]); hosts before 4.2.0-r22 ignore it. */
-        /** [packets]: how many packets the report covers, so the host judges loss by packets, not by sparse reports. */
-        fun reportBytes(lastFrame: Int, lossPermille: Int, jitterMs: Int, decodeMs: Int, rttMs: Int, queueMs: Int = 0, packets: Int = 0): ByteArray =
-            ByteBuffer.allocate(16).putInt(lastFrame).putShort(lossPermille.toShort())
+        /** [packets]: how many packets the report covers, so the host judges loss by packets, not by sparse reports.
+         * Byte 16, bit 0 ([muted]): the sound isn't played here, so the host sends none. Bit 1 ([wired]): this device is on a cable. */
+        fun reportBytes(lastFrame: Int, lossPermille: Int, jitterMs: Int, decodeMs: Int, rttMs: Int, queueMs: Int = 0, packets: Int = 0, muted: Boolean = false, wired: Boolean = false): ByteArray =
+            ByteBuffer.allocate(17).putInt(lastFrame).putShort(lossPermille.toShort())
                 .putShort(jitterMs.coerceIn(0, 65535).toShort()).putShort(decodeMs.coerceIn(0, 65535).toShort())
-                .putShort(rttMs.coerceIn(0, 65535).toShort()).putShort(queueMs.coerceIn(0, 65535).toShort()).putShort(packets.coerceIn(0, 65535).toShort()).array()
+                .putShort(rttMs.coerceIn(0, 65535).toShort()).putShort(queueMs.coerceIn(0, 65535).toShort()).putShort(packets.coerceIn(0, 65535).toShort()).put(((if (muted) 1 else 0) or (if (wired) 2 else 0)).toByte()).array()
     }
 }

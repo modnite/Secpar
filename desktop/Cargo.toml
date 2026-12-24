@@ -1,6 +1,6 @@
 [package]
 name = "secpar-desktop"
-version = "4.3.5"
+version = "4.4.0"
 edition = "2021"
 license = "GPL-3.0"
 publish = false
@@ -39,6 +39,9 @@ incremental = false
 [profile.dev.package.reed-solomon-erasure]
 opt-level = 3
 
+[profile.dev.package.secpar-stream]
+opt-level = 3
+
 [profile.release]
 opt-level = "z"
 lto = true
@@ -54,6 +57,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.reed-solomon-erasure]
+opt-level = 3
+
+[profile.release.package.secpar-stream]
 opt-level = 3
 
 # The window's own drawing runs for every stream picture.

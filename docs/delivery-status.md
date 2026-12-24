@@ -1516,3 +1516,24 @@ Quick Sync and AMF) shipped on every platform. Since then:
 
 Not yet verified on real hardware: the Linux pointer on a real KDE/GNOME session and the native
 Intel/AMD encoders from 4.3.0. The Defender step was verified on Windows (2026-12-21).
+
+## 2026-12-23: 4.4.0
+
+The 21 items of the optimization review, on Windows, Linux and Android first. The Mac build
+follows on the same release when GitHub's Mac runners deliver it.
+
+- Streams: relayed video stays inside the relay's packet limit; a stream starts near the last good
+  bitrate for that network; FEC comes out of the video's share after a queueing cut; lost key and
+  button releases are sent again; error correction uses vector instructions; packets are spread
+  over a shorter time when both ends are on a cable.
+- Codecs: HEVC on desktop clients, HEVC on NVIDIA hosts heals without a key frame, a Codec choice
+  on desktop and Android, frame rate, bitrate and full colour change without a restart.
+- Switching computers from the stream bar on desktop and Android.
+- Delay part by part in Stats for nerds.
+- Lighter: Mac and Linux clients draw the decoder's picture on the graphics card, Linux hosts
+  convert there, the desktop stream window redraws only when something changed, hidden previews
+  pause, Android polls less and gives the system performance hints.
+
+Not yet verified on real hardware: the relay changes on a real relay, the shorter spread on a wired
+network, a switch between two real computers, performance hints on a phone, the new codec work on
+AMD, Intel and Mac, and Linux hosts on AMD or NVIDIA graphics or KDE.

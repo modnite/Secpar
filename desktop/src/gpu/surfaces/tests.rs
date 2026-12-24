@@ -68,7 +68,7 @@ fn vaapi_pictures_are_drawn_where_they_were_decoded() {
     let mut decoder = crate::video::linux_hardware("vah264dec");
     let pictures = Arc::new(std::sync::Mutex::new(Vec::new()));
     let out = pictures.clone();
-    decoder.enable_async_output(move |_, picture| out.lock().unwrap().push(picture), || {});
+    decoder.enable_async_output(move |_, _, picture| out.lock().unwrap().push(picture), || {});
     for (n, packet) in stream(12).iter().enumerate() {
         decoder.decode_timed(packet, n as u64 * 16_667, 60, 0).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(60));

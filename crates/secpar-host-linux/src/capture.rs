@@ -3,7 +3,7 @@
 use crate::portal::Portal;
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::AppSink;
-use std::{sync::{Arc, atomic::{AtomicU32, AtomicUsize, Ordering}}, time::Duration};
+use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicU32, AtomicUsize, Ordering}}, time::Duration};
 
 #[derive(Clone)]
 pub struct VideoOptions {
@@ -24,6 +24,9 @@ pub struct EncodedFrame {
     pub width: u32,
     pub height: u32,
     pub capture_us: u64,
+    /// When the encoder got the picture and when it was done with it, on the same clock.
+    pub encode_us: u64,
+    pub encoded_us: u64,
 }
 struct Encoder {
     factory: &'static str,
@@ -253,8 +256,28 @@ fn with_bitrate(encoder: &Encoder, kbps: u32) -> String {
     let value = if encoder.factory == "openh264enc" { kbps.clamp(500, 100_000) * 1000 } else { kbps.clamp(500, 100_000) };
     encoder.properties.split(' ').map(|p| if p.starts_with("bitrate=") { format!("bitrate={value}") } else { p.to_string() }).collect::<Vec<_>>().join(" ")
 }
+/// When each picture went into an encoder: its running time and our clock, both in µs.
+type EncodeTimes = Arc<Mutex<VecDeque<(u64, u64)>>>;
+fn time_encoder(encoder: Option<gst::Element>) -> EncodeTimes {
+    let times = EncodeTimes::default();
+    if let Some(pad) = encoder.and_then(|e| e.static_pad("sink")) {
+        let into = times.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let pts = info.buffer().and_then(|b| b.pts());
+            let segment = pad.sticky_event::<gst::event::Segment>(0).and_then(|s| s.segment().clone().downcast::<gst::ClockTime>().ok());
+            if let Some(at) = pts.map(|p| segment.and_then(|s| s.to_running_time(p)).unwrap_or(p)) {
+                let mut times = into.lock().unwrap();
+                if times.len() >= 16 { times.pop_front(); }
+                times.push_back((at.useconds(), crate::now_us()));
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+    times
+}
 /// Another viewer's encoder on the same converted frames (see `secpar_host_core::lanes`).
 struct Lane {
+    times: EncodeTimes,
     id: u32,
     bin: gst::Bin,
     sink: AppSink,
@@ -325,6 +348,7 @@ pub struct Capture {
     encoder_name: &'static str,
     codec: &'static str,
     raw: &'static str,
+    times: EncodeTimes,
     /// The encoder this chain runs, for more lanes like it.
     encoder: Encoder,
     lanes: Vec<Lane>,
@@ -415,6 +439,7 @@ impl Capture {
             };
             claim_live(pipeline.upcast_ref(), "size");
             isolate_source(&pipeline);
+            let times = time_encoder(pipeline.by_name("encoder"));
             let arrivals = Arc::new(AtomicU32::new(0));
             count_arrivals(&pipeline, arrivals.clone());
             // Our own PipeWire stream feeds the chain's appsrc (`pwscreen::SOURCE`).
@@ -450,6 +475,7 @@ impl Capture {
                 continue;
             }
             let mut capture = Self {
+                times,
                 pipeline,
                 sink,
                 encoder_name: encoder.factory,
@@ -656,7 +682,7 @@ impl Capture {
         Ok(self.first.take())
     }
     fn pull(&self, timeout: Duration) -> Result<Option<EncodedFrame>, String> {
-        self.pull_from(&self.sink, self.packed, timeout)
+        self.pull_from(&self.sink, &self.times, self.packed, timeout)
     }
     /// Frames the screen handed over since the last call.
     pub fn arrived(&self) -> u32 {
@@ -757,6 +783,7 @@ impl Capture {
         let bin = gst::parse::bin_from_description(&text, true).ok()?;
         claim_live(&bin, &size);
         let sink = bin.by_name("out").and_then(|e| e.downcast::<AppSink>().ok())?;
+        let times = time_encoder(bin.by_name(&format!("encoder{id}")));
         self.pipeline.add(&bin).ok()?;
         // Running before it is linked: a frame that met a stopped branch would stop the tee, and with
         // it every viewer.
@@ -772,7 +799,7 @@ impl Capture {
             return None;
         };
         self.next_lane += 1;
-        self.lanes.push(Lane { id, bin, sink, tee, pad, packed });
+        self.lanes.push(Lane { times, id, bin, sink, tee, pad, packed });
         Some(id)
     }
     /// Takes a lane's encoder off the frames. A VA one is paused and kept, like `discard`.
@@ -804,7 +831,7 @@ impl Capture {
             return self.next_frame(timeout);
         }
         let Some(lane) = self.lanes.iter().find(|l| l.id == id) else { return Ok(None) };
-        self.pull_from(&lane.sink, lane.packed, timeout)
+        self.pull_from(&lane.sink, &lane.times, lane.packed, timeout)
     }
     pub fn set_lane_bitrate(&mut self, id: u32, kbps: u32) {
         if id == 0 {
@@ -822,7 +849,7 @@ impl Capture {
             let _ = l.sink.send_event(event());
         }
     }
-    fn pull_from(&self, sink: &AppSink, packed: bool, timeout: Duration) -> Result<Option<EncodedFrame>, String> {
+    fn pull_from(&self, sink: &AppSink, times: &EncodeTimes, packed: bool, timeout: Duration) -> Result<Option<EncodedFrame>, String> {
         let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_nseconds(
             timeout.as_nanos().min(u64::MAX as u128) as u64,
         )) else {
@@ -852,21 +879,24 @@ impl Capture {
             .current_running_time()
             .map(|t| t.nseconds())
             .unwrap_or(0);
-        // The encoders shift their timestamps by hours and say so in the segment. Read without it,
-        // every picture looked as if it had been captured just now.
-        let segment = sample.segment().and_then(|s| s.downcast_ref::<gst::ClockTime>());
-        let age = buffer
-            .pts()
-            .and_then(|p| segment.map_or(Some(p), |s| s.to_running_time(p)))
-            .map(|p| running.saturating_sub(p.nseconds()) / 1000)
-            .unwrap_or(0);
+        // Through the segment: the encoders shift their timestamps by hours and say so there. Read
+        // without it, every picture looked as if it had been captured just now.
+        let shown = buffer.pts().map(|p| {
+            sample.segment().and_then(|s| s.downcast_ref::<gst::ClockTime>()).and_then(|s| s.to_running_time(p)).unwrap_or(p)
+        });
+        let age = shown.map(|p| running.saturating_sub(p.nseconds()) / 1000).unwrap_or(0);
+        let encoded_us = crate::now_us();
+        let capture_us = encoded_us.saturating_sub(age);
+        let encode_us = shown.and_then(|p| times.lock().unwrap().iter().rfind(|t| t.0 == p.useconds()).map(|t| t.1));
         Ok(Some(EncodedFrame {
             data: map.as_slice().to_vec(),
             key: !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT),
             width,
             // the picture, not the packed frame
             height: if packed { height / 2 } else { height },
-            capture_us: crate::now_us().saturating_sub(age),
+            capture_us,
+            encode_us: encode_us.unwrap_or(capture_us).max(capture_us),
+            encoded_us,
         }))
     }
 }
@@ -1579,6 +1609,28 @@ mod tests {
         eprintln!("one-pixel colour detail kept: 4:2:0 {:.0}%, full colour {:.0}%", subsampled * 100., full * 100.);
         assert!(subsampled < 0.1, "4:2:0 can't hold it: {subsampled}");
         assert!(full > 0.9, "full colour lost it: {full}");
+    }
+    #[test]
+    fn frames_carry_when_they_were_captured_and_encoded() {
+        gst::init().unwrap();
+        for encoder in ["x264enc", "openh264enc"] {
+            if gst::ElementFactory::find(encoder).is_none() { eprintln!("{encoder} not installed"); continue; }
+            let options = VideoOptions { width: 640, height: 360, ..sample_options() };
+            let mut capture = Capture::build("videotestsrc is-live=true pattern=ball", (640, 360), options, None, Some(encoder), true).unwrap();
+            let second = capture.add_lane(2000, false).unwrap();
+            let (mut n, mut encode) = ([0, 0], 0);
+            for _ in 0..40 {
+                for (i, id) in [0, second].into_iter().enumerate() {
+                    let Some(f) = capture.lane_frame(id, Duration::from_millis(100)).unwrap() else { continue };
+                    assert!(f.capture_us <= f.encode_us && f.encode_us <= f.encoded_us, "{encoder} {} {} {}", f.capture_us, f.encode_us, f.encoded_us);
+                    assert!(f.encoded_us - f.capture_us < 1_000_000, "{encoder}: a capture time from another clock");
+                    n[i] += u32::from(f.encode_us > f.capture_us);
+                    encode += f.encoded_us - f.encode_us;
+                }
+            }
+            eprintln!("{encoder}: timed {n:?} of 40, encode {} us avg", encode / 80);
+            assert!(n.iter().all(|n| *n > 20), "{encoder}: {n:?}");
+        }
     }
     #[test]
     fn synthetic_video_encodes_complete_annexb_frames_and_forces_idr() {

@@ -71,6 +71,7 @@ pub fn run<S: Source>(mut open: impl FnMut() -> Option<S>, stop: &AtomicBool, mu
     let Some(mut enc) = Opus::new() else { return };
     let (mut src, mut pcm) = (None::<S>, Vec::new());
     let mut frames = secpar_host_core::audio::AudioFrames::default();
+    let mut silence = secpar_host_core::sound::SilenceGate::default();
     while !stop.load(Ordering::Relaxed) {
         let Some(s) = src.as_mut() else {
             src = open();
@@ -85,7 +86,9 @@ pub fn run<S: Source>(mut open: impl FnMut() -> Option<S>, stop: &AtomicBool, mu
             Err(Gone) => { src = None; continue; }
         }
         while let Some((pcm, capture_us)) = frames.next_frame() {
-            if let Some(p) = enc.encode(&pcm) { send(&p, capture_us); }
+            for (pcm, capture_us) in silence.frame(pcm, capture_us) {
+                if let Some(p) = enc.encode(&pcm) { send(&p, capture_us); }
+            }
         }
     }
 }

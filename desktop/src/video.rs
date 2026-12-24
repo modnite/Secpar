@@ -287,6 +287,8 @@ impl Backend {
 #[derive(Default)]
 struct State {
     queue: VecDeque<VideoFrame>,
+    /// When the frames still being decoded arrived, by capture time.
+    arrived: VecDeque<(u64, Instant)>,
     /// Decoded pictures not yet taken, oldest first. Two at most: a picture that arrives just after
     /// another, before the window's next frame, is shown next rather than dropped.
     images: VecDeque<Picture>,
@@ -305,6 +307,14 @@ struct State {
     /// Pictures dropped by the pacer to win back a frame of latency.
     skipped: u64,
 }
+impl State {
+    /// A key frame is wanted, and it is time to ask (again).
+    fn take_key_request(&mut self) -> bool {
+        let ask = self.request_key && self.key_requested.is_none_or(|at| at.elapsed() >= Duration::from_millis(250));
+        if ask { self.request_key = false; self.key_requested = Some(Instant::now()); }
+        ask
+    }
+}
 /// Frames waiting to be decoded before the queue is given up for a key frame. A repaired frame
 /// releases the frames held behind it all at once; at 3 that burst alone wiped the queue and
 /// asked for a key frame: a freeze, a big key frame and a softer picture (a visible pulse).
@@ -314,6 +324,8 @@ const WARMING_LIMIT: usize = 120;
 impl State {
     fn submit(&mut self, frame: VideoFrame) {
         if self.stopped {return;}
+        if self.arrived.len()>=WARMING_LIMIT {self.arrived.pop_front();}
+        self.arrived.push_back((frame.header.capture_us,Instant::now()));
         if self.warming {
             // Everything before the newest keyframe is useless to a decoder that has seen nothing.
             if frame.header.keyframe {
@@ -340,6 +352,20 @@ impl State {
         if frame.header.keyframe { self.request_key = false; }
         self.queue.push_back(frame);
     }
+    /// The picture captured at `capture_us` is ready.
+    fn finish(&mut self, capture_us: u64, image: &mut Picture) {
+        let now=Instant::now();
+        image.decoded=Some(now);
+        if let Some(i)=self.arrived.iter().position(|a|a.0==capture_us) {
+            if let Some((_,at))=self.arrived.drain(..=i).next_back() {crate::delay::decoded(now-at);}
+        }
+    }
+}
+pub struct Progress {
+    pub request_key: bool,
+    pub error: Option<String>,
+    pub decoded: u64,
+    pub hevc_failed: Option<HevcFault>,
 }
 /// The HEVC decoder gave up: the stream is to be asked for again in H.264.
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -500,6 +526,7 @@ impl Worker {
                 // Decoded to keep the decoder's pictures current, but not shown: still broken
                 // from a lost frame (the last good picture stays up until it heals).
                 let conceal = frame.as_ref().is_some_and(|f| f.conceal);
+                let capture_us = frame.as_ref().map_or(0, |f| f.header.capture_us);
                 let mut decoded = if let Some(fault) = fault {
                     slow_fallback = fault == AsyncFault::Slow;
                     Err(DecodeError::Device)
@@ -580,7 +607,7 @@ impl Worker {
                 };
                 let mut state = lock.lock().unwrap();
                 if generation == state.generation && !state.stopped {
-                    if let Some(image) = image.filter(|_| !conceal) { let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
+                    if let Some(mut image) = image.filter(|_| !conceal) { state.finish(capture_us,&mut image); let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
                         state.backend=Some(if slow_fallback {"H.264 · software (hardware too slow)"} else if on_gpu {decoder.gpu_label(codec)} else {decoder.label(codec)}); }
                 }
                 drop(state);
@@ -591,10 +618,14 @@ impl Worker {
     }
     pub fn submit(&self, frame: VideoFrame) {Submitter{state:self.state.clone()}.submit(frame);}
     pub fn set_frame_rate(&self,fps:u32) {self.state.0.lock().unwrap().fps=fps;}
+    /// How a stream nobody sees yet is doing. Its newest pictures stay queued for the window.
+    pub fn progress(&self) -> Progress {
+        let mut state = self.state.0.lock().unwrap();
+        Progress { request_key: state.take_key_request(), error: state.error.take(), decoded: state.decoded, hevc_failed: state.hevc_failed.take() }
+    }
     pub fn output(&self) -> Output {
         let mut state = self.state.0.lock().unwrap();
-        let request_key = state.request_key && state.key_requested.is_none_or(|at| at.elapsed() >= Duration::from_millis(250));
-        if request_key { state.request_key = false; state.key_requested = Some(Instant::now()); }
+        let request_key = state.take_key_request();
         let (image, again) = match &self.pacer {
             None => { let image = state.images.pop_front(); (image, (!state.images.is_empty()).then_some(Duration::ZERO)) }
             Some(pacer) => match pacer.lock().unwrap().release(state.images.len(), state.fps) {
@@ -615,9 +646,10 @@ fn attach(decoder:&mut Backend,codec:Codec,shared:&Arc<(Mutex<State>,Condvar)>,c
         let (label,gpu_label)=(decoder.label(codec),decoder.gpu_label(codec));
         if let Backend::Hardware(hardware)=decoder {
             let (output,wake,worker)=(shared.clone(),ctx.clone(),shared.clone());
-            hardware.enable_async_output(move |generation,image| {
+            hardware.enable_async_output(move |generation,capture_us,mut image| {
                 let mut state=output.0.lock().unwrap();
                 if !state.stopped && state.generation==generation {
+                    state.finish(capture_us,&mut image);
                     state.backend=Some(if image.gpu.is_some() {gpu_label} else {label});
                     state.images.push_back(image);
                     if state.images.len()>2 {state.images.pop_front();}

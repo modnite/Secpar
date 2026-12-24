@@ -28,6 +28,7 @@ class VideoDecoder(
     private val onNeedKeyframe: () -> Unit,
     private val appVsyncOffsetNs: Long = 0,
     private val images: ((android.media.Image) -> Unit)? = null,
+    private val context: android.content.Context? = null,
 ) {
     private val thread = HandlerThread("pcr-video", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
@@ -48,6 +49,18 @@ class VideoDecoder(
     /** Average time from frame arrival to render, ms (for REPORT and stats). */
     @Volatile var decodeMs = 0; private set
     private var decodeAvgUs = 0.0
+    /** From a frame's arrival to its picture, and from there to the screen, ms; null until measured. */
+    @Volatile var decodeOnlyMs: Float? = null; private set
+    @Volatile var displayMs: Float? = null; private set
+    private fun smooth(old: Float?, us: Long): Float? {
+        if (us !in 0..1_000_000) return old
+        return old?.let { it + (us / 1000f - it) / 16 } ?: (us / 1000f)
+    }
+    /** Pictures handed to the screen, until the system says when each was shown: arrival to decoded time. */
+    private val showing = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+    private fun shown(receivedUs: Long, atUs: Long) {
+        showing.remove(receivedUs)?.let { displayMs = smooth(displayMs, atUs - it) }
+    }
     private val outputDrops = java.util.concurrent.atomic.AtomicInteger()
     private var presented = 0
     /** Frames that arrived since the last stats line: the host only sends one when the screen changes. */
@@ -61,6 +74,15 @@ class VideoDecoder(
     /** Pictures the system says reached the screen (normal colour; full colour counts its own). */
     val rendered get() = renderedTotal.get()
 
+    /** A picture has been handed to the screen. */
+    @Volatile var drew = false; private set
+    // The app's own time per frame: from its arrival to the decoder's input, and drawing it. The
+    // video chip's time and the wait for the refresh are in decodeMs.
+    @Volatile private var hints: FrameHints? = null
+    private var hintsAsked = false
+    private val workTimes = FrameTimes()
+    @Volatile private var drawNs = 0L
+
     /** The MediaCodec component in use, empty until the first keyframe configures it. */
     @Volatile var name = ""; private set
 
@@ -72,6 +94,11 @@ class VideoDecoder(
 
     fun submit(f: Frame) {
         if (dead) return
+        if (!hintsAsked) {
+            hintsAsked = true
+            // Frames come in on the network thread, so all three threads of the stream are known here.
+            hints = FrameHints.open(context, intArrayOf(android.os.Process.myTid(), thread.threadId, displayThread.threadId), fps)
+        }
         synchronized(lock) {
             arrived.incrementAndGet()
             val admission = frames.offer(f, System.nanoTime() / 1000)
@@ -110,6 +137,7 @@ class VideoDecoder(
             handler.post {
                 synchronized(lock) { frames.clear(); inputs.clear() }
                 runCatching { mc?.stop() }; runCatching { mc?.release() }; mc = null
+                hints?.close(); hints = null
                 thread.quitSafely()
             }
             displayThread.quitSafely()
@@ -133,7 +161,7 @@ class VideoDecoder(
             val c = MediaCodec.createByCodecName(info.name)
             configuring = c
             c.setCallback(callback, handler)
-            if (images == null) c.setOnFrameRenderedListener({ _, _, _ -> renderedTotal.incrementAndGet() }, handler)
+            if (images == null) c.setOnFrameRenderedListener({ _, receivedUs, atNs -> renderedTotal.incrementAndGet(); shown(receivedUs, atNs / 1000) }, handler)
             val attempts = CodecPicker.lowLatencyConfigurations(info.name, info.lowLatency)
             for ((attempt, options) in attempts.withIndex()) {
                 try {
@@ -186,6 +214,8 @@ class VideoDecoder(
                 buf.put(f.data)
                 if (f.conceal) synchronized(hidden) { hidden.addLast(f.receivedUs); while (hidden.size > 64) hidden.removeFirst() }
                 c.queueInputBuffer(idx, 0, f.data.size, f.receivedUs, if (f.header.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                val work = System.nanoTime() - f.receivedUs * 1000 + drawNs
+                if (work in 1 until FrameHints.NOT_A_FRAME_NS) { hints?.report(work); synchronized(workTimes) { workTimes.add(work) } }
             } catch (e: IllegalStateException) { return fail("decoder input: ${e.message}") }
         }
     }
@@ -205,7 +235,9 @@ class VideoDecoder(
             decodedTotal.incrementAndGet()
             // Decoded to keep the decoder's pictures current, but not shown (see Frame.conceal).
             if (synchronized(hidden) { hidden.remove(info.presentationTimeUs) }) { runCatching { codec.releaseOutputBuffer(index, false) }; return }
-            pictures.offer(VideoOutputQueue.Picture(index, info.presentationTimeUs))?.let {
+            val decodedUs = System.nanoTime() / 1000
+            decodeOnlyMs = smooth(decodeOnlyMs, decodedUs - info.presentationTimeUs)
+            pictures.offer(VideoOutputQueue.Picture(index, info.presentationTimeUs, decodedUs))?.let {
                 outputDrops.incrementAndGet()
                 runCatching { codec.releaseOutputBuffer(it.index, false) }
             }
@@ -225,10 +257,16 @@ class VideoDecoder(
             val presentTimeNs = frameTimeNanos - appVsyncOffsetNs
             pictures.poll(presentTimeNs)?.let { picture ->
                 try {
+                    val began = System.nanoTime()
                     val sink = images
+                    if (showing.size >= 32) showing.clear() // the system reports only some of them
+                    showing[picture.receivedUs] = picture.decodedUs
                     if (sink != null) {
                         mc?.let { c -> c.getOutputImage(picture.index)?.let(sink); c.releaseOutputBuffer(picture.index, false) }
+                        shown(picture.receivedUs, System.nanoTime() / 1000)
                     } else mc?.releaseOutputBuffer(picture.index, presentTimeNs)
+                    drawNs = System.nanoTime() - began
+                    drew = true
                     presented++
                     if (picture.receivedUs > 0) {
                         val took = (System.nanoTime() / 1000 - picture.receivedUs).coerceIn(0, 1_000_000)
@@ -240,7 +278,7 @@ class VideoDecoder(
                     if (now - statsAtNs >= 5_000_000_000L) {
                         val shownFps = presented * 1_000_000_000.0 / (now - statsAtNs)
                         val resyncs = synchronized(lock) { frames.resyncs }
-                        Log.i(TAG, "pacing shownFps=${shownFps.toInt()} queueDrops=${outputDrops.getAndSet(0)} inputResyncs=$resyncs decodeMs=$decodeMs")
+                        Log.i(TAG, "pacing shownFps=${shownFps.toInt()} queueDrops=${outputDrops.getAndSet(0)} inputResyncs=$resyncs decodeMs=$decodeMs frameWork ${synchronized(workTimes) { workTimes.take() } ?: "none"} hints=${if (hints != null) "on" else "off"}")
                         val arrivedFps = arrived.getAndSet(0) * 1_000_000_000.0 / (now - statsAtNs)
                         onPace?.invoke(shownFps.toInt(), arrivedFps.toInt())
                         statsAtNs = now

@@ -120,6 +120,11 @@ impl Settings {
     /// The formats this computer asks for (see `CodecChoice::offer`: not on the interface thread
     /// before the first check has run).
     pub fn codecs(&self)->Vec<String> {self.codec.offer(self.decoder,self.hevc_refused())}
+    /// The same list, to be worked out on another thread.
+    pub fn codec_check(&self)->impl FnOnce()->Vec<String>+Send+'static+use<> {
+        let (codec,decoder,refused)=(self.codec,self.decoder,self.hevc_refused());
+        move||codec.offer(decoder,refused)
+    }
     pub fn max_kbps(&self)->u32 { if self.kbps==0 {auto_kbps(self.width,self.height,self.fps)} else {self.kbps} }
     /// Resolution and frame rate from the one list: pills, or dropdowns where pills don't fit.
     pub(crate) fn quality_rows(&mut self,ui:&mut egui::Ui) {

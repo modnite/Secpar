@@ -370,6 +370,11 @@ impl Turn {
         });
     }
 
+    /// Every peer permitted so far, to renew their permissions before they lapse.
+    pub fn peers(&self) -> Vec<SocketAddrV4> {
+        self.channels.lock().unwrap().keys().copied().collect()
+    }
+
     /// CreatePermission for the public peers, then a ChannelBind each.
     pub fn permit(&self, sock: &UdpSocket, peers: &[SocketAddrV4]) {
         let peers: Vec<SocketAddrV4> = peers.iter().copied().filter(is_public).collect();

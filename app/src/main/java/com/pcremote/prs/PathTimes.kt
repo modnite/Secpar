@@ -12,6 +12,9 @@ internal class PathTimes {
     fun other(ms: Int) = push(other, ms)
     fun clear() { current.clear(); other.clear() }
 
+    /** The current path's round trip, once there are three samples. */
+    fun currentMs(): Int? = if (current.size >= 3) median(current) else null
+
     fun otherFaster(): Boolean {
         if (current.size < 5 || other.size < 5) return false
         val cur = median(current)

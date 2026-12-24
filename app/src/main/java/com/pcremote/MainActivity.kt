@@ -238,7 +238,8 @@ class MainActivity : ComponentActivity() {
                     popExitTransition = { slideOutHorizontally { it / 6 } + fadeOut() },
                 ) {
                     composable(Routes.modePattern(Mode.SCREEN)) { e ->
-                        com.pcremote.stream2.StreamScreen(modeId(e), onBack = { nav.exitScreen(e) })
+                        val pings by home.pings.collectAsState()
+                        com.pcremote.stream2.StreamHost(modeId(e), pings, onBack = { nav.exitScreen(e) })
                     }
                     composable(Routes.modePattern(Mode.REMOTE)) { e ->
                         com.pcremote.modes.RemoteScreen(modeId(e), onBack = { nav.popBackStack() })
@@ -272,6 +273,7 @@ class MainActivity : ComponentActivity() {
                         }
                         val accountRevision by account.revision.collectAsState()
                         LifecycleResumeEffect(accountRevision) { home.start(); onPauseOrDispose { home.stop() } }
+                        LifecycleResumeEffect(account) { account.picturesSeen(true); onPauseOrDispose { account.picturesSeen(false) } }
                         val cards by home.cards.collectAsState()
                         val thumbs by home.thumbs.collectAsState()
                         val pings by home.pings.collectAsState()

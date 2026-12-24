@@ -173,7 +173,8 @@ impl App {
             // (page, icon, tooltip, value, widest value): the dropdowns, each a fixed slot. The screen
             // first, then its size and quality in one chip (owner, 2026-12-18).
             let mut drops:Vec<(u8,Icon,&str,String,&str)>=Vec::new();
-            if self.displays.len()>1 {drops.push((2,Icon::Display,"Display",display_name,"Display 88"));}
+            let others=self.other_computers();
+            if self.displays.len()>1 || !others.is_empty() {drops.push((2,Icon::Display,"Display",display_name,"Display 88"));}
             drops.push((4,Icon::Ratio,"Quality",quality_label(resolution_label(self.options.width,self.options.height),self.options.fps,self.client.decoder),"Native 120 · Software"));
             // The microphone and camera chevrons take about one more glyph between them.
             // Files on the streamed computer (owner, 2026-12-15); a guest has no file access.
@@ -324,7 +325,7 @@ impl App {
                 let same=open_page==Some(page) || (page==8 && open_page==Some(3));
                 if same {self.stream_menu_open=false;} else {self.stream_menu_open=true;self.menu_page=page;}
             }
-            match self.stream_menu_page(ctx,menu_at,&full,sending,cam_offered) {
+            match self.stream_menu_page(ctx,menu_at,&full,sending,cam_offered,&others) {
                 Some(More::Colour)=>colour_click=true,
                 Some(More::Logs)=>clicks.1=true,
                 Some(More::Camera)=>cam_click=true,
@@ -394,9 +395,36 @@ impl App {
                             });
                         });
                 });
+            below+=36.;
         } else if self.colour_note.is_some() {
             self.colour_note=None;
         }
+        self.switch_line(ctx,egui::pos2(middle,below));
+    }
+    /// Under the bar: the computer being connected to, or for a moment the one that did not answer.
+    fn switch_line(&mut self,ctx:&egui::Context,at:Pos2) {
+        if self.switch_failed.as_ref().is_some_and(|(_,since)|since.elapsed()>=switch::NOTE_SHOW) {self.switch_failed=None;}
+        let (text,failed)=match (&self.switching,&self.switch_failed) {
+            (Some(next),_)=>(connecting_text(Some(&next.name)),None),
+            (None,Some((text,since)))=>(text.clone(),Some(*since)),
+            (None,None)=>return,
+        };
+        // A long name keeps to the window.
+        let room=(ctx.content_rect().width()-24.).max(80.);
+        egui::Area::new(egui::Id::new("stream-switch-note")).order(egui::Order::Middle).interactable(false)
+            .pivot(Align2::CENTER_TOP).fixed_pos(at).show(ctx,|ui|{
+                if let Some(since)=failed {ui.set_opacity((1.-(since.elapsed().as_secs_f32()-1.)/2.).clamp(0.,1.));ctx.request_repaint();}
+                ui.set_max_width(room);
+                egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9,12,16,235)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57)))
+                    .corner_radius(13).inner_margin(egui::Margin::symmetric(12,5)).show(ui,|ui|{
+                        ui.horizontal(|ui|{
+                            ui.spacing_mut().item_spacing.x=6.;
+                            if failed.is_some() {let (r,_)=ui.allocate_exact_size(Vec2::new(14.,14.),Sense::hover());icon(ui,Icon::Display,r,TEXT);}
+                            else {ui.add(egui::Spinner::new().size(14.).color(design::c().stream_accent));}
+                            ui.add(egui::Label::new(egui::RichText::new(text).size(12.).color(TEXT)).truncate());
+                        });
+                    });
+            });
     }
 
     /// The Files glyph: opens the panel on the streamed computer, or closes it.
@@ -497,7 +525,7 @@ impl App {
     }
 
     /// The open dropdown's list, hung under its control in the bar. More's choices come back to the bar.
-    fn stream_menu_page(&mut self,ctx:&egui::Context,at:Pos2,full:&str,sending:bool,cam_offered:bool)->Option<More> {
+    fn stream_menu_page(&mut self,ctx:&egui::Context,at:Pos2,full:&str,sending:bool,cam_offered:bool,others:&[switch::Choice])->Option<More> {
         if !self.stream_menu_open {
             self.stream_menu_bounds=None;
             return None;
@@ -608,12 +636,15 @@ impl App {
                         if row(ui,kind,default,"",false,chosen.is_empty(),false).clicked(){pick=Some(String::new());}
                         let mut rows=|ui:&mut egui::Ui|{for name in &names {if row(ui,kind,name,"",false,chosen==*name,false).clicked(){pick=Some(name.clone());}}};
                         // A long list scrolls; a short one shows as it is.
-                        if names.len()>8 {design::scroll(ui, egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-150.).max(80.)),|ui|rows(ui));} else {rows(ui);}
+                        if names.len()>8 {design::scroll(ui, menu_scroll((ctx.content_rect().height()-150.).max(80.)),|ui|rows(ui));} else {rows(ui);}
                         if names.is_empty() {ui.horizontal(|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new("Looking…").size(12.).color(MUTED));});}
                         if let Some(name)=pick {self.pick_source(camera,name);self.stream_menu_open=false;}
                     } else if page==2 {
                         let mut selected=None;
-                        design::scroll(ui, egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-90.).max(80.)),|ui|{
+                        let mut switch_to=None;
+                        design::scroll(ui, menu_scroll((ctx.content_rect().height()-90.).max(80.)),|ui|{
+                            // Headings only where there are two lists to tell apart.
+                            if !others.is_empty() && !self.displays.is_empty() {ui.add_space(4.);heading(ui,"Displays");}
                             for (id,name) in &self.displays {if row(ui,Icon::Display,name,"",false,self.display==*id,false).clicked(){selected=Some(id.clone());}}
                             // The others can also open beside this one, each in its own window.
                             if let Some(computer)=self.computer.clone().filter(|_| !self.guest_session && self.displays.len()>1) {
@@ -627,14 +658,25 @@ impl App {
                                     }
                                 }
                             }
+                            // Your other computers that are online: picking one moves this stream there.
+                            if !others.is_empty() {
+                                if !self.displays.is_empty() {divider(ui);} else {ui.add_space(4.);}
+                                heading(ui,"Computers");
+                                for other in others {
+                                    let ping=other.ping.map(|ms|format!("{ms} ms")).unwrap_or_default();
+                                    if row(ui,Icon::Display,&other.name,&ping,false,false,false).clicked(){switch_to=Some(other.clone());}
+                                }
+                            }
                         });
+                        if let Some(other)=switch_to {self.stream_menu_open=false;self.switch_computer(ctx,other);}
                         if let Some(id)=selected {self.display=id.clone();self.send(Command::Display(id));self.stream_menu_open=false;}
                     } else {
                         // Stats for nerds: the full numbers, then the audio.
-                        design::scroll(ui, egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-110.).max(80.)),|ui|{
+                        design::scroll(ui, menu_scroll((ctx.content_rect().height()-110.).max(80.)),|ui|{
                             let details=self.audio.as_ref().map(|a|a.details());
                             egui::Frame::new().inner_margin(egui::Margin{left:FOOTER_LEFT as i8,right:FOOTER_LEFT as i8,top:4,bottom:4}).show(ui,|ui|{
                                 ui.spacing_mut().item_spacing.y=4.;
+                                delay_rows(ui,&self.delay);
                                 ui.label(egui::RichText::new("Video").size(11.).color(MUTED));
                                 ui.label(egui::RichText::new(full.replace("   ·   ","\n")).size(12.).color(TEXT));
                                 ui.add_space(6.);
@@ -659,10 +701,40 @@ impl App {
     }
 }
 
+/// The whole delay, then a bar for each part of it.
+fn delay_rows(ui:&mut egui::Ui,parts:&[(&'static str,f32)]) {
+    if parts.is_empty() {return;}
+    let font=FontId::proportional(12.);
+    let total:f32=parts.iter().map(|p|p.1).sum();
+    let longest=parts.iter().map(|p|p.1).fold(1.,f32::max);
+    let width=|ui:&egui::Ui,text:&str|ui.painter().layout_no_wrap(text.to_string(),font.clone(),TEXT).size().x;
+    let name=parts.iter().map(|p|width(ui,p.0)).fold(0.,f32::max);
+    let value=parts.iter().map(|p|width(ui,&crate::delay::label(p.1))).fold(width(ui,&crate::delay::label(total)),f32::max);
+    let mut line=|name_text:&str,ms:f32,bar:bool| {
+        let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),16.),Sense::hover());
+        let y=rect.center().y;
+        let label=crate::delay::label(ms);
+        ui.painter().text(egui::pos2(rect.left(),y),Align2::LEFT_CENTER,name_text,if bar {font.clone()} else {FontId::proportional(11.)},if bar {TEXT} else {MUTED});
+        ui.painter().text(egui::pos2(rect.right(),y),Align2::RIGHT_CENTER,&label,font.clone(),TEXT);
+        if bar {
+            let (left,right)=(rect.left()+name+10.,rect.right()-value-10.);
+            let end=left+((right-left)*ms/longest).max(2.);
+            ui.painter().rect_filled(Rect::from_min_max(egui::pos2(left,y-4.),egui::pos2(end,y+4.)),2.,design::c().stream_accent);
+        }
+        response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Label,true,format!("{name_text} {label}")));
+    };
+    line("Delay",total,false);
+    for (text,ms) in parts {line(text,*ms,true);}
+    ui.add_space(6.);
+}
+
 /// What a row in More asks the bar to do.
 #[derive(Debug,Clone,Copy,PartialEq)]
 pub(crate) enum More {Colour,Logs,Camera,CtrlAltDel,WindowsKey}
 
+/// Scrolls past `height`. egui would otherwise also hold it to the panel's last height less its
+/// margins, which cut the last row off with room to spare.
+fn menu_scroll(height:f32)->egui::ScrollArea {egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height)}
 /// A small muted heading over a group of rows.
 fn heading(ui:&mut egui::Ui,text:&str) {
     ui.horizontal(|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(text).size(11.).color(MUTED));});

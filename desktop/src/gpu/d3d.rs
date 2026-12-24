@@ -291,6 +291,7 @@ impl egui_wgpu::CallbackTrait for Draw {
             queue.write_buffer(&resources.place, 0, &place.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>());
             secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Upload, began);
             secpar_stream::timing::mark(secpar_stream::timing::Stage::Draw);
+            if let Some(at) = picture.decoded { crate::delay::drawn(at.elapsed()); }
         }
         Vec::new()
     }

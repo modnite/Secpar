@@ -81,7 +81,16 @@ private fun offeredCodecs(settings: SettingsModel): List<String> =
 
 /** Screen mode on our own engine: fullscreen video, trackpad or direct touch, keyboard, PC cursor. */
 @Composable
-fun StreamScreen(pcId: String, onBack: () -> Unit) {
+fun StreamScreen(
+    pcId: String,
+    /** False while this stream waits behind another (StreamHost): no sound, no input, no bar. */
+    front: Boolean = true,
+    switch: StreamSwitch? = null,
+    onBar: (ToolbarState) -> Unit = {},
+    /** Its first picture is on its surface. */
+    onPicture: () -> Unit = {},
+    onBack: () -> Unit,
+) {
     val ctx = LocalContext.current
     val session = rememberAgentSession(pcId) ?: run { LaunchedEffect(Unit) { onBack() }; return }
     val settings = remember { SettingsModel.get(ctx) }
@@ -90,7 +99,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     val agent by session.conn.state.collectAsState()
     com.pcremote.guest.GuestSessionEffects(session, onBack)
     var shareClipboard by remember { mutableStateOf(settings.shareClipboard) }
-    com.pcremote.modes.ClipboardSync(session, agent, shareClipboard)
+    com.pcremote.modes.ClipboardSync(session, agent, shareClipboard && front)
     val toolbar = remember {
         ToolbarState().apply {
             pcName = session.pc.name; connecting = session.pc.name
@@ -104,13 +113,27 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             softwareDecoder = runCatching { com.pcremote.prs.CodecPicker.hasSoftware() }.getOrDefault(false)
         }
     }
+    LaunchedEffect(Unit) { onBar(toolbar) }
+    val shown by rememberUpdatedState(front)
+    // Taking over from another computer: the bar stays open or closed, and muted stays muted.
+    LaunchedEffect(front) {
+        if (front) switch?.before?.takeIf { it !== toolbar }?.let {
+            toolbar.showPerf = it.showPerf; toolbar.muted = it.muted; toolbar.volume = it.volume
+            toolbar.trackpad = it.trackpad; toolbar.buttonHidden = it.buttonHidden
+        }
+    }
+    toolbar.computers = if (front) switch?.others.orEmpty() else emptyList()
+    toolbar.switching = switch?.connecting?.takeIf { front }?.let(ComputerSwitch::connecting)
+    LaunchedEffect(front, switch?.failed) {
+        if (front) switch?.failed?.let { toolbar.notice = ComputerSwitch.failed(it); switch.failedShown() }
+    }
 
     // Leaving the stream ends the session: with "Auto-send logs" on, the log goes.
     DisposableEffect(Unit) {
         val began = System.currentTimeMillis()
         onDispose {
             val minutes = (System.currentTimeMillis() - began) / 60_000
-            com.pcremote.account.Diagnostics.afterSession(ctx, "This device's stream from a host ended after about $minutes min.")
+            if (shown) com.pcremote.account.Diagnostics.afterSession(ctx, "This device's stream from a host ended after about $minutes min.")
         }
     }
     // The network link (Wi-Fi signal and rates, or Ethernet or mobile data) in the log every 30 s.
@@ -120,13 +143,10 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             delay(30_000)
         }
     }
-    Immersive()
-    KeepScreenOn()
-    com.pcremote.modes.LowLatencyWifi()
     // One back gesture is easy to make by accident mid-game, so the first one only says how to
     // leave, on the stream's fading notice line, and a second within 3 s disconnects (owner, 2026-12-18).
     var backAt by remember { androidx.compose.runtime.mutableLongStateOf(0L) }
-    BackHandler {
+    BackHandler(front) {
         val now = android.os.SystemClock.uptimeMillis()
         if (backAt != 0L && now - backAt < BACK_AGAIN_MS) onBack()
         else { backAt = now; toolbar.notice = "Back again to disconnect" }
@@ -164,8 +184,9 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
                     if (dropFullColour.get()?.invoke() == true) toolbar.colourNotice = "Full colour off · too slow to draw here"
                 } },
                 guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
-                pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true)
-            created.setMuted(toolbar.muted); created.setVolume(toolbar.volume)
+                pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true,
+                context = ctx.applicationContext)
+            created.setMuted(toolbar.muted || !shown); created.setVolume(toolbar.volume)
             pipe = created
             moving.set(false)
             created
@@ -173,6 +194,10 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 val s = com.pcremote.remote.PeerSocket(com.pcremote.remote.PeerSocket.CLOUDFLARE_STUN)
                 nextSock.getAndSet(s)?.close()
+                // Reached from outside its network: the relay's credentials are ready by the time a direct path fails.
+                val relay = session.pc.relay
+                if (session.conn.connectedHost == com.pcremote.agent.RELAY_HOST && relay != null && com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn == null)
+                    kotlin.concurrent.thread(name = "pcr-turn-creds") { com.pcremote.remote.TurnCreds.fetch(relay) }
                 s.candidates()
             }
         }, live = { (session.conn.state.value as? com.pcremote.agent.AgentState.Online)?.caps?.contains("liverate") == true })
@@ -192,9 +217,9 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     // shows a notice that clears itself, without Retry.
     LaunchedEffect(agent) {
         if ((agent as? AgentState.Failed)?.reason == com.pcremote.agent.FailReason.DISCONNECTED) {
-            com.pcremote.agent.HostEndedNotice.show(session.pc.name)
+            if (shown) com.pcremote.agent.HostEndedNotice.show(session.pc.name)
             onBack()
-        }
+        } else if (!shown && (agent as? AgentState.Failed)?.let { it.reason != com.pcremote.agent.FailReason.UNREACHABLE } == true) onBack()
     }
     val reconnecting = agent is AgentState.Connecting ||
         (agent as? AgentState.Failed)?.reason == com.pcremote.agent.FailReason.UNREACHABLE
@@ -210,6 +235,12 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             controller.start(if (friendNoAudio) base.copy(audio = false) else base)
         }
         onDispose { controller.stop(); pipe = null; nextSock.getAndSet(null)?.close() }
+    }
+    LaunchedEffect(front, pipe) { pipe?.apply { setMuted(toolbar.muted || !front); setVolume(toolbar.volume) } }
+    LaunchedEffect(front, pipe) {
+        val waiting = pipe?.takeIf { !front } ?: return@LaunchedEffect
+        while (!waiting.hasPicture) delay(30)
+        onPicture()
     }
     val zoom = remember { ZoomPan() }
     // a picked size is pending until the host answers with a new stream.ready; older hosts never do
@@ -250,6 +281,11 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     // Each stats sample adds its round trip to the ping bars; the strip shows the ping there, not in its text.
     LaunchedEffect(stats) { if (stats.rttMs > 0) toolbar.rttHistory = (toolbar.rttHistory + stats.rttMs).takeLast(PING_HISTORY) }
     LaunchedEffect(pipe) { toolbar.rttHistory = emptyList() }
+    // The network can change mid-stream.
+    LaunchedEffect(pipe) {
+        val p = pipe ?: return@LaunchedEffect
+        while (true) { p.setWired(NetLink.wired(ctx)); delay(5_000) }
+    }
     // The bar shows the short form, as the desktop does; the full line is on the Stats for nerds page
     // (the desktop's tooltip on the same numbers).
     val strip = streaming?.let {
@@ -261,19 +297,23 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     // Until the first stats sample the bar says it is waiting, as the desktop does.
     toolbar.perfText = strip?.takeIf { stats.kbps > 0 || stats.fps > 0 }?.let(::compactText).orEmpty()
     toolbar.perfDetails = strip?.let(::stripText).orEmpty()
+    LaunchedEffect(stats, pipe) { toolbar.delay = pipe?.delayParts(stats).orEmpty() }
 
     // latest controller: a retry builds a new one, and handlers created earlier must reach it
     val currentController by rememberUpdatedState(controller)
     val send: (Msg) -> Unit = { currentController.sendInput(it) }
     val desktop = remember { DesktopInput(send) }
-    com.pcremote.modes.PhysicalPadsEffect(send, session.conn.incoming, (agent as? AgentState.Online)?.caps?.contains("pad") == true, keepOnDispose = true)
+    com.pcremote.modes.PhysicalPadsEffect(send, session.conn.incoming, (agent as? AgentState.Online)?.caps?.contains("pad") == true && front, keepOnDispose = true)
     val activity = ctx as? com.pcremote.MainActivity
-    val inPip = activity?.pipVisible == true
-    DisposableEffect(activity, streaming?.w, streaming?.h) {
+    // Behind another stream there is as little on top as in a small picture-in-picture window.
+    val inPip = !front || activity?.pipVisible == true
+    DisposableEffect(activity, streaming?.w, streaming?.h, front) {
+        if (!front) return@DisposableEffect onDispose {}
         activity?.configureStreamPip(streaming != null, streaming?.w ?: 16, streaming?.h ?: 9)
         onDispose { activity?.configureStreamPip(false) }
     }
-    DisposableEffect(activity, controller) {
+    DisposableEffect(activity, controller, front) {
+        if (!front) return@DisposableEffect onDispose {}
         activity?.onStreamHidden = { controller.stop(); onBack() }
         onDispose { activity?.onStreamHidden = null }
     }
@@ -291,7 +331,8 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     LaunchedEffect(inPip, streaming != null) {
         capture.setRequested(streaming != null && !inPip)
     }
-    DisposableEffect(activity, streaming != null) {
+    DisposableEffect(activity, streaming != null, front) {
+        if (!front) return@DisposableEffect onDispose {}
         if (streaming != null) {
             activity?.desktopInput = desktop
             activity?.desktopCapture = capture
@@ -305,7 +346,8 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
         }
     }
     // dock keyboard chords: kept here, never forwarded to the PC (the PC's held Ctrl and Alt are released first)
-    DisposableEffect(activity) {
+    DisposableEffect(activity, front) {
+        if (!front) return@DisposableEffect onDispose {}
         activity?.streamChords = { chord ->
             desktop.release()
             when (chord) {
@@ -392,6 +434,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
     toolbar.mouseCaptured = captured
     toolbar.canCaptureMouse = false
     toolbar.canPip = activity?.supportsPip == true
+    val switchNow by rememberUpdatedState(switch)
     val actions = remember {
         object : ToolbarActions {
             override fun shortcut(s: Shortcut) = s.events().forEach { send(it.toMsg()) }
@@ -400,6 +443,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             override fun keyboard() { toolbar.keyboardOpen = !toolbar.keyboardOpen }
             override fun setTrackpad(on: Boolean) { toolbar.trackpad = on }
             override fun disconnect() = onBack()
+            override fun switchComputer(id: String) { switchNow?.pick?.invoke(id) }
             override fun keys(events: List<KeyEvt>) = events.forEach { send(it.toMsg()) }
             override fun setShareClipboard(on: Boolean) { shareClipboard = on; settings.shareClipboard = on }
             override fun audioDetails() = pipe?.audioDetails().orEmpty()
@@ -693,6 +737,7 @@ fun StreamScreen(pcId: String, onBack: () -> Unit) {
             }
         }
         (ui as? StreamUi.Failed)?.let { f ->
+            if (!front) { LaunchedEffect(f) { onBack() }; return@let }
             Failure(f, retry = { attempt++ }, back = onBack)
         }
     }
@@ -751,7 +796,7 @@ private fun request(ctx: Context, settings: SettingsModel): StreamRequest {
 }
 
 @Composable
-private fun Immersive() {
+internal fun Immersive() {
     val activity = LocalContext.current as? Activity ?: return
     DisposableEffect(activity) {
         val prev = activity.requestedOrientation

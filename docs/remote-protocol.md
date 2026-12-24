@@ -16,7 +16,7 @@ How the phone reaches the PC from outside the home network. The pieces:
 2. **Public:** the PC's public host (UPnP-mapped 47999), when known.
 3. **Rendezvous:** used when 1 and 2 fail within 4 s. The agent protocol runs unchanged over the Worker.
 
-The PRS stream always tries direct UDP first: candidates plus punching. It falls back to TURN after 2.5 s without an authenticated packet.
+The PRS stream always tries direct UDP first: candidates plus punching. It falls back to TURN without an authenticated packet: 0.7 s after the first `stream.ready` when the control connection came through the Worker, else after 3 s (Android 2.5 s).
 
 ## Keys and tickets
 - **`relayKey`:** 32 random bytes that the host creates once and keeps in its store.
@@ -98,7 +98,8 @@ The phone stores it with the paired PC.
 
 ## TURN (both ends)
 Carrier NATs can give the same PC (or phone) a different public IP for different destinations. A TURN permission is per exact IP, so the relay must talk relay-to-relay. Cloudflare routes that internally.
-- **Phone:** after 2.5 s without an authenticated packet, the phone allocates (below) and sends `stream.cand` with its relayed address.
+- **Phone:** without an authenticated packet for as long as above, the phone allocates (below) and sends `stream.cand` with its relayed address. If a direct path was found meanwhile, the allocation stays open unannounced, to time the relay. Reached through the Worker, the phone fetches its credentials before it asks for the stream, and keeps them for an hour per computer.
+- **Back to direct:** while the stream is relayed (through either side's relay) and the host lists `pathprobe`, the phone sends a path-test PROBE to each of the host's own candidates every second, every 5 s once ten rounds went unanswered. An address that answers three rounds in a row, with a median at most 30 % or 15 ms over the relay's, takes over.
 - **Host:** on the first `stream.cand` while it has no relay, the host fetches credentials (`/v1/turn?role=host`) and allocates on its stream socket. It then:
   1. permits every phone candidate;
   2. sends `{"t":"stream.cand","c":"<host relayed ip:port>"}` to the phone over the agent;
@@ -107,7 +108,7 @@ Carrier NATs can give the same PC (or phone) a different public IP for different
 - **Peer addresses:** each side treats packets that arrive through its relay (ChannelData or Data indication) as coming from the peer address inside them, and sends back the same way: ChannelData when a channel is bound, otherwise a Send indication.
 
 ### TURN client details
-- **Server:** RFC 8656 over UDP to the first `turn:` URL with `transport=udp` from `/v1/turn` (normally `turn.cloudflare.com:3478`). When that allocation fails, clients use the `turns:` URL (port 443 preferred) over TLS, for networks that block UDP. STUN messages and ChannelData are then framed by their own lengths, ChannelData padded to four bytes (RFC 8656 section 3.1); the relay still reaches the other side over UDP. Authentication uses long-term credentials:
+- **Server:** RFC 8656 over UDP to the first `turn:` URL with `transport=udp` from `/v1/turn` (normally `turn.cloudflare.com:3478`). Clients also try the `turns:` URL (port 443 preferred) over TLS, 300 ms behind, for networks that block UDP, and use whichever allocates first. STUN messages and ChannelData are then framed by their own lengths, ChannelData padded to four bytes (RFC 8656 section 3.1); the relay still reaches the other side over UDP. Authentication uses long-term credentials:
   1. a 401 reply brings `REALM` and `NONCE`;
   2. `MESSAGE-INTEGRITY` uses key = `MD5(username ":" realm ":" password)`.
 - **Steps:**
