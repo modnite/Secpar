@@ -12,11 +12,20 @@ internal class AudioReserve(private val minMs: Int = 30) {
     private var lastDryUs = Long.MIN_VALUE / 2
     private var calmSinceUs = Long.MIN_VALUE / 2
 
+    private var before: Triple<Int, Long, Long>? = null
+
     /** The output ran dry at [nowUs]. */
     fun ranDry(nowUs: Long) {
+        before = Triple(ms, lastDryUs, calmSinceUs)
         if (nowUs - lastDryUs < REPEAT_US) ms = (ms + STEP_MS).coerceAtMost(MAX_MS)
         lastDryUs = nowUs
         calmSinceUs = nowUs
+    }
+
+    /** The host had been silent: the last run-dry was for lack of sound, not packets. */
+    fun hostWasSilent() {
+        before?.let { ms = it.first; lastDryUs = it.second; calmSinceUs = it.third }
+        before = null
     }
 
     /** Playing normally at [nowUs]: gives some of the reserve back after a calm stretch. */

@@ -376,6 +376,17 @@ class ReceiverTest {
         val b = s.payload(Msg.Text("b".repeat(700)), 0)
         assertEquals(1, Json.parseToJsonElement(String(b)).jsonArray.size)
     }
+    @Test fun aLostSoundPacketComesFromTheNextOne() {
+        val plain = ByteBuffer.allocate(9).putLong(100_000L).put(1).array()
+        val paired = { n: Int -> ByteBuffer.allocate(16).putLong(n * 10_000L).putInt(10_000).putShort(1).put((n - 1).toByte()).put(n.toByte()).array() }
+        fromHost(Header(Prs.AUDIO, frameId = 10), plain, 1000)
+        for (id in listOf(11, 13, 16)) fromHost(Header(Prs.AUDIO, flags = PairedSound.PAIRED, frameId = id), paired(id), 1000)
+        r.step(1_000_000)
+        assertEquals(2, r.stats.value.audioSpares)
+        assertEquals("only 14 is gone", 1, r.stats.value.audioMissing)
+        assertEquals(0, r.stats.value.audioReordered)
+    }
+
     @Test fun audioSequenceGapsAndLatePacketsAreReportedSeparately() {
         val audio = ByteBuffer.allocate(9).putLong(123L).put(1).array()
         for (id in listOf(10, 12, 11, 13)) fromHost(Header(Prs.AUDIO, frameId = id), audio, 1000)

@@ -74,6 +74,8 @@ struct Shared {
     times: Mutex<secpar_stream::delay::HostTimes>,
     /// The client isn't playing the sound, by its last report.
     muted: AtomicBool,
+    /// The client lost packets lately and wants its sound twice, by its last report.
+    twice: AtomicBool,
     /// How long this viewer's packets are spread over.
     spread: secpar_host_core::spread::Spread,
 }
@@ -367,6 +369,7 @@ impl Stream {
             host_delay: Mutex::default(),
             times: Mutex::default(),
             muted: AtomicBool::new(false),
+            twice: AtomicBool::new(false),
             spread: Default::default(),
         });
         // Before the receive thread starts: STUN reads its answer from this socket. The router
@@ -513,6 +516,7 @@ impl Stream {
                     }
                     Type::Report => {
                         rx_shared.muted.store(secpar_host_core::sound::report_muted(&p), Ordering::Relaxed);
+                        rx_shared.twice.store(secpar_host_core::sound::report_twice(&p), Ordering::Relaxed);
                         if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
                             let host = rx_shared.host_delay.lock().unwrap().take_ms();
                             let seen = secpar_host_core::spread::Seen {
@@ -637,8 +641,9 @@ impl Stream {
                         if let Err(e) = audio::run(feed.stop(), |opus, us| feed.send(opus, us)) { feed.fail(&e); }
                     });
                 });
-                let played = sound.play(&audio_shared.stop, &audio_shared.muted, |n, packet| {
-                    audio_shared.send(header(Type::Audio, n), packet);
+                let played = sound.play(&audio_shared.stop, &audio_shared.muted, &audio_shared.twice, |n, packet, before| {
+                    let (flags, packet) = secpar_stream::sound::packet(packet, before);
+                    audio_shared.send(Header { flags, ..header(Type::Audio, n) }, &packet);
                     true
                 });
                 if let Err(e) = played {
@@ -966,7 +971,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["plug 1", "update 1 4096 255", "unplug 1"], "id 9 is out of range and ignored");
     }
     pub(super) fn synthetic_shared()->Arc<Shared> {
-        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),spread:Default::default()})
+        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),twice:AtomicBool::new(false),spread:Default::default()})
     }
     /// The receive loop's job for a relay: the TURN server's answers go to the link.
     fn serve_relay_answers(shared: &Arc<Shared>) {
