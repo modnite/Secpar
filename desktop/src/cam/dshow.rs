@@ -242,7 +242,7 @@ impl Drop for Graph {
 /// The camera behind `moniker` set to the format at `place` in its list, its grabber taking
 /// `subtype`. DirectShow adds whatever converter is needed in between, when Windows has one.
 unsafe fn open(moniker: &IMoniker, subtype: GUID, place: Option<i32>) -> Result<Graph, String> {
-    let opened = |_| "The camera could not be opened".to_string();
+    let opened = |e: windows::core::Error| format!("The camera could not be opened ({:#010x})", e.code().0 as u32);
     unsafe {
         let camera: IBaseFilter = moniker.BindToObject(None, None).map_err(opened)?;
         let graph: IGraphBuilder = CoCreateInstance(&CLSID_FilterGraph, None, CLSCTX_INPROC_SERVER).map_err(opened)?;
@@ -268,7 +268,8 @@ unsafe fn open(moniker: &IMoniker, subtype: GUID, place: Option<i32>) -> Result<
         builder
             .RenderStream(Some(&PIN_CATEGORY_CAPTURE), &MEDIATYPE_Video, &camera, &grab_filter, &null)
             .or_else(|_| builder.RenderStream(None, &MEDIATYPE_Video, &camera, &grab_filter, &null))
-            .map_err(|e| format!("The camera could not be opened ({:#010x})", e.code().0 as u32))?;
+            .map_err(opened)?;
+        // Fails too when nothing was connected: a camera without formats renders "without error".
         let mut got = AM_MEDIA_TYPE::default();
         grabber.GetConnectedMediaType(&mut got).ok().map_err(opened)?;
         let size = (!got.pbFormat.is_null() && got.formattype == FORMAT_VideoInfo && got.cbFormat as usize >= std::mem::size_of::<VIDEOINFOHEADER>()).then(|| {
@@ -284,15 +285,19 @@ unsafe fn open(moniker: &IMoniker, subtype: GUID, place: Option<i32>) -> Result<
     }
 }
 
-/// The formats behind the camera `moniker` that are read here.
-unsafe fn offered(moniker: &IMoniker) -> Option<Vec<(GUID, i32)>> {
+/// How many formats the camera behind `moniker` has, and the ones that are read here. None when it
+/// doesn't say.
+unsafe fn offered(moniker: &IMoniker) -> Option<(i32, Vec<(GUID, i32)>)> {
     unsafe {
         let camera: IBaseFilter = moniker.BindToObject(None, None).ok()?;
         let graph: IGraphBuilder = CoCreateInstance(&CLSID_FilterGraph, None, CLSCTX_INPROC_SERVER).ok()?;
         let builder: ICaptureGraphBuilder2 = CoCreateInstance(&CLSID_CaptureGraphBuilder2, None, CLSCTX_INPROC_SERVER).ok()?;
         builder.SetFiltergraph(&graph).ok()?;
         graph.AddFilter(&camera, w!("Camera")).ok()?;
-        Some(formats(&settings(&builder, &camera)?))
+        let config = settings(&builder, &camera)?;
+        let (mut count, mut size) = (0, 0);
+        config.GetNumberOfCapabilities(&mut count, &mut size).ok()?;
+        Some((count, formats(&config)))
     }
 }
 
@@ -315,8 +320,8 @@ pub fn run(index: usize, out: &mut super::Out, stop: &AtomicBool) -> Result<(), 
     let _com = Com::init();
     let moniker = devices().into_iter().nth(index).map(|(_, m)| m).ok_or(super::NO_CAMERA)?;
     // SAFETY (all three): COM objects are reference counted by their wrappers.
-    let offered = unsafe { offered(&moniker) }.unwrap_or_default();
-    let mut problem = String::new();
+    let (count, offered) = unsafe { offered(&moniker) }.map_or((None, Vec::new()), |(n, f)| (Some(n), f));
+    let mut problem = None;
     let ways = offered.into_iter().map(|(g, i)| (g, Some(i))).chain([MEDIASUBTYPE_RGB24, MEDIASUBTYPE_YUY2, MEDIASUBTYPE_NV12].map(|g| (g, None)));
     let mut graph = None;
     for (subtype, place) in ways {
@@ -325,10 +330,17 @@ pub fn run(index: usize, out: &mut super::Out, stop: &AtomicBool) -> Result<(), 
                 graph = Some(g);
                 break;
             }
-            Err(e) => problem = e,
+            Err(e) => {
+                let name = READ.iter().find(|(g, _)| *g == subtype).map_or("?", |(_, n)| n);
+                secpar_client::connlog::note("cam", "client", &format!("{} as {name}, {count:?} formats: {e}", out.camera), 0);
+                problem.get_or_insert(e);
+            }
         }
     }
-    let graph = graph.ok_or(problem)?;
+    let Some(graph) = graph else {
+        // OBS's camera has no formats until it was started once: OBS writes down its size then.
+        return Err(if count == Some(0) { format!("{} is not started", out.camera) } else { problem.unwrap_or_default() });
+    };
     let (w, h, layout) = (graph.width, graph.height, layout(graph.subtype));
     let format = READ.iter().find(|(g, _)| *g == graph.subtype).map_or("?", |(_, n)| n);
     secpar_client::connlog::note("cam", "client", &format!("opened {} through DirectShow: {w}x{h} {format}", out.camera), 0);

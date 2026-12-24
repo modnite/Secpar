@@ -763,6 +763,7 @@ mod tests {
     fn cameras_here_give_pictures() {
         let words = std::env::var("SECPAR_CAMERAS").unwrap_or_default();
         println!("cameras: {:?}", super::cameras());
+        let mut silent = Vec::new();
         for name in super::cameras().into_iter().filter(|n| words.split(',').any(|w| !w.is_empty() && n.contains(w))) {
             let (tx, mut rx) = tokio::sync::mpsc::channel(512);
             let started = std::time::Instant::now();
@@ -777,11 +778,15 @@ mod tests {
             }
             let seconds = first.map_or(1., |t: std::time::Instant| t.elapsed().as_secs_f32());
             println!("{name}: first picture after {:?}, {:.1} fps, {:.1} Mbps, problem {:?}", first.map(|t| t - started), frames as f32 / seconds, bytes as f32 * 8. / seconds / 1e6, capture.problem());
+            if first.is_none() {
+                silent.push(name.clone());
+            }
             if let (Some(dir), Some(jpeg)) = (std::env::var_os("SECPAR_CAMERA_PICTURES"), last.get(8..)) {
                 let file: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
                 std::fs::write(std::path::Path::new(&dir).join(format!("{file}.jpg")), jpeg).unwrap();
             }
         }
+        assert!(silent.is_empty(), "no picture from {silent:?}");
     }
 
     #[test]
