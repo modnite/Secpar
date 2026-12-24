@@ -104,7 +104,10 @@ internal class TrackOut(rate: Int, bufferBytes: Int, startFrames: Int) : PcmOut 
         .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
         .setTransferMode(AudioTrack.MODE_STREAM)
         .build()
-        .also { if (android.os.Build.VERSION.SDK_INT >= 31) it.setStartThresholdInFrames(startFrames) }
+        .also {
+            if (android.os.Build.VERSION.SDK_INT >= 31) it.setStartThresholdInFrames(startFrames)
+            else it.setBufferSizeInFrames(usedFrames(it.bufferSizeInFrames))
+        }
     private var head = PlaybackHead()
 
     override fun write(data: ByteArray, offset: Int, size: Int) = track.write(data, offset, size, AudioTrack.WRITE_NON_BLOCKING)
@@ -118,4 +121,10 @@ internal class TrackOut(rate: Int, bufferBytes: Int, startFrames: Int) : PcmOut 
         return "AudioTrack, ${device ?: "no device"}, buffer ${track.bufferSizeInFrames * 1000 / track.sampleRate} ms"
     }
     override fun release() { runCatching { track.stop() }; track.release() }
+
+    companion object {
+        /** Before Android 12 a track is silent until its buffer is full. Bluetooth asks for 150 ms and
+         *  more, which the player never queues, so only as much as it does queue is used. */
+        internal fun usedFrames(allocated: Int) = minOf(allocated, (AudioPlayer.RATE * AudioPlayout.MAX_LATENCY_US / 1_000_000).toInt())
+    }
 }
