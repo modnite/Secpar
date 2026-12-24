@@ -64,6 +64,8 @@ impl CodecChoice {
     /// overrides. The software decoder is H.264 only.
     /// Checks this computer's HEVC decoder the first time, so call it off the interface thread.
     pub fn offer(self,decoder:Preference,refused:bool)->Vec<String> {self.offer_if(decoder,refused,hevc)}
+    /// The same without a check: HEVC only where one has passed.
+    pub fn offer_known(self,decoder:Preference,refused:bool)->Vec<String> {self.offer_if(decoder,refused,||hevc_available()==Some(true))}
     fn offer_if(self,decoder:Preference,refused:bool,hevc:impl FnOnce()->bool)->Vec<String> {
         let wanted=match self {Self::Automatic=>!refused,Self::Hevc=>true,Self::H264=>false};
         if wanted && decoder.wants_hardware() && hevc() {vec!["hevc".into(),"h264".into()]} else {vec!["h264".into()]}
@@ -249,16 +251,15 @@ impl Backend {
         Err(())
     }
     /// Closes a hardware decoder that failed and opens a new one. False when none opens; the software
-    /// decoder is in its place then, idle.
-    fn reopen(&mut self,codec:Codec,give_up:impl Fn()->bool)->bool {
+    /// decoder is in its place then, idle. `stopped_after` waits, unless the worker is to stop.
+    fn reopen(&mut self,codec:Codec,stopped_after:impl Fn(Duration)->bool)->bool {
         #[cfg(target_os="linux")]
         let setup=match self {Self::Hardware(hardware)=>hardware.setup(),Self::Software(_)=>return false};
         // The old one goes first: it may hold what the new one needs.
         match Decoder::new() {Ok(idle)=>*self=Self::Software(idle),Err(_)=>return false}
         // A driver that restarts, or a computer waking up, has no decoder for a moment.
         for wait in [0,150,300] {
-            std::thread::sleep(Duration::from_millis(wait));
-            if give_up() {return false;}
+            if stopped_after(Duration::from_millis(wait)) {return false;}
             #[cfg(target_os="linux")]
             let fresh=linux::Hardware::open_with(codec,&setup.0,setup.1).ok().map(Self::Hardware);
             #[cfg(not(target_os="linux"))]
@@ -277,6 +278,12 @@ impl Backend {
         #[cfg(windows)]
         if let Self::Hardware(hardware)=self {return hardware.gone();}
         false
+    }
+    /// The frames that follow were kept while the decoder opened: how long they take says nothing.
+    fn catching_up(&mut self,on:bool) {
+        #[cfg(target_os="linux")]
+        if let Self::Hardware(hardware)=self {hardware.catching_up=on;}
+        let _=on;
     }
     /// The decoder has taken all it can for now.
     fn busy(&self)->bool {
@@ -382,8 +389,8 @@ struct State {
     stopped: bool,
     /// The decoder is still being created (a hardware decoder takes tens of milliseconds).
     warming: bool,
-    /// The decoder works through the frames kept while it was created.
-    catching_up: bool,
+    /// Since when the decoder works through the frames kept while it was created.
+    catching_up: Option<Instant>,
     /// The host sends full colour (4:4:4) in frames twice as tall.
     full_colour: bool,
     /// The decoder can't do those: full colour is to be turned off.
@@ -409,6 +416,8 @@ impl State {
 const BACKLOG: usize = 8;
 /// Frames kept while the decoder starts: about two seconds, the newest keyframe onward.
 const WARMING_LIMIT: usize = 120;
+/// How long the decoder may take to work through them.
+const CATCH_UP: Duration = Duration::from_secs(1);
 impl State {
     fn submit(&mut self, frame: VideoFrame) {
         if self.stopped {return;}
@@ -427,9 +436,9 @@ impl State {
             }
             if self.waiting_key {self.request_key = true; return;}
         }
-        if self.queue.len() < BACKLOG {self.catching_up=false;}
-        if self.queue.len() >= if self.catching_up {WARMING_LIMIT} else {BACKLOG} {
-            self.catching_up=false;
+        if self.queue.len() < BACKLOG {self.catching_up=None;}
+        if self.queue.len() >= if self.is_catching_up() {WARMING_LIMIT} else {BACKLOG} {
+            self.catching_up=None;
             self.queue.clear();
             self.waiting_key = true;
             self.generation += 1;
@@ -452,8 +461,10 @@ impl State {
     fn opened(&mut self) {
         self.warming=false;
         if let Some(at)=self.queue.iter().rposition(|f|f.header.keyframe) {self.queue.drain(..at);}
-        self.catching_up=!self.queue.is_empty();
+        self.catching_up=(!self.queue.is_empty()).then(Instant::now);
     }
+    /// One that hasn't caught up after a while never will: the stream would only stay late.
+    fn is_catching_up(&self)->bool {self.catching_up.is_some_and(|at|at.elapsed()<CATCH_UP)}
     /// The next picture where the window waits for vsync. On a display at the stream's own rate one
     /// pair of pictures would otherwise keep the stream a frame late for good.
     fn next_image(&mut self)->Option<Picture> {
@@ -587,6 +598,8 @@ impl Worker {
             // Full colour was given up, and when: frames are thrown away until the host has turned it off.
             let mut colour_off:Option<Instant>=None;
             let mut colour_tried=false;
+            // What came meanwhile, from the newest key frame on: it may be the first in normal colour.
+            let mut colour_held:VecDeque<VideoFrame>=VecDeque::new();
             loop {
                 let (frame, fault, generation, rate) = {
                     let state = lock.lock().unwrap();
@@ -596,9 +609,10 @@ impl Worker {
                     if state.stopped { break; }
                     let fault = decoder.async_fault();
                     // The kept frames come all at once: more than the decoder takes in one go.
-                    if fault.is_none() && state.catching_up && decoder.busy() {
+                    if fault.is_none() && state.is_catching_up() && decoder.busy() {
                         drop(state);std::thread::sleep(Duration::from_millis(2));continue;
                     }
+                    decoder.catching_up(state.is_catching_up());
                     let frame = if fault.is_none() { state.queue.pop_front() } else { None };
                     (frame, fault, state.generation, state.fps)
                 };
@@ -629,11 +643,21 @@ impl Worker {
                 if given_up && codec==Codec::Hevc {continue;}
                 given_up=false;
                 if frame.is_some() {
+                    let was_off=colour_off.is_some();
                     let mut state=lock.lock().unwrap();
-                    if colour_off.is_some_and(|at|state.full_colour && at.elapsed()<COLOUR_WAIT) {continue;}
+                    if colour_off.is_some_and(|at|state.full_colour && at.elapsed()<COLOUR_WAIT) {
+                        drop(state);
+                        hold_from_key(&mut colour_held,frame);continue;
+                    }
                     // Turned on again by hand, it gets another try.
                     if !state.full_colour {colour_tried=false;}
-                    if colour_off.take().is_some() && frame.as_ref().is_some_and(|f|!f.header.keyframe) {
+                    if colour_off.take().is_some() && !state.full_colour && !colour_held.is_empty() {
+                        hold_from_key(&mut colour_held,frame);
+                        for f in colour_held.drain(..).rev() {state.queue.push_front(f);}
+                        state.catching_up=Some(Instant::now());continue;
+                    }
+                    colour_held.clear();
+                    if was_off && frame.as_ref().is_some_and(|f|!f.header.keyframe) {
                         state.queue.clear();state.waiting_key=true;state.request_key=true;continue;
                     }
                 }
@@ -733,7 +757,10 @@ impl Worker {
                             if again || colour {
                                 eprintln!("video_decoder reopen reason={error:?} full_colour_off={colour}");
                                 secpar_client::connlog::note("video","decoder",if colour {"failed, asking for the stream without full colour"} else {"failed, opened again"},0);
-                                let reopened=decoder.reopen(current,||lock.lock().unwrap().stopped);
+                                let reopened=decoder.reopen(current,|wait| {
+                                    let state=lock.lock().unwrap();
+                                    ready.wait_timeout_while(state,wait,|s|!s.stopped).unwrap().0.stopped
+                                });
                                 if reopened {attach(&mut decoder,current,&shared,&ctx,keep);}
                                 let mut state=lock.lock().unwrap();
                                 state.opened();
@@ -808,6 +835,12 @@ impl Worker {
         };
         Output { image, again, request_key, hevc_failed: state.hevc_failed.take(), colour_failed: std::mem::take(&mut state.colour_failed), error: state.error.take(), backend:state.backend.take(), decoded: state.decoded, skipped: state.skipped }
     }
+}
+/// Adds `frame` to `held`, which starts at the newest key frame. Without one nothing is held.
+fn hold_from_key(held:&mut VecDeque<VideoFrame>,frame:Option<VideoFrame>) {
+    let Some(frame)=frame else {return};
+    if frame.header.keyframe || held.len()>=WARMING_LIMIT {held.clear();}
+    if frame.header.keyframe || !held.is_empty() {held.push_back(frame);}
 }
 /// Linux decodes on its pipeline's own threads: pictures go to the window from there.
 /// `keep`: how many wait there at most.
@@ -981,6 +1014,21 @@ mod tests {
         assert_eq!(state.skipped,1);
     }
     #[test]
+    fn a_decoder_that_does_not_catch_up_starts_afresh() {
+        let mut state = State { waiting_key: true, warming: true, ..Default::default() };
+        for id in 1..30 { state.submit(frame(id,id==1)); }
+        state.opened();
+        state.catching_up=Instant::now().checked_sub(CATCH_UP);
+        state.submit(frame(30,false));
+        assert!(state.queue.is_empty() && state.waiting_key && state.request_key);
+    }
+    #[test]
+    fn the_first_key_frame_in_normal_colour_is_held() {
+        let mut held=VecDeque::new();
+        for (id,key) in [(1,false),(2,true),(3,false),(4,true),(5,false)] {hold_from_key(&mut held,Some(frame(id,key)));}
+        assert_eq!(held.iter().map(|f|f.id).collect::<Vec<_>>(),[4,5]);
+    }
+    #[test]
     fn worker_decodes_real_video_and_stops_while_idle() {
         use openh264::{encoder::Encoder, formats::{RgbSliceU8,YUVBuffer}};
         let rgb:Vec<u8> = (0..128*128).flat_map(|_|[40,200,20]).collect();
@@ -1114,6 +1162,27 @@ mod tests {
         assert_eq!(worker.output().decoded,0);
         for id in 5..10 {send(id,false);}
         assert!(worker.output().decoded>=4);
+    }
+    /// Frames 8 deep wait for each other: that is not a slow decoder.
+    #[cfg(target_os="linux")]
+    #[test]
+    fn catching_up_does_not_count_as_slow() {
+        let packet=openh264::encoder::Encoder::new().unwrap().encode(&openh264::formats::YUVBuffer::from_rgb_source(openh264::formats::RgbSliceU8::new(&[90;128*128*3],(128,128)))).unwrap().to_vec();
+        // 10 ms a frame keeps up with 60 fps, but the last of 8 waits 80.
+        let run=|catching_up:bool| {
+            let mut hardware=linux::Hardware::open("openh264dec ! identity sleep-time=10000").unwrap();
+            hardware.enable_async_output(|_,_,_|{},||{});
+            hardware.catching_up=catching_up;
+            let until=Instant::now()+Duration::from_millis(2600);let mut n=0;
+            while Instant::now()<until {
+                if hardware.busy() {std::thread::sleep(Duration::from_millis(1));continue;}
+                hardware.decode_timed(&packet,n*16_667,60,0,false).unwrap();n+=1;
+            }
+            assert!(n>50);
+            hardware.async_fault()==Some(AsyncFault::Slow)
+        };
+        assert!(run(false),"the same load does count once the stream runs");
+        assert!(!run(true));
     }
     #[cfg(target_os="linux")]
     #[test]

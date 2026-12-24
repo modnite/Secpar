@@ -425,6 +425,8 @@ struct App {
     strip_logs: std::sync::Arc<std::sync::Mutex<(bool, Option<(String, std::time::Instant)>)>>,
     /// Full colour turned off or back on by the host: a short line that fades, like "Logs sent".
     colour_note: Option<(String, std::time::Instant)>,
+    /// The formats asked for, while the HEVC check runs again.
+    codec_recheck: Option<(Vec<String>, std::thread::JoinHandle<()>)>,
     /// Held while a stream is connected: the screen must not dim or sleep.
     awake: Option<awake::KeepAwake>,
     awake_tried: bool,
@@ -648,6 +650,7 @@ impl App {
             show_stream_stats: false,
             strip_logs: Default::default(),
             colour_note: None,
+            codec_recheck: None,
             held_events: vec![],
             switching: None,
             switch_failed: None,
@@ -1317,7 +1320,19 @@ impl App {
         }
     }
     /// The codec or decoder was picked during a stream: the formats that follow from it.
-    fn ask_codecs(&mut self) {self.send(Command::Codecs(self.client.codecs()));}
+    fn ask_codecs(&mut self) {
+        let asked=self.client.codecs_known();
+        self.send(Command::Codecs(asked.clone()));
+        // The HEVC check takes a while: it runs in the background, and what it changes is asked for then.
+        let check=self.client.codec_check();
+        self.codec_recheck=Some((asked,std::thread::spawn(move||{check();})));
+    }
+    fn follow_codec_check(&mut self) {
+        if !self.codec_recheck.as_ref().is_some_and(|(_,check)|check.is_finished()) {return;}
+        let Some((asked,_))=self.codec_recheck.take() else {return};
+        let now=self.client.codecs_known();
+        if now!=asked {self.send(Command::Codecs(now));}
+    }
     /// The HEVC decoder gave up. A broken one is not tried again with this version of the app.
     fn note_hevc_fault(&mut self,fault:video::HevcFault) {
         secpar_client::connlog::note("video","codec",match fault {video::HevcFault::Slow=>"HEVC too slow here, asking for H.264",video::HevcFault::Lost=>"HEVC decoder went away, asking for H.264",video::HevcFault::Broken=>"HEVC failed here, asking for H.264"},0);
@@ -1332,6 +1347,7 @@ impl App {
     }
     fn poll(&mut self, ctx: &egui::Context) {
         if self.command.is_some(){self.ensure_video_decoder(ctx);}
+        self.follow_codec_check();
         if let Some(bridge)=&self.clipboard {
             match bridge.poll() {
                 Some(secpar_clipboard::Event::Text(text))=>self.send(Command::Clipboard(text)),
@@ -1564,6 +1580,7 @@ impl App {
             }
             if let Some(fault) = output.hevc_failed {
                 self.note_hevc_fault(fault);
+                self.codec_recheck=None;
                 self.send(Command::Codecs(vec!["h264".into()]));
             }
             // The setting stays: the next stream tries again.

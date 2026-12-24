@@ -11,7 +11,7 @@ use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicBool, Orderin
 #[derive(Debug)]
 pub enum Failure { Backpressure, Device }
 
-struct Pending { pts: u64, capture_us: u64, generation: u64, conceal: bool, submitted: Instant, limit: Duration }
+struct Pending { pts: u64, capture_us: u64, generation: u64, conceal: bool, timed: bool, submitted: Instant, limit: Duration }
 
 #[derive(Default)]
 struct DecodeTimes(VecDeque<(Instant, bool)>);
@@ -39,6 +39,8 @@ pub struct Hardware {
     /// The window can't draw them: this pipeline should be opened again with copies.
     copies: Arc<AtomicBool>,
     pipeline: gst::Pipeline,
+    /// Frames kept while the decoder opened are being fed, many at once: not timed.
+    pub catching_up: bool,
     input: AppSrc,
     output: AppSink,
     sequence: u64,
@@ -80,7 +82,7 @@ impl Hardware {
         let pipeline = gst::parse::launch(&description).map_err(|_| ())?.downcast::<gst::Pipeline>().map_err(|_| ())?;
         let input = pipeline.by_name("input").ok_or(())?.downcast::<AppSrc>().map_err(|_| ())?;
         let output = pipeline.by_name("output").ok_or(())?.downcast::<AppSink>().map_err(|_| ())?;
-        let hardware = Self { codec, factory:factory.to_string(), keep, copies:Arc::default(), pipeline, input, output, sequence:0, epoch:None, last_pts:None,
+        let hardware = Self { codec, factory:factory.to_string(), keep, copies:Arc::default(), catching_up:false, pipeline, input, output, sequence:0, epoch:None, last_pts:None,
             asynchronous:false, pending:Arc::new(Mutex::new(VecDeque::new())), failed:Arc::new(AtomicBool::new(false)), progressed:Arc::new(AtomicBool::new(false)), warmed:Arc::new(AtomicBool::new(false)), since:Instant::now(),
             slow:Arc::new(AtomicBool::new(false)), times:Arc::default() };
         hardware.pipeline.set_state(gst::State::Playing).map_err(|_| ())?;
@@ -140,7 +142,7 @@ impl Hardware {
                 progressed.store(true,Ordering::Relaxed);
                 warmed.store(true,Ordering::Relaxed);
                 let now = Instant::now();
-                let exceeded = times.lock().unwrap().record(now, now.duration_since(frame.submitted) > frame.limit);
+                let exceeded = frame.timed && times.lock().unwrap().record(now, now.duration_since(frame.submitted) > frame.limit);
                 if exceeded && !slow.swap(true, Ordering::AcqRel) {
                     wake_worker();
                 }
@@ -216,7 +218,7 @@ impl Hardware {
         data.set_duration(gst::ClockTime::from_nseconds(1_000_000_000/fps.clamp(1,240) as u64));
         if self.asynchronous {
             // Publish metadata before push_buffer: output may run immediately.
-            self.pending.lock().unwrap().push_back(Pending{pts,capture_us,generation,conceal,submitted:Instant::now(),limit:Duration::from_secs_f64(1.5 / fps.clamp(1,240) as f64)});
+            self.pending.lock().unwrap().push_back(Pending{pts,capture_us,generation,conceal,timed:!self.catching_up,submitted:Instant::now(),limit:Duration::from_secs_f64(1.5 / fps.clamp(1,240) as f64)});
         }
         self.input.push_buffer(buffer).map_err(|_| Failure::Device)?;
         if self.asynchronous {return Ok(None);}
