@@ -104,9 +104,10 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
 @Composable
 private fun RequestRow(handle: String, what: String, working: Boolean, decline: () -> Unit, accept: () -> Unit) {
     val c = LocalMidnight.current
-    // On a narrow phone the buttons drop under the name so the request text never wraps or cuts off.
+    // On a phone the buttons drop under the name so the request text never wraps or cuts off.
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val narrow = maxWidth < 300.dp
+        val maxWidthNow = maxWidth
+        val narrow = maxWidth < 360.dp
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Avatar(handle, 32)
@@ -119,7 +120,7 @@ private fun RequestRow(handle: String, what: String, working: Boolean, decline: 
                     PrimaryButton(FriendsModel.ALLOW, accept, compact = true, enabled = !working)
                 }
             }
-            if (narrow) Row(Modifier.fillMaxWidth().padding(start = 42.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (narrow) Row(Modifier.fillMaxWidth().padding(start = if (maxWidthNow < 260.dp) 0.dp else 42.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 GhostButton(FriendsModel.DENY, decline, Modifier.weight(1f), compact = true, enabled = !working)
                 PrimaryButton(FriendsModel.ALLOW, accept, Modifier.weight(1f), compact = true, enabled = !working)
             }

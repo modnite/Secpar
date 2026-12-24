@@ -149,7 +149,8 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
             else -> "Confirm"
         }, ::submit, modifier = Modifier.fillMaxWidth(), enabled = !busy)
         // Sign in's links sit at the button's two ends, so they never read as one phrase.
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = if (step == SignInStep.SIGN_IN) Arrangement.SpaceBetween else Arrangement.spacedBy(16.dp)) {
+        @OptIn(ExperimentalLayoutApi::class)
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = if (step == SignInStep.SIGN_IN) Arrangement.SpaceBetween else Arrangement.spacedBy(16.dp)) {
             fun link(text: String, onClick: () -> Unit) = @Composable {
                 Text(text, color = c.accent, style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.heightIn(min = 48.dp).wrapContentHeight(androidx.compose.ui.Alignment.CenterVertically).clickable(onClick = onClick))
@@ -177,7 +178,8 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
         }
         if (step == SignInStep.SIGN_IN) {
             val label = custom?.let { "Server: " + it.substringAfter("://") } ?: "Other server"
-            androidx.compose.foundation.layout.Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(20.dp)) {
+            @OptIn(ExperimentalLayoutApi::class)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                 Text(label, color = c.textDim, style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.heightIn(min = 48.dp).wrapContentHeight(androidx.compose.ui.Alignment.CenterVertically).clickable {
                         server = custom?.removePrefix("https://").orEmpty(); go(SignInStep.SERVER)

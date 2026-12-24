@@ -274,6 +274,7 @@ private fun TabBar(selected: HomeTab, tabs: List<HomeTab>, counts: Map<HomeTab, 
                     Spacer(Modifier.height(4.dp))
                     val n = counts[t]?.takeIf { it > 0 }
                     Text(stringResource(t.label) + (n?.let { " $it" } ?: ""), color = tint, style = MaterialTheme.typography.bodySmall,
+                        fontSize = cappedSp(12f, 1.3f),
                         fontWeight = if (on || n != null) FontWeight.Bold else FontWeight.Normal, maxLines = 1)
                 }
             }
@@ -406,7 +407,7 @@ private fun WideComputersPage(
                             Row(Modifier.padding(start = 12.dp, top = 10.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 if (owner != null) com.pcremote.account.Avatar(owner, 16)
-                                Text(part.uppercase(), color = c.textDim, style = MaterialTheme.typography.labelSmall)
+                                Text(part.uppercase(), color = c.textDim, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -791,7 +792,7 @@ private fun GlyphTile(@androidx.annotation.DrawableRes icon: Int, label: String,
         Icon(painterResource(icon), null, tint = if (primary) c.onAccent else c.text, modifier = Modifier.size(20.dp))
         Spacer(Modifier.height(3.dp))
         Text(label, color = if (primary) c.onAccent else c.text, maxLines = 1, overflow = TextOverflow.Clip, softWrap = false,
-            style = MaterialTheme.typography.labelSmall.let { if (small) it.copy(fontSize = 9.5.sp, letterSpacing = 0.sp) else it })
+            style = MaterialTheme.typography.labelSmall.let { if (small) it.copy(fontSize = cappedSp(9.5f, 1.05f), letterSpacing = 0.sp) else it.copy(fontSize = cappedSp(11f, 1.05f)) })
     }
     }
 }

@@ -372,7 +372,8 @@ fun Hint(text: String, content: @Composable () -> Unit) {
 @Composable
 fun HintLabel(text: String, color: Color, style: androidx.compose.ui.text.TextStyle, modifier: Modifier = Modifier) {
     val hint = LocalHint.current
-    val label = @Composable { Text(text, color = color, style = style, maxLines = 1,
+    // Two lines, so a large font size does not cut the setting's name down to a few letters.
+    val label = @Composable { Text(text, color = color, style = style, maxLines = 2,
         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) }
     if (hint.isEmpty()) { Box(modifier) { label() }; return }
     val state = androidx.compose.material3.rememberTooltipState(isPersistent = false)
@@ -385,6 +386,12 @@ fun HintLabel(text: String, color: Color, style: androidx.compose.ui.text.TextSt
             state = state,
         ) { label() }
     }
+}
+
+/** [size] in sp, growing with the phone's font size only up to [most] times: for names in fixed narrow places. */
+@Composable
+fun cappedSp(size: Float, most: Float): androidx.compose.ui.unit.TextUnit = with(androidx.compose.ui.platform.LocalDensity.current) {
+    minOf(size.sp.toDp(), (size * most).dp).toSp()
 }
 
 /** Which row's hint the screen renders show open; empty in the app. */
