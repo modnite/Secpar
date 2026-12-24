@@ -160,6 +160,9 @@ keyring = { version = "3.6.3", features = ["apple-native", "windows-native"] }
 sdl3-sys = { version = "=0.7.3", default-features = false, features = ["build-from-source-static", "no-sdl-audio", "no-sdl-gpu", "no-sdl-render", "no-sdl-haptic", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
 # Crash reports (crash.rs) catch native faults with a signal handler.
 libc = "0.2"
+# Asks for the microphone and the camera (allowed.rs).
+objc2 = "0.6"
+block2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 sdl3-sys = { version = "=0.7.3", default-features = false, features = ["build-from-source-static", "no-sdl-libc", "no-sdl-audio", "no-sdl-gpu", "no-sdl-render", "no-sdl-haptic", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
