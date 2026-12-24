@@ -43,6 +43,7 @@ class PrsPipeline(
     guestTurn: com.pcremote.remote.TurnServer? = null,
     /** The host answers path-test probes: a direct stream also opens the relay, unannounced, to time it. */
     pathProbe: Boolean = false,
+    camSpare: Boolean = false,
     /** For performance hints; without it the stream runs without them. */
     private val context: android.content.Context? = null,
     /** Whose stream this is: file transfers with the same computer make way for it. */
@@ -96,6 +97,7 @@ class PrsPipeline(
         }
         receiver = Receiver(sock, Crypt(Base64.decode(ready.key, Base64.DEFAULT), ready.session.toInt()), listener)
         receiver.pathTest = pathProbe
+        receiver.camSpare = camSpare
         audio = AudioPlayer(receiver::audioCaptureToLocalUs)
         decoder = newDecoder(ready)
         thread(name = "pcr-rx", priority = Thread.MAX_PRIORITY) {

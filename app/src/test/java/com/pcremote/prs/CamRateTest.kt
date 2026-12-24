@@ -63,4 +63,27 @@ class CamRateTest {
         rate.answer(1_000_000, 10, 0, 3)
         assertEquals(CamRate.STEPS[0], rate.step)
     }
+
+    /** The same bytes as crates/secpar-stream/src/camera.rs makes, which the hosts read. */
+    @Test fun sparePacketsAreTheOnesTheHostReads() {
+        val picture = ByteArray(80_000) { (it * 31 + it / 700).toByte() }
+        val spares = CamSpares.of(picture, 10)
+        assertEquals(8, spares.size)
+        val sum: Int = spares.fold(7) { all, p -> p.fold(all) { h, b -> h * 31 + (b.toInt() and 0xFF) } }
+        assertEquals(914941696, sum)
+        assertEquals(0, CamSpares.of(picture, 0).size)
+    }
+
+    @Test fun sparePacketsStartWithTheFirstLossAndStopAfterACleanMinute() {
+        val s = CamSpares()
+        s.answer(0, 100, 0)
+        assertEquals(0, s.percent(0))
+        s.answer(1, 200, 1)
+        assertEquals(10, s.percent(1))
+        s.answer(2, 100, 20)
+        assertEquals(25, s.percent(2))
+        s.answer(30_000_000, 100, 0)
+        assertEquals(10, s.percent(30_000_000))
+        assertEquals(0, s.percent(61_000_000))
+    }
 }

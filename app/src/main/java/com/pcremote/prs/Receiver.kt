@@ -124,6 +124,8 @@ class Receiver(
     @Volatile private var running = true
     /** The host answers path-test probes (`pathprobe`): time the other path and move to it when quicker. */
     @Volatile var pathTest = false
+    /** The host takes spare packets for camera pictures (`camspare`). */
+    @Volatile var camSpare = false
     private val paths = PathTimes()
     private val direct = DirectTimes()
     private var pathTestAtUs = 0L
@@ -192,13 +194,16 @@ class Receiver(
     /** What the camera's pictures should be now. */
     @Volatile var camStep = CamRate.STEPS[0]; private set
     private var camRate: CamRate? = null
+    private val camSpares = CamSpares()
+    @Volatile private var camSparePercent = 0
     private var rttLeastUs = Long.MAX_VALUE
     @Volatile private var camSentUs = Long.MIN_VALUE / 2
     private val camWaiting = java.util.concurrent.atomic.AtomicReference<ByteArray?>()
     private val camBusy = java.util.concurrent.atomic.AtomicBoolean()
     // sender-thread state
     private var camNumber = 0
-    private var camPicture: ByteArray? = null
+    private var camPicture: List<ByteArray>? = null
+    private var camCount = 0
     private var camPiece = 0
 
     /**
@@ -214,14 +219,12 @@ class Receiver(
     }
 
     private fun sendCamTurn() {
-        val picture = camPicture ?: camWaiting.getAndSet(null)?.also { camPicture = it; camPiece = 0; camNumber++ }
+        val picture = camPicture ?: camWaiting.getAndSet(null)?.let(::camPackets)?.also { camPicture = it; camPiece = 0; camNumber++ }
         if (picture != null) {
-            val count = (picture.size + Prs.SHARD - 1) / Prs.SHARD
-            val until = minOf(count, camPiece + (count + CAM_TURNS - 1) / CAM_TURNS)
-            for (i in camPiece until until)
-                send(Header(Prs.CAM, frameId = camNumber, frag = i, count = count), picture.copyOfRange(i * Prs.SHARD, minOf(picture.size, (i + 1) * Prs.SHARD)))
+            val until = minOf(picture.size, camPiece + (picture.size + CAM_TURNS - 1) / CAM_TURNS)
+            for (i in camPiece until until) send(Header(Prs.CAM, frameId = camNumber, frag = i, count = camCount), picture[i])
             camPiece = until
-            if (until == count) camPicture = null
+            if (until == picture.size) camPicture = null
             runCatching { outbox.schedule(::sendCamTurn, 5, java.util.concurrent.TimeUnit.MILLISECONDS) }
             return
         }
@@ -230,9 +233,18 @@ class Receiver(
         if (camWaiting.get() != null && camBusy.compareAndSet(false, true)) later(::sendCamTurn)
     }
 
+    /** The picture's pieces, then its spare packets. */
+    private fun camPackets(picture: ByteArray): List<ByteArray> {
+        camCount = (picture.size + Prs.SHARD - 1) / Prs.SHARD
+        return List(camCount) { picture.copyOfRange(it * Prs.SHARD, minOf(picture.size, (it + 1) * Prs.SHARD)) } +
+            CamSpares.of(picture, if (camSpare) camSparePercent else 0)
+    }
+
     /** The host's answer to a probe says how the way up is doing: the camera's pictures follow it. */
     private fun followCam(nowUs: Long, sent: Int, lost: Int) {
         rttLeastUs = minOf(rttLeastUs, rttUs)
+        camSpares.answer(nowUs, sent, lost)
+        camSparePercent = camSpares.percent(nowUs)
         if (nowUs - camSentUs > 2_000_000) { camRate = null; camStep = if (rttLeastUs < NEAR_US) CamRate.STEPS[0] else CamRate.STEPS[3]; return }
         val rate = camRate ?: CamRate(rttLeastUs < NEAR_US, nowUs).also { camRate = it }
         camStep = rate.answer(nowUs, sent, lost, (rttUs / 1000).toInt())

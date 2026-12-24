@@ -23,21 +23,29 @@ struct Partial {
     first: Instant,
 }
 
-/// Puts camera frames back together. Frames that lose a piece are dropped: the next one follows
-/// in 33 ms, and a camera picture repeated or skipped once is not noticed.
+/// Puts camera frames back together, from their spare packets too when the client sends some. Frames
+/// that lose more are dropped: the next one follows in 33 ms, and a camera picture repeated or
+/// skipped once is not noticed.
 #[derive(Default)]
 pub struct Assembler {
     partial: BTreeMap<u32, Partial>,
     /// The newest frame handed out: older ones that complete later are stale.
     last: Option<(u32, Instant)>,
     pub dropped: u64,
+    /// Frames that only their spare packets saved.
+    pub saved: u64,
 }
 
 impl Assembler {
-    /// One CAM packet: frame number, piece index, piece count, plaintext. A whole frame's JPEG
+    /// One CAM packet: frame number, piece index (spare packets go on from the count), piece count,
+    /// plaintext. A whole frame's JPEG
     /// (without its `captureUs`) comes back once its last piece arrives.
     pub fn push(&mut self, frame: u32, frag: u16, count: u16, data: &[u8]) -> Option<Vec<u8>> {
-        if count == 0 || count > MOST_CHUNKS || frag >= count || data.is_empty() || data.len() > CHUNK {
+        if count == 0 || count > MOST_CHUNKS || frag >= count.saturating_mul(2) || data.is_empty() {
+            return None;
+        }
+        // Spare packets are numbered on from the last piece.
+        if data.len() > if frag < count { CHUNK } else { CHUNK + 3 } {
             return None;
         }
         let now = Instant::now();
@@ -56,7 +64,9 @@ impl Assembler {
             return None;
         }
         p.pieces.insert(frag, data.to_vec());
-        if p.pieces.len() < count as usize {
+        let all = p.pieces.range(..count).count() == count as usize;
+        let restored = if all { None } else { secpar_stream::camera::restore(count, &p.pieces) };
+        if !all && restored.is_none() {
             if self.partial.len() > 4 {
                 // Pieces of many frames at once: the oldest will not make it.
                 let oldest = *self.partial.keys().next().unwrap();
@@ -71,7 +81,8 @@ impl Assembler {
         self.partial.retain(|n, _| *n > frame);
         self.dropped += (before - self.partial.len()) as u64;
         self.last = Some((frame, now));
-        let whole: Vec<u8> = p.pieces.into_values().flatten().collect();
+        self.saved += restored.is_some() as u64;
+        let whole = restored.unwrap_or_else(|| p.pieces.into_values().take(count as usize).flatten().collect());
         let jpeg = whole.get(8..)?;
         // A JPEG starts FF D8; anything else is not shown.
         (jpeg.len() > 4 && jpeg[0] == 0xFF && jpeg[1] == 0xD8).then(|| jpeg.to_vec())
@@ -128,6 +139,31 @@ mod tests {
     }
 
     #[test]
+    fn spare_packets_stand_in_for_lost_pieces() {
+        let frame = jpeg(58_000);
+        let mut whole = 7u64.to_be_bytes().to_vec();
+        whole.extend_from_slice(&frame);
+        let mut packets = split(7, &frame);
+        let count = packets.len() as u16;
+        packets.extend(secpar_stream::camera::spares(&whole, 10));
+        let mut a = Assembler::default();
+        let mut shown = 0;
+        for n in 0..20u32 {
+            for (i, p) in packets.iter().enumerate() {
+                // Four pieces of every picture are lost, others each time.
+                if (0..4).any(|l| (n as usize * 7 + l * 11) % count as usize == i) {
+                    continue;
+                }
+                if let Some(got) = a.push(n, i as u16, count, p) {
+                    assert_eq!(got, frame);
+                    shown += 1;
+                }
+            }
+        }
+        assert_eq!((shown, a.saved), (20, 20));
+    }
+
+    #[test]
     fn a_client_that_counts_from_zero_again_is_shown_at_once() {
         let mut a = Assembler::default();
         let one = split(1, &jpeg(900));
@@ -145,6 +181,8 @@ mod tests {
     fn nonsense_is_refused() {
         let mut a = Assembler::default();
         assert_eq!(a.push(1, 3, 3, &[1]), None);
+        assert_eq!(a.push(1, 3, 3, &[60; CHUNK + 3]), None);
+        assert_eq!(a.push(1, 6, 3, &[10; CHUNK + 3]), None);
         assert_eq!(a.push(1, 0, 0, &[1]), None);
         assert_eq!(a.push(1, 0, 1, &[0u8; 20]), None, "not a JPEG");
     }

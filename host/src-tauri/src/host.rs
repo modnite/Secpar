@@ -102,7 +102,7 @@ impl Handlers for Host {
     }
 
     fn caps(&self) -> Vec<String> {
-        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe", "liverate", "latecand"].map(String::from).to_vec();
+        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe", "liverate", "latecand", "camspare"].map(String::from).to_vec();
         let edits = { let st = self.store.lock().unwrap(); st.config().allow_files && st.config().allow_file_edits };
         if edits {
             c.push("fsedit".into());

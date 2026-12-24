@@ -3681,6 +3681,7 @@ dependencies = [
  "ring",
  "rustls-platform-verifier",
  "secpar-network",
+ "secpar-stream",
  "serde",
  "serde_json",
  "tokio",

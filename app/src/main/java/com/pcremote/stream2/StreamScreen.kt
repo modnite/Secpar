@@ -189,6 +189,7 @@ fun StreamScreen(
                 } },
                 guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
                 pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true,
+                camSpare = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("camspare") == true,
                 context = ctx.applicationContext, pcId = session.pc.id)
             hostPublic.filter { it.first == ready.session }.forEach { created.addPublic(it.second) }
             created.setMuted(toolbar.muted || !shown); created.setVolume(toolbar.volume)

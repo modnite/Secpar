@@ -1,8 +1,11 @@
 //! A client's camera on its way to the host: which pictures are taken from the camera ([Pace]), how
-//! big they are for what the way up can carry ([Rate]), and how their numbers go on when another
-//! camera takes over ([Numbers]). Android has the same rules in CamRate.kt.
+//! big they are for what the way up can carry ([Rate]), the spare packets that go with them
+//! ([Spares], [spares], [restore]), and how their numbers go on when another camera takes over
+//! ([Numbers]). Android has the same rules in CamRate.kt.
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+
+use super::{fec, SHARD};
 
 /// JPEG quality and pictures a second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +126,97 @@ impl Pace {
     }
 }
 
+/// Whether spare packets go with the pictures, and how many: none on a clean way up, as they would
+/// only take room there.
+#[derive(Debug, Default)]
+pub struct Spares {
+    lost_at: Option<Instant>,
+    share: VecDeque<(Instant, u32, u32)>,
+}
+
+impl Spares {
+    /// Without a lost packet for this long they stop.
+    const KEEP: Duration = Duration::from_secs(60);
+    /// The loss is looked at over this long.
+    const LOOK: Duration = Duration::from_secs(5);
+
+    /// One probe answer, as for [Rate::answer].
+    pub fn answer(&mut self, now: Instant, sent: u32, lost: u32) {
+        if lost > 0 {
+            self.lost_at = Some(now);
+        }
+        self.share.push_back((now, sent, lost));
+        while self.share.front().is_some_and(|(t, _, _)| now.duration_since(*t) > Self::LOOK) {
+            self.share.pop_front();
+        }
+    }
+
+    /// Spare packets for every hundred of a picture.
+    pub fn percent(&self, now: Instant) -> u8 {
+        if !self.lost_at.is_some_and(|t| now.duration_since(t) < Self::KEEP) {
+            return 0;
+        }
+        let (sent, lost) = self.share.iter().fold((0, 0), |(s, l), (_, sent, lost)| (s + sent, l + lost));
+        if lost * 100 >= sent.max(1) * 2 { 25 } else { 10 }
+    }
+}
+
+/// The spare packets for one picture (`captureUs` and all): the percentage they were made with, the
+/// length of the picture's last piece, one shard of parity.
+pub fn spares(picture: &[u8], percent: u8) -> Vec<Vec<u8>> {
+    if percent == 0 || picture.is_empty() {
+        return vec![];
+    }
+    let (k, shards) = fec::shards(picture, percent as usize);
+    let last = (picture.len() - (k - 1) * SHARD) as u16;
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (kb, mb) in fec::layout(k, percent as usize) {
+        for shard in &shards[at + kb..at + kb + mb] {
+            let mut packet = Vec::with_capacity(3 + SHARD);
+            packet.push(percent);
+            packet.extend_from_slice(&last.to_be_bytes());
+            packet.extend_from_slice(shard);
+            out.push(packet);
+        }
+        at += kb + mb;
+    }
+    out
+}
+
+/// The picture of `count` pieces from the pieces and spare packets that came, by their numbers;
+/// spare packets are numbered on from `count`. None while there are too few.
+pub fn restore(count: u16, got: &std::collections::BTreeMap<u16, Vec<u8>>) -> Option<Vec<u8>> {
+    let k = count as usize;
+    let (_, spare) = got.range(count..).next()?;
+    if got.len() < k || spare.len() != 3 + SHARD || !(1..=50).contains(&spare[0]) {
+        return None;
+    }
+    let (percent, last) = (spare[0] as usize, u16::from_be_bytes([spare[1], spare[2]]) as usize);
+    if last == 0 || last > SHARD {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(got.len());
+    let (mut data, mut parity) = (0u16, count);
+    for (kb, mb) in fec::layout(k, percent) {
+        for _ in 0..kb {
+            parts.push(got.get(&data).map(|p| {
+                let mut p = p.clone();
+                p.resize(SHARD, 0);
+                p
+            }));
+            data += 1;
+        }
+        for _ in 0..mb {
+            parts.push(got.get(&parity).filter(|p| p[..3] == spare[..3]).map(|p| p[3..].to_vec()));
+            parity += 1;
+        }
+    }
+    let mut whole = fec::rebuild(k, percent, parts)?;
+    whole.truncate((k - 1) * SHARD + last);
+    Some(whole)
+}
+
 /// Every capture counts its packets from 0. The host drops what is older than the newest it has
 /// shown, so a second capture in the same stream goes on where the one before it stopped.
 #[derive(Debug, Default)]
@@ -224,6 +318,46 @@ mod tests {
         assert_eq!(rate.step(), STEPS[6]);
         run(&mut rate, t, 200, 0, 90);
         assert_eq!(rate.step(), STEPS[0]);
+    }
+
+    #[test]
+    fn spare_packets_start_with_the_first_loss_and_stop_after_a_clean_minute() {
+        let t = Instant::now();
+        let mut s = Spares::default();
+        s.answer(t, 100, 0);
+        assert_eq!(s.percent(t), 0);
+        s.answer(t, 200, 1);
+        assert_eq!(s.percent(t), 10);
+        s.answer(t, 100, 20);
+        assert_eq!(s.percent(t), 25);
+        let later = t + Duration::from_secs(30);
+        s.answer(later, 100, 0);
+        assert_eq!(s.percent(later), 10);
+        assert_eq!(s.percent(t + Duration::from_secs(61)), 0);
+    }
+
+    #[test]
+    fn a_picture_comes_back_from_its_spare_packets() {
+        for size in [1, 900, SHARD, SHARD + 1, 40_000, 58_000, 200_000] {
+            let picture: Vec<u8> = (0..size).map(|i| (i * 31 + i / 700) as u8).collect();
+            let count = size.div_ceil(SHARD) as u16;
+            for percent in [10, 25] {
+                let spare = spares(&picture, percent);
+                let mut got: std::collections::BTreeMap<u16, Vec<u8>> = picture.chunks(SHARD).map(<[u8]>::to_vec).chain(spare).enumerate().map(|(i, p)| (i as u16, p)).collect();
+                got.remove(&(count - 1));
+                assert_eq!(restore(count, &got).as_deref(), Some(&picture[..]), "{size} bytes, {percent}%");
+                got.remove(&count);
+                got.remove(&0);
+                if count <= 10 {
+                    assert_eq!(restore(count, &got), None, "too few came");
+                }
+            }
+        }
+        assert!(spares(&[1], 0).is_empty());
+        // Android makes the same ones (CamRateTest.kt).
+        let picture: Vec<u8> = (0..80_000).map(|i| (i * 31 + i / 700) as u8).collect();
+        let sum = spares(&picture, 10).iter().flatten().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(*b as u32));
+        assert_eq!((spares(&picture, 10).len(), sum), (8, 914_941_696));
     }
 
     #[test]

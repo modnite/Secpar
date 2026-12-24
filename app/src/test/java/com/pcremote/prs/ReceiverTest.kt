@@ -245,6 +245,14 @@ class ReceiverTest {
         }
         assertEquals(CamRate.STEPS[0], after(1_000_000, 3, 0))
         assertEquals(CamRate.STEPS[6], after(10_000_000, 4, 80))
+        // Packets get lost: spare ones go along, once the host says it takes them.
+        r.flush(); Thread.sleep(50); t.sent.clear()
+        r.sendCam(ByteArray(3000)); Thread.sleep(100); r.flush()
+        assertEquals(listOf(0, 1, 2), sentOf(Prs.CAM).map { it.first.frag })
+        t.sent.clear(); r.camSpare = true
+        r.sendCam(ByteArray(3000)); Thread.sleep(100); r.flush()
+        assertEquals(listOf(0, 1, 2, 3), sentOf(Prs.CAM).map { it.first.frag })
+        assertEquals(listOf(3, 3, 3, 3), sentOf(Prs.CAM).map { it.first.count })
     }
 
     private class PathTransport : Transport {

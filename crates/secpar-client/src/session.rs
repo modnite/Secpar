@@ -590,27 +590,30 @@ pub fn packed(frame: [usize; 2], stream: [usize; 2]) -> bool {
 struct CamOut {
     number: u32,
     picture: Vec<u8>,
+    /// For hosts that list `camspare`, while packets get lost ([camera::Spares]).
+    spares: Vec<Vec<u8>>,
     sent: usize,
     burst: usize,
 }
 impl CamOut {
     /// Ticks (5 ms) one picture goes out over.
     const TICKS: usize = 4;
-    fn take(&mut self, number: u32, picture: Vec<u8>) {
+    fn take(&mut self, number: u32, picture: Vec<u8>, spare_percent: u8) {
         let count = picture.len().div_ceil(CAM_PIECE);
         // The host refuses a picture in more pieces than this.
         if count > 2048 { return; }
-        *self = CamOut { number, burst: count.div_ceil(Self::TICKS), picture, sent: 0 };
+        let spares = camera::spares(&picture, spare_percent);
+        *self = CamOut { number, burst: (count + spares.len()).div_ceil(Self::TICKS), picture, spares, sent: 0 };
     }
     fn next(&mut self, r: &mut Receiver, peer: &Peer) -> Result<(), String> { self.send(r, peer, self.burst) }
     fn send(&mut self, r: &mut Receiver, peer: &Peer, most: usize) -> Result<(), String> {
         let count = self.picture.len().div_ceil(CAM_PIECE);
-        for (i, piece) in self.picture.chunks(CAM_PIECE).enumerate().skip(self.sent).take(most) {
+        for (i, piece) in self.picture.chunks(CAM_PIECE).chain(self.spares.iter().map(Vec::as_slice)).enumerate().skip(self.sent).take(most) {
             let packet = r.seal_piece(Type::Cam, self.number, i as u16, count as u16, piece).ok_or("Stream packet sequence exhausted; reconnect to rekey")?;
             peer.send(&packet);
             self.sent = i + 1;
         }
-        if self.sent == count { self.picture.clear(); self.sent = 0; }
+        if self.sent == count + self.spares.len() { self.picture.clear(); self.spares.clear(); self.sent = 0; }
         Ok(())
     }
 }
@@ -737,6 +740,7 @@ pub async fn run_with(
     let (mut mic_numbers, mut cam_numbers) = (camera::Numbers::default(), camera::Numbers::default());
     let mut cam_out = CamOut::default();
     let mut cam_rate = None::<camera::Rate>;
+    let mut cam_spares = camera::Spares::default();
     let mut rumble=[(0u8,0u8);4];
     let (mut stats_at,mut stats_bytes,mut stats_frames,mut rtt_known)=(Instant::now(),0u64,0u32,false);
     // Every 10 s into the connection log ("Send logs"): what this device received and asked for.
@@ -825,7 +829,8 @@ pub async fn run_with(
                 Some((number,frame))=>if let Some(r)=receiver.as_mut(){
                     // What is left of the picture before this one goes first.
                     cam_out.send(r,&peer,usize::MAX)?;
-                    cam_out.take(cam_numbers.number(number),frame);
+                    let spare=if conn.caps.iter().any(|c|c=="camspare") {cam_spares.percent(Instant::now())} else {0};
+                    cam_out.take(cam_numbers.number(number),frame,spare);
                     cam_out.next(r,&peer)?;
                 },
                 None=>cam_feed=None,
@@ -981,7 +986,7 @@ pub async fn run_with(
                         }
                     },
                     Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{let ms=((now-echo)/1000).min(u16::MAX as u64) as u16;if !packet.relayed && peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)){if !host_relays.contains(&packet.from){direct_paths.answer(packet.from,ms);}}else{paths.other(ms);}}},
-                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let (sent,lost)=up_loss.on_answer(&plain[16..]);if let Some(change)=peer.marks.report(&peer.socket,sent,lost) {marks_note(&conn.computer.id,change);}if let Some(again)=inputs.on_answer(&plain[16..],Instant::now()){emit(r,&peer,Type::Input,again)?;}let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_least=rtt_least.min(rtt);rtt_window.add(now-echo);if cam_feed.is_some() {
+                    Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let (sent,lost)=up_loss.on_answer(&plain[16..]);if let Some(change)=peer.marks.report(&peer.socket,sent,lost) {marks_note(&conn.computer.id,change);}if let Some(again)=inputs.on_answer(&plain[16..],Instant::now()){emit(r,&peer,Type::Input,again)?;}let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_least=rtt_least.min(rtt);rtt_window.add(now-echo);cam_spares.answer(Instant::now(),sent,lost);if cam_feed.is_some() {
                         let rate=cam_rate.get_or_insert_with(||camera::Rate::new(peer.confirmed.is_some_and(|c|!relayed_by(&host_relays,c)&&is_local(c.0.ip())),Instant::now()));
                         let before=rate.step();let step=rate.answer(Instant::now(),sent,lost,rtt);crate::camera::set(step);
                         if step!=before {crate::connlog::note("cam","client",&format!("quality {} at {} fps",step.quality,step.fps),0);}

@@ -71,6 +71,54 @@ class CamRate(near: Boolean, nowUs: Long) {
 }
 
 /**
+ * Whether spare packets go with the pictures, and how many: none on a clean way up, as they would only
+ * take room there. As `Spares` and `spares` in crates/secpar-stream/src/camera.rs.
+ */
+class CamSpares {
+    private var lostAtUs = Long.MIN_VALUE / 2
+    private val share = ArrayDeque<Triple<Long, Int, Int>>()
+
+    fun answer(nowUs: Long, sent: Int, lost: Int) {
+        if (lost > 0) lostAtUs = nowUs
+        share.addLast(Triple(nowUs, sent, lost))
+        while (nowUs - share.first().first > LOOK_US) share.removeFirst()
+    }
+
+    /** Spare packets for every hundred of a picture. */
+    fun percent(nowUs: Long): Int = when {
+        nowUs - lostAtUs >= KEEP_US -> 0
+        share.sumOf { it.third } * 100 >= maxOf(share.sumOf { it.second }, 1) * 2 -> 25
+        else -> 10
+    }
+
+    companion object {
+        /** Without a lost packet for this long they stop. */
+        private const val KEEP_US = 60_000_000L
+        /** The loss is looked at over this long. */
+        private const val LOOK_US = 5_000_000L
+
+        /** One picture's spare packets: the percentage, the length of its last piece, one shard of parity. */
+        fun of(picture: ByteArray, percent: Int): List<ByteArray> {
+            if (percent == 0 || picture.isEmpty()) return emptyList()
+            val k = (picture.size + Prs.SHARD - 1) / Prs.SHARD
+            val last = picture.size - (k - 1) * Prs.SHARD
+            val out = ArrayList<ByteArray>()
+            var at = 0
+            for ((kb, mb) in Prs.layout(k, percent)) {
+                val shards = Array(kb + mb) { ByteArray(Prs.SHARD) }
+                for (i in 0 until kb) {
+                    picture.copyInto(shards[i], 0, at, minOf(picture.size, at + Prs.SHARD))
+                    at += Prs.SHARD
+                }
+                ReedSolomon.of(kb, mb).encode(shards)
+                for (i in kb until kb + mb) out += byteArrayOf(percent.toByte(), (last shr 8).toByte(), last.toByte()) + shards[i]
+            }
+            return out
+        }
+    }
+}
+
+/**
  * Picks the pictures to send so that they come [CamStep.fps] a second. A camera's own pictures never
  * come evenly, so one a little early still counts; a fixed gap dropped every such picture.
  */
