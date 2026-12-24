@@ -468,6 +468,7 @@ pub(crate) fn evdev_key(vk: u32) -> Option<i32> {
         0xc0 => 41,
         0xdb => 26,
         0xdc => 43,
+        0xe2 => 86,
         0xdd => 27,
         0xde => 40,
         0xe2 => 86,

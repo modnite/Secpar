@@ -416,6 +416,7 @@ class MainActivity : ComponentActivity() {
             }
             return true
         }
+        if (capture?.forwarding == true && com.pcremote.stream2.DesktopInput.isMouseKey(event)) return true
         if (capture?.forwarding == true && desktopInput?.key(event) == true) return true
         val up = when (event.keyCode) {
             android.view.KeyEvent.KEYCODE_VOLUME_UP -> true

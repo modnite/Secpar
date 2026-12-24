@@ -15,7 +15,7 @@ class DesktopInput(private val send: (Msg) -> Unit) {
 
     fun key(e: KeyEvent): Boolean {
         if (!e.isFromSource(InputDevice.SOURCE_KEYBOARD) || e.device?.isVirtual != false) return false
-        val vk = virtualKey(e.keyCode) ?: return false
+        val vk = virtualKey(e.keyCode, e.scanCode) ?: return false
         when (e.action) {
             KeyEvent.ACTION_DOWN -> { keys.add(vk); send(Msg.Key(vk, true)) }
             KeyEvent.ACTION_UP -> { keys.remove(vk); send(Msg.Key(vk, false)) }
@@ -83,9 +83,17 @@ class DesktopInput(private val send: (Msg) -> Unit) {
                 19 to 0x26, 20 to 0x28, 21 to 0x25, 22 to 0x27,
                 59 to 0xA0, 60 to 0xA1, 113 to 0xA2, 114 to 0xA3, 57 to 0xA4, 58 to 0xA5,
                 117 to 0x5B, 118 to 0x5C, 115 to 0x14, 116 to 0x91, 143 to 0x90,
+        /** A mouse's side buttons also come as Back and Forward keys; the button itself already went to the computer. */
+        fun isMouseKey(e: KeyEvent) = (e.keyCode == KeyEvent.KEYCODE_BACK || e.keyCode == KeyEvent.KEYCODE_FORWARD) &&
+            (e.isFromSource(InputDevice.SOURCE_MOUSE) || e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE))
+
+        /** The key beside the left Shift on European keyboards has no key code of its own. */
+        internal fun virtualKey(k: Int, scan: Int): Int? = if (scan == SCAN_102ND) 0xE2 else virtualKey(k)
+        private const val SCAN_102ND = 86
+
                 55 to 0xBC, 56 to 0xBE, 69 to 0xBD, 70 to 0xBB, 71 to 0xDB, 72 to 0xDD,
                 73 to 0xDC, 74 to 0xBA, 75 to 0xDE, 76 to 0xBF, 68 to 0xC0,
-                154 to 0x6F, 155 to 0x6A, 156 to 0x6D, 157 to 0x6B, 158 to 0x6E, 160 to 13,
+                82 to 0x5D, 154 to 0x6F, 155 to 0x6A, 156 to 0x6D, 157 to 0x6B, 158 to 0x6E, 160 to 13,
                 120 to 0x2C, 121 to 0x13)[k]
         }
     }
