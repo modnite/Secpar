@@ -3,7 +3,8 @@
 # encoding is then about three times slower. Usage: check-openh264-asm.sh <target dir>/release
 set -eu
 found=0
-for log in "$1"/build/openh264-sys2-*/output; do
+# The second path is where cargo 1.101 and later keep it.
+for log in "$1"/build/openh264-sys2-*/output "$1"/build/openh264-sys2/*/run/stdout; do
   [ -f "$log" ] || continue
   found=1
   if grep -E "not using any assembly|NASM compilation disabled" "$log"; then
