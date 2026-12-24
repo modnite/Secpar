@@ -702,6 +702,7 @@ pub async fn run_with(
     let mut receiver = None::<Receiver>;
     let mut session_id = None;
     let mut peer_t = 0u64;
+    let mut cursor_seq = None::<u32>;
     let start = Instant::now();
     // NACKs, the frame gap wait and frame release run on this tick. Windows' default 15.6 ms
     // timer turned the 5 ms tick into 16 ms steps and released frames in batches.
@@ -917,7 +918,7 @@ pub async fn run_with(
                         let id=v["session"].as_u64().and_then(|v|u32::try_from(v).ok()).ok_or("Invalid stream session")?;
                         if session_id!=Some(id){
                             let key: [u8;32]=base64::engine::general_purpose::STANDARD.decode(v["key"].as_str().ok_or("Missing stream key")?).map_err(|_|"Invalid stream key")?.try_into().map_err(|_|"Invalid stream key length")?;
-                            receiver=Some(Receiver::new(&key,id));session_id=Some(id);high_seq=None;received=0;inputs=Default::default();
+                            receiver=Some(Receiver::new(&key,id));session_id=Some(id);high_seq=None;cursor_seq=None;received=0;inputs=Default::default();
                         }
                         if let Some(cands)=v["cands"].as_array(){peer.targets=cands.iter().filter_map(Value::as_str).filter_map(|s|s.parse().ok()).filter(SocketAddr::is_ipv4).take(32).collect();}
                         for (_,a) in late_targets.iter().filter(|(s,_)|*s==id as u64) {if !peer.targets.contains(a) {peer.targets.push(*a);}}
@@ -1020,7 +1021,11 @@ pub async fn run_with(
                         if step!=before {crate::connlog::note("cam","client",&if video {format!("{} kb/s at {} fps",step.kbps(720),step.video_fps)} else {format!("quality {} at {} fps",step.quality,step.fps)},0);}
                     } else if cam_rate.take().is_some() {crate::camera::set(camera::STEPS[0],false);}
                     delay.answer(now,now-echo,peer_t,plain.get(32..).unwrap_or_default());r.assembler.rtt=Duration::from_millis(rtt as u64);paths.current(rtt);}},
-                    Type::Cursor if plain.len()>=5=>events.emit(Event::Cursor{x:i16::from_be_bytes(plain[..2].try_into().unwrap()),y:i16::from_be_bytes(plain[2..4].try_into().unwrap()),visible:plain[4]!=0})?,
+                    // One that was overtaken on the way would put the pointer back where it was.
+                    Type::Cursor if plain.len()>=5 && cursor_seq.is_none_or(|n| (h.seq.wrapping_sub(n) as i32) > 0)=>{
+                        cursor_seq=Some(h.seq);
+                        events.emit(Event::Cursor{x:i16::from_be_bytes(plain[..2].try_into().unwrap()),y:i16::from_be_bytes(plain[2..4].try_into().unwrap()),visible:plain[4]!=0})?
+                    },
                     // A stream this device just asked to restart (full colour, another screen) says goodbye
                     // on its way out; the new one follows on the control connection.
                     Type::Bye if restart_at.is_some_and(|t|t.elapsed()<Duration::from_secs(5))=>{},

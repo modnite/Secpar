@@ -74,6 +74,8 @@ class Receiver(
     private val sendLock = Any()
     private var seq = 0
     private val input = InputSender()
+    private val moves = MovePace()
+    private var cursorSeq = 0
     private val assembler = FrameAssembler(::delivered, ::requestIdr, ::requestResend, onRecover = ::requestSweep)
     private val queue = QueueDelay()
     private var queuePath = 0
@@ -340,7 +342,9 @@ class Receiver(
                 if (gap == null || gap >= 0) lastAudioId = piece.id
                 listener.onAudio(piece)
             }
-            Prs.CURSOR -> if (plain.size >= 5) {
+            // One that was overtaken on the way would put the pointer back where it was.
+            Prs.CURSOR -> if (plain.size >= 5 && (!_cursorKnown.value || h.seq - cursorSeq > 0)) {
+                cursorSeq = h.seq
                 val b = ByteBuffer.wrap(plain)
                 _cursor.value = Cursor(b.getShort(0).toInt(), b.getShort(2).toInt(), plain[4].toInt() != 0)
                 _cursorKnown.value = true

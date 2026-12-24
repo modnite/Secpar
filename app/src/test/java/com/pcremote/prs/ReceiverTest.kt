@@ -455,6 +455,14 @@ class ReceiverTest {
         assertTrue(probesBetween(5_100_000, 6_100_000) >= 5)
     }
 
+    @Test fun anOvertakenPointerReportIsDropped() {
+        fun cursor(x: Int, seq: Int) = fromHost(Header(Prs.CURSOR), java.nio.ByteBuffer.allocate(5).putShort(x.toShort()).putShort(7).put(1).array(), 0, seq)
+        cursor(10, 5); cursor(30, 7); cursor(20, 6)
+        assertEquals(Cursor(30, 7, true), r.cursor.value)
+        cursor(40, 8)
+        assertEquals(40, r.cursor.value.x)
+    }
+
     @Test fun sendsLastThreeEvents() {
         for (dx in 1..4) r.sendInput(Msg.MouseMove(dx, 0))
         r.flush()
