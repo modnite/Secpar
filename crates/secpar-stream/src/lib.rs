@@ -1,11 +1,13 @@
 //! PRS: Secpar Stream protocol (docs/stream-protocol.md): header, crypto, FEC, framing.
 
+pub mod camera;
 pub mod crypt;
 pub mod fec;
 pub mod frame;
 mod gf;
 pub mod header;
 pub mod nack;
+pub mod picture;
 pub mod sound;
 pub mod timing;
 pub mod delay;

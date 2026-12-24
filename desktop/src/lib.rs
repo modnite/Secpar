@@ -27,6 +27,7 @@ mod gpu;
 mod audio;
 mod audio_worker;
 mod cam;
+mod device_test;
 mod mic;
 mod design;
 mod dialogs;
@@ -147,6 +148,12 @@ fn kick_text(name: Option<&str>) -> String {
 
 fn connecting_text(name: Option<&str>) -> String {
     format!("Connecting to {}…", name.filter(|n| !n.is_empty()).unwrap_or("the computer"))
+}
+
+/// Why the microphone or camera stopped, named once: "Camera: Another app is using it", but not
+/// "Camera: The camera stopped".
+fn device_text(device: &str, why: String) -> String {
+    if why.to_lowercase().contains(&device.to_lowercase()) { why } else { format!("{device}: {why}") }
 }
 
 #[cfg(test)]
@@ -352,6 +359,8 @@ struct App {
     mic: Option<mic::Capture>,
     /// The person turned this device's camera on for this stream (the host may still refuse).
     cam_asked: bool,
+    /// The height the host made its camera with.
+    cam_made: u32,
     /// The camera being captured and sent, once the host made its virtual camera ready.
     cam: Option<cam::Capture>,
     /// The stream's frames carry 4:4:4 packed.
@@ -363,6 +372,8 @@ struct App {
     switching: Option<switch::Switching>,
     /// The line about a switch that failed, which fades.
     switch_failed: Option<(String, Instant)>,
+    /// What went wrong with the microphone or camera, shown under the bar for a moment.
+    stream_note: Option<(icons::Icon, String, Instant)>,
     /// The account's id for the streamed computer; its credential carries the host's own id.
     streamed_id: Option<String>,
     computer: Option<Computer>,
@@ -593,6 +604,7 @@ impl App {
             mic_asked: false,
             mic: None,
             cam_asked: false,
+            cam_made: 720,
             cam: None,
             events: None,
             computer: None,
@@ -639,6 +651,7 @@ impl App {
             held_events: vec![],
             switching: None,
             switch_failed: None,
+            stream_note: if cfg!(feature = "ui-review") { std::env::var("SECPAR_REVIEW_NOTE").ok().map(|t| (if t.starts_with('M') { icons::Icon::Mic } else { icons::Icon::Video }, t, Instant::now())) } else { None },
             streamed_id: None,
             awake: None,
             awake_tried: false,
@@ -952,6 +965,11 @@ impl App {
             self.send(Command::Mic(true));
         }
     }
+    /// Something about the stream to tell: a line under the bar for a moment, and in the menu.
+    fn say(&mut self, icon: icons::Icon, text: String) {
+        self.stream_note = Some((icon, text.clone(), Instant::now()));
+        self.notice = Some(text);
+    }
     /// A source picked in the stream bar: saved as the setting, and a running capture moves to it
     /// at once (the host's device stays; only what feeds it changes).
     fn pick_source(&mut self, camera: bool, name: String) {
@@ -962,7 +980,7 @@ impl App {
             if self.cam.take().is_some() {
                 let (feed,frames)=mpsc::channel(2);
                 self.send(Command::CamFeed(frames));
-                self.cam=Some(cam::Capture::start(feed,self.client.cam_source.clone()));
+                self.cam=Some(cam::Capture::start(feed,self.client.cam_source.clone(),self.cam_made));
             }
         } else {
             if self.client.mic_source == name { return; }
@@ -971,7 +989,7 @@ impl App {
             if self.mic.take().is_some() {
                 let (feed,packets)=mpsc::channel(8);
                 self.send(Command::MicFeed(packets));
-                self.mic=Some(mic::Capture::start(feed,self.client.mic_source.clone()));
+                self.mic=Some(mic::Capture::start(feed,self.client.mic_source.clone(),self.client.mic_cleaning));
             }
         }
     }
@@ -979,10 +997,10 @@ impl App {
     fn toggle_cam(&mut self) {
         if std::mem::take(&mut self.cam_asked) {
             self.cam=None;
-            self.send(Command::Cam(false));
+            self.send(Command::Cam(None));
         } else {
             self.cam_asked=true;
-            self.send(Command::Cam(true));
+            self.send(Command::Cam(Some(self.client.cam_height)));
         }
     }
     fn send(&mut self, command: Command) {
@@ -1325,10 +1343,11 @@ impl App {
             self.audio_route.output(None);self.audio=None;self.audio_error=Some("Audio output stopped".into());
         }
         if let Some(problem)=self.mic.as_ref().and_then(|m|m.problem()) {
-            self.mic=None;self.mic_asked=false;self.send(Command::Mic(false));self.notice=Some(format!("Microphone: {problem}"));
+            self.mic=None;self.mic_asked=false;self.send(Command::Mic(false));self.say(icons::Icon::Mic,device_text("Microphone",problem));
         }
+        if let Some(name)=self.mic.as_ref().and_then(|m|m.moved()) {self.say(icons::Icon::Mic,format!("Microphone: {name}"));}
         if let Some(problem)=self.cam.as_ref().and_then(|c|c.problem()) {
-            self.cam=None;self.cam_asked=false;self.send(Command::Cam(false));self.notice=Some(format!("Camera: {problem}"));
+            self.cam=None;self.cam_asked=false;self.send(Command::Cam(None));self.say(icons::Icon::Video,device_text("Camera",problem));
         }
         self.follow_switch(ctx);
         let mut messages = std::mem::take(&mut self.held_events);
@@ -1367,23 +1386,23 @@ impl App {
                 Event::Mic{on:true,..} => if self.mic_asked && self.mic.is_none() {
                     let (feed,packets)=mpsc::channel(8);
                     self.send(Command::MicFeed(packets));
-                    self.mic=Some(mic::Capture::start(feed,self.client.mic_source.clone()));
+                    self.mic=Some(mic::Capture::start(feed,self.client.mic_source.clone(),self.client.mic_cleaning));
                 },
                 Event::Mic{on:false,reason} => {
                     self.mic=None;
-                    if std::mem::take(&mut self.mic_asked) {if let Some(reason)=reason {self.notice=Some(format!("Microphone: {reason}"));}}
+                    if std::mem::take(&mut self.mic_asked) {if let Some(reason)=reason {self.say(icons::Icon::Mic,device_text("Microphone",reason));}}
                 },
-                Event::Cam{on:true,..} => if self.cam_asked && self.cam.is_none() {
+                Event::Cam{on:true,height,..} => {self.cam_made=height; if self.cam_asked && self.cam.is_none() {
                     let (feed,frames)=mpsc::channel(2);
                     self.send(Command::CamFeed(frames));
-                    self.cam=Some(cam::Capture::start(feed,self.client.cam_source.clone()));
-                },
-                Event::Cam{on:false,reason} => {
+                    self.cam=Some(cam::Capture::start(feed,self.client.cam_source.clone(),height));
+                }},
+                Event::Cam{on:false,reason,..} => {
                     self.cam=None;
-                    if std::mem::take(&mut self.cam_asked) {if let Some(reason)=reason {self.notice=Some(format!("Camera: {reason}"));}}
+                    if std::mem::take(&mut self.cam_asked) {if let Some(reason)=reason {self.say(icons::Icon::Video,device_text("Camera",reason));}}
                 },
                 Event::Managed(on) => { self.managed_stream=on; }
-                Event::Notice(text) => self.notice=Some(text),
+                Event::Notice(text) => self.say(icons::Icon::Display,text),
                 Event::Audio{sound,received_at} => {
                     // A covered window may resume with a few old events queued.
                     // Skip stale compressed audio instead of replaying it late.

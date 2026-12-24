@@ -100,8 +100,8 @@ object CamSources {
         }
         val order = listOf(CameraCharacteristics.LENS_FACING_FRONT, CameraCharacteristics.LENS_FACING_BACK)
         return listOf(Source(AUTOMATIC, "Automatic (front)")) +
-            named.sortedBy { order.indexOf(it.first).let { i -> if (i < 0) 9 else i } }.map { Source(it.second, it.third) }
+            named.sortedBy { order.indexOf(it.first).let { i -> if (i < 0) 9 else i } }.map { Source(it.second, it.third) } + UsbCams.list(ctx)
     }
 
-    fun label(ctx: Context, id: String): String = list(ctx).firstOrNull { it.id == id }?.label ?: "Automatic (front)"
+    fun label(ctx: Context, id: String): String = list(ctx).firstOrNull { it.id == id }?.label ?: "Not connected"
 }

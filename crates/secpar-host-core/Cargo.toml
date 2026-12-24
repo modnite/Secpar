@@ -8,6 +8,8 @@ publish = false
 
 [dependencies]
 secpar-network = { path = "../secpar-network" }
+secpar-stream = { path = "../secpar-stream" }
+secpar-cam264 = { path = "../secpar-cam264" }
 base64 = "0.23.1"
 ring = "0.17.14"
 rustls-platform-verifier = "0.7.1"

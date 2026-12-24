@@ -268,7 +268,7 @@ pub fn verdict(m: &ClientMsg, gate: &Gate) -> Verdict {
         // Browsing this computer's files: only when the owner lets this friend.
         FsList { .. } | FsGet { .. } => if gate.has("browse") && gate.has("files") { Allow } else { Deny },
         // Sending a microphone to this computer: only when the owner lets this friend.
-        DevStart { kind } => need(device_permission(kind)),
+        DevStart { kind, .. } => need(device_permission(kind)),
         // Stopping always passes, so taking the permission away never leaves a device running.
         DevStop { .. } => Allow,
         // Changing files on the host: owner devices only. No friend grant carries it yet.
@@ -293,7 +293,7 @@ pub fn out_allowed(m: &ServerMsg, gate: &Gate) -> bool {
         Clip { .. } => gate.has("clipboard"),
         FileReady { .. } | FileDone { .. } | FileError { .. } | FileOffer { .. } | FileEnd { .. } => gate.has("files"),
         Rumble { .. } => gate.has("gamepad"),
-        DevReady { kind } => gate.has(device_permission(kind)),
+        DevReady { kind, .. } | DevKey { kind } => gate.has(device_permission(kind)),
         ServerMsg::DevStop { .. } => true,
         StreamReady { .. } | StreamError { .. } | StreamDisplays { .. } | CursorShape { .. } | StreamCand { .. } => {
             gate.view()
@@ -521,12 +521,12 @@ mod tests {
 
     #[test]
     fn microphone_needs_the_mic_permission_but_stopping_never_does() {
-        let start = || ClientMsg::DevStart { kind: "mic".into() };
+        let start = || ClientMsg::DevStart { kind: "mic".into(), h: None };
         let stop = || ClientMsg::DevStop { kind: "mic".into() };
         let viewer = gate(&["view"], "view");
         assert!(matches!(verdict(&start(), &viewer), Verdict::Deny));
         assert!(allowed(stop(), &viewer));
-        assert!(!out_allowed(&ServerMsg::DevReady { kind: "mic".into() }, &viewer));
+        assert!(!out_allowed(&ServerMsg::DevReady { kind: "mic".into(), h: None }, &viewer));
         assert!(caps(&["stream".to_string(), "mic".to_string()], &viewer) == vec!["stream"]);
     }
 }

@@ -213,6 +213,15 @@ class ScreensRenderTest {
         home(HomeTab.SETTINGS, cards, AccountUi(ready = true))()
     }
 
+    private fun deviceTest(state: String): @Composable () -> Unit = {
+        com.pcremote.settings.ReviewDeviceTest.state = state
+        androidx.compose.runtime.DisposableEffect(state) { onDispose { com.pcremote.settings.ReviewDeviceTest.state = "" } }
+        Column(Modifier.fillMaxSize().background(com.pcremote.ui.theme.LocalMidnight.current.bg).padding(16.dp)) {
+            com.pcremote.settings.DeviceRow("Microphone", false, "", MICS[0].label, MICS.map { it.label }) {}
+            com.pcremote.settings.DeviceRow("Camera", true, "", CAMS[0].label, CAMS.map { it.label }) {}
+        }
+    }
+
     @Composable private fun devicesAlone(top: Boolean) {
         com.pcremote.ui.components.ReviewHint.open = "dropdown:Microphone"
         Column(Modifier.fillMaxSize().background(com.pcremote.ui.theme.LocalMidnight.current.bg).padding(20.dp)) {
@@ -286,7 +295,13 @@ class ScreensRenderTest {
         "stream-pinned-page" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.STATS, x = 400, pinned = true),
         "stream-sound" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.AUDIO, x = 200),
         "dropdown-mic-settings" to devicesOpen("Microphone"),
+        // No dropdown open: the page with both tests as they look then.
+        "device-test-on" to deviceTest("on"),
+        "device-test-wait" to deviceTest("wait"),
+        "device-test-quiet" to deviceTest("quiet"),
+        "device-test-error" to deviceTest("error"),
         "dropdown-cam-settings" to devicesOpen("Camera"),
+        "dropdown-none-settings" to devicesOpen(""),
         "dropdown-mic-stream" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.MIC_SOURCE, x = 200),
         "dropdown-cam-stream" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.CAM_SOURCE, x = 200),
         // The pickers alone, so every size shows them whatever the page scroll: near the top (list below)
@@ -295,6 +310,8 @@ class ScreensRenderTest {
         "colour-picker" to { com.pcremote.settings.ColourPicker(0xFF3A7BD5, {}) {} },
         "dropdown-mic-top" to { devicesAlone(top = true) },
         "dropdown-mic-bottom" to { devicesAlone(top = false) },
+        "cam-missing" to overlay(menu = false, perf = true, note = "Camera: not connected"),
+        "cam-sources" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.CAM_SOURCE, x = 200),
         "dropdown-access-friends" to { com.pcremote.ui.components.ReviewHint.open = "dropdown:"; com.pcremote.ui.components.ReviewHint.friend = "jamie"; home(HomeTab.FRIENDS, cards, friendsFull)() },
     ) }
 
@@ -333,6 +350,8 @@ class ScreensRenderTest {
     }
 
     @Test fun phone() = render("phone", "w393dp-h852dp-port-xxhdpi")
+    @Test fun tallPhone() { if (System.getenv("SECPAR_SCREENS_ONLY") != null) render("tall", "w393dp-h1700dp-port-xhdpi") }
+    @Test fun tallSmall() { if (System.getenv("SECPAR_SCREENS_ONLY") != null) render("tallsmall", "w320dp-h1900dp-port-xhdpi") }
     @Test fun smallPhone() = render("small", "w320dp-h568dp-port-xhdpi")
     @Test fun landscape() = render("land", "w852dp-h393dp-land-xxhdpi")
     @Test fun smallLandscape() = render("smallland", "w640dp-h360dp-land-xhdpi")

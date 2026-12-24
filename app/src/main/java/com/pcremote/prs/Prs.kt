@@ -42,7 +42,7 @@ data class Header(val typ: Int, val flags: Int = 0, val k: Int = 0, val seq: Int
         fun decode(b: ByteArray, len: Int = b.size): Header? {
             if (len < 16 || (b[0].toInt() and 0xFF) shr 4 != Prs.VERSION) return null
             val typ = b[0].toInt() and 0x0F
-            if (typ !in 1..9) return null
+            if (typ !in 1..Prs.CAM) return null
             val bb = ByteBuffer.wrap(b, 0, 16)
             return Header(typ, b[1].toInt() and 0xFF, bb.getShort(2).toInt() and 0xFFFF, bb.getInt(4), bb.getInt(8),
                 bb.getShort(12).toInt() and 0xFFFF, bb.getShort(14).toInt() and 0xFFFF)

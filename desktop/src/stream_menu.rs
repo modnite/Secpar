@@ -444,27 +444,32 @@ impl App {
         self.stats_pin_bounds=Some(pin.response.rect);
         if pin.inner {self.client.stats_pinned=false;self.client.save();self.stats_pin_bounds=None;ctx.request_repaint();}
     }
-    /// Under the bar: the computer being connected to, or for a moment the one that did not answer.
+    /// Under the bar: the computer being connected to, or for a moment the one that did not answer or
+    /// what went wrong with the microphone or camera.
     fn switch_line(&mut self,ctx:&egui::Context,at:Pos2) {
         if self.switch_failed.as_ref().is_some_and(|(_,since)|since.elapsed()>=switch::NOTE_SHOW) {self.switch_failed=None;}
         // An open menu says it itself, on the computer's row.
         if self.stream_menu_open && self.switching.is_some() {return;}
-        let (text,failed)=match (&self.switching,&self.switch_failed) {
-            (Some(next),_)=>(next.line(),None),
-            (None,Some((text,since)))=>(text.clone(),Some(*since)),
-            (None,None)=>return,
+        let show=if cfg!(feature="ui-review") {f32::MAX} else {switch::NOTE_SECS};
+        if self.stream_note.as_ref().is_some_and(|(_,_,since)|since.elapsed().as_secs_f32()>=show) {self.stream_note=None;}
+        // (text, icon and how clearly it shows; none while it still connects)
+        let (text,note)=match (&self.switching,&self.switch_failed,&self.stream_note) {
+            (Some(next),..)=>(next.line(),None),
+            (None,Some((text,since)),_)=>(text.clone(),Some((Icon::Display,1.-(since.elapsed().as_secs_f32()-1.)/2.))),
+            (None,None,Some((which,text,since)))=>(text.clone(),Some((*which,if cfg!(feature="ui-review") {1.} else {switch::NOTE_SECS-since.elapsed().as_secs_f32()}))),
+            _=>return,
         };
         // A long name keeps to the window.
         let room=(ctx.content_rect().width()-24.).max(80.);
         egui::Area::new(egui::Id::new("stream-switch-note")).order(egui::Order::Middle).interactable(false)
             .pivot(Align2::CENTER_TOP).fixed_pos(at).show(ctx,|ui|{
-                if let Some(since)=failed {ui.set_opacity((1.-(since.elapsed().as_secs_f32()-1.)/2.).clamp(0.,1.));ctx.request_repaint();}
+                if let Some((_,clear))=note {ui.set_opacity(clear.clamp(0.,1.));ctx.request_repaint();}
                 ui.set_max_width(room);
                 egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9,12,16,235)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57)))
                     .corner_radius(13).inner_margin(egui::Margin::symmetric(12,5)).show(ui,|ui|{
                         ui.horizontal(|ui|{
                             ui.spacing_mut().item_spacing.x=6.;
-                            if failed.is_some() {let (r,_)=ui.allocate_exact_size(Vec2::new(14.,14.),Sense::hover());icon(ui,Icon::Display,r,TEXT);}
+                            if let Some((which,_))=note {let (r,_)=ui.allocate_exact_size(Vec2::new(14.,14.),Sense::hover());icon(ui,which,r,TEXT);}
                             else {ui.add(egui::Spinner::new().size(14.).color(design::c().stream_accent));}
                             ui.add(egui::Label::new(egui::RichText::new(text).size(12.).color(TEXT)).truncate());
                         });

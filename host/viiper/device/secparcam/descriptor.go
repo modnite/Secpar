@@ -17,13 +17,8 @@ const (
 	DefaultVID uint16 = 0x2E8A
 	DefaultPID uint16 = 0x5EC2
 
-	// Width and Height: the one picture size offered. Clients scale their camera to it.
-	Width  = 1280
-	Height = 720
 	// FrameInterval is 30 frames a second, in 100 ns units.
 	FrameInterval = 333333
-	// MaxFrame is the largest JPEG accepted (a 4:2:2 frame uncompressed, far above any real one).
-	MaxFrame = Width * Height * 2
 	// PayloadSize is one bulk transfer: a 2-byte payload header and up to PayloadSize-2 bytes of JPEG.
 	PayloadSize = 32 * 1024
 
@@ -36,6 +31,17 @@ const (
 	terminalCamera = 1
 	terminalOutput = 2
 )
+
+// Size is the one picture size a camera offers. Clients scale their camera to it.
+type Size struct{ Width, Height uint32 }
+
+var (
+	SD = Size{1280, 720}
+	HD = Size{1920, 1080}
+)
+
+// MaxFrame is the largest JPEG accepted (a 4:2:2 frame uncompressed, far above any real one).
+func (s Size) MaxFrame() uint32 { return s.Width * s.Height * 2 }
 
 // ProductName is what Windows lists the camera as, with the device's name after it.
 func ProductName(name string) string {
@@ -52,9 +58,13 @@ func ProductName(name string) string {
 // SerialNumber gives each device name its own USB serial. Windows keeps a device's name from the
 // first time it saw it: without a serial every camera was the same device to it, and kept the
 // first client's name ever after. With one, each client's camera is its own device with its own name.
-func SerialNumber(name string) string {
+// It keeps the picture sizes as well, so a client's 1080p camera is another device than its 720p one.
+func SerialNumber(name string, size Size) string {
 	h := fnv.New32a()
 	h.Write([]byte(strings.ToLower(strings.TrimSpace(name))))
+	if size != SD {
+		return fmt.Sprintf("SPC%08X-%d", h.Sum32(), size.Height)
+	}
 	return fmt.Sprintf("SPC%08X", h.Sum32())
 }
 
@@ -70,9 +80,10 @@ func cat(parts ...[]byte) usb.Data {
 }
 
 // descriptor: UVC 1.1. Interface 0 is video control (camera terminal 1 straight to streaming
-// output terminal 2); interface 1 streams MJPEG at 1280x720, 30 fps, over one bulk IN endpoint.
+// output terminal 2); interface 1 streams MJPEG at one size, 30 fps, over one bulk IN endpoint.
 // An interface association groups the two so Windows binds its in-box usbvideo.sys to both.
-func descriptor(name string) usb.Descriptor {
+func descriptor(name string, size Size) usb.Descriptor {
+	pixels := size.Width * size.Height
 	// Class-specific VC descriptors: header 13, camera terminal 18, output terminal 9.
 	const vcTotal = 13 + 18 + 9
 	// Class-specific VS descriptors: input header 14, MJPEG format 11, one frame 30, colour 6.
@@ -125,9 +136,9 @@ func descriptor(name string) usb.Descriptor {
 					{DescriptorType: 0x24, Payload: cat([]byte{0x01, 0x01}, le16(vsTotal), []byte{0x80 | endpointIn, 0x00, terminalOutput, 0x00, 0x00, 0x00, 0x01, 0x00})},
 					// MJPEG format 1: one frame descriptor, fixed-size samples, default frame 1.
 					{DescriptorType: 0x24, Payload: usb.Data{0x06, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}},
-					// Frame 1: 1280x720, 30 fps only.
-					{DescriptorType: 0x24, Payload: cat([]byte{0x07, 0x01, 0x00}, le16(Width), le16(Height),
-						le32(Width*Height*16*30/10), le32(Width*Height*16*30), le32(MaxFrame), le32(FrameInterval),
+					// Frame 1: 30 fps only.
+					{DescriptorType: 0x24, Payload: cat([]byte{0x07, 0x01, 0x00}, le16(uint16(size.Width)), le16(uint16(size.Height)),
+						le32(pixels*16*30/10), le32(pixels*16*30), le32(size.MaxFrame()), le32(FrameInterval),
 						[]byte{0x01}, le32(FrameInterval))},
 					// Colour matching: BT.709 primaries, BT.709 transfer, SMPTE 170M matrix (what JPEG uses).
 					{DescriptorType: 0x24, Payload: usb.Data{0x0D, 0x01, 0x01, 0x04}},
@@ -141,7 +152,7 @@ func descriptor(name string) usb.Descriptor {
 			0: "Љ",
 			1: "Secpar",
 			2: ProductName(name),
-			3: SerialNumber(name),
+			3: SerialNumber(name, size),
 		},
 	}
 }

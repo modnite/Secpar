@@ -89,8 +89,10 @@ sealed interface Msg {
     @Serializable @SerialName("fs.done") data class FsDone(val of: String, val path: String = "") : Msg
 
     /** This device's microphone on the host (cap `mic`; docs/stream-protocol.md, Microphone). */
-    @Serializable @SerialName("dev.start") data class DevStart(val kind: String) : Msg
-    @Serializable @SerialName("dev.ready") data class DevReady(val kind: String) : Msg
+    @Serializable @SerialName("dev.start") data class DevStart(val kind: String, val h: Int? = null) : Msg
+    @Serializable @SerialName("dev.ready") data class DevReady(val kind: String, val h: Int? = null) : Msg
+    /** The host missed a camera picture that the next ones need: send a full one. */
+    @Serializable @SerialName("dev.key") data class DevKey(val kind: String) : Msg
     /** From the client: remove the device. From the host: it stopped or was refused, `msg` says why. */
     @Serializable @SerialName("dev.stop") data class DevStop(val kind: String, val code: String? = null, val msg: String? = null) : Msg
 
