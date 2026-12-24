@@ -1,4 +1,4 @@
-//! Switching to another of your computers from the stream bar. The stream on screen keeps running
+//! Switching to another of your computers, or a friend's, from the stream bar. The stream on screen keeps running
 //! while the next one connects unseen and unheard; it is replaced once the next one has a picture.
 //! If the next one fails, nothing on screen changed.
 use super::*;
@@ -22,11 +22,27 @@ pub(super) struct Switching {
     /// The account's id for the computer.
     pub id: String,
     pub name: String,
+    /// A friend's computer: their username.
+    friend: Option<String>,
+    /// The friend is asked first.
+    asking: bool,
     since: Instant,
     standby: Option<Standby>,
 }
+impl Switching {
+    /// The line under the bar.
+    pub fn line(&self) -> String {
+        match &self.friend {
+            Some(friend) if self.asking && self.standby.is_none() => format!("Waiting for @{friend}"),
+            _ => connecting_text(Some(&self.name)),
+        }
+    }
+}
+/// What a friend's computer allows the stream that takes over.
+struct Guest { computer: String, name: String, clipboard: bool }
 /// The next stream, running behind the one on screen.
 struct Standby {
+    guest: Option<Guest>,
     owner: String,
     /// Paired just now: the credential is kept once the computer answers.
     pairing: bool,
@@ -42,7 +58,9 @@ struct Standby {
 }
 /// A computer the stream bar offers: the account's id, its name and its latest round trip.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Choice { pub id: String, pub name: String, pub ping: Option<u16> }
+pub(super) struct Choice { pub id: String, pub name: String, pub ping: Option<u16>,
+    /// The friend whose computer it is, by username.
+    pub friend: Option<String> }
 
 pub(crate) fn failed_text(name: &str) -> String {
     if name.is_empty() { "Could not connect".into() } else { format!("Could not connect to {name}") }
@@ -147,33 +165,53 @@ fn choices(computers: &[account::OwnedComputer], local: Option<&str>, streaming:
     account::remote_computers(computers, local).into_iter()
         .filter(|c| c.online == 1 && c.linked == 1 && Some(c.id.as_str()) != streaming)
         .filter(|c| match (streamed, account::fingerprint_of(c)) { (Some(on_screen), Some(this)) => *on_screen != this, _ => true })
-        .map(|c| Choice { id: c.id.clone(), name: c.name.clone(), ping: ping(&c.id) })
+        .map(|c| Choice { id: c.id.clone(), name: c.name.clone(), ping: ping(&c.id), friend: None })
+        .collect()
+}
+/// Friends' computers that can be opened now, without the one on screen.
+fn friends_choices(computers: &[&account::FriendComputer], streaming: Option<&str>) -> Vec<Choice> {
+    computers.iter().filter(|c| Some(c.id.as_str()) != streaming)
+        .map(|c| Choice { id: c.id.clone(), name: c.name.clone(), ping: None, friend: Some(c.owner_handle.clone()) })
         .collect()
 }
 
 impl App {
-    /// The computers the Display menu lists under the displays. A friend's are never among them.
+    /// The computers the Display menu lists under the displays: yours, then your friends'.
     pub(super) fn other_computers(&self) -> Vec<Choice> {
         if self.account.user.is_none() { return vec![]; }
         let streamed = self.computer.as_ref().filter(|_| !self.guest_session).map(|c| &c.fingerprint);
-        choices(&self.account.computers, self.account.local_id(), self.streamed_id.as_deref(), streamed,
-            |id| self.account.ping(id))
+        let mut list = choices(&self.account.computers, self.account.local_id(), self.streamed_id.as_deref(), streamed,
+            |id| self.account.ping(id));
+        list.extend(friends_choices(&self.account.friends_computers(), self.guest_computer.as_deref()));
+        list
     }
-    /// Opens another computer behind the stream on screen.
+    /// Opens another computer behind the stream on screen. Picking the same one again gives up on it.
     pub(super) fn switch_computer(&mut self, #[allow(unused_variables)] ctx: &egui::Context, choice: Choice) {
-        if self.switching.as_ref().is_some_and(|s| s.id == choice.id) { return; }
+        let same = self.switching.as_ref().is_some_and(|s| s.id == choice.id);
         self.cancel_switch();
+        if same { return; }
         secpar_client::connlog::note(&choice.id, "switch", "asked", 0);
         self.switch_failed = None;
-        self.account.connect_owned(choice.id.clone());
-        self.switching = Some(Switching { id: choice.id, name: choice.name, since: Instant::now(), standby: None });
+        let mut asking = false;
+        if choice.friend.is_some() {
+            let Some(computer) = self.account.friends_computers().into_iter().find(|c| c.id == choice.id).cloned() else { return };
+            asking = computer.connect != "always";
+            self.account.connect_friend(computer);
+        } else { self.account.connect_owned(choice.id.clone()); }
+        self.switching = Some(Switching { id: choice.id, name: choice.name, friend: choice.friend, asking, since: Instant::now(), standby: None });
         #[cfg(feature = "ui-review")]
         self.review_standby(ctx);
     }
-    /// SECPAR_REVIEW_SWITCH: "fail", or a recorded stream (as SECPAR_REVIEW_STREAM) that plays as the
+    /// SECPAR_REVIEW_SWITCH: "fail", "ask" or "no" (a friend's answer), or a recorded stream (as SECPAR_REVIEW_STREAM) that plays as the
     /// next computer after two seconds.
     #[cfg(feature = "ui-review")]
     fn review_standby(&mut self, ctx: &egui::Context) {
+        // A friend who has not answered yet, or said no.
+        match std::env::var("SECPAR_REVIEW_SWITCH").as_deref() {
+            Ok("ask") => { self.account.guest_refused = None; return; }
+            Ok("no") => { self.account.guest_refused = Some("@Riley said no.".into()); return; }
+            _ => {}
+        }
         let (Ok(path), Some(switching)) = (std::env::var("SECPAR_REVIEW_SWITCH"), &mut self.switching) else { return };
         let (command, mut commands) = mpsc::channel(256);
         let (tx, events) = mpsc::channel(8);
@@ -201,7 +239,7 @@ impl App {
                 }
             }
         });
-        switching.standby = Some(Standby { owner: "review".into(), pairing: false, computer: None, command, events, held: vec![], decoder, video_route, audio_route, fps: 60 });
+        switching.standby = Some(Standby { guest: None, owner: "review".into(), pairing: false, computer: None, command, events, held: vec![], decoder, video_route, audio_route, fps: 60 });
     }
     /// Gives up on the next stream; the one on screen stays.
     pub(super) fn cancel_switch(&mut self) {
@@ -212,13 +250,18 @@ impl App {
                 retire(Some(standby.command), Some(standby.events));
             }
             // Its credential may still be on the way: it must not open a stream later.
+            None if switching.friend.is_some() => self.account.cancel_guest(),
             None => self.account.drop_owned_connection(),
         }
     }
     fn switch_did_fail(&mut self, why: &str) {
+        let Some(text) = self.switching.as_ref().map(|s| failed_text(&s.name)) else { return };
+        self.switch_failed_as(why, text);
+    }
+    fn switch_failed_as(&mut self, why: &str, text: String) {
         let Some(switching) = &self.switching else { return };
         secpar_client::connlog::note(&switching.id, "switch", &format!("failed: {why}"), switching.since.elapsed().as_millis() as u64);
-        self.switch_failed = Some((failed_text(&switching.name), Instant::now()));
+        self.switch_failed = Some((text, Instant::now()));
         self.cancel_switch();
     }
     /// The credential for the next computer: its stream starts behind the one on screen, with the
@@ -231,25 +274,38 @@ impl App {
         };
         if signed_in.as_deref() != Some(owner.as_str()) { return; }
         if !self.switching.as_ref().is_some_and(|s| s.id == id && s.standby.is_none()) { return; }
+        self.start_standby(ctx, owner, computer, None, start);
+    }
+    /// The friend said yes: their computer's stream starts behind the one on screen.
+    pub(super) fn standby_guest(&mut self, ctx: &egui::Context, grant: account::Grant) {
+        let Some(owner) = self.account.user.as_ref().map(|user| user.id.clone()) else { return };
+        if !self.switching.as_ref().is_some_and(|s| s.id == grant.computer && s.friend.is_some() && s.standby.is_none()) { return; }
+        self.start_standby(ctx, owner, None, Some(grant.clone()), Start::Guest(grant));
+    }
+    fn start_standby(&mut self, ctx: &egui::Context, owner: String, computer: Option<Computer>, grant: Option<account::Grant>, start: Start) {
+        let allows = |what: &str| grant.as_ref().is_none_or(|g| g.allows(what));
+        let clipboard = self.client.clipboard && allows("clipboard");
         let (audio_route, video_route) = (audio_worker::Route::default(), video::Route::default());
         let options = Options {
-            audio: self.client.audio,
+            audio: self.client.audio && allows("audio"),
             chroma444: self.client.full_colour,
-            turn: None,
+            turn: grant.as_ref().and_then(|g| g.turn.clone()),
             audio_sink: Some(audio_route.sink()),
             sound_on: Some(audio::audible),
             video_sink: Some(video_route.sink()),
-            clipboard: self.client.clipboard,
+            clipboard,
             ..self.options.clone()
         };
         let fps = options.fps;
         let check = self.client.codec_check();
         let decoder = video::Worker::with_frame_rate(ctx.clone(), self.client.decoder, fps, move || video::expected(&check()));
         video_route.output(Some(&decoder));
+        let pairing = matches!(start, Start::Pair { .. });
+        let guest = grant.map(|g| Guest { computer: g.computer, name: g.name, clipboard });
         let (command, events) = open_session(ctx, options, start, self.client.codec_check());
         if let Some(switching) = &mut self.switching {
             switching.since = Instant::now();
-            switching.standby = Some(Standby { owner, pairing: computer.is_none(), computer, command, events, held: vec![], decoder, video_route, audio_route, fps });
+            switching.standby = Some(Standby { guest, owner, pairing, computer, command, events, held: vec![], decoder, video_route, audio_route, fps });
         }
     }
     /// Follows the next stream: takes over once it has a picture, gives up when it ends or stalls.
@@ -257,13 +313,18 @@ impl App {
         let Some(switching) = &mut self.switching else { return };
         let waited = switching.since.elapsed();
         let Some(standby) = &mut switching.standby else {
-            if waited > CREDENTIAL_WAIT { self.switch_did_fail("no credential"); }
+            // A friend may take minutes to answer; the account ends that wait itself.
+            if switching.friend.is_some() {
+                if let Some(why) = self.account.guest_refused.take() { self.switch_failed_as("refused", why); }
+            } else if waited > CREDENTIAL_WAIT { self.switch_did_fail("no credential"); }
             return;
         };
         let mut paired = None;
         let mut ended = None;
         while let Ok(event) = standby.events.try_recv() {
             match event {
+                // What a friend's computer says of itself is not kept as one of yours.
+                Event::Paired(_) if standby.guest.is_some() => {}
                 Event::Paired(c) => {
                     if std::mem::take(&mut standby.pairing) { paired = Some((standby.owner.clone(), switching.id.clone(), c.clone())); }
                     standby.computer = Some(c);
@@ -300,12 +361,13 @@ impl App {
         self.audio_route.output(None);
         retire(self.command.take(), self.events.take());
         self.reset_stream();
-        self.computer_account = Some(next.owner.clone());
+        self.computer_account = next.guest.is_none().then(|| next.owner.clone());
         self.session_account = Some(next.owner.clone());
         self.owned_connecting = next.pairing.then(|| (next.owner.clone(), id.clone()));
-        self.streamed_id = Some(id);
-        self.guest_session = false;
-        self.guest_name = None;
+        let clipboard = next.guest.as_ref().map_or(self.client.clipboard, |g| g.clipboard);
+        self.streamed_id = next.guest.is_none().then_some(id);
+        self.guest_session = next.guest.is_some();
+        (self.guest_computer, self.guest_name) = next.guest.map(|g| (g.computer, g.name)).unzip();
         self.guest_error = false;
         self.nearby_session = None;
         self.session_keyboard = true;
@@ -322,7 +384,7 @@ impl App {
         self.video_route = next.video_route;
         self.audio_route = next.audio_route;
         if self.audio.is_some() { self.audio_route.output(self.audio.as_ref()); } else { self.open_audio(); }
-        if self.client.clipboard { if self.clipboard.is_none() { self.clipboard = Some(secpar_clipboard::Bridge::start()); } } else { self.clipboard = None; }
+        if clipboard { if self.clipboard.is_none() { self.clipboard = Some(secpar_clipboard::Bridge::start()); } } else { self.clipboard = None; }
         self.held_events = next.held;
         if let Some(computer) = next.computer {
             self.computer = Some(computer.clone());
@@ -369,7 +431,7 @@ mod tests {
     fn lists_only_other_computers_that_can_open() {
         let all = [pc("a", "Desk", 1, 1, 1), pc("b", "Den", 1, 1, 2), pc("c", "Off", 0, 1, 3), pc("d", "Unlinked", 1, 0, 4), pc("e", "Here", 1, 1, 5)];
         let ping = |id: &str| (id == "b").then_some(9);
-        assert_eq!(choices(&all, Some("e"), Some("a"), None, ping), vec![Choice { id: "b".into(), name: "Den".into(), ping: Some(9) }]);
+        assert_eq!(choices(&all, Some("e"), Some("a"), None, ping), vec![Choice { id: "b".into(), name: "Den".into(), ping: Some(9), friend: None }]);
         // Known only by its certificate: a stream opened from the local network.
         assert_eq!(ids(choices(&all, Some("e"), None, Some(&[1; 32]), ping)), ["b"]);
         // A friend's stream leaves every one of your own.
@@ -388,6 +450,25 @@ mod tests {
         assert_eq!(held.len(), 4);
         assert!(matches!(held[0], Event::Cursor { x: 499, .. }));
         assert!(matches!(held[1], Event::StreamInfo { width: 1280, .. }));
+    }
+    fn friends_pc(id: &str, owner: &str) -> account::FriendComputer {
+        serde_json::from_value(serde_json::json!({"id": id, "name": format!("{owner}'s PC"), "owner_handle": owner})).unwrap()
+    }
+    #[test]
+    fn lists_friends_computers_without_the_one_on_screen() {
+        let (a, b) = (friends_pc("a", "bob"), friends_pc("b", "zoe"));
+        assert_eq!(ids(friends_choices(&[&a, &b], None)), ["a", "b"]);
+        let left = friends_choices(&[&a, &b], Some("a"));
+        assert_eq!(left, vec![Choice { id: "b".into(), name: "zoe's PC".into(), ping: None, friend: Some("zoe".into()) }]);
+    }
+    #[test]
+    fn says_who_it_waits_for() {
+        let mut next = Switching { id: "a".into(), name: "Den".into(), friend: Some("bob".into()), asking: true, since: Instant::now(), standby: None };
+        assert_eq!(next.line(), "Waiting for @bob");
+        next.asking = false;
+        assert_eq!(next.line(), "Connecting to Den…");
+        next.friend = None;
+        assert_eq!(next.line(), "Connecting to Den…");
     }
     #[test]
     fn a_failed_switch_names_the_computer() {

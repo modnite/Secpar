@@ -17,10 +17,12 @@ import com.pcremote.modes.AgentSession
  * Reports errors and disconnections when streaming a friend's computer.
  */
 @Composable
-fun GuestSessionEffects(session: AgentSession, onEnded: () -> Unit) {
+fun GuestSessionEffects(session: AgentSession, front: Boolean, onEnded: () -> Unit) {
     if (!GuestSessions.isGuest(session.pc.id)) return
     val ctx = LocalContext.current
     val end by rememberUpdatedState(onEnded)
+    // A stream still waiting behind another says nothing: the one on screen names the computer that failed.
+    val shownNow by rememberUpdatedState(front)
     // Set once the owner ended the session on purpose: its notice is enough, no "connection ended".
     val kicked = remember(session) { java.util.concurrent.atomic.AtomicBoolean(false) }
     LaunchedEffect(session) {
@@ -29,11 +31,11 @@ fun GuestSessionEffects(session: AgentSession, onEnded: () -> Unit) {
             if (m is Msg.Error) {
                 if (HostEndedNotice.ownerEnded(m.code, m.msg)) {
                     kicked.set(true)
-                    HostEndedNotice.show(session.pc.name)
+                    if (shownNow) HostEndedNotice.show(session.pc.name)
                     end()
                     return@collect
                 }
-                if (shown.add(m.code) || GuestMessages.ends(m.code)) Toast.makeText(ctx, GuestMessages.forCode(m.code, m.msg), Toast.LENGTH_LONG).show()
+                if (shownNow && shown.add(m.code) || shownNow && GuestMessages.ends(m.code)) Toast.makeText(ctx, GuestMessages.forCode(m.code, m.msg), Toast.LENGTH_LONG).show()
                 if (GuestMessages.ends(m.code)) end()
             }
         }
@@ -41,7 +43,7 @@ fun GuestSessionEffects(session: AgentSession, onEnded: () -> Unit) {
     val state by session.conn.state.collectAsState()
     LaunchedEffect(state) {
         if ((state is AgentState.Closed || state is AgentState.Failed) && !kicked.get()) {
-            Toast.makeText(ctx, "The connection ended.", Toast.LENGTH_LONG).show()
+            if (shownNow) Toast.makeText(ctx, "The connection ended.", Toast.LENGTH_LONG).show()
             end()
         }
     }

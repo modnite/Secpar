@@ -375,6 +375,8 @@ struct App {
     /// The friend's computer being joined, for the loading screen. The computer paired on this
     /// device is a different one and must not be named there.
     guest_name: Option<String>,
+    /// The friend's computer being streamed, by the account's id.
+    guest_computer: Option<String>,
     session_keyboard:bool,
     guest_error: bool,
     decoder: Option<video::Worker>,
@@ -598,6 +600,7 @@ impl App {
             owned_connecting: None,
             guest_session: false,
             guest_name: None,
+            guest_computer: None,
             session_keyboard:true,
             guest_error: false,
             decoder: None,
@@ -881,6 +884,7 @@ impl App {
         self.session_account=self.computer_account.clone();
         self.guest_session=guest.is_some();
         self.guest_name=guest.as_ref().map(|g|g.name.clone());
+        self.guest_computer=guest.as_ref().map(|g|g.computer.clone());
         // A friend's keyboard and mouse follow the owner's settings live; the host drops what is not
         // allowed at the moment, so this side always sends.
         self.session_keyboard=true;
@@ -1489,6 +1493,7 @@ impl App {
                     // Any other end leaves that one to take over.
                     let own_end = s == "Disconnected";
                     self.streamed_id = None;
+                    self.guest_computer = None;
                     self.status = s;
                     self.video_route.output(None);
                     self.decoder = None;
@@ -1966,7 +1971,7 @@ impl App {
                     self.connect_with(ctx,None,Some(grant));
                 }
             }
-        } else { self.account.guest_grant=None; }
+        } else if let Some(grant)=self.account.guest_grant.take() { self.standby_guest(ctx,grant); }
         if self.command.is_none() {
             if let Some(connection)=self.account.owned_connection.take() {
                 match connection {

@@ -14,7 +14,9 @@ import java.util.concurrent.ConcurrentHashMap
 
 /** The socket to a friend's computer, joined and waiting for the stream screen to take it over. */
 class GuestLink(val route: String, val pc: PairedPc, val conn: AgentConnection, val ownerHandle: String, val permissions: Set<String>,
-    val turn: com.pcremote.remote.TurnServer? = null)
+    val turn: com.pcremote.remote.TurnServer? = null,
+    /** The account's id for the computer. */
+    val computerId: String? = null)
 
 /** Joined friend sessions by route. A route starts with [PREFIX], so it never matches a paired computer. */
 object GuestSessions {
@@ -42,7 +44,7 @@ object GuestConnector {
      * [GuestException] with a plain message when the relay or the host refuses.
      */
     suspend fun open(scope: CoroutineScope, grant: GuestGrant, computerName: String, ownerHandle: String,
-        permissions: Set<String>, routeId: String, factory: (String) -> WsFactory = ::GuestWs): String {
+        permissions: Set<String>, routeId: String, computerId: String? = null, factory: (String) -> WsFactory = ::GuestWs): String {
         val url = GuestRelay.socketUrl(grant.relay, grant.pc) ?: throw GuestException("Unexpected answer from Secpar.")
         val conn = AgentConnection(listOf(RELAY_HOST), 0, "", scope, factory(url))
         try { conn.guest(grant.grant) } catch (e: Throwable) { conn.close(); throw e }
@@ -55,7 +57,7 @@ object GuestConnector {
         }
         val route = GuestSessions.PREFIX + routeId
         val pc = PairedPc(route, computerName.ifBlank { online.pc.name }, emptyList(), 0, "", "", emptyList())
-        GuestSessions.add(GuestLink(route, pc, conn, ownerHandle, permissions, grant.turn))
+        GuestSessions.add(GuestLink(route, pc, conn, ownerHandle, permissions, grant.turn, computerId))
         return route
     }
 }
