@@ -11,6 +11,8 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "desktop/packaging"))
+from mac_info import info
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "desktop/target"))
 DIST = ROOT / "dist-desktop"
 DIST.mkdir(exist_ok=True)
@@ -63,19 +65,8 @@ with tempfile.TemporaryDirectory(prefix="secpar-package-") as temporary:
         version, development, revision = release.groups()
         build_version = development or revision or str(sum(int(n)*factor for n,factor in zip(version.split("."),(1_000_000,1_000,1))))
         icon_name = "Secpar-" + release_tag.removeprefix("v") + ".icns"
-        metadata = {
-            "CFBundleIdentifier": "com.secpar.desktop",
-            "CFBundleName": "Secpar", "CFBundleDisplayName": "Secpar",
-            "CFBundleExecutable": "SecparDesktop", "CFBundlePackageType": "APPL",
-            "CFBundleShortVersionString": version, "CFBundleVersion": build_version,
-            "CFBundleIconFile": icon_name, "NSHighResolutionCapable": True,
-            "LSMinimumSystemVersion": "10.15",
-            "NSMicrophoneUsageDescription": "Secpar sends your microphone to the computer you are streaming from, only when you turn on Microphone in the stream menu.",
-            "NSCameraUsageDescription": "Secpar sends your camera to the computer you are streaming from, only when you turn on Camera in the stream bar.",
-            "LSApplicationCategoryType": "public.app-category.productivity",
-        }
         with (app / "Info.plist").open("wb") as file:
-            plistlib.dump(metadata, file)
+            plistlib.dump(info(version, build_version, icon_name), file)
         iconset = Path(temporary) / "Secpar.iconset"
         iconset.mkdir()
         source = ROOT / "assets/branding/secpar-icon.png"
