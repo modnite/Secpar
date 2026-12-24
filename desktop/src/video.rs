@@ -596,6 +596,8 @@ impl Worker {
             // Full colour was given up, and when: frames are thrown away until the host has turned it off.
             let mut colour_off:Option<Instant>=None;
             let mut colour_tried=false;
+            // What came meanwhile, from the newest key frame on: it may be the first in normal colour.
+            let mut colour_held:VecDeque<VideoFrame>=VecDeque::new();
             loop {
                 let (frame, fault, generation, rate) = {
                     let state = lock.lock().unwrap();
@@ -639,11 +641,21 @@ impl Worker {
                 if given_up && codec==Codec::Hevc {continue;}
                 given_up=false;
                 if frame.is_some() {
+                    let was_off=colour_off.is_some();
                     let mut state=lock.lock().unwrap();
-                    if colour_off.is_some_and(|at|state.full_colour && at.elapsed()<COLOUR_WAIT) {continue;}
+                    if colour_off.is_some_and(|at|state.full_colour && at.elapsed()<COLOUR_WAIT) {
+                        drop(state);
+                        hold_from_key(&mut colour_held,frame);continue;
+                    }
                     // Turned on again by hand, it gets another try.
                     if !state.full_colour {colour_tried=false;}
-                    if colour_off.take().is_some() && frame.as_ref().is_some_and(|f|!f.header.keyframe) {
+                    if colour_off.take().is_some() && !state.full_colour && !colour_held.is_empty() {
+                        hold_from_key(&mut colour_held,frame);
+                        for f in colour_held.drain(..).rev() {state.queue.push_front(f);}
+                        state.catching_up=Some(Instant::now());continue;
+                    }
+                    colour_held.clear();
+                    if was_off && frame.as_ref().is_some_and(|f|!f.header.keyframe) {
                         state.queue.clear();state.waiting_key=true;state.request_key=true;continue;
                     }
                 }
@@ -821,6 +833,12 @@ impl Worker {
         };
         Output { image, again, request_key, hevc_failed: state.hevc_failed.take(), colour_failed: std::mem::take(&mut state.colour_failed), error: state.error.take(), backend:state.backend.take(), decoded: state.decoded, skipped: state.skipped }
     }
+}
+/// Adds `frame` to `held`, which starts at the newest key frame. Without one nothing is held.
+fn hold_from_key(held:&mut VecDeque<VideoFrame>,frame:Option<VideoFrame>) {
+    let Some(frame)=frame else {return};
+    if frame.header.keyframe || held.len()>=WARMING_LIMIT {held.clear();}
+    if frame.header.keyframe || !held.is_empty() {held.push_back(frame);}
 }
 /// Linux decodes on its pipeline's own threads: pictures go to the window from there.
 /// `keep`: how many wait there at most.
@@ -1001,6 +1019,12 @@ mod tests {
         state.catching_up=Instant::now().checked_sub(CATCH_UP);
         state.submit(frame(30,false));
         assert!(state.queue.is_empty() && state.waiting_key && state.request_key);
+    }
+    #[test]
+    fn the_first_key_frame_in_normal_colour_is_held() {
+        let mut held=VecDeque::new();
+        for (id,key) in [(1,false),(2,true),(3,false),(4,true),(5,false)] {hold_from_key(&mut held,Some(frame(id,key)));}
+        assert_eq!(held.iter().map(|f|f.id).collect::<Vec<_>>(),[4,5]);
     }
     #[test]
     fn worker_decodes_real_video_and_stops_while_idle() {
