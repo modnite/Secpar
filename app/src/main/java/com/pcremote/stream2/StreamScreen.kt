@@ -55,6 +55,7 @@ import com.pcremote.modes.TypingField
 import com.pcremote.ui.components.PING_HISTORY
 import com.pcremote.modes.rememberAgentSession
 import com.pcremote.modes.toMsg
+import com.pcremote.modes.touchesTaken
 import com.pcremote.prs.CodecPicker
 import com.pcremote.prs.Cursor
 import com.pcremote.settings.SettingsModel
@@ -708,6 +709,7 @@ fun StreamScreen(
             }
             Box(Modifier.fillMaxSize().pointerHoverIcon(hoverIcon).freeMouse(
                 androidx.compose.ui.geometry.Rect(pic.left.toFloat(),pic.top.toFloat(),(pic.left+pic.w).toFloat(),(pic.top+pic.h).toFloat()),
+                                if (e.touchesTaken()) { view = false; hold?.cancel(); emit(trackpad.cancel() + direct.cancel()); continue }
                 zoom,desktop,{capture.forwarding},{hardwarePointerInView=it;capture.pointerInPicture(it)},{capture.pictureClicked()}
             ).pointerInput(toolbar.trackpad, pic) {
                 kotlinx.coroutines.coroutineScope {

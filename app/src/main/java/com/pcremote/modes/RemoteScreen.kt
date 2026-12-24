@@ -96,6 +96,7 @@ private fun ColumnScope.RemoteBody(send: (Msg) -> Unit) {
                                 while (true) {
                                     val e = awaitPointerEvent()
                                     if (e.type == PointerEventType.Exit) { holdJob?.cancel(); emit(model.cancel()); continue }
+                                    if (e.touchesTaken()) { holdJob?.cancel(); emit(model.cancel()); continue }
                                     val t = e.changes.firstOrNull()?.uptimeMillis ?: 0L
                                     for (ch in e.changes) {
                                         val id = ch.id.value.toInt()
@@ -214,6 +215,9 @@ internal fun TypingField(send: (Msg) -> Unit, bar: KeyboardBarModel, onBarChange
     }
     Text(stringResource(R.string.pcr_remote_typing), color = c.textDim, style = MaterialTheme.typography.bodySmall,
         modifier = Modifier.padding(horizontal = 16.dp))
+/** Android took the touch back (a palm, a system gesture): Compose reports those fingers as lifted, already consumed. No tap. */
+internal fun androidx.compose.ui.input.pointer.PointerEvent.touchesTaken() = changes.any { !it.pressed && it.previousPressed && it.isConsumed }
+
 }
 
 /** Letters/digits as virtual keys so sticky Ctrl/Alt combine with them (Ctrl+C, Alt+F4…). */
