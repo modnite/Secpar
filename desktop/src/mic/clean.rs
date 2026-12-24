@@ -33,9 +33,11 @@ pub(crate) fn played(rate: u32, block: Vec<f32>) {
 /// music that must stay as it is.
 pub(crate) fn is_virtual(name: &str) -> bool {
     let name = name.to_lowercase();
-    ["virtual", "cable", "voicemeeter", "vb-audio", "broadcast", "obs", "steam streaming", "krisp", "loopback", "blackhole", "soundflower", "easy effects", "easyeffects", "rnnoise", "noise", "null sink", "remap", "droidcam", "iriun", "sonar", "wave link", "stereo mix"]
+    ["virtual", "cable", "voicemeeter", "vb-audio", "broadcast", "steam streaming", "krisp", "loopback", "blackhole", "soundflower", "easy effects", "easyeffects", "rnnoise", "noise", "null sink", "remap", "droidcam", "iriun", "sonar", "wave link", "stereo mix"]
         .iter()
         .any(|w| name.contains(w))
+        // A word of its own: OBSBOT cameras have real microphones.
+        || name.split(|c: char| !c.is_alphanumeric()).any(|w| w == "obs")
 }
 
 pub(crate) struct Clean {
@@ -191,10 +193,10 @@ mod tests {
 
     #[test]
     fn programs_that_give_clean_sound_are_known_by_name() {
-        for name in ["Microphone (NVIDIA Broadcast)", "CABLE Output (VB-Audio Virtual Cable)", "VoiceMeeter Out B1", "Virtual Microphone"] {
+        for name in ["Microphone (NVIDIA Broadcast)", "CABLE Output (VB-Audio Virtual Cable)", "VoiceMeeter Out B1", "Virtual Microphone", "OBS Audio", "Monitor (OBS)"] {
             assert!(is_virtual(name), "{name}");
         }
-        for name in ["Microphone Array (Realtek(R) Audio)", "Headset Microphone (Arctis Nova 7 Wireless)", "Blue Yeti", "MacBook Pro Microphone"] {
+        for name in ["Microphone Array (Realtek(R) Audio)", "Headset Microphone (Arctis Nova 7 Wireless)", "Blue Yeti", "OBSBOT Tiny 2", "MacBook Pro Microphone"] {
             assert!(!is_virtual(name), "{name}");
         }
     }
