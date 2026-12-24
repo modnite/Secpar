@@ -423,7 +423,6 @@ struct App {
     managed_stream: bool,
     menu_page: u8,
     show_stream_stats: bool,
-    /// Send logs from the stats strip: true while sending, then what came back and when.
     /// The quality the running session was started with.
     asked: switch::Asked,
     /// The host went away and the session is connecting to it again.
