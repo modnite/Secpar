@@ -516,7 +516,7 @@ impl Panel {
                 let sample =
                     std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.ends_with("-sample"));
                 let own = "00000000-0000-4000-8000-000000000001".to_string();
-                return Self {
+                let mut sample_panel = Self {
                     host: Some(Ok(
                         if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p=="host-sample" || p.contains("owned")) {
                             local_host::State {
@@ -642,6 +642,8 @@ impl Panel {
                     tx,
                     events: rx,
                 };
+                sample_panel.stress();
+                return sample_panel;
             }
             start(ctx)
         };
@@ -685,6 +687,41 @@ impl Panel {
             tx,
             events,
         }
+    }
+    /// Layout review: SECPAR_REVIEW_STRESS=long,many,... pushes a sample page to its limits. The
+    /// longest names the servers take (30 for a person, 80 for a computer, person@server for a
+    /// friend elsewhere), long lists, and the states a sample never shows.
+    #[cfg(feature = "ui-review")]
+    fn stress(&mut self) {
+        let Ok(kinds) = std::env::var("SECPAR_REVIEW_STRESS") else { return };
+        let on = |kind: &str| kinds.split(',').any(|k| k == kind);
+        let id = |n: usize| format!("00000000-0000-4000-8000-{n:012}");
+        if on("many") {
+            for i in 0..14 {
+                self.computers.push(OwnedComputer { id: id(500 + i), name: format!("Rack node {}", i + 1), platform: if i % 2 == 0 { "linux" } else { "windows" }.into(),
+                    certificate_fp: Some("ab".repeat(32)), linked: 1, online: u8::from(i % 3 != 0), viewers: vec![] });
+            }
+            let own = id(1);
+            for i in 0..24 {
+                self.friends.push(Friend { id: id(600 + i), handle: format!("player_{:02}", i + 1), state: if i % 8 == 7 { "pending" } else { "accepted" }.into(),
+                    requester: if i % 16 == 7 { own.clone() } else { id(600 + i) }, input: "full".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None, mic: None, cam: None, avatar: None });
+            }
+        }
+        if on("long") {
+            const NAME: &str = "Upstairs spare bedroom gaming and video editing workstation with two screens 02";
+            for (i, c) in self.computers.iter_mut().enumerate() { if i % 2 == 0 { c.name = NAME.into(); } }
+            for (i, c) in self.friend_computers.iter_mut().enumerate() { c.name = NAME.into(); c.owner_handle = if i == 0 { "the_longest_handle_anyone_has_1@secpar.home-server.example.org" } else { "the_longest_handle_anyone_has_1" }.into(); }
+            for (i, f) in self.friends.iter_mut().enumerate() { f.handle = if i % 2 == 0 { "the_longest_handle_anyone_has_1@secpar.home-server.example.org" } else { "the_longest_handle_anyone_has_1" }.into(); }
+            if let Some(user) = &mut self.user { user.handle = "the_longest_handle_anyone_has_1".into(); }
+        }
+        if on("nobody") { self.friends.clear(); self.friend_computers.clear(); }
+        if on("busy") { self.busy = true; }
+        if on("restoring") { self.user = None; self.restoring = true; self.restore_until = Instant::now() + Duration::from_secs(600); }
+        if on("signedout") { self.user = None; self.computers.clear(); self.friends.clear(); self.friend_computers.clear(); }
+        if on("note") { self.note = std::env::var("SECPAR_REVIEW_ACCOUNT_NOTE").unwrap_or_else(|_| "Secpar's account server isn't answering".into()); }
+        if on("waiting") { self.guest_waiting = self.friend_computers.first().map(|c| c.owner_handle.clone()); }
+        if on("choice") { self.guest_choice = self.friend_computers.first().map(|c| (c.clone(), [true, true, false, true, false])); }
+        if on("storage") { self.storage_note = Some("Couldn't save your sign-in on this computer".into()); }
     }
     /// Settings, Account: who is signed in, whether others can find them, and Sign out.
     pub fn account_ui(&mut self, ui: &mut eframe::egui::Ui) {
