@@ -53,6 +53,11 @@ class StreamMenuModelTest {
         assertEquals(StreamMenuModel.DISCONNECT_HINT, com.pcremote.stream2.EscapeKeys.CTRL_ALT.chord('Q'))
     }
 
+    @Test fun `low screens pack the stats onto fewer lines`() {
+        assertEquals("1280 × 720 · 60 fps · Direct\n18.4 Mbps", StreamMenuModel.pack("1280 × 720   ·   60 fps   ·   Direct   ·   18.4 Mbps", 28))
+        assertEquals("", StreamMenuModel.pack(""))
+    }
+
     @Test fun `strip waits for stats and the notice wins`() {
         assertEquals("Waiting for stats", StreamMenuModel.stripText(false, RESIZE_UNSUPPORTED, ""))
         assertEquals("1280 × 720", StreamMenuModel.stripText(false, RESIZE_UNSUPPORTED, "1280 × 720"))

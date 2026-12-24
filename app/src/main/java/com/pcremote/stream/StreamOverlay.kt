@@ -13,6 +13,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
@@ -115,6 +116,12 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, initialPage: 
             modifier = Modifier.align(Alignment.TopStart).zIndex(2f).padding(MenuTokens.BUTTON_MARGIN.dp),
             logoFocus = button, openPage = page, closeMenu = { page = null },
             toggle = { p, x -> if (page == p) page = null else { page = p; pageX = x } })
+        // Pinned stats stay with the bar open or closed; menus and the keyboard's keys go over them.
+        // Their page in the menu shows the same numbers, so they step aside for it.
+        if (state.statsPinned && page != MenuPage.STATS)
+            PinnedStats(state, low = maxHeight < 420.dp, Modifier.align(Alignment.TopStart).padding(start = 12.dp, top = MenuTokens.PANEL_Y_WITH_STRIP.dp, bottom = 12.dp)) {
+                state.statsPinned = false; a.setStatsPinned(false)
+            }
         AnimatedVisibility(state.keyboardOpen, Modifier.align(Alignment.TopCenter).padding(top = 56.dp),
             enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut()) {
             KeyboardBar(state, a)
@@ -402,13 +409,12 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
                     }
                 }
                 MenuPage.STATS -> {
-                    DelayRows(state.delay)
-                    if (state.perfDetails.isNotEmpty()) {
-                        Text(StreamMenuModel.VIDEO_HEADING, color = MenuColors.muted, fontSize = 12.sp,
-                            modifier = Modifier.fillMaxWidth().padding(start = MenuTokens.ICON_X.dp, end = MenuTokens.ICON_X.dp, top = 6.dp))
-                        Text(state.perfDetails.replace("   ·   ", "\n"), color = MenuColors.text, fontSize = 12.sp,
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = MenuTokens.ICON_X.dp, vertical = 8.dp))
+                    StatsHeading(state.statsPinned) {
+                        state.statsPinned = !state.statsPinned; a.setStatsPinned(state.statsPinned)
+                        if (state.statsPinned) close()
                     }
+                    DelayRows(state.delay)
+                    VideoRows(state.perfDetails)
                     Text(StreamMenuModel.AUDIO_HEADING, color = MenuColors.muted, fontSize = 12.sp,
                         modifier = Modifier.fillMaxWidth().padding(start = MenuTokens.ICON_X.dp, end = MenuTokens.ICON_X.dp, top = 6.dp))
                     val body = StreamMenuModel.audioBody(state.audioOn, audioDetails)
@@ -479,6 +485,52 @@ private fun MenuPills(options: List<String>, chosen: Int, onPick: (Int) -> Unit)
             }
         }
     }
+}
+
+/** "Stats for nerds" and its pin, mint while pinned. The pin takes focus only in the menu: over the
+ *  stream a remote's arrows belong to the computer. */
+@Composable
+private fun StatsHeading(pinned: Boolean, focusable: Boolean = true, toggle: () -> Unit) {
+    val source = remember { MutableInteractionSource() }
+    val focused by source.collectIsFocusedAsState()
+    Row(Modifier.fillMaxWidth().padding(start = MenuTokens.ICON_X.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(MenuRow.STREAM_STATS.label, color = MenuColors.text, fontSize = 12.sp, maxLines = 1, modifier = Modifier.weight(1f))
+        Box(Modifier.size(36.dp).semantics { contentDescription = if (pinned) "Unpin" else "Pin" }
+            .focusProperties { canFocus = focusable }.clickable(source, null, onClick = toggle), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(28.dp).clip(RoundedCornerShape(50))
+                .background(if (pinned) Color(0xFF122E26) else if (focused) MenuColors.rowPressed else Color.Transparent)
+                .then(if (focused) Modifier.border(2.dp, LocalMidnight.current.accent, RoundedCornerShape(50)) else Modifier), contentAlignment = Alignment.Center) {
+                Icon(painterResource(R.drawable.lucide_pin), null, Modifier.size(15.dp),
+                    tint = if (pinned) LocalMidnight.current.streamAccent else MenuColors.text)
+            }
+        }
+    }
+}
+
+/** Stats for nerds pinned over the stream: the delay and the video. Nothing but the pin takes a
+ *  touch, so taps on the rest reach the computer. */
+@Composable
+private fun PinnedStats(state: ToolbarState, low: Boolean, modifier: Modifier, unpin: () -> Unit) {
+    Column(modifier.width(256.dp).clip(RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
+        .background(MenuColors.stripFill.copy(alpha = 0.75f))
+        .border(1.dp, Color(MenuTokens.LINE), RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp)).padding(MenuTokens.PANEL_PADDING.dp)) {
+        StatsHeading(true, focusable = false, toggle = unpin)
+        DelayRows(state.delay)
+        // A phone on its side is too low for one number to a line.
+        if (low) Text(StreamMenuModel.pack(state.perfDetails), color = MenuColors.text, fontSize = 12.sp, lineHeight = 16.sp,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = MenuTokens.ICON_X.dp, vertical = 4.dp))
+        else VideoRows(state.perfDetails)
+    }
+}
+
+/** The video's numbers, one to a line. */
+@Composable
+private fun VideoRows(details: String) {
+    if (details.isEmpty()) return
+    Text(StreamMenuModel.VIDEO_HEADING, color = MenuColors.muted, fontSize = 12.sp,
+        modifier = Modifier.fillMaxWidth().padding(start = MenuTokens.ICON_X.dp, end = MenuTokens.ICON_X.dp, top = 6.dp))
+    Text(details.replace("   ·   ", "\n"), color = MenuColors.text, fontSize = 12.sp, lineHeight = 17.sp,
+        modifier = Modifier.fillMaxWidth().padding(start = MenuTokens.ICON_X.dp, end = MenuTokens.ICON_X.dp, top = 4.dp, bottom = 6.dp))
 }
 
 /** The whole delay, then a bar for each part of it, as on the desktop. */

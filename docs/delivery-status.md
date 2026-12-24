@@ -1548,3 +1548,8 @@ for plain 1080p, full colour, a refresh sweep and size changes. A lost picture d
 At 60 fps a 1080p picture is ready in 1.7 ms on average, full colour in 3.3 ms (one took 16 ms).
 
 Not tested on AMD or Intel graphics.
+
+## 2026-12-24: Stats for nerds pin (PR #158, not released)
+
+- Stats for nerds has a pin on desktop and Android. Pinned, the delay and video numbers stay over the
+  stream with the bar open or closed, clicks go through them, and the choice is remembered.

@@ -24,7 +24,7 @@ class StreamStripTest {
     @Test fun `strip shows decoded and drawn fps and full colour as the desktop does`() {
         val s = StripStats(1920, 1080, 60, "Direct", 12, 24_500, 59, "c2.amlogic.hevc.decoder", 59.4f, 41.2f, fullColour = true)
         assertEquals("1920 × 1080   ·   60 fps   ·   Direct   ·   24.5 Mbps   ·   59.0 received fps   ·   " +
-            "59 decoded · 41 drawn fps · c2.amlogic.hevc.decoder · 4:4:4", stripText(s))
+            "59 decoded · 41 drawn fps   ·   c2.amlogic.hevc.decoder · 4:4:4", stripText(s))
     }
 
     @Test fun `bar line is the desktop's short form`() {

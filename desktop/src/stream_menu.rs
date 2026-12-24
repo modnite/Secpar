@@ -156,6 +156,7 @@ impl App {
         let mut menu_at=egui::pos2(60.,64.);
         // Where a fading line goes: under the bar (and its Send logs line) when it's open.
         let (mut below,mut middle)=(12.0_f32,ctx.content_rect().center().x);
+        self.pinned_stats(ctx);
         if t>0. {
             // One row (owner, 2026-12-12): the logo, the ping bars and the latest round trip, then
             // Resolution, Display and Decoder as dropdowns, then glyph buttons for Files, mute,
@@ -165,13 +166,7 @@ impl App {
             let (sending,answer)={let l=self.strip_logs.lock().unwrap();(l.0,l.1.clone().filter(|(_,at)|at.elapsed()<std::time::Duration::from_secs(3)))};
             if answer.is_some() {ctx.request_repaint();}
             let width=ctx.content_rect().width();
-            let decoder=self.client.active_decoder.as_ref().map(|d| {
-                let d = if self.full_colour {format!("{d} · 4:4:4")} else {d.clone()};
-                // Two lines in the stats panel, so the decoder name never wraps on its own.
-                format!("{:.0} decoded · {:.0} drawn fps   ·   {d}", self.frame_rates.3, self.frame_rates.4)
-            });
-            let full=strip_text(self.dimensions,self.stream_fps,&self.status,self.stream_stats,decoder.as_deref());
-            let full=match self.stream_loss {Some(l) if self.stream_stats.is_some()=>format!("{full}   ·   {}",loss_text(l)),_=>full};
+            let full=self.stats_text();
             let ping=self.rtt_history.iter().rev().flatten().next().copied().filter(|_|waiting.is_none());
             let muted=crate::audio::MUTED.load(std::sync::atomic::Ordering::Relaxed);
             let mic_offered=self.host_caps.iter().any(|c|c=="mic");
@@ -407,6 +402,47 @@ impl App {
             self.colour_note=None;
         }
         self.switch_line(ctx,egui::pos2(middle,below));
+    }
+    /// Every number of the video, for Stats for nerds and the ping's tooltip.
+    fn stats_text(&self)->String {
+        let decoder=self.client.active_decoder.as_ref().map(|d| {
+            let d = if self.full_colour {format!("{d} · 4:4:4")} else {d.clone()};
+            // Two lines in the stats panel, so the decoder name never wraps on its own.
+            format!("{:.0} decoded · {:.0} drawn fps   ·   {d}", self.frame_rates.3, self.frame_rates.4)
+        });
+        let full=strip_text(self.dimensions,self.stream_fps,&self.status,self.stream_stats,decoder.as_deref());
+        match self.stream_loss {Some(l) if self.stream_stats.is_some()=>format!("{full}   ·   {}",loss_text(l)),_=>full}
+    }
+    /// Stats for nerds pinned over the stream, bar open or closed: the delay and the video. Clicks go
+    /// through it to the computer; only its pin takes them. Menus and Files open over it.
+    fn pinned_stats(&mut self,ctx:&egui::Context) {
+        self.stats_pin_bounds=None;
+        // Its own page in the menu shows the same numbers.
+        let on_page=self.stream_menu_open && self.menu_page==3;
+        let room=ctx.content_rect().size();
+        if !self.client.stats_pinned || self.texture.is_none() || on_page || room.x<PINNED_W+40. || room.y<260. {return;}
+        // A short window packs the video numbers onto fewer lines; a very short one has room for the delay alone.
+        let video=room.y>=340. || self.delay.is_empty();
+        let full=if room.y<400. {pack(&self.stats_text(),36)} else {self.stats_text()};
+        let panel=egui::Area::new(egui::Id::new("stream-stats-pinned")).order(egui::Order::Middle).interactable(false).constrain(false)
+            .fixed_pos(egui::pos2(12.,64.)).show(ctx,|ui|{
+                egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9,12,16,190)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57)))
+                    .corner_radius(16).inner_margin(8).show(ui,|ui|{
+                        ui.set_width(PINNED_W);ui.spacing_mut().item_spacing.y=0.;
+                        ui.allocate_ui_with_layout(Vec2::new(PINNED_W,PIN),egui::Layout::left_to_right(egui::Align::Center),|ui|{
+                            ui.set_min_height(PIN);ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new("Stats for nerds").size(12.).color(TEXT));
+                        });
+                        egui::Frame::new().inner_margin(egui::Margin{left:FOOTER_LEFT as i8,right:FOOTER_LEFT as i8,top:2,bottom:4}).show(ui,|ui|{
+                            ui.spacing_mut().item_spacing.y=4.;
+                            delay_rows(ui,&self.delay);
+                            if video {video_rows(ui,&full);}
+                        });
+                    });
+            }).response.rect;
+        let pin=egui::Area::new(egui::Id::new("stream-stats-pin")).order(egui::Order::Middle).constrain(false)
+            .fixed_pos(egui::pos2(panel.right()-9.-PIN,panel.top()+9.)).show(ctx,|ui|pin_button(ui,true));
+        self.stats_pin_bounds=Some(pin.response.rect);
+        if pin.inner {self.client.stats_pinned=false;self.client.save();self.stats_pin_bounds=None;ctx.request_repaint();}
     }
     /// Under the bar: the computer being connected to, or for a moment the one that did not answer.
     fn switch_line(&mut self,ctx:&egui::Context,at:Pos2) {
@@ -689,14 +725,22 @@ impl App {
                         if let Some(other)=switch_to {self.stream_menu_open=false;self.switch_computer(ctx,other);}
                         if let Some(id)=selected {self.display=id.clone();self.send(Command::Display(id));self.stream_menu_open=false;}
                     } else {
-                        // Stats for nerds: the full numbers, then the audio.
-                        design::scroll(ui, menu_scroll((ctx.content_rect().height()-110.).max(80.)),|ui|{
+                        // Stats for nerds: the full numbers, then the audio. Pinned, the numbers stay over the stream.
+                        ui.horizontal(|ui|{
+                            ui.set_height(PIN);ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new("Stats for nerds").size(12.).color(TEXT));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                                if pin_button(ui,self.client.stats_pinned) {
+                                    self.client.stats_pinned=!self.client.stats_pinned;self.client.save();
+                                    if self.client.stats_pinned {self.stream_menu_open=false;}
+                                }
+                            });
+                        });
+                        design::scroll(ui, menu_scroll((ctx.content_rect().height()-130.-PIN).max(80.)),|ui|{
                             let details=self.audio.as_ref().map(|a|a.details());
                             egui::Frame::new().inner_margin(egui::Margin{left:FOOTER_LEFT as i8,right:FOOTER_LEFT as i8,top:4,bottom:4}).show(ui,|ui|{
                                 ui.spacing_mut().item_spacing.y=4.;
                                 delay_rows(ui,&self.delay);
-                                ui.label(egui::RichText::new("Video").size(11.).color(MUTED));
-                                ui.label(egui::RichText::new(full.replace("   ·   ","\n")).size(12.).color(TEXT));
+                                video_rows(ui,full);
                                 ui.add_space(6.);
                                 ui.label(egui::RichText::new("Audio").size(11.).color(MUTED));
                                 if let Some(note)=&self.notice {ui.label(egui::RichText::new(note).size(12.).color(RED));}
@@ -717,6 +761,37 @@ impl App {
         self.stream_menu_bounds=Some(panel.response.rect);
         chosen
     }
+}
+
+/// The pinned stats' width inside its margin, and the pin's side.
+const PINNED_W:f32=240.;
+const PIN:f32=26.;
+/// The pin in the stats' corner, mint while they are pinned.
+fn pin_button(ui:&mut egui::Ui,on:bool)->bool {
+    let (rect,hit)=ui.allocate_exact_size(Vec2::splat(PIN),Sense::click());
+    let tip=if on {"Unpin"} else {"Pin"};
+    let hit=hit.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+    hit.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,tip));
+    if on {ui.painter().circle_filled(rect.center(),PIN/2.,Color32::from_rgb(18,46,38));}
+    else if hit.hovered()||hit.has_focus() {ui.painter().circle_filled(rect.center(),PIN/2.,Color32::from_rgb(28,35,47));}
+    icon(ui,Icon::Pin,Rect::from_center_size(rect.center(),Vec2::splat(14.)),if on||hit.hovered() {design::c().stream_accent} else {TEXT});
+    hit.clicked()
+}
+/// The numbers with as many to a line as fit in `width` letters.
+fn pack(full:&str,width:usize)->String {
+    let mut lines:Vec<String>=Vec::new();
+    for part in full.split("   ·   ") {
+        match lines.last_mut() {
+            Some(line) if line.chars().count()+3+part.chars().count()<=width=>{line.push_str(" · ");line.push_str(part);}
+            _=>lines.push(part.into()),
+        }
+    }
+    lines.join("\n")
+}
+/// The video's numbers, one to a line.
+fn video_rows(ui:&mut egui::Ui,full:&str) {
+    ui.label(egui::RichText::new("Video").size(11.).color(MUTED));
+    ui.label(egui::RichText::new(full.replace("   ·   ","\n")).size(12.).color(TEXT));
 }
 
 /// The whole delay, then a bar for each part of it.
@@ -791,6 +866,11 @@ mod tests {
         assert_eq!(t,"1280 × 720   ·   60 fps   ·   Connected   ·   18.4 Mbps   ·   60.0 received fps   ·   H.264 · software");
         let t=strip_text([1280,720],60,"Connected",Some((None,1.,2.)),None);
         assert!(!t.contains("RTT") && t.ends_with("2.0 received fps"));
+    }
+    #[test]
+    fn a_short_window_packs_the_numbers() {
+        assert_eq!(pack("1280 × 720   ·   60 fps   ·   Direct   ·   18.4 Mbps",28),"1280 × 720 · 60 fps · Direct\n18.4 Mbps");
+        assert_eq!(pack("",36),"");
     }
     #[test]
     fn bar_fits_every_window_width() {
