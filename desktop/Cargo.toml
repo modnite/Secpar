@@ -23,6 +23,8 @@ ab_glyph = "0.2.32"
 openh264 = "0.9.8"
 cpal = "0.17"
 opus = "0.4.0"
+# Echo and noise out of the microphone: WebRTC's audio processing in Rust.
+sonora = "0.3.0"
 serde_json = "1.0.154"
 qrcode = { version = "0.14.1", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
@@ -84,6 +86,25 @@ opt-level = 3
 [profile.release.package.jpeg-encoder]
 opt-level = 3
 
+# Runs for every 10 ms from the microphone.
+[profile.release.package.sonora]
+opt-level = 3
+
+[profile.release.package.sonora-aec3]
+opt-level = 3
+
+[profile.release.package.sonora-common-audio]
+opt-level = 3
+
+[profile.release.package.sonora-fft]
+opt-level = 3
+
+[profile.release.package.sonora-ns]
+opt-level = 3
+
+[profile.release.package.sonora-simd]
+opt-level = 3
+
 [profile.dev.package.openh264-sys2]
 opt-level = 3
 
@@ -91,6 +112,24 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.openh264]
+opt-level = 3
+
+[profile.dev.package.sonora]
+opt-level = 3
+
+[profile.dev.package.sonora-aec3]
+opt-level = 3
+
+[profile.dev.package.sonora-common-audio]
+opt-level = 3
+
+[profile.dev.package.sonora-fft]
+opt-level = 3
+
+[profile.dev.package.sonora-ns]
+opt-level = 3
+
+[profile.dev.package.sonora-simd]
 opt-level = 3
 
 [patch.crates-io]

@@ -35,6 +35,8 @@ pub struct Settings {
     /// and the first camera.
     pub mic_source:String,
     pub cam_source:String,
+    /// Takes the stream's sound and background noise out of the microphone.
+    pub mic_cleaning:crate::mic::Cleaning,
     /// Settings, General: send the logs to the developer by themselves after each session. Opt-in.
     pub send_session_logs:bool,
     /// A self-hosted account server (docs/self-hosting.md). Empty: Secpar's own.
@@ -50,7 +52,7 @@ pub struct Settings {
     #[serde(skip)] note:String,
 }
 impl Default for Settings {
-    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,stats_pinned:false,active_decoder:None,note:String::new()}}
+    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),mic_cleaning:crate::mic::Cleaning::default(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,stats_pinned:false,active_decoder:None,note:String::new()}}
 }
 /// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
 pub(crate) const CONTROLLERS:[(&str,&str);3]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense")];
@@ -174,7 +176,7 @@ impl Settings {
             ] {
                 let shown=crate::sources::label(chosen,default);
                 let tip=if id=="client-mic" {"The microphone sent when you turn it on in the stream bar."} else {"The camera sent when you turn it on in the stream bar."};
-                design::tip(ui,tip,|ui|design::row(ui,label,|ui| {
+                design::tip(ui,tip,|ui|design::row_with(ui,label,60.,|ui| {
                     egui::ComboBox::from_id_salt(id).icon(design::chevron).width(design::fit(ui,width,&shown)).selected_text(shown.clone()).show_ui(ui,|ui| {
                         // Whole device names: the part after "Microphone" is what tells them apart.
                         ui.style_mut().wrap_mode=Some(egui::TextWrapMode::Extend);
@@ -183,7 +185,14 @@ impl Settings {
                             if ui.selectable_label(chosen==name,name).clicked(){*chosen=name.clone();}
                         }
                     });
+                    crate::device_test::button(ui,id=="client-cam",chosen,self.mic_cleaning);
                 }));
+                crate::device_test::result(ui,id=="client-cam");
+                if id=="client-mic" {
+                    let labels=crate::mic::Cleaning::ALL.map(|(_,l)|l);
+                    let at=crate::mic::Cleaning::ALL.iter().position(|(c,_)|*c==self.mic_cleaning).unwrap_or(0);
+                    if let Some(i)=design::tip(ui,"Takes the stream's sound and background noise out of your microphone. Automatic leaves virtual microphones alone.",|ui|design::choice_row(ui,"client-mic-clean","Remove echo and noise",&labels,at)) {self.mic_cleaning=crate::mic::Cleaning::ALL[i].0;}
+                }
             }
         });
         design::group(ui,"Keyboard and mouse",|ui| {

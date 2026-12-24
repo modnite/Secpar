@@ -3,11 +3,12 @@
 //! channel at 48 kHz, 20 ms Opus packets with in-band FEC so the host can recover a lost packet from
 //! the next one.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+pub(crate) mod clean;
 #[cfg(target_os = "linux")]
 mod sound_service;
 
@@ -23,6 +24,32 @@ static ONE: Mutex<()> = Mutex::new(());
 
 /// Samples in one 20 ms packet at 48 kHz.
 const FRAME: usize = 960;
+
+/// How loud the last 20 ms sent were (the bits of an f32, 0 to 1), for Settings.
+static LEVEL: AtomicU32 = AtomicU32::new(0);
+pub fn level() -> f32 {
+    f32::from_bits(LEVEL.load(Ordering::Relaxed))
+}
+
+/// Whether echo and noise are taken out ([clean]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Cleaning {
+    /// On, but not for microphones that are a program.
+    #[default]
+    Automatic,
+    On,
+    Off,
+}
+impl Cleaning {
+    pub const ALL: [(Cleaning, &'static str); 3] = [(Cleaning::Automatic, "Automatic"), (Cleaning::On, "On"), (Cleaning::Off, "Off")];
+    fn wanted(self, microphone: &str) -> bool {
+        match self {
+            Cleaning::Automatic => !clean::is_virtual(microphone),
+            Cleaning::On => true,
+            Cleaning::Off => false,
+        }
+    }
+}
 
 /// Many channels to one. Virtual microphones often have eight channels with the voice on one or two,
 /// and a stereo input may carry one microphone on its left side; the average of all of them would
@@ -153,17 +180,20 @@ impl Framer {
 pub struct Capture {
     stop: Arc<AtomicBool>,
     problem: Arc<Mutex<Option<String>>>,
+    moved: Arc<Mutex<Option<String>>>,
 }
 impl Capture {
     /// Starts capturing into `feed`. Problems (no input device, permission denied) show up in
     /// [Capture::problem] and capture stops.
-    pub fn start(feed: mpsc::Sender<(u32, Vec<u8>)>, source: String) -> Capture {
+    pub fn start(feed: mpsc::Sender<(u32, Vec<u8>)>, source: String, cleaning: Cleaning) -> Capture {
         let stop = Arc::new(AtomicBool::new(false));
-        let problem = Arc::new(Mutex::new(None));
-        let (halt, tell) = (stop.clone(), problem.clone());
+        let (problem, moved) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+        let (halt, tell, to) = (stop.clone(), problem.clone(), moved.clone());
         let started = std::thread::Builder::new().name("secpar-mic".into()).spawn(move || {
             let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(error) = keep_sending(feed, &source, &halt) {
+            let sent = Out::new(feed, cleaning, to).and_then(|out| keep_sending(out, &source, &halt));
+            LEVEL.store(0, Ordering::Relaxed);
+            if let Err(error) = sent {
                 secpar_client::connlog::note("mic", "client", &error, 0);
                 *tell.lock().unwrap() = Some(error);
             }
@@ -171,7 +201,11 @@ impl Capture {
         if started.is_err() {
             *problem.lock().unwrap() = Some("The microphone could not start".into());
         }
-        Capture { stop, problem }
+        Capture { stop, problem, moved }
+    }
+    /// The microphone it went to when the system's default changed, once.
+    pub fn moved(&self) -> Option<String> {
+        self.moved.lock().unwrap().take()
     }
     /// Why capture stopped, once it has.
     pub fn problem(&self) -> Option<String> {
@@ -186,8 +220,7 @@ impl Drop for Capture {
 
 /// Captures until `stop`. A microphone that worked and then stopped is opened again as soon as it is
 /// back: unplugged and plugged in, or a virtual one whose app restarted.
-fn keep_sending(feed: mpsc::Sender<(u32, Vec<u8>)>, source: &str, stop: &AtomicBool) -> Result<(), String> {
-    let mut out = Out::new(feed)?;
+fn keep_sending(mut out: Out, source: &str, stop: &AtomicBool) -> Result<(), String> {
     let mut gone: Option<(Instant, Option<Instant>)> = None;
     loop {
         let Err(error) = run(&mut out, source, gone.is_some(), stop) else { return Ok(()) };
@@ -282,9 +315,97 @@ fn open(source: &str, only: bool) -> Option<cpal::Device> {
     host.default_input_device().filter(|d| label(d).is_some()).or_else(|| host.input_devices().ok()?.find(|d| label(d).is_some()))
 }
 
+/// One open microphone. It closes with `lost`, which owns it.
+struct Input {
+    name: String,
+    rate: u32,
+    sound: std::sync::mpsc::Receiver<Vec<f32>>,
+    failed: Arc<AtomicBool>,
+    /// Whether the system gave another microphone in its place.
+    lost: Box<dyn Fn() -> bool>,
+}
+
+/// The microphone the system uses by itself, looked up every other second while one is sent.
+struct SystemDefault {
+    name: Arc<Mutex<Option<String>>>,
+}
+impl SystemDefault {
+    fn watch() -> SystemDefault {
+        let name = Arc::new(Mutex::new(None));
+        let to = Arc::downgrade(&name);
+        let _ = std::thread::Builder::new().name("secpar-mic-default".into()).spawn(move || {
+            let mut before = None;
+            while to.strong_count() > 0 {
+                let now = default_name();
+                // Twice the same: a headset that is plugged in comes and goes for a moment.
+                if let Some(to) = to.upgrade().filter(|_| now.is_some() && now == before) {
+                    *to.lock().unwrap() = now.clone();
+                }
+                before = now;
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+        SystemDefault { name }
+    }
+    fn is_other(&self, name: &str) -> bool {
+        self.name.lock().unwrap().as_ref().is_some_and(|n| n != name)
+    }
+}
+
+/// The name [open_input] would give the default microphone.
+fn default_name() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let sources = sound_service::sources();
+        if !sources.is_empty() {
+            return sound_service::default(&sources).map(|s| s.name.clone());
+        }
+    }
+    open("", false).and_then(|d| label(&d))
+}
+
 /// Captures until `stop`, the feed closes or the microphone stops. `again`: it worked before.
 fn run(out: &mut Out, source: &str, again: bool, stop: &AtomicBool) -> Result<(), String> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(64);
+    let mut input = open_input(source, again)?;
+    let default = source.is_empty().then(SystemDefault::watch);
+    let mut tried: Option<Instant> = None;
+    loop {
+        let mut next: Option<Input> = None;
+        // The old one is sent until the new one gives sound, so hardly anything is missed.
+        let mut other = || {
+            if let Some(new) = &next {
+                if new.sound.try_recv().is_ok() {
+                    return true;
+                }
+                if new.failed.load(Ordering::Relaxed) || tried.is_some_and(|t| t.elapsed() > Duration::from_secs(4)) {
+                    secpar_client::connlog::note("mic", "client", "the new default microphone gave no sound", 0);
+                    next = None;
+                }
+                return false;
+            }
+            if tried.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) || !default.as_ref().is_some_and(|d| d.is_other(&input.name)) {
+                return false;
+            }
+            tried = Some(Instant::now());
+            match open_input("", false) {
+                Ok(new) if new.name != input.name => next = Some(new),
+                Ok(_) => {}
+                Err(e) => secpar_client::connlog::note("mic", "client", &format!("the new default microphone did not open: {e}"), 0),
+            }
+            false
+        };
+        if !out.send(&input, &mut other, stop)? {
+            return Ok(());
+        }
+        if let Some(new) = next {
+            *out.moved.lock().unwrap() = Some(new.name.clone());
+            input = new;
+        }
+    }
+}
+
+fn open_input(source: &str, again: bool) -> Result<Input, String> {
+    let (tx, sound) = std::sync::mpsc::sync_channel::<Vec<f32>>(64);
     let failed = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "linux")]
     {
@@ -298,19 +419,29 @@ fn run(out: &mut Out, source: &str, again: bool, stop: &AtomicBool) -> Result<()
                 secpar_client::connlog::note("mic", "client", &format!("{source} is not here; using the default microphone"), 0);
             }
             let chosen = chosen.or_else(|| sound_service::default(&sources));
-            secpar_client::connlog::note("mic", "client", &format!("opening {}", chosen.map_or("the default microphone", |s| &s.name)), 0);
+            let name = chosen.map(|s| s.name.clone()).unwrap_or_default();
+            secpar_client::connlog::note("mic", "client", &format!("opening {}", if name.is_empty() { "the default microphone" } else { &name }), 0);
             let input = sound_service::Input::start(chosen.map(|s| &s.device), tx, failed.clone())?;
-            // When the chosen one goes away, PulseAudio hands over another microphone. Nobody asked
-            // for that one.
-            let picked = chosen.filter(|s| s.name == source);
-            let swapped = || picked.is_some() && input.moved() && !sound_service::sources().iter().any(|s| s.name == source);
-            return out.send(sound_service::RATE, &rx, &failed, &swapped, stop);
+            // PulseAudio hands over another microphone when the chosen one goes away, and also when
+            // the default changes from it. Nobody asked for that one.
+            let picked = chosen.is_some_and(|s| s.name == source).then(|| source.to_string());
+            let right = std::cell::Cell::new(false);
+            let lost = move || {
+                let Some(picked) = &picked else { return false };
+                if !input.moved() {
+                    right.set(true);
+                    return false;
+                }
+                right.get() || !sound_service::sources().iter().any(|s| s.name == *picked)
+            };
+            return Ok(Input { name, rate: sound_service::RATE, sound, failed, lost: Box::new(lost) });
         }
     }
     let device = open(source, again).ok_or("No microphone found on this device")?;
     let config = device.default_input_config().map_err(|_| "The microphone could not be opened")?;
     let (rate, channels) = (config.sample_rate(), config.channels().max(1) as usize);
-    let what = format!("opening {}: {channels} channels, {rate} Hz, {:?}", label(&device).unwrap_or_default(), config.sample_format());
+    let name = label(&device).unwrap_or_default();
+    let what = format!("opening {name}: {channels} channels, {rate} Hz, {:?}", config.sample_format());
     secpar_client::connlog::note("mic", "client", &what, 0);
     let on_error = {
         let failed = failed.clone();
@@ -342,7 +473,11 @@ fn run(out: &mut Out, source: &str, again: bool, stop: &AtomicBool) -> Result<()
     }
     .map_err(|_| "The microphone could not be opened. Check that this app may use it.")?;
     stream.play().map_err(|_| "The microphone could not start")?;
-    out.send(rate, &rx, &failed, &|| false, stop)
+    let lost = move || {
+        let _open = &stream;
+        false
+    };
+    Ok(Input { name, rate, sound, failed, lost: Box::new(lost) })
 }
 
 /// Where one capture's sound goes: Opus packets, numbered from 0.
@@ -351,26 +486,34 @@ struct Out {
     encoder: opus::Encoder,
     number: u32,
     last: Option<Instant>,
+    cleaning: Cleaning,
+    moved: Arc<Mutex<Option<String>>>,
 }
 impl Out {
-    fn new(feed: mpsc::Sender<(u32, Vec<u8>)>) -> Result<Out, String> {
+    fn new(feed: mpsc::Sender<(u32, Vec<u8>)>, cleaning: Cleaning, moved: Arc<Mutex<Option<String>>>) -> Result<Out, String> {
         let mut encoder = opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip).map_err(|_| "Could not start the Opus encoder")?;
         let _ = encoder.set_bitrate(opus::Bitrate::Bits(32_000));
         let _ = encoder.set_inband_fec(true);
         let _ = encoder.set_packet_loss_perc(10);
-        Ok(Out { feed, encoder, number: 0, last: None })
+        Ok(Out { feed, encoder, number: 0, last: None, cleaning, moved })
     }
 
-    /// Sends one-channel samples at `rate` until `stop`, the feed closes or the microphone stops.
-    fn send(&mut self, rate: u32, rx: &std::sync::mpsc::Receiver<Vec<f32>>, failed: &AtomicBool, swapped: &dyn Fn() -> bool, stop: &AtomicBool) -> Result<(), String> {
+    /// Sends what `input` hears until `stop`, the feed closes or it stops. True: `other` is wanted
+    /// now, and this one still works.
+    fn send(&mut self, input: &Input, other: &mut dyn FnMut() -> bool, stop: &AtomicBool) -> Result<bool, String> {
         let mut framer = Framer::default();
+        let mut clean = self.cleaning.wanted(&input.name).then(clean::Clean::new);
+        let mut cleaned = Vec::with_capacity(FRAME);
         let mut packet = [0u8; 1275];
         let (opened, mut heard) = (Instant::now(), false);
         while !stop.load(Ordering::Relaxed) {
-            if failed.load(Ordering::Relaxed) || swapped() {
+            if input.failed.load(Ordering::Relaxed) || (input.lost)() {
                 return Err("The microphone stopped".into());
             }
-            let Ok(samples) = rx.recv_timeout(Duration::from_millis(100)) else {
+            if other() {
+                return Ok(true);
+            }
+            let Ok(samples) = input.sound.recv_timeout(Duration::from_millis(100)) else {
                 match self.last.filter(|_| heard) {
                     None if opened.elapsed() > FIRST_SOUND => return Err("The microphone sent no sound".into()),
                     Some(last) if last.elapsed() > STALLED => return Err("The microphone stopped".into()),
@@ -379,8 +522,14 @@ impl Out {
             };
             (self.last, heard) = (Some(Instant::now()), true);
             let mut closed = false;
-            framer.push(rate, &samples, |frame| {
-                let Ok(len) = self.encoder.encode_float(frame, &mut packet) else { return };
+            framer.push(input.rate, &samples, |frame| {
+                cleaned.clear();
+                cleaned.extend_from_slice(frame);
+                if let Some(clean) = &mut clean {
+                    clean.frame(&mut cleaned);
+                }
+                LEVEL.store(cleaned.iter().fold(0f32, |m, s| m.max(s.abs())).min(1.).to_bits(), Ordering::Relaxed);
+                let Ok(len) = self.encoder.encode_float(&cleaned, &mut packet) else { return };
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
                 let mut payload = now.to_be_bytes().to_vec();
                 payload.extend_from_slice(&packet[..len]);
@@ -391,10 +540,10 @@ impl Out {
                 self.number = self.number.wrapping_add(1);
             });
             if closed {
-                return Ok(());
+                break;
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -526,7 +675,7 @@ mod tests {
         assert!(names.iter().any(|n| n == "VirtualMic"), "{names:?}");
         assert!(!names.iter().any(|n| n.contains("Monitor of")), "speaker monitors must stay out: {names:?}");
         let (tx, mut rx) = mpsc::channel(4096);
-        let capture = Capture::start(tx, "VirtualMic".into());
+        let capture = Capture::start(tx, "VirtualMic".into(), Cleaning::Automatic);
         let mut decoder = opus::Decoder::new(48_000, opus::Channels::Mono).unwrap();
         let mut hear = |seconds: f32| {
             let (until, mut packets, mut peak) = (Instant::now() + Duration::from_secs_f32(seconds), 0, 0f32);
@@ -556,5 +705,47 @@ mod tests {
         assert!(first.0 > 120 && first.1 > 0.25, "{first:?}");
         assert_eq!((away.0, waiting), (0, None));
         assert!(back.0 > 100 && back.1 > 0.25, "{back:?}");
+    }
+
+    /// The system's default changes while it is sent: the new one takes over. One that was picked
+    /// by name stays.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn the_default_microphone_is_followed() {
+        let pactl = |args: &[&str]| assert!(std::process::Command::new("pactl").args(args).status().expect("pactl").success());
+        for n in ["one", "two"] {
+            pactl(&["load-module", "module-null-sink", &format!("sink_name=sink{n}")]);
+            pactl(&["load-module", "module-remap-source", &format!("source_name=mic{n}"), &format!("master=sink{n}.monitor"), &format!("source_properties=device.description=Mic{n}")]);
+        }
+        pactl(&["set-default-source", "micone"]);
+        let numbers = |rx: &mut mpsc::Receiver<(u32, Vec<u8>)>| std::iter::from_fn(|| rx.try_recv().ok()).map(|p| p.0).collect::<Vec<_>>();
+        let on = || {
+            let list = |what| String::from_utf8(std::process::Command::new("pactl").args(["list", "short", what]).output().unwrap().stdout).unwrap();
+            let outputs = list("source-outputs");
+            let ours: Vec<_> = outputs.lines().filter(|l| l.contains("protocol-native")).filter_map(|l| l.split('\t').nth(1)).collect();
+            list("sources").lines().filter(|l| ours.contains(&l.split('\t').next().unwrap())).filter_map(|l| l.split('\t').nth(1)).collect::<Vec<_>>().join(" ")
+        };
+        {
+            let (tx, mut rx) = mpsc::channel(4096);
+            let default = Capture::start(tx, String::new(), Cleaning::On);
+            std::thread::sleep(Duration::from_secs(5));
+            assert_eq!((default.moved(), on().as_str()), (None, "micone"));
+            let before = numbers(&mut rx);
+            pactl(&["set-default-source", "mictwo"]);
+            std::thread::sleep(Duration::from_secs(8));
+            let after = numbers(&mut rx);
+            assert_eq!((default.moved().as_deref(), on().as_str(), default.problem()), (Some("Mictwo"), "mictwo", None));
+            // PulseAudio moves the old one too, which takes a second with these.
+            assert!(before.len() > 140 && after.len() > 300, "{} then {}", before.len(), after.len());
+            assert!(before.iter().chain(&after).zip(before[0]..).all(|(n, i)| *n == i), "numbers go on");
+        }
+        let (tx, _packets) = mpsc::channel(4096);
+        let picked = Capture::start(tx, "Mictwo".into(), Cleaning::On);
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(on(), "mictwo");
+        pactl(&["set-default-source", "micone"]);
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!((picked.moved(), on().as_str(), picked.problem()), (None, "mictwo", None));
     }
 }

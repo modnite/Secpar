@@ -27,6 +27,7 @@ mod gpu;
 mod audio;
 mod audio_worker;
 mod cam;
+mod device_test;
 mod mic;
 mod design;
 mod dialogs;
@@ -985,7 +986,7 @@ impl App {
             if self.mic.take().is_some() {
                 let (feed,packets)=mpsc::channel(8);
                 self.send(Command::MicFeed(packets));
-                self.mic=Some(mic::Capture::start(feed,self.client.mic_source.clone()));
+                self.mic=Some(mic::Capture::start(feed,self.client.mic_source.clone(),self.client.mic_cleaning));
             }
         }
     }
@@ -1341,6 +1342,7 @@ impl App {
         if let Some(problem)=self.mic.as_ref().and_then(|m|m.problem()) {
             self.mic=None;self.mic_asked=false;self.send(Command::Mic(false));self.say(icons::Icon::Mic,device_text("Microphone",problem));
         }
+        if let Some(name)=self.mic.as_ref().and_then(|m|m.moved()) {self.say(icons::Icon::Mic,format!("Microphone: {name}"));}
         if let Some(problem)=self.cam.as_ref().and_then(|c|c.problem()) {
             self.cam=None;self.cam_asked=false;self.send(Command::Cam(false));self.say(icons::Icon::Video,device_text("Camera",problem));
         }
@@ -1381,7 +1383,7 @@ impl App {
                 Event::Mic{on:true,..} => if self.mic_asked && self.mic.is_none() {
                     let (feed,packets)=mpsc::channel(8);
                     self.send(Command::MicFeed(packets));
-                    self.mic=Some(mic::Capture::start(feed,self.client.mic_source.clone()));
+                    self.mic=Some(mic::Capture::start(feed,self.client.mic_source.clone(),self.client.mic_cleaning));
                 },
                 Event::Mic{on:false,reason} => {
                     self.mic=None;
