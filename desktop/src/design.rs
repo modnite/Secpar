@@ -174,9 +174,13 @@ impl Palette {
 }
 
 static PALETTE: std::sync::RwLock<Palette> = std::sync::RwLock::new(base(Theme::Dark));
+thread_local! {
+    /// The dark colours while something over the stream is drawn in the light theme.
+    static OVER_STREAM: std::cell::Cell<Option<Palette>> = const { std::cell::Cell::new(None) };
+}
 /// The colours in use now.
 #[inline]
-pub fn c() -> Palette { *PALETTE.read().unwrap_or_else(|e| e.into_inner()) }
+pub fn c() -> Palette { if let Some(p) = OVER_STREAM.get() { return p; } *PALETTE.read().unwrap_or_else(|e| e.into_inner()) }
 
 /// The chosen look, with System followed as the OS says (dark when it doesn't say).
 #[derive(Clone, Copy, PartialEq)]
@@ -225,46 +229,64 @@ pub fn configure(ctx: &egui::Context) {
     style(ctx);
 }
 
+/// The widgets' colours for `p`.
+fn visuals(p: &Palette) -> egui::Visuals {
+    let mut visuals = if p.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    visuals.panel_fill = p.bg;
+    visuals.window_fill = p.surface;
+    visuals.window_stroke = Stroke::new(1_f32, p.line);
+    visuals.extreme_bg_color = p.field;
+    visuals.text_edit_bg_color = Some(p.field);
+    visuals.faint_bg_color = p.faint;
+    visuals.hyperlink_color = p.accent;
+    visuals.warn_fg_color = p.warn;
+    visuals.error_fg_color = p.bad;
+    visuals.selection.bg_fill = p.surface.lerp_to_gamma(p.accent, if p.dark { 0.32 } else { 0.25 });
+    visuals.selection.stroke = Stroke::new(1_f32, p.accent);
+    visuals.widgets.noninteractive.bg_fill = p.surface;
+    visuals.widgets.noninteractive.weak_bg_fill = p.surface;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, p.line);
+    visuals.widgets.noninteractive.fg_stroke.color = p.text;
+    visuals.widgets.inactive.weak_bg_fill = p.raised;
+    visuals.widgets.inactive.bg_fill = p.button;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1_f32, p.button_line);
+    visuals.widgets.inactive.fg_stroke.color = p.text;
+    visuals.widgets.hovered.weak_bg_fill = p.hovered;
+    visuals.widgets.hovered.bg_fill = p.hovered;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1_f32, p.hovered_line);
+    visuals.widgets.hovered.fg_stroke.color = p.text;
+    let active = p.surface.lerp_to_gamma(p.accent, if p.dark { 0.22 } else { 0.18 });
+    visuals.widgets.active.bg_fill = active;
+    visuals.widgets.active.weak_bg_fill = active;
+    visuals.widgets.active.bg_stroke = Stroke::new(1_f32, p.accent);
+    visuals.widgets.active.fg_stroke.color = p.text;
+    visuals.widgets.open.weak_bg_fill = p.hovered;
+    visuals.widgets.open.bg_fill = p.hovered;
+    visuals.widgets.open.bg_stroke = Stroke::new(1_f32, p.hovered_line);
+    visuals.widgets.open.fg_stroke.color = p.text;
+    visuals.widgets.inactive.corner_radius = 16.into();
+    visuals.widgets.hovered.corner_radius = 16.into();
+    visuals.widgets.active.corner_radius = 16.into();
+    visuals
+}
+/// Draws what lies over a stream: dark in every theme, as the bar is, with the accent's dark shade.
+pub fn over_stream<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let now = c();
+    if now.dark { return add(ui); }
+    let p = Palette { accent: now.stream_accent, on_accent: now.stream_on_accent, stream_accent: now.stream_accent, stream_on_accent: now.stream_on_accent, ..base(Theme::Dark) };
+    let saved = std::mem::replace(ui.visuals_mut(), visuals(&p));
+    let before = OVER_STREAM.replace(Some(p));
+    let out = add(ui);
+    OVER_STREAM.set(before);
+    *ui.visuals_mut() = saved;
+    out
+}
+
 /// The widgets' colours for the palette in use, the rest of the style as always.
 fn style(ctx: &egui::Context) {
     let p = c();
     let mut style = (*ctx.style()).clone();
-    style.visuals = if p.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    style.visuals.panel_fill = p.bg;
-    style.visuals.window_fill = p.surface;
-    style.visuals.window_stroke = Stroke::new(1_f32, p.line);
-    style.visuals.extreme_bg_color = p.field;
-    style.visuals.text_edit_bg_color = Some(p.field);
-    style.visuals.faint_bg_color = p.faint;
-    style.visuals.hyperlink_color = p.accent;
-    style.visuals.warn_fg_color = p.warn;
-    style.visuals.error_fg_color = p.bad;
-    style.visuals.selection.bg_fill = p.surface.lerp_to_gamma(p.accent, if p.dark { 0.32 } else { 0.25 });
-    style.visuals.selection.stroke = Stroke::new(1_f32, p.accent);
-    style.visuals.widgets.noninteractive.bg_fill = p.surface;
-    style.visuals.widgets.noninteractive.weak_bg_fill = p.surface;
-    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, p.line);
-    style.visuals.widgets.noninteractive.fg_stroke.color = p.text;
-    style.visuals.widgets.inactive.weak_bg_fill = p.raised;
-    style.visuals.widgets.inactive.bg_fill = p.button;
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1_f32, p.button_line);
-    style.visuals.widgets.inactive.fg_stroke.color = p.text;
-    style.visuals.widgets.hovered.weak_bg_fill = p.hovered;
-    style.visuals.widgets.hovered.bg_fill = p.hovered;
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1_f32, p.hovered_line);
-    style.visuals.widgets.hovered.fg_stroke.color = p.text;
-    let active = p.surface.lerp_to_gamma(p.accent, if p.dark { 0.22 } else { 0.18 });
-    style.visuals.widgets.active.bg_fill = active;
-    style.visuals.widgets.active.weak_bg_fill = active;
-    style.visuals.widgets.active.bg_stroke = Stroke::new(1_f32, p.accent);
-    style.visuals.widgets.active.fg_stroke.color = p.text;
-    style.visuals.widgets.open.weak_bg_fill = p.hovered;
-    style.visuals.widgets.open.bg_fill = p.hovered;
-    style.visuals.widgets.open.bg_stroke = Stroke::new(1_f32, p.hovered_line);
-    style.visuals.widgets.open.fg_stroke.color = p.text;
-    style.visuals.widgets.inactive.corner_radius = 16.into();
-    style.visuals.widgets.hovered.corner_radius = 16.into();
-    style.visuals.widgets.active.corner_radius = 16.into();
+    style.visuals = visuals(&p);
     style.spacing.item_spacing = egui::vec2(8., 8.);
     style.spacing.button_padding = egui::vec2(12., 7.);
     style.spacing.interact_size.y = CONTROL;

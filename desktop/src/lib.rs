@@ -422,7 +422,12 @@ struct App {
     menu_page: u8,
     show_stream_stats: bool,
     /// Send logs from the stats strip: true while sending, then what came back and when.
-    strip_logs: std::sync::Arc<std::sync::Mutex<(bool, Option<(String, std::time::Instant)>)>>,
+    /// The quality the running session was started with.
+    asked: switch::Asked,
+    /// The host went away and the session is connecting to it again.
+    host_restarted: bool,
+    /// Send logs: sending now, then the answer, when it came and whether they were sent.
+    strip_logs: std::sync::Arc<std::sync::Mutex<(bool, Option<(String, std::time::Instant, bool)>)>>,
     /// Full colour turned off or back on by the host: a short line that fades, like "Logs sent".
     colour_note: Option<(String, std::time::Instant)>,
     /// Held while a stream is connected: the screen must not dim or sleep.
@@ -647,6 +652,8 @@ impl App {
             menu_page: 0,
             show_stream_stats: false,
             strip_logs: Default::default(),
+            asked: Default::default(),
+            host_restarted: false,
             colour_note: None,
             held_events: vec![],
             switching: None,
@@ -739,7 +746,7 @@ impl App {
             app.host_caps=vec!["mic".into(),"cam".into()];
             app.computer=Some(secpar_client::control::Computer{id:"review".into(),name:"Studio PC".into(),hosts:vec![],port:0,fingerprint:[0;32],token:String::new(),relay:None});
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("colour")) {app.colour_note=Some((if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("colour-on")) {"Full colour on"} else {"Full colour off · bitrate too low"}.into(),std::time::Instant::now()));}
-            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("logs")) {*app.strip_logs.lock().unwrap()=(false,Some(("Logs sent".into(),std::time::Instant::now())));}
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("logs")) {*app.strip_logs.lock().unwrap()=(false,Some(if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("logs-failed")) {("Could not send the logs: the server did not answer in time, check the connection of this computer and try again".into(),std::time::Instant::now(),false)} else {("Logs sent".into(),std::time::Instant::now(),true)}));}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("bars")) {
                 if let Some(handle)=&app.gpu {gpu::submit(handle,picture::Picture::bars(1280,720));app.gpu_live=true;}
             }
@@ -776,6 +783,14 @@ impl App {
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("waiting")) {app.stream_stats=None;}
             // Before the first picture: what someone sees while it connects.
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("connecting")) {app.texture=None;app.stream_stats=None;}
+            let page=std::env::var("SECPAR_REVIEW_PAGE").unwrap_or_default();
+            if page.contains("eight") {
+                app.displays=(1..=8).map(|i|(i.to_string(),format!("Display {i}{}",if i==3 {" (LG ULTRAGEAR 27GP850-B on the left of the desk, 2560×1440)"} else {""}))).collect();
+            }
+            // A host too old to say what it offers.
+            if page.contains("no-caps") {app.host_caps.clear();app.displays.truncate(1);}
+            if page.contains("ask-nearby") {app.nearby_asks=vec![("1".into(),if page.contains("long") {"A tablet with a name that goes on for as long as the system lets it be, eighty".into()} else {"Tablet".into()})];}
+            if page.contains("long-name") {if let Some(c)=&mut app.computer {c.name="The old workstation under the stairs that nobody turns off, since 2019 at least".into();}}
             if let Some(path)=std::env::var_os("SECPAR_REVIEW_STREAM") {
                 // Recorded host frames through the real decode worker, GL shader and stats strip.
                 let (tx,rx)=mpsc::channel(256);app.events=Some(rx);
@@ -930,6 +945,8 @@ impl App {
             clipboard,
             ..self.options.clone()
         };
+        self.asked=switch::Asked::of(&options,options.chroma444);self.host_restarted=false;
+        self.stream_note=None;self.switch_failed=None;self.colour_note=None;self.resize_wait=None;self.full_colour=false;
         self.held_events.clear();
         self.status = match &guest { Some(g) => format!("Connecting to @{}", g.owner_handle), None => "Connecting".into() };
         self.auto_capture_pending = true;
@@ -1140,6 +1157,12 @@ impl App {
             host_cursor::Want::Local
         };
         host_cursor::apply(ctx, want);
+    }
+    /// The computer of this session. One paired just now is only known to the account so far.
+    fn streamed_name(&self) -> Option<String> {
+        if self.guest_session { return self.guest_name.clone(); }
+        self.computer.as_ref().map(|c| c.name.clone())
+            .or_else(|| self.account.computers.iter().find(|c| Some(&c.id) == self.streamed_id.as_ref()).map(|c| c.name.clone()))
     }
     /// A stream is on screen: connected and showing a picture.
     fn stream_active(&self) -> bool {
@@ -1381,7 +1404,10 @@ impl App {
                         self.computer = Some(c);
                     }
                 }
-                Event::Status(s) => { self.status=s; }
+                Event::Status(s) => {
+                    if s==RESTARTED {self.host_restarted=true;}
+                    self.status=s;
+                }
                 Event::Caps(caps) => self.host_caps=caps,
                 Event::Mic{on:true,..} => if self.mic_asked && self.mic.is_none() {
                     let (feed,packets)=mpsc::channel(8);
@@ -1418,6 +1444,12 @@ impl App {
                 Event::StreamInfo{width,height,fps}=>{
                     let first = self.before_stream.is_none();
                     self.dimensions=[width as usize,height as usize];self.stream_size=self.dimensions;self.stream_fps=fps;self.resize_wait=None;
+                    // Back on a restarted host, which knows nothing of what was picked since the start.
+                    if std::mem::take(&mut self.host_restarted) {
+                        self.ask_quality_again();
+                        self.mic=None;if self.mic_asked {self.send(Command::Mic(true));}
+                        self.cam=None;if self.cam_asked {self.send(Command::Cam(Some(self.client.cam_height)));}
+                    }
                     // A windowed stream takes the stream's shape at half its size; the window's own
                     // size comes back when the stream ends.
                     // A maximised or full-screen window is left as it is.
@@ -1499,7 +1531,7 @@ impl App {
                     self.mic=None;self.mic_asked=false;self.cam=None;self.cam_asked=false;self.host_caps.clear();
                     // Ended on purpose on the host: a notice that goes by itself, not an error to retry.
                     let kicked=session::kicked(&s);
-                    self.kick_note=kicked.then(|| kick_text(self.computer.as_ref().map(|c| c.name.as_str())));
+                    self.kick_note=kicked.then(|| kick_text(self.streamed_name().as_deref()));
                     self.guest_error=self.guest_session && s!="Disconnected" && !kicked;
                     self.guest_session=false;
                     self.managed_stream=false;
@@ -1698,13 +1730,23 @@ impl eframe::App for App {
             if released { self.shortcut_key=None; }
         }
         let ready = self.texture.is_some() && self.command.is_some();
+        // Escape closes the open menu and stays here; without one it goes to the computer.
+        if ready && self.stream_menu_open && raw.events.iter().any(|e|matches!(e,UiEvent::Key{key:egui::Key::Escape,pressed:true,..})) {
+            self.stream_menu_open=false;
+            self.remote_keyboard=true;
+            self.shortcut_key=Some(egui::Key::Escape);
+            raw.events.retain(|e|!matches!(e,UiEvent::Key{key:egui::Key::Escape,..}));
+        }
         if ready && self.stream_menu_open && !self.fs.on {
             if self.input.enabled {self.capture(ctx,false);}
             self.remote_keyboard=false;
             let button=self.stream_menu_button_bounds.unwrap_or_else(||egui::Rect::from_min_size(egui::pos2(12.,12.),egui::vec2(40.,40.)));
-            if raw.events.iter().any(|e|matches!(e,UiEvent::PointerButton{pos,pressed:true,..}
-                if !button.contains(*pos) && !self.stream_menu_bounds.is_some_and(|r|r.contains(*pos)))) {
+            let outside=raw.events.iter().find_map(|e|match e {UiEvent::PointerButton{pos,pressed:true,..}
+                if !button.contains(*pos) && !self.stream_menu_bounds.is_some_and(|r|r.contains(*pos))=>Some(*pos),_=>None});
+            if let Some(pos)=outside {
                 self.stream_menu_open=false;
+                // A click on the picture gives the computer the keyboard, with a menu open too.
+                self.remote_keyboard=self.video_rect.is_some_and(|r|r.contains(pos));
             }
             return;
         }
@@ -2003,7 +2045,7 @@ impl App {
                         self.computer_account=Some(owner);self.owned_connecting=None;self.computer=Some(computer);self.connect(ctx,None);self.streamed_id=Some(id);
                     }
                     account::OwnedConnection::Pair{owner,id,pairing} if self.account.user.as_ref().is_some_and(|user|user.id==owner) => {
-                        self.computer_account=Some(owner.clone());self.owned_connecting=Some((owner,id.clone()));self.connect(ctx,Some(pairing));self.streamed_id=Some(id);
+                        self.computer_account=Some(owner.clone());self.owned_connecting=Some((owner,id.clone()));self.computer=None;self.connect(ctx,Some(pairing));self.streamed_id=Some(id);
                     }
                     _=>{}
                 }
@@ -2174,7 +2216,9 @@ impl App {
                     let shown=frame.show(ui,|ui|{
                         ui.set_width(ui.available_width());
                         let friendly=if self.guest_error {None} else {friendly_error(&error)};
-                        let retry=!self.guest_error;
+                        // Pairing never finished: the account asks that computer again.
+                        let again=self.account.computers.iter().find(|c|self.computer.is_none() && self.computer_account.is_some() && c.id==self.client.last_computer).map(|c|c.id.clone());
+                        let retry=!self.guest_error && (self.computer.is_some() || again.is_some());
                         let actions=if retry {80.+2.*design::CONTROL+28.} else {2.*design::CONTROL+20.};
                         ui.horizontal(|ui|{
                             ui.allocate_ui_with_layout(egui::vec2((ui.available_width()-actions).max(80.),0.),egui::Layout::top_down(egui::Align::Min),|ui|{
@@ -2187,7 +2231,7 @@ impl App {
                                 if design::icon_button(ui,if done {icons::Icon::Check} else {icons::Icon::Clipboard},if done {"Copied"} else {"Copy the error"}).clicked(){design::copy(ui.ctx(),"error",error.clone());}
                                 if retry && ui.add(egui::Button::new("Retry").min_size(egui::vec2(80.,design::CONTROL))).clicked() {
                                     self.connection_error=None;
-                                    if self.computer.is_some() {self.start(ctx);}
+                                    if self.computer.is_some() {self.start(ctx);} else if let Some(id)=again {self.account.connect_owned(id);}
                                 }
                             });
                         });
@@ -2199,6 +2243,11 @@ impl App {
             }
         }
 
+        // SECPAR_REVIEW_SWITCH with a page naming "switching": picks a computer as a click would.
+        #[cfg(feature = "ui-review")]
+        if self.review_frames == 3 && self.switching.is_none() && std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("switching")) {
+            if let Some(next) = self.other_computers().into_iter().next_back() { self.switch_computer(ctx, next); }
+        }
         self.host_pointer(ctx);
         egui::CentralPanel::default()
             .frame(
@@ -2416,8 +2465,7 @@ impl App {
                 } else {
                     // As on Android: a spinner, the computer's name and Cancel, so a slow or stuck
                     // connection can be given up without closing the window.
-                    let name = if self.guest_session { self.guest_name.as_deref() } else { self.computer.as_ref().map(|c|c.name.as_str()) };
-                    let text = connecting_text(name);
+                    let text = connecting_text(self.streamed_name().as_deref());
                     let mut cancel = false;
                     ui.vertical_centered(|ui| {
                         ui.add_space((ui.available_height() / 2. - 70.).max(0.));
@@ -2547,6 +2595,13 @@ mod video_tests {
     }
 }
 
+/// What a stream says while its restarted host is connected to again.
+const RESTARTED: &str = "Host restarted. Reconnecting…";
+/// Drops commands until the person stops the stream.
+async fn stopped(commands: &mut tokio::sync::mpsc::Receiver<session::Command>) {
+    while !matches!(commands.recv().await, None | Some(session::Command::Stop)) {}
+}
+
 /// Runs a stream and, when the host goes away (restarted for an update, its network blinked),
 /// connects again by itself and carries on, so the viewer does not have to press Retry.
 /// Gives up after a minute without the host, or at once when the host refused or ended it.
@@ -2573,16 +2628,23 @@ pub(crate) async fn stay_connected(
         // The same system banner as alerts and "Logs sent" (the owner's choice, 2026-12-10).
         tokio::task::spawn_blocking(|| notice("Secpar", "The host restarted. Reconnecting…"));
         conn = loop {
-            let _ = events.send(Event::Status("Host restarted. Reconnecting…".into())).await;
+            let _ = events.send(Event::Status(RESTARTED.into())).await;
             if commands.is_closed() { return Ok(()); }
-            match secpar_client::control::Connected::reconnect(computer.clone(), &device_name()).await {
+            // What is pressed meanwhile has nowhere to go. Left waiting it filled the queue, and a full
+            // queue ends the session.
+            let name = device_name();
+            let back = tokio::select! {
+                back = secpar_client::control::Connected::reconnect(computer.clone(), &name) => back,
+                _ = stopped(commands) => return Ok(()),
+            };
+            match back {
                 Ok(c) => { account::save_learned(&c); break c }
                 // A host that says this device is no longer paired has ended it on purpose.
                 Err(e) if std::time::Instant::now() >= gave_up || session::refused(&e) => return Err(e),
                 Err(_) => {
                     // A Stop pressed while waiting ends it here.
                     tokio::select! {
-                        c = commands.recv() => if matches!(c, None | Some(session::Command::Stop)) { return Ok(()); },
+                        _ = stopped(commands) => return Ok(()),
                         _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
                     }
                 }
@@ -2590,5 +2652,21 @@ pub(crate) async fn stay_connected(
         };
         secpar_client::connlog::note("reconnect", "client", "back", 0);
         tokio::task::spawn_blocking(|| notice("Secpar", "Reconnected"));
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    #[test]
+    fn input_while_reconnecting_never_fills_the_queue() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let send = async {
+                for _ in 0..100 { tx.send(session::Command::Keyframe).await.unwrap(); }
+                tx.send(session::Command::Stop).await.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, stopped(&mut rx)) }).await.expect("Stop ends the wait");
+        });
     }
 }
