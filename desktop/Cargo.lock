@@ -4071,7 +4071,7 @@ dependencies = [
 
 [[package]]
 name = "secpar-desktop"
-version = "4.4.0"
+version = "4.4.1"
 dependencies = [
  "ab_glyph",
  "base64",
@@ -4128,7 +4128,7 @@ dependencies = [
 
 [[package]]
 name = "secpar-host"
-version = "4.4.0"
+version = "4.4.1"
 dependencies = [
  "base64",
  "cc",
