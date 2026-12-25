@@ -102,7 +102,7 @@ impl Handlers for Host {
     }
 
     fn caps(&self) -> Vec<String> {
-        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe", "relaypaths", "liverate", "latecand", "camspare", "roam"].map(String::from).to_vec();
+        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe", "relaypaths", "ipv6", "liverate", "latecand", "camspare", "roam"].map(String::from).to_vec();
         if crate::pen::available() {
             c.push("pen".into());
         }
@@ -622,6 +622,11 @@ impl Session for HostSession {
             ClientMsg::StreamCand { c, public } => {
                 if let (Some(s), Ok(a)) = (&self.stream, c.parse::<std::net::SocketAddr>()) {
                     crate::log::line(&format!("stream: phone {} {a}", if public { "public address" } else { "candidate" }));
+                    if a.is_ipv6() {
+                        let out = self.out.clone();
+                        s.meet_over_six(a, move |c| { out.send(ServerMsg::StreamCand { c: c.to_string(), public: true, session: None, relays: vec![] }); });
+                        return None;
+                    }
                     if public {
                         s.add_public(a);
                         return None;

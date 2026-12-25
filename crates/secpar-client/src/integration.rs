@@ -315,6 +315,87 @@ async fn a_relayed_stream_moves_to_the_shorter_way() {
     .unwrap();
 }
 
+/// No direct way over IPv4: both ends tell their IPv6 addresses, and the stream leaves the relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relayed_stream_moves_to_a_direct_path_over_ipv6() {
+    let Ok(quick) = UdpSocket::bind("[::1]:0").await else { return }; // no IPv6 on this machine
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pin: [u8; 32] = ring::digest::digest(&ring::digest::SHA256, cert.der()).as_ref().try_into().unwrap();
+        let cfg = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert.der().clone()], PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into()).unwrap();
+        let accept = TlsAcceptor::from(Arc::new(cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let slow = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (slow_at, quick_at) = (slow.local_addr().unwrap(), quick.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(accept.accept(tcp).await.unwrap()).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([17; 32]);
+            ws.send(Message::text(json!({"t":"paired","pc":{"id":"pc1","name":"Fixture"},"token":token}).to_string())).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            ws.send(Message::text(json!({"t":"stream.ready","codec":"h264","w":320,"h":240,"fps":60,"port":9,"session":42,"key":base64::engine::general_purpose::STANDARD.encode([251;32]),"cands":[]}).to_string())).await.unwrap();
+            ws.send(Message::text(json!({"t":"stream.cand","c":slow_at.to_string()}).to_string())).await.unwrap();
+            // The client asks for this way itself.
+            let theirs = loop {
+                let Message::Text(m) = ws.next().await.unwrap().unwrap() else { continue };
+                let v: serde_json::Value = serde_json::from_str(&m).unwrap();
+                if v["t"] == "stream.cand" {
+                    break v["c"].as_str().unwrap().parse::<std::net::SocketAddr>().unwrap();
+                }
+            };
+            assert!(theirs.is_ipv6());
+            ws.send(Message::text(json!({"t":"stream.cand","c":quick_at.to_string(),"public":true}).to_string())).await.unwrap();
+            let crypt = Crypt::new(&[251; 32], 42);
+            let (mut seq, mut tests) = (1, 0);
+            let (mut a, mut b) = ([0u8; 2048], [0u8; 2048]);
+            loop {
+                let (n, from, fast) = tokio::select! {
+                    r = slow.recv_from(&mut a) => { let (n, from) = r.unwrap(); (n, from, false) }
+                    r = quick.recv_from(&mut b) => { let (n, from) = r.unwrap(); (n, from, true) }
+                };
+                let Some((h, p)) = crypt.open(Dir::PhoneToHost, if fast { &b[..n] } else { &a[..n] }) else { continue };
+                if h.typ != Type::Probe {
+                    continue;
+                }
+                assert_eq!(from.is_ipv6(), fast);
+                let test = h.flags & secpar_stream::header::PATH_TEST != 0;
+                match (fast, test) {
+                    // The slow one gets the stream: the other says nothing until it is tested.
+                    (true, false) if tests == 0 => continue,
+                    (true, false) => break,
+                    (true, true) => tests += 1,
+                    (false, _) => tokio::time::sleep(Duration::from_millis(40)).await,
+                }
+                let mut echo = 100u64.to_be_bytes().to_vec();
+                echo.extend_from_slice(&p[..8]);
+                let reply = crypt.seal(Dir::HostToPhone, &Header { typ: Type::Probe, flags: h.flags, k: 0, seq, frame_id: 0, frag: 0, count: 0 }, &echo);
+                seq += 1;
+                if fast { &quick } else { &slow }.send_to(&reply, from).await.unwrap();
+            }
+            assert!(tests >= 1, "it moved after {tests} tests");
+            // Kept open: the client is stopped first.
+            ws
+        });
+        let p = Pairing { name: "Fixture".into(), hosts: vec!["127.0.0.1".into()], port, fingerprint: pin, otp: "once".into(), relay_url: None, pc_id: Some("pc1".into()) };
+        let mut c = Connected::pair(p, "Secpar test").await.unwrap();
+        c.caps = vec!["pathprobe".into(), "ipv6".into()];
+        c.direct_host = None;
+        let (tx, rx) = mpsc::channel(8);
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
+        let client = tokio::spawn(session::run(c, Options { discover_public: false, ..Default::default() }, rx, ev_tx));
+        let ws = tokio::time::timeout(Duration::from_secs(8), server).await.expect("the client stayed on the longer way").unwrap();
+        tx.send(Command::Stop).await.unwrap();
+        drop(ws);
+        let _ = client.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 /// The microphone: `dev.start` over the control connection, MIC packets over the encrypted UDP
 /// path once the host says `dev.ready`, and a host that stops it ends only the microphone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

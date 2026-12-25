@@ -109,7 +109,8 @@ class StunMsg(val type: Int, val txid: ByteArray = ByteArray(12).also { rnd.next
             if (i <= 0) return null
             val port = s.substring(i + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
             val host = s.substring(0, i).trim('[', ']')
-            if (!host.matches(Regex("""\d{1,3}(\.\d{1,3}){3}"""))) return null // literals only: never a DNS lookup here
+            val six = s.startsWith("[") && host.matches(Regex("[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:]*"))
+            if (!six && !host.matches(Regex("""\d{1,3}(\.\d{1,3}){3}"""))) return null // literals only: never a DNS lookup here
             return runCatching { InetSocketAddress(InetAddress.getByName(host), port) }.getOrNull()
         }
     }

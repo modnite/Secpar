@@ -4,6 +4,7 @@
 //! Std only: no platform API, so Windows, Linux and macOS hosts use the same code.
 
 use crate::marks::{Change, Class, Marks};
+use crate::six::Six;
 use crate::turn::{self, Renewed, Turn};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -44,6 +45,11 @@ pub struct Link {
     setting_up: std::sync::atomic::AtomicUsize,
     /// Wi-Fi priority for the packets to the device.
     marks: Marks,
+    /// The IPv6 socket, once the device asked for that way, and the loopback address its packets
+    /// come from on the stream socket.
+    six: std::sync::OnceLock<(Six, SocketAddr)>,
+    /// The device is reached over it.
+    on_six: std::sync::atomic::AtomicBool,
     /// To the thread that sends lost packets again through a relay.
     again: std::sync::OnceLock<std::sync::mpsc::SyncSender<(SocketAddr, Vec<Vec<u8>>)>>,
     timing: Timing,
@@ -74,6 +80,8 @@ impl Default for Link {
             tls_inbox: Mutex::default(),
             setting_up: Default::default(),
             marks: Marks::new(Class::Video),
+            six: Default::default(),
+            on_six: Default::default(),
             again: Default::default(),
             timing: Timing { every: Duration::from_secs(240), again: Duration::from_secs(5), give_up: Duration::from_secs(60) },
             on_lost: Mutex::default(),
@@ -170,7 +178,8 @@ impl Link {
     /// in both ways, and once it had used the relay it was answered there for good. True when that changed.
     pub fn arrived(&self, peer: SocketAddr, relayed: bool) -> bool {
         let mut via = self.via_relay.lock().unwrap();
-        if relayed { via.insert(peer) } else { via.remove(&peer) }
+        // What comes over IPv6 reaches us through a loopback socket too, but no relay.
+        if relayed && peer.is_ipv4() { via.insert(peer) } else { via.remove(&peer) }
     }
 
     /// `addr` is the device's own relay address (it sends one as `stream.cand`).
@@ -189,6 +198,9 @@ impl Link {
 
     /// Sends a sealed packet to `to`: wrapped for the relay when that peer came in through it.
     pub fn transmit(&self, sock: &UdpSocket, to: SocketAddr, pkt: &[u8]) -> bool {
+        if to.is_ipv6() {
+            return self.six.get().is_some_and(|(s, _)| s.marks.send(&s.sock, Class::of(pkt), || s.sock.send_to(pkt, to).is_ok()));
+        }
         if let (Some(t), SocketAddr::V4(v4)) = (self.turn(), to) {
             if self.is_relayed(&to) {
                 self.marks.send(sock, Class::of(pkt), || t.send_raw(sock, &t.wrap(v4, pkt)));
@@ -205,12 +217,17 @@ impl Link {
                 t.send_raw(sock, &t.wrap(v4, pkt));
                 true
             }
+            _ if to.is_ipv6() => self.six.get().is_some_and(|(s, _)| s.sock.send_to(pkt, to).is_ok()),
             _ => sock.send_to(pkt, to).is_ok(),
         }
     }
 
     /// The device answered from `peer`: the stream goes there from now on.
     pub fn on_path(&self, sock: &UdpSocket, peer: SocketAddr) {
+        self.on_six.store(peer.is_ipv6(), std::sync::atomic::Ordering::Relaxed);
+        if let Some((s, _)) = self.six.get().filter(|_| peer.is_ipv6()) {
+            return s.marks.path(&s.sock, peer, None);
+        }
         let relay = self.turn().filter(|_| self.is_relayed(&peer)).map(|t| t.server);
         self.marks.path(sock, peer, relay);
     }
@@ -219,6 +236,9 @@ impl Link {
     /// missing. Some: what that says about marked packets on this network.
     pub fn on_report(&self, sock: &UdpSocket, packets: u16, loss: u16) -> Option<Change> {
         let packets = packets as u32;
+        if let Some((s, _)) = self.six.get().filter(|_| self.on_six.load(std::sync::atomic::Ordering::Relaxed)) {
+            return s.marks.report(&s.sock, packets, packets * loss as u32 / 1000);
+        }
         self.marks.report(sock, packets, packets * loss as u32 / 1000)
     }
 
@@ -235,6 +255,11 @@ impl Link {
     /// request. Some((peer, None)): a direct packet from `from`. Some((peer, Some(data))): relayed
     /// data from `peer`.
     pub fn unwrap(&self, from: SocketAddr, pkt: &[u8]) -> Option<(SocketAddr, Option<Vec<u8>>)> {
+        if self.six.get().is_some_and(|(_, inbox)| *inbox == from) {
+            let (at, data) = pkt.split_first_chunk::<18>()?;
+            let ip = <[u8; 16]>::try_from(&at[..16]).ok()?;
+            return Some((SocketAddr::new(ip.into(), u16::from_be_bytes([at[16], at[17]])), Some(data.to_vec())));
+        }
         match self.turn() {
             Some(t) if from == t.server || Some(from) == *self.tls_inbox.lock().unwrap() => {
                 let (peer, data) = t.on_packet(pkt)?;
@@ -242,6 +267,38 @@ impl Link {
             }
             _ => Some((from, None)),
         }
+    }
+
+    /// The device has no direct way in over IPv4 and offers its IPv6 address: opens ours, once, and
+    /// returns what to tell the device. None: this computer has none. What arrives there is handed
+    /// to the stream socket from a loopback socket, as with a relay over TLS: the host has one
+    /// receive loop, and only the device's few packets come this way.
+    pub fn open_six(&self, sock: &UdpSocket, stopped: impl Fn() -> bool + Send + 'static) -> Option<SocketAddr> {
+        self.open_six_on(sock, stopped, crate::six::own_address()?)
+    }
+
+    fn open_six_on(&self, sock: &UdpSocket, stopped: impl Fn() -> bool + Send + 'static, ip: std::net::Ipv6Addr) -> Option<SocketAddr> {
+        if let Some((s, _)) = self.six.get() {
+            return Some(s.at);
+        }
+        let six = Six::on(ip, Class::Video)?;
+        let (at, reader) = (six.at, six.sock.try_clone().ok()?);
+        let target = SocketAddr::from(([127, 0, 0, 1], sock.local_addr().ok()?.port()));
+        let inject = UdpSocket::bind("127.0.0.1:0").ok()?;
+        if self.six.set((six, inject.local_addr().ok()?)).is_err() {
+            return self.six.get().map(|(s, _)| s.at);
+        }
+        let _ = reader.set_read_timeout(Some(Duration::from_millis(500)));
+        std::thread::spawn(move || {
+            let mut b = [0; 2048];
+            while !stopped() {
+                let Ok((n, SocketAddr::V6(from))) = reader.recv_from(&mut b[18..]) else { continue };
+                b[..16].copy_from_slice(&from.ip().octets());
+                b[16..18].copy_from_slice(&from.port().to_be_bytes());
+                let _ = inject.send_to(&b[..18 + n], target);
+            }
+        });
+        Some(at)
     }
 
     /// Allocates our own relay (blocking, ~100 ms), permits the phone's candidates and keeps the
@@ -835,6 +892,36 @@ mod tests {
         link.transmit_punch_copy(&sock, sa("203.0.113.9:1"), b"x");
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(server.log()[n..], ["send".to_string()], "only the public candidate");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_device_over_ipv6_is_answered_there_and_counts_as_direct() {
+        let Ok(device) = UdpSocket::bind("[::1]:0") else { return }; // no IPv6 on this machine
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        device.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let link = Link::new();
+        let to = device.local_addr().unwrap();
+        assert!(!link.transmit(&sock, to, b"early"), "nothing to send it from yet");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopping = stop.clone();
+        let at = link.open_six_on(&sock, move || stopping.load(std::sync::atomic::Ordering::Relaxed), "::1".parse().unwrap()).unwrap();
+        assert_eq!(link.open_six_on(&sock, || true, "::1".parse().unwrap()), Some(at), "opened once");
+
+        device.send_to(b"hello", at).unwrap();
+        let mut b = [0; 2048];
+        let (n, from) = sock.recv_from(&mut b).unwrap();
+        let (peer, data) = link.unwrap(from, &b[..n]).unwrap();
+        assert_eq!((peer, data.as_deref()), (to, Some(&b"hello"[..])));
+        link.arrived(peer, data.is_some());
+        assert!(!link.crosses_relay(&peer));
+        link.on_path(&sock, peer);
+        for sent in [link.transmit(&sock, peer, b"one"), link.answer(&sock, peer, b"two", true)] {
+            assert!(sent);
+            let (_, from) = device.recv_from(&mut b).unwrap();
+            assert_eq!(from, at);
+        }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }

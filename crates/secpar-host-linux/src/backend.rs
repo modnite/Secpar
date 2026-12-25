@@ -475,7 +475,7 @@ impl Handlers for Backend {
         Box::pin(async move { pc })
     }
     fn caps(&self) -> Vec<String> {
-        let mut caps: Vec<String> = ["stream", "input", "clip", "media", "files", "fsbrowse", "fsbatch", "power", "pathprobe", "relaypaths", "liverate", "latecand", "camspare", "roam"].map(String::from).to_vec();
+        let mut caps: Vec<String> = ["stream", "input", "clip", "media", "files", "fsbrowse", "fsbatch", "power", "pathprobe", "relaypaths", "ipv6", "liverate", "latecand", "camspare", "roam"].map(String::from).to_vec();
         if crate::uinput::pen_fits() {
             caps.push("pen".into());
         }
@@ -1069,7 +1069,7 @@ impl Session for OwnerSession {
             ClientMsg::StreamCand { c, public } => {
                 // A stream started again on another screen is told of it from the beginning.
                 if let Some(ClientMsg::StreamStart { cands, .. }) = self.last_start.as_mut().filter(|_| public) {
-                    if cands.len() < 16 && !cands.contains(&c) {
+                    if cands.len() < 16 && !cands.contains(&c) && !c.starts_with('[') {
                         cands.push(c.clone());
                     }
                 }

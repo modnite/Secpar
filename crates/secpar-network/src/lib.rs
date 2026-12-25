@@ -3,6 +3,7 @@ pub mod iface;
 #[cfg(feature = "mdns")]
 pub mod lan;
 pub mod server;
+pub mod six;
 pub mod lan_access;
 pub mod link;
 pub mod mac_wifi;

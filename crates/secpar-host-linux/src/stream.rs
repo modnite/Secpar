@@ -851,11 +851,36 @@ impl Stream {
     pub fn alive(&self) -> bool {
         !self.shared.stop.load(Ordering::Relaxed)
     }
+    /// The device found no direct way over IPv4 and offers its IPv6 address: both ends send at the
+    /// same moment, which opens each router's way in.
+    fn meet_over_six(&self, peer: SocketAddr) {
+        let stopped = Arc::downgrade(&self.shared);
+        let Some(ours) = self.shared.link.open_six(&self.shared.socket, move || stopped.upgrade().is_none_or(|s| s.stop.load(Ordering::Relaxed))) else {
+            eprintln!("secpar: stream: the device offers IPv6, this computer has none");
+            return;
+        };
+        eprintln!("secpar: stream: IPv6 {ours}, the device's {peer}");
+        self.shared.link.punch([peer], PUNCH_FOR);
+        self.out.send(ServerMsg::StreamCand { c: ours.to_string(), public: true, session: None, relays: vec![] });
+        let shared = Arc::downgrade(&self.shared);
+        std::thread::spawn(move || {
+            // The first ones can arrive before the device's router has let anything out.
+            for _ in 0..5 {
+                let Some(shared) = shared.upgrade() else { return };
+                shared.probe_to(peer);
+                drop(shared);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+    }
     /// A phone candidate from `stream.cand`: punch to it (restarting the window) and permit it on
     /// our relay. When we have no relay yet, get one too so both ends talk relay-to-relay
     /// (carrier NATs), and tell the phone our relayed address.
     /// A `public` one is only an address to punch to.
     pub fn add_candidate(&self, peer: SocketAddr, public: bool) {
+        if peer.is_ipv6() {
+            return self.meet_over_six(peer);
+        }
         if public {
             self.shared.link.punch([peer], PUNCH_FOR);
             self.shared.probe_to(peer);

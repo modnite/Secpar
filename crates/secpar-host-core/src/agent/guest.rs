@@ -385,7 +385,7 @@ pub(crate) fn caps(all: &[String], gate: &Gate) -> Vec<String> {
             c if c.starts_with("pad.") => gate.has("gamepad"),
             "thumb" => gate.view(),
             // Path-test probes: part of streaming, so with view.
-            "pathprobe" | "relaypaths" | "liverate" | "latecand" => gate.view(),
+            "pathprobe" | "relaypaths" | "ipv6" | "liverate" | "latecand" => gate.view(),
             // A change of networks needs a control connection that can come back.
             "roam" => gate.view() && gate.return_word().is_some(),
             "pen" => gate.mouse(),

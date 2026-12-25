@@ -81,6 +81,15 @@ The phone stores it with the paired PC.
   - Client: `{"t":"stream.cand","c":"ip:port","public":true}`. The host punches to it and permits it on its relay. It does not open a relay for it, which a `stream.cand` without `public` does.
   - Host: `{"t":"stream.cand","c":"ip:port","public":true,"session":N}`. It can arrive before the `stream.ready` it belongs to, so the client keeps it by `session`. A stream that runs through a relay tries the address at once.
   - Without both, each side waits for its public address as before, 2 s at most.
+- **IPv6, when IPv4 finds no direct way:** the host lists `ipv6`. A client reached from outside its
+  network that has no direct path 0.4 s after `stream.ready` (nothing answers, or a relay does) opens an
+  IPv6 socket and sends `{"t":"stream.cand","c":"[ip]:port","public":true}`. The host opens one too,
+  answers with its own address in the same message (without `session`), and sends five PROBEs in a
+  second, which lets the client's in through its router. From there it is a direct path like any other:
+  it is tested beside the relay and used when it is as good. Streams with a direct IPv4 path never do
+  this. Only a public address is sent, the one the system uses for outgoing connections (the temporary
+  one where it has one), and never one made from the network card's number. Relays stay on IPv4. The logs
+  of both ends say whether they had an address (`asks_ipv6`, `no_ipv6_here`, `host_ipv6`).
 - **Host punching:** until the first authenticated PROBE arrives, the host sends a PROBE to every phone candidate every 100 ms for 10 s. A new `stream.cand` restarts that window.
 - **Phone:**
   - sends PROBE to every host candidate, and to the agent's host address with the `port` from `stream.ready`, every 100 ms;

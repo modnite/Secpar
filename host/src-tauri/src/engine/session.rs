@@ -286,6 +286,29 @@ impl Shared {
         self.link.permit_in_background(&self.sock, a);
     }
 
+    /// The device found no direct way over IPv4 and offers its IPv6 address: both ends send at the
+    /// same moment, which opens each router's way in. `tell` gets ours.
+    pub fn meet_over_six(self: &Arc<Self>, a: SocketAddr, tell: impl FnOnce(SocketAddr)) {
+        let stopped = Arc::downgrade(self);
+        let Some(ours) = self.link.open_six(&self.sock, move || stopped.upgrade().is_none_or(|s| s.stopped())) else {
+            crate::log::line("stream: the device offers IPv6, this computer has none");
+            return;
+        };
+        crate::log::line(&format!("stream: IPv6 {ours}"));
+        self.punch([a]);
+        tell(ours);
+        let sh = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            // The first ones can arrive before the device's router has let anything out.
+            for _ in 0..5 {
+                let Some(sh) = sh.upgrade() else { return };
+                sh.punch_one(a);
+                drop(sh);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+    }
+
     /// Asks for this socket's public address. Holds the socket only while the stream does: the
     /// fixed port must be free again for the next one.
     fn ask_public(self: &Arc<Self>, late: Option<Box<dyn Fn(SocketAddr) + Send + Sync>>) {
@@ -2485,6 +2508,10 @@ impl StreamSession {
     /// The phone's public address, sent after `stream.start`.
     pub fn add_public(&self, a: SocketAddr) {
         self.sh.add_public(a);
+    }
+
+    pub fn meet_over_six(&self, a: SocketAddr, tell: impl FnOnce(SocketAddr)) {
+        self.sh.meet_over_six(a, tell);
     }
 
     pub fn shared(&self) -> Arc<Shared> {

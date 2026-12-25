@@ -5,6 +5,7 @@ import com.pcremote.prs.Transport
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.SocketException
@@ -262,6 +263,14 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
         if (f != peer || relayed != viaRelay) { runCatching { Log.i(TAG, "peer ${if (peer == null) "found" else "moved"}: $f${if (relayed) " (relay)" else ""}") }; peer = f; viaRelay = relayed; path++; marksPath() }
     }
 
+    /** No direct way so far: nothing answers, or only a relay does. */
+    fun needsDirect() = peer == null || relayed()
+
+    /** This device's address for a direct way over IPv6. Null: it has none that may be told. The socket takes both kinds. */
+    fun ownSix(): String? = runCatching {
+        DatagramSocket().use { s -> s.connect(TOWARD_SIX); s.localAddress as? Inet6Address }
+    }.getOrNull()?.takeIf(::mayTell)?.let { "[${it.hostAddress!!.substringBefore('%')}]:${sock.localPort}" }
+
     private fun relayed() = viaRelay || peer in hostRelays
 
     /** The stream leaves the local network. */
@@ -378,6 +387,16 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     companion object {
         private const val TAG = "PcrPeer"
         val CLOUDFLARE_STUN get() = runCatching { InetSocketAddress(ipv4(java.net.InetAddress.getAllByName("stun.cloudflare.com").toList()), 3478) }.getOrNull()
+
+        /** Any address out there: the system shows which of its own it would send from. Nothing is sent. */
+        private val TOWARD_SIX get() = InetSocketAddress(java.net.InetAddress.getByName("2606:4700:4700::1111"), 53)
+
+        /** A public address, not of a tunnel, and not made from the network card's number, which stays the same everywhere. */
+        internal fun mayTell(a: Inet6Address): Boolean {
+            val b = a.address.map { it.toInt() and 0xFF }
+            val tunnel = (b[0] == 0x20 && b[1] == 0x02) || (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0)
+            return b[0] shr 5 == 1 && !tunnel && !(b[11] == 0xFF && b[12] == 0xFE)
+        }
 
         /** Hosts are reached over IPv4, and Android lists IPv6 first: asked there, the server sees an address nobody can use. */
         internal fun ipv4(all: List<java.net.InetAddress>) = all.firstOrNull { it is Inet4Address } ?: all.first()
