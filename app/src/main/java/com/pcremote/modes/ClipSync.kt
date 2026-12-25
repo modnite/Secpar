@@ -48,6 +48,9 @@ class ClipSync {
     companion object { const val MAX_TEXT = 1_000_000 }
 }
 
+/** Password managers mark what they copy (ClipDescription.EXTRA_IS_SENSITIVE, a constant since Android 13). */
+internal fun isSecret(clip: ClipData) = clip.description?.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true
+
 /**
  * Android clipboard reads require window focus, including in multi-window/DeX. Listen only while
  * focused, and compare the clipboard on return to catch copies made in another app. The first
@@ -82,7 +85,7 @@ fun ClipboardSync(session: AgentSession?, state: AgentState, enabled: Boolean? =
             if (!active || !currentFocus.value) return
             val text = try {
                 // Do not coerce URI clips: synchronization is limited to actual text.
-                cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+                cm.primaryClip?.takeIf { it.itemCount > 0 && (!isSecret(it) || com.pcremote.settings.SettingsModel.get(ctx).shareCopiedPasswords) }?.getItemAt(0)?.text?.toString()
             } catch (_: SecurityException) {
                 return // Focus can be revoked between the check and the platform read.
             }

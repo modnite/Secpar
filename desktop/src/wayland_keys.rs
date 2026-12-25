@@ -41,6 +41,8 @@ struct State {
     down:BTreeSet<u16>, filter:Option<Filter>, escape:EscapeKeys,
     out:Vec<Output>,
     repeat:Repeat,
+    /// The compositor's keymap, and which of its layouts is in use.
+    keymap:String, group:u32,
 }
 /// Wayland never sends repeat events: each client repeats held keys itself, at the rate the
 /// compositor gives in repeat_info. Without this a held arrow or Backspace reached a Windows host
@@ -65,6 +67,7 @@ impl Repeat {
 /// Keys that xkb never repeats.
 fn repeats(vk:u16)->bool {!matches!(vk,0x10..=0x12|0x14|0x5B|0x5C|0x90|0x91|0xA0..=0xA5)}
 impl State {
+    fn learn_layout(&self) {crate::layout::learn(|pos|crate::layout::in_keymap(&self.keymap,self.group as usize,pos));}
     fn release(&mut self) {
         self.repeat.key=None;
         if let Some(filter)=&mut self.filter {self.out.extend(filter.release_all().into_iter().map(|(vk,down)|Output::Key(vk,down)));}
@@ -173,6 +176,15 @@ impl Dispatch<wl_keyboard::WlKeyboard,()> for State {
                 state.release();state.focused=surface.id().protocol_id()==state.surface;
                 state.down=keys.chunks_exact(4).filter_map(|v|secpar_host_linux::input::virtual_key(u32::from_ne_bytes(v.try_into().unwrap()))).collect();
             }
+            wl_keyboard::Event::Keymap{format:WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),fd,size}=>{
+                use std::os::unix::fs::FileExt;
+                let mut text=vec![0;size as usize];
+                if std::fs::File::from(fd).read_exact_at(&mut text,0).is_ok() {
+                    state.keymap=String::from_utf8_lossy(&text).into_owned();
+                    state.learn_layout();
+                }
+            }
+            wl_keyboard::Event::Modifiers{group,..} if group!=state.group=>{state.group=group;state.learn_layout();}
             wl_keyboard::Event::Leave{..}=>{state.release();state.focused=false;state.down.clear();}
             wl_keyboard::Event::Key{key,state:WEnum::Value(key_state),..}=>{
                 let Some(vk)=secpar_host_linux::input::virtual_key(key) else {return};

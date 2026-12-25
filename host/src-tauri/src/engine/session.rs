@@ -439,7 +439,7 @@ struct Held(Vec<ClientMsg>);
 impl Held {
     fn see(&mut self, ev: &ClientMsg) {
         let (up, down) = match ev {
-            ClientMsg::Key { vk, down } => (ClientMsg::Key { vk: *vk, down: false }, *down),
+            ClientMsg::Key { vk, down, .. } => (ClientMsg::Key { vk: *vk, down: false, pos: None }, *down),
             ClientMsg::MouseButton { b, down } => (ClientMsg::MouseButton { b: b.clone(), down: false }, *down),
             ClientMsg::Pen(pen) => (ClientMsg::Pen(Default::default()), pen.on),
             _ => return,

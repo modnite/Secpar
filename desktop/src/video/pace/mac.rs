@@ -62,12 +62,15 @@ pub fn translated() -> bool {
     unsafe { sysctlbyname(c"sysctl.proc_translated".as_ptr(), (&mut on as *mut i32).cast(), &mut len, std::ptr::null_mut(), 0) == 0 && on == 1 }
 }
 
-pub fn at_latch() -> bool {
-    std::env::var("SECPAR_PACE_AT_LATCH").is_ok_and(|v| v == "1")
+/// SECPAR_PACE_AT_LATCH: 1 always and 0 never releases at the latch. Otherwise the pacing finds out.
+fn forced() -> Option<bool> {
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| match std::env::var("SECPAR_PACE_AT_LATCH").as_deref() { Ok("1") => Some(true), Ok("0") => Some(false), _ => None })
 }
+pub fn at_latch(gate: &Gate) -> bool { forced().unwrap_or_else(|| gate.at_latch.load(Ordering::Relaxed)) }
 
 /// What one link's callback works with. A link that was replaced may still call once more.
-struct Beat { gate: Arc<Gate>, ctx: Context, alive: AtomicBool, at_latch: bool, host_hz: f64 }
+struct Beat { gate: Arc<Gate>, ctx: Context, alive: AtomicBool, host_hz: f64 }
 
 extern "C" fn on_refresh(_: CVDisplayLinkRef, _: *const TimeStamp, output: *const TimeStamp, _: u64, _: *mut u64, user: *mut c_void) -> i32 {
     // SAFETY: `user` is the Arc<Beat> leaked in `Link::start`, given back only after the link stops.
@@ -80,7 +83,7 @@ extern "C" fn on_refresh(_: CVDisplayLinkRef, _: *const TimeStamp, output: *cons
         let until_output = ((o.host_time as i64).wrapping_sub(unsafe { CVGetCurrentHostTime() } as i64) as f64 / beat.host_hz * 1e9) as i64;
         let latch = latch_in(until_output, period);
         beat.gate.timing((nanos(Instant::now()) as i64 + latch).max(0) as u64, period as u64);
-        if beat.at_latch {
+        if at_latch(&beat.gate) {
             std::thread::sleep(Duration::from_nanos(latch_wait(latch, period)));
             if !beat.alive.load(Ordering::SeqCst) { return 0; }
         }
@@ -95,7 +98,7 @@ unsafe impl Send for Link {}
 
 impl Link {
     fn start(display: u32, gate: &Arc<Gate>, ctx: &Context) -> Option<Self> {
-        let beat = Beat { gate: gate.clone(), ctx: ctx.clone(), alive: AtomicBool::new(true), at_latch: at_latch(), host_hz: unsafe { CVGetHostClockFrequency() } };
+        let beat = Beat { gate: gate.clone(), ctx: ctx.clone(), alive: AtomicBool::new(true), host_hz: unsafe { CVGetHostClockFrequency() } };
         // SAFETY: plain Core Video calls; `beat` outlives the link (see `stop`).
         unsafe {
             let mut link = std::ptr::null_mut();
@@ -179,6 +182,7 @@ impl Clock {
                         let _ = std::thread::Builder::new().name("display-link-stop".into()).spawn(move || old.stop());
                     }
                     link = Link::start(display, &gate, &ctx);
+                    if gate.display.load(Ordering::Relaxed) != display { gate.meter.lock().unwrap().other_display(); }
                     if link.is_some() { gate.display.store(display, Ordering::Relaxed); }
                     if !first { if matches!(act, Act::Rebind(_)) { &gate.rebinds } else { &gate.recreations }.fetch_add(1, Ordering::Relaxed); }
                 }

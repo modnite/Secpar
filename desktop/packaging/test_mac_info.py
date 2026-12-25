@@ -20,6 +20,10 @@ class MacInfo(unittest.TestCase):
         for name in ("Microphone", "Camera", "LocalNetwork"):
             self.assertIn("Secpar", self.info[f"NS{name}UsageDescription"])
 
+    def test_game_mode_is_offered(self):
+        self.assertIs(self.info["LSSupportsGameMode"], True)
+        self.assertIs(self.info["GCSupportsGameMode"], True)
+
     def test_the_site_names_the_same_oldest_macos(self):
         site = Path(__file__).resolve().parents[2] / "cloud/site/generate-downloads.mjs"
         intel = re.search(r"'mac-x64': '([0-9.]+)'", site.read_text(encoding="utf-8"))

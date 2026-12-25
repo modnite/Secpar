@@ -143,6 +143,21 @@ impl Keyboard {
             .unwrap_or_default();
         self.filter = Some(Filter::new(self.escape, true, down));
         self.grabbed = true;
+        self.learn_layout();
+    }
+
+    /// What the keys type in the layout in use, for hosts that go by position.
+    fn learn_layout(&self) {
+        let group = self.connection.xkb_get_state(xkb::ID::USE_CORE_KBD.into()).ok().and_then(|c| c.reply().ok()).map_or(0, |r| usize::from(u8::from(r.group)));
+        // Keycodes 10 to 61: the digits to the slash.
+        let Some(map) = self.connection.get_keyboard_mapping(10, 52).ok().and_then(|c| c.reply().ok()) else { return };
+        let per = usize::from(map.keysyms_per_keycode);
+        crate::layout::learn(|pos| {
+            let at = usize::from(pos.checked_sub(2)?) * per;
+            // Two symbols a group: plain and with Shift. A missing group is the first one.
+            let symbol = |group: usize| if group * 2 < per { map.keysyms.get(at + group * 2).copied().filter(|k| *k != 0) } else { None };
+            crate::layout::of_keysym(symbol(group).or_else(|| symbol(0))?)
+        });
     }
 
     pub fn update(&mut self, wanted: bool, escape: EscapeKeys, ctx: &eframe::egui::Context) -> (bool, Vec<Output>) {

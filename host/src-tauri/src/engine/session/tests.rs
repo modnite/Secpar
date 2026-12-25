@@ -229,7 +229,7 @@ fn dedup_by_event_id() {
 #[test]
 fn held_keys_are_let_go_once() {
     let mut held = Held::default();
-    let key = |vk, down| ClientMsg::Key { vk, down };
+    let key = |vk, down| ClientMsg::Key { vk, down, pos: None };
     for ev in [key(65, true), key(65, true), key(66, true), key(66, false), ClientMsg::MouseButton { b: "left".into(), down: true }] {
         held.see(&ev);
     }

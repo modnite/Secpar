@@ -95,6 +95,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     var pauseOthers by remember { mutableStateOf(model.pauseOtherSound) }
     var audio by remember { mutableStateOf(model.playHostAudio) }
     var clipboard by remember { mutableStateOf(model.shareClipboard) }
+    var copiedPasswords by remember { mutableStateOf(model.shareCopiedPasswords) }
     var micSource by remember { mutableStateOf(model.micSource) }
     var camSource by remember { mutableStateOf(model.camSource) }
     var camHeight by remember { mutableStateOf(model.camHeight) }
@@ -156,6 +157,11 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         }
                         Hint("Copy on one device, paste on the other.") {
                             SwitchRow("Share clipboard", clipboard) { clipboard = it; model.shareClipboard = it }
+                        }
+                        if (clipboard) {
+                            Hint("Password managers mark what they copy. Off, it stays on this device.") {
+                                SwitchRow("Share copied passwords", copiedPasswords) { copiedPasswords = it; model.shareCopiedPasswords = it }
+                            }
                         }
                     }
                     // What the stream bar's microphone and camera send. The bar can change them too.
