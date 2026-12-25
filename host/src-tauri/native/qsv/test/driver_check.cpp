@@ -40,8 +40,9 @@ static std::vector<ID3D11Texture2D*> sources(unsigned w, unsigned h) {
 }
 static void drop(std::vector<ID3D11Texture2D*>& v) { for (auto* t : v) t->Release(); v.clear(); }
 
+static std::vector<unsigned char> shown; // the picture `each` is called for
 // Decodes `in` in order; the last picture's luma, empty when the decoder refuses it.
-static std::vector<unsigned char> decode(unsigned codec, const std::vector<const Pic*>& in, unsigned w, unsigned h, unsigned* count, int* why) {
+static std::vector<unsigned char> decode(unsigned codec, const std::vector<const Pic*>& in, unsigned w, unsigned h, unsigned* count, int* why, const std::function<void(unsigned)>& each = nullptr) {
     std::vector<unsigned char> last; *count = 0;
     mfxLoader loader = MFXLoad(); mfxSession s = nullptr;
     auto filter = [&](const char* n, mfxU32 v) { mfxConfig c = MFXCreateConfig(loader); mfxVariant x{}; x.Version.Version = MFX_VARIANT_VERSION; x.Type = MFX_VARIANT_TYPE_U32; x.Data.U32 = v; MFXSetConfigFilterProperty(c, reinterpret_cast<const mfxU8*>(n), x); };
@@ -62,7 +63,7 @@ static std::vector<unsigned char> decode(unsigned codec, const std::vector<const
             if (!work) { *why = -999; break; }
             mfxFrameSurface1* out = nullptr; mfxSyncPoint sp = nullptr;
             const mfxStatus st = MFXVideoDECODE_DecodeFrameAsync(s, idle ? nullptr : &b, work, &out, &sp);
-            if (sp) { MFXVideoCORE_SyncOperation(s, sp, 2000); (*count)++; last.resize(size_t(w) * h); for (unsigned y = 0; y < h; y++) std::memcpy(&last[size_t(y) * w], out->Data.Y + size_t(y) * out->Data.Pitch, w); continue; }
+            if (sp) { MFXVideoCORE_SyncOperation(s, sp, 2000); (*count)++; last.resize(size_t(w) * h); for (unsigned y = 0; y < h; y++) std::memcpy(&last[size_t(y) * w], out->Data.Y + size_t(y) * out->Data.Pitch, w); if (each) { shown.swap(last); each(*count - 1); shown.swap(last); } continue; }
             if (st == MFX_ERR_MORE_DATA) { if (idle++) break; continue; }
             if (st == MFX_WRN_DEVICE_BUSY) { Sleep(1); continue; }
             if (st < 0 && st != MFX_ERR_MORE_SURFACE) { *why = st; break; }
@@ -105,21 +106,21 @@ static const char* control(Encoder*) { return "4.4.2"; }
 #else
 static const char* control(Encoder* e) { return e->control == Rate::Fixed ? "fixed" : "live"; }
 #endif
-static double psnr(const std::vector<unsigned char>& y) {
-    double best = 0;
-    if (!y.empty()) for (auto& l : luma) { double q = 0; for (size_t i = 0; i < y.size(); i++) { const double d = double(l[i]) - y[i]; q += d * d; } best = std::max(best, 10 * std::log10(255.0 * 255.0 * y.size() / std::max(q, 1.0))); }
-    return best;
-}
-// Luma PSNR of five pictures in the first four seconds at `kbps`.
+// Luma PSNR of every picture in the first four seconds at `kbps`, against its own source. The same mark
+// means the same bytes.
 static void judge(Encoder* e, const char* what, unsigned codec, unsigned w, unsigned h, unsigned preset, unsigned kbps) {
     if (!e) { printf("quality %s %s p%u %u kbps: does not open\n", what, names[codec], preset, kbps); return; }
-    auto src = sources(w, h); Run r; feed(e, src, r, 242, 0); double sum = 0; std::string each; int why = 0;
-    for (size_t at : {30u, 60u, 90u, 150u, 240u}) {
-        std::vector<const Pic*> in; for (size_t i = 0; i < at && i < r.pics.size(); i++) in.push_back(&r.pics[i]);
-        unsigned n; const double q = psnr(decode(codec, in, w, h, &n, &why)); sum += q; char b[16]; snprintf(b, sizeof b, " %.2f", q); each += b;
-    }
-    printf("quality %s %s p%u %u kbps: %.2f dB (%s ), %.0f kbps, first second %.0f, first %zu KB, error %d %d\n", what, names[codec], preset, kbps, sum / 5, each.c_str(), ::kbps(r, 60),
-        [&] { Run f; f.pics.assign(r.pics.begin(), r.pics.begin() + std::min<size_t>(60, r.pics.size())); return ::kbps(f, 1); }(), r.pics.empty() ? 0 : r.pics[0].d.size() / 1000, r.error, why);
+    auto src = sources(w, h); Run r; feed(e, src, r, 242, 0);
+    std::vector<const Pic*> in; for (auto& p : r.pics) in.push_back(&p);
+    uint64_t mark = 14695981039346656037ull; for (auto& p : r.pics) for (unsigned char c : p.d) mark = (mark ^ c) * 1099511628211ull;
+    std::vector<double> q; unsigned n; int why = 0;
+    decode(codec, in, w, h, &n, &why, [&](unsigned at) {
+        const auto& l = luma[at % luma.size()]; uint64_t sum = 0; for (size_t i = 0; i < l.size(); i++) { const int d = int(l[i]) - shown[i]; sum += unsigned(d * d); }
+        q.push_back(10 * std::log10(255.0 * 255.0 * l.size() / std::max<double>(double(sum), 1.0)));
+    });
+    auto mean = [&](size_t from, size_t to) { double sum = 0; to = std::min(to, q.size()); for (size_t i = from; i < to; i++) sum += q[i]; return to > from ? sum / double(to - from) : 0; };
+    printf("quality %s %s p%u %u kbps: %.2f dB, first second %.2f, then %.2f, last %.2f, %.0f kbps, %zu pictures, mark %016llx, error %d %d\n", what, names[codec], preset, kbps,
+        mean(0, 9999), mean(0, 60), mean(60, 9999), mean(180, 9999), ::kbps(r, 0), q.size(), static_cast<unsigned long long>(mark), r.error, why);
     secpar_qsv_close(e); drop(src);
 }
 static void quality(unsigned codec, unsigned w, unsigned h, unsigned preset, unsigned kbps) {
@@ -147,17 +148,17 @@ static void bridge(unsigned codec, unsigned w, unsigned h, unsigned preset, bool
     }
     secpar_qsv_close(e); drop(src);
 }
-// One comparison run: seven seconds at 60, then a cut and a rise in bitrate.
+// One comparison run: five seconds at 60, then a cut and a rise in bitrate.
 static void versus(unsigned codec, unsigned w, unsigned h) {
     int st = 0; auto* e = static_cast<Encoder*>(secpar_qsv_open(dev, codec, w, h, 60, 8000, 1, true, &st));
     if (!e) { printf("versus %s %u: does not open (%d)\n", names[codec], h, st); return; }
-    auto src = sources(w, h); Run r; feed(e, src, r, 420, 1000.0 / 60);
+    auto src = sources(w, h); Run r; feed(e, src, r, 300, 1000.0 / 60);
     std::vector<double> t = r.took; std::sort(t.begin(), t.end()); unsigned late = 0; for (double x : r.took) late += x > 1000.0 / 60;
     size_t big = 0; for (size_t i = 1; i < r.pics.size(); i++) big = std::max(big, r.pics[i].d.size());
     printf("versus %s %u: low power %d, median %.2f p95 %.2f max %.1f ms, sent %zu back %zu, over 16.7 ms %u, asked 8000 got %.0f, key %zu KB, largest other %zu KB, error %d", names[codec], h, e->low_power,
         t.empty() ? 0 : t[t.size() / 2], t.empty() ? 0 : t[t.size() * 95 / 100], t.empty() ? 0 : t.back(), r.took.size(), r.pics.size(), late, kbps(r, 60), r.pics.empty() ? 0 : r.pics[0].d.size() / 1000, big / 1000, r.error);
     printf(", %s", control(e));
-    for (unsigned k : {3000u, 6000u, 16000u}) {
+    for (unsigned k : {3000u, 6000u, 16000u, 40000u}) {
         auto t0 = Clock::now(); int b = secpar_qsv_bitrate(e, k);
 #ifndef OLD
         if (b < 0) { b = secpar_qsv_renew(e, k); printf(" | with a key frame"); }
@@ -182,12 +183,24 @@ static Encoder* custom(unsigned codec, unsigned w, unsigned h, bool low, const s
     for (unsigned n = 0; n < e->count; n++) e->texture(e->inputs[n]);
     return e;
 }
-// Other rate controls, next to `quality`.
+// Other buffers and the hidden least bitrate for H.264, next to `quality`, and whether they take a change.
 static void variants(unsigned preset, unsigned kbps) {
-    mfxStatus q, i;
-    judge(custom(2, 1920, 1080, false, [](Encoder& e) { e.par.mfx.RateControlMethod = MFX_RATECONTROL_VBR; }, &q, &i, kbps, preset), "vbr", 2, 1920, 1080, preset, kbps);
-    judge(custom(2, 1920, 1080, false, [](Encoder& e) { e.par.mfx.RateControlMethod = MFX_RATECONTROL_VBR; e.par.mfx.MaxKbps = static_cast<mfxU16>(e.par.mfx.TargetKbps * 5 / 4); }, &q, &i, kbps, preset), "vbr with a higher peak", 2, 1920, 1080, preset, kbps);
-    judge(custom(1, 1920, 1080, true, [](Encoder& e) { e.par.mfx.InitialDelayInKB = e.par.mfx.BufferSizeInKB; }, &q, &i, kbps, preset), "full buffer", 1, 1920, 1080, preset, kbps);
+    for (bool limit : {false, true}) for (unsigned frames : {2u, 3u, 4u, 6u, 8u}) {
+        if (!limit && frames == 4) continue; // the bridge's own
+        mfxStatus q, i; char what[40]; snprintf(what, sizeof what, "%u frames%s", frames, limit ? ", least" : "");
+        auto* e = custom(1, 1920, 1080, true, [&](Encoder& e) {
+            e.par.mfx.BufferSizeInKB = static_cast<mfxU16>(kbps * frames / 60 / 8); e.par.mfx.InitialDelayInKB = static_cast<mfxU16>(kbps * std::min(frames, 2u) / 60 / 8);
+            if (limit) e.co2.BitrateLimit = MFX_CODINGOPTION_UNKNOWN;
+        }, &q, &i, kbps, preset);
+        judge(e, what, 1, 1920, 1080, preset, kbps);
+    }
+    for (unsigned frames : {2u, 3u, 6u}) {
+        mfxStatus q, i; auto* e = custom(1, 1920, 1080, true, [&](Encoder& e) { e.par.mfx.BufferSizeInKB = static_cast<mfxU16>(kbps * frames / 60 / 8); e.par.mfx.InitialDelayInKB = static_cast<mfxU16>(kbps * 2 / 60 / 8); }, &q, &i, kbps, preset);
+        if (!e) continue;
+        printf("change with %u frames, from %u:", frames, kbps);
+        for (unsigned part : {2u, 3u, 5u, 6u, 8u}) { e->par.mfx.TargetKbps = e->par.mfx.MaxKbps = static_cast<mfxU16>(kbps * part / 4); printf(" %u%% %d", part * 25, MFXVideoENCODE_Reset(e->session, &e->par)); }
+        printf("\n"); secpar_qsv_close(e);
+    }
 }
 static void band(unsigned codec, unsigned w, unsigned h, bool low, unsigned cycle) {
     mfxStatus q, i; auto* e = custom(codec, w, h, low, [&](Encoder& e) { e.co2.IntRefType = MFX_REFRESH_VERTICAL; e.co2.IntRefCycleSize = static_cast<mfxU16>(cycle); e.co.RecoveryPointSEI = codec == 1 ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_UNKNOWN; }, &q, &i);
@@ -238,7 +251,7 @@ static void reject(unsigned codec, unsigned w, unsigned h, bool low, unsigned re
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     // Close waits for a frame the GPU never finished; don't stay behind with it.
-    std::thread([] { Sleep(240000); printf("stuck, stopped after 4 minutes\n"); TerminateProcess(GetCurrentProcess(), 2); }).detach();
+    std::thread([] { Sleep(420000); printf("stuck, stopped after 7 minutes\n"); TerminateProcess(GetCurrentProcess(), 2); }).detach();
     SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
     IDXGIFactory1* f = nullptr; CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&f)); IDXGIAdapter1* a = nullptr; 
     for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
@@ -258,9 +271,9 @@ int main(int argc, char** argv) {
     }
     if (on("versus")) for (unsigned c : {1u, 2u}) for (unsigned h : {720u, 1080u}) versus(c, h * 16 / 9, h);
     if (on("versus")) versus(1, 1920, 2160);
-    if (on("quality")) for (unsigned c : {1u, 2u}) for (unsigned p : {1u, 4u}) for (unsigned k : {3000u, 8000u, 20000u}) quality(c, 1920, 1080, p, k);
+    if (on("quality")) for (unsigned c : {1u, 2u}) for (unsigned p : {1u, 4u}) for (unsigned k : {3000u, 5000u, 8000u, 20000u}) quality(c, 1920, 1080, p, k);
 #ifndef OLD
-    if (on("variants")) for (unsigned p : {1u, 4u}) for (unsigned k : {3000u, 8000u, 20000u}) variants(p, k);
+    if (on("variants")) for (unsigned p : {1u, 4u}) if (argc < 3 || unsigned(atoi(argv[2])) == p) for (unsigned k : {3000u, 5000u, 8000u, 20000u}) variants(p, k);
     if (on("band")) for (unsigned c : {1u, 2u}) for (bool low : {true, false}) for (unsigned n : {30u, 120u}) band(c, 1920, 1080, low, n);
     // One at a time (0 to 7) when a number follows: one that hangs the GPU ends its process.
     int at = 0; const int one = argc > 2 ? atoi(argv[2]) : -1;

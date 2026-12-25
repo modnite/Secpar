@@ -48,10 +48,8 @@ foreach ($version in 'new', 'old') {
 if ($BuildOnly) { return }
 $tests = @()
 # In turn, so that whatever else the PC does hits both alike.
-foreach ($turn in 1..3) { foreach ($version in $(if ($turn % 2) { 'old', 'new' } else { 'new', 'old' })) { $tests += ,@($version, 'versus') } }
-$tests += @(@('old', 'quality'), @('new', 'quality'), @('new', 'variants'), @('new', 'bridge'), @('new', 'band'))
-# HEVC first. Each in its own process, as one of them hung the driver of an 8th generation chip.
-foreach ($one in 2, 3, 6, 7) { $tests += ,@('new', "refs $one") }
+foreach ($turn in 1..2) { foreach ($version in $(if ($turn % 2) { 'old', 'new' } else { 'new', 'old' })) { $tests += ,@($version, 'versus') } }
+$tests += @(@('old', 'quality'), @('new', 'quality'), @('new', 'variants 1'), @('new', 'variants 4'), @('new', 'bridge'))
 $power = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
 "New $NewRef, old $OldRef, battery status $($power.BatteryStatus) (2 is mains), $(powercfg /getactivescheme)" | Out-File $result -Encoding utf8
 $n = 0
@@ -60,7 +58,7 @@ foreach ($test in $tests) {
     "$(Get-Date -Format HH:mm:ss)  test $n of $($tests.Count): $($test[0]) $($test[1])"
     $out = Join-Path $run "out-$n.txt"
     $p = Start-Process "$run/check-$($test[0]).exe" $test[1] -PassThru -NoNewWindow -RedirectStandardOutput $out
-    $limit = if ($test[1] -like 'refs*') { 45 } else { 270 }
+    $limit = 430
     $note = ''
     if (!$p.WaitForExit($limit * 1000)) { $note = "stopped after $limit s"; "  $note"; try { $p.Kill() } catch {} }
     "== $($test[0]) $($test[1]) $note" | Out-File $result -Encoding utf8 -Append
