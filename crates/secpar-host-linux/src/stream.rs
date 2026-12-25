@@ -80,6 +80,9 @@ struct Shared {
     twice: AtomicBool,
     /// How long this viewer's packets are spread over.
     spread: secpar_host_core::spread::Spread,
+    /// Its frames' turns on the upload link, and the time between two frames, µs.
+    turn: secpar_host_core::turns::Turn,
+    every: AtomicU32,
     /// Asks for this socket's public address; whoever reads the socket finds the answer.
     query: Arc<stun::Query>,
     /// File transfers make way for this stream.
@@ -127,12 +130,15 @@ impl Shared {
         }
     }
     /// Sends the packets a client lost again, as they were sealed the first time.
-    fn resend(&self, frame_id: u32, frags: &[u16]) {
-        let Some(peer) = *self.peer.lock().unwrap() else { return };
-        for pkt in self.history.lock().unwrap().take(frame_id, frags) {
-            self.link.throttle(&peer);
-            self.link.transmit(&self.socket, peer, &pkt);
+    /// False when it has nothing of that frame, or they `may` not go out now.
+    fn resend(&self, frame_id: u32, frags: &[u16], may: impl FnOnce(usize) -> bool) -> bool {
+        let Some(peer) = *self.peer.lock().unwrap() else { return true };
+        let pkts = self.history.lock().unwrap().take(frame_id, frags);
+        if pkts.is_empty() || !may(pkts.iter().map(Vec::len).sum()) {
+            return false;
         }
+        self.link.resend(&self.socket, peer, pkts);
+        true
     }
     /// A path-test PROBE's answer, to where it came from and marked the same way.
     fn probe_reply_to(&self, to: SocketAddr, echo: &[u8]) {
@@ -402,6 +408,8 @@ impl Stream {
             quiet: AtomicBool::new(false),
             twice: AtomicBool::new(false),
             spread: Default::default(),
+            turn: Default::default(),
+            every: AtomicU32::new(1_000_000 / fps.max(1)),
             query,
             files: yielding::Stream::open(&options.device),
         });
@@ -444,7 +452,7 @@ impl Stream {
             .set_read_timeout(Some(Duration::from_millis(25)))
             .map_err(|_| "Could not configure streaming socket")?;
         shared.link.punch(options.candidates.iter().copied(), PUNCH_FOR);
-        let (input, input_rx) = mpsc::channel::<ClientMsg>(128);
+        let (input, input_rx) = mpsc::channel::<ClientMsg>(INPUT_QUEUE);
         let input_portal = portal.clone();
         let input_shared = shared.clone();
         let picture = Arc::new(AtomicU64::new(pack_size(width, height)));
@@ -495,7 +503,7 @@ impl Stream {
             let mut buf = [0u8; 2048];
             let mut up = secpar_stream::uplink::Counter::default();
             let (mut last_idr, mut rtt_ms) = (None::<Instant>, 0u16);
-            let mut seen = None::<u64>;
+            let (mut seen, mut probe_seq) = (None::<u64>, None::<u32>);
             let mut last_rx = Instant::now();
             let begun = Instant::now();
             let mut last_punch = Instant::now() - Duration::from_secs(1);
@@ -561,7 +569,9 @@ impl Stream {
                         // A client timing another path: answer there, the stream stays put.
                         rx_shared.probe_reply_to(from, &p[..8]);
                     }
-                    Type::Probe if p.len() >= 16 => {
+                    // One that a slower path held up would move the stream back to it.
+                    Type::Probe if p.len() >= 16 && probe_seq.is_none_or(|s| h.seq > s) => {
+                        probe_seq = Some(h.seq);
                         if rx_shared.peer.lock().unwrap().replace(from) != Some(from) {
                             eprintln!("secpar: stream: device answered from {from} ({})", if relayed.is_some() { "relay" } else { "direct" });
                             rx_shared.link.on_path(&rx_shared.socket, from);
@@ -579,7 +589,7 @@ impl Stream {
                     }
                     Type::Input => {
                         for msg in dedup_inputs(&p, &mut seen) {
-                            if rx_input.try_send(msg).is_err() {
+                            if !queue_input(&rx_input, msg) {
                                 rx_shared.stop.store(true, Ordering::Relaxed);
                                 break;
                             }
@@ -619,7 +629,13 @@ impl Stream {
                         if let Some((frame_id, frags)) = secpar_stream::nack::decode(&p) {
                             bitrate.on_nack(begun.elapsed(), frame_id);
                             rx_shared.spread.on_nack();
-                            rx_shared.resend(frame_id, &frags);
+                            // Not here: never sent, because this viewer's sending was behind, or too long ago.
+                            // Or the link is full of resends as it is.
+                            // A key frame at once spares the client the wait for a resend that can't come.
+                            if !rx_shared.resend(frame_id, &frags, |bytes| bitrate.may_resend(begun.elapsed(), bytes)) && last_idr.is_none_or(|t| t.elapsed() >= secpar_host_core::bitrate::key_spacing(rtt_ms)) {
+                                last_idr = Some(Instant::now());
+                                rx_shared.idr.store(true, Ordering::Relaxed);
+                            }
                         }
                     }
                     Type::Mic => {
@@ -669,7 +685,9 @@ impl Stream {
                 reflexive,
             ),
         };
-        let resize = Arc::new(Mutex::new(None::<(u32, u32)>));
+        // A viewer that joins gets the size and frame rate already running. Its own wait here until it
+        // has the picture alone: it kept the first viewer's for good after that one had left.
+        let resize = Arc::new(Mutex::new(join.as_ref().map(|_| (options.width, options.height))));
         let rate = Arc::new(Mutex::new(None::<Rate>));
         // Its own thread paces this viewer's packets out, so a slow one never holds up the others.
         let (send, packets_rx) = std::sync::mpsc::sync_channel::<group::Outgoing>(3);
@@ -694,7 +712,7 @@ impl Stream {
             rate: rate.clone(),
             max_kbps: options.kbps,
             chroma444: options.chroma444,
-            fps_asked: None,
+            fps_asked: join.is_some().then_some(options.fps),
             send,
             announced: ((width, height), info.packed, fps),
             started: false,
@@ -758,7 +776,7 @@ impl Stream {
         ))
     }
     pub fn input(&self, m: ClientMsg) {
-        if self.input.try_send(m).is_err() {
+        if !queue_input(&self.input, m) {
             self.shared.stop.store(true, Ordering::Relaxed);
         }
     }
@@ -867,6 +885,34 @@ impl PadMessage {
             }
         }
     }
+}
+/// Input waiting for the desktop to take it.
+const INPUT_QUEUE: usize = 1024;
+/// False when the stream has to end: nobody takes input any more, or keys and clicks don't fit.
+/// While the desktop is held up, pointer moves are left out from half full on: 128 of them (an
+/// eighth of a second of a fast mouse) used to end the stream.
+fn queue_input(to: &mpsc::Sender<ClientMsg>, msg: ClientMsg) -> bool {
+    let moves = matches!(msg, ClientMsg::MouseMove { .. } | ClientMsg::MousePos { .. });
+    if moves && !to.is_closed() && to.capacity() < INPUT_QUEUE / 2 {
+        return true;
+    }
+    to.try_send(msg).is_ok()
+}
+#[cfg(test)]
+#[test]
+fn a_held_up_desktop_loses_pointer_moves_and_not_the_stream() {
+    let (tx, mut rx) = mpsc::channel(INPUT_QUEUE);
+    for _ in 0..5_000 {
+        assert!(queue_input(&tx, ClientMsg::MouseMove { dx: 1, dy: 0 }));
+    }
+    assert!(queue_input(&tx, ClientMsg::MouseButton { b: "left".into(), down: false }), "a click still fits");
+    let mut last = None;
+    while let Ok(m) = rx.try_recv() {
+        last = Some(m);
+    }
+    assert!(matches!(last, Some(ClientMsg::MouseButton { .. })));
+    drop(rx);
+    assert!(!queue_input(&tx, ClientMsg::MouseMove { dx: 1, dy: 0 }), "nobody takes input any more");
 }
 fn dedup_inputs(bytes: &[u8], last: &mut Option<u64>) -> Vec<ClientMsg> {
     let Ok(items) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) else {
@@ -1057,7 +1103,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["plug 1", "update 1 4096 255", "unplug 1"], "id 9 is out of range and ignored");
     }
     pub(super) fn synthetic_shared()->Arc<Shared> {
-        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),quiet:AtomicBool::new(false),query:stun::Query::start(|_,_|false),files:yielding::Stream::open("test"),twice:AtomicBool::new(false),spread:Default::default()})
+        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),quiet:AtomicBool::new(false),query:stun::Query::start(|_,_|false),files:yielding::Stream::open("test"),twice:AtomicBool::new(false),spread:Default::default(),turn:Default::default(),every:AtomicU32::new(16_667)})
     }
     /// The receive loop's job for a relay: the TURN server's answers go to the link.
     fn serve_relay_answers(shared: &Arc<Shared>) {

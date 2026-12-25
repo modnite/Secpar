@@ -145,8 +145,14 @@ pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 pub type Ws = tokio_tungstenite::WebSocketStream<Box<dyn Io>>;
 
-/// A WebSocket to the Worker (`wss://` checks the certificate against the system's roots).
+/// A WebSocket to the Worker (`wss://` checks the certificate against the system's roots), within
+/// 20 s: one that took the connection and went silent kept the host off the Worker until a restart.
 pub async fn connect(url: &str) -> Result<Ws, tungstenite::Error> {
+    let late = |_| tungstenite::Error::Io(std::io::ErrorKind::TimedOut.into());
+    tokio::time::timeout(Duration::from_secs(20), connect_now(url)).await.map_err(late)?
+}
+
+async fn connect_now(url: &str) -> Result<Ws, tungstenite::Error> {
     let req = url.into_client_request()?;
     let uri = req.uri();
     let host = uri.host().unwrap_or_default().to_string();
