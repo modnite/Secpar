@@ -1727,3 +1727,12 @@ a real far link or with real viewers side by side. A 3 Mbps link still gets no p
 
 Checked with unit tests on Android, desktop and both host crates, and a Windows type check. Not run on a
 phone, with Bluetooth, a stylus, or through a real graphics reset.
+
+## 2026-12-25: Slow encoders on Linux hosts
+
+- Full colour goes when the encoder leaves frames out, and comes back when there is room.
+- "Prefer smooth motion" works with Linux hosts, and stats say when the encoder is the limit or the
+  processor encodes.
+- Formats that were too slow or failed are remembered for a week, as on Windows.
+
+Checked with unit tests and the software encoder. Not run on a real slow graphics chip.

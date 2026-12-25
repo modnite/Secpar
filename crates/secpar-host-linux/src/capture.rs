@@ -787,6 +787,18 @@ impl Capture {
     pub fn bitrate_costs_a_key(&self) -> bool {
         crate::gpus::is_va(self.encoder_name)
     }
+    /// Another size or colour may cost a new chain, and there is room for those: the last ones are
+    /// kept for changes a person asks for.
+    pub fn can_change(&self) -> bool {
+        self.lanes.is_empty() && (!is_va(self.encoder_name) || VA_CHAINS.load(Ordering::Relaxed) < MAX_VA_LANES)
+    }
+    /// The size asked for, 0 x 0 for the display's own.
+    pub fn requested(&self) -> (u32, u32) {
+        (self.options.width, self.options.height)
+    }
+    pub fn preset(&self) -> &str {
+        &self.options.preset
+    }
     /// What the chain's own encoder was opened with or last told.
     pub fn kbps(&self) -> u32 {
         self.options.kbps

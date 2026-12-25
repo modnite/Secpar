@@ -56,6 +56,11 @@ that are too slow there. A format that failed in two runs of the host is skipped
 
 A viewer joining a slow encoder shares it from the start instead of getting one of its own.
 
+Linux hosts do the same with two differences. The frame rate has no step of its own, because the queue
+before the encoder already leaves out frames it has no time for. An encoder counts as slow only when
+frames go missing, since VA encoders work on two pictures at once. A change of size or colour opens a
+new encoder there, so automatic ones stop while enough are left for changes a person asks for.
+
 Without any working graphics encoder the processor encodes H.264 with OpenH264, at most 1280x720 and
 30 pictures a second. It is never tried before the graphics chips.
 

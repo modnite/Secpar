@@ -30,6 +30,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+mod busy;
 mod cursor;
 mod group;
 
@@ -195,6 +196,8 @@ pub struct Rate {
     pub fps: u32,
     pub max_kbps: u32,
     pub chroma444: bool,
+    /// Rather a smaller picture than fewer frames.
+    pub smooth: bool,
 }
 pub struct Options {
     pub width: u32,
@@ -215,6 +218,8 @@ pub struct Options {
     pub gate: Option<secpar_host_core::guest_policy::Gate>,
     /// The client can show 4:4:4 packed into a double-height frame.
     pub chroma444: bool,
+    /// Rather a smaller picture than fewer frames, when the encoder is too slow for both.
+    pub smooth: bool,
     /// The client takes public addresses later, so the answer doesn't wait for them.
     pub late_cands: bool,
     /// The screen to share: "portal" (the first one picked), a saved `screen-N`, or "new".
@@ -339,6 +344,11 @@ mod address_order_tests {
 /// Captures and encodes the screen for a viewer with nobody to join.
 async fn open_capture(portal: &Arc<Portal>, options: &Options, codecs: Vec<String>, kbps: u32, chroma444: bool) -> Result<(Capture, group::Info), String> {
     let p = portal.clone();
+    let (codecs, worth_it) = busy::worth_trying(codecs, (options.width, options.height), chroma444, &options.preset, options.fps);
+    let known_slow = chroma444 && !worth_it;
+    if known_slow {
+        eprintln!("secpar: full colour was too slow on this computer in an earlier stream; using 4:2:0");
+    }
     let video_options = VideoOptions {
         width: options.width,
         height: options.height,
@@ -347,7 +357,7 @@ async fn open_capture(portal: &Arc<Portal>, options: &Options, codecs: Vec<Strin
         codecs,
         encoder: options.encoder.clone(),
         preset: options.preset.clone(),
-        chroma444,
+        chroma444: worth_it,
     };
     let capture = tokio::task::spawn_blocking(move || Capture::start(p, video_options))
         .await
@@ -358,7 +368,7 @@ async fn open_capture(portal: &Arc<Portal>, options: &Options, codecs: Vec<Strin
         "hevc" => Codec::Hevc,
         _ => return Err("Unsupported negotiated codec".into()),
     };
-    let info = group::Info { codec, codec_name, size: capture.size(), fps: capture.fps(), packed: capture.packed(), no_colour: chroma444 && !capture.packed() };
+    let info = group::Info { codec, codec_name, size: capture.size(), fps: capture.fps(), packed: capture.packed(), no_colour: chroma444 && !capture.packed(), known_slow, software: busy::software(capture.encoder_name()) };
     Ok((capture, info))
 }
 impl Stream {
@@ -407,6 +417,7 @@ impl Stream {
                 (None, group::Info { packed, ..info.clone() })
             }
             None => {
+                secpar_host_core::known::on(&busy::gpus(&options.encoder));
                 let codecs = secpar_host_core::broken::usable(&options.codecs);
                 let (capture, info) = open_capture(&portal, &options, codecs, bitrate.target().kbps, full_colour).await?;
                 (Some(capture), info)
@@ -698,7 +709,7 @@ impl Stream {
         let mut ready_template = ServerMsg::StreamReady {
             chroma: info.packed.then(|| "444".into()),
             colour: (options.chroma444 && !info.packed).then(|| if full_colour { "encoder" } else { "bitrate" }.into()),
-            encoder: None,
+            encoder: info.software.then(|| "software".into()),
             codec: codec_name.clone(),
             w: width,
             h: height,
@@ -743,6 +754,7 @@ impl Stream {
             rate: rate.clone(),
             max_kbps: options.kbps,
             chroma444: options.chroma444,
+            smooth: options.smooth,
             fps_asked: join.is_some().then_some(options.fps),
             send,
             announced: ((width, height), info.packed, fps),

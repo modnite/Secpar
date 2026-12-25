@@ -183,6 +183,7 @@ impl Backend {
             Store::open(&directory).map_err(|_| "Could not open private Secpar host settings")?;
         let identity =
             Identity::open(&directory).map_err(|_| "Could not open Secpar host identity")?;
+        secpar_host_core::known::load(directory.join("encoders.json"));
         secpar_host_core::start_rate::load(directory.join("rates.json"));
         secpar_network::marks::load(directory.join("marks"));
         // An account failure must not interrupt existing manually paired devices.
@@ -986,7 +987,7 @@ impl Session for OwnerSession {
                 chroma,
                 display,
                 late_cands,
-                ..
+                smooth,
             } => {
                 // Settings › Picture on this computer: a quality limit caps what the device asks
                 // for, and the encoder choice is tried first.
@@ -1015,6 +1016,7 @@ impl Session for OwnerSession {
                     pads: self.pads.clone(),
                     gate: self.gate.clone(),
                     chroma444: chroma == "444",
+                    smooth,
                     late_cands,
                     display,
                     displays: Vec::new(),
@@ -1048,11 +1050,11 @@ impl Session for OwnerSession {
                 }
                 None
             }
-            ClientMsg::StreamRate { fps, max_kbps, chroma, .. } => {
+            ClientMsg::StreamRate { fps, max_kbps, chroma, smooth } => {
                 let profile = self.store.lock().unwrap().config().max_quality.clone();
                 let (_, _, fps) = quality_limit(&profile, 0, 0, if fps == 0 { 60 } else { fps.clamp(1, 120) });
                 if let Some(stream) = self.state.lock().unwrap().stream.as_ref() {
-                    stream.set_rate(crate::stream::Rate { fps, max_kbps: if max_kbps == 0 { 12000 } else { max_kbps.clamp(1000, 50000) }, chroma444: chroma == "444" });
+                    stream.set_rate(crate::stream::Rate { fps, max_kbps: if max_kbps == 0 { 12000 } else { max_kbps.clamp(1000, 50000) }, chroma444: chroma == "444", smooth });
                 }
                 None
             }
