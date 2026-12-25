@@ -102,10 +102,8 @@ pub enum Want<'a> {
 }
 
 /// Cursor pixels per picture pixel, for a picture drawn at `points_per_pixel` points per stream
-/// pixel. macOS takes cursor images in points; the others in physical pixels.
-pub fn scale(points_per_pixel: f32, pixels_per_point: f32) -> f32 {
-    if cfg!(target_os = "macos") { points_per_pixel } else { points_per_pixel * pixels_per_point }
-}
+/// pixel.
+pub fn scale(points_per_pixel: f32, pixels_per_point: f32) -> f32 { points_per_pixel * pixels_per_point }
 
 pub fn apply(ctx: &egui::Context, want: Want) {
     match want {
@@ -114,8 +112,10 @@ pub fn apply(ctx: &egui::Context, want: Want) {
         Want::Host(shape, scale) => {
             // Sixteenths, so a window being resized makes a few cursors rather than one a frame.
             let step = (scale.clamp(0.05, 16.) * 16.).round();
-            let key = shape.id << 16 | step as u64;
-            if !os::show(key, || image(shape, step / 16.)) {
+            // macOS sizes a pointer in points, 2 pixels each on a Retina display.
+            let density = if cfg!(target_os = "macos") { ctx.native_pixels_per_point().unwrap_or(1.).round().clamp(1., 4.) } else { 1. };
+            let key = shape.id << 16 | (density as u64) << 12 | step as u64;
+            if !os::show(key, || image(shape, step / 16., density)) {
                 // Made by the event loop before the next frame.
                 ctx.request_repaint();
             }
@@ -123,9 +123,9 @@ pub fn apply(ctx: &egui::Context, want: Want) {
     }
 }
 
-fn image(shape: &Shape, scale: f32) -> Option<os::Image> {
+fn image(shape: &Shape, scale: f32, density: f32) -> Option<os::Image> {
     let (w, h) = (shape.rgba.width() as f32, shape.rgba.height() as f32);
-    let scale = scale.min(MAX_SIDE / w.max(h));
+    let scale = scale.min(MAX_SIDE * density / w.max(h));
     let (sw, sh) = ((w * scale).round().max(1.), (h * scale).round().max(1.));
     let rgba = if sw as u32 == shape.rgba.width() && sh as u32 == shape.rgba.height() {
         shape.rgba.clone()
@@ -140,6 +140,7 @@ fn image(shape: &Shape, scale: f32) -> Option<os::Image> {
         hotspot_x: (shape.hotspot[0] as f32 * sw / w).floor() as u16,
         hotspot_y: (shape.hotspot[1] as f32 * sh / h).floor() as u16,
         rgba: rgba.into_raw(),
+        density,
     })
 }
 
@@ -147,6 +148,8 @@ fn image(shape: &Shape, scale: f32) -> Option<os::Image> {
 pub fn run(app_name: &str, options: eframe::NativeOptions, app: eframe::AppCreator<'_>) -> eframe::Result {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
     let mut events = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
+    #[cfg(target_os = "macos")]
+    os::set_density(crate::mac_cursor::density);
     let mut ui = Loop { app: eframe::create_native(app_name, options, app, &events), last_motion: None };
     events.run_app_on_demand(&mut ui)?;
     Ok(())
@@ -247,18 +250,20 @@ mod tests {
     #[test]
     fn scales_image_and_hotspot() {
         let s = shape(32, 32, [8, 16]);
-        let i = image(&s, 1.5).unwrap();
+        let i = image(&s, 1.5, 1.).unwrap();
         assert_eq!((i.width, i.height, i.hotspot_x, i.hotspot_y), (48, 48, 12, 24));
         assert_eq!(i.rgba.len(), 48 * 48 * 4);
-        let i = image(&s, 0.5).unwrap();
+        let i = image(&s, 0.5, 1.).unwrap();
         assert_eq!((i.width, i.height, i.hotspot_x, i.hotspot_y), (16, 16, 4, 8));
     }
 
     #[test]
     fn caps_the_size() {
         let s = shape(64, 32, [63, 31]);
-        let i = image(&s, 16.).unwrap();
+        let i = image(&s, 16., 1.).unwrap();
         assert_eq!((i.width, i.height), (256, 128));
+        let two = image(&s, 16., 2.).unwrap();
+        assert_eq!((two.width, two.height, two.density), (512, 256, 2.), "as large in points");
         assert!(i.hotspot_x < i.width && i.hotspot_y < i.height);
     }
 

@@ -87,6 +87,8 @@ mod mac_notify;
 #[cfg(any(target_os = "macos", test))]
 mod mac_mic;
 #[cfg(target_os = "macos")]
+mod mac_cursor;
+#[cfg(target_os = "macos")]
 mod mac_menu;
 mod updates;
 mod logs;
