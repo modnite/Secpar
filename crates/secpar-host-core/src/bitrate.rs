@@ -247,6 +247,8 @@ pub struct Bitrate {
     window: std::collections::VecDeque<(u32, u32)>,
     /// This stream's place on the host's shared upload link ([`crate::uplink`]).
     share: crate::uplink::Share,
+    /// When it was last told what this stream sends.
+    shared_at: Option<Duration>,
     /// The client is outside the local network, so the stream uses the shared upload link.
     remote: bool,
     peer: Option<std::net::IpAddr>,
@@ -342,6 +344,7 @@ impl Bitrate {
             empty: 0,
             window: Default::default(),
             share: crate::uplink::Uplink::global().join(),
+            shared_at: None,
             remote: false,
             peer: None,
             learning: None,
@@ -692,7 +695,10 @@ impl Bitrate {
         // A cut that only tests where loss comes from says nothing yet.
         let tested = self.test.is_some_and(|t| t.at == now);
         let strained = self.may_be_full() || self.lossy;
-        let allowed = self.share.report(self.t.kbps, self.remote, cut && !tested, strained);
+        let since = now.saturating_sub(self.shared_at.replace(now).unwrap_or(now)).as_millis() as u64;
+        // Hosts and clients of every version count packets of this size.
+        let used = (packets > 0 && since > 0).then(|| (packets as u64 * PACKET_BYTES * 8 / since) as u32);
+        let allowed = self.share.report(self.t.kbps, self.remote, cut && !tested, strained, used);
         if allowed < self.t.kbps {
             self.t.kbps = allowed;
             self.good_since = None;
