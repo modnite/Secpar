@@ -136,9 +136,13 @@ class StreamController(
         }
     }
 
+    /** Asked when a stream's decoder never started: true when another stream made room, and the same format is worth another try. */
+    var roomMade: () -> Boolean = { false }
+
     private fun decoderFailed(of: Long) {
         if (of != session) return // stopped or replaced since
-        val again = pipeline?.played == true && triedAgain != codec
+        val played = pipeline?.played == true
+        val again = (played && triedAgain != codec) || (!played && roomMade())
         teardown()
         send(Msg.StreamStop)
         // It worked until now (another app took the decoder, say): once more before giving the format up.
@@ -216,6 +220,14 @@ class StreamController(
         request = r.copy(fps = fps, maxKbps = maxKbps)
         change()
         return true
+    }
+
+    /** What the stream may use for now, whatever is set: mobile data and heat lower it. True when that changed something. */
+    fun limit(w: Int, h: Int, fps: Int, maxKbps: Int): Boolean {
+        val r = request ?: return false
+        val sized = r.w != w || r.h != h
+        if (sized) selectSize(w, h)
+        return setRate(fps, maxKbps) || sized
     }
 
     fun stop() {

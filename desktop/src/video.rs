@@ -624,6 +624,7 @@ impl Worker {
             #[cfg(target_os="macos")]
             let mut raised=false;
             let mut reopens=Reopens::default();
+            let mut come_back=faults::ComeBack::default();
             // Pictures decoded when the decoder was opened, and when its format began.
             let (mut decoded_at_open,mut decoded_at_start)=(0u64,0u64);
             // Full colour was given up, and when: frames are thrown away until the host has turned it off.
@@ -722,6 +723,29 @@ impl Worker {
                     }
                     started=false;slow_fallback=false;bad_run=0;missing_output=0;
                     budget=DecodeBudget::new(rate);pressure_attempts.clear();reopens=Reopens::default();
+                    come_back=faults::ComeBack::default();
+                }
+                if !decoder.is_hardware() && frame.is_some() {
+                    match come_back.step(Instant::now(),frame.as_ref().is_some_and(|f|f.header.keyframe)) {
+                        faults::Step::Wait=>{}
+                        faults::Step::Probe=>{
+                            let (tell,answer)=std::sync::mpsc::channel();
+                            std::thread::spawn(move ||{let _=tell.send(Backend::new(preference,Codec::H264).is_ok_and(|b|b.is_hardware()));});
+                            come_back.probing(answer);
+                        }
+                        faults::Step::AskKey=>{lock.lock().unwrap().request_key=true;ctx.request_repaint();}
+                        faults::Step::Switch=>match Backend::new(preference,Codec::H264) {
+                            Ok(fresh) if fresh.is_hardware()=>{
+                                decoder=fresh;attach(&mut decoder,current,&shared,&ctx,keep);
+                                eprintln!("video_decoder back on the graphics card");
+                                secpar_client::connlog::note("video","decoder","back on the graphics card",0);
+                                decoded_at_open=lock.lock().unwrap().decoded;
+                                started=false;slow_fallback=false;bad_run=0;missing_output=0;
+                                budget=DecodeBudget::new(rate);pressure_attempts.clear();reopens=Reopens::default();
+                            }
+                            _=>come_back.fell(Instant::now(),true),
+                        }
+                    }
                 }
                 // Decoded to keep the decoder's pictures current, but not shown: still broken
                 // from a lost frame (the last good picture stays up until it heals).
@@ -827,7 +851,7 @@ impl Worker {
                                 drop(state);ctx.request_repaint();continue;
                             }
                             match Backend::new(Preference::Software,Codec::H264) {
-                                Ok(software)=>decoder=software,
+                                Ok(software)=>{decoder=software;come_back.fell(Instant::now(),lost && !slow_fallback);}
                                 Err(_)=> {lock.lock().unwrap().error=Some("H.264 decoder could not start".into());ctx.request_repaint();break;}
                             }
                         }

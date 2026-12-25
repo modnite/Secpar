@@ -74,6 +74,40 @@ class SettingsModel(private val kv: KeyValue) {
         get() = bool("pcremote_smooth", false)
         set(v) = kv.put("pcremote_smooth", v.toString())
 
+    /** Show each picture as soon as it is decoded instead of at an even pace. */
+    var fastestFrames: Boolean
+        get() = bool("pcremote_fastest_frames", false)
+        set(v) = kv.put("pcremote_fastest_frames", v.toString())
+
+    /** Two fingers scroll in parts of a wheel step. Off for programs that take each message as a whole one. */
+    var smoothScroll: Boolean
+        get() = bool("pcremote_smooth_scroll", true)
+        set(v) = kv.put("pcremote_smooth_scroll", v.toString())
+
+    /** A stylus reaches the computer as a pen, not as the mouse. */
+    var stylusPen: Boolean
+        get() = bool("pcremote_stylus_pen", true)
+        set(v) = kv.put("pcremote_stylus_pen", v.toString())
+
+    /** Music on this device pauses while the computer plays sound. */
+    var pauseOtherSound: Boolean
+        get() = bool("pcremote_pause_other_sound", false)
+        set(v) = kv.put("pcremote_pause_other_sound", v.toString())
+
+    /** How long the picture waits for Bluetooth sound, in ms: 0 is off, [SOUND_AUTO] measures it. */
+    var matchSoundMs: Int
+        get() = kv.get("pcremote_match_sound")?.toIntOrNull()?.takeIf { it == SOUND_AUTO || it in 0..400 } ?: 0
+        set(v) = kv.put("pcremote_match_sound", v.toString())
+
+    /** Sizes at which 4:4:4 failed on this device with this version of the app. Turning it on by hand tries again. */
+    fun fullColourFailedAt(w: Int, h: Int, version: Int) =
+        kv.get("pcremote_full_colour_failed")?.split(' ')?.let { "$version:${w}x$h" in it } == true
+    fun fullColourFailed(w: Int, h: Int, version: Int) {
+        if (fullColourFailedAt(w, h, version)) return
+        kv.put("pcremote_full_colour_failed", (kv.get("pcremote_full_colour_failed").orEmpty().split(' ').filter { it.startsWith("$version:") } + "$version:${w}x$h").joinToString(" "))
+    }
+    fun fullColourRetry() = kv.put("pcremote_full_colour_failed", "")
+
     /** Stats for nerds stays over the stream, whatever else is tapped. */
     var statsPinned: Boolean
         get() = bool("pcremote_stats_pinned", false)
@@ -138,6 +172,7 @@ class SettingsModel(private val kv: KeyValue) {
         set(v) = kv.put(K_GYRO, v.coerceIn(0.25f, 3f).toString())
 
     companion object {
+        const val SOUND_AUTO = -1
         /** The Codec setting, here and in the stream bar. */
         val CODECS = listOf("auto" to "Automatic", "hevc" to "HEVC", "h264" to "H.264")
         const val K_THEME = "pcremote_theme"

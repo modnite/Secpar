@@ -483,7 +483,10 @@ impl Handlers for Backend {
         Box::pin(async move { pc })
     }
     fn caps(&self) -> Vec<String> {
-        let mut caps: Vec<String> = ["stream", "input", "clip", "media", "files", "fsbrowse", "fsbatch", "power", "pathprobe", "liverate", "latecand", "camspare"].map(String::from).to_vec();
+        let mut caps: Vec<String> = ["stream", "input", "clip", "media", "files", "fsbrowse", "fsbatch", "power", "pathprobe", "liverate", "latecand", "camspare", "roam"].map(String::from).to_vec();
+        if crate::uinput::pen_fits() {
+            caps.push("pen".into());
+        }
         if { let st = self.store.lock().unwrap(); st.config().allow_files && st.config().allow_file_edits } {
             caps.push("fsedit".into());
         }
@@ -1053,6 +1056,7 @@ impl Session for OwnerSession {
             }
             m @ (ClientMsg::MouseMove { .. }
             | ClientMsg::MousePos { .. }
+            | ClientMsg::Pen(_)
             | ClientMsg::MouseButton { .. }
             | ClientMsg::MouseScroll { .. }
             | ClientMsg::Key { .. }

@@ -16,6 +16,7 @@ class MovePace(private val gapUs: Long = 4_000) {
         held = null
         val merged = when {
             m is Msg.MouseMove && before is Msg.MouseMove -> Msg.MouseMove(before.dx + m.dx, before.dy + m.dy)
+            m is Msg.Pen && (before == null || before is Msg.Pen && before.like(m)) -> m
             m is Msg.MouseMove && before == null || m is Msg.MousePos && (before == null || before is Msg.MousePos) -> m
             else -> return listOfNotNull(before, m)
         }
@@ -23,6 +24,9 @@ class MovePace(private val gapUs: Long = 4_000) {
         held = merged
         return emptyList()
     }
+
+    /** Only the place, pressure or tilt differs. */
+    private fun Msg.Pen.like(o: Msg.Pen) = on == o.on && down == o.down && b == o.b && e == o.e
 
     /** Movement held back that may go now. */
     fun due(nowUs: Long): Msg? = held?.takeIf { nowUs - sentUs >= gapUs }?.also { held = null; sentUs = nowUs }

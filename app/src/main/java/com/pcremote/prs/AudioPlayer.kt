@@ -71,6 +71,23 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         return "Output: ${output ?: "not open"}\n" + diagnostics()
     }
 
+    /** The computer's sound is playing here: false a few seconds after it goes silent. */
+    @Volatile var sounding = false; private set
+    /** The sound goes to a Bluetooth device. */
+    @Volatile var bluetooth = false; private set
+    /** How long after its write a sound is heard, ms; null when the device doesn't say. */
+    @Volatile var heardAfterMs: Int? = null; private set
+    private var lookedAtUs = 0L
+    private fun look(t: PcmOut) {
+        sounding = playing && !muted && volume > 0f
+        val nowUs = System.nanoTime() / 1000
+        if (nowUs - lookedAtUs < 1_000_000) return
+        lookedAtUs = nowUs
+        if (!playing) return // a stopped output has no device
+        bluetooth = t.bluetooth()
+        heardAfterMs = if (bluetooth) t.heardAfterUs(writer.writtenFrames)?.let { (it / 1000).toInt() }?.takeIf { it in 0..1_000 } else null
+    }
+
     /** Close the output and open it again on the next packet; clears the restart back-off. */
     fun reopen() {
         if (dead) return
@@ -152,7 +169,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         track = AAudioOut.open(RATE, AAUDIO_BUFFER_FRAMES) ?: TrackOut(RATE, bufferBytes(min), PRIME_FRAMES)
         Log.i(TAG, "start decoder=${codec!!.name} output=[${track!!.describe()}] primeFrames=$PRIME_FRAMES")
         pump = exec.scheduleWithFixedDelay({
-            if (!dead) runCatching { drain(codec!!, track!!, 0); fillGap(track!!); rest(track!!); followRoute() }
+            if (!dead) runCatching { drain(codec!!, track!!, 0); fillGap(track!!); rest(track!!); look(track!!); followRoute() }
                 .onFailure { recoverAudio(it) }
         }, 5, 5, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
@@ -371,7 +388,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
     }
 
     private fun shutdown() {
-        dead = true
+        dead = true; sounding = false
         closeAudio()
     }
 

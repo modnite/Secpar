@@ -25,6 +25,8 @@ mod present;
 mod delay;
 mod previews;
 mod gpu;
+#[cfg(any(windows, test))]
+mod reset;
 mod audio;
 mod audio_worker;
 #[cfg(any(target_os = "macos", test))]
@@ -495,6 +497,11 @@ struct App {
     /// This computer's pointer is over the picture, showing the host's shape (or none).
     over_picture: bool,
     fs: keys::Fullscreen,
+    /// Started again after the graphics card was reset: what to put back.
+    #[cfg(windows)]
+    after_reset: Option<reset::Back>,
+    #[cfg(windows)]
+    remembered: Option<std::time::Instant>,
     focused: bool,
     #[cfg(target_os="linux")]
     wayland: Option<wayland_keys::SystemKeys>,
@@ -707,6 +714,10 @@ impl App {
             video_area: None,
             over_picture: false,
             fs: Default::default(),
+            #[cfg(windows)]
+            after_reset: reset::Back::from_args(),
+            #[cfg(windows)]
+            remembered: None,
             focused: true,
             #[cfg(target_os="linux")]
             wayland,
@@ -1862,7 +1873,61 @@ impl eframe::App for App {
     }
 }
 impl App {
+    /// The way back after the graphics card was reset (reset.rs).
+    #[cfg(windows)]
+    fn graphics_reset(&mut self, ctx: &egui::Context) {
+        if reset::lost() {
+            if self.command.is_some() { self.exit_inner(); }
+            reset::start_again();
+            return;
+        }
+        if let Some(back) = &mut self.after_reset {
+            if let Some(g) = back.window.take() {
+                // A screen that is gone since would leave the window where nobody can reach it.
+                if !win_native::on_a_screen(g.pos, ctx.pixels_per_point()) { back.full = false; }
+                else { ctx.send_viewport_cmd(ViewportCommand::OuterPosition(g.pos.into())); }
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(g.size.into()));
+            }
+        }
+        if !self.account.restoring && self.command.is_none() {
+            if let Some(id) = self.after_reset.as_mut().and_then(|b| b.open.take()) { self.open_again(ctx, id); }
+        }
+        // Long after the start, full screen would only surprise.
+        if reset::up() > Duration::from_secs(60) { self.after_reset = None; }
+        if self.after_reset.as_ref().is_some_and(|b| b.open.is_none() && b.full) && self.stream_active() {
+            self.set_fullscreen(ctx, true);
+            self.after_reset = None;
+        }
+        if self.remembered.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            self.remembered = Some(std::time::Instant::now());
+            reset::remember(reset::Back {
+                window: if self.fs.on { self.fs.saved() } else { Self::window_geometry(ctx) },
+                open: self.command.as_ref().and_then(|_| {
+                    self.streamed_id.clone().or_else(|| self.guest_computer.clone()).or_else(|| self.computer.as_ref().map(|c| c.id.clone()))
+                }),
+                full: self.fs.on,
+                hidden: false,
+            }, self.native);
+        }
+    }
+    /// The computer that streamed before the graphics card was reset. A friend who has to be asked
+    /// first isn't asked again.
+    #[cfg(windows)]
+    fn open_again(&mut self, ctx: &egui::Context, id: String) {
+        if self.account.user.is_some() {
+            if self.account.computers.iter().any(|c| c.id == id) { self.account.connect_owned(id); }
+            else if let Some(friend) = self.account.friends_computers().into_iter().find(|c| c.id == id && c.connect == "always").cloned() {
+                self.account.connect_friend(friend);
+            }
+        } else if let Some(computer) = nearby::saved().into_iter().find(|c| c.id == id) {
+            self.nearby_session = Some((computer.id.clone(), true));
+            self.computer = Some(computer);
+            self.connect(ctx, None);
+        }
+    }
     fn update_inner(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        self.graphics_reset(ctx);
         // Back from minimized or hidden: move a pixel and back so the surface matches the window again.
         #[cfg(windows)]
         if let Some(window) = self.native {

@@ -543,6 +543,17 @@ class ReceiverTest {
         r.watch(2_700_000); assertEquals(listOf(true), gone)
     }
 
+    @Test fun aComputerThatWaitsKeepsTheStreamThroughAChangeOfNetworks() {
+        r.roams = true
+        r.watch(0); answer(1_000, 2_000)
+        t.ownRelay = true
+        r.networkChanged(); r.step(100_000)
+        r.watch(10_900_000); assertTrue(gone.isEmpty())
+        answer(10_900_000, 10_950_000)
+        r.watch(17_000_000); assertTrue("the usual wait again", gone.isEmpty())
+        r.watch(18_000_000); assertEquals(listOf(true), gone)
+    }
+
     @Test fun aRelayThatStillAnswersAfterANetworkChangeStays() {
         r.watch(0); answer(1_000, 2_000)
         t.ownRelay = true

@@ -226,9 +226,11 @@ class MainActivity : ComponentActivity() {
             MidnightTheme(dark = dark, oled = theme == com.pcremote.settings.ThemeChoice.OLED, accent = accent, customAccent = customAccent) {
                 val nav = rememberNavController()
                 val scope = rememberCoroutineScope()
-                // Coming back from the managed engine's stream screen: the stream is over,
-                // so its tunnel and loopback ports go with it.
+                // A stream that a locked screen or a call ended opens again, once the device is unlocked.
                 LifecycleResumeEffect(Unit) {
+                    val back = if (getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == true) null
+                        else com.pcremote.stream2.StreamReturn.take(android.os.SystemClock.elapsedRealtime())
+                    if (back != null && nav.currentDestination?.route == Routes.HOME) nav.navigate(Routes.mode(back, Mode.SCREEN))
                     onPauseOrDispose {}
                 }
                 NavHost(nav, start,
