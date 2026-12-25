@@ -31,6 +31,14 @@ import com.pcremote.ui.theme.MidnightShapes
  */
 @Composable
 fun StreamFilesSheet(pcId: String, canEdit: Boolean, close: () -> Unit) {
+    // Over the video, like the bar: dark in every theme.
+    com.pcremote.ui.theme.MidnightTheme(dark = true, accent = LocalMidnight.current.accentChoice, customAccent = LocalMidnight.current.customAccent) {
+        Sheet(pcId, canEdit, close)
+    }
+}
+
+@Composable
+private fun Sheet(pcId: String, canEdit: Boolean, close: () -> Unit) {
     val c = LocalMidnight.current
     val ctx = LocalContext.current
     val hub = remember(pcId) { TransferHub.get(ctx, pcId) }

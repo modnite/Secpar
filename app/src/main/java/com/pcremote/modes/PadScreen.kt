@@ -67,6 +67,7 @@ fun PadScreen(pcId: String, onBack: () -> Unit) {
     }
     KeepScreenOn()
     BackHandler(onBack = onBack)
+    if (session != null) com.pcremote.guest.GuestSessionEffects(session, true, onBack)
     val state by (session?.conn?.state ?: remember { kotlinx.coroutines.flow.MutableStateFlow(AgentState.Closed) }).collectAsState()
     val online = state is AgentState.Online
     val sensors = remember { ctx.getSystemService(Context.SENSOR_SERVICE) as SensorManager }
@@ -87,6 +88,8 @@ fun PadScreen(pcId: String, onBack: () -> Unit) {
         pad = f(pad)
         sender.offer(pad, SystemClock.uptimeMillis())?.let { session?.send(it) }
     }
+    // Changing the layout or editing it takes held controls away: nothing stays pressed or tilted.
+    LaunchedEffect(current.id, editing) { update { PadState() } }
     LaunchedEffect(online) {
         while (online) { sender.flush(SystemClock.uptimeMillis())?.let { session?.send(it) }; delay(8) }
     }
@@ -96,6 +99,12 @@ fun PadScreen(pcId: String, onBack: () -> Unit) {
     Rumble(session)
     val gyroUse = current.gyro
     GyroInput(gyroUse, sens) { x, y -> update { if (gyroUse == GyroUse.STEER) it.stick(true, x, it.ly / -32768f) else it.stick(false, x, y) } }
+
+    fun save() {
+        kv.put(layoutKey(current.id), PadLayouts.toJson(current))
+        val i = layouts.indexOfFirst { it.id == current.id }
+        if (i >= 0) layouts[i] = current // keep the edit when switching layouts
+    }
 
     val c = LocalMidnight.current
     Box(Modifier.fillMaxSize().background(c.bg).safeDrawingPadding()) {
@@ -124,16 +133,12 @@ fun PadScreen(pcId: String, onBack: () -> Unit) {
         Row(Modifier.align(Alignment.TopCenter).padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Chip(icon = true, onClick = onBack) { Icon(painterResource(R.drawable.lucide_arrow_left), null, tint = c.text, modifier = Modifier.size(18.dp)) }
             layouts.forEach { l ->
-                Chip(selected = l.id == current.id, onClick = { current = l }) {
+                Chip(selected = l.id == current.id, onClick = { if (l.id != current.id) { if (editing) save(); current = l } }) {
                     Text(stringResource(layoutName(l.id)), color = if (l.id == current.id) c.onAccent else c.text, style = MaterialTheme.typography.labelMedium)
                 }
             }
             Chip(icon = true, selected = editing, onClick = {
-                if (editing) {
-                    kv.put(layoutKey(current.id), PadLayouts.toJson(current))
-                    val i = layouts.indexOfFirst { it.id == current.id }
-                    if (i >= 0) layouts[i] = current // keep the edit when switching layouts
-                }
+                if (editing) save()
                 editing = !editing
             }) { Icon(painterResource(if (editing) R.drawable.lucide_check else R.drawable.lucide_pencil), null, tint = if (editing) c.onAccent else c.text, modifier = Modifier.size(18.dp)) }
             when {
@@ -248,8 +253,8 @@ private fun EditHandle(modifier: Modifier, el: PadElement, w: Dp, h: Dp, onMoved
     var x by remember { mutableFloatStateOf(el.x) }
     var y by remember { mutableFloatStateOf(el.y) }
     Box(
-        modifier.clip(CircleShape).background(c.accent.copy(alpha = 0.25f)).border(2.dp, c.accent, CircleShape)
-            .offset(w * (x - el.x), h * (y - el.y)) // live preview while dragging
+        Modifier.offset(w * (x - el.x), h * (y - el.y)) // live preview while dragging
+            .then(modifier).clip(CircleShape).background(c.accent.copy(alpha = 0.25f)).border(2.dp, c.accent, CircleShape)
             .pointerInput(Unit) {
                 val wp = with(density) { w.toPx() }; val hp = with(density) { h.toPx() }
                 detectDragGestures(onDragEnd = { onMoved(x, y) }) { ch, d ->

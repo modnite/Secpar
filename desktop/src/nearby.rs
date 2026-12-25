@@ -77,7 +77,7 @@ pub struct Page {
     looked: bool,
     rx: Option<mpsc::Receiver<Vec<Found>>>,
     last: Option<Instant>,
-    /// This computer's own id, left out of the list.
+    /// This computer's own name as its host announces it, left out of the list.
     pub own: Option<String>,
 }
 
@@ -145,7 +145,7 @@ impl Page {
                 ui.label(egui::RichText::new("Computers nearby").font(design::display(20.)));
                 ui.add_space(4.);
                 let saved = saved();
-                let shown: Vec<&Found> = self.found.iter().filter(|f| self.own.as_deref() != Some(f.id.as_str())).collect();
+                let shown: Vec<&Found> = self.found.iter().filter(|f| self.own.as_deref() != Some(f.name.as_str()) && pick(f, &saved).is_some()).collect();
                 if shown.is_empty() {
                     let text = if self.looked { "None found on this network." } else { "Looking…" };
                     ui.label(egui::RichText::new(text).color(design::c().muted));

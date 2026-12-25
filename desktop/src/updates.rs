@@ -480,6 +480,7 @@ impl Panel {
                 "unchecked" => {}
                 "checking" => { panel.busy = true; panel.message = "Checking…".into(); }
                 "failed" => { panel.failed = true; panel.message = "Couldn't check for updates".into(); }
+                "long" => { panel.failed = true; panel.message = "Secpar can't replace itself in /Applications. The update opened in Finder: move its Secpar to that folder.".into(); }
                 "limit" => { panel.failed = true; panel.message = "Too many checks, try later".into(); }
                 _ => {
                     panel.release = Some(Release { tag: "v4.2.18".into(), file: Asset { url: String::new(), sha256: String::new(), size: 100 }, patch: None });
@@ -536,6 +537,7 @@ impl Panel {
     fn start_silent_install(&mut self, ctx: &egui::Context) {
         let Some(release) = self.release.clone() else { return };
         self.busy = true;
+        self.failed = false;
         self.notice = None;
         self.message = "Installing…".into();
         let tx = self.tx.clone();
@@ -595,6 +597,7 @@ impl Panel {
                     // The full installer asks for approval on a screen a stream cannot show, and
                     // removes the old version first: only offer it to someone at this PC.
                     self.fallback = true;
+                    self.failed = true;
                     self.message = e;
                 }
                 ResultEvent::Checked(Err(e)) | ResultEvent::Downloaded(Err(e)) => { self.failed = true; self.message = e; }
@@ -638,8 +641,9 @@ impl Panel {
                         ui.label(egui::RichText::new(shown(CURRENT)).font(design::display(18.)).color(design::c().text));
                     });
                     ui.horizontal(|ui| {
+                        ui.set_max_width((ui.available_width() - 120.).max(80.));
                         if spinning { ui.add(egui::Spinner::new().size(11.)); }
-                        ui.label(egui::RichText::new(state).size(12.).color(colour));
+                        ui.add(egui::Label::new(egui::RichText::new(state).size(12.).color(colour)).wrap());
                     });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -659,10 +663,10 @@ impl Panel {
         });
     }
     /// The header's Updates pill, beside Hosting. Pressing it opens the dialog and checks at once.
-    pub fn button(&mut self, ui: &mut egui::Ui) {
+    pub fn button(&mut self, ui: &mut egui::Ui, glyph_only: bool) {
         use crate::design;
         let (text, tint, outlined) = self.button_text();
-        if design::status_pill(ui, crate::icons::Icon::Download, self.busy, &text, tint, outlined).clicked() {
+        if design::status_pill(ui, crate::icons::Icon::Download, self.busy, &text, tint, outlined, glyph_only).clicked() {
             self.open = true;
             if self.release.is_none() { self.start_check(ui.ctx()); }
         }
@@ -683,7 +687,10 @@ impl Panel {
     /// The downloaded installer runs; this copy ends where it has to for the files to be replaced.
     fn install_ready(&mut self, ctx: &egui::Context, path: &Path) {
         let tag = self.release.as_ref().map(|r| r.tag.clone()).unwrap_or_default();
-        self.message = match launch_installer(path, &tag) {
+        self.failed = false;
+        self.notice = None;
+        // What to do next stands in the state line, which shows a notice or a failure.
+        let (failed, text) = match launch_installer(path, &tag) {
             Ok(()) => {
                 #[cfg(target_os = "linux")]
                 crate::tray::quit(ctx);
@@ -698,12 +705,13 @@ impl Panel {
                     std::thread::spawn(|| { std::thread::sleep(Duration::from_millis(1500)); std::process::exit(0); });
                 }
                 let _ = ctx;
-                if packaged() && cfg!(target_os = "linux") { "Enter your password".into() }
+                (false, if packaged() && cfg!(target_os = "linux") { "Enter your password".into() }
                 else if cfg!(windows) && !portable() { "Approve the installer".into() }
-                else { "Restarting…".into() }
+                else { "Restarting…".into() })
             }
-            Err(e) => { self.failed = true; e }
+            Err(e) => (true, e),
         };
+        if failed { self.failed = true; self.message = text; } else { self.notice = Some(text); }
     }
     fn start_download(&mut self, ctx: &egui::Context) {
         let Some(mut r) = self.release.clone() else { return };
@@ -750,7 +758,8 @@ impl Panel {
             return;
         }
         use crate::design;
-        if self.install_when_ready && !self.busy {
+        // Never under a stream, nor after Later: opening this again must not restart at once.
+        if self.install_when_ready && !self.busy && !streaming {
             if let Some(path) = self.ready.clone() { self.install_when_ready = false; self.install_ready(ctx, &path); }
         }
         let mut close = false;
@@ -772,7 +781,7 @@ impl Panel {
             if !downloading && (self.release.is_none() || self.busy || self.failed || self.notice.is_some()) {
                 ui.horizontal(|ui| {
                     if spinning { ui.add(egui::Spinner::new().size(12.)); }
-                    ui.label(egui::RichText::new(state).size(13.).color(colour));
+                    ui.add(egui::Label::new(egui::RichText::new(state).size(13.).color(colour)).wrap());
                 });
             }
             self.progress_ui(ui);
@@ -806,7 +815,7 @@ impl Panel {
             }
         }
         if check { self.start_check(ctx); }
-        if close || (modal.should_close() && !self.busy) { self.open = false; }
+        if close || (modal.should_close() && !self.busy) { self.open = false; self.install_when_ready = false; }
     }
 }
 /// "6.6 of 10.6 MB".

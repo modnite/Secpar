@@ -69,26 +69,29 @@ fun FilesScreen(pcId: String, onBack: () -> Unit, showPower: Boolean = true, ini
         }
         if (tab == 1 && canBrowse) Browser(hub, canEdit,
             onUpload = { dir, whole -> into = dir; if (whole) folder.launch(null) else files.launch(arrayOf("*/*")) })
-        else Transfers(hub, onFiles = { into = null; files.launch(arrayOf("*/*")) }, onFolder = { into = null; folder.launch(null) })
+        else Transfers(hub.transfers.collectAsState().value, hub, onFiles = { into = null; files.launch(arrayOf("*/*")) }, onFolder = { into = null; folder.launch(null) })
     }
 }
 
 /** A heading in the display face with a muted note after it, as the desktop's Transfers. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Heading(text: String, note: String = "", modifier: Modifier = Modifier, trailing: @Composable RowScope.() -> Unit = {}) {
     val c = LocalMidnight.current
-    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(text, color = c.text, style = displayStyle(18))
-        if (note.isNotEmpty()) Text(note, color = c.textDim, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 8.dp))
-        Spacer(Modifier.weight(1f))
-        trailing()
+    // Large text on a narrow phone: what follows goes under the heading.
+    FlowRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(text, color = c.text, style = displayStyle(18))
+            if (note.isNotEmpty()) Text(note, color = c.textDim, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 8.dp))
+        }
+        Row { trailing() }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Transfers(hub: TransferHub, onFiles: () -> Unit, onFolder: () -> Unit) {
+internal fun Transfers(list: List<Transfer>, hub: TransferActs, onFiles: () -> Unit, onFolder: () -> Unit) {
     val c = LocalMidnight.current
-    val list by hub.transfers.collectAsState()
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Column(Modifier.fillMaxWidth().glass().padding(22.dp)) {
@@ -96,7 +99,7 @@ private fun Transfers(hub: TransferHub, onFiles: () -> Unit, onFolder: () -> Uni
                 Spacer(Modifier.height(12.dp))
                 Text(stringResource(R.string.pcr_files_send), color = c.text, style = displayStyle(24))
                 Spacer(Modifier.height(18.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     PrimaryButton(stringResource(R.string.pcr_files_pick), onFiles, Modifier.weight(1f), icon = R.drawable.lucide_upload)
                     GhostButton(stringResource(R.string.pcr_files_pick_folder), onFolder, icon = R.drawable.lucide_folder_up)
                 }
@@ -114,7 +117,7 @@ private fun Transfers(hub: TransferHub, onFiles: () -> Unit, onFolder: () -> Uni
 }
 
 @Composable
-private fun TransferRow(t: Transfer, hub: TransferHub) {
+private fun TransferRow(t: Transfer, hub: TransferActs) {
     val c = LocalMidnight.current
     val p by animateFloatAsState(t.progress, label = "p")
     val color = when (t.status) {
@@ -143,7 +146,7 @@ private fun TransferRow(t: Transfer, hub: TransferHub) {
             if (t.status == Transfer.Status.ACTIVE && t.size > 0) Text("${(p * 100).toInt()}%", color = c.accent, style = displayStyle(15),
                 modifier = Modifier.padding(start = 8.dp))
             if (t.outgoing && t.status == Transfer.Status.ACTIVE) IconButton({ hub.pause(t.id) }) { Icon(painterResource(R.drawable.lucide_pause), stringResource(R.string.pcr_files_pause), tint = c.text) }
-            if (t.outgoing && (t.status == Transfer.Status.PAUSED || t.status == Transfer.Status.FAILED)) IconButton({ hub.resume(t.id) }) { Icon(painterResource(R.drawable.lucide_play), stringResource(R.string.pcr_files_resume), tint = c.text) }
+            if (t.outgoing && (t.status == Transfer.Status.PAUSED || (t.status == Transfer.Status.FAILED && t.resumable))) IconButton({ hub.resume(t.id) }) { Icon(painterResource(R.drawable.lucide_play), stringResource(R.string.pcr_files_resume), tint = c.text) }
             if (!t.finished || t.status == Transfer.Status.FAILED) IconButton({ hub.cancel(t.id) }) { Icon(painterResource(R.drawable.lucide_x), stringResource(R.string.pcr_cancel), tint = c.textDim) }
         }
         if (!t.finished) {
@@ -187,7 +190,7 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", upload
     val c = LocalMidnight.current
     val scope = rememberCoroutineScope()
     var path by rememberSaveable { mutableStateOf(start) }
-    val stack = remember { mutableStateListOf<String>() }
+    val stack = rememberSaveable(saver = androidx.compose.runtime.saveable.listSaver({ it.toList() }, { it.toMutableStateList() })) { mutableStateListOf<String>() }
     var entries by remember { mutableStateOf<List<FsEntry>?>(null) }
     var failed by remember { mutableStateOf(false) }
     var reload by remember { mutableIntStateOf(0) }
@@ -197,6 +200,11 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", upload
     var problem by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     LaunchedEffect(path) { onPath(path) }
+    val refused = stringResource(R.string.pcr_files_get_failed)
+    LaunchedEffect(hub) {
+        val before = hub.refusals.value
+        hub.refusals.collect { if (it != before) problem = refused }
+    }
     LaunchedEffect(path, reload) {
         if (reload == 0) entries = null
         failed = false
@@ -269,7 +277,10 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", upload
             }
         }
         when {
-            failed -> Text(hub.listProblem ?: stringResource(R.string.pcr_files_browse_failed), color = c.textDim, modifier = Modifier.padding(24.dp))
+            failed -> Column(Modifier.padding(24.dp)) {
+                Text(hub.listProblem ?: stringResource(R.string.pcr_files_browse_failed), color = c.textDim)
+                GhostButton(stringResource(R.string.pcr_retry), { reload++ }, Modifier.padding(top = 8.dp), compact = true)
+            }
             list == null -> Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = c.accent) }
             list.isEmpty() -> Text(stringResource(R.string.pcr_files_empty), color = c.textDim, modifier = Modifier.padding(24.dp))
             else -> LazyColumn(contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -296,7 +307,8 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", upload
                             tint = if (on) c.accent else c.textDim)
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
-                            Text(e.name, color = c.text, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(e.name, color = c.text, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(end = 14.dp))
                             if (!e.dir || e.mtime > 0) Text(listOfNotNull(e.size.takeIf { !e.dir }?.let(Format::bytes),
                                 e.mtime.takeIf { it > 0 }?.let(::isoDate)).joinToString(" · "),
                                 color = c.textDim, style = MaterialTheme.typography.bodySmall)
@@ -330,7 +342,7 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", upload
                 FlatField(name, { name = it }, stringResource(R.string.pcr_files_name), Modifier.fillMaxWidth())
             }
         }
-        is FileEdit.Delete -> FlatDialog(if (ed.entries.size == 1) stringResource(R.string.pcr_files_delete_one, ed.entries[0].name)
+        is FileEdit.Delete -> FlatDialog(if (ed.entries.size == 1) stringResource(R.string.pcr_files_delete_one, shortName(ed.entries[0].name))
             else stringResource(R.string.pcr_files_delete_many, ed.entries.size), { editing = null }, actions = {
             GhostButton(stringResource(R.string.pcr_cancel), { editing = null }, compact = true)
             GhostButton(stringResource(R.string.pcr_files_delete), {
@@ -343,7 +355,9 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", upload
     }
 }
 
-/** The desktop's delete warning, word for word. */
+/** A long name's two ends: a dialog's title has no limit, and 200 letters of it push the buttons off a low screen. */
+internal fun shortName(name: String): String = if (name.length <= 60) name else name.take(40) + "…" + name.takeLast(16)
+
 /** The desktop's picked banner: "3 picked · 1 folder · 2.3 MB". */
 internal fun pickedText(count: Int, folders: Int, bytes: Long): String {
     var text = "$count picked"
@@ -356,6 +370,7 @@ internal fun pickedText(count: Int, folders: Int, bytes: Long): String {
 internal fun isoDate(secs: Long): String =
     java.time.Instant.ofEpochSecond(secs).atZone(java.time.ZoneOffset.UTC).toLocalDate().toString()
 
+/** The desktop's delete warning, word for word. */
 internal fun deleteNote(count: Int, folders: Int): String {
     var text = if (count == 1) "It is deleted for good on this computer, not put in its Recycle Bin or Trash."
         else "They are deleted for good on this computer, not put in its Recycle Bin or Trash."
