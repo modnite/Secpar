@@ -875,6 +875,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_silent_viewer_is_sent_nothing_and_comes_back_with_a_key_frame() {
+        let (mut v, seen) = viewer(8_000, false);
+        let packets: Packets = Arc::new(vec![]);
+        let mut sent = |v: &mut Viewer, key| {
+            v.deliver(&packets, (0, 0), key);
+            seen.packets.try_recv().is_ok()
+        };
+        assert!(!sent(&mut v, false));
+        assert!(sent(&mut v, true) && sent(&mut v, false));
+        v.shared.quiet.store(true, Ordering::Relaxed);
+        assert!(!sent(&mut v, false) && !sent(&mut v, true));
+        v.shared.quiet.store(false, Ordering::Relaxed);
+        assert!(!sent(&mut v, false), "it needs a key frame first");
+        assert!(sent(&mut v, true) && sent(&mut v, false));
+    }
+
     /// The part of the video thread's loop that needs no screen-sharing session.
     fn turn(capture: &mut Capture, lanes: &mut Vec<Lane>, no_colour: &mut bool, passes: u32) {
         for _ in 0..passes {
