@@ -1561,6 +1561,10 @@ impl Video {
                             false
                         }
                     });
+                    if l.reopen && l.enc.renew(t.kbps) {
+                        l.reopen = false;
+                        l.key_all = true; // the new bitrate starts with one
+                    }
                 }
                 if std::mem::take(&mut l.reopen) {
                     // The new encoder opens while the old one still exists, so a refusal can fall back.

@@ -82,12 +82,17 @@ mfxStatus MFXVideoENCODE_Reset(mfxSession, mfxVideoParam* p) {
     unsigned kbps, buffer, delay;
     read(p, kbps, buffer, delay);
     if (buffer != rt.buffer || delay != rt.delay || p->mfx.RateControlMethod != rt.method) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
-    if (rt.hevc_cbr_fixed && rt.codec == MFX_CODEC_HEVC && rt.method == MFX_RATECONTROL_CBR && kbps != rt.kbps) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
+    bool sequence = false;
+    for (unsigned i = 0; i < p->NumExtParam; i++) if (p->ExtParam[i]->BufferId == MFX_EXTBUFF_ENCODER_RESET_OPTION)
+        sequence = reinterpret_cast<mfxExtEncoderResetOption*>(p->ExtParam[i])->StartNewSequence == MFX_CODINGOPTION_ON;
+    if (rt.codec == MFX_CODEC_HEVC && buffer < (kbps / 480 + 1) * 2 + 1) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM; // it would grow it
+    if (!sequence && rt.hevc_cbr_fixed && rt.codec == MFX_CODEC_HEVC && rt.method == MFX_RATECONTROL_CBR && kbps != rt.kbps) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
     if (rt.refuse_sweeps && o.IntRefType) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
     if (rt.refuse_rates && kbps != rt.kbps) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
     const unsigned length = o.IntRefType ? o.IntRefCycleSize : 0;
     if (o.IntRefType && length < 2) return MFX_ERR_INVALID_VIDEO_PARAM;
     if (length != rt.length) { rt.length = length; rt.band = 0; }
+    if (sequence) rt.first = true;
     rt.kbps = kbps; rt.resets++;
     return MFX_ERR_NONE;
 }
@@ -195,23 +200,26 @@ static void a_loss_during_a_sweep_gets_a_whole_sweep() {
 static void the_bitrate_follows_the_link() {
     for (unsigned codec : {1u, 2u, 3u}) for (bool strict : {false, true}) {
         rt = {}; rt.hevc_cbr_fixed = strict;
-        for (auto& c : rate_that_works) for (auto& r : c) r = Rate::Cbr;
+        for (auto& c : rate_that_works) for (auto& r : c) r = Rate::Untried;
         Stream s(codec); s.frames(3);
         for (unsigned kbps : {7000u, 1000u, 12000u, 16000u}) {
-            CHECK(secpar_qsv_bitrate(s.enc, kbps) == 0);
+            const bool fixed = strict && codec == 2;
+            CHECK((secpar_qsv_bitrate(s.enc, kbps) == 0) == !fixed);
+            CHECK((secpar_qsv_renew(s.enc, kbps) == 0) == fixed);
+            const size_t before = s.out.size();
             s.frames(3);
+            for (size_t i = before; i < s.out.size(); i++) CHECK(s.out[i].key == (fixed && i == before));
             CHECK(rt.kbps == kbps && s.out.back().kbps == kbps);
         }
-        for (size_t i = 1; i < s.out.size(); i++) CHECK(!s.out[i].key);
         // Past what its buffer was made for: the host opens another. This one goes on.
-        CHECK(secpar_qsv_bitrate(s.enc, 16001) < 0 && secpar_qsv_bitrate(s.enc, 999) < 0);
+        CHECK(secpar_qsv_bitrate(s.enc, 16001) < 0 && secpar_qsv_bitrate(s.enc, 999) < 0 && secpar_qsv_renew(s.enc, 16001) < 0);
         s.frames(3);
         CHECK(rt.kbps == 16000);
-        CHECK(rt.method == (strict && codec == 2 ? MFX_RATECONTROL_VBR : MFX_RATECONTROL_CBR));
+        CHECK(rt.method == MFX_RATECONTROL_CBR);
         // The second stream knows what works.
-        rt.opened = 0;
+        rt.opened = 0; const auto resets = rt.resets;
         Stream again(codec);
-        CHECK(rt.opened == 1);
+        CHECK(rt.opened == 1 && rt.resets == resets);
     }
     // Bitrates past 16 bits.
     rt = {};
@@ -224,10 +232,10 @@ static void a_runtime_that_never_changes_the_bitrate_still_streams() {
     for (unsigned codec : {1u, 2u}) {
         rt = {}; rt.refuse_rates = true;
         Stream s(codec); s.frames(3);
-        CHECK(secpar_qsv_bitrate(s.enc, 4000) < 0);
+        CHECK(secpar_qsv_bitrate(s.enc, 4000) < 0 && secpar_qsv_renew(s.enc, 4000) < 0);
         s.frames(3);
         CHECK(s.out.size() == 6 && rt.kbps == 8000);
-        for (auto& c : rate_that_works) for (auto& r : c) r = Rate::Cbr;
+        for (auto& c : rate_that_works) for (auto& r : c) r = Rate::Untried;
     }
 }
 static void a_busy_gpu_is_waited_for() {
