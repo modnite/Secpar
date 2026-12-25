@@ -69,6 +69,11 @@ class SettingsModel(private val kv: KeyValue) {
         get() = bool("pcremote_full_colour", false)
         set(v) = kv.put("pcremote_full_colour", v.toString())
 
+    /** Rather a smaller picture than fewer frames, on a computer whose encoder is too slow for both. */
+    var smooth: Boolean
+        get() = bool("pcremote_smooth", false)
+        set(v) = kv.put("pcremote_smooth", v.toString())
+
     /** Show each picture as soon as it is decoded instead of at an even pace. */
     var fastestFrames: Boolean
         get() = bool("pcremote_fastest_frames", false)

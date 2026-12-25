@@ -1653,6 +1653,21 @@ Linux
 Checked with unit tests, a simulated Intel runtime and pretend VA encoders. CI compiles
 the Windows host but does not run its own tests. Nothing here has run on a real Intel GPU.
 
+## 2026-12-25: Slow, missing and second encoders
+
+- The frame rate follows what the encoder manages, instead of frames that come late and uneven.
+- "Prefer smooth motion" in the stream menu trades picture size for frame rate. It shows only when
+  the host says its encoder can't keep up, and is off by default. Desktop and Android.
+- Full colour turned off by a slow encoder comes back when there is room.
+- Encoder timings and failures are remembered per graphics chip and driver for a week.
+- Viewers share an encoder from the start when there is no time for a second one.
+- The processor encodes at 720p and 30 frames a second when no graphics chip can.
+- Stats for nerds says when the host's encoder is the limit.
+- Linux hosts with two graphics chips list both under Encoder.
+
+Checked with unit tests and a type check of the Windows host. Not run on a real slow or missing encoder,
+or on a computer with two graphics chips.
+
 ## 2026-12-25: several viewers and far links
 
 All clients and hosts
@@ -1690,3 +1705,17 @@ a real far link or with real viewers side by side. A 3 Mbps link still gets no p
 
 Checked with unit tests on Android, desktop and both host crates, and a Windows type check. Not run on a
 phone, with Bluetooth, a stylus, or through a real graphics reset.
+
+## 2026-12-25: Slow encoders on Linux hosts
+
+- Full colour goes when the encoder leaves frames out, and comes back when there is room.
+- "Prefer smooth motion" works with Linux hosts, and stats say when the encoder is the limit or the
+  processor encodes.
+- Formats that were too slow or failed are remembered for a week, as on Windows.
+
+Linux hosts keep VA encoders that stopped, as closing one ends the app on Intel's driver. A later stream
+with the same source, size and encoder now takes one over instead of opening another, so the limit of
+eight a session is no longer used up by reconnecting or by going back to an earlier size. One that does
+not start again within a second is left alone, and new ones are opened from then on.
+
+Checked with unit tests and the software encoder. Not run on a real slow graphics chip.

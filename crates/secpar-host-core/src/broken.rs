@@ -1,5 +1,6 @@
 //! Video formats whose encoder opened but then failed while streaming. Hosts skip them until they
-//! restart, so the next stream doesn't run into the same failure.
+//! restart, so the next stream doesn't run into the same failure, and after a second time for a week
+//! ([`crate::known`]).
 use std::sync::Mutex;
 
 static BROKEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -9,13 +10,16 @@ pub fn mark(codec: &str) {
     let mut broken = BROKEN.lock().unwrap_or_else(|e| e.into_inner());
     if !codec.eq_ignore_ascii_case("h264") && !broken.iter().any(|b| b.eq_ignore_ascii_case(codec)) {
         broken.push(codec.to_ascii_lowercase());
+        crate::known::failed(codec);
     }
 }
 
 /// The client's formats, in its order, without the ones that failed here; H.264 when none is left,
 /// which every client decodes.
 pub fn usable(offered: &[String]) -> Vec<String> {
-    without(offered, &BROKEN.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut broken = BROKEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    broken.extend(offered.iter().filter(|c| !c.eq_ignore_ascii_case("h264") && crate::known::broken(c)).cloned());
+    without(offered, &broken)
 }
 
 fn without(offered: &[String], broken: &[String]) -> Vec<String> {

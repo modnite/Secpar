@@ -13,8 +13,9 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 
 mod nvenc;
+pub mod software;
 mod settings;
-pub use settings::{Settings,Choice,choices};
+pub use settings::{Settings,Choice,choices,gpu};
 #[cfg(feature="ffmpeg")]
 mod ffmpeg;
 #[cfg(feature="ffmpeg")]
@@ -22,7 +23,7 @@ mod qsv;
 #[cfg(feature="ffmpeg")]
 mod amf;
 
-enum Backend { #[cfg(not(feature="ffmpeg"))] MediaFoundation(MfEncoder), Nvenc(nvenc::Encoder), #[cfg(feature="ffmpeg")] Ffmpeg(ffmpeg::Encoder), #[cfg(feature="ffmpeg")] Qsv(qsv::Encoder), #[cfg(feature="ffmpeg")] Amf(amf::Encoder) }
+enum Backend { Software(software::Encoder), #[cfg(not(feature="ffmpeg"))] MediaFoundation(MfEncoder), Nvenc(nvenc::Encoder), #[cfg(feature="ffmpeg")] Ffmpeg(ffmpeg::Encoder), #[cfg(feature="ffmpeg")] Qsv(qsv::Encoder), #[cfg(feature="ffmpeg")] Amf(amf::Encoder) }
 
 /// Hardware encoder selected by the saved host settings. FFmpeg builds exclude the legacy MFT path.
 pub struct Encoder { backend: Backend, codec: Codec, pub size: (u32, u32),
@@ -33,6 +34,12 @@ impl Encoder {
         Self::selected(dev,luid,codec,size,fps,kbps,&Settings::default())
     }
     pub fn selected(dev:&ID3D11Device,luid:i64,codec:Codec,size:(u32,u32),fps:u32,kbps:u32,settings:&Settings)->windows::core::Result<Self> {
+        if settings.software {
+            if codec!=Codec::H264 {return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL,"the processor encodes H.264 only"));}
+            let e=software::Encoder::new(dev,size,fps,kbps)?;
+            crate::log::line(&format!("stream: H.264 on the processor, {}x{} at {fps} fps",size.0,size.1));
+            return Ok(Self{backend:Backend::Software(e),codec,size,done:Vec::new()});
+        }
         settings.validate().map_err(|message|windows::core::Error::new(windows::core::HRESULT(0x80070057u32 as i32),message))?;
         let configured=if settings.backend=="auto" {
             if cfg!(feature="ffmpeg") {settings::automatic(dev)} else {"media-foundation"}
@@ -118,16 +125,18 @@ impl Encoder {
             #[allow(unreachable_patterns)] _=>false,
         }
     }
-    /// The GPU encodes this in its fast fixed-function mode (false: Quick Sync without low power).
+    /// The GPU encodes this in its fast fixed-function mode (false: Quick Sync without low power,
+    /// and the processor, which leaves pictures out: a still screen needs one more).
     pub fn fast(&self)->bool {
+        if matches!(&self.backend,Backend::Software(_)) {return false}
         #[cfg(feature="ffmpeg")]
         if let Backend::Ffmpeg(e)=&self.backend {return e.fast()}
         #[cfg(feature="ffmpeg")]
         if let Backend::Qsv(e)=&self.backend {return e.fast()}
         true
     }
-    pub fn set_bitrate(&self,kbps:u32)->windows::core::Result<()> {match &self.backend {Backend::Nvenc(e)=>e.set_bitrate(kbps),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>e.set_bitrate(kbps)}}
-    pub fn bitrate(&self)->Option<u32> {match &self.backend {Backend::Nvenc(e)=>Some(e.bitrate()),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.bitrate(),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>Some(e.bitrate()),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>Some(e.bitrate()),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>Some(e.bitrate())}}
+    pub fn set_bitrate(&self,kbps:u32)->windows::core::Result<()> {match &self.backend {Backend::Software(e) if e.bitrate()==kbps=>Ok(()),Backend::Software(_)=>Err(windows::core::Error::new(windows::Win32::Foundation::E_NOTIMPL,"it has to open again")),Backend::Nvenc(e)=>e.set_bitrate(kbps),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>e.set_bitrate(kbps)}}
+    pub fn bitrate(&self)->Option<u32> {match &self.backend {Backend::Software(e)=>Some(e.bitrate()),Backend::Nvenc(e)=>Some(e.bitrate()),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.bitrate(),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>Some(e.bitrate()),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>Some(e.bitrate()),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>Some(e.bitrate())}}
     /// A new frame rate for the running encoder, without a key frame. False when this encoder has to
     /// open again for one.
     pub fn set_fps(&self,fps:u32)->bool {
@@ -146,6 +155,7 @@ impl Encoder {
     /// that split do the whole frame here.
     pub fn submit(&mut self,tex:&ID3D11Texture2D,capture_us:u64,force_idr:bool)->windows::core::Result<()> {
         match &mut self.backend {
+            Backend::Software(e)=>{self.done=e.encode(tex,capture_us,force_idr)?;Ok(())}
             Backend::Nvenc(e)=>e.submit(tex,capture_us,force_idr),
             #[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>{self.done=e.encode(tex,capture_us,force_idr)?;Ok(())}
             #[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>{self.done=e.encode(tex,capture_us,force_idr)?;Ok(())}

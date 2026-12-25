@@ -404,6 +404,10 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
                     StreamMenuRow(R.drawable.lucide_palette, "Full colour (4:4:4)", checked = state.fullColour) {
                         state.fullColour = !state.fullColour; a.setFullColour(state.fullColour); close()
                     }
+                    // Only where it changes something: a computer whose encoder can't keep up.
+                    if (state.smooth || state.hostSlow) StreamMenuRow(R.drawable.lucide_zap, "Prefer smooth motion", checked = state.smooth) {
+                        state.smooth = !state.smooth; a.setSmooth(state.smooth); close()
+                    }
                     StreamMenuRow(R.drawable.lucide_chart_no_axes_column_increasing, MenuRow.STREAM_STATS.label, arrow = true) { open(MenuPage.STATS) }
                     if (state.canPip) StreamMenuRow(R.drawable.lucide_picture_in_picture_2, "Picture in picture") { close(); a.pictureInPicture() }
                     StreamMenuRow(R.drawable.lucide_file_up, if (state.sendingLogs) "Sending logs…" else "Send logs") {

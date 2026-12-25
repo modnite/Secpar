@@ -1,13 +1,14 @@
 //! One PRS stream to one phone: the UDP socket, PROBE address learning, video/audio threads,
 //! input, REPORT-driven bitrate and the 5 s timeout. Dropping it ends everything.
 
-use super::bitrate::{full_colour_for, notch_size, Bitrate, Target};
+use super::bitrate::{full_colour_for, notch_size, notches_below, Bitrate, Target};
 use super::capture::{self, SharedCapture};
 use super::convert::{fit, Convert};
 use super::encode::{codec_name, parse_codec, Encoder};
 use super::input::Dedup;
 use super::{audio, cursor, now_us, Com};
 use crate::proto::{ClientMsg, ServerMsg};
+use secpar_host_core::speed::{Speed, Step};
 use secpar_network::link::{self, Link};
 use secpar_network::{stun, yielding};
 use crate::prs::frame::{packetize, Codec, FrameHeader};
@@ -68,6 +69,8 @@ pub struct Params {
     pub device: String,
     /// The client takes public addresses later, so the answer doesn't wait for them.
     pub late_cands: bool,
+    /// Rather a smaller picture than fewer frames, when the encoder is too slow for both.
+    pub smooth: bool,
 }
 
 /// What `stream.rate` changes on a running stream.
@@ -76,6 +79,8 @@ pub struct Rate {
     pub fps: u32,
     pub max_kbps: u32,
     pub chroma444: bool,
+    /// Rather a smaller picture than fewer frames.
+    pub smooth: bool,
 }
 
 /// Packed 4:4:4 doubles the frame height; encoders handle up to 4096 in each direction.
@@ -443,11 +448,6 @@ fn parse_report(p: &[u8]) -> Option<(u16, u16, u16, u16)> {
     (p.len() >= 16).then(|| (u16::from_be_bytes([p[4], p[5]]), u16::from_be_bytes([p[10], p[11]]), u16::from_be_bytes([p[12], p[13]]), u16::from_be_bytes([p[14], p[15]])))
 }
 
-/// How long the bitrate must have room before full colour comes back after its `drops`-th loss.
-fn colour_back_after(drops: u32) -> Duration {
-    Duration::from_secs(60u64 << drops.saturating_sub(1).min(3))
-}
-
 fn probe(echo: u64) -> [u8; 16] {
     let mut p = [0u8; 16];
     p[..8].copy_from_slice(&now_us().to_be_bytes());
@@ -698,10 +698,11 @@ struct ReadyInfo {
 }
 
 impl ReadyInfo {
-    fn msg(&self, (w, h): (u32, u32), packed: bool, colour_off: Option<&str>) -> ServerMsg {
+    fn msg(&self, (w, h): (u32, u32), packed: bool, colour_off: Option<&str>, encoder: Option<&str>) -> ServerMsg {
         ServerMsg::StreamReady {
             chroma: packed.then(|| "444".into()),
             colour: colour_off.filter(|_| !packed).map(Into::into),
+            encoder: encoder.map(Into::into),
             codec: codec_name(self.codec).into(),
             w,
             h,
@@ -730,6 +731,20 @@ struct Video {
     /// Stream size at notch 0.
     base: (u32, u32),
     fps: u32,
+    /// The frame rate asked for: an encoder that can't keep it gets a lower one.
+    asked: u32,
+    /// No graphics chip encodes here: the processor does, a small picture at a low rate.
+    software: bool,
+    /// The encoder can't keep the frame rate asked for. The viewers are told.
+    slow: bool,
+    /// Full colour was left out because it was too slow in an earlier stream.
+    known_slow: bool,
+    /// What a picture took in the last busy stretch, every encoder together, and when that was.
+    each: (Duration, Option<Instant>),
+    /// The frame rate is another one: the video thread starts its timing over.
+    changed: bool,
+    /// So is the size it starts from.
+    resized: bool,
     /// The display being captured.
     shown: capture::Display,
     /// The encoder refused full colour's taller frame or was too slow for it: not tried again for
@@ -749,7 +764,8 @@ struct Opened {
 
 impl Video {
     #[allow(clippy::result_large_err)] // once per stream start
-    fn open(p: &Params, kbps: u32) -> Result<Video, ServerMsg> {
+    /// `any_way`: on the processor when no graphics chip encodes.
+    fn open(p: &Params, kbps: u32, any_way: bool) -> Result<Video, ServerMsg> {
         let err = |code: &str, msg: &str| ServerMsg::StreamError { code: code.into(), msg: msg.into() };
         crate::win::desk::wake_display(); // a display asleep from inactivity has nothing to capture
         let cap = SharedCapture::open(&p.display).ok_or_else(|| err("capture_failed", "the desktop can't be captured right now (locked?)"))?;
@@ -762,8 +778,14 @@ impl Video {
             if adapter != luid { return Err(err("no_encoder", "capture and encoder GPUs do not match")); }
             (dev, ctx)
         } else { (capture_dev, capture_ctx) };
-        let base=fit(cap.size().unwrap_or((1,1)),(p.w,p.h));
-        let fps=p.fps.clamp(1, 120);
+        let mut base=fit(cap.size().unwrap_or((1,1)),(p.w,p.h));
+        let asked=p.fps.clamp(1, 120);
+        let mut fps=asked;
+        use secpar_host_core::known;
+        known::on(&super::encode::gpu(&dev));
+        let frame_time=Duration::from_secs(1)/fps;
+        let took=|codec:Codec,packed:bool|known::time(&known::format(codec_name(codec),base,packed,&p.encoder.preset));
+        let mut known_slow=false;
         let mut failure="No supported client codec".to_string();
         let mut encoder=None;
         // 4:4:4 first when asked for; an encoder that refuses the taller frame falls back to 4:2:0.
@@ -778,7 +800,17 @@ impl Video {
             // The client's first codec that opens, unless the GPU can only run it in its slow mode
             // and a later one runs in its fast mode (HEVC on older Intel GPUs: about 30 fps).
             let mut slow=None;
-            for codec in secpar_host_core::broken::usable(&p.codecs).iter().filter_map(|c|parse_codec(c)) {
+            let mut codecs: Vec<Codec> = secpar_host_core::broken::usable(&p.codecs).iter().filter_map(|c|parse_codec(c)).collect();
+            // What earlier streams on this chip showed to be too slow.
+            if packed {
+                let before=codecs.len();
+                codecs.retain(|&c|took(c,true)*100<=frame_time*60);
+                known_slow=before>0 && codecs.is_empty();
+                if known_slow {crate::log::line("stream: full colour was too slow on this GPU in an earlier stream; using 4:2:0");}
+            } else if codecs.iter().any(|&c|took(c,false)<=frame_time*5/4) {
+                codecs.retain(|&c|took(c,false)<=frame_time*5/4);
+            }
+            for codec in codecs {
                 match Encoder::selected(&dev,luid,codec,frame,fps,kbps,&p.encoder) {
                     Ok(found) if found.fast()=>{encoder=Some((found,packed));break 'tries;}
                     Ok(found)=>{if slow.is_none(){slow=Some(found);}}
@@ -787,17 +819,28 @@ impl Video {
             }
             if let Some(found)=slow {encoder=Some((found,packed));break 'tries;}
         }
+        let mut software=false;
+        if encoder.is_none() && any_way {
+            crate::log::line(&format!("stream: no graphics chip encodes here ({failure})"));
+            (base,fps)=(fit(base,super::encode::software::SIZE),fps.min(super::encode::software::FPS));
+            let settings=super::encode::Settings {software:true,..p.encoder.clone()};
+            match Encoder::selected(&dev,luid,Codec::H264,base,fps,kbps,&settings) {
+                Ok(e)=>{software=true;encoder=Some((e,false));}
+                Err(e)=>crate::log::line(&format!("stream: nor does the processor: {}",e.message())),
+            }
+        }
         let (enc,packed)=encoder.ok_or_else(||err("no_encoder",&failure))?;
         let (codec, retains) = (enc.codec(), enc.retains_conversion_input());
         let no_colour = full && !packed;
         let colour_off = if no_colour { Some("encoder") } else { off };
-        Ok(Video { dev, ctx, luid, cap, first: Some(Opened { enc, packed, colour_off }), codec, size: base, retains, base, fps, shown, no_colour })
+        Ok(Video { dev, ctx, luid, cap, first: Some(Opened { enc, packed, colour_off }), codec, size: base, retains, base, fps, asked, software, slow: false, known_slow, each: (Duration::ZERO, None), changed: false, resized: false, shown, no_colour })
     }
 
     /// One more encoder like the others, at `kbps`.
     fn encoder(&self, packed: bool, kbps: u32, settings: &super::encode::Settings) -> windows::core::Result<Encoder> {
         let (w, h) = self.size;
-        Encoder::selected(&self.dev, self.luid, self.codec, if packed { (w, h * 2) } else { (w, h) }, self.fps, kbps, settings)
+        let settings = super::encode::Settings { software: self.software, ..settings.clone() };
+        Encoder::selected(&self.dev, self.luid, self.codec, if packed { (w, h * 2) } else { (w, h) }, self.fps, kbps, &settings)
     }
 
     /// An encoder with the colour asked for, or 4:2:0 when it won't take the taller frame.
@@ -820,7 +863,7 @@ impl Video {
     fn recover(&self, lane: &mut Lane, e: &windows::core::Error, settings: &super::encode::Settings) -> bool {
         let fails = lane.fails.failed();
         crate::log::line(&format!("stream: encode failed ({fails}): {}", e.message()));
-        if self.device_lost() || fails > if self.codec == Codec::H264 { 3 } else { 1 } {
+        if self.device_lost() || self.software || fails > if self.codec == Codec::H264 { 3 } else { 1 } {
             return false;
         }
         // The same encoder failed twice: Intel's and AMD's are tried through FFmpeg before giving up.
@@ -853,13 +896,14 @@ impl Video {
         let t0 = Instant::now();
         let kbps = lanes[0].target().kbps;
         let codecs = [self.codec, Codec::H264].map(|c| codec_name(c).to_string()).to_vec();
-        let p = Params { display: self.shown.id.clone(), w: want.0, h: want.1, fps: self.fps, chroma444: lanes[0].packed, codecs, encoder: settings.clone(), ..lanes[0].members[0].p.clone() };
+        let p = Params { display: self.shown.id.clone(), w: want.0, h: want.1, fps: self.asked, chroma444: lanes[0].packed, codecs, encoder: settings.clone(), ..lanes[0].members[0].p.clone() };
         while t0.elapsed() < Duration::from_secs(15) {
             std::thread::sleep(Duration::from_millis(250));
             if lanes.iter().all(|l| l.members.iter().all(|m| m.sh.stopped())) {
                 return false;
             }
-            let Ok(mut v) = Video::open(&p, kbps) else { continue };
+            // Its driver may still be on its way: the processor only when time runs out.
+            let Ok(mut v) = Video::open(&p, kbps, t0.elapsed() >= Duration::from_secs(14)) else { continue };
             let Some(opened) = v.first.take() else { continue };
             // The main display stands in for a missing one, but only when the right one stays away.
             if v.shown.id != self.shown.id && t0.elapsed() < Duration::from_secs(10) {
@@ -897,13 +941,24 @@ impl Video {
     /// The encoder keeps failing in a newer format: everyone goes on in H.264, which every client
     /// decodes. False when that is what failed, or H.264 doesn't open either.
     fn fall_back(&mut self, lanes: &mut [Lane], settings: &super::encode::Settings) -> bool {
-        if self.codec == Codec::H264 {
+        if self.software {
             crate::log::line("stream: the encoder keeps failing; ending the stream");
             return false;
         }
-        crate::log::line(&format!("stream: {:?} keeps failing on this GPU; going on in H.264", self.codec));
-        secpar_host_core::broken::mark(codec_name(self.codec));
-        self.codec = Codec::H264;
+        if self.codec == Codec::H264 {
+            crate::log::line("stream: the encoder keeps failing; going on without the graphics chip");
+            use super::encode::software;
+            (self.software, self.no_colour, self.changed, self.resized) = (true, true, true, true);
+            self.base = fit(self.base, software::SIZE);
+            (self.size, self.fps) = (self.base, self.asked.min(software::FPS));
+            for l in lanes.iter_mut().filter(|l| l.packed) {
+                l.plain("encoder");
+            }
+        } else {
+            crate::log::line(&format!("stream: {:?} keeps failing on this GPU; going on in H.264", self.codec));
+            secpar_host_core::broken::mark(codec_name(self.codec));
+            self.codec = Codec::H264;
+        }
         for l in lanes.iter_mut() {
             match self.open_lane(l.packed, l.colour_off, l.applied.kbps, settings) {
                 Ok(o) => l.replace(o),
@@ -924,7 +979,7 @@ impl Video {
     }
 
     fn info(&self) -> GroupInfo {
-        GroupInfo { shown: self.shown.id.clone(), codec: self.codec, no_colour: self.no_colour, fps: self.fps, picture: self.size }
+        GroupInfo { shown: self.shown.id.clone(), codec: self.codec, no_colour: self.no_colour, fps: self.fps, picture: self.size, limit: self.limit() }
     }
 
     /// Points the viewer's input at the display and lists the displays, with the pointer's shape.
@@ -936,6 +991,11 @@ impl Video {
         }
     }
 
+    /// What holds the picture back, for `stream.ready`.
+    fn limit(&self) -> Option<&'static str> {
+        if self.software { Some("software") } else { self.slow.then_some("slow") }
+    }
+
     /// A `stream.ready` for the lane's viewers whose picture changed (or `always`: after a display
     /// switch, and as the answer to `stream.rate`).
     fn announce(&self, l: &mut Lane, always: bool) {
@@ -943,7 +1003,7 @@ impl Video {
         for m in &mut l.members {
             if always || m.announced != Some(now) {
                 (m.ready.codec, m.ready.fps) = (now.0, now.3);
-                (m.notify)(m.ready.msg(now.1, now.2, l.colour_off.filter(|_| m.p.chroma444)));
+                (m.notify)(m.ready.msg(now.1, now.2, l.colour_off.filter(|_| m.p.chroma444), self.limit()));
                 m.announced = Some(now);
             }
         }
@@ -954,7 +1014,14 @@ impl Video {
     /// bitrate whose colour it can show.
     fn seat(&mut self, lanes: &mut Vec<Lane>, m: Member, settings: &super::encode::Settings) {
         let kbps = m.sh.target.lock().unwrap().kbps;
-        if lanes.len() < secpar_host_core::lanes::MAX_LANES {
+        // Encoders that would make every picture late aren't tried first: they would be merged again
+        // after three seconds of stutter for everyone.
+        let each = if self.each.1.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { self.each.0 } else { Duration::ZERO };
+        let fits = secpar_host_core::speed::room_for_another(each, lanes.len(), self.fps);
+        if !fits {
+            crate::log::line(&format!("stream: no room for another encoder ({:.0} ms a frame now)", each.as_secs_f64() * 1000.));
+        }
+        if fits && lanes.len() < secpar_host_core::lanes::MAX_LANES {
             let (packed, off) = full_colour_for(m.p.chroma444, m.p.max_kbps, self.size, self.fps, self.no_colour);
             match self.open_lane(packed, off, kbps, settings) {
                 Ok(o) => {
@@ -1037,10 +1104,14 @@ impl Video {
         // Intel GPUs it costs half the frame rate.
         // (since, time spent on new pictures, slots with new pictures, all slots encoded)
         let mut cost = (Instant::now(), Duration::ZERO, 0u32, 0u32);
-        // Size steps taken because encoding took too long for the frame rate, and since when it
-        // has been fast enough again. Capture waits for encoding, so a slow encoder caps the frame
-        // rate (a friend's busy Intel GPU: 23 ms a frame, 40 fps); a smaller picture keeps 60.
-        let (mut speed_notch, mut fast_since) = (0u8, None::<Instant>);
+        // Size steps taken because encoding took too long for the frame rate, for viewers who prefer
+        // smooth motion. Capture waits for encoding, so a slow encoder caps the frame rate (a
+        // friend's busy Intel GPU: 23 ms a frame, 40 fps); a smaller picture keeps 60.
+        let mut speed_notch = 0u8;
+        let mut speed = Speed::default();
+        let mut slow_colour = secpar_host_core::speed::Colour::default();
+        // A new pipeline: what this chip needed for the format in earlier streams counts from the start.
+        let mut fresh = true;
         let mut interval = stream_interval(self.fps, self.cap.refresh_rate());
         let mut budget = Budget::new(interval);
         let mut work_budget = budget.current;
@@ -1071,6 +1142,9 @@ impl Video {
         // How many encoders ran in a frame's time, once more of them turned out not to.
         let mut most_lanes = secpar_host_core::lanes::MAX_LANES;
         let mut notch_applied = lanes[0].applied.notch;
+        if self.known_slow {
+            slow_colour.dropped();
+        }
         self.announce(&mut lanes[0], false);
         for m in &lanes[0].members {
             self.show_to(m, &shape);
@@ -1104,6 +1178,18 @@ impl Video {
                 }
                 continue;
             }
+            if std::mem::take(&mut self.changed) {
+                interval = stream_interval(self.fps, self.cap.refresh_rate());
+                budget = Budget::new(interval);
+                work_budget = budget.current;
+                source_clock = false;
+                conv = [None, None];
+                if std::mem::take(&mut self.resized) {
+                    (notch_applied, speed_notch) = (0, 0);
+                }
+                cost = (Instant::now(), Duration::ZERO, 0, 0);
+                *group.info.lock().unwrap() = self.info();
+            }
             if self.device_lost() {
                 // A restart soon after another may be our own doing: a format this GPU chokes on. Each
                 // one also blanks the host's screen, and Windows gives up after a few.
@@ -1124,7 +1210,7 @@ impl Video {
                 work_budget = budget.current;
                 source_clock = false;
                 (img, conv) = (None, [None, None]);
-                notch_applied = 0;
+                (notch_applied, speed_notch, fresh) = (0, 0, true);
                 *group.info.lock().unwrap() = self.info();
                 for m in lanes.iter().flat_map(|l| l.members.iter()) {
                     self.show_to(m, &shape);
@@ -1172,7 +1258,7 @@ impl Video {
                     let kbps = lanes[0].target().kbps;
                     // same codec (the decoder is set up for it), then the current notch below
                     let p = Params { display: new_display.unwrap_or_else(|| self.shown.id.clone()), w: want.0, h: want.1, codecs: vec![codec_name(self.codec).into()], encoder: settings.clone(), ..mp };
-                    if let Ok(mut v) = Video::open(&p, kbps) {
+                    if let Ok(mut v) = Video::open(&p, kbps, true) {
                         crate::log::line(&format!("stream: switched to {}", v.shown.id));
                         let Some(opened) = v.first.take() else { break };
                         self = v;
@@ -1187,7 +1273,7 @@ impl Video {
                         l.pending = false;
                         l.members[0].cursor = None;
                         l.applied = Target { kbps, ..l.applied };
-                        notch_applied = 0;
+                        (notch_applied, speed_notch, fresh) = (0, 0, true);
                         *group.info.lock().unwrap() = self.info();
                         self.announce(&mut lanes[0], true);
                         self.show_to(&lanes[0].members[0], &shape);
@@ -1223,22 +1309,31 @@ impl Video {
             }
             // New rates (`stream.rate`), without a restart. The frame rate is one for everybody, so it
             // changes once its viewer has the picture alone, as the size does.
+            let mut smooth = false;
             for l in &mut lanes {
                 let mut colour = false;
                 for m in &mut l.members {
                     let Some(r) = m.sh.rate.lock().unwrap().take() else { continue };
                     crate::log::line(&format!("stream: the viewer asked for {} fps, {} kbps{}", r.fps, r.max_kbps, if r.chroma444 { ", full colour" } else { "" }));
                     colour |= m.p.chroma444 != r.chroma444;
+                    if m.p.smooth != r.smooth {
+                        m.p.smooth = r.smooth;
+                        smooth = true;
+                    }
                     (m.p.max_kbps, m.p.chroma444, m.fps_asked) = (r.max_kbps, r.chroma444, Some(r.fps.clamp(1, 120)));
                     (m.asked, l.tell) = (true, true);
                     if colour && r.chroma444 {
-                        self.no_colour = false; // asked for by hand: try again
+                        self.no_colour = self.software; // asked for by hand: try again
+                        slow_colour.restart();
                     }
                 }
                 let fps = if watching == 1 { l.members[0].fps_asked.take() } else { None };
-                if let Some(fps) = fps.filter(|&fps| fps != self.fps) {
-                    self.fps = fps;
-                    l.members[0].p.fps = fps;
+                if let Some(fps) = fps.filter(|&fps| fps != self.asked) {
+                    self.asked = fps;
+                    let fps = if self.software { fps.min(super::encode::software::FPS) } else { fps };
+                    (self.fps, self.slow) = (fps, speed_notch > 0);
+                    speed.restart();
+                    l.members[0].p.fps = self.asked;
                     interval = stream_interval(self.fps, self.cap.refresh_rate());
                     budget = Budget::new(interval);
                     work_budget = budget.current;
@@ -1258,22 +1353,51 @@ impl Video {
                     }
                 }
             }
+            if smooth {
+                // The other way of keeping up from here: back to what was asked for, then down again.
+                speed.restart();
+                let pace = self.pace(&lanes, speed_notch);
+                if pace.notch > 0 {
+                    self.step(Step::Size(0), &mut lanes, &mut speed_notch);
+                }
+                if pace.fps < pace.asked {
+                    self.step(Step::Rate(pace.asked), &mut lanes, &mut speed_notch);
+                }
+                fresh = true;
+            }
+            if std::mem::take(&mut fresh) && !self.software {
+                speed.restart();
+                let each = secpar_host_core::known::time(&known(&self, lanes[0].packed, &settings));
+                if let Some(step) = speed.start(each, self.pace(&lanes, 0), Instant::now()) {
+                    crate::log::line(&format!("stream: this format took {:.0} ms a frame in an earlier stream", each.as_secs_f64() * 1000.));
+                    self.step(step, &mut lanes, &mut speed_notch);
+                }
+            }
             if cost.0.elapsed() >= Duration::from_secs(3) {
                 // Per frame slot, every lane's encoding together.
                 let avg = if cost.2 == 0 { Duration::ZERO } else { cost.1 / cost.2 };
-                // The stream keeps the size the person chose (owner, 2026-12-04): a slow encoder
-                // costs frame rate, never resolution.
-                let max_notch = 0u8;
                 // Judged on a busy stream only, against the whole frame time: the first frames of a
                 // new encoder and a few frames of a still desktop ran 11-14 ms on the main PC's NVENC
                 // (8 ms after), and losing gradual refresh there turned every loss into a key
                 // frame, which pulsed on a lossy link.
                 let busy = secpar_host_core::care::busy(cost.2, cost.3, cost.1, cost.0.elapsed());
+                if busy {
+                    self.each = (avg, Some(Instant::now()));
+                    if lanes.len() == 1 && !self.software {
+                        secpar_host_core::known::took(&known(&self, lanes[0].packed, &settings), avg);
+                    }
+                }
+                let window = secpar_host_core::speed::Window {
+                    each: if cost.2 >= 10 { avg } else { Duration::ZERO },
+                    busy,
+                    still: lanes.iter().filter_map(|l| l.last_new).map(|t| t.elapsed()).min().unwrap_or(Duration::ZERO),
+                };
                 let (full, plain) = (lanes.iter().any(|l| l.packed), lanes.iter().any(|l| !l.packed));
                 if full && plain && busy && secpar_host_core::lanes::overloaded(avg, interval) {
                     // Two conversions and an encoder at twice the height: everyone gets 4:2:0.
                     crate::log::line(&format!("stream: full colour for some viewers and not others takes {:.0} ms a frame, too slow for {} fps; 4:2:0 for all", avg.as_secs_f64() * 1000., self.fps));
                     self.no_colour = true;
+                    slow_colour.dropped();
                     lanes.iter_mut().filter(|l| l.packed).for_each(|l| l.plain("encoder"));
                 } else if lanes.len() > 1 && busy && secpar_host_core::lanes::overloaded(avg, interval) {
                     // Encoders for every viewer don't fit in a frame: the two nearest in bitrate
@@ -1293,23 +1417,22 @@ impl Video {
                 } else if full && busy && avg * 100 > interval * 60 {
                     crate::log::line(&format!("stream: full colour takes {:.0} ms a frame, too slow for {} fps; switching to 4:2:0", avg.as_secs_f64() * 1000., self.fps));
                     self.no_colour = true;
+                    slow_colour.dropped();
                     lanes.iter_mut().filter(|l| l.packed).for_each(|l| l.plain("encoder"));
                 } else if !settings.no_refresh && lanes.iter().any(|l| l.enc.refreshing()) && busy && avg * 100 > interval * 85 {
                     crate::log::line(&format!("stream: gradual refresh slows this encoder ({:.0} ms a frame); recovering with key frames instead", avg.as_secs_f64() * 1000.));
                     settings.no_refresh = true;
                     lanes.iter_mut().for_each(|l| l.reopen = true);
-                } else if cost.2 > 0 && avg * 10 > interval * 8 && speed_notch < max_notch {
-                    speed_notch += 1;
-                    fast_since = None;
-                    crate::log::line(&format!("stream: encoding takes {:.0} ms a frame, too slow for {} fps; one size down", avg.as_secs_f64() * 1000., self.fps));
-                } else if speed_notch > 0 && cost.2 > 0 && avg * 10 < interval * 4 {
-                    if fast_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(30) {
-                        speed_notch -= 1;
-                        fast_since = None;
-                        crate::log::line(&format!("stream: encoding has room again ({:.0} ms a frame); one size up", avg.as_secs_f64() * 1000.));
+                } else if slow_colour.back(window, self.asked, Instant::now()) {
+                    self.no_colour = false;
+                    for l in &mut lanes {
+                        if l.colour_after_slow(self.size, self.fps) {
+                            crate::log::line("stream: encoding has room for full colour again; switching back");
+                        }
                     }
-                } else {
-                    fast_since = None;
+                } else if let Some(step) = speed.review(window, self.pace(&lanes, speed_notch), Instant::now()) {
+                    crate::log::line(&format!("stream: encoding takes {:.0} ms a frame at {} fps", avg.as_secs_f64() * 1000., self.fps));
+                    self.step(step, &mut lanes, &mut speed_notch);
                 }
                 cost = (Instant::now(), Duration::ZERO, 0, 0);
             }
@@ -1640,6 +1763,36 @@ impl Video {
         }
     }
 
+    fn pace(&self, lanes: &[Lane], notch: u8) -> secpar_host_core::speed::Now {
+        secpar_host_core::speed::Now {
+            asked: if self.software { self.asked.min(super::encode::software::FPS) } else { self.asked },
+            fps: self.fps,
+            notch,
+            notches: notches_below(self.base.1).len() as u8,
+            smooth: lanes.iter().all(|l| l.members.iter().all(|m| m.p.smooth)),
+        }
+    }
+
+    /// A slow encoder gets a smaller picture or a lower rate, or gets it back.
+    fn step(&mut self, step: Step, lanes: &mut [Lane], notch: &mut u8) {
+        match step {
+            Step::Size(n) => {
+                crate::log::line(&format!("stream: size step {n}"));
+                *notch = n; // applied with the links' own steps
+            }
+            Step::Rate(fps) => {
+                crate::log::line(&format!("stream: now {fps} fps of {} asked for", self.asked));
+                self.fps = fps;
+            }
+        }
+        self.slow = self.fps < self.asked || *notch > 0;
+        for l in lanes {
+            l.tell = true;
+            l.reopen |= matches!(step, Step::Rate(fps) if !l.enc.set_fps(fps));
+        }
+        self.changed |= matches!(step, Step::Rate(_));
+    }
+
     /// This pass's picture in the colour a lane carries, converted once however many lanes take it.
     fn picture(&self, done: &mut [Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>; 2], conv: &mut [Option<Convert>; 2], packed: bool,
         src: &Arc<capture::FrameTexture>, size: (u32, u32), st: &mut Pace) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
@@ -1724,6 +1877,11 @@ struct Thin {
     wide_since: Option<Instant>,
     /// How often a thin link has taken full colour away; each time it waits longer to come back.
     drops: u32,
+}
+
+/// What a video runs as, by its name in [`secpar_host_core::known`].
+fn known(v: &Video, packed: bool, settings: &super::encode::Settings) -> String {
+    secpar_host_core::known::format(codec_name(v.codec), v.size, packed, &settings.preset)
 }
 
 /// One lane's frame to encode.
@@ -1812,12 +1970,22 @@ impl Lane {
             let wanted = self.members.iter().all(|m| m.p.chroma444);
             if !room || !wanted || no_colour || !can_pack(size) {
                 self.thin.wide_since = None;
-            } else if self.thin.wide_since.get_or_insert_with(Instant::now).elapsed() >= colour_back_after(self.thin.drops) {
+            } else if self.thin.wide_since.get_or_insert_with(Instant::now).elapsed() >= secpar_host_core::speed::colour_back_after(self.thin.drops) {
                 crate::log::line(&format!("stream: {kbps} kbps has room for full colour again; switching back"));
                 (self.packed, self.colour_off, self.reopen) = (true, None, true);
                 (self.thin.off, self.thin.wide_since) = (false, None);
             }
         }
+    }
+
+    /// Full colour again, after a slow encoder took it away. False for a lane that lost it otherwise.
+    fn colour_after_slow(&mut self, size: (u32, u32), fps: u32) -> bool {
+        let wanted = self.members.iter().all(|m| m.p.chroma444);
+        if self.packed || self.colour_off != Some("encoder") || !wanted || !can_pack(size) || !secpar_host_core::bitrate::full_colour_fits(self.applied.kbps, size, fps) {
+            return false;
+        }
+        (self.packed, self.colour_off, self.reopen) = (true, None, true);
+        true
     }
 
     /// A new encoder in place of this one.
@@ -2033,6 +2201,8 @@ struct GroupInfo {
     no_colour: bool,
     fps: u32,
     picture: (u32, u32),
+    /// What holds the picture back ([`Video::limit`]).
+    limit: Option<&'static str>,
 }
 
 static GROUPS: Mutex<Vec<Arc<Group>>> = Mutex::new(Vec::new());
@@ -2102,7 +2272,7 @@ fn place(m: Member) {
         let _com = Com::init();
         let _prio = Realtime::enter();
         let kbps = m.sh.target.lock().unwrap().kbps;
-        match Video::open(&m.p, kbps) {
+        match Video::open(&m.p, kbps, true) {
             Ok(v) => v.lead(m),
             Err(e) => {
                 crate::log::line(&format!("stream: no pipeline for {}: {e:?}", m.p.display));
@@ -2385,7 +2555,7 @@ impl StreamSession {
                 let _prio = Realtime::enter();
                 static GPU_PRIORITY: std::sync::Once = std::sync::Once::new();
                 GPU_PRIORITY.call_once(|| crate::log::line(&crate::win::gpu_priority::raise()));
-                match Video::open(&vp, kbps) {
+                match Video::open(&vp, kbps, true) {
                     Ok(v) => {
                         let colour = v.first.as_ref().map_or((false, None), |o| (o.packed, o.colour_off));
                         let _ = tx.send(Ok((v.info(), colour)));
@@ -2502,7 +2672,7 @@ impl StreamSession {
                 });
             }));
         }
-        Ok((ready.msg(info.picture, packed, colour_off.filter(|_| p.chroma444)), StreamSession { sh, threads, rect: p.rect.clone(), cap: None }))
+        Ok((ready.msg(info.picture, packed, colour_off.filter(|_| p.chroma444), info.limit), StreamSession { sh, threads, rect: p.rect.clone(), cap: None }))
     }
 
     /// A phone candidate from `stream.cand`: punch towards it too, restarting the window.
