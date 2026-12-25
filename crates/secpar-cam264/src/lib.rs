@@ -139,6 +139,61 @@ impl Encoder {
     }
 }
 
+/// A host's screen on the processor, for a computer whose graphics chip can't encode.
+pub struct ScreenEncoder {
+    encoder: openh264::encoder::Encoder,
+    picture: Planes,
+}
+
+impl ScreenEncoder {
+    pub fn new(w: usize, h: usize, fps: u32, kbps: u32) -> Result<ScreenEncoder, String> {
+        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
+            return Err(format!("H.264 encoder: {w}x{h}"));
+        }
+        let config = EncoderConfig::new()
+            .usage_type(UsageType::ScreenContentRealTime)
+            .rate_control_mode(RateControlMode::Bitrate)
+            .bitrate(BitRate::from_bps(kbps * 1000))
+            .max_frame_rate(FrameRate::from_hz(fps as f32))
+            .complexity(Complexity::Low)
+            .intra_frame_period(IntraFramePeriod::from_num_frames(0))
+            .scene_change_detect(false)
+            .skip_frames(true);
+        let encoder = openh264::encoder::Encoder::with_api_config(OpenH264API::from_source(), config).map_err(|e| format!("H.264 encoder: {e}"))?;
+        Ok(ScreenEncoder { encoder, picture: Planes { w, h, data: vec![0; w * h * 3 / 2] } })
+    }
+
+    /// An NV12 picture whose rows are `stride` apart, the colour rows right after the `h` others.
+    /// `key`: it must not need the ones before. Gives the data and whether it is such a one; None
+    /// when it was left out to stay within the bitrate, which the next one does not need.
+    pub fn encode(&mut self, nv12: &[u8], stride: usize, key: bool) -> Result<Option<(Vec<u8>, bool)>, String> {
+        let Planes { w, h, data } = &mut self.picture;
+        let (w, h) = (*w, *h);
+        if stride < w || nv12.len() < stride * (h * 3 / 2 - 1) + w {
+            return Err("H.264 encoder: another picture size".into());
+        }
+        let (ys, uv) = data.split_at_mut(w * h);
+        let (us, vs) = uv.split_at_mut(w * h / 4);
+        for (to, from) in ys.chunks_exact_mut(w).zip(nv12.chunks(stride)) {
+            to.copy_from_slice(&from[..w]);
+        }
+        for ((us, vs), from) in us.chunks_exact_mut(w / 2).zip(vs.chunks_exact_mut(w / 2)).zip(nv12[stride * h..].chunks(stride)) {
+            for ((u, v), two) in us.iter_mut().zip(vs).zip(from.chunks_exact(2)) {
+                (*u, *v) = (two[0], two[1]);
+            }
+        }
+        if key {
+            self.encoder.force_intra_frame();
+        }
+        let stream = self.encoder.encode(&&self.picture).map_err(|e| format!("H.264 encoder: {e}"))?;
+        match stream.frame_type() {
+            FrameType::Skip => Ok(None),
+            FrameType::Invalid => Err("H.264 encoder: gave nothing".into()),
+            kind => Ok(Some((stream.to_vec(), matches!(kind, FrameType::IDR)))),
+        }
+    }
+}
+
 /// The host's side. After an error it needs a full picture.
 pub struct Decoder(openh264::decoder::Decoder);
 
@@ -229,6 +284,37 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_on_the_processor() {
+        let (w, h, stride) = (1280, 720, 1344);
+        let mut encoder = ScreenEncoder::new(w, h, 30, 4000).unwrap();
+        let mut decoder = Decoder::new().unwrap();
+        let (mut bytes, mut skipped) = (0, 0);
+        for n in 0..60 {
+            let p = Planes::from_rgb(&scene(w, h, n), w, h).unwrap();
+            let mut nv12 = vec![0u8; stride * h * 3 / 2];
+            for (to, from) in nv12.chunks_exact_mut(stride).zip(p.y().chunks_exact(w)) {
+                to[..w].copy_from_slice(from);
+            }
+            for (y, to) in nv12[stride * h..].chunks_exact_mut(stride).enumerate() {
+                for x in 0..w / 2 {
+                    (to[x * 2], to[x * 2 + 1]) = (p.u()[y * w / 2 + x], p.v()[y * w / 2 + x]);
+                }
+            }
+            nv12.truncate(stride * (h * 3 / 2 - 1) + w); // a driver may end the picture there
+            let Some((data, key)) = encoder.encode(&nv12, stride, n == 20).unwrap() else { skipped += 1; continue };
+            bytes += data.len();
+            assert_eq!(key, n == 0 || n == 20, "{n}");
+            assert_eq!(&data[..4], &[0, 0, 0, 1]);
+            let back = decoder.decode(&data).unwrap();
+            assert!(psnr(&p.data, &back.data) > 30., "{n}: {}", psnr(&p.data, &back.data));
+            assert!(encoder.encode(&nv12[..stride * h], stride, false).is_err());
+        }
+        assert!(skipped < 12, "{skipped} left out");
+        assert!(bytes * 8 < 2 * 4_000_000 * 3 / 2, "{bytes} bytes in two seconds");
+        assert!(ScreenEncoder::new(1281, 720, 30, 4000).is_err());
+    }
+
+    #[test]
     fn nonsense_is_an_error_and_no_picture() {
         let mut decoder = Decoder::new().unwrap();
         assert!(decoder.decode(&[0, 0, 0, 1, 0x41, 1, 2, 3, 4, 5, 6, 7]).is_err());
@@ -251,6 +337,9 @@ mod tests {
             let (mut encoder, mut data) = (Encoder::new(w, h, 30, kbps).unwrap(), vec![]);
             time("encode", &mut |n| data.extend(encoder.encode(&planes[n]).unwrap()));
             let (mut decoder, mut back) = (Decoder::new().unwrap(), vec![]);
+            let mut screen = ScreenEncoder::new(w, h, 30, kbps).unwrap();
+            let nv12: Vec<Vec<u8>> = planes.iter().map(|p| p.y().iter().copied().chain(p.u().iter().zip(p.v()).flat_map(|(u, v)| [*u, *v])).collect()).collect();
+            time("encode a screen", &mut |n| assert!(screen.encode(&nv12[n], w, false).is_ok()));
             time("decode", &mut |n| if let Some(d) = data.get(n) { back.push(decoder.decode(d).unwrap()) });
             time("to JPEG", &mut |n| assert!(back[n % back.len()].jpeg(80).is_some()));
         }

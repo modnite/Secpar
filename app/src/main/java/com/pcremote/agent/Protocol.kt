@@ -115,13 +115,15 @@ sealed interface Msg {
         val lateCands: Boolean = false,
         /** "444": this device can show full colour packed into a double-height frame. */
         val chroma: String = "",
+        /** Rather a smaller picture than fewer frames, when the host's encoder is too slow for both. */
+        val smooth: Boolean = false,
     ) : Msg
     /** Switch the running stream to another display. */
     @Serializable @SerialName("stream.display") data class StreamDisplay(val id: String) : Msg
     /** Resize the running stream; 0 x 0 is the display's own size. Older hosts ignore it. */
     @Serializable @SerialName("stream.size") data class StreamSize(val w: Int, val h: Int) : Msg
     /** Another frame rate, bitrate ceiling and colour on the running stream, for hosts listing `liverate`. */
-    @Serializable @SerialName("stream.rate") data class StreamRate(val fps: Int, val maxKbps: Int, val chroma: String = "") : Msg
+    @Serializable @SerialName("stream.rate") data class StreamRate(val fps: Int, val maxKbps: Int, val chroma: String = "", val smooth: Boolean = false) : Msg
     @Serializable @SerialName("stream.displays") data class StreamDisplays(val list: List<DisplayInfo>, val current: String) : Msg
     @Serializable @SerialName("stream.ready") data class StreamReady(
         val codec: String, val w: Int, val h: Int, val fps: Int, val port: Int, val session: Long, val key: String,
@@ -130,6 +132,8 @@ sealed interface Msg {
         val chroma: String? = null,
         /** Why full colour is off when it was asked for: "bitrate", "encoder" or "size". */
         val colour: String? = null,
+        /** What holds the picture back: "slow" (the host's encoder can't keep up) or "software" (its processor encodes). */
+        val encoder: String? = null,
     ) : Msg
     @Serializable @SerialName("stream.cand") data class StreamCand(
         val c: String,

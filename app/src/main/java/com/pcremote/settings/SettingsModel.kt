@@ -69,6 +69,11 @@ class SettingsModel(private val kv: KeyValue) {
         get() = bool("pcremote_full_colour", false)
         set(v) = kv.put("pcremote_full_colour", v.toString())
 
+    /** Rather a smaller picture than fewer frames, on a computer whose encoder is too slow for both. */
+    var smooth: Boolean
+        get() = bool("pcremote_smooth", false)
+        set(v) = kv.put("pcremote_smooth", v.toString())
+
     /** Stats for nerds stays over the stream, whatever else is tapped. */
     var statsPinned: Boolean
         get() = bool("pcremote_stats_pinned", false)

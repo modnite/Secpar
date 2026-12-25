@@ -563,7 +563,7 @@ mod guest_tests {
         }
     }
     fn start() -> ClientMsg {
-        ClientMsg::StreamStart { w: 0, h: 0, fps: 0, codecs: vec![], max_kbps: 0, audio: false, cands: vec![], display: String::new(), chroma: String::new(), late_cands: false }
+        ClientMsg::StreamStart { w: 0, h: 0, fps: 0, codecs: vec![], max_kbps: 0, audio: false, cands: vec![], display: String::new(), chroma: String::new(), late_cands: false, smooth: false }
     }
 
     #[tokio::test]

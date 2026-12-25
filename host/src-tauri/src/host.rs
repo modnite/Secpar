@@ -513,7 +513,7 @@ impl Session for HostSession {
                 }
                 None
             }
-            ClientMsg::StreamStart { w, h, fps, codecs, max_kbps, audio, cands, display, chroma, late_cands } => {
+            ClientMsg::StreamStart { w, h, fps, codecs, max_kbps, audio, cands, display, chroma, late_cands, smooth } => {
                 self.stream = None; // a restart from this phone replaces its stream
                 // The virtual display exists only while someone streams: added before capture starts.
                 let (virtual_on, size) = {
@@ -535,7 +535,7 @@ impl Session for HostSession {
                 let (w,h,fps)=crate::engine::session::quality_limit(&self.store.lock().unwrap().config().max_quality,w,h,fps);
                 let display = if display.is_empty() { self.store.lock().unwrap().config().display.clone() } else { display };
                 let encoder=self.store.lock().unwrap().config().encoder.clone();
-                let p = Params { w, h, fps, codecs, max_kbps, encoder, audio, cands, public, display, gate: self.gate.clone(), rect: self.rect.clone(), chroma444: chroma == "444", mic: self.mic.clone(), cam: self.cam.clone(), device: self.device.clone(), late_cands };
+                let p = Params { w, h, fps, codecs, max_kbps, encoder, audio, cands, public, display, gate: self.gate.clone(), rect: self.rect.clone(), chroma444: chroma == "444", smooth, mic: self.mic.clone(), cam: self.cam.clone(), device: self.device.clone(), late_cands };
                 let to = self.notify.clone();
                 let notify: crate::engine::session::Notify = Arc::new(move |m| {
                     let out = to.lock().unwrap().clone();
@@ -576,7 +576,7 @@ impl Session for HostSession {
                 }
                 None
             }
-            ClientMsg::StreamRate { fps, max_kbps, chroma } => {
+            ClientMsg::StreamRate { fps, max_kbps, chroma, smooth } => {
                 let (fps, max_kbps) = (if fps == 0 { 60 } else { fps }, if max_kbps == 0 { 20000 } else { max_kbps });
                 let (profile, cap_games) = {
                     let store = self.store.lock().unwrap();
@@ -587,7 +587,7 @@ impl Session for HostSession {
                     if cap_games {
                         s.cap_games(fps);
                     }
-                    s.set_rate(crate::engine::session::Rate { fps, max_kbps, chroma444: chroma == "444" });
+                    s.set_rate(crate::engine::session::Rate { fps, max_kbps, chroma444: chroma == "444", smooth });
                 }
                 None
             }

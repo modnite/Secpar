@@ -803,7 +803,7 @@ impl Session for OwnerSession {
                     return Some(ServerMsg::error("bad_request", "No stream to move", Some("stream.display")));
                 };
                 self.stop();
-                self.on_msg(ClientMsg::StreamStart { w, h, fps, codecs, max_kbps, audio, cands, chroma, display: id, late_cands })
+                self.on_msg(ClientMsg::StreamStart { w, h, fps, codecs, max_kbps, audio, cands, chroma, display: id, late_cands, smooth: false })
             }
             ClientMsg::MediaSub { on } => {
                 if let Some(task) = self.media_task.take() {
@@ -956,6 +956,7 @@ impl Session for OwnerSession {
                 chroma,
                 display,
                 late_cands,
+                ..
             } => {
                 // Settings › Picture on this computer: a quality limit caps what the device asks
                 // for, and the encoder choice is tried first.
@@ -1017,7 +1018,7 @@ impl Session for OwnerSession {
                 }
                 None
             }
-            ClientMsg::StreamRate { fps, max_kbps, chroma } => {
+            ClientMsg::StreamRate { fps, max_kbps, chroma, .. } => {
                 let profile = self.store.lock().unwrap().config().max_quality.clone();
                 let (_, _, fps) = quality_limit(&profile, 0, 0, if fps == 0 { 60 } else { fps.clamp(1, 120) });
                 if let Some(stream) = self.state.lock().unwrap().stream.as_ref() {

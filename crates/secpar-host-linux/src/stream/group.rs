@@ -86,7 +86,7 @@ impl Viewer {
         self.announced = (size, packed, fps);
         self.picture.store(pack_size(size.0, size.1), Ordering::Relaxed);
         if let ServerMsg::StreamReady { codec, port, session, key, cands, .. } = &self.ready {
-            self.out.send(ServerMsg::StreamReady { chroma: packed.then(|| "444".into()), colour: off.filter(|_| !packed && self.chroma444).map(Into::into), codec: codec.clone(), w: size.0, h: size.1, fps, port: *port, session: *session, key: key.clone(), cands: cands.clone() });
+            self.out.send(ServerMsg::StreamReady { chroma: packed.then(|| "444".into()), colour: off.filter(|_| !packed && self.chroma444).map(Into::into), encoder: None, codec: codec.clone(), w: size.0, h: size.1, fps, port: *port, session: *session, key: key.clone(), cands: cands.clone() });
         }
     }
 

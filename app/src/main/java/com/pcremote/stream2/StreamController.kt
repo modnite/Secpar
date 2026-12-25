@@ -24,11 +24,11 @@ interface Pipeline {
 
 sealed interface StreamUi {
     data object Connecting : StreamUi
-    data class Streaming(val codec: String, val w: Int, val h: Int, val fps: Int = 0) : StreamUi
+    data class Streaming(val codec: String, val w: Int, val h: Int, val fps: Int = 0, val hostEncoder: String? = null) : StreamUi
     data class Failed(val code: String, val msg: String) : StreamUi
 }
 
-data class StreamRequest(val w: Int, val h: Int, val fps: Int, val maxKbps: Int, val audio: Boolean = true, val display: String = "", val fullColour: Boolean = false)
+data class StreamRequest(val w: Int, val h: Int, val fps: Int, val maxKbps: Int, val audio: Boolean = true, val display: String = "", val fullColour: Boolean = false, val smooth: Boolean = false)
 
 /**
  * Drives one Screen session over the agent: `stream.start` → `stream.ready` → pipeline; follows
@@ -100,7 +100,7 @@ class StreamController(
             repeat(maxOf(1, (timeoutMs / ASK_EVERY_MS).toInt())) {
                 val known = late()
                 asked = true
-                send(Msg.StreamStart(r.w, r.h, r.fps, codecs, r.maxKbps, r.audio, cands + known.orEmpty(), r.display, known != null, if (r.fullColour) "444" else ""))
+                send(Msg.StreamStart(r.w, r.h, r.fps, codecs, r.maxKbps, r.audio, cands + known.orEmpty(), r.display, known != null, if (r.fullColour) "444" else "", r.smooth))
                 delay(ASK_EVERY_MS)
                 if (session != null) return@launch
             }
@@ -121,7 +121,7 @@ class StreamController(
                     session = m.session
                     pipeline = pipelines(m) { scope.launch { decoderFailed(m.session) } }
                 }
-                _ui.value = StreamUi.Streaming(m.codec, m.w, m.h, m.fps)
+                _ui.value = StreamUi.Streaming(m.codec, m.w, m.h, m.fps, m.encoder)
                 if (request?.fullColour == true) {
                     val got = m.chroma == "444"
                     colourNotice(colourShown, got, m.colour)?.let { onColourNotice(it) }
@@ -167,7 +167,7 @@ class StreamController(
     private fun change() {
         val r = request ?: return
         if (session != null && !liveRefused && live() &&
-            send(Msg.StreamRate(r.fps, r.maxKbps, if (r.fullColour) "444" else ""))) return
+            send(Msg.StreamRate(r.fps, r.maxKbps, if (r.fullColour) "444" else "", r.smooth))) return
         timeout?.cancel(); teardown(); send(Msg.StreamStop)
         ask()
     }
@@ -177,6 +177,15 @@ class StreamController(
         val r = request ?: return false
         if (r.fullColour == on) return false
         request = r.copy(fullColour = on); colourShown = null
+        change()
+        return true
+    }
+
+    /** Rather a smaller picture than fewer frames, from the stream bar. */
+    fun setSmooth(on: Boolean): Boolean {
+        val r = request ?: return false
+        if (r.smooth == on) return false
+        request = r.copy(smooth = on)
         change()
         return true
     }

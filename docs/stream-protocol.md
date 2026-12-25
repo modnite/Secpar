@@ -19,11 +19,13 @@ All integers are big-endian.
   - `w`/`h` is the size the phone wants. The host scales on the GPU, keeps the aspect ratio of the captured display, and reports the final size.
   - Requesting `w`/`h` as 0 means "the display's native size".
   - `"chroma":"444"` asks for full colour (see below). Absent or empty means normal 4:2:0 colour.
+  - `"smooth":true` asks for a smaller picture rather than fewer frames when the host's encoder is too slow for both. Absent means the size asked for stays and the frame rate gives way.
 - `stream.ready` field rules:
   - `session` is a random u32.
   - `key` is a fresh random AES-256 key for this session only. It travels over TLS and nowhere else.
   - `port` is the host's UDP port for this session: 47998 when free (the port UPnP maps for access from anywhere), otherwise any. The agent advertises `stream` in `caps`.
   - `"chroma":"444"` is present when the frames carry full colour; `w`/`h` stay the picture's size.
+  - `encoder` is present when the host's encoder holds the picture back: `"slow"` (it can't keep the frame rate asked for) or `"software"` (no graphics chip encodes, the processor does). It comes and goes with later `stream.ready`s of the same session.
   - `colour` (from 4.3.3 hosts) says why full colour is off for a client that asked for it: `bitrate`, `encoder` or `size`. The Windows host sets it at open and on every switch during the stream, the Linux host at start. Clients show a short line when it changes; older clients ignore it.
 - Full colour (4:4:4) travels as an ordinary 4:2:0 frame twice the picture's height, so any H.264 or HEVC encoder and decoder carries it:
   - luma rows 0 to h−1 hold Y, and rows h to 2h−1 hold Cb at full resolution;
@@ -41,7 +43,7 @@ All integers are big-endian.
   - The host sends `stream.displays` once streaming starts and after every switch.
   - `stream.display` switches the running stream: same `session`, `port`, `key` and codec, a new `stream.ready` with the new size, then a keyframe. The PC's pointer moves to the centre of the new display. `mouse.pos` maps onto the streamed display.
   - `stream.size` (`{"t":"stream.size","w":1280,"h":720}`) resizes the running stream the same way: a new `stream.ready`, then a keyframe. `w`=`h`=0 is the display's native size. A host that predates it ignores it.
-- `stream.rate` (`{"t":"stream.rate","fps":120,"maxKbps":40000,"chroma":"444"}`) changes the frame rate, bitrate limit and full colour of the running stream. `chroma` is left out for normal colour.
+- `stream.rate` (`{"t":"stream.rate","fps":120,"maxKbps":40000,"chroma":"444"}`) changes the frame rate, bitrate limit and full colour of the running stream. `chroma` is left out for normal colour. `smooth` is as in `stream.start`.
   - Only a host that lists `liverate` in `welcome.caps` takes it. For any other, stop the stream and start it again with the new values.
   - The host answers with a `stream.ready` of the same `session`, `port` and `key` that says what the stream is now. A new frame rate needs the viewer to have the picture to itself; a viewer who shares it keeps the shared rate.
   - Switching full colour doubles or halves the coded height from one keyframe to the next. Tell the two apart by the decoded frame's shape, not by when `stream.ready` arrived.

@@ -47,6 +47,18 @@ after another. Bitrate and, on NVENC, frame rate change on the running encoder; 
 others reopen for a new frame rate. Going to or from full colour reopens that
 viewer's encoder only.
 
+When encoding takes longer than a frame, colour gives first (mixed streams, then full colour), then
+gradual refresh, then the frame rate, which follows what the encoder reaches. With "Prefer smooth
+motion" on for every viewer the picture shrinks a step before the rate drops. All of it comes back once
+there is room, later after each relapse. What a picture took is kept per graphics chip, driver and format
+in `encoders.json` for a week, so the next stream starts where the last one ended up and skips formats
+that are too slow there. A format that failed in two runs of the host is skipped for a week too.
+
+A viewer joining a slow encoder shares it from the start instead of getting one of its own.
+
+Without any working graphics encoder the processor encodes H.264 with OpenH264, at most 1280x720 and
+30 pictures a second. It is never tried before the graphics chips.
+
 The implementation follows the pinned the reference host revision recorded in
 `scripts/encoder-deps.lock.json`, including its Windows hardware-frame setup and
 the matching build-deps patches. FFmpeg links into the host through avcodec and

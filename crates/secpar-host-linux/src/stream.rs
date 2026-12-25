@@ -629,6 +629,7 @@ impl Stream {
         let ready_template = ServerMsg::StreamReady {
             chroma: info.packed.then(|| "444".into()),
             colour: (options.chroma444 && !info.packed).then(|| if full_colour { "encoder" } else { "bitrate" }.into()),
+            encoder: None,
             codec: codec_name.clone(),
             w: width,
             h: height,

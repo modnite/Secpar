@@ -1652,3 +1652,16 @@ Linux
 
 Checked with unit tests, a simulated Intel runtime and pretend VA encoders. CI compiles
 the Windows host but does not run its own tests. Nothing here has run on a real Intel GPU.
+
+## 2026-12-25: Slow and missing encoders on Windows hosts
+
+- The frame rate follows what the encoder manages, instead of frames that come late and uneven.
+- "Prefer smooth motion" in the stream menu trades picture size for frame rate. It shows only when
+  the host says its encoder can't keep up, and is off by default. Desktop and Android.
+- Full colour turned off by a slow encoder comes back when there is room.
+- Encoder timings and failures are remembered per graphics chip and driver for a week.
+- Viewers share an encoder from the start when there is no time for a second one.
+- The processor encodes at 720p and 30 frames a second when no graphics chip can.
+- Stats for nerds says when the host's encoder is the limit.
+
+Checked with unit tests and a type check of the Windows host. Not run on a real slow or missing encoder.

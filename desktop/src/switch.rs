@@ -75,7 +75,7 @@ fn hold(held: &mut Vec<Event>, event: Event) {
         // Old sound and old numbers mean nothing by then.
         Event::Audio { .. } | Event::Stats { .. } | Event::Rumble(_) | Event::Video(_) => return,
         Event::Cursor { .. } | Event::CursorShape { .. } | Event::StreamInfo { .. } | Event::Displays(_)
-        | Event::Status(_) | Event::FullColour(_) | Event::Clipboard(_) | Event::Caps(_) | Event::PadSupport(_)
+        | Event::Status(_) | Event::FullColour(_) | Event::HostEncoder(_) | Event::Clipboard(_) | Event::Caps(_) | Event::PadSupport(_)
         | Event::Managed(_) => {
             let kind = std::mem::discriminant(&event);
             held.retain(|e| std::mem::discriminant(e) != kind);
@@ -289,6 +289,7 @@ impl App {
         let options = Options {
             audio: self.client.audio && allows("audio"),
             chroma444: self.client.full_colour,
+            smooth: self.client.smooth,
             turn: grant.as_ref().and_then(|g| g.turn.clone()),
             audio_sink: Some(audio_route.sink()),
             sound_on: Some(audio::audible),
@@ -410,6 +411,7 @@ impl App {
         self.video_log = (Instant::now(), 0, 0);
         self.client.active_decoder = None;
         self.full_colour = false;
+        self.host_encoder.clear();
         self.stream_size = [0, 0];
         self.displays.clear();
         self.display.clear();
