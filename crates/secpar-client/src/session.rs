@@ -704,6 +704,7 @@ pub async fn run_with(
     let mut receiver = None::<Receiver>;
     let mut session_id = None;
     let mut peer_t = 0u64;
+    let mut cursor_seq = None::<u32>;
     let start = Instant::now();
     // NACKs, the frame gap wait and frame release run on this tick. Windows' default 15.6 ms
     // timer turned the 5 ms tick into 16 ms steps and released frames in batches.
@@ -727,6 +728,8 @@ pub async fn run_with(
     let mut up_loss = secpar_stream::uplink::Loss::default();
     let mut last_packet = Instant::now();
     let mut received_authenticated=false;
+    // Path-test answers that left a hole in the packet numbers, or will: not packets lost on the way here.
+    let mut test_holes=0u32;
     let mut turn_started = false;
     // Timing the other path (direct or relay) against the current one; hosts listing `pathprobe`
     // answer test probes without moving the stream.
@@ -922,7 +925,7 @@ pub async fn run_with(
                         let id=v["session"].as_u64().and_then(|v|u32::try_from(v).ok()).ok_or("Invalid stream session")?;
                         if session_id!=Some(id){
                             let key: [u8;32]=base64::engine::general_purpose::STANDARD.decode(v["key"].as_str().ok_or("Missing stream key")?).map_err(|_|"Invalid stream key")?.try_into().map_err(|_|"Invalid stream key length")?;
-                            receiver=Some(Receiver::new(&key,id));session_id=Some(id);high_seq=None;received=0;inputs=Default::default();
+                            receiver=Some(Receiver::new(&key,id));session_id=Some(id);high_seq=None;cursor_seq=None;received=0;inputs=Default::default();
                         }
                         if let Some(cands)=v["cands"].as_array(){peer.targets=cands.iter().filter_map(Value::as_str).filter_map(|s|s.parse().ok()).filter(SocketAddr::is_ipv4).take(32).collect();}
                         for (_,a) in late_targets.iter().filter(|(s,_)|*s==id as u64) {if !peer.targets.contains(a) {peer.targets.push(*a);}}
@@ -991,7 +994,13 @@ pub async fn run_with(
                 if !test_reply && peer.confirmed!=route && switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(2)) {peer.on_route(packet.from,packet.relayed);rtt_least=u16::MAX;crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if packet.relayed{"relay"}else{"direct"},start.elapsed().as_millis() as u64);events.emit(Event::Status(if relayed_by(&host_relays,(packet.from,packet.relayed)){"Relay"}else{"Direct"}.into()))?;}
                 last_packet=Instant::now();received_authenticated=true;
                 if high_seq.is_none() && matches!(h.typ,Type::Video|Type::Fec){report_base=h.seq;high_seq=Some(h.seq);}
-                if let Some(high)=high_seq.as_mut(){*high=(*high).max(h.seq);
+                if test_reply {
+                    // Its number is one of the stream's. One that comes ahead, or after its report went out, leaves a hole there.
+                    if let Some(high)=high_seq {
+                        if h.seq>high {test_holes=if packet.relayed {1} else {test_holes+1};}
+                        else if h.seq>report_base {received=received.saturating_add(1);test_holes=0;}
+                    }
+                } else if let Some(high)=high_seq.as_mut(){*high=(*high).max(h.seq);
                     // A resent packet carries its first number: counted, it hid as much real loss.
                     if h.seq>report_base {received=received.saturating_add(1);}}
                 match h.typ{
@@ -1021,7 +1030,11 @@ pub async fn run_with(
                         if step!=before {crate::connlog::note("cam","client",&if video {format!("{} kb/s at {} fps",step.kbps(720),step.video_fps)} else {format!("quality {} at {} fps",step.quality,step.fps)},0);}
                     } else if cam_rate.take().is_some() {crate::camera::set(camera::STEPS[0],false);}
                     delay.answer(now,now-echo,peer_t,plain.get(32..).unwrap_or_default());r.assembler.on_rtt(Duration::from_millis(rtt as u64));paths.current(rtt);}},
-                    Type::Cursor if plain.len()>=5=>events.emit(Event::Cursor{x:i16::from_be_bytes(plain[..2].try_into().unwrap()),y:i16::from_be_bytes(plain[2..4].try_into().unwrap()),visible:plain[4]!=0})?,
+                    // One that was overtaken on the way would put the pointer back where it was.
+                    Type::Cursor if plain.len()>=5 && cursor_seq.is_none_or(|n| (h.seq.wrapping_sub(n) as i32) > 0)=>{
+                        cursor_seq=Some(h.seq);
+                        events.emit(Event::Cursor{x:i16::from_be_bytes(plain[..2].try_into().unwrap()),y:i16::from_be_bytes(plain[2..4].try_into().unwrap()),visible:plain[4]!=0})?
+                    },
                     // A stream this device just asked to restart (full colour, another screen) says goodbye
                     // on its way out; the new one follows on the control connection.
                     Type::Bye if restart_at.is_some_and(|t|t.elapsed()<Duration::from_secs(5))=>{},
@@ -1084,7 +1097,7 @@ pub async fn run_with(
                     if queue_route!=peer.confirmed {queue_route=peer.confirmed;queue.reset(Instant::now());}
                     for (capture_us,arrived) in r.assembler.arrivals.drain(..){queue.add(capture_us,arrived);}
                     if probe_at.elapsed()>Duration::from_millis(if peer.confirmed.is_some(){500}else{200}){probe_at=Instant::now();let mut body=(start.elapsed().as_micros() as u64).to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());emit(r,&peer,Type::Probe,&body)?;}
-                    if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};stats_expected=stats_expected.saturating_add(expected);stats_missing=stats_missing.saturating_add(expected.saturating_sub(received));if expected>received{lost_at=Some(Instant::now());}let mut body=[0;17];body[16]=options.sound_on.is_some_and(|on|!on()) as u8|(peer.confirmed.is_some_and(|(a,_)|wired.toward(a.ip())) as u8)<<1;if lost_at.is_some_and(|t|t.elapsed()<TWICE_FOR){body[16]|=secpar_stream::sound::TWICE;}body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());let queue_ms=queue.take_ms();body[12..14].copy_from_slice(&queue_ms.to_be_bytes());
+                    if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let holes=test_holes.min(expected.saturating_sub(received));test_holes-=holes;received=received.saturating_add(holes);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};stats_expected=stats_expected.saturating_add(expected);stats_missing=stats_missing.saturating_add(expected.saturating_sub(received));if expected>received{lost_at=Some(Instant::now());}let mut body=[0;17];body[16]=options.sound_on.is_some_and(|on|!on()) as u8|(peer.confirmed.is_some_and(|(a,_)|wired.toward(a.ip())) as u8)<<1;if lost_at.is_some_and(|t|t.elapsed()<TWICE_FOR){body[16]|=secpar_stream::sound::TWICE;}body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());let queue_ms=queue.take_ms();body[12..14].copy_from_slice(&queue_ms.to_be_bytes());
                         if peer.confirmed.is_some() {if let Some(change)=peer.marks.report(&peer.socket,0,0) {marks_note(&conn.computer.id,change);}}
                         files.report(yielding::Report{
                             remote:peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)||!is_local(c.0.ip())),
@@ -1115,7 +1128,7 @@ pub async fn run_with(
                         }
                         to=paths.current_ms().and_then(|ms|direct_paths.good(ms)).map(|a|(a,false));
                     } else if own_relay.is_some() && test_at.elapsed()>Duration::from_secs(1) {
-                        test_at=Instant::now();
+                        test_at=Instant::now();test_holes=1;
                         up_loss.sent_test(r.next_seq());if let Some(pkt)=r.seal_flags(Type::Probe,secpar_stream::header::PATH_TEST,&probe()){peer.send_on(&pkt,addr,true);}
                         to=paths.other_faster().then_some((addr,true));
                     }

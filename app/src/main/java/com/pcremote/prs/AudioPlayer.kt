@@ -63,6 +63,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
     /** Audio held before playback restarts after a run-dry; grows on a jittery path. */
     private val reserve = AudioReserve()
     private var trimmedPackets = 0
+    private val backlog = SoundBacklog()
     internal fun diagnostics() = "submitted=$submittedPackets decoded=$decodedFrames accepted=$acceptedFrames overflow=${overflowPackets.get()} firstOverflow=[$firstOverflow] stale=$staleFrames incomplete=$incompleteWrites timelineMisses=$timelineMisses recoveries=$recoveries audioFailures=$audioFailures recoveryDrops=$recoveryDrops filledMs=${guessedPackets * 10} pending=${pending.get()} codecTimestampOffsetUs=$codecTimestampOffsetUs"
     /** Output device and counters, for the stream menu's Audio page. */
     fun details(): String {
@@ -151,7 +152,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         track = AAudioOut.open(RATE, AAUDIO_BUFFER_FRAMES) ?: TrackOut(RATE, bufferBytes(min), PRIME_FRAMES)
         Log.i(TAG, "start decoder=${codec!!.name} output=[${track!!.describe()}] primeFrames=$PRIME_FRAMES")
         pump = exec.scheduleWithFixedDelay({
-            if (!dead) runCatching { drain(codec!!, track!!, 0); fillGap(track!!) }
+            if (!dead) runCatching { drain(codec!!, track!!, 0); fillGap(track!!); rest(track!!); followRoute() }
                 .onFailure { recoverAudio(it) }
         }, 5, 5, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
@@ -231,6 +232,8 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
                 // network burst would stay for good. Skip a packet instead; the next one is blended in.
                 if (playing) reserve.playing(nowUs)
                 if (playing && t.trims && queued > TRIM_ABOVE_FRAMES.coerceAtLeast(reserve.frames(RATE) + RATE / 100)) { trimmedPackets++; gapCaptureUs = hostCaptureUs; gapPackets = 0; continue }
+                // The same for an AudioTrack, counting the packets that wait for room in it.
+                if (playing && !t.trims && backlog.skip(queued + (pending.get() - 1).coerceAtLeast(0) * (RATE / 100L), reserve.frames(RATE) + BACKLOG_SPARE_FRAMES, nowUs)) { trimmedPackets++; gapCaptureUs = hostCaptureUs; gapPackets = 0; continue }
                 if (muted) java.util.Arrays.fill(pcm, 0, info.size, 0)
                 else if (volume < 1f) PcmGain.apply(pcm, info.size, volume)
                 val afterGap = gapCaptureUs?.let { hostCaptureUs >= it } == true
@@ -300,6 +303,22 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         if (writeGuess(t, fade = true) && first) reserve.ranDry(nowUs)
     }
 
+    /** Nothing to play for a while: the output stops, so the phone's sound hardware can sleep. */
+    private fun rest(t: PcmOut) {
+        if (!playing || System.nanoTime() / 1000 - heardAtUs < REST_AFTER_US) return
+        if (guess.count > 0) reserve.hostWasSilent()
+        resetOutput(t, "idle", 0)
+    }
+
+    /** A track keeps the buffer made for its first device: too small for Bluetooth, needlessly large
+     *  after it. Opened again it fits, and AAudio gets another try. */
+    private fun followRoute() {
+        if (!playing || track?.moved(System.nanoTime() / 1000) != true) return
+        Log.i(TAG, "output moved to another device")
+        closeAudio()
+        start()
+    }
+
     private fun writeGuess(t: PcmOut, fade: Boolean): Boolean {
         val data = guess.next(fade) ?: return false
         val deadlineUs = System.nanoTime() / 1000 + WRITE_WAIT_US
@@ -321,7 +340,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         playing = false
         fading = true
         previousLeft = 0; previousRight = 0
-        guess.clear()
+        guess.clear(); backlog.clear()
         firstBufferedAtUs = null
         recoveries++
     }
@@ -337,7 +356,7 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         previousLeft = 0; previousRight = 0
         firstBufferedAtUs = null; fullSinceUs = null
         gapCaptureUs = null; pauseCaptureUs = null
-        guess.clear()
+        guess.clear(); backlog.clear()
     }
 
     private fun recoverAudio(failure: Throwable) {
@@ -365,6 +384,10 @@ class AudioPlayer(private val captureToLocalUs: (Long) -> Long? = { it }) {
         private const val AAUDIO_BUFFER_FRAMES = RATE / 10
         /** Above this a low-latency output drops a packet: about 30 to 40 ms stays queued. */
         private const val TRIM_ABOVE_FRAMES = RATE * 40 / 1000
+        /** More than the reserve by this much, all the time, is only delay. */
+        private const val BACKLOG_SPARE_FRAMES = RATE * 20 / 1000
+        /** No packet for this long: the host is silent or the sound is off. */
+        private const val REST_AFTER_US = 5_000_000L
         /** No packet for this long, with less than 10 ms left to play, counts as a gap. */
         private const val LATE_US = 15_000L
         /** Lost packets aren't filled in on top of this much: the sound would only come later. */

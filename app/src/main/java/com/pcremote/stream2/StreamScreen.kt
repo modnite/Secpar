@@ -32,6 +32,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.motionEventSpy
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
@@ -55,6 +56,7 @@ import com.pcremote.modes.TypingField
 import com.pcremote.ui.components.PING_HISTORY
 import com.pcremote.modes.rememberAgentSession
 import com.pcremote.modes.toMsg
+import com.pcremote.modes.touchesTaken
 import com.pcremote.prs.CodecPicker
 import com.pcremote.prs.Cursor
 import com.pcremote.settings.SettingsModel
@@ -73,6 +75,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /** The formats this device asks for, from the Codec setting and what it can decode. */
@@ -80,6 +83,7 @@ private fun offeredCodecs(settings: SettingsModel): List<String> =
     CodecPicker.offer(CodecPicker.supported(), settings.codec, settings.failedCodec(com.pcremote.BuildConfig.VERSION_CODE))
 
 /** Screen mode on our own engine: fullscreen video, trackpad or direct touch, keyboard, PC cursor. */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 fun StreamScreen(
     pcId: String,
@@ -153,6 +157,8 @@ fun StreamScreen(
     }
 
     var surface by remember { mutableStateOf<SurfaceHolder?>(null) }
+    // The holder stays the same object when its surface is a new one.
+    var surfaces by remember { mutableIntStateOf(0) }
     var cursorShape by remember { mutableStateOf<HostPointer.Shape?>(null) }
     var cursorShapes by remember { mutableIntStateOf(0) }
     var pipe by remember { mutableStateOf<PrsPipeline?>(null) }
@@ -168,6 +174,7 @@ fun StreamScreen(
     // that goodbye, and any from a stream already replaced, must not leave the computer.
     val moving = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     // Set once the controller exists: its own pipelines report when full colour is too slow.
+    val currentStream = remember { java.util.concurrent.atomic.AtomicReference<StreamController?>() }
     val dropFullColour = remember { java.util.concurrent.atomic.AtomicReference<(() -> Boolean)?>() }
     val controller = remember(attempt) {
         StreamController(scope, session::send, session.conn.incoming, { ready, failed ->
@@ -179,10 +186,16 @@ fun StreamScreen(
                 // again rather than leaving the computer; the control connection reconnects by
                 // itself, and a computer that is really gone shows the failure with Retry and Back.
                 { m -> session.send(m) }, {
-                    // Remembered, so the next stream does not start with the same failure.
-                    if (ready.codec != "h264" && created.undecodable) settings.codecFailed(ready.codec, com.pcremote.BuildConfig.VERSION_CODE)
+                    // Remembered, so the next stream does not start with the same failure. Not for a stream
+                    // behind another: this device may only have no room for a second decoder.
+                    if (shown && created.codec != "h264" && created.undecodable) settings.codecFailed(created.codec, com.pcremote.BuildConfig.VERSION_CODE)
                     failed()
                 }, onEnded = { if (pipe === created && !moving.get()) scope.launch { attempt++ } },
+                // The control connection may be just as dead without having noticed.
+                onSilent = { session.conn.check() },
+                onGone = { answered -> scope.launch {
+                    if (pipe === created) { if (answered) attempt++ else currentStream.get()?.unanswered() }
+                } },
                 appVsyncOffsetNs = (ctx as? Activity)?.window?.decorView?.display?.appVsyncOffsetNanos ?: 0L,
                 onFullColourTooSlow = { scope.launch {
                     if (dropFullColour.get()?.invoke() == true) toolbar.colourNotice = "Full colour off · too slow to draw here"
@@ -211,11 +224,12 @@ fun StreamScreen(
                     kotlin.concurrent.thread(name = "pcr-turn-creds") { com.pcremote.remote.TurnCreds.fetch(relay) }
                 if (late) s.findPublic({ com.pcremote.remote.PeerSocket.CLOUDFLARE_STUN }) { c -> session.send(Msg.StreamCand(c, public = true)) }
                 asked.set(s)
-                s.candidates()
+                s.candidates().also { if (!isActive && nextSock.compareAndSet(s, null)) s.close() } // stopped meanwhile
             }
         }, late = { if (late()) listOfNotNull(asked.get()?.public) else null }, live = { (session.conn.state.value as? com.pcremote.agent.AgentState.Online)?.caps?.contains("liverate") == true })
     }
     dropFullColour.set(controller::dropFullColour)
+    currentStream.set(controller)
     controller.onColourNotice = { line -> scope.launch { toolbar.colourNotice = line } }
     val ui by controller.ui.collectAsState()
 
@@ -239,8 +253,10 @@ fun StreamScreen(
     var rideOver by remember { mutableStateOf(false) }
     LaunchedEffect(reconnecting) { rideOver = false; if (reconnecting) { delay(RIDE_OUT_MS); rideOver = true } }
     val riding = reconnecting && !rideOver && pipe != null
+    var wasOnline by remember { mutableStateOf(false) }
+    LaunchedEffect(agent) { if (agent is AgentState.Online) wasOnline = true }
     val ready = (agent is AgentState.Online || riding) && surface != null
-    DisposableEffect(controller, ready) {
+    DisposableEffect(controller, ready, surfaces) {
         if (ready) {
             val base = request(ctx, settings).copy(display = savedDisplay(ctx, pcId))
             // a friend hears the computer only when the grant has audio
@@ -307,6 +323,13 @@ fun StreamScreen(
         val p = pipe ?: return@LaunchedEffect
         while (true) { p.setWired(NetLink.wired(ctx)); delay(5_000) }
     }
+    DisposableEffect(session) {
+        val stop = NetLink.onChange(ctx) {
+            android.util.Log.i("PcrLink", "the network changed")
+            pipe?.networkChanged(); session.conn.check()
+        }
+        onDispose { stop() }
+    }
     // The bar shows the short form, as the desktop does; the full line is on the Stats for nerds page
     // (the desktop's tooltip on the same numbers).
     val strip = streaming?.let {
@@ -323,8 +346,15 @@ fun StreamScreen(
     // latest controller: a retry builds a new one, and handlers created earlier must reach it
     val currentController by rememberUpdatedState(controller)
     val send: (Msg) -> Unit = { currentController.sendInput(it) }
+    // As the surface goes, not by an effect a frame later: until then the decoder draws on a dead
+    // surface and fails, and a stream answered then has none to start on.
+    fun stopStream() { currentController.stop(); pipe = null; nextSock.getAndSet(null)?.close() }
     val desktop = remember { DesktopInput(send) }
-    com.pcremote.modes.PhysicalPadsEffect(send, session.conn.incoming, (agent as? AgentState.Online)?.caps?.contains("pad") == true && front, keepOnDispose = true)
+    // Controllers go over the stream, so they stay through a control connection that is reconnecting.
+    var padOffered by remember { mutableStateOf(false) }
+    val padNow = (agent as? AgentState.Online)?.caps?.contains("pad")
+    LaunchedEffect(padNow) { padNow?.let { padOffered = it } }
+    com.pcremote.modes.PhysicalPadsEffect(send, session.conn.incoming, padOffered && front, keepOnDispose = true)
     val activity = ctx as? com.pcremote.MainActivity
     // Behind another stream there is as little on top as in a small picture-in-picture window.
     val inPip = !front || activity?.pipVisible == true
@@ -335,7 +365,12 @@ fun StreamScreen(
     }
     DisposableEffect(activity, controller, front) {
         if (!front) return@DisposableEffect onDispose {}
-        activity?.onStreamHidden = { controller.stop(); onBack() }
+        activity?.onStreamHidden = {
+            stopStream()
+            // This page stays until its exit animation has run, which waits for the app to be seen again.
+            if (!com.pcremote.guest.GuestSessions.isGuest(pcId)) session.conn.close()
+            onBack()
+        }
         onDispose { activity?.onStreamHidden = null }
     }
     val captureView = remember { java.util.concurrent.atomic.AtomicReference<android.view.View?>() }
@@ -609,10 +644,16 @@ fun StreamScreen(
                         if (focused && capture.forwarding && capture.relative) view.requestPointerCapture() else if (!focused) desktop.release()
                     }
                     post { capture.refresh() }
+                    // Movement as it happens: batched, it waits for the next screen refresh. Given back
+                    // with the view, or the rest of the app would keep it.
+                    if (android.os.Build.VERSION.SDK_INT >= 30) addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+                        override fun onViewAttachedToWindow(v: android.view.View) { v.post { if (v.isAttachedToWindow) v.requestUnbufferedDispatch(UNBUFFERED) } }
+                        override fun onViewDetachedFromWindow(v: android.view.View) { v.requestUnbufferedDispatch(android.view.InputDevice.SOURCE_CLASS_NONE) }
+                    })
                     holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(h: SurfaceHolder) { surface = h }
+                        override fun surfaceCreated(h: SurfaceHolder) { surface = h; surfaces++ }
                         override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {}
-                        override fun surfaceDestroyed(h: SurfaceHolder) { surface = null }
+                        override fun surfaceDestroyed(h: SurfaceHolder) { surface = null; stopStream() }
                     })
                 }
             },
@@ -624,48 +665,24 @@ fun StreamScreen(
             } else Modifier.fillMaxSize(),
         )
         // the PC's pointer (desktop capture leaves it out; the host sends it separately)
-        if (streaming != null && pic != null) {
-            val cur by remember(pipe) { pipe?.cursor ?: MutableStateFlow(Cursor(0, 0, false)) }.collectAsState()
-            val shape = cursorShape
-            val sx = pic.w.toFloat() / streaming.w; val sy = pic.h.toFloat() / streaming.h
-            // trackpad moves draw the pointer here at once; the PC's report takes over once the finger rests
-            val latest by rememberUpdatedState(cur)
-            LaunchedEffect(cur) { pointer.host(cur, android.os.SystemClock.uptimeMillis()) }
-            val local = pointer.shown
-            LaunchedEffect(local) { if (local != null) { delay(LocalPointer.SETTLE_MS + 50); pointer.host(latest, android.os.SystemClock.uptimeMillis()) } }
-            val at = local ?: cur
-            // zoomed trackpad: the view follows the pointer
-            LaunchedEffect(at, toolbar.trackpad) {
-                if (toolbar.trackpad && zoom.isZoomed && at.visible)
-                    zoom.follow(pic.left + at.x * sx, pic.top + at.y * sy, minOf(box.width, box.height) * 0.12f)
-            }
-            Canvas(Modifier.fillMaxSize()) {
-                val cur = at
-                if (!cur.visible || hardwarePointerInView) return@Canvas
-                withTransform({ translate(zoom.tx, zoom.ty); scale(zoom.scale, zoom.scale, Offset.Zero) }) {
-                if (shape != null) {
-                    val img = shape.image
-                    drawImage(img, dstOffset = IntOffset((pic.left + (cur.x - shape.hx) * sx).toInt(), (pic.top + (cur.y - shape.hy) * sy).toInt()),
-                        dstSize = IntSize(maxOf(1, (img.width * sx).toInt()), maxOf(1, (img.height * sy).toInt())))
-                } else {
-                    drawCircle(Color.White, 6.dp.toPx() / zoom.scale, Offset(pic.left + cur.x * sx, pic.top + cur.y * sy))
-                }
-                }
-            }
-        }
+        if (streaming != null && pic != null) HostCursor(pipe, pointer, cursorShape, streaming, pic, zoom, toolbar, box) { hardwarePointerInView }
         // touch input over the whole screen
         if (!inPip && streaming != null && pic != null) {
             // A mouse over the picture shows the host's pointer as this device's own (HostPointer), or
             // none while the host hides it; after a moment hidden (a game) the mouse is captured and
             // sends movements until the host shows its pointer again.
-            val hostCur by remember(pipe) { pipe?.cursor ?: MutableStateFlow(Cursor(0, 0, false)) }.collectAsState()
+            // Only what changes the screen is read here: a moving pointer must not recompose the stream.
+            val hostCur = remember(pipe) { pipe?.cursor ?: MutableStateFlow(Cursor(0, 0, false)) }.collectAsState()
+            val hostVisible by remember(hostCur) { derivedStateOf { hostCur.value.visible } }
             val cursorKnown by remember(pipe) { pipe?.cursorKnown ?: MutableStateFlow(false) }.collectAsState()
             var cursorEverShown by remember(pipe) { mutableStateOf(false) }
-            LaunchedEffect(hostCur.visible) { if (hostCur.visible) cursorEverShown = true }
+            LaunchedEffect(hostVisible) { if (hostVisible) cursorEverShown = true }
             // A pointer on another of the host's screens is hidden here, but no game asked for the mouse.
-            val elsewhere = LetterboxEscape.offScreen(hostCur.x, hostCur.y, streaming.w, streaming.h)
-            LaunchedEffect(hostCur.visible, cursorKnown, cursorEverShown, hardwarePointerInView, elsewhere) {
-                if (hostCur.visible || !cursorKnown || !cursorEverShown || elsewhere) capture.setHostRelative(false)
+            val elsewhere by remember(hostCur, streaming.w, streaming.h) {
+                derivedStateOf { LetterboxEscape.offScreen(hostCur.value.x, hostCur.value.y, streaming.w, streaming.h) }
+            }
+            LaunchedEffect(hostVisible, cursorKnown, cursorEverShown, hardwarePointerInView, elsewhere) {
+                if (hostVisible || !cursorKnown || !cursorEverShown || elsewhere) capture.setHostRelative(false)
                 else if (hardwarePointerInView) {
                     delay(HostPointer.HIDDEN_MS)
                     // Not in the middle of a drag: capturing lets go of the held button. Windows
@@ -682,8 +699,8 @@ fun StreamScreen(
             val shapeNow = cursorShape
             val hoverIcon = when {
                 !hardwarePointerInView || !cursorKnown -> androidx.compose.ui.input.pointer.PointerIcon.Default
-                !hostCur.visible && (!cursorEverShown || elsewhere) -> androidx.compose.ui.input.pointer.PointerIcon.Default
-                !hostCur.visible -> androidx.compose.ui.input.pointer.PointerIcon(
+                !hostVisible && (!cursorEverShown || elsewhere) -> androidx.compose.ui.input.pointer.PointerIcon.Default
+                !hostVisible -> androidx.compose.ui.input.pointer.PointerIcon(
                     android.view.PointerIcon.getSystemIcon(ctx, android.view.PointerIcon.TYPE_NULL))
                 // "This device's look": the system's own pointer of the same kind.
                 shapeNow != null && deviceCursors && HostPointer.systemType(shapeNow.name) != null ->
@@ -692,10 +709,11 @@ fun StreamScreen(
                 shapeNow != null -> androidx.compose.ui.input.pointer.PointerIcon(hostPointer.icon(shapeNow, iconStep / 8f))
                 else -> androidx.compose.ui.input.pointer.PointerIcon.Default
             }
-            Box(Modifier.fillMaxSize().pointerHoverIcon(hoverIcon).freeMouse(
+            val touchpad = remember { TouchpadWatch() }
+            Box(Modifier.fillMaxSize().pointerHoverIcon(hoverIcon).motionEventSpy(touchpad::see).freeMouse(
                 androidx.compose.ui.geometry.Rect(pic.left.toFloat(),pic.top.toFloat(),(pic.left+pic.w).toFloat(),(pic.top+pic.h).toFloat()),
-                zoom,desktop,{capture.forwarding},{hardwarePointerInView=it;capture.pointerInPicture(it)},{capture.pictureClicked()}
-            ).pointerInput(toolbar.trackpad, pic) {
+                zoom,desktop,{capture.forwarding},{hardwarePointerInView=it;capture.pointerInPicture(it)},{capture.pictureClicked()},touchpad
+            ).pointerInput(toolbar.trackpad, pic, pointer, streaming.w, streaming.h) {
                 kotlinx.coroutines.coroutineScope {
                     val gestures = this
                     var hold: Job? = null
@@ -707,7 +725,8 @@ fun StreamScreen(
                         awaitPointerEventScope {
                             while (true) {
                                 val e = awaitPointerEvent()
-                                if (e.changes.any { it.type == androidx.compose.ui.input.pointer.PointerType.Mouse }) continue
+                                if (e.changes.any { it.type == androidx.compose.ui.input.pointer.PointerType.Mouse } || touchpad.active) continue
+                                if (e.touchesTaken()) { view = false; hold?.cancel(); emit(trackpad.cancel() + direct.cancel()); continue }
                                 hardwarePointerInView = false
                                 val t = e.changes.firstOrNull()?.uptimeMillis ?: 0L
                                 val down = e.changes.filter { it.pressed }
@@ -786,9 +805,15 @@ fun StreamScreen(
                 TypingField(send, toolbar.bar) { toolbar.barTick++ }
             }
         }
-        (ui as? StreamUi.Failed)?.let { f ->
+        ((ui as? StreamUi.Failed) ?: connectionFailure(agent, wasOnline, rideOver)?.takeIf { front }?.let { StreamUi.Failed(it, "") })?.let { f ->
             if (!front) { LaunchedEffect(f) { onBack() }; return@let }
-            Failure(f, retry = { attempt++ }, back = onBack)
+            Failure(f, retry = {
+                attempt++
+                if (agent !is AgentState.Online) {
+                    rideOver = false; wasOnline = false
+                    scope.launch { session.conn.hello(session.pc.token, android.os.Build.MODEL) }
+                }
+            }, back = onBack)
         }
     }
 }
@@ -803,6 +828,9 @@ internal fun Failure(f: StreamUi.Failed, retry: () -> Unit, back: () -> Unit) {
         "busy" -> R.string.pcr_s2_err_busy
         "connection_limit" -> R.string.secpar_connection_limit
         "no_decoder" -> R.string.pcr_s2_err_no_decoder
+        "unreachable" -> R.string.pcr_conn_unreachable
+        "removed" -> R.string.pcr_conn_revoked
+        "cert" -> R.string.pcr_cert_mismatch
         else -> R.string.pcr_s2_err_timeout
     }
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
@@ -822,6 +850,51 @@ internal fun Failure(f: StreamUi.Failed, retry: () -> Unit, back: () -> Unit) {
             }
         }
     }
+}
+
+/** The computer's pointer over the picture. On its own, so a moving pointer redraws only this. */
+@Composable
+private fun HostCursor(pipe: PrsPipeline?, pointer: LocalPointer, shape: HostPointer.Shape?, streaming: StreamUi.Streaming, pic: Pic,
+    zoom: ZoomPan, toolbar: ToolbarState, box: IntSize, mouseHere: () -> Boolean) {
+    val cur by remember(pipe) { pipe?.cursor ?: MutableStateFlow(Cursor(0, 0, false)) }.collectAsState()
+    val sx = pic.w.toFloat() / streaming.w; val sy = pic.h.toFloat() / streaming.h
+    // trackpad moves draw the pointer here at once; the PC's report takes over once the finger rests
+    val latest by rememberUpdatedState(cur)
+    LaunchedEffect(cur) { pointer.host(cur, android.os.SystemClock.uptimeMillis()) }
+    val local = pointer.shown
+    LaunchedEffect(local) { if (local != null) { delay(LocalPointer.SETTLE_MS + 50); pointer.host(latest, android.os.SystemClock.uptimeMillis()) } }
+    val at = local ?: cur
+    // zoomed trackpad: the view follows the pointer
+    LaunchedEffect(at, toolbar.trackpad) {
+        if (toolbar.trackpad && zoom.isZoomed && at.visible)
+            zoom.follow(pic.left + at.x * sx, pic.top + at.y * sy, minOf(box.width, box.height) * 0.12f)
+    }
+    Canvas(Modifier.fillMaxSize()) {
+        val cur = at
+        if (!cur.visible || mouseHere()) return@Canvas
+        withTransform({ translate(zoom.tx, zoom.ty); scale(zoom.scale, zoom.scale, Offset.Zero) }) {
+        if (shape != null) {
+            val img = shape.image
+            drawImage(img, dstOffset = IntOffset((pic.left + (cur.x - shape.hx) * sx).toInt(), (pic.top + (cur.y - shape.hy) * sy).toInt()),
+                dstSize = IntSize(maxOf(1, (img.width * sx).toInt()), maxOf(1, (img.height * sy).toInt())))
+        } else {
+            drawCircle(Color.White, 6.dp.toPx() / zoom.scale, Offset(pic.left + cur.x * sx, pic.top + cur.y * sy))
+        }
+        }
+    }
+}
+
+/**
+ * What to say when the control connection is why nothing streams, or null while it may still come by
+ * itself: a first connection that failed isn't tried again, a lost one is for as long as the page is open.
+ */
+internal fun connectionFailure(agent: AgentState, wasOnline: Boolean, rideOver: Boolean): String? = when ((agent as? AgentState.Failed)?.reason) {
+    null -> "unreachable".takeIf { rideOver && agent is AgentState.Connecting }
+    com.pcremote.agent.FailReason.UNREACHABLE -> "unreachable".takeIf { rideOver || !wasOnline }
+    com.pcremote.agent.FailReason.DISCONNECTED -> null // the page is closing
+    com.pcremote.agent.FailReason.REVOKED, com.pcremote.agent.FailReason.UNAUTHORIZED -> "removed"
+    com.pcremote.agent.FailReason.CERT_MISMATCH -> "cert"
+    else -> "unreachable"
 }
 
 private data class Pic(val left: Int, val top: Int, val w: Int, val h: Int)
@@ -884,6 +957,10 @@ private fun savedDisplay(ctx: Context, pcId: String) =
     ctx.getSharedPreferences("pcr_stream2", Context.MODE_PRIVATE).getString("display_$pcId", "").orEmpty()
 private fun saveDisplay(ctx: Context, pcId: String, id: String) =
     ctx.getSharedPreferences("pcr_stream2", Context.MODE_PRIVATE).edit().putString("display_$pcId", id).apply()
+
+/** Touch and mouse, a captured mouse, a captured touchpad, controller sticks. */
+private const val UNBUFFERED = android.view.InputDevice.SOURCE_CLASS_POINTER or android.view.InputDevice.SOURCE_CLASS_TRACKBALL or
+    android.view.InputDevice.SOURCE_CLASS_POSITION or android.view.InputDevice.SOURCE_CLASS_JOYSTICK
 
 /** How long a running stream waits for its control connection to come back. */
 private const val RIDE_OUT_MS = 20_000L

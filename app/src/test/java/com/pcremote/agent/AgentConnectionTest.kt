@@ -78,6 +78,35 @@ class AgentConnectionTest {
         assertEquals(AgentState.Failed(FailReason.UNREACHABLE), c.state.value)
     }
 
+    @Test fun aCheckFindsADeadConnectionAndLeavesALiveOne() = runTest {
+        var alive = true
+        val f = FakeWs(mapOf("h1" to "ok")) { m -> if (m is Msg.Ping) (if (alive) listOf(Msg.Pong) else emptyList()) else server(m) }
+        val c = conn(f)
+        c.hello("good", "Pixel")
+        c.check(); advanceTimeBy(5_000); runCurrent()
+        assertEquals(1, f.opened.size)
+        alive = false
+        c.check(); advanceTimeBy(5_500); runCurrent()
+        assertEquals("connected again", 2, f.opened.size)
+        assertTrue(c.state.value is AgentState.Online)
+        c.close()
+    }
+
+    @Test fun aNewNetworkEndsTheWaitToReconnect() = runTest {
+        val reach = mutableMapOf("h1" to "ok")
+        val f = FakeWs(reach, server)
+        val c = conn(f, listOf("h1"))
+        c.hello("good", "Pixel")
+        reach.clear()
+        f.live!!.drop()
+        advanceTimeBy(9_000); runCurrent()
+        assertEquals(AgentState.Failed(FailReason.UNREACHABLE), c.state.value)
+        reach["h1"] = "ok"
+        c.check(); runCurrent()
+        assertTrue(c.state.value is AgentState.Online)
+        c.close()
+    }
+
     @Test fun certMismatchStopsImmediately() = runTest {
         val f = FakeWs(mapOf("h1" to "mismatch", "h2" to "ok"), server)
         val c = conn(f)

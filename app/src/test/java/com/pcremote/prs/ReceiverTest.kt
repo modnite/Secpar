@@ -209,6 +209,14 @@ class ReceiverTest {
         val times: MutableList<Long> = java.util.Collections.synchronizedList(ArrayList())
         override fun send(b: ByteArray) { times += System.nanoTime(); sent += b }
         override fun receive(buf: ByteArray, timeoutMs: Int) = -1
+        var confirms = 0
+        var lost = 0
+        var relayOpen = false
+        override fun confirm() { confirms++ }
+        var ownRelay = false
+        override fun lost(): Boolean { lost++; return ownRelay }
+        override fun otherPathReady() = relayOpen
+        override fun sendOther(b: ByteArray) { sent += b }
         override fun close() {}
     }
 
@@ -216,7 +224,13 @@ class ReceiverTest {
     private val host = Crypt(key, 99)
     private val t = FakeTransport()
     private val frames = ArrayList<Frame>()
-    private val r = Receiver(t, Crypt(key, 99), object : ReceiverListener { override fun onFrame(f: Frame) { frames += f } }, clock = { camAt })
+    private val gone = ArrayList<Boolean>()
+    private var silent = 0
+    private val r = Receiver(t, Crypt(key, 99), object : ReceiverListener {
+        override fun onFrame(f: Frame) { frames += f }
+        override fun onSilent() { silent++ }
+        override fun onGone(answered: Boolean) { gone += answered }
+    }, clock = { camAt })
     private var camAt = 0L
     private var hostSeq = 0
 
@@ -442,8 +456,16 @@ class ReceiverTest {
         assertTrue(probesBetween(5_100_000, 6_100_000) >= 5)
     }
 
+    @Test fun anOvertakenPointerReportIsDropped() {
+        fun cursor(x: Int, seq: Int) = fromHost(Header(Prs.CURSOR), java.nio.ByteBuffer.allocate(5).putShort(x.toShort()).putShort(7).put(1).array(), 0, seq)
+        cursor(10, 5); cursor(30, 7); cursor(20, 6)
+        assertEquals(Cursor(30, 7, true), r.cursor.value)
+        cursor(40, 8)
+        assertEquals(40, r.cursor.value.x)
+    }
+
     @Test fun sendsLastThreeEvents() {
-        for (dx in 1..4) r.sendInput(Msg.MouseMove(dx, 0))
+        for (dx in 1..4) { r.sendInput(Msg.MouseMove(dx, 0)); camAt += 4_000 }
         r.flush()
         val sent = sentOf(Prs.INPUT).map { Json.parseToJsonElement(String(it.second)).jsonArray }
         assertEquals(listOf(1, 2, 3, 3), sent.map { it.size })
@@ -475,6 +497,79 @@ class ReceiverTest {
         r.step(1_000_000)
         assertEquals(1, r.stats.value.audioMissing)
         assertEquals(1, r.stats.value.audioReordered)
+    }
+
+    private fun answer(sentUs: Long, now: Long, flags: Int = 0) =
+        fromHost(Header(Prs.PROBE, flags = flags), ByteBuffer.allocate(16).putLong(now).putLong(sentUs).array(), now)
+
+    @Test fun aDeadPathIsLookedForAgainAndThenGivenUp() {
+        r.watch(0); answer(1_000, 2_000)
+        r.watch(1_900_000); assertEquals(0, t.lost)
+        r.watch(2_100_000); r.watch(2_200_000)
+        assertEquals("every address once", 1, t.lost); assertEquals(1, silent)
+        // The new way answers: the stream stays there, and what was missed is painted again.
+        r.step(2_200_000); answer(2_200_000, 2_250_000); r.flush()
+        assertEquals(2, t.confirms); assertEquals(1, sentOf(Prs.IDR).size)
+        r.watch(4_000_000); assertEquals(1, t.lost)
+        r.watch(9_300_000); r.watch(9_400_000)
+        assertEquals("told once", listOf(true), gone)
+    }
+
+    @Test fun packetsThatStillComeDoNotHideThatNothingGetsThere() {
+        val sound = ByteBuffer.allocate(9).putLong(1L).put(1).array()
+        r.watch(0); answer(1_000, 2_000)
+        for (i in 1..40) { fromHost(Header(Prs.AUDIO, frameId = i), sound, i * 100_000L); r.watch(i * 100_000L) }
+        assertEquals(1, t.lost)
+        val before = t.confirms
+        fromHost(Header(Prs.AUDIO, frameId = 41), sound, 4_100_000); answer(2_500_000, 4_100_000)
+        assertEquals("sent before the search began", before, t.confirms)
+        answer(4_000_000, 4_150_000)
+        assertEquals(before + 1, t.confirms)
+    }
+
+    @Test fun aNewNetworkIsTriedAtOnceAndNoAnswerAtAllIsTold() {
+        r.networkChanged(); r.step(0); assertEquals("nothing found yet", 0, t.lost)
+        r.watch(0); r.watch(19_000_000); assertTrue(gone.isEmpty())
+        r.watch(20_000_000); assertEquals(listOf(false), gone)
+        answer(1_000, 20_000_000)
+        r.networkChanged(); r.step(20_010_000); assertEquals(1, t.lost)
+    }
+
+    @Test fun aRelayOpenedOnTheOldNetworkIsNotWaitedForLong() {
+        r.watch(0); answer(1_000, 2_000)
+        t.ownRelay = true
+        r.networkChanged(); r.step(100_000)
+        r.watch(2_000_000); assertTrue(gone.isEmpty())
+        r.watch(2_700_000); assertEquals(listOf(true), gone)
+    }
+
+    @Test fun aRelayThatStillAnswersAfterANetworkChangeStays() {
+        r.watch(0); answer(1_000, 2_000)
+        t.ownRelay = true
+        r.networkChanged(); r.step(100_000); answer(100_000, 150_000)
+        r.watch(2_900_000); assertTrue(gone.isEmpty())
+    }
+
+    /** The relay's answers take numbers from the stream's own count: each one read as a lost packet. */
+    @Test fun pathTestAnswersAreNotLoss() {
+        val sound = ByteBuffer.allocate(9).putLong(1L).put(1).array()
+        r.pathTest = true; t.relayOpen = true
+        packetize(1, true, ByteArray(100)).forEach { (h, d) -> fromHost(h, d, 1_000) }
+        var id = 0
+        fun some(now: Long) = repeat(10) { fromHost(Header(Prs.AUDIO, frameId = id++), sound, now) }
+        some(1_100_000); r.step(1_100_000)
+        // In its place, ahead of the packets before it, and after the report that misses it.
+        some(1_150_000); answer(1_100_000, 1_150_000, Prs.PATH_TEST); some(1_150_000); r.step(1_650_000)
+        assertEquals(0f, r.stats.value.downLossPct, 0f); r.step(2_150_000)
+        val late = hostSeq++
+        some(2_200_000); r.step(2_260_000)
+        fromHost(Header(Prs.PROBE, flags = Prs.PATH_TEST), ByteBuffer.allocate(16).putLong(1).putLong(2_150_000).array(), 2_270_000, late)
+        some(2_300_000); r.step(2_800_000)
+        assertEquals(0f, r.stats.value.downLossPct, 0f)
+        // A packet really lost still shows.
+        hostSeq += 2
+        some(2_900_000); r.step(3_400_000)
+        assertTrue(r.stats.value.downLossPct > 0f)
     }
 
 }

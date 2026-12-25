@@ -147,7 +147,7 @@ The same `dev.start`/`dev.ready`/`dev.stop` exchange with `"kind":"cam"`. The ho
 ```
 - Events use the same shapes as the agent input messages in `docs/protocol.md` (`mouse.*`, `key`, `text`, `pad`), plus `"i"`: a per-session increasing event id. Hosts apply `pad` and `pad.off` to the same virtual controllers as the agent connection (Windows and Linux).
 - Every packet carries the newest event plus the previous two (so each event is sent 3×), and the host applies each `i` only once. `mouse.move` is relative, so duplicates must never be re-applied.
-- Presses and releases (`key`, `mouse.button`, `text`, `pad.off`) stay in every INPUT packet for 300 ms, at most eight of them.
+- Presses and releases (`key`, `mouse.button`, `text`, `pad.off`) stay in every INPUT packet for 300 ms, and with hosts that send `input` until it has reached them (at most 10 s), at most eight of them.
 - When nothing newer is sent, the newest events go again 20, 60, 140 and 300 ms after a press, release or `pad`. After that the client compares each PROBE answer's `input` with its newest `i`, and sends again while the host is behind, for up to 10 s.
 
 ### REPORT (phone→host, every 100 ms)

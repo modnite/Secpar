@@ -19,8 +19,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
 import com.pcremote.MainActivity
 import com.pcremote.agent.Msg
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Android events from physical controllers into [PhysicalPads]. */
 object PadInput {
@@ -90,12 +90,19 @@ fun PhysicalPadsEffect(send: (Msg) -> Unit, incoming: Flow<Msg>?, enabled: Boole
         if (pads != null) manager.registerInputDeviceListener(listener, null)
         onDispose {
             if (pads != null) manager.unregisterInputDeviceListener(listener)
+            // Rumble would otherwise run on for up to five seconds after leaving.
+            if (pads != null) for (id in firstId..PhysicalPads.MAX_ID) PadInput.rumble(pads, id, 0, 0)
             if (keepOnDispose) pads?.neutralize() else pads?.releaseAll()
             if (activity?.physicalPads === pads) activity?.physicalPads = null
         }
     }
     LaunchedEffect(pads) {
-        if (pads != null) while (true) { pads.flush(SystemClock.uptimeMillis()); delay(8) }
+        if (pads != null) while (true) {
+            // Asleep until a controller does something or a state is due again.
+            pads.flush(SystemClock.uptimeMillis())
+            val next = pads.nextMs(SystemClock.uptimeMillis())
+            if (next == null) pads.changed.receive() else withTimeoutOrNull(next) { pads.changed.receive() }
+        }
     }
     LaunchedEffect(pads, incoming) {
         if (pads != null) incoming?.collect { m -> if (m is Msg.Rumble) PadInput.rumble(pads, m.id, m.lo, m.hi) }
