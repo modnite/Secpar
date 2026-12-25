@@ -22,6 +22,8 @@ pub struct Settings {
     pub files_dir:String,
     /// While streaming, Win, Alt+Tab, Alt+F4 and the like go to the host (Windows keyboard hook).
     pub system_keys:bool,
+    /// On a Mac: Cmd+C goes out as Ctrl+C. Off, Command is the Windows key.
+    pub command_as_control:bool,
     /// Modifiers of the client's own hotkeys during a stream. The last key picks the action.
     pub escape:keys::EscapeKeys,
     /// What controllers appear as on the host: `x360`, `ds4`, `dualsense` or `ns2pro`.
@@ -56,7 +58,7 @@ pub struct Settings {
     #[serde(skip)] note:String,
 }
 impl Default for Settings {
-    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),cam_height:720,mic_cleaning:crate::mic::Cleaning::default(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,stats_pinned:false,mac_keys_allowed:false,active_decoder:None,note:String::new()}}
+    fn default()->Self {Self{command_as_control:true,width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),cam_height:720,mic_cleaning:crate::mic::Cleaning::default(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,stats_pinned:false,mac_keys_allowed:false,active_decoder:None,note:String::new()}}
 }
 /// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
 pub(crate) const CONTROLLERS:[(&str,&str);3]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense")];
@@ -204,6 +206,10 @@ impl Settings {
         });
         design::group(ui,"Keyboard and mouse",|ui| {
             design::tip(ui,if cfg!(target_os="macos") {"Cmd+Tab, Cmd+Space and the like go to the other computer while you stream."} else {"Win, Alt+Tab, Alt+F4 and the like go to the other computer while you stream."},|ui|design::switch_row(ui,&mut self.system_keys,"Send system shortcuts"));
+            #[cfg(target_os="macos")]
+            if let Some(i)=design::tip(ui,"Control makes Cmd+C, Cmd+V and Cmd+Z work as on a Mac. The right Command key is always the Windows key.",|ui|design::choice_row(ui,"client-command","Command key",&["Control","Windows key"],usize::from(!self.command_as_control))) {
+                self.command_as_control=i==0;
+            }
             let width=design::value_width(ui);
             design::tip(ui,"Hold these to get your keyboard and mouse back during a stream.",|ui|design::row(ui,"Release keys",|ui| {
                 egui::ComboBox::from_id_salt("client-escape").icon(design::chevron).width(design::fit(ui,width,&(self.escape.label()).to_string())).selected_text(self.escape.label()).show_ui(ui,|ui| {

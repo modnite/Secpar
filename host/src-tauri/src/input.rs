@@ -2,7 +2,7 @@
 
 use crate::proto::ClientMsg;
 use secpar_host_core::pen::{AsMouse, Pen};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -37,7 +37,8 @@ pub enum Ev {
     Button { b: Btn, down: bool },
     Wheel(i32),
     HWheel(i32),
-    Key { vk: u16, down: bool },
+    /// `pos`: pressed by position; the active layout decides what it types.
+    Key { vk: u16, down: bool, pos: Option<u8> },
     Unicode { unit: u16, down: bool },
     /// Ctrl+Alt+Del. Windows ignores it from SendInput, so it goes through SendSAS instead.
     Sas,
@@ -53,15 +54,20 @@ pub trait Emitter {
 
 #[derive(Default)]
 pub struct HeldSet {
-    keys: BTreeSet<u16>,
+    /// Keys down by name, and the position each was pressed with: it comes up with the same one.
+    keys: BTreeMap<u16, Option<u8>>,
     buttons: BTreeSet<Btn>,
 }
 
 impl HeldSet {
-    pub fn press_key(&mut self, vk: u16) -> bool {
-        self.keys.insert(vk)
+    pub fn press_key(&mut self, vk: u16, pos: Option<u8>) -> bool {
+        if self.keys.contains_key(&vk) {
+            return false;
+        }
+        self.keys.insert(vk, pos);
+        true
     }
-    pub fn release_key(&mut self, vk: u16) -> bool {
+    pub fn release_key(&mut self, vk: u16) -> Option<Option<u8>> {
         self.keys.remove(&vk)
     }
     pub fn press_button(&mut self, b: Btn) -> bool {
@@ -75,7 +81,7 @@ impl HeldSet {
     }
     /// Ctrl and Alt both held, either side.
     pub fn ctrl_alt(&self) -> bool {
-        let any = |vks: [u16; 3]| vks.iter().any(|v| self.keys.contains(v));
+        let any = |vks: [u16; 3]| vks.iter().any(|v| self.keys.contains_key(v));
         any([0x11, 0xA2, 0xA3]) && any([0x12, 0xA4, 0xA5])
     }
 }
@@ -83,6 +89,12 @@ impl HeldSet {
 /// Keys a keyboard does not repeat: modifiers and locks.
 fn repeats(vk: u16) -> bool {
     !matches!(vk, 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0x90 | 0x91 | 0xA0..=0xA5)
+}
+
+/// The positions whose key depends on the layout: digits, letters and the marks around them. The rest
+/// of the keyboard goes by name, where nothing can differ.
+fn types(pos: u8) -> bool {
+    matches!(pos, 0x02..=0x0D | 0x10..=0x1B | 0x1E..=0x29 | 0x2B..=0x35 | 0x56)
 }
 
 /// This computer's own key repeat: delay before the first repeat, then the time between repeats.
@@ -110,7 +122,7 @@ struct Typematic {
 #[derive(Default)]
 struct TypematicState {
     /// The key repeating, when its next repeat is due, and when it started.
-    key: Option<(u16, Instant, Instant)>,
+    key: Option<((u16, Option<u8>), Instant, Instant)>,
     stop: bool,
 }
 /// A lost key-up must not type forever.
@@ -129,7 +141,7 @@ impl Typematic {
                     if s.stop {
                         return;
                     }
-                    let Some((vk, next, since)) = s.key else {
+                    let Some(((vk, pos), next, since)) = s.key else {
                         s = wake.wait(s).unwrap();
                         continue;
                     };
@@ -144,23 +156,23 @@ impl Typematic {
                     }
                     // Behind by more than a beat (a busy computer): carry on from now rather than catch up.
                     let after = if next + every <= now { now + every } else { next + every };
-                    s.key = Some((vk, after, since));
+                    s.key = Some(((vk, pos), after, since));
                     // Emit under the state lock: a key-up that stops the repeat waits for it, so no
                     // repeat can follow the key's release.
-                    e.lock().unwrap().emit(&[Ev::Key { vk, down: true }]);
+                    e.lock().unwrap().emit(&[Ev::Key { vk, down: true, pos }]);
                 }
             })
             .ok();
         Typematic { state, thread }
     }
-    fn set(&self, key: Option<u16>, delay: Duration) {
+    fn set(&self, key: Option<(u16, Option<u8>)>, delay: Duration) {
         let (lock, wake) = &*self.state;
         let now = Instant::now();
-        lock.lock().unwrap().key = key.map(|vk| (vk, now + delay, now));
+        lock.lock().unwrap().key = key.map(|key| (key, now + delay, now));
         wake.notify_one();
     }
     fn current(&self) -> Option<u16> {
-        self.state.0.lock().unwrap().key.map(|(vk, ..)| vk)
+        self.state.0.lock().unwrap().key.map(|((vk, _), ..)| vk)
     }
 }
 impl Drop for Typematic {
@@ -245,7 +257,8 @@ impl<E: Emitter + Send + 'static> Input<E> {
                 if *down { self.held.press_button(b) } else { self.held.release_button(b) };
                 self.e.emit(&[Ev::Button { b, down: *down }])
             }
-            ClientMsg::Key { vk, down } => {
+            ClientMsg::Key { vk, down, pos } => {
+                let pos = pos.filter(|pos| types(*pos));
                 let vk = u16::try_from(*vk).ok().filter(|v| (1..=254).contains(v)).ok_or("bad_request")?;
                 if *down {
                     // Delete with Ctrl and Alt held: the secure attention sequence, not a key.
@@ -254,28 +267,29 @@ impl<E: Emitter + Send + 'static> Input<E> {
                         return Ok(());
                     }
                     // The client's own repeat of a held key: this computer repeats it already.
-                    if !self.held.press_key(vk) {
+                    if !self.held.press_key(vk, pos) {
                         return Ok(());
                     }
-                    self.e.emit(&[Ev::Key { vk, down: true }]);
+                    self.e.emit(&[Ev::Key { vk, down: true, pos }]);
                     // Only the last key pressed repeats, as on a real keyboard.
-                    self.typematic.set(repeats(vk).then_some(vk), self.delay);
+                    self.typematic.set(repeats(vk).then_some((vk, pos)), self.delay);
                 } else {
                     // A Delete that went out as Ctrl+Alt+Del was never pressed here.
-                    if !self.held.release_key(vk) && vk == 0x2E {
+                    let held = self.held.release_key(vk);
+                    if held.is_none() && vk == 0x2E {
                         return Ok(());
                     }
                     if self.typematic.current() == Some(vk) {
                         self.typematic.set(None, self.delay);
                     }
-                    self.e.emit(&[Ev::Key { vk, down: false }]);
+                    self.e.emit(&[Ev::Key { vk, down: false, pos: held.unwrap_or(pos) }]);
                 }
             }
             ClientMsg::Text { s } => {
                 let mut evs = Vec::new();
                 for ch in s.chars().filter(|c| *c != '\r') {
                     if ch == '\n' {
-                        evs.extend([Ev::Key { vk: 0x0D, down: true }, Ev::Key { vk: 0x0D, down: false }]);
+                        evs.extend([Ev::Key { vk: 0x0D, down: true, pos: None }, Ev::Key { vk: 0x0D, down: false, pos: None }]);
                     } else {
                         for unit in ch.encode_utf16(&mut [0; 2]) {
                             evs.extend([Ev::Unicode { unit: *unit, down: true }, Ev::Unicode { unit: *unit, down: false }]);
@@ -298,7 +312,7 @@ impl<E: Emitter + Send + 'static> Input<E> {
         let evs: Vec<Ev> = held
             .keys
             .into_iter()
-            .map(|vk| Ev::Key { vk, down: false })
+            .map(|(vk, pos)| Ev::Key { vk, down: false, pos })
             .chain(held.buttons.into_iter().map(|b| Ev::Button { b, down: false }))
             .collect();
         if !evs.is_empty() {
@@ -444,7 +458,10 @@ fn to_input(ev: &Ev) -> INPUT {
             };
             mouse(0, 0, data, flags)
         }
-        Ev::Key { vk, down } => {
+        Ev::Key { pos: Some(pos), down, .. } => {
+            key(0, u16::from(pos), if down { KEYEVENTF_SCANCODE } else { KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP })
+        }
+        Ev::Key { vk, down, pos: None } => {
             // SAFETY: pure lookup in the active keyboard layout.
             let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
             let mut f = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
@@ -483,19 +500,19 @@ mod tests {
     }
 
     fn keys(rec: &Rec) -> Vec<(u16, bool)> {
-        rec.0.lock().unwrap().iter().filter_map(|e| match *e { Ev::Key { vk, down } => Some((vk, down)), _ => None }).collect()
+        rec.0.lock().unwrap().iter().filter_map(|e| match *e { Ev::Key { vk, down, .. } => Some((vk, down)), _ => None }).collect()
     }
 
     #[test]
     fn a_held_key_repeats_here_and_client_repeats_are_dropped() {
         let rec = Rec::default();
         let mut i = Input::with_timing(rec.clone(), Rect::default(), Duration::from_millis(60), Duration::from_millis(20));
-        i.handle(&ClientMsg::Key { vk: 0x08, down: true }).unwrap();
+        i.handle(&ClientMsg::Key { vk: 0x08, down: true, pos: None }).unwrap();
         // A client that does send repeats: none of them reach the computer twice.
-        i.handle(&ClientMsg::Key { vk: 0x08, down: true }).unwrap();
+        i.handle(&ClientMsg::Key { vk: 0x08, down: true, pos: None }).unwrap();
         assert_eq!(keys(&rec), vec![(0x08, true)]);
         std::thread::sleep(Duration::from_millis(150));
-        i.handle(&ClientMsg::Key { vk: 0x08, down: false }).unwrap();
+        i.handle(&ClientMsg::Key { vk: 0x08, down: false, pos: None }).unwrap();
         let got = keys(&rec);
         let repeats = got.iter().filter(|k| **k == (0x08, true)).count();
         assert!(repeats >= 3, "repeated after the delay: {got:?}");
@@ -505,16 +522,32 @@ mod tests {
     }
 
     #[test]
+    fn a_key_pressed_by_position_repeats_and_comes_up_by_it() {
+        let rec = Rec::default();
+        let mut i = Input::with_timing(rec.clone(), Rect::default(), Duration::from_millis(30), Duration::from_millis(10));
+        let all = |pos| rec.0.lock().unwrap().iter().all(|e| matches!(e, Ev::Key { pos: p, .. } if *p == pos));
+        i.handle(&ClientMsg::Key { vk: 0x51, down: true, pos: Some(0x10) }).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        // Let go without a position, as when nothing is heard from the client.
+        i.handle(&ClientMsg::Key { vk: 0x51, down: false, pos: None }).unwrap();
+        assert!(all(Some(0x10)) && keys(&rec).last() == Some(&(0x51, false)));
+        // Only keys that a layout moves: Enter goes by name.
+        rec.0.lock().unwrap().clear();
+        i.handle(&ClientMsg::Key { vk: 0x0D, down: true, pos: Some(0x1C) }).unwrap();
+        assert!(all(None));
+    }
+
+    #[test]
     fn modifiers_do_not_repeat_and_a_new_key_takes_over() {
         let rec = Rec::default();
         let mut i = Input::with_timing(rec.clone(), Rect::default(), Duration::from_millis(30), Duration::from_millis(10));
-        i.handle(&ClientMsg::Key { vk: 0xA0, down: true }).unwrap();
+        i.handle(&ClientMsg::Key { vk: 0xA0, down: true, pos: None }).unwrap();
         std::thread::sleep(Duration::from_millis(80));
         assert_eq!(keys(&rec), vec![(0xA0, true)]);
-        i.handle(&ClientMsg::Key { vk: 0x41, down: true }).unwrap();
-        i.handle(&ClientMsg::Key { vk: 0x42, down: true }).unwrap();
+        i.handle(&ClientMsg::Key { vk: 0x41, down: true, pos: None }).unwrap();
+        i.handle(&ClientMsg::Key { vk: 0x42, down: true, pos: None }).unwrap();
         std::thread::sleep(Duration::from_millis(80));
-        i.handle(&ClientMsg::Key { vk: 0x41, down: false }).unwrap();
+        i.handle(&ClientMsg::Key { vk: 0x41, down: false, pos: None }).unwrap();
         std::thread::sleep(Duration::from_millis(40));
         drop(i);
         let got = keys(&rec);
@@ -527,7 +560,7 @@ mod tests {
         let rec = Rec::default();
         let mut i = Input::with_timing(rec.clone(), Rect::default(), Duration::from_secs(5), Duration::from_secs(5));
         for (vk, down) in [(0xA2, true), (0xA4, true), (0x2E, true), (0x2E, false), (0xA4, false), (0xA2, false)] {
-            i.handle(&ClientMsg::Key { vk, down }).unwrap();
+            i.handle(&ClientMsg::Key { vk, down, pos: None }).unwrap();
         }
         let got = rec.0.lock().unwrap().clone();
         assert!(got.contains(&Ev::Sas), "{got:?}");
@@ -535,18 +568,18 @@ mod tests {
         // Delete alone is still Delete.
         let rec = Rec::default();
         let mut i = Input::with_timing(rec.clone(), Rect::default(), Duration::from_secs(5), Duration::from_secs(5));
-        i.handle(&ClientMsg::Key { vk: 0x2E, down: true }).unwrap();
-        i.handle(&ClientMsg::Key { vk: 0x2E, down: false }).unwrap();
+        i.handle(&ClientMsg::Key { vk: 0x2E, down: true, pos: None }).unwrap();
+        i.handle(&ClientMsg::Key { vk: 0x2E, down: false, pos: None }).unwrap();
         assert_eq!(keys(&rec), vec![(0x2E, true), (0x2E, false)]);
     }
 
     #[test]
     fn held_set_bookkeeping() {
         let mut h = HeldSet::default();
-        assert!(h.press_key(16));
-        assert!(!h.press_key(16), "repeat is not a new press");
-        assert!(h.release_key(16));
-        assert!(!h.release_key(16));
+        assert!(h.press_key(16, None));
+        assert!(!h.press_key(16, None), "repeat is not a new press");
+        assert!(h.release_key(16).is_some());
+        assert!(h.release_key(16).is_none());
         assert!(h.press_button(Btn::Left));
         assert!(h.release_button(Btn::Left));
         assert!(h.is_empty());
@@ -557,15 +590,15 @@ mod tests {
         let rec = Rec::default();
         {
             let mut i = Input::new(rec.clone());
-            i.handle(&ClientMsg::Key { vk: 16, down: true }).unwrap();
+            i.handle(&ClientMsg::Key { vk: 16, down: true, pos: None }).unwrap();
             i.handle(&ClientMsg::MouseButton { b: "left".into(), down: true }).unwrap();
-            i.handle(&ClientMsg::Key { vk: 65, down: true }).unwrap();
-            i.handle(&ClientMsg::Key { vk: 65, down: false }).unwrap();
+            i.handle(&ClientMsg::Key { vk: 65, down: true, pos: None }).unwrap();
+            i.handle(&ClientMsg::Key { vk: 65, down: false, pos: None }).unwrap();
             rec.0.lock().unwrap().clear();
         }
         assert_eq!(
             *rec.0.lock().unwrap(),
-            vec![Ev::Key { vk: 16, down: false }, Ev::Button { b: Btn::Left, down: false }]
+            vec![Ev::Key { vk: 16, down: false, pos: None }, Ev::Button { b: Btn::Left, down: false }]
         );
     }
 
@@ -590,8 +623,8 @@ mod tests {
                 Ev::Button { b: Btn::X2, down: false },
                 Ev::Unicode { unit: 'a' as u16, down: true },
                 Ev::Unicode { unit: 'a' as u16, down: false },
-                Ev::Key { vk: 0x0D, down: true },
-                Ev::Key { vk: 0x0D, down: false },
+                Ev::Key { vk: 0x0D, down: true, pos: None },
+                Ev::Key { vk: 0x0D, down: false, pos: None },
                 Ev::Unicode { unit: 0xD83D, down: true },
                 Ev::Unicode { unit: 0xD83D, down: false },
                 Ev::Unicode { unit: 0xDE00, down: true },
@@ -604,8 +637,8 @@ mod tests {
     fn rejects_bad_button_and_key() {
         let mut i = Input::new(Rec::default());
         assert_eq!(i.handle(&ClientMsg::MouseButton { b: "fourth".into(), down: true }), Err("bad_request"));
-        assert_eq!(i.handle(&ClientMsg::Key { vk: 0, down: true }), Err("bad_request"));
-        assert_eq!(i.handle(&ClientMsg::Key { vk: 256, down: true }), Err("bad_request"));
+        assert_eq!(i.handle(&ClientMsg::Key { vk: 0, down: true, pos: None }), Err("bad_request"));
+        assert_eq!(i.handle(&ClientMsg::Key { vk: 256, down: true, pos: None }), Err("bad_request"));
     }
 
     #[test]

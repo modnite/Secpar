@@ -44,6 +44,9 @@ mod input;
 mod host_cursor;
 mod letterbox;
 mod keys;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod command_key;
+mod layout;
 #[cfg(target_os="linux")]
 mod wayland_keys;
 #[cfg(target_os = "linux")]
@@ -75,6 +78,8 @@ mod tray;
 mod tray;
 #[cfg(any(target_os = "macos", test))]
 mod mac_update;
+#[cfg(target_os = "macos")]
+mod mac_menu;
 mod updates;
 mod logs;
 mod sources;
@@ -508,6 +513,8 @@ struct App {
     #[cfg(target_os="macos")]
     mac_keys: mac_keys::Keyboard,
     #[cfg(target_os="macos")]
+    mac_menu: mac_menu::Menu,
+    #[cfg(target_os="macos")]
     mac_hooked: bool,
     pads: gamepad::Runner,
     pad_unsupported: bool,
@@ -722,6 +729,8 @@ impl App {
             wayland_hooked: false,
             #[cfg(target_os="macos")]
             mac_keys: Default::default(),
+            #[cfg(target_os="macos")]
+            mac_menu: Default::default(),
             #[cfg(target_os="macos")]
             mac_hooked: false,
             pads: Default::default(),
@@ -1271,7 +1280,7 @@ impl App {
         }
         for event in events {
             match event {
-                wayland_keys::Output::Key(vk,down)=>self.send(Command::Input(serde_json::json!({"t":"key","vk":vk,"down":down}))),
+                wayland_keys::Output::Key(vk,down)=>self.send(Command::Input(layout::key(vk,down))),
                 wayland_keys::Output::Escape(action)=>self.escape(ctx,action),
             }
         }
@@ -1284,22 +1293,30 @@ impl App {
             keyboard_allowed:self.keyboard_allowed()}.yes();
         #[cfg(feature="ui-review")]
         let wanted=wanted && std::env::var_os("SECPAR_REVIEW_HOOK").is_some();
+        if self.stream_active() && self.focused {layout::look_now_and_then();}
+        self.mac_menu.update(wanted);
+        for message in self.input.command_as_control(self.client.command_as_control) {self.send(Command::Input(message));}
         let before=self.client.mac_keys_allowed;
-        let (active,events,notice)=self.mac_keys.update(wanted,self.client.escape,&mut self.client.mac_keys_allowed,ctx);
+        let (active,events,notice)=self.mac_keys.update(wanted,self.client.escape,self.client.command_as_control,&mut self.client.mac_keys_allowed,ctx);
         if self.client.mac_keys_allowed!=before {self.client.save();}
         if let Some(notice)=notice {self.notice=Some(notice.into());}
         if active!=self.mac_hooked {
             self.mac_hooked=active;
             for message in self.input.keys_to_hook(active){self.send(Command::Input(message));}
         }
+        self.mac_keys_out(ctx,events);
+        // The tap passes keys through when the window stops checking in.
+        if wanted {ctx.request_repaint_after(Duration::from_millis(250));}
+    }
+    /// What the tap took, in order.
+    #[cfg(target_os="macos")]
+    fn mac_keys_out(&mut self,ctx:&egui::Context,events:Vec<keys::Output>) {
         for event in events {
             match event {
-                keys::Output::Key(vk,down)=>self.send(Command::Input(serde_json::json!({"t":"key","vk":vk,"down":down}))),
+                keys::Output::Key(vk,down)=>self.send(Command::Input(layout::key(vk,down))),
                 keys::Output::Escape(action)=>self.escape(ctx,action),
             }
         }
-        // The tap passes keys through when the window stops checking in.
-        if wanted {ctx.request_repaint_after(Duration::from_millis(250));}
     }
     /// Keeps the Windows keyboard hook up exactly while the host should get every key.
     #[cfg(windows)]
@@ -1787,6 +1804,11 @@ impl eframe::App for App {
         if self.remote_keyboard && !self.input.enabled { self.input.free(); }
         let mut local = Vec::new();
         for event in std::mem::take(&mut raw.events) {
+            #[cfg(target_os="macos")]
+            if self.mac_hooked && matches!(event,UiEvent::PointerButton{pressed:true,..}|UiEvent::MouseWheel{..}) {
+                let keys=self.mac_keys.mouse();
+                self.mac_keys_out(ctx,keys);
+            }
             let hit = |pos:egui::Pos2| self.video_rect.is_some_and(|r| r.contains(pos)) &&
                 ctx.layer_id_at(pos)==self.video_layer;
             match &event {

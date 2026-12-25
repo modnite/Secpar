@@ -44,7 +44,14 @@ pub enum ClientMsg {
         dx: i32,
     },
     #[serde(rename = "key")]
-    Key { vk: u32, down: bool },
+    /// `vk`: the key by name. `pos`: where it sits (set 1 scan code), sent when the client's layout
+    /// isn't the US one, so that a Windows host reads it through its own layout.
+    Key {
+        vk: u32,
+        down: bool,
+        #[serde(default)]
+        pos: Option<u8>,
+    },
     #[serde(rename = "text")]
     Text { s: String },
     #[serde(rename = "pad")]
@@ -536,7 +543,7 @@ mod tests {
         );
         assert_eq!(
             c(r#"{"t":"key","vk":91,"down":true}"#),
-            ClientMsg::Key { vk: 91, down: true }
+            ClientMsg::Key { vk: 91, down: true, pos: None }
         );
         assert_eq!(
             c(r#"{"t":"text","s":"héllo"}"#),
@@ -773,7 +780,8 @@ mod tests {
             c(r#"{"t":"key","vk":13,"down":false,"rep":3}"#),
             ClientMsg::Key {
                 vk: 13,
-                down: false
+                down: false,
+                pos: None,
             }
         );
     }
