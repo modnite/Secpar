@@ -247,6 +247,45 @@ static void reject(unsigned codec, unsigned w, unsigned h, bool low, unsigned re
     if (all.size() > told + 5) healed("without the lost ones", codec, all, lost_from, told, w, h);
     secpar_qsv_close(e); drop(src);
 }
+// HEVC for a stream that keeps a picture every second to go back to: what it costs, and whether two losses
+// heal from the last one kept. `forget`: the older kept picture is given up when a new one is kept.
+static void kept(unsigned preset, unsigned refs, bool forget) {
+    const unsigned w = 1920, h = 1080, N = 240; mfxStatus q, i;
+    auto* e = custom(2, w, h, false, [&](Encoder& e) { e.par.mfx.NumRefFrame = static_cast<mfxU16>(refs); e.co.MaxDecFrameBuffering = 0; }, &q, &i, 8000, preset);
+    printf("kept HEVC p%u, %u references%s: query %d, init %d", preset, refs, forget ? ", forgets" : "", q, i);
+    if (!e) { printf("\n"); return; }
+    printf(", has %u\n", e->par.mfx.NumRefFrame);
+    auto src = sources(w, h); std::vector<Pic> all; std::vector<std::unique_ptr<Told>> told; std::vector<double> took; mfxStatus bad = MFX_ERR_NONE;
+    const auto start = Clock::now();
+    for (unsigned n = 0; n < N && bad >= 0; n++) {
+        Input* slot = nullptr; for (auto& in : e->inputs) { if (in.surface.Data.Locked) continue; if (!in.texture) e->texture(in); slot = &in; break; }
+        if (!slot) { bad = MFX_ERR_MORE_SURFACE; break; }
+        D3D11_BOX box{0, 0, 0, w, h, 1}; ctx->CopySubresourceRegion(slot->texture, 0, 0, 0, 0, src[n % src.size()], 0, &box);
+        slot->surface.Data.TimeStamp = n; slot->surface.Data.FrameOrder = n;
+        told.push_back(std::make_unique<Told>()); auto& c = told.back()->c; auto& l = told.back()->l; told.back()->x[0] = &l.Header; bool use = false;
+        l.Header.BufferId = MFX_EXTBUFF_AVC_REFLIST_CTRL; l.Header.BufferSz = sizeof l;
+        for (auto& f : l.PreferredRefList) f.FrameOrder = static_cast<mfxU32>(MFX_FRAMEORDER_UNKNOWN);
+        for (auto& f : l.RejectedRefList) f.FrameOrder = static_cast<mfxU32>(MFX_FRAMEORDER_UNKNOWN);
+        for (auto& f : l.LongTermRefList) f.FrameOrder = static_cast<mfxU32>(MFX_FRAMEORDER_UNKNOWN);
+        auto put = [&](auto& list, unsigned at, unsigned frame) { list[at].FrameOrder = frame; list[at].PicStruct = MFX_PICSTRUCT_PROGRESSIVE; use = true; };
+        if (refs > 1 && n % 60 == 20) { put(l.LongTermRefList, 0, n); if (forget && n > 60) put(l.RejectedRefList, 0, n - 60); }
+        if (refs > 1 && (n == 103 || n == 213)) { for (unsigned k = 0; k < refs; k++) put(l.RejectedRefList, k, n - 1 - k); put(l.PreferredRefList, 0, n == 103 ? 80 : 200); l.NumRefIdxL0Active = 1; }
+        if (use) { c.ExtParam = told.back()->x; c.NumExtParam = 1; }
+        if (!n) c.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
+        auto t = Clock::now(); e->stamps.push_back(n); e->kept++;
+        bad = e->encode(use || !n ? &c : nullptr, &slot->surface); if (bad == MFX_ERR_MORE_DATA && e->kept <= Encoder::MOST_KEPT) bad = MFX_ERR_NONE;
+        while (bad >= 0 && e->queued.size() + e->kept >= e->count && !e->queued.empty()) { uint64_t s; bool key; bad = e->drain(&s, &key, nullptr); if (bad >= 0) all.push_back({e->bytes, key, s}); }
+        took.push_back(ms(t));
+    }
+    const double each = ms(start) / std::max<size_t>(all.size(), 1);
+    Run r; r.pics = all; std::vector<double> q2; std::vector<const Pic*> in; for (auto& p : all) in.push_back(&p); unsigned got; int why = 0;
+    decode(2, in, w, h, &got, &why, [&](unsigned at) { const auto& l = luma[at % luma.size()]; uint64_t sum = 0; for (size_t k = 0; k < l.size(); k++) { const int d = int(l[k]) - shown[k]; sum += unsigned(d * d); } q2.push_back(10 * std::log10(255.0 * 255.0 * l.size() / std::max<double>(double(sum), 1.0))); });
+    double mean = 0; for (double x : q2) mean += x;
+    printf("  %zu pictures, keys%s, %.0f kbps, %.2f dB, %.1f ms each, %s, repaired %zu and %zu KB, status %d\n", all.size(), keys(r).c_str(), kbps(r, 20), q2.empty() ? 0 : mean / q2.size(), each, stats(took).c_str(),
+        all.size() > 203 ? all[103].d.size() / 1000 : 0, all.size() > 213 ? all[213].d.size() / 1000 : 0, bad);
+    if (refs > 1 && all.size() > 230) { healed("second loss", 2, all, 210, 213, w, h); all.resize(150); healed("first loss", 2, all, 100, 103, w, h); }
+    secpar_qsv_close(e); drop(src);
+}
 #endif
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -274,6 +313,7 @@ int main(int argc, char** argv) {
     if (on("quality")) for (unsigned c : {1u, 2u}) for (unsigned p : {1u, 4u}) for (unsigned k : {3000u, 5000u, 8000u, 20000u}) quality(c, 1920, 1080, p, k);
 #ifndef OLD
     if (on("variants")) for (unsigned p : {1u, 4u}) if (argc < 3 || unsigned(atoi(argv[2])) == p) for (unsigned k : {3000u, 5000u, 8000u, 20000u}) variants(p, k);
+    if (on("kept")) { int k = 0; const int only = argc > 2 ? atoi(argv[2]) : -1; for (unsigned p : {1u, 4u}) for (auto [refs, forget] : {std::pair{1u, false}, {2u, false}, {2u, true}, {3u, false}, {3u, true}, {4u, false}}) if (k++ == only || only < 0) kept(p, refs, forget); }
     if (on("band")) for (unsigned c : {1u, 2u}) for (bool low : {true, false}) for (unsigned n : {30u, 120u}) band(c, 1920, 1080, low, n);
     // One at a time (0 to 7) when a number follows: one that hangs the GPU ends its process.
     int at = 0; const int one = argc > 2 ? atoi(argv[2]) : -1;
