@@ -8,6 +8,7 @@
 #include <cmath>
 #include <d3d10.h>
 #include <cstdio>
+#include <thread>
 #include <functional>
 #include <string>
 using Clock = std::chrono::steady_clock;
@@ -152,12 +153,12 @@ static Encoder* custom(unsigned codec, unsigned w, unsigned h, bool low, const s
     auto* e = new Encoder; *q = *i = MFX_ERR_UNKNOWN;
     e->codec = codec; e->w = w; e->h = h; e->fps = 60; e->kbps_now = 8000; e->most_kbps = 16000; e->low_power = low; e->count = low ? 1 : 2; e->target_usage = 7;
     e->control = codec == 2 && !low ? Rate::Vbr : Rate::Cbr;
-    if ((*q = e->select(dev)) != MFX_ERR_NONE) { delete e; return nullptr; }
+    if ((*q = e->select(dev)) != MFX_ERR_NONE) { secpar_qsv_close(e); return nullptr; }
     e->device = dev; dev->AddRef(); dev->GetImmediateContext(&e->context); e->sweep_length = 6;
     e->params(8000, 7, false); change(*e);
     *q = MFXVideoENCODE_Query(e->session, &e->par, &e->par);
     if (*q >= 0) *i = MFXVideoENCODE_Init(e->session, &e->par);
-    if (*q < 0 || *i < 0) { delete e; return nullptr; }
+    if (*q < 0 || *i < 0) { secpar_qsv_close(e); return nullptr; }
     mfxVideoParam a{}; if (MFXVideoENCODE_GetVideoParam(e->session, &a) == MFX_ERR_NONE) { e->par.mfx.BufferSizeInKB = a.mfx.BufferSizeInKB; e->par.mfx.BRCParamMultiplier = std::max<mfxU16>(a.mfx.BRCParamMultiplier, 1); e->par.mfx.NumRefFrame = a.mfx.NumRefFrame; }
     for (unsigned n = 0; n < e->count; n++) e->texture(e->inputs[n]);
     return e;
@@ -169,21 +170,23 @@ static void band(unsigned codec, unsigned w, unsigned h, bool low, unsigned cycl
     printf(", kept type %u cycle %u\n", e->co2.IntRefType, e->co2.IntRefCycleSize);
     auto src = sources(w, h); Run r; feed(e, src, r, 40 + cycle * 3, 0); printf("  keys%s, %.0f kbps, error %d\n", keys(r).c_str(), kbps(r, 30), r.error);
     if (r.pics.size() > 40 + cycle * 2) healed("after two passes", codec, r.pics, 30, 33, w, h);
-    delete e; drop(src);
+    secpar_qsv_close(e); drop(src);
 }
+struct Told { mfxEncodeCtrl c{}; mfxExtAVCRefListCtrl l{}; mfxExtBuffer* x[1]; };
 // Several references; after a loss the lost frames are rejected, so the next one builds on an older picture.
 static void reject(unsigned codec, unsigned w, unsigned h, bool low, unsigned refs, bool longterm) {
     mfxStatus q, i; auto* e = custom(codec, w, h, low, [&](Encoder& e) { e.par.mfx.NumRefFrame = static_cast<mfxU16>(refs); e.co.MaxDecFrameBuffering = codec == 1 ? static_cast<mfxU16>(refs) : 0; }, &q, &i);
     printf("%s low power %d, %u references, %s: query %d, init %d", names[codec], low, refs, longterm ? "long term" : "reject", q, i);
     if (!e) { printf("\n"); return; }
     printf(", kept %u\n", e->par.mfx.NumRefFrame);
-    auto src = sources(w, h); std::vector<Pic> all; mfxStatus bad = MFX_ERR_NONE; const unsigned N = 60, lost_from = 30, told = 33; std::vector<double> took;
+    auto src = sources(w, h); std::vector<Pic> all; mfxStatus bad = MFX_ERR_NONE; std::vector<std::unique_ptr<Told>> told_all; const unsigned N = 60, lost_from = 30, told = 33; std::vector<double> took;
     for (unsigned n = 0; n < N && bad >= 0; n++) {
         Input* slot = nullptr; for (auto& in : e->inputs) { if (in.surface.Data.Locked) continue; if (!in.texture) e->texture(in); slot = &in; break; }
         if (!slot) { bad = MFX_ERR_MORE_SURFACE; break; }
         D3D11_BOX box{0, 0, 0, w, h, 1}; ctx->CopySubresourceRegion(slot->texture, 0, 0, 0, 0, src[n % src.size()], 0, &box);
         slot->surface.Data.TimeStamp = n; slot->surface.Data.FrameOrder = n;
-        mfxEncodeCtrl c{}; mfxExtAVCRefListCtrl l{}; mfxExtBuffer* x[1] = {&l.Header}; bool use = false;
+        // An encoder that keeps frames reads these later.
+        told_all.push_back(std::make_unique<Told>()); auto& c = told_all.back()->c; auto& l = told_all.back()->l; auto* x = told_all.back()->x; x[0] = &l.Header; bool use = false;
         l.Header.BufferId = MFX_EXTBUFF_AVC_REFLIST_CTRL; l.Header.BufferSz = sizeof l;
         for (auto& f : l.PreferredRefList) f.FrameOrder = static_cast<mfxU32>(MFX_FRAMEORDER_UNKNOWN);
         for (auto& f : l.RejectedRefList) f.FrameOrder = static_cast<mfxU32>(MFX_FRAMEORDER_UNKNOWN);
@@ -198,17 +201,18 @@ static void reject(unsigned codec, unsigned w, unsigned h, bool low, unsigned re
         if (!n) c.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
         auto t = Clock::now(); e->stamps.push_back(n); e->kept++;
         bad = e->encode(use || !n ? &c : nullptr, &slot->surface); if (bad == MFX_ERR_MORE_DATA && e->kept <= Encoder::MOST_KEPT) bad = MFX_ERR_NONE;
-        // At once: the control buffer lives in this loop.
         while (bad >= 0 && !e->queued.empty()) { uint64_t s; bool key; bad = e->drain(&s, &key, nullptr); if (bad >= 0) all.push_back({e->bytes, key, s}); }
         took.push_back(ms(t));
     }
     Run r; r.pics = all; printf("  %zu pictures, keys%s, %.0f kbps, %s, repaired picture %zu KB, status %d\n", all.size(), keys(r).c_str(), kbps(r, 20), stats(took).c_str(), all.size() > told ? all[told].d.size() / 1000 : 0, bad);
     if (all.size() > told + 5) healed("without the lost ones", codec, all, lost_from, told, w, h);
-    delete e; drop(src);
+    secpar_qsv_close(e); drop(src);
 }
 #endif
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    // Close waits for a frame the GPU never finished; don't stay behind with it.
+    std::thread([] { Sleep(300000); printf("stuck, stopped after 5 minutes\n"); TerminateProcess(GetCurrentProcess(), 2); }).detach();
     SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
     IDXGIFactory1* f = nullptr; CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&f)); IDXGIAdapter1* a = nullptr; 
     for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
@@ -230,7 +234,10 @@ int main(int argc, char** argv) {
     if (on("quality")) for (unsigned c : {1u, 2u}) for (unsigned p : {1u, 4u}) for (unsigned k : {3000u, 8000u, 20000u}) quality(c, 1920, 1080, p, k);
 #ifndef OLD
     if (on("band")) for (unsigned c : {1u, 2u}) for (bool low : {true, false}) for (unsigned n : {30u, 120u}) band(c, 1920, 1080, low, n);
-    if (on("refs")) for (unsigned c : {1u, 2u}) for (bool low : {true, false}) { reject(c, 1920, 1080, low, 4, false); reject(c, 1920, 1080, low, 4, true); }
+    // One at a time (0 to 7) when a number follows: one that hangs the GPU ends its process.
+    int at = 0; const int one = argc > 2 ? atoi(argv[2]) : -1;
+    if (on("refs")) for (unsigned c : {2u, 1u}) for (bool low : {true, false}) { for (bool longterm : {false, true}) if (at++ == one || one < 0) reject(c, 1920, 1080, low, 4, longterm); }
 #endif
     printf("done\n");
+    TerminateProcess(GetCurrentProcess(), 0);
 }

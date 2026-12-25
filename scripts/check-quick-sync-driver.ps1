@@ -49,4 +49,5 @@ foreach ($turn in 1..4) {
 foreach ($version in 'old', 'new') { "== $version"; & "$Work/check-$version.exe" quality; & "$Work/check-$version.exe" bridge }
 '== repairs'
 & "$Work/check-new.exe" band
-& "$Work/check-new.exe" refs
+# HEVC first. Each in its own process, as one of them hung the driver of an 8th generation chip.
+foreach ($one in 0..7) { & "$Work/check-new.exe" refs $one }

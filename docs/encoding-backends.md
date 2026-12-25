@@ -35,6 +35,10 @@ bridge sizes the buffer once, for twice the opening bitrate, and tries a change 
 HEVC falls back to variable bitrate with the peak at the target. Past twice the opening bitrate, below an eighth of it, or
 when the driver refuses, the host opens the encoder again, with a wait between: 1 s for a deep cut, 5 s for a small one and 15 s for a raise.
 `scripts/test-quick-sync-bridge.sh` runs the bridge on Linux against a simulated runtime with those rules.
+`scripts/check-quick-sync-driver.ps1` compares the bridge with an earlier release's on a real Intel PC.
+
+The older runtime waits without end when it is closed with a frame the GPU never finished, so the bridge
+closes such an encoder on its own thread and the stream goes on with a new one.
 
 An encoder that fails twice in a row is replaced by FFmpeg's for the same GPU. When the graphics driver
 restarts, the host opens the screen and every encoder again, for up to 15 seconds. A second restart
