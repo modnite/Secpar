@@ -3741,6 +3741,7 @@ dependencies = [
  "get_if_addrs",
  "log",
  "ring",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "webpki-roots 0.26.11",

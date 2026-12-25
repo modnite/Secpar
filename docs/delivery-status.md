@@ -1644,14 +1644,35 @@ Windows
 
 Linux
 - Intel GPUs with only the low-power encoder (Arc, Core Ultra) use it instead of the processor.
-- Key frame requests work before GStreamer 1.26. The encoder's buffer is half a second and follows the
+- Key frame requests work before GStreamer 1.26. The encoder's buffer stays two seconds and follows the
   bitrate; bitrate rises are grouped because each one costs a key frame.
-- The preset reaches Intel's encoder. The default is now its fastest setting, as on Windows.
-- A failing encoder is opened again once, then replaced. HEVC slower than the frame rate becomes H.264.
+- The Balanced and Quality presets reach Intel's encoder. The default stays the encoder's own setting.
+- A failing encoder is opened again once, then replaced. HEVC that leaves frames out becomes H.264.
 - Full colour that the GPU refuses goes to normal colour instead of the processor.
 
 Checked with unit tests, a simulated Intel runtime and pretend VA encoders. CI compiles
 the Windows host but does not run its own tests. Nothing here has run on a real Intel GPU.
+
+## 2026-12-25: several viewers and far links
+
+All clients and hosts
+- Packets lost on a far path are sent again for longer, and a gap is asked for whole, so a loss no longer
+  starts over with a key frame. Resends take at most a fifth of the bitrate.
+- A link that was full from the start is found by its loss, so thin links get a picture.
+- Viewers outside the local network take turns sending. One on a thin line doesn't hold back the others.
+- When a path gets longer or shorter mid-stream, the bitrate recovers in about a second.
+- A relay that goes away is noticed and replaced. A community relay that doesn't answer leaves Secpar's own.
+- Windows, Linux and Mac clients keep the stream when the computer changes networks, like Android: they send
+  the new public address, open a new relay and call the host again.
+
+Linux host
+- A failing encoder ends only its own viewer's stream, and a slow viewer holds nobody up.
+
+Relay server
+- With an upload limit, streams get equal shares. A paused, full or used-up relay doesn't answer pings.
+
+Checked with unit tests and a simulated network with one to three viewers at 20 to 300 ms. Not tried on
+a real far link or with real viewers side by side. A 3 Mbps link still gets no picture.
 
 ## 2026-12-25: Android streaming list (PR 186)
 

@@ -3,7 +3,7 @@
 use crate::portal::Portal;
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::AppSink;
-use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicU32, AtomicUsize, Ordering}}, time::Duration};
+use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicU32, AtomicUsize, Ordering}, Condvar}, time::Duration};
 
 #[derive(Clone)]
 pub struct VideoOptions {
@@ -175,7 +175,9 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
     for e in result.iter_mut().filter(|e| e.factory.starts_with("vah26")) {
         e.properties.push_str(&format!(" cpb-size={}", cpb_kbits(kbps)));
         if intel {
-            e.properties.push_str(&format!(" target-usage={}", target_usage(&options.preset)));
+            if let Some(usage) = target_usage(&options.preset) {
+                e.properties.push_str(&format!(" target-usage={usage}"));
+            }
         }
     }
     // SECPAR_ENCODER_PROPS="name=value ..." is appended to the encoder's properties (for tuning on a machine).
@@ -187,13 +189,15 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
     }
     result
 }
-/// The smallest buffer the VA encoders take: half a second. Below that they fall back to two seconds.
+/// Two seconds, the encoders' own choice for the bitrate they open with. A smaller one leaves less for
+/// key frames and sudden motion, so the picture gets worse at the same bitrate.
 fn cpb_kbits(kbps: u32) -> u32 {
-    kbps.div_ceil(2)
+    kbps * 2
 }
-/// Intel's scale for the preset: 1 is the best quality, 7 the fastest, as Windows hosts map them.
-fn target_usage(preset: &str) -> u32 {
-    match preset { "balanced" => 4, "quality" => 1, _ => 7 }
+/// Intel's scale for the preset: 1 is the best quality, 7 the fastest. The default preset leaves the
+/// encoder at its own setting: 7 looks worse at the same bitrate.
+fn target_usage(preset: &str) -> Option<u32> {
+    match preset { "balanced" => Some(4), "quality" => Some(1), _ => None }
 }
 /// The GPU of the plain `va…` elements is Intel's. AMD's driver reads the same number as a set of flags.
 fn intel_renders() -> bool {
@@ -361,6 +365,26 @@ struct Lane {
     tee: gst::Element,
     pad: gst::Pad,
     packed: bool,
+    /// Frames go in while this is true.
+    open: Arc<Mutex<bool>>,
+    /// Why it stopped working.
+    error: Option<String>,
+}
+/// Wakes the video thread when any encoder has a frame.
+#[derive(Default)]
+struct Ready {
+    came: Mutex<bool>,
+    wake: Condvar,
+}
+impl Ready {
+    fn watch(self: &Arc<Self>, sink: &AppSink) {
+        let ready = self.clone();
+        sink.set_callbacks(gstreamer_app::AppSinkCallbacks::builder().new_sample(move |_| {
+            *ready.came.lock().unwrap() = true;
+            ready.wake.notify_one();
+            Ok(gst::FlowSuccess::Ok)
+        }).build());
+    }
 }
 /// The portal's stream as plain system-memory frames. KDE offers GPU buffers with tiling modifiers that
 /// the GStreamer plugins can't always import ("error alloc buffers", "Invalid caps ... DMABuf"). On
@@ -428,6 +452,13 @@ pub struct Capture {
     /// The encoder this chain runs, for more lanes like it.
     encoder: Encoder,
     lanes: Vec<Lane>,
+    /// Encoders taken off the frames that can't be torn down (`keep_lanes`): the next lane takes one.
+    /// They stay linked and running and get no frames, which to them is a still screen.
+    spare: Vec<Lane>,
+    keep_lanes: bool,
+    /// The chain itself failed.
+    error: Option<String>,
+    ready: Arc<Ready>,
     next_lane: u32,
     packed: bool,
     /// The graphics card converts the frames (`convert`).
@@ -549,11 +580,13 @@ impl Capture {
                 let _ = pipeline.set_state(gst::State::Null);
                 continue;
             };
-            if is_va(encoder.factory) && !reserve_va_chain(&VA_CHAINS) {
+            if is_va(encoder.factory) && !reserve_va_chain(&VA_CHAINS, MAX_VA_CHAINS) {
                 failures.push(format!("{}: VA encoder memory limit reached for this host process", encoder.factory));
                 let _ = pipeline.set_state(gst::State::Null);
                 continue;
             }
+            let ready = Arc::new(Ready::default());
+            ready.watch(&sink);
             if pipeline.set_state(gst::State::Playing).is_err() {
                 failures.push(format!("{}: {}",encoder.factory,pipeline_error(&pipeline).unwrap_or_else(||"could not start capture".into())));
                 discard(pipeline, encoder.factory);
@@ -568,6 +601,10 @@ impl Capture {
                 raw: encoder.raw,
                 encoder: Encoder { factory: encoder.factory, codec: encoder.codec, raw: encoder.raw, properties: encoder.properties.clone() },
                 lanes: Vec::new(),
+                spare: Vec::new(),
+                keep_lanes: is_va(encoder.factory),
+                error: None,
+                ready,
                 next_lane: 1,
                 packed,
                 on_card: path.is_some(),
@@ -721,8 +758,8 @@ impl Capture {
     /// next one that works, in H.264. True when the stream goes on, with a new chain that starts with
     /// a key frame and has only its own encoder. False when the error was not the encoder's.
     pub fn go_on(&mut self, error: &str) -> bool {
-        // Ours are named "encoder" and "encoder<lane>".
-        if !error.starts_with("encoder") {
+        // The chain's own is named "encoder". A lane's error never comes here: it ends only that lane.
+        if !error.starts_with("encoder:") {
             return false;
         }
         let options = self.options.clone();
@@ -815,7 +852,7 @@ impl Capture {
         self.first.take().unwrap_or(frame)
     }
     /// Waits for a new chain's first frame, and stops waiting as soon as the chain fails.
-    fn first_frame(&self, timeout: Duration) -> Result<Option<EncodedFrame>, String> {
+    fn first_frame(&mut self, timeout: Duration) -> Result<Option<EncodedFrame>, String> {
         let until = std::time::Instant::now() + timeout;
         loop {
             match self.pull(Duration::from_millis(100)) {
@@ -838,8 +875,35 @@ impl Capture {
         }
         Ok(self.first.take())
     }
-    fn pull(&self, timeout: Duration) -> Result<Option<EncodedFrame>, String> {
-        self.pull_from(&self.sink, &self.times, self.packed, timeout)
+    fn pull(&mut self, timeout: Duration) -> Result<Option<EncodedFrame>, String> {
+        if let Some(frame) = self.pull_from(&self.sink, &self.times, self.packed, timeout)? {
+            return Ok(Some(frame));
+        }
+        self.hear_errors();
+        self.error.take().map_or(Ok(None), Err)
+    }
+    /// Waits until an encoder has a frame, at most `most`.
+    pub fn wait_frame(&self, most: Duration) {
+        if self.first.is_some() {
+            return;
+        }
+        let came = self.ready.came.lock().unwrap();
+        let (mut came, _) = self.ready.wake.wait_timeout_while(came, most, |came| !*came).unwrap();
+        *came = false;
+    }
+    /// Sorts the errors reported so far: one from a lane's encoder is that lane's alone.
+    fn hear_errors(&mut self) {
+        let Some(bus) = self.pipeline.bus() else { return };
+        while let Some((lane, error)) = next_error(&bus) {
+            let Some(name) = lane else {
+                self.error.get_or_insert(error);
+                continue;
+            };
+            if let Some(l) = self.lanes.iter_mut().find(|l| l.bin.name() == name) {
+                l.error.get_or_insert(error);
+            }
+            self.spare.retain(|l| l.bin.name() != name);
+        }
     }
     /// Frames the screen handed over since the last call.
     pub fn arrived(&self) -> u32 {
@@ -921,15 +985,34 @@ impl Capture {
         if packed != self.packed && self.on_card && is_va(self.encoder_name) {
             // Its frames never reach the system's memory, where the other colour is converted: the
             // processor takes over for both.
-            if !self.lanes.is_empty() || VA_CHAINS.load(Ordering::Relaxed) + 2 > MAX_VA_CHAINS {
+            if !self.lanes.is_empty() || VA_CHAINS.load(Ordering::Relaxed) + 2 > MAX_VA_LANES {
                 return None;
             }
             self.new_chain_on(self.options.clone(), false)?;
         }
-        let tee = self.pipeline.by_name(if packed == self.packed { "split" } else { "raw" })?;
-        if is_va(self.encoder_name) && !reserve_va_chain(&VA_CHAINS) {
+        self.hear_errors();
+        if let Some(i) = self.spare.iter().position(|l| l.packed == packed) {
+            let lane = self.spare.remove(i);
+            let id = lane.id;
+            // What it finished after its viewers had gone.
+            while lane.sink.try_pull_sample(gst::ClockTime::ZERO).is_some() {}
+            *lane.open.lock().unwrap() = true;
+            self.lanes.push(lane);
+            self.set_lane_bitrate(id, kbps);
+            return Some(id);
+        }
+        let va = is_va(self.encoder_name);
+        if va && !reserve_va_chain(&VA_CHAINS, MAX_VA_LANES) {
             return None;
         }
+        let id = self.open_lane(kbps, packed);
+        if id.is_none() && va {
+            VA_CHAINS.fetch_sub(1, Ordering::Relaxed); // it never got a frame, so it holds nothing
+        }
+        id
+    }
+    fn open_lane(&mut self, kbps: u32, packed: bool) -> Option<u32> {
+        let tee = self.pipeline.by_name(if packed == self.packed { "split" } else { "raw" })?;
         self.free_first_encoder();
         let id = self.next_lane;
         let size = format!("size{id}");
@@ -938,14 +1021,20 @@ impl Capture {
         let text = format!("queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! {convert}{} ! appsink name=out sync=false max-buffers=2 drop=false enable-last-sample=false",
             encoder_tail(&self.encoder, &with_bitrate(&self.encoder, kbps), &format!("encoder{id}")));
         let bin = gst::parse::bin_from_description(&text, true).ok()?;
+        bin.set_property("name", format!("{LANE_BIN}{id}"));
         claim_live(&bin, &size);
         let sink = bin.by_name("out").and_then(|e| e.downcast::<AppSink>().ok())?;
+        self.ready.watch(&sink);
         let times = time_encoder(bin.by_name(&format!("encoder{id}")));
         self.pipeline.add(&bin).ok()?;
         // Running before it is linked: a frame that met a stopped branch would stop the tee, and with
         // it every viewer.
         let started = bin.sync_state_with_parent().is_ok();
         let pad = started.then(|| tee.request_pad_simple("src_%u")).flatten();
+        let open = Arc::new(Mutex::new(true));
+        if let Some(pad) = &pad {
+            feed_lane(pad, open.clone());
+        }
         let linked = pad.as_ref().is_some_and(|pad| bin.static_pad("sink").is_some_and(|sink| pad.link(&sink).is_ok()));
         let Some(pad) = pad.clone().filter(|_| linked) else {
             if let Some(pad) = pad {
@@ -956,15 +1045,22 @@ impl Capture {
             return None;
         };
         self.next_lane += 1;
-        self.lanes.push(Lane { times, id, bin, sink, tee, pad, packed });
+        self.lanes.push(Lane { times, id, bin, sink, tee, pad, packed, open, error: None });
         Some(id)
     }
-    /// Takes a lane's encoder off the frames. A VA one is paused and kept, like `discard`.
+    /// Takes a lane's encoder off the frames. One that can't be torn down waits for the next lane.
     pub fn remove_lane(&mut self, id: u32) {
         let Some(i) = self.lanes.iter().position(|l| l.id == id) else { return };
         let lane = self.lanes.remove(i);
+        *lane.open.lock().unwrap() = false;
+        if self.keep_lanes {
+            if lane.error.is_none() {
+                self.spare.push(lane);
+            }
+            return;
+        }
         let tee = lane.tee.clone();
-        let (pipeline, va) = (self.pipeline.clone(), is_va(self.encoder_name));
+        let pipeline = self.pipeline.clone();
         // Unlinked only between buffers, so the tee never pushes into a branch that is stopping.
         let bin = lane.bin.clone();
         lane.pad.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
@@ -973,22 +1069,24 @@ impl Capture {
             }
             tee.release_request_pad(pad);
             bin.set_locked_state(true);
-            if va {
-                let _ = bin.set_state(gst::State::Paused);
-            } else {
-                let _ = bin.set_state(gst::State::Null);
-                let _ = pipeline.remove(&bin);
-            }
+            let _ = bin.set_state(gst::State::Null);
+            let _ = pipeline.remove(&bin);
             gst::PadProbeReturn::Remove
         });
     }
-    /// The next frame of lane `id` (0: the first encoder, as `next_frame`).
+    /// The next frame of lane `id` (0: the first encoder, as `next_frame`). An error is that lane's
+    /// own; the others go on.
     pub fn lane_frame(&mut self, id: u32, timeout: Duration) -> Result<Option<EncodedFrame>, String> {
         if id == 0 {
             return self.next_frame(timeout);
         }
-        let Some(lane) = self.lanes.iter().find(|l| l.id == id) else { return Ok(None) };
-        self.pull_from(&lane.sink, &lane.times, lane.packed, timeout)
+        let Some(i) = self.lanes.iter().position(|l| l.id == id) else { return Ok(None) };
+        let lane = &self.lanes[i];
+        if let Some(frame) = self.pull_from(&lane.sink, &lane.times, lane.packed, timeout)? {
+            return Ok(Some(frame));
+        }
+        self.hear_errors();
+        self.lanes[i].error.clone().map_or(Ok(None), Err)
     }
     pub fn set_lane_bitrate(&mut self, id: u32, kbps: u32) {
         if id == 0 {
@@ -1012,7 +1110,6 @@ impl Capture {
         let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_nseconds(
             timeout.as_nanos().min(u64::MAX as u128) as u64,
         )) else {
-            if let Some(error) = pipeline_error(&self.pipeline) {return Err(error);}
             return Ok(None);
         };
         let buffer = sample.buffer().ok_or("Encoder returned an empty sample.")?;
@@ -1108,25 +1205,58 @@ fn set_encoder_bitrate(encoder: &gst::Element, factory: &str, kbps: u32) {
     encoder.set_property_from_value("bitrate", &value);
 }
 fn pipeline_error(pipeline: &gst::Pipeline) -> Option<String> {
-    let message=pipeline.bus()?.pop_filtered(&[gst::MessageType::Error,gst::MessageType::Eos])?;
-    Some(match message.view() {
+    next_error(&pipeline.bus()?).map(|(_, error)| error)
+}
+/// What the bins of lanes are called, before their number.
+const LANE_BIN: &str = "lane";
+/// The next error on the bus, and the lane it came from (None: the chain itself).
+fn next_error(bus: &gst::Bus) -> Option<(Option<gst::glib::GString>, String)> {
+    let message=bus.pop_filtered(&[gst::MessageType::Error,gst::MessageType::Eos])?;
+    let mut lane = None;
+    let mut at = message.src().cloned();
+    while let Some(o) = at {
+        if o.is::<gst::Bin>() && o.name().starts_with(LANE_BIN) {
+            lane = Some(o.name());
+        }
+        at = o.parent();
+    }
+    let error = match message.view() {
         gst::MessageView::Error(error)=>format!("{}: {}",error.src().map(|s|s.name().to_string()).unwrap_or_else(||"capture".into()),error.error()),
         _=>"Desktop capture ended before another frame was available".into(),
-    })
+    };
+    Some((lane, error))
+}
+/// Hands a lane its frames, and keeps its failure to itself: the tee stops for everyone when a branch
+/// answers with an error.
+fn feed_lane(pad: &gst::Pad, open: Arc<Mutex<bool>>) {
+    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        let open = open.lock().unwrap();
+        if !*open {
+            return gst::PadProbeReturn::Drop;
+        }
+        let Some(lane) = pad.peer() else { return gst::PadProbeReturn::Ok };
+        if let Some(gst::PadProbeData::Buffer(buffer)) = info.data.take() {
+            let _ = lane.chain(buffer);
+        }
+        info.flow_res = Ok(gst::FlowSuccess::Ok);
+        gst::PadProbeReturn::Handled
+    });
 }
 /// Pipelines of VA encoders that were stopped but not torn down; see `discard`.
 static PARKED: std::sync::Mutex<Vec<gst::Pipeline>> = std::sync::Mutex::new(Vec::new());
 /// Bound active and parked VA chains together, including failed startups.
 const MAX_VA_CHAINS: usize = 8;
+/// Further viewers' encoders leave room for streams started later: those would get no VA encoder at all.
+const MAX_VA_LANES: usize = MAX_VA_CHAINS - 3;
 static VA_CHAINS: AtomicUsize = AtomicUsize::new(0);
 
 fn is_va(encoder: &str) -> bool {
     encoder.starts_with("va")
 }
 
-fn reserve_va_chain(chains: &AtomicUsize) -> bool {
+fn reserve_va_chain(chains: &AtomicUsize, most: usize) -> bool {
     chains.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-        (n < MAX_VA_CHAINS).then_some(n + 1)
+        (n < most).then_some(n + 1)
     }).is_ok()
 }
 /// Stops a chain that is no longer used. Tearing down a VA encoder aborts the process on Intel's iHD driver
@@ -1405,6 +1535,115 @@ mod tests {
         assert_eq!(late, Some(31), "a second and thirty frames without one");
         assert!(!watch.frame(false, t + Duration::from_secs(9)), "told once");
     }
+    fn two_lanes() -> (Capture, u32) {
+        let mut capture = Capture::synthetic(VideoOptions { encoder: "software".into(), kbps: 4000, ..sample_options() });
+        let id = capture.add_lane(4000, false).unwrap();
+        (capture, id)
+    }
+    /// Frames of lane 0 and `id` over `passes` passes of the video thread, with the average time from
+    /// going into the encoder to being picked up.
+    fn watch(capture: &mut Capture, id: u32, passes: u32) -> [(u32, Duration); 2] {
+        let mut seen = [(0u32, Duration::ZERO); 2];
+        for _ in 0..passes {
+            capture.wait_frame(Duration::from_millis(100));
+            for (i, id) in [0, id].into_iter().enumerate() {
+                while let Ok(Some(f)) = capture.lane_frame(id, Duration::ZERO) {
+                    seen[i].0 += 1;
+                    seen[i].1 += Duration::from_micros(f.encoded_us - f.encode_us);
+                }
+            }
+        }
+        seen.map(|(n, t)| (n, t / n.max(1)))
+    }
+    #[test]
+    fn a_failing_lane_leaves_the_others_running() {
+        let (mut capture, id) = two_lanes();
+        assert!(watch(&mut capture, id, 60).iter().all(|s| s.0 > 10));
+        let encoder = capture.lanes[0].bin.by_name(&format!("encoder{id}")).unwrap();
+        encoder.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, |_, info| {
+            info.data.take();
+            info.flow_res = Err(gst::FlowError::Error);
+            gst::PadProbeReturn::Handled
+        });
+        gst::element_error!(encoder, gst::LibraryError::Encode, ("no session left"));
+        let error = (0..20).find_map(|_| {
+            capture.wait_frame(Duration::from_millis(100));
+            capture.lane_frame(0, Duration::ZERO).unwrap();
+            capture.lane_frame(id, Duration::ZERO).err()
+        });
+        assert!(error.unwrap().contains("no session left"));
+        assert!(watch(&mut capture, 0, 30)[0].0 >= 25, "before the lane is taken off");
+        capture.remove_lane(id);
+        assert!(watch(&mut capture, 0, 30)[0].0 >= 25, "and after");
+        assert!(capture.lane_frame(0, Duration::from_millis(100)).is_ok());
+        let encoder = capture.pipeline.by_name("encoder").unwrap();
+        gst::element_error!(encoder, gst::LibraryError::Encode, ("gone"));
+        let error = (0..20).find_map(|_| capture.lane_frame(0, Duration::ZERO).err());
+        assert!(error.unwrap().starts_with("encoder:"), "the chain's own still ends the stream");
+    }
+    #[test]
+    fn an_encoder_that_cannot_be_torn_down_serves_the_next_viewer() {
+        let (mut capture, id) = two_lanes();
+        capture.keep_lanes = true;
+        assert!(watch(&mut capture, id, 60)[1].0 > 10);
+        capture.remove_lane(id);
+        assert_eq!((capture.lanes.len(), capture.spare.len()), (0, 1));
+        assert!(watch(&mut capture, id, 60)[0].0 >= 50, "the other one runs on");
+        assert_eq!(capture.add_lane(2000, false), Some(id));
+        assert!(capture.spare.is_empty());
+        capture.lane_keyframe(id);
+        let mut key = false;
+        for _ in 0..60 {
+            capture.wait_frame(Duration::from_millis(100));
+            let _ = capture.lane_frame(0, Duration::ZERO);
+            key |= matches!(capture.lane_frame(id, Duration::ZERO), Ok(Some(f)) if f.key);
+        }
+        assert!(key, "it answers with a key frame");
+        capture.remove_lane(id);
+        assert_ne!(capture.add_lane(2000, true), Some(id), "the other colour needs another one");
+    }
+    #[test]
+    fn viewers_coming_and_going_do_not_use_up_the_gpu() {
+        crate::fake_va::alone("capture::tests::va_lanes_come_and_go");
+    }
+    #[test]
+    #[ignore = "run by viewers_coming_and_going_do_not_use_up_the_gpu"]
+    fn va_lanes_come_and_go() {
+        crate::fake_va::register(false);
+        let mut capture = synthetic(VideoOptions { fps: 60, ..sample_options() });
+        assert_eq!(capture.encoder_name(), "vah264lpenc");
+        let id = capture.add_lane(4000, false).unwrap();
+        let used = VA_CHAINS.load(Ordering::Relaxed);
+        for turn in 0..MAX_VA_CHAINS + 2 {
+            watch(&mut capture, id, 10);
+            capture.remove_lane(id);
+            watch(&mut capture, id, 10);
+            assert_eq!(capture.add_lane(2000 + turn as u32, false), Some(id));
+            capture.lane_keyframe(id);
+            let frames: Vec<bool> = (0..30).filter_map(|_| {
+                capture.wait_frame(Duration::from_millis(100));
+                let _ = capture.lane_frame(0, Duration::ZERO);
+                capture.lane_frame(id, Duration::ZERO).unwrap().map(|f| f.key)
+            }).collect();
+            assert!(frames.contains(&true), "turn {turn}: {frames:?}");
+        }
+        assert_eq!(VA_CHAINS.load(Ordering::Relaxed), used);
+    }
+    #[test]
+    fn no_encoder_waits_for_another() {
+        for (first, second) in [(2u64, 8u64), (40, 1)] {
+            let (mut capture, id) = two_lanes();
+            for (encoder, ms) in [(capture.pipeline.by_name("encoder"), first), (capture.lanes[0].bin.by_name(&format!("encoder{id}")), second)] {
+                encoder.unwrap().static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    gst::PadProbeReturn::Ok
+                });
+            }
+            watch(&mut capture, id, 30);
+            let seen = watch(&mut capture, id, 120);
+            assert!(seen[1].0 > 20 && seen[1].1 < Duration::from_millis(second + 6), "{first} and {second} ms: {seen:?}");
+        }
+    }
     #[test]
     fn an_intel_gpu_with_only_low_power_encoders_is_used() {
         crate::fake_va::alone("capture::tests::low_power_only");
@@ -1417,7 +1656,7 @@ mod tests {
             let mut capture = synthetic(VideoOptions { codecs: vec![codec.into()], fps: 60, ..sample_options() });
             let encoder = capture.pipeline.by_name("encoder").unwrap();
             assert_eq!(capture.encoder_name(), if codec == "hevc" { "vah265lpenc" } else { "vah264lpenc" });
-            assert_eq!(encoder.property::<u32>("cpb-size"), 4000, "half a second of 8 Mbps");
+            assert_eq!(encoder.property::<u32>("cpb-size"), 16_000, "two seconds of 8 Mbps");
             // A key frame when asked for, which these elements give only by starting over.
             let keys = |capture: &mut Capture, n: usize| (0..n).filter(|_| capture.next_frame(Duration::from_secs(1)).unwrap().unwrap().key).count();
             keys(&mut capture, 20);
@@ -1428,7 +1667,7 @@ mod tests {
             capture.request_keyframe();
             assert_eq!(keys(&mut capture, 10), 1, "{codec}");
             capture.set_bitrate(2000);
-            assert_eq!((encoder.property::<u32>("bitrate"), encoder.property::<u32>("cpb-size")), (2000, 1000));
+            assert_eq!((encoder.property::<u32>("bitrate"), encoder.property::<u32>("cpb-size")), (2000, 4000));
         }
     }
     #[test]
@@ -1471,12 +1710,12 @@ mod tests {
     }
     #[test]
     fn intel_gets_the_preset_and_the_buffer_follows_the_bitrate() {
-        assert_eq!(["fast", "balanced", "quality", ""].map(target_usage), [7, 4, 1, 7]);
+        assert_eq!(["fast", "balanced", "quality", ""].map(target_usage), [None, Some(4), Some(1), None]);
         let options = sample_options();
         let encoder = candidates(&options).into_iter().find(|e| e.factory == "vah264lpenc").unwrap();
-        assert!(encoder.properties.contains("cpb-size=4000"), "{}", encoder.properties);
+        assert!(encoder.properties.contains("cpb-size=16000"), "{}", encoder.properties);
         let lower = with_bitrate(&encoder, 2001);
-        assert!(lower.contains("bitrate=2001") && lower.contains("cpb-size=1001"), "{lower}");
+        assert!(lower.contains("bitrate=2001") && lower.contains("cpb-size=4002"), "{lower}");
         // The owner's choice keeps VA encoders together, the one for older GPUs first.
         let order: Vec<_> = candidates(&VideoOptions { encoder: "vaapi".into(), ..options }).iter().map(|e| e.factory).collect();
         assert_eq!(order[..3], ["vah264enc", "vah264lpenc", "vaapih264enc"]);
@@ -1485,9 +1724,9 @@ mod tests {
     fn va_chain_budget_includes_every_attempt_that_can_keep_gpu_surfaces() {
         let chains = AtomicUsize::new(0);
         for _ in 0..MAX_VA_CHAINS {
-            assert!(reserve_va_chain(&chains));
+            assert!(reserve_va_chain(&chains, MAX_VA_CHAINS));
         }
-        assert!(!reserve_va_chain(&chains));
+        assert!(!reserve_va_chain(&chains, MAX_VA_CHAINS));
         assert_eq!(chains.load(Ordering::Relaxed), MAX_VA_CHAINS);
     }
     #[test]
