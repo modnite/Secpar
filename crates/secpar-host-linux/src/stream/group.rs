@@ -284,8 +284,9 @@ fn due(now: u32, wanted: u32, since: Option<Duration>, costly: bool) -> bool {
     !costly || wanted < now || since >= Duration::from_secs(10) || (since >= Duration::from_secs(2) && wanted as u64 * 5 >= now as u64 * 6)
 }
 
-/// Encoding that takes longer than the frames are apart, two stretches of 3 s in a row. One can be a
-/// game loading.
+/// Encoding that takes longer than the frames are apart and leaves some of them out, two stretches of
+/// 3 s in a row. One can be a game loading. An encoder that works on two pictures at once can take
+/// longer for each and still send every frame.
 #[derive(Default)]
 struct Slow {
     since: Option<Instant>,
@@ -294,14 +295,17 @@ struct Slow {
     late: u32,
 }
 impl Slow {
-    fn frame(&mut self, took_us: u64, fps: u32, now: Instant) -> bool {
+    /// `arrived` hands over the count of frames from the screen and starts it over.
+    fn frame(&mut self, took_us: u64, fps: u32, now: Instant, arrived: impl FnOnce() -> u32) -> bool {
         let since = *self.since.get_or_insert(now);
         (self.frames, self.spent_us) = (self.frames + 1, self.spent_us + took_us);
-        if now.duration_since(since) < Duration::from_secs(3) {
+        let took = now.duration_since(since);
+        if took < Duration::from_secs(3) {
             return false;
         }
+        let due = arrived().min((fps as f64 * took.as_secs_f64()) as u32);
         // Few frames are a still screen, whose GPU runs at its lowest clock.
-        let slow = self.frames >= 30 && self.spent_us / self.frames as u64 > 1_000_000 / fps.max(1) as u64;
+        let slow = self.frames >= 30 && self.frames * 100 < due * 90 && self.spent_us / self.frames as u64 > 1_000_000 / fps.max(1) as u64;
         *self = Slow { since: Some(now), late: if slow { self.late + 1 } else { 0 }, ..Default::default() };
         self.late >= 2
     }
@@ -537,7 +541,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                             if let Some(line) = stats.line() {
                                 eprintln!("secpar: video {line}");
                             }
-                            if lanes.len() == 1 && frame.encode_us > frame.capture_us && slow.frame(frame.encoded_us.saturating_sub(frame.encode_us), capture.fps(), Instant::now()) && capture.leave_slow_hevc() {
+                            if lanes.len() == 1 && frame.encode_us > frame.capture_us && slow.frame(frame.encoded_us.saturating_sub(frame.encode_us), capture.fps(), Instant::now(), || capture.arrived()) && capture.leave_slow_hevc() {
                                 eprintln!("secpar: this GPU encodes HEVC slower than {} fps; going on in H.264", capture.fps());
                                 changed_encoder(&mut capture, &mut lanes);
                                 slow = Slow::default();
@@ -1139,7 +1143,7 @@ mod tests {
                 match capture.lane_frame(0, Duration::from_millis(100)) {
                     Ok(Some(f)) if !fails => {
                         assert!(f.encode_us > f.capture_us);
-                        if slow.frame(f.encoded_us - f.encode_us, 30, Instant::now()) {
+                        if slow.frame(f.encoded_us - f.encode_us, 30, Instant::now(), || capture.arrived()) {
                             assert!(capture.leave_slow_hevc());
                             changed_encoder(&mut capture, &mut lanes);
                         }
@@ -1170,13 +1174,14 @@ mod tests {
     #[test]
     fn slow_encoding_is_told_from_one_bad_stretch() {
         let (t0, mut slow) = (Instant::now(), Slow::default());
-        let mut stretch = |n: u64, frames: u64, took_us: u64| (0..=frames).map(|i| slow.frame(took_us, 60, t0 + Duration::from_millis(n * 3000 + i * 3000 / frames))).fold(false, |a, b| a | b);
+        let mut stretch = |n: u64, frames: u64, took_us: u64| (0..=frames).map(|i| slow.frame(took_us, 60, t0 + Duration::from_millis(n * 3000 + i * 3000 / frames), || 180)).fold(false, |a, b| a | b);
         assert!(!stretch(0, 180, 9_000));
         assert!(!stretch(1, 100, 25_000), "once can be a game loading");
         assert!(!stretch(2, 180, 9_000));
         assert!(!stretch(3, 10, 40_000) && !stretch(4, 10, 40_000), "a still screen");
         assert!(!stretch(5, 100, 25_000));
         assert!(stretch(6, 100, 25_000));
+        assert!(!stretch(7, 180, 25_000) && !stretch(8, 180, 25_000), "every frame makes it");
     }
 
     #[test]
