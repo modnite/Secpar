@@ -43,7 +43,7 @@ pub const RANDOM_LOSS_CUT_PERMILLE: u32 = 100;
 /// The same over the last second only. A burst passes 100 now and then at 3% loss on average, and the
 /// bitrate went down for nothing. Clients no longer count a resent packet as one that arrived, so
 /// this and [`CLIMB_BELOW_PERMILLE`] are higher than the 100 and 20 they were with that.
-const SHORT_LOSS_CUT_PERMILLE: u32 = 140;
+const SHORT_LOSS_CUT_PERMILLE: u32 = 120;
 const CLIMB_BELOW_PERMILLE: u32 = 25;
 /// Loss above this for so long is put to the test ([`Bitrate::full_unseen`]) with a cut to
 /// [`TEST_CUT`]; one that turned out random isn't tested again for [`TEST_AGAIN`]. On a link too thin
