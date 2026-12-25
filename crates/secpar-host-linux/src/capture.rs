@@ -177,11 +177,7 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
     // unless told: after a cut from 8 to 2 Mbps it still held eight seconds of the new rate.
     for e in result.iter_mut().filter(|e| crate::gpus::is_va(e.factory)) {
         e.properties.push_str(&format!(" cpb-size={}", cpb_kbits(kbps)));
-<<<<<<< HEAD
         if crate::gpus::intel(e.factory) {
-=======
-        if intel {
->>>>>>> origin/main
             if let Some(usage) = target_usage(&options.preset) {
                 e.properties.push_str(&format!(" target-usage={usage}"));
             }
@@ -205,25 +201,6 @@ fn cpb_kbits(kbps: u32) -> u32 {
 /// encoder at its own setting: 7 looks worse at the same bitrate.
 fn target_usage(preset: &str) -> Option<u32> {
     match preset { "balanced" => Some(4), "quality" => Some(1), _ => None }
-<<<<<<< HEAD
-=======
-}
-/// The GPU of the plain `va…` elements is Intel's. AMD's driver reads the same number as a set of flags.
-fn intel_renders() -> bool {
-    static INTEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *INTEL.get_or_init(|| {
-        if gst::init().is_err() {
-            return false;
-        }
-        let path = ["vah264enc", "vah264lpenc", "vah265enc", "vah265lpenc"].iter().find_map(|f| {
-            let element = gst::ElementFactory::make(f).build().ok()?;
-            element.find_property("device-path")?;
-            element.property::<Option<String>>("device-path")
-        });
-        let node = path.as_deref().and_then(|p| p.rsplit('/').next()).unwrap_or("renderD128").to_string();
-        std::fs::read_to_string(format!("/sys/class/drm/{node}/device/vendor")).is_ok_and(|v| v.trim() == "0x8086")
-    })
->>>>>>> origin/main
 }
 /// Makes the encoder see a live pipeline. The VA encoders ask upstream whether the source is live when their
 /// input caps arrive, and keep a four frame output delay when it says no. `pipewiresrc` only starts saying yes
