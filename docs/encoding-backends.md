@@ -37,7 +37,7 @@ when the driver refuses, the host opens the encoder again, with a wait between: 
 `scripts/test-quick-sync-bridge.sh` runs the bridge on Linux against a simulated runtime with those rules.
 `scripts/check-quick-sync-driver.ps1` compares the bridge with an earlier release's on a real Intel PC.
 
-The older runtime waits without end when it is closed with a frame the GPU never finished, so the bridge
+The older runtime can wait without end when it is closed with a frame the GPU never finished, so the bridge
 closes such an encoder on its own thread and the stream goes on with a new one.
 
 An encoder that fails twice in a row is replaced by FFmpeg's for the same GPU. When the graphics driver

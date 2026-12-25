@@ -97,7 +97,7 @@ struct Encoder {
     /// sweep: a reset with another one would move the band and leave part of the picture broken.
     unsigned sweep_left = 0, sweep_length = 0;
 
-    /// The GPU never finished a frame. Closing waits for that frame, for good on Media SDK.
+    /// The GPU never finished a frame. Closing can then wait without end.
     bool stuck = false;
 
     ~Encoder() {
