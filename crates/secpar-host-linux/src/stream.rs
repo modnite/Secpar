@@ -651,6 +651,11 @@ impl Stream {
                                 rx_shared.kbps.store(t.kbps, Ordering::Relaxed);
                                 rx_shared.fec.store(t.fec, Ordering::Relaxed);
                             }
+                            let has = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+                            let unseen = rx_shared.history.lock().unwrap().unseen(has, Duration::from_millis(rtt as u64), rx_shared.kbps.load(Ordering::Relaxed));
+                            if let Some(id) = unseen {
+                                rx_shared.resend(id, &[], |bytes| bitrate.may_resend(begun.elapsed(), bytes));
+                            }
                         }
                     }
                     Type::Nack => {

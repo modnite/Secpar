@@ -162,6 +162,11 @@ The same `dev.start`/`dev.ready`/`dev.stop` exchange with `"kind":"cam"`. The ho
 | `packets` | u16 | packets the report period covers (0: not counted; older clients) |
 | `flags` | u8 | bit 0: the client isn't playing the sound (muted or volume 0), so the host sends no AUDIO packets. Bit 1: the client is on a cable. Bit 2: the client lost packets in the last minute and wants every AUDIO packet to carry the one before it. Absent from older clients |
 
+The host also reads the newest frame the client has. A client notices a missing frame when the next one
+arrives, and before a still screen there is no next one: the picture stayed old for up to half a second.
+When the newest frame sent is another, went out longer ago than a round trip plus 30 ms plus its own time
+on the link, and nothing newer was sent, the host sends it again, once, within the limit for resends.
+
 A host spreads a frame's packets over 3 ms. When the client says it is on a cable, the host is too, and the path is direct on the local network, it goes to 2 ms after 10 s without a lost packet or a late frame, and to 1 ms after 10 s more. The first loss, resend or report with 5 ms or more of network queueing puts it back to 3 ms for the rest of the stream.
 
 ### PROBE and connection setup

@@ -618,6 +618,11 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                         }
                         *sh.target.lock().unwrap() = t;
                     }
+                    let (has, kbps) = (u32::from_be_bytes([p[0], p[1], p[2], p[3]]), sh.target.lock().unwrap().kbps);
+                    let unseen = sh.history.lock().unwrap().unseen(has, Duration::from_millis(rtt as u64), kbps);
+                    if let Some(id) = unseen {
+                        resent += sh.resend(id, &[], |bytes| br.may_resend(start.elapsed(), bytes)) as u64;
+                    }
                 }
             }
             // [1]: a lost frame that a refresh sweep can heal; empty: a real key frame.
