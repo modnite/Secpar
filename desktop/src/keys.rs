@@ -259,6 +259,9 @@ pub struct Fullscreen {
     saved: Option<Geometry>,
 }
 impl Fullscreen {
+    /// The window before full screen.
+    #[cfg(windows)]
+    pub fn saved(&self) -> Option<Geometry> { self.saved }
     pub fn request(&mut self, want: bool, streaming: bool, window: Option<Geometry>) -> Step {
         if want && streaming && !self.on {
             self.on = true;

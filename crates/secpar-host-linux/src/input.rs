@@ -5,6 +5,7 @@ use crate::portal::Portal;
 use crate::uinput::{Desk, DESK_RANGE};
 use ashpd::desktop::remote_desktop::{Axis, KeyState};
 use crate::pointer::{absolute, to_stream, CursorMode, Space, Tracker};
+use secpar_host_core::pen::{AsMouse, Pen};
 use secpar_host_core::proto::ClientMsg;
 use std::{
     collections::BTreeSet,
@@ -34,6 +35,10 @@ pub struct Input {
     desk_failed: bool,
     desk_keys: BTreeSet<u16>,
     desk_buttons: BTreeSet<u16>,
+    /// The stylus, once one came: the tablet it draws on, and the mouse until the desktop has seen that.
+    tablet: Option<(Desk, std::time::Instant)>,
+    tablet_failed: bool,
+    pen_mouse: AsMouse,
 }
 /// A picture size shared between the video thread and the input task.
 pub fn pack_size(w: u32, h: u32) -> u64 {
@@ -54,6 +59,9 @@ impl Input {
             desk_failed: false,
             desk_keys: BTreeSet::new(),
             desk_buttons: BTreeSet::new(),
+            tablet: None,
+            tablet_failed: false,
+            pen_mouse: AsMouse::default(),
         }
     }
     /// The virtual devices, made on first use. None when /dev/uinput cannot be used: input then
@@ -66,6 +74,22 @@ impl Input {
             }
         }
         self.desk.as_mut()
+    }
+    /// Whether the tablet took the pen. It covers the whole desktop, so only with one screen, the
+    /// streamed one.
+    fn pen(&mut self, pen: &Pen) -> bool {
+        if self.tablet.is_none() && !self.tablet_failed {
+            let size = (self.portal.width, self.portal.height);
+            match crate::uinput::one_screen(size).then(|| Desk::tablet(size)) {
+                Some(Ok(tablet)) => self.tablet = Some((tablet, std::time::Instant::now())),
+                _ => self.tablet_failed = true,
+            }
+        }
+        // The desktop takes a moment to find a new device, and doesn't see what came before.
+        match &self.tablet {
+            Some((tablet, made)) if made.elapsed() >= std::time::Duration::from_millis(700) => tablet.pen(pen).is_ok(),
+            _ => false,
+        }
     }
     /// Releases what is held on the virtual devices.
     fn release_desk(&mut self) {
@@ -185,6 +209,20 @@ impl Input {
         Some(to_stream(pos, &space))
     }
     pub async fn apply(&mut self, message: ClientMsg) -> Result<(), String> {
+        let ClientMsg::Pen(pen) = message else { return self.apply_one(message).await };
+        let pen = pen.sanitize();
+        let locked = self.owner && crate::lock::locked();
+        let events = if !locked && self.pen(&pen) {
+            self.pen_mouse.release().into_iter().collect()
+        } else {
+            self.pen_mouse.events(&pen)
+        };
+        for message in events {
+            self.apply_one(message).await?;
+        }
+        Ok(())
+    }
+    async fn apply_one(&mut self, message: ClientMsg) -> Result<(), String> {
         if self.portal.is_closed() {
             return Err("Desktop sharing was closed.".into());
         }
@@ -304,6 +342,10 @@ impl Input {
     }
     /// Release only this session's held input before disconnect/revocation.
     pub async fn release_all(&mut self) {
+        if let Some((tablet, _)) = &self.tablet {
+            let _ = tablet.pen(&Pen::default());
+        }
+        self.pen_mouse = AsMouse::default();
         self.release_desk();
         self.release_portal().await;
     }

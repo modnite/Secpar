@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.LocalContext
 import com.pcremote.MainActivity
 import com.pcremote.agent.Msg
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Android events from physical controllers into [PhysicalPads]. */
@@ -56,15 +57,35 @@ object PadInput {
         )
     }
 
-    /** Rumble from the host to the controller that owns pad [id]. */
+    /** Rumble from the host to the controller that owns pad [id]: [lo] on its large motor, [hi] on the small one. */
     fun rumble(pads: PhysicalPads, id: Int, lo: Int, hi: Int) {
         val device = pads.deviceOf(id)?.let(InputDevice::getDevice) ?: return
+        fun shot(level: Int) = VibrationEffect.createOneShot(RUMBLE_MS, level.coerceIn(1, 255))
+        if (Build.VERSION.SDK_INT >= 31) {
+            val motors = device.vibratorManager
+            val ids = motors.vibratorIds
+            if (lo == 0 && hi == 0) { motors.cancel(); return }
+            // Nothing documents the order; every controller Moonlight tried lists the small motor first.
+            if (ids.size >= 2 && motors.getVibrator(ids[0]).hasAmplitudeControl() && motors.getVibrator(ids[1]).hasAmplitudeControl()) {
+                val both = android.os.CombinedVibration.startParallel()
+                if (hi > 0) both.addVibrator(ids[0], shot(hi))
+                if (lo > 0) both.addVibrator(ids[1], shot(lo))
+                motors.vibrate(both.combine())
+                return
+            }
+        }
         val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= 31) device.vibratorManager.defaultVibrator
         else @Suppress("DEPRECATION") device.vibrator
         if (vibrator?.hasVibrator() != true) return
-        val amplitude = maxOf(lo, hi)
-        if (amplitude == 0) vibrator.cancel() else vibrator.vibrate(VibrationEffect.createOneShot(5_000, amplitude.coerceIn(1, 255)))
+        val level = maxOf(lo, hi)
+        if (level == 0) vibrator.cancel() else vibrator.vibrate(shot(level))
     }
+
+    /** One rumble's length. The host only speaks up when it changes, so a longer one is renewed by [hold]. */
+    const val RUMBLE_MS = 5_000L
+
+    /** Plays a rumble again until it is replaced or stopped (this is cancelled), a minute at most. */
+    suspend fun hold(play: () -> Unit) = repeat(15) { play(); kotlinx.coroutines.delay(RUMBLE_MS - 1_000) }
 }
 
 /**
@@ -72,7 +93,9 @@ object PadInput {
  * `pad`. [firstId] is the lowest pad id they may use (the on-screen pad keeps 0).
  */
 @Composable
-fun PhysicalPadsEffect(send: (Msg) -> Unit, incoming: Flow<Msg>?, enabled: Boolean, firstId: Int = 0, keepOnDispose: Boolean = false) {
+fun PhysicalPadsEffect(send: (Msg) -> Unit, incoming: Flow<Msg>?, enabled: Boolean, firstId: Int = 0, keepOnDispose: Boolean = false,
+                       /** Off while the control connection is down: a stop couldn't arrive, so no rumble is renewed. */
+                       online: Boolean = true) {
     val ctx = LocalContext.current
     val activity = ctx as? MainActivity
     val currentSend by rememberUpdatedState(send)
@@ -104,7 +127,14 @@ fun PhysicalPadsEffect(send: (Msg) -> Unit, incoming: Flow<Msg>?, enabled: Boole
             if (next == null) pads.changed.receive() else withTimeoutOrNull(next) { pads.changed.receive() }
         }
     }
-    LaunchedEffect(pads, incoming) {
-        if (pads != null) incoming?.collect { m -> if (m is Msg.Rumble) PadInput.rumble(pads, m.id, m.lo, m.hi) }
+    LaunchedEffect(pads, incoming, online) {
+        if (pads == null || !online) return@LaunchedEffect
+        val playing = mutableMapOf<Int, kotlinx.coroutines.Job>()
+        incoming?.collect { m ->
+            if (m !is Msg.Rumble) return@collect
+            playing.remove(m.id)?.cancel()
+            if (m.lo == 0 && m.hi == 0) PadInput.rumble(pads, m.id, 0, 0)
+            else playing[m.id] = launch { PadInput.hold { PadInput.rumble(pads, m.id, m.lo, m.hi) } }
+        }
     }
 }

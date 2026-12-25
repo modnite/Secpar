@@ -35,6 +35,15 @@ pub fn clear_toast(tag: &str) -> windows::core::Result<()> {
     ToastNotificationManager::History()?.RemoveGroupedTagWithId(&HSTRING::from(tag), &HSTRING::from(GROUP), &HSTRING::from(APP_ID))
 }
 
+/// Whether a window's corner, in points, lies on a screen that is still there.
+pub fn on_a_screen(pos: [f32; 2], scale: f32) -> bool {
+    use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL}};
+    // A little inside: a maximized window starts a few pixels off its screen.
+    let at = POINT { x: (pos[0] * scale) as i32 + 40, y: (pos[1] * scale) as i32 + 20 };
+    // SAFETY: only looks the point up.
+    !unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONULL) }.is_null()
+}
+
 /// The name Windows shows above Secpar's toasts.
 pub fn register_app_id() {
     let key = format!(r"Software\Classes\AppUserModelId\{APP_ID}");

@@ -171,7 +171,7 @@ class ScreensRenderTest {
     }
 
     private fun overlay(menu: Boolean, perf: Boolean, open: com.pcremote.stream.MenuPage? = null, x: Int = 0, colour: String? = null,
-                        screens: Int = 0, others: List<com.pcremote.stream.OtherComputer> = emptyList(), switching: String? = null, note: String? = null, oldHost: Boolean = false, pinned: Boolean = false,
+                        screens: Int = 0, others: List<com.pcremote.stream.OtherComputer> = emptyList(), switching: String? = null, note: String? = null, oldHost: Boolean = false, pinned: Boolean = false, bluetooth: Boolean = false,
                         names: List<String>? = null, set: ToolbarState.() -> Unit = {}): @Composable () -> Unit = {
         val state = ToolbarState().apply {
             connected = true; pcName = "Studio computer"; showPerf = perf; statsPinned = pinned
@@ -181,6 +181,7 @@ class ScreensRenderTest {
             rttHistory = listOf(6, 7, 6, 5, 9, 6, 6, 8, 6, 6, 7, 6)
             micOffered = true; camOffered = true; filesOffered = true; canPip = true
             colourNotice = colour
+            bluetoothSound = bluetooth; if (bluetooth) matchSoundMs = com.pcremote.settings.SettingsModel.SOUND_AUTO
             displays = (1..screens).map { com.pcremote.agent.DisplayInfo("$it", names?.get(it - 1) ?: "Display $it") }; display = "1"
             computers = others; this.switching = switching; notice = note
             set()
@@ -374,6 +375,7 @@ class ScreensRenderTest {
         "stream-pinned-quality" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.RESOLUTION, x = 90, pinned = true),
         "stream-pinned-page" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.STATS, x = 400, pinned = true),
         "stream-sound" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.AUDIO, x = 200),
+        "stream-sound-bluetooth" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.AUDIO, x = 200, bluetooth = true),
         "stress-displays8" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.DISPLAYS, x = 90, screens = 8, names = EIGHT, others = PCS17 + FAR),
         "stress-friends" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.DISPLAYS, x = 90, others = FAR.mapIndexed { i, o -> o.copy(connecting = i == 0) }),
         "stress-pcs17" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.DISPLAYS, x = 90, others = PCS17),

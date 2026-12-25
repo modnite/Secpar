@@ -44,6 +44,8 @@ import com.pcremote.settings.prefsKv
 import com.pcremote.ui.theme.LocalMidnight
 import com.pcremote.ui.theme.MidnightShapes
 import com.pcremote.ui.theme.rememberHaptics
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.toMutableStateList
@@ -300,11 +302,11 @@ private fun Rumble(session: AgentSession?) {
     }
     DisposableEffect(Unit) { onDispose { vib?.cancel() } } // stop rumbling when leaving the pad
     LaunchedEffect(session) {
-        session?.conn?.incoming?.collect { m ->
-            if (m is Msg.Rumble && vib?.hasVibrator() == true) {
-                val amp = maxOf(m.lo, m.hi)
-                if (amp == 0) vib.cancel() else vib.vibrate(VibrationEffect.createOneShot(5_000, amp.coerceIn(1, 255)))
-            }
+        session?.conn?.incoming?.filterIsInstance<Msg.Rumble>()?.collectLatest { m ->
+            if (vib?.hasVibrator() != true) return@collectLatest
+            val level = maxOf(m.lo, m.hi)
+            if (level == 0) vib.cancel()
+            else PadInput.hold { vib.vibrate(VibrationEffect.createOneShot(PadInput.RUMBLE_MS, level.coerceIn(1, 255))) }
         }
     }
 }

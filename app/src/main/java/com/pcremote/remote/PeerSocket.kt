@@ -108,6 +108,15 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     /** The public address, once [findPublic] has it. */
     @Volatile var public: String? = null; private set
 
+    /** The public address on the network this device is on now. Blocks up to 1.5 s. */
+    fun publicNow(server: InetSocketAddress): String? = askPublic(server)?.also { public = it }
+
+    /** Lets go of the relay that was opened from another network, so [openRelay] opens a new one. */
+    fun dropRelay() {
+        val (old, link) = synchronized(this) { (turn to tls).also { turn = null; tls = null } }
+        old?.close(); link?.close()
+    }
+
     /** Asks for the public address in the background and hands it to [tell]. */
     fun findPublic(server: () -> InetSocketAddress?, tell: (String) -> Unit) {
         thread(name = "pcr-stun") {

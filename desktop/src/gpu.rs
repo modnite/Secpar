@@ -82,7 +82,7 @@ struct Resources {
 pub fn new(cc: &eframe::CreationContext) -> Option<Handle> {
     #[cfg(windows)]
     if let Some(render) = &cc.wgpu_render_state {
-        return Some(d3d::new(render));
+        return Some(d3d::new(Some(&cc.egui_ctx), render));
     }
     let gl = cc.gl.as_ref()?;
     let ok = ShaderVersion::get(gl).is_new_shader_interface();

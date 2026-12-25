@@ -106,6 +106,9 @@ sealed interface Msg {
     @Serializable @SerialName("status") data class Status(val streaming: Boolean, val to: String? = null) : Msg
 
     @Serializable @SerialName("mouse.pos") data class MousePos(val x: Float, val y: Float) : Msg
+    /** A stylus, for computers that list `pen`: pressure [p] to 1024, how it leans in degrees, its button [b] and eraser [e]. */
+    @Serializable @SerialName("pen") data class Pen(val x: Float, val y: Float, val p: Int = 0, val tx: Int = 0, val ty: Int = 0,
+        val on: Boolean = false, val down: Boolean = false, val b: Boolean = false, val e: Boolean = false) : Msg
     @Serializable @SerialName("stream.start") data class StreamStart(
         val w: Int, val h: Int, val fps: Int, val codecs: List<String>, val maxKbps: Int, val audio: Boolean = true,
         val cands: List<String> = emptyList(),

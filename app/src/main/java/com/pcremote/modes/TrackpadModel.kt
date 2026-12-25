@@ -1,7 +1,6 @@
 package com.pcremote.modes
 
 import com.pcremote.agent.Msg
-import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
@@ -9,7 +8,9 @@ import kotlin.math.hypot
  * tap = left, 2-finger tap = right, 3-finger tap = middle, 2-finger drag = scroll,
  * long-press then move = drag. Pointer speed with gentle acceleration for fast flicks.
  */
-class TrackpadModel(private val speed: Float = 1f, private val natural: Boolean = false) {
+class TrackpadModel(private val speed: Float = 1f, private val natural: Boolean = false,
+    /** How far a tap may move, in pixels: a size on the glass, so every screen takes taps alike. */
+    private val slop: Float = 12f, fine: Boolean = false) {
     private class P(var x: Float, var y: Float, val x0: Float, val y0: Float)
 
     private val pointers = mutableMapOf<Int, P>()
@@ -20,12 +21,12 @@ class TrackpadModel(private val speed: Float = 1f, private val natural: Boolean 
     private var dragging = false
     private var fx = 0f
     private var fy = 0f
-    private var scrollAcc = 0f
+    private val scroll = FingerScroll(fine, slop)
     private var vel = 0f
 
     fun down(id: Int, x: Float, y: Float, t: Long): List<Msg> {
         if (pointers.isEmpty()) {
-            gestureStart = t; lastMove = t; moved = false; maxPointers = 0; scrollAcc = 0f; vel = 0f
+            gestureStart = t; lastMove = t; moved = false; maxPointers = 0; scroll.start(); vel = 0f
         }
         pointers[id] = P(x, y, x, y)
         maxPointers = maxOf(maxPointers, pointers.size)
@@ -36,7 +37,7 @@ class TrackpadModel(private val speed: Float = 1f, private val natural: Boolean 
         val p = pointers[id] ?: return emptyList()
         val dx = x - p.x; val dy = y - p.y
         p.x = x; p.y = y
-        if (hypot(x - p.x0, y - p.y0) > TAP_SLOP) moved = true
+        if (hypot(x - p.x0, y - p.y0) > slop) moved = true
         val dt = (t - lastMove).coerceAtLeast(1)
         lastMove = t
         return when (pointers.size) {
@@ -51,12 +52,9 @@ class TrackpadModel(private val speed: Float = 1f, private val natural: Boolean 
                 if (ix == 0 && iy == 0) emptyList() else listOf(Msg.MouseMove(ix, iy))
             }
             2 -> {
-                scrollAcc += dy / 2f // centroid movement
-                if (abs(scrollAcc) < SCROLL_STEP_PX) return emptyList()
-                val notches = (scrollAcc / SCROLL_STEP_PX).toInt()
-                scrollAcc -= notches * SCROLL_STEP_PX
-                val wheel = -notches * WHEEL_NOTCH // fingers down = page down (Windows default)
-                listOf(Msg.MouseScroll(if (natural) -wheel else wheel))
+                val by = scroll.move(dx / 2f, dy / 2f) ?: return emptyList() // centroid movement
+                // Fingers down = page down (Windows default), fingers right = page right.
+                listOf(if (natural) by.copy(dx = -by.dx) else by.copy(dy = -by.dy))
             }
             else -> emptyList()
         }
@@ -85,13 +83,10 @@ class TrackpadModel(private val speed: Float = 1f, private val natural: Boolean 
     }
 
     companion object {
-        const val TAP_SLOP = 12f
         const val TAP_MS = 250L
         const val HOLD_MS = 450L
         private const val ACCEL_START = 300f
         private const val ACCEL_RANGE = 1500f
         private const val ACCEL_MAX = 1.5f
-        private const val SCROLL_STEP_PX = 30f
-        private const val WHEEL_NOTCH = 120
     }
 }
