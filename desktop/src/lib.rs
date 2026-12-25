@@ -78,6 +78,8 @@ mod tray;
 mod tray;
 #[cfg(any(target_os = "macos", test))]
 mod mac_update;
+#[cfg(any(target_os = "macos", test))]
+mod mac_airdrop;
 #[cfg(target_os = "macos")]
 mod mac_menu;
 mod updates;
@@ -515,6 +517,11 @@ struct App {
     #[cfg(target_os="macos")]
     mac_menu: mac_menu::Menu,
     #[cfg(target_os="macos")]
+    airdrop: mac_airdrop::AirDrop,
+    /// This stream runs over Wi-Fi with AirDrop's radio up.
+    #[cfg(target_os="macos")]
+    shared_radio: bool,
+    #[cfg(target_os="macos")]
     mac_hooked: bool,
     pads: gamepad::Runner,
     pad_unsupported: bool,
@@ -731,6 +738,10 @@ impl App {
             mac_keys: Default::default(),
             #[cfg(target_os="macos")]
             mac_menu: Default::default(),
+            #[cfg(target_os="macos")]
+            airdrop: Default::default(),
+            #[cfg(target_os="macos")]
+            shared_radio: false,
             #[cfg(target_os="macos")]
             mac_hooked: false,
             pads: Default::default(),
@@ -1295,6 +1306,8 @@ impl App {
         let wanted=wanted && std::env::var_os("SECPAR_REVIEW_HOOK").is_some();
         if self.stream_active() && self.focused {layout::look_now_and_then();}
         self.mac_menu.update(wanted);
+        if !self.stream_active() {self.shared_radio=false;}
+        self.airdrop.update(self.shared_radio && self.client.pause_airdrop,secpar_client::connlog::state_dir,mac_airdrop::ask);
         for message in self.input.command_as_control(self.client.command_as_control) {self.send(Command::Input(message));}
         let before=self.client.mac_keys_allowed;
         let (active,events,notice)=self.mac_keys.update(wanted,self.client.escape,self.client.command_as_control,&mut self.client.mac_keys_allowed,ctx);
@@ -1470,6 +1483,16 @@ impl App {
                 },
                 Event::Managed(on) => { self.managed_stream=on; }
                 Event::Notice(text) => self.say(icons::Icon::Display,text),
+                #[cfg(target_os="macos")]
+                Event::AirDrop{gaps} => {
+                    self.shared_radio=true;
+                    if gaps && !self.client.pause_airdrop && !std::mem::replace(&mut self.client.airdrop_told,true) {
+                        self.client.save();
+                        self.say(icons::Icon::Display,"AirDrop is interrupting the Wi-Fi. A cable helps, or \u{201c}Pause AirDrop\u{201d} in Settings.".into());
+                    }
+                }
+                #[cfg(not(target_os="macos"))]
+                Event::AirDrop{..} => {}
                 Event::Audio{sound,received_at} => {
                     // A covered window may resume with a few old events queued.
                     // Skip stale compressed audio instead of replaying it late.

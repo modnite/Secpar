@@ -72,6 +72,12 @@ jobs:
         run: |
           command -v nasm || brew install nasm
           nasm -v
+      # The key is for release builds only. Pull requests sign with one made for the run.
+      - name: Signing certificate
+        env:
+          SECPAR_MAC_CERT: ${{ github.event_name == 'workflow_dispatch' && secrets.SECPAR_MAC_CERT || '' }}
+          SECPAR_MAC_CERT_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.SECPAR_MAC_CERT_PASSWORD || '' }}
+        run: sh desktop/packaging/mac_certificate.sh ${{ github.event_name == 'pull_request' && 'trial' || '' }}
       - name: Build and package
         run: |
           rustup target add "$TARGET"
