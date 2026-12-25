@@ -33,6 +33,8 @@ pub struct Link {
     setting_up: std::sync::atomic::AtomicUsize,
     /// Wi-Fi priority for the packets to the device.
     marks: Marks,
+    /// To the thread that sends lost packets again through a relay.
+    again: std::sync::OnceLock<std::sync::mpsc::SyncSender<(SocketAddr, Vec<Vec<u8>>)>>,
 }
 
 impl Default for Link {
@@ -47,6 +49,7 @@ impl Default for Link {
             tls_inbox: Mutex::default(),
             setting_up: Default::default(),
             marks: Marks::new(Class::Video),
+            again: Default::default(),
         }
     }
 }
@@ -326,6 +329,35 @@ impl Link {
         }
     }
 
+    /// Sends lost packets again. Through a relay they wait for their slots on a thread of their
+    /// own: the caller reads the stream socket, and input and reports waited there for as long as a
+    /// lost key frame took to go out again (200 packets: 67 ms).
+    pub fn resend(self: &Arc<Self>, sock: &UdpSocket, to: SocketAddr, pkts: Vec<Vec<u8>>) {
+        if !self.crosses_relay(&to) {
+            for pkt in &pkts {
+                self.transmit(sock, to, pkt);
+            }
+            return;
+        }
+        let queue = self.again.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(SocketAddr, Vec<Vec<u8>>)>(32);
+            if let Ok(sock) = sock.try_clone() {
+                let link = Arc::downgrade(self); // ends with the link, which holds the sender
+                std::thread::spawn(move || {
+                    while let Ok((to, pkts)) = rx.recv() {
+                        for pkt in &pkts {
+                            let Some(link) = link.upgrade() else { return };
+                            link.throttle(&to);
+                            link.transmit(&sock, to, pkt);
+                        }
+                    }
+                });
+            }
+            tx
+        });
+        let _ = queue.try_send((to, pkts)); // full: the device asks again
+    }
+
     /// Blocks until this packet's slot when sending through the relay at [`RELAY_PPS`].
     /// Does nothing for direct peers.
     pub fn throttle(&self, peer: &SocketAddr) {
@@ -348,20 +380,6 @@ impl Link {
 
 fn v4(c: &[SocketAddr]) -> Vec<SocketAddrV4> {
     c.iter().filter_map(|a| if let SocketAddr::V4(v) = a { Some(*v) } else { None }).collect()
-}
-
-/// Sends `items` of one frame through a relay spread over `items.len() / RELAY_PPS` seconds.
-pub fn send_relay_paced<T>(items: &[T], mut send: impl FnMut(&T)) {
-    let t0 = Instant::now();
-    for (i, item) in items.iter().enumerate() {
-        let due = t0 + Duration::from_micros(i as u64 * 1_000_000 / RELAY_PPS);
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-            if wait > Duration::from_micros(500) {
-                std::thread::sleep(wait);
-            }
-        }
-        send(item);
-    }
 }
 
 /// `stream.ready` candidates in the order every host advertises them: LAN addresses, the
@@ -555,12 +573,26 @@ mod tests {
     }
 
     #[test]
-    fn relay_paced_frame_takes_packets_over_rate() {
+    fn resends_through_a_relay_dont_hold_up_the_caller() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let device = UdpSocket::bind("127.0.0.1:0").unwrap();
+        device.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let to = device.local_addr().unwrap();
+        let link = Arc::new(Link::new());
+        link.device_relay(to);
         let t0 = Instant::now();
-        let mut n = 0;
-        send_relay_paced(&[0u8; 300], |_| n += 1);
-        assert_eq!(n, 300);
-        assert!(t0.elapsed() >= Duration::from_millis(80));
+        link.resend(&sock, to, vec![b"again".to_vec(); 300]);
+        let returned = t0.elapsed();
+        let mut b = [0u8; 16];
+        for _ in 0..300 {
+            assert_eq!(device.recv(&mut b).unwrap(), 5);
+        }
+        assert!(t0.elapsed() >= Duration::from_millis(80), "still at the relay's rate");
+        assert!(returned < t0.elapsed() / 2, "{returned:?}");
+        // The thread ends with the stream and lets go of its socket.
+        let weak = Arc::downgrade(&link);
+        drop(link);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
