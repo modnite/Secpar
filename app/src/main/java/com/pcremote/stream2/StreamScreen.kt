@@ -214,6 +214,7 @@ fun StreamScreen(
                 guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
                 pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true,
                 camSpare = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("camspare") == true,
+                roams = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("roam") == true,
                 cam264 = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("cam264") == true,
                 context = ctx.applicationContext, fastest = settings.fastestFrames, pcId = session.pc.id)
             hostPublic.filter { it.first == ready.session }.forEach { created.addPublic(it.second) }
@@ -370,6 +371,9 @@ fun StreamScreen(
             pipe?.networkChanged(); session.conn.check()
         }
         onDispose { stop() }
+    }
+    LaunchedEffect(session) {
+        session.conn.state.collect { if (it is com.pcremote.agent.AgentState.Online) pipe?.offerAgain() }
     }
     // The bar shows the short form, as the desktop does; the full line is on the Stats for nerds page
     // (the desktop's tooltip on the same numbers).

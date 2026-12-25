@@ -32,8 +32,8 @@ class PrsPipeline(
     agentHost: String,
     private val sock: PeerSocket,
     private val surface: Surface,
-    relay: RelayInfo?,
-    sendAgent: (Msg) -> Unit,
+    private val relay: RelayInfo?,
+    private val sendAgent: (Msg) -> Unit,
     private val onDecoderFailed: () -> Unit,
     private val onEnded: () -> Unit,
     /** No packets from the computer for a moment. */
@@ -46,10 +46,12 @@ class PrsPipeline(
     /** Full colour can't be drawn here. The format is fine: the stream goes on in normal colour. */
     private val onFullColourFailed: () -> Unit = {},
     /** A friend's computer has no relay key: the account's TURN credentials instead. */
-    guestTurn: com.pcremote.remote.TurnServer? = null,
+    private val guestTurn: com.pcremote.remote.TurnServer? = null,
     /** The host answers path-test probes: a direct stream also opens the relay, unannounced, to time it. */
     pathProbe: Boolean = false,
     camSpare: Boolean = false,
+    /** The computer waits out a change of networks. */
+    private val roams: Boolean = false,
     cam264: Boolean = false,
     /** For performance hints; without it the stream runs without them. */
     private val context: android.content.Context? = null,
@@ -111,6 +113,7 @@ class PrsPipeline(
         }
         receiver = Receiver(sock, Crypt(Base64.decode(ready.key, Base64.DEFAULT), ready.session.toInt()), listener)
         receiver.pathTest = pathProbe
+        receiver.roams = roams
         receiver.cam264 = cam264
         receiver.camSpare = camSpare
         audio = AudioPlayer(receiver::audioCaptureToLocalUs)
@@ -267,7 +270,49 @@ class PrsPipeline(
     private var muted = false
     fun setMuted(on: Boolean) { muted = on; audio.setMuted(on); soundOn() }
     fun setVolume(v: Float) { audio.volume = v; soundOn() }
-    fun networkChanged() = receiver.networkChanged()
+
+    /** Ways to this device on its new network, for the computer once it can be told. */
+    @Volatile private var offers = emptyList<Msg.StreamCand>()
+    private val moves = java.util.concurrent.atomic.AtomicInteger()
+
+    /**
+     * This device moved to another network. A computer that waits for it ([roams]) hears the new public
+     * address, and the new relay's when no direct way opens; the same stream goes on.
+     */
+    fun networkChanged() {
+        receiver.networkChanged()
+        if (!roams) return
+        val move = moves.incrementAndGet()
+        offers = emptyList()
+        thread(name = "pcr-moved") {
+            fun over() = closed || moves.get() != move
+            val began = System.nanoTime()
+            // The new network can take a moment before it answers.
+            for (i in 1..4) {
+                val a = PeerSocket.CLOUDFLARE_STUN?.let(sock::publicNow)
+                if (over()) return@thread
+                if (a != null) { offer(Msg.StreamCand(a, public = true)); break }
+                Thread.sleep(300)
+            }
+            Thread.sleep((RELAY_AFTER_MOVE_MS - (System.nanoTime() - began) / 1_000_000).coerceAtLeast(0))
+            if (over() || !receiver.searching) return@thread
+            sock.dropRelay()
+            for (fresh in listOf(false, true)) {
+                val t = guestTurn ?: relay?.let { TurnCreds.fetch(it, fresh) } ?: return@thread
+                if (over() || !receiver.searching) return@thread
+                val at = sock.openRelay(t)?.let(StunMsg::hostPort)
+                if (over()) return@thread
+                if (at != null) { Log.i(TAG, "relaying via TURN at $at after the move"); offer(Msg.StreamCand(at)); return@thread }
+                if (guestTurn != null) return@thread
+            }
+        }
+    }
+
+    private fun offer(c: Msg.StreamCand) { synchronized(moves) { offers = offers + c }; sendAgent(c) }
+
+    /** The control connection is back: what was said on the old one may never have arrived. */
+    fun offerAgain() { if (!closed && receiver.searching) offers.forEach(sendAgent) }
+
     fun setWired(on: Boolean) { receiver.wired = on }
     private fun soundOn() { receiver.soundOn = !muted && audio.volume > 0f }
     fun sendMic(payload: ByteArray) { if (!closed) receiver.sendMic(payload) }
@@ -314,6 +359,8 @@ class PrsPipeline(
 
     private companion object {
         const val TAG = "PcrPipeline"
+        /** How long a new network gets to find a direct way before the relay opens. */
+        const val RELAY_AFTER_MOVE_MS = 2_500L
         /** Bluetooth's delay with the usual codecs, when the device doesn't tell it. */
         const val USUAL_BLUETOOTH_MS = 180
     }
