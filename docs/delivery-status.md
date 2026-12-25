@@ -1685,7 +1685,7 @@ the Windows host but does not run its own tests. Nothing here has run on a real 
 - Viewers share an encoder from the start when there is no time for a second one.
 - The processor encodes at 720p and 30 frames a second when no graphics chip can.
 - Stats for nerds says when the host's encoder is the limit.
-- Linux hosts with two graphics chips list both under Encoder. The rest is Windows hosts only so far.
+- Linux hosts with two graphics chips list both under Encoder.
 
 Checked with unit tests and a type check of the Windows host. Not run on a real slow or missing encoder,
 or on a computer with two graphics chips.
