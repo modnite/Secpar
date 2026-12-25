@@ -1,6 +1,7 @@
 //! Mouse and keyboard injection with stuck-key protection.
 
 use crate::proto::ClientMsg;
+use secpar_host_core::pen::{AsMouse, Pen};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -44,6 +45,10 @@ pub enum Ev {
 
 pub trait Emitter {
     fn emit(&mut self, evs: &[Ev]);
+    /// A stylus on the display `rect`. False where only a mouse works.
+    fn pen(&mut self, _: &Pen, _: Option<[i32; 4]>) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -175,6 +180,9 @@ impl<E: Emitter> Emitter for Shared<E> {
     fn emit(&mut self, evs: &[Ev]) {
         self.0.lock().unwrap().emit(evs)
     }
+    fn pen(&mut self, pen: &Pen, rect: Option<[i32; 4]>) -> bool {
+        self.0.lock().unwrap().pen(pen, rect)
+    }
 }
 
 /// One session's input. Dropping it releases every key and button still held.
@@ -184,6 +192,9 @@ pub struct Input<E: Emitter + Send + 'static> {
     rect: Rect,
     typematic: Typematic,
     delay: Duration,
+    /// The stylus is near the picture, and what stands in for it where Windows takes no pen.
+    pen_on: bool,
+    pen_mouse: AsMouse,
 }
 
 impl<E: Emitter + Send + 'static> Input<E> {
@@ -200,7 +211,7 @@ impl<E: Emitter + Send + 'static> Input<E> {
     fn with_timing(e: E, rect: Rect, delay: Duration, every: Duration) -> Self {
         let e = Arc::new(Mutex::new(e));
         let typematic = Typematic::start(e.clone(), every);
-        Input { e: Shared(e), held: HeldSet::default(), rect, typematic, delay }
+        Input { e: Shared(e), held: HeldSet::default(), rect, typematic, delay, pen_on: false, pen_mouse: AsMouse::default() }
     }
 
     pub fn handle(&mut self, m: &ClientMsg) -> Result<(), &'static str> {
@@ -209,6 +220,18 @@ impl<E: Emitter + Send + 'static> Input<E> {
             ClientMsg::MousePos { x, y } => {
                 let rect = *self.rect.lock().unwrap();
                 self.e.emit(&[Ev::Abs { x: (x * 65535.0).round() as i32, y: (y * 65535.0).round() as i32, rect }])
+            }
+            ClientMsg::Pen(pen) => {
+                let rect = *self.rect.lock().unwrap();
+                let events = if self.e.pen(pen, rect) {
+                    self.pen_mouse.release().into_iter().collect()
+                } else {
+                    self.pen_mouse.events(pen)
+                };
+                self.pen_on = pen.on;
+                for m in &events {
+                    self.handle(m)?;
+                }
             }
             ClientMsg::MouseScroll { dy, dx } => {
                 let evs: Vec<Ev> = [(*dy != 0).then_some(Ev::Wheel(*dy)), (*dx != 0).then_some(Ev::HWheel(*dx))]
@@ -268,6 +291,9 @@ impl<E: Emitter + Send + 'static> Input<E> {
 
     pub fn release_all(&mut self) {
         self.typematic.set(None, self.delay);
+        if self.pen_on {
+            let _ = self.handle(&ClientMsg::Pen(Pen::default()));
+        }
         let held = std::mem::take(&mut self.held);
         let evs: Vec<Ev> = held
             .keys
@@ -318,6 +344,11 @@ fn to_virtual(x: i32, y: i32, [l, t, r, b]: [i32; 4], [vx, vy, vw, vh]: [i32; 4]
 pub struct SendInputEmitter;
 
 impl Emitter for SendInputEmitter {
+    fn pen(&mut self, pen: &Pen, rect: Option<[i32; 4]>) -> bool {
+        crate::win::desk::follow();
+        crate::win::desk::keep_awake();
+        crate::pen::inject(pen, rect)
+    }
     fn emit(&mut self, evs: &[Ev]) {
         // the lock screen and UAC prompts live on another desktop: inject where the user sees
         crate::win::desk::follow();

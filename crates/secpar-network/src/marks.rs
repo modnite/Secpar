@@ -182,12 +182,16 @@ impl Marks {
 
     /// The stream's packets go to `peer` from now on, wrapped for `relay` when there is one. A
     /// path that carried none before starts with a trial.
+    /// This computer can change networks under the same peer: call it again now and then.
     pub fn path(&self, sock: &UdpSocket, peer: SocketAddr, relay: Option<SocketAddr>) {
+        self.path_on(sock, peer, relay, network(peer.ip(), relay.is_some()));
+    }
+
+    fn path_on(&self, sock: &UdpSocket, peer: SocketAddr, relay: Option<SocketAddr>, key: String) {
         let mut p = self.path.lock().unwrap();
-        if p.route == Some((peer, relay)) {
+        if p.route == Some((peer, relay)) && p.key == key {
             return;
         }
-        let key = network(peer.ip(), relay.is_some());
         p.route = Some((peer, relay));
         // Another port of the same network, such as a router that moved the stream: carry on.
         if p.key != key || p.judge.phase == Phase::Idle {
@@ -498,6 +502,22 @@ mod tests {
             assert_eq!(j.step(now, 0, 0, 0), None);
         }
         assert!(j.on());
+    }
+
+    #[test]
+    fn another_network_gets_its_own_trial() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = "192.0.2.7:5000".parse().unwrap();
+        let marks = Marks::new(Class::Live);
+        let phase = || marks.path.lock().unwrap().judge.phase;
+        marks.path_on(&sock, peer, None, "home/there".into());
+        marks.path.lock().unwrap().judge.phase = Phase::Done(true);
+        marks.path_on(&sock, peer, None, "home/there".into());
+        assert_eq!(phase(), Phase::Done(true), "nothing changed");
+        marks.path_on(&sock, "192.0.2.7:5001".parse().unwrap(), None, "home/there".into());
+        assert_eq!(phase(), Phase::Done(true), "another port of the same network");
+        marks.path_on(&sock, "192.0.2.7:5001".parse().unwrap(), None, "vpn/there".into());
+        assert_eq!(phase(), Phase::Try(1));
     }
 
     #[test]

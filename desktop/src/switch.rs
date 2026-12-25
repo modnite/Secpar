@@ -57,6 +57,15 @@ struct Standby {
     video_route: video::Route,
     audio_route: audio_worker::Route,
     fps: u32,
+    asked: Asked,
+}
+/// The quality a session was started with. It starts with the same again when its host restarts.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Asked { size: (u32, u32), rate: (u32, u32), colour: bool }
+impl Asked {
+    pub fn of(options: &Options, colour: bool) -> Self {
+        Self { size: (options.width, options.height), rate: (options.fps, options.max_kbps), colour }
+    }
 }
 /// A computer the stream bar offers: the account's id, its name and its latest round trip.
 #[derive(Clone, Debug, PartialEq)]
@@ -102,9 +111,7 @@ pub(super) fn open_session(ctx: &egui::Context, mut options: Options, start: Sta
     let (tx, mut rx) = mpsc::channel(256);
     let (ui_tx, ev_rx) = mpsc::channel(8);
     std::thread::spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
+        let runtime = match secpar_client::priority::runtime()
         {
             Ok(r) => r,
             Err(_) => {
@@ -185,6 +192,11 @@ impl App {
         let mut list = choices(&self.account.computers, self.account.local_id(), self.streamed_id.as_deref(), streamed,
             |id| self.account.ping(id));
         list.extend(friends_choices(&self.account.friends_computers(), self.guest_computer.as_deref()));
+        // The one being connected to stays until it answers, so it can always be called off.
+        if let Some(next) = self.switching.as_ref().filter(|s| list.iter().all(|c| c.id != s.id)) {
+            let at = if next.friend.is_some() { list.len() } else { list.iter().take_while(|c| c.friend.is_none()).count() };
+            list.insert(at, Choice { id: next.id.clone(), name: next.name.clone(), ping: None, friend: next.friend.clone() });
+        }
         list
     }
     /// Opens another computer behind the stream on screen. Picking the same one again gives up on it.
@@ -241,7 +253,7 @@ impl App {
                 }
             }
         });
-        switching.standby = Some(Standby { guest: None, owner: "review".into(), pairing: false, computer: None, command, events, held: vec![], decoder, video_route, audio_route, fps: 60 });
+        switching.standby = Some(Standby { guest: None, owner: "review".into(), pairing: false, computer: None, command, events, held: vec![], decoder, video_route, audio_route, fps: 60, asked: Asked::of(&self.options, self.client.full_colour) });
     }
     /// Gives up on the next stream; the one on screen stays.
     pub(super) fn cancel_switch(&mut self) {
@@ -299,6 +311,7 @@ impl App {
             ..self.options.clone()
         };
         let fps = options.fps;
+        let asked = Asked::of(&options, options.chroma444);
         let check = self.client.codec_check();
         let decoder = video::Worker::with_frame_rate(ctx.clone(), self.client.decoder, fps, move || video::expected(&check()));
         video_route.output(Some(&decoder));
@@ -307,7 +320,7 @@ impl App {
         let (command, events) = open_session(ctx, options, start, self.client.codec_check());
         if let Some(switching) = &mut self.switching {
             switching.since = Instant::now();
-            switching.standby = Some(Standby { guest, owner, pairing, computer, command, events, held: vec![], decoder, video_route, audio_route, fps });
+            switching.standby = Some(Standby { guest, owner, pairing, computer, command, events, held: vec![], decoder, video_route, audio_route, fps, asked });
         }
     }
     /// Follows the next stream: takes over once it has a picture, gives up when it ends or stalls.
@@ -350,6 +363,13 @@ impl App {
         else if progress.decoded > 0 { self.finish_switch(ctx); }
         else if waited > PICTURE_WAIT { self.switch_did_fail("no picture"); }
     }
+    /// Asks a session that starts from its first quality for what was picked since.
+    pub(super) fn ask_quality_again(&mut self) {
+        let now = Asked::of(&self.options, self.client.full_colour);
+        if now.size != self.asked.size { self.send(Command::Size(now.size.0, now.size.1)); }
+        if now.rate != self.asked.rate { self.send(Command::Rate(now.rate.0, now.rate.1)); }
+        if now.colour != self.asked.colour { self.send(Command::FullColour(now.colour)); }
+    }
     /// Closes the stream on screen and puts the next one in its place. The window keeps its size
     /// and stays full screen, and the last picture stays up until the new one is drawn.
     pub(super) fn finish_switch(&mut self, ctx: &egui::Context) {
@@ -378,6 +398,7 @@ impl App {
         self.remote_keyboard = true;
         self.auto_capture_pending = true;
         self.connection_error = None;
+        self.stream_fault = None;
         self.kick_note = None;
         self.status = "Connecting".into();
         self.pads.reset_session(next.command.clone());
@@ -390,6 +411,9 @@ impl App {
         if self.audio.is_some() { self.audio_route.output(self.audio.as_ref()); } else { self.open_audio(); }
         if clipboard { if self.clipboard.is_none() { self.clipboard = Some(secpar_clipboard::Bridge::start()); } } else { self.clipboard = None; }
         self.held_events = next.held;
+        // The quality may have been changed while it connected.
+        self.asked = next.asked;
+        self.ask_quality_again();
         if let Some(computer) = next.computer {
             self.computer = Some(computer.clone());
             self.held_events.insert(0, Event::Paired(computer));
@@ -405,7 +429,7 @@ impl App {
         self.files_panel_open = false;
         self.stream_menu_open = false;
         self.pads.set_stream(false, false, || {});
-        self.notice = None; self.pad_unsupported = false; self.colour_note = None; self.codec_recheck = None; self.resize_wait = None;
+        self.notice = None; self.stream_note = None; self.pad_unsupported = false; self.colour_note = None; self.codec_recheck = None; self.resize_wait = None;
         self.stream_stats = None; self.stream_loss = None; self.rtt_history.clear();
         self.delay.clear(); delay::reset();
         self.frame_rates = (Instant::now(), 0, 0, 0., 0.);
@@ -464,6 +488,15 @@ mod tests {
         assert_eq!(ids(friends_choices(&[&a, &b], None)), ["a", "b"]);
         let left = friends_choices(&[&a, &b], Some("a"));
         assert_eq!(left, vec![Choice { id: "b".into(), name: "zoe's PC".into(), ping: None, friend: Some("zoe".into()) }]);
+    }
+    #[test]
+    fn asks_again_only_for_what_changed() {
+        let mut options = Options { width: 1920, height: 1080, fps: 60, max_kbps: 20000, ..Default::default() };
+        let asked = Asked::of(&options, false);
+        assert!(asked == Asked::of(&options, false));
+        options.fps = 120;
+        let now = Asked::of(&options, true);
+        assert!(now.size == asked.size && now.rate != asked.rate && now.colour != asked.colour);
     }
     #[test]
     fn says_who_it_waits_for() {

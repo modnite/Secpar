@@ -227,8 +227,19 @@ fn dedup_by_event_id() {
 }
 
 #[test]
-fn times_out_after_5s() {
-    assert_eq!(TIMEOUT, Duration::from_secs(5));
+fn held_keys_are_let_go_once() {
+    let mut held = Held::default();
+    let key = |vk, down| ClientMsg::Key { vk, down };
+    for ev in [key(65, true), key(65, true), key(66, true), key(66, false), ClientMsg::MouseButton { b: "left".into(), down: true }] {
+        held.see(&ev);
+    }
+    assert_eq!(held.release(), [key(65, false), ClientMsg::MouseButton { b: "left".into(), down: false }]);
+    assert!(held.release().is_empty());
+}
+
+#[test]
+fn times_out_after_silence() {
+    assert_eq!(TIMEOUT, Duration::from_secs(12));
     let (sh, host_addr, _, t) = host(Duration::from_millis(300));
     let mut p = Phone::new(&KEY, 42);
     let start = Instant::now();

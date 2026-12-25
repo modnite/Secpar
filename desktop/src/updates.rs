@@ -88,8 +88,8 @@ fn asset_name() -> Option<&'static str> {
         // Reserved for unified packages, never select the old client-only archives.
         ("linux", "x86_64") => Some("Secpar-Linux-x64.AppImage"),
         // The same archives the site offers; the update replaces the Secpar.app it runs from.
-        ("macos", "x86_64") => Some("Secpar-macOS-Intel.tar.gz"),
-        ("macos", "aarch64") => Some("Secpar-macOS-AppleSilicon.tar.gz"),
+        #[cfg(target_os = "macos")]
+        ("macos", arch) => crate::mac_update::asset(arch, crate::mac_update::rosetta()),
         _ => None,
     }
 }
@@ -130,9 +130,15 @@ async fn check() -> Result<Option<Release>, String> {
     let Some(name) = asset_name() else {
         return Ok(None);
     };
-    if let Some(tag) = fetch::json(release::SITE, 100_000, 2).await.ok().and_then(|site| release::site_tag(&site, site_key(name))) {
+    let site = fetch::json(release::SITE, 100_000, 2).await.unwrap_or_default();
+    if let Some(tag) = release::site_tag(&site, site_key(name)) {
         if !newer(&tag, CURRENT) {
             return Ok(None);
+        }
+        // A version this macOS can't run isn't offered.
+        #[cfg(target_os = "macos")]
+        if let (Some(need), Some(have)) = (release::site_minimum(&site, site_key(name)), crate::mac_update::system()) {
+            if crate::mac_update::too_old(&have, need) { return Ok(None); }
         }
         if let Some(url) = release::tag_url(&tag) {
             if let Ok(one) = fetch::json(&url, 1_000_000, 4).await {
@@ -182,7 +188,7 @@ fn installed_file(path: &str) -> Option<PathBuf> {
     if let Some(root) = portable_root() { return Some(root.join(path)); }
     if packaged() { return Some(Path::new("/").join(path)); }
     #[cfg(target_os = "macos")]
-    return Some(mac_bundle_of(&std::env::current_exe().ok()?)?.join(path.strip_prefix("Secpar.app/")?));
+    return Some(crate::mac_update::bundle_of(&std::env::current_exe().ok()?)?.join(path.strip_prefix("Secpar.app/")?));
     // The AppImage is one file, and the patch is made from it.
     #[cfg(not(target_os = "macos"))]
     std::env::var_os("APPIMAGE").map(PathBuf::from)
@@ -333,16 +339,23 @@ pub fn settle_portable_files() {
 /// The update that didn't work, for the update row: one that put the old version back before this
 /// start, or one Windows Setup rolled back.
 fn failed_update() -> Option<String> {
-    let mut args = std::env::args().skip_while(|a| a != FAILED);
-    if args.next().is_some() {
-        return Some(match args.next().filter(|v| version(v).is_some()) { Some(v) => format!("{} didn't install", shown(&v)), None => "Update didn't install".into() });
-    }
+    if let Some(text) = failed_text(std::env::args()) { return Some(text); }
     #[cfg(windows)]
     if let Some(v) = rolled_back_version() {
         let tag = format!("v{v}");
         if newer(&tag, CURRENT) { return Some(format!("{} didn't install", shown(&tag))); }
     }
     PUT_BACK.load(Ordering::Relaxed).then(|| "Update didn't install".into())
+}
+/// What FAILED and the words after it say: the version, and on a Mac the macOS it needs.
+fn failed_text(args: impl Iterator<Item = String>) -> Option<String> {
+    let mut args = args.skip_while(|a| a != FAILED);
+    args.next()?;
+    let Some(tag) = args.next().filter(|v| version(v).is_some()) else { return Some("Update didn't install".into()) };
+    Some(match args.next().filter(|n| n.starts_with(|c: char| c.is_ascii_digit())) {
+        Some(needs) => format!("{} needs macOS {needs}", shown(&tag)),
+        None => format!("{} didn't install", shown(&tag)),
+    })
 }
 /// Windows Setup notes the version it had to take back out, without the v.
 #[cfg(windows)]
@@ -389,55 +402,10 @@ exec env -u LD_LIBRARY_PATH -u APPDIR -u APPIMAGE -u ARGV0 -u OWD setsid -f \"$4
     }
     #[cfg(target_os = "macos")]
     {
-        launch_mac_update(path, tag)
+        crate::mac_update::launch(path, tag)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     open::that(path).map_err(|_| "Could not start the installer".into())
-}
-/// The Secpar.app this process runs from (…/Secpar.app/Contents/MacOS/SecparDesktop).
-#[cfg(target_os = "macos")]
-fn mac_bundle_of(exe: &std::path::Path) -> Option<PathBuf> {
-    let bundle = exe.parent()?.parent()?.parent()?;
-    (bundle.extension().is_some_and(|e| e == "app") && exe.parent()?.ends_with("Contents/MacOS")).then(|| bundle.to_path_buf())
-}
-/// macOS: once this process has ended, the new archive's Secpar.app takes the place of the one
-/// running now (under the same name, wherever it was put), and Secpar opens again. The archive
-/// was downloaded by Secpar itself, so it carries no quarantine flag and opens without Gatekeeper
-/// asking again. The new app is started once first, and if anything fails the old one stays and
-/// opens again. A folder the user may not write to (a standard account and /Applications) gets
-/// the archive opened in Finder instead.
-#[cfg(target_os = "macos")]
-fn launch_mac_update(path: &Path, tag: &str) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|_| "Could not find Secpar's app")?;
-    let bundle = mac_bundle_of(&exe).ok_or("Secpar is not running from Secpar.app. Download the update from secpar.win.")?;
-    let folder = bundle.parent().ok_or("Could not find Secpar's folder")?;
-    let probe = folder.join(format!(".secpar-update-check-{}", std::process::id()));
-    if std::fs::create_dir(&probe).is_err() {
-        open::that(path).map_err(|_| "Could not open the update")?;
-        return Err(format!("Secpar can't replace itself in {}. The update opened in Finder: move its Secpar to that folder.", folder.display()));
-    }
-    let _ = std::fs::remove_dir(&probe);
-    const SCRIPT: &str = "n=0; while kill -0 \"$1\" 2>/dev/null; do n=$((n+1)); [ \"$n\" -lt 200 ] || exit 1; sleep 0.1; done
-app=\"$3\"; ok=
-if tmp=$(mktemp -d \"$(dirname \"$app\")/.secpar-update.XXXXXX\"); then
-  new=\"$tmp/Secpar/Secpar.app\"
-  if tar -xf \"$2\" -C \"$tmp\" && \"$new/Contents/MacOS/SecparDesktop\" --warmup; then
-    rm -rf \"$app.old\"
-    if mv \"$app\" \"$app.old\"; then
-      if mv \"$new\" \"$app\"; then ok=1; else mv \"$app.old\" \"$app\"; fi
-    fi
-  fi
-  rm -rf \"$tmp\"
-fi
-if [ -n \"$ok\" ]; then rm -rf \"$app.old\" \"$2\"; exec /usr/bin/open \"$app\" --args --restarted; fi
-exec /usr/bin/open \"$app\" --args --restarted --update-failed \"$4\"";
-    std::process::Command::new("/bin/sh")
-        .args(["-c", SCRIPT, "secpar-update", &std::process::id().to_string()])
-        .arg(path).arg(&bundle).arg(tag)
-        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|_| "Could not start the update")?;
-    Ok(())
 }
 enum ResultEvent {
     Checked(Result<Option<Release>, String>),
@@ -512,6 +480,7 @@ impl Panel {
                 "unchecked" => {}
                 "checking" => { panel.busy = true; panel.message = "Checking…".into(); }
                 "failed" => { panel.failed = true; panel.message = "Couldn't check for updates".into(); }
+                "long" => { panel.failed = true; panel.message = "Secpar can't replace itself in /Applications. The update opened in Finder: move its Secpar to that folder.".into(); }
                 "limit" => { panel.failed = true; panel.message = "Too many checks, try later".into(); }
                 _ => {
                     panel.release = Some(Release { tag: "v4.2.18".into(), file: Asset { url: String::new(), sha256: String::new(), size: 100 }, patch: None });
@@ -568,6 +537,7 @@ impl Panel {
     fn start_silent_install(&mut self, ctx: &egui::Context) {
         let Some(release) = self.release.clone() else { return };
         self.busy = true;
+        self.failed = false;
         self.notice = None;
         self.message = "Installing…".into();
         let tx = self.tx.clone();
@@ -627,6 +597,7 @@ impl Panel {
                     // The full installer asks for approval on a screen a stream cannot show, and
                     // removes the old version first: only offer it to someone at this PC.
                     self.fallback = true;
+                    self.failed = true;
                     self.message = e;
                 }
                 ResultEvent::Checked(Err(e)) | ResultEvent::Downloaded(Err(e)) => { self.failed = true; self.message = e; }
@@ -670,8 +641,9 @@ impl Panel {
                         ui.label(egui::RichText::new(shown(CURRENT)).font(design::display(18.)).color(design::c().text));
                     });
                     ui.horizontal(|ui| {
+                        ui.set_max_width((ui.available_width() - 120.).max(80.));
                         if spinning { ui.add(egui::Spinner::new().size(11.)); }
-                        ui.label(egui::RichText::new(state).size(12.).color(colour));
+                        ui.add(egui::Label::new(egui::RichText::new(state).size(12.).color(colour)).wrap());
                     });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -691,10 +663,10 @@ impl Panel {
         });
     }
     /// The header's Updates pill, beside Hosting. Pressing it opens the dialog and checks at once.
-    pub fn button(&mut self, ui: &mut egui::Ui) {
+    pub fn button(&mut self, ui: &mut egui::Ui, glyph_only: bool) {
         use crate::design;
         let (text, tint, outlined) = self.button_text();
-        if design::status_pill(ui, crate::icons::Icon::Download, self.busy, &text, tint, outlined).clicked() {
+        if design::status_pill(ui, crate::icons::Icon::Download, self.busy, &text, tint, outlined, glyph_only).clicked() {
             self.open = true;
             if self.release.is_none() { self.start_check(ui.ctx()); }
         }
@@ -715,7 +687,10 @@ impl Panel {
     /// The downloaded installer runs; this copy ends where it has to for the files to be replaced.
     fn install_ready(&mut self, ctx: &egui::Context, path: &Path) {
         let tag = self.release.as_ref().map(|r| r.tag.clone()).unwrap_or_default();
-        self.message = match launch_installer(path, &tag) {
+        self.failed = false;
+        self.notice = None;
+        // What to do next stands in the state line, which shows a notice or a failure.
+        let (failed, text) = match launch_installer(path, &tag) {
             Ok(()) => {
                 #[cfg(target_os = "linux")]
                 crate::tray::quit(ctx);
@@ -730,17 +705,29 @@ impl Panel {
                     std::thread::spawn(|| { std::thread::sleep(Duration::from_millis(1500)); std::process::exit(0); });
                 }
                 let _ = ctx;
-                if packaged() && cfg!(target_os = "linux") { "Enter your password".into() }
+                (false, if packaged() && cfg!(target_os = "linux") { "Enter your password".into() }
                 else if cfg!(windows) && !portable() { "Approve the installer".into() }
-                else { "Restarting…".into() }
+                else { "Restarting…".into() })
             }
-            Err(e) => { self.failed = true; e }
+            Err(e) => (true, e),
         };
+        if failed { self.failed = true; self.message = text; } else { self.notice = Some(text); }
     }
     fn start_download(&mut self, ctx: &egui::Context) {
         let Some(mut r) = self.release.clone() else { return };
         // On an installed Windows copy patches are the hosting service's job. This is the way round it.
         if cfg!(windows) && !portable() { r.patch = None; }
+        #[cfg(target_os = "macos")]
+        {
+            // Before the download: from here it could not be put in place.
+            if let Some(why) = std::env::current_exe().ok().and_then(|exe| crate::mac_update::blocked(&exe)) {
+                self.failed = true;
+                self.message = why.into();
+                return;
+            }
+            // Patches are made from the same chip's app.
+            if crate::mac_update::rosetta() { r.patch = None; }
+        }
         self.busy = true;
         self.install_when_ready = true;
         self.failed = false;
@@ -771,7 +758,8 @@ impl Panel {
             return;
         }
         use crate::design;
-        if self.install_when_ready && !self.busy {
+        // Never under a stream, nor after Later: opening this again must not restart at once.
+        if self.install_when_ready && !self.busy && !streaming {
             if let Some(path) = self.ready.clone() { self.install_when_ready = false; self.install_ready(ctx, &path); }
         }
         let mut close = false;
@@ -793,7 +781,7 @@ impl Panel {
             if !downloading && (self.release.is_none() || self.busy || self.failed || self.notice.is_some()) {
                 ui.horizontal(|ui| {
                     if spinning { ui.add(egui::Spinner::new().size(12.)); }
-                    ui.label(egui::RichText::new(state).size(13.).color(colour));
+                    ui.add(egui::Label::new(egui::RichText::new(state).size(13.).color(colour)).wrap());
                 });
             }
             self.progress_ui(ui);
@@ -827,7 +815,7 @@ impl Panel {
             }
         }
         if check { self.start_check(ctx); }
-        if close || (modal.should_close() && !self.busy) { self.open = false; }
+        if close || (modal.should_close() && !self.busy) { self.open = false; self.install_when_ready = false; }
     }
 }
 /// "6.6 of 10.6 MB".
@@ -869,11 +857,16 @@ mod tests {
     use super::*;
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_mac_update_replaces_the_app_it_runs_from() {
-        let exe = std::path::Path::new("/Applications/Secpar.app/Contents/MacOS/SecparDesktop");
-        assert_eq!(mac_bundle_of(exe).as_deref(), Some(std::path::Path::new("/Applications/Secpar.app")));
-        assert!(mac_bundle_of(std::path::Path::new("/tmp/target/release/secpar-desktop")).is_none());
+    fn a_mac_takes_the_mac_archive() {
         assert_eq!(asset_name().map(|n| n.starts_with("Secpar-macOS-") && n.ends_with(".tar.gz")), Some(true));
+    }
+    #[test]
+    fn a_failed_update_says_what_failed() {
+        let text = |line: &str| failed_text(line.split(' ').map(String::from));
+        assert_eq!(text("secpar --restarted"), None);
+        assert_eq!(text("secpar --restarted --update-failed").as_deref(), Some("Update didn't install"));
+        assert_eq!(text("secpar --restarted --update-failed v4.5.0").as_deref(), Some("4.5.0 didn't install"));
+        assert_eq!(text("secpar --restarted --update-failed v4.5.0 11.0").as_deref(), Some("4.5.0 needs macOS 11.0"));
     }
     #[test]
     fn a_respin_tag_reads_as_a_newer_revision() {

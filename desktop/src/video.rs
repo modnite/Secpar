@@ -34,8 +34,11 @@ pub use mac::Surface as MacSurface;
 pub fn linux_hardware(factory:&str)->linux::Hardware {linux::Hardware::open_with(Codec::H264,factory,true).expect(factory)}
 #[cfg(all(test,target_os="macos"))]
 pub fn mac_hardware()->mac::Hardware {mac::Hardware::open()}
+mod faults;
 mod nal;
 mod pace;
+/// The window's frame was drawn and its swap returned.
+pub fn frame_swapped() { pace::swapped(Instant::now()); }
 use secpar_stream::frame::Codec;
 #[derive(Clone,Copy,Default,PartialEq,serde::Serialize,serde::Deserialize)]
 pub enum Preference { #[default] Automatic, Software, Vaapi, D3d11, VideoToolbox }
@@ -100,7 +103,11 @@ static HEVC:Check=Check::new();
 /// Whether the GPU decodes HEVC here: a small test picture comes out with the right colours.
 fn hevc()->bool {
     HEVC.get(Instant::now(),|| {
-        let ok=Backend::hardware(Codec::Hevc).is_some_and(|b|shows(b,TEST_PICTURE,[320,256],&TEST_COLOURS));
+        #[cfg(target_os="macos")]
+        let in_hardware=mac::hevc_in_hardware();
+        #[cfg(not(target_os="macos"))]
+        let in_hardware=true;
+        let ok=faults::hevc_usable(in_hardware,||Backend::hardware(Codec::Hevc).is_some_and(|b|shows(b,TEST_PICTURE,[320,256],&TEST_COLOURS)));
         secpar_client::connlog::note("video","hevc",if ok {"decodes here"} else {"not available here"},0);
         ok.then_some("hevc")
     }).is_some()
@@ -163,7 +170,15 @@ enum Backend {
 /// `Invalid`: this data could not be decoded, ask for a keyframe. `Device`: the decoder itself
 /// is unusable (GPU removed, MFT fell back to system memory), so switch to software.
 #[derive(Debug,PartialEq)]
-enum DecodeError { Invalid, Dimensions, Device, Backpressure }
+enum DecodeError {
+    Invalid, Dimensions, Device, Backpressure,
+    /// The frame builds on a lost one; the decoder is fine.
+    #[cfg_attr(not(target_os="macos"),allow(dead_code))]
+    Missing,
+    /// The hardware can't be had right now. Tried again at the next key frame.
+    #[cfg_attr(not(target_os="macos"),allow(dead_code))]
+    Busy,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum AsyncFault {
@@ -176,21 +191,24 @@ enum AsyncFault {
 /// Hardware decoding gives way to software only when it is slow for most of two seconds. Three slow
 /// frames in a row used to be enough: a laptop's GPU clocking up under the first large keyframes
 /// tripped it, and software then managed a fraction of the frames (6 to 14 of 60 on a Windows laptop).
-struct DecodeBudget { limit:Duration, recent:VecDeque<bool>, window:usize, warmup:u32 }
+struct DecodeBudget { limit:Duration, recent:VecDeque<bool>, window:usize, warmup:u32, overrun:faults::Overrun }
 impl DecodeBudget {
     fn new(fps:u32)->Self {
         let fps=fps.clamp(1,240);
-        Self {limit:Duration::from_secs_f64(1.5/fps as f64),recent:VecDeque::new(),window:(fps as usize*2).max(10),warmup:fps}
+        let window=(fps as usize*2).max(10);
+        Self {limit:Duration::from_secs_f64(1.5/fps as f64),recent:VecDeque::new(),window,warmup:fps,overrun:faults::Overrun::new(fps,window)}
     }
     fn set_rate(&mut self,fps:u32) {
         let fresh=Self::new(fps);
         if self.limit!=fresh.limit {*self=Self {warmup:0,..fresh};}
     }
-    fn exceeded(&mut self,elapsed:Duration)->bool {
+    /// `wipes`: queues thrown away since the last frame (`State::overflows`).
+    fn exceeded(&mut self,elapsed:Duration,wipes:u32)->bool {
         if self.warmup>0 {self.warmup-=1;return false;}
+        let overrun=self.overrun.exceeded(elapsed,wipes,Instant::now());
         self.recent.push_back(elapsed>self.limit);
         if self.recent.len()>self.window {self.recent.pop_front();}
-        self.recent.len()==self.window && self.recent.iter().filter(|s|**s).count()*4>=self.window*3
+        overrun || self.recent.len()==self.window && self.recent.iter().filter(|s|**s).count()*4>=self.window*3
     }
 }
 impl Backend {
@@ -345,7 +363,7 @@ impl Backend {
             #[cfg(windows)]
             Self::Hardware(decoder)=>decoder.decode(codec,bytes),
             #[cfg(target_os="macos")]
-            Self::Hardware(decoder)=>decoder.decode(codec,bytes).map_err(|error|match error {mac::Failure::Invalid=>DecodeError::Invalid,mac::Failure::Device=>DecodeError::Device}),
+            Self::Hardware(decoder)=>decoder.decode(codec,bytes).map_err(|error|match error {mac::Failure::Invalid=>DecodeError::Invalid,mac::Failure::Device=>DecodeError::Device,mac::Failure::Missing=>DecodeError::Missing,mac::Failure::Busy=>DecodeError::Busy}),
         }
     }
 }
@@ -403,6 +421,8 @@ struct State {
     decoded: u64,
     /// Pictures dropped by the pacer to win back a frame of latency.
     skipped: u64,
+    /// Queues thrown away since the decoder last looked.
+    overflows: u32,
 }
 impl State {
     /// A key frame is wanted, and it is time to ask (again).
@@ -443,6 +463,8 @@ impl State {
         if self.queue.len() < BACKLOG {self.catching_up=None;self.behind_since=None;}
         else if self.queue.len() >= WARMING_LIMIT
             || (self.behind_since.get_or_insert_with(Instant::now).elapsed() >= BEHIND && !self.is_catching_up()) {
+            // Catching up says nothing about the decoder's speed.
+            if !self.warming && !self.is_catching_up() {self.overflows += 1;}
             self.catching_up=None;self.behind_since=None;
             self.queue.clear();
             self.waiting_key = true;
@@ -504,7 +526,8 @@ pub enum HevcFault {
     Broken,
     /// Too slow to keep up, which another program can cause.
     Slow,
-    /// It worked and then went away: the driver was updated or reset, or the computer slept.
+    /// It worked and then went away: the driver was updated or reset, the computer slept, or
+    /// something else took the hardware.
     Lost,
 }
 pub struct Output {
@@ -572,6 +595,7 @@ impl Worker {
         }
         // Paced pictures may wait a refresh, so a pair arriving meanwhile must not push one out.
         let keep: usize = if pacer.is_some() { 3 } else { 2 };
+        let gate = pacer.as_ref().and_then(pace::Pacer::gate);
         let pacer = pacer.map(Mutex::new);
         let shared = state.clone();
         let thread = std::thread::spawn(move || {
@@ -597,7 +621,10 @@ impl Worker {
             // Until the decoder produced a picture it can only start on parameter sets.
             let mut started=false;
             let mut given_up=false;
+            #[cfg(target_os="macos")]
+            let mut raised=false;
             let mut reopens=Reopens::default();
+            let mut come_back=faults::ComeBack::default();
             // Pictures decoded when the decoder was opened, and when its format began.
             let (mut decoded_at_open,mut decoded_at_start)=(0u64,0u64);
             // Full colour was given up, and when: frames are thrown away until the host has turned it off.
@@ -606,7 +633,14 @@ impl Worker {
             // What came meanwhile, from the newest key frame on: it may be the first in normal colour.
             let mut colour_held:VecDeque<VideoFrame>=VecDeque::new();
             loop {
-                let (frame, fault, generation, rate) = {
+                // Ahead of ordinary work while the hardware does the decoding. The software decoder
+                // would take the processor from the window.
+                #[cfg(target_os="macos")]
+                if raised!=decoder.is_hardware() {
+                    raised=!raised;
+                    if raised {secpar_client::priority::raise();} else {secpar_client::priority::lower();}
+                }
+                let (frame, fault, generation, rate, wipes) = {
                     let state = lock.lock().unwrap();
                     let mut state = ready.wait_while(state, |s| {
                         s.queue.is_empty() && !s.stopped && decoder.async_fault().is_none()
@@ -619,7 +653,7 @@ impl Worker {
                     }
                     decoder.catching_up(state.is_catching_up());
                     let frame = if fault.is_none() { state.queue.pop_front() } else { None };
-                    (frame, fault, state.generation, state.fps)
+                    (frame, fault, state.generation, state.fps, std::mem::take(&mut state.overflows))
                 };
                 if decoder.take_progress() {bad_run=0;}
                 #[cfg(target_os="linux")]
@@ -689,6 +723,29 @@ impl Worker {
                     }
                     started=false;slow_fallback=false;bad_run=0;missing_output=0;
                     budget=DecodeBudget::new(rate);pressure_attempts.clear();reopens=Reopens::default();
+                    come_back=faults::ComeBack::default();
+                }
+                if !decoder.is_hardware() && frame.is_some() {
+                    match come_back.step(Instant::now(),frame.as_ref().is_some_and(|f|f.header.keyframe)) {
+                        faults::Step::Wait=>{}
+                        faults::Step::Probe=>{
+                            let (tell,answer)=std::sync::mpsc::channel();
+                            std::thread::spawn(move ||{let _=tell.send(Backend::new(preference,Codec::H264).is_ok_and(|b|b.is_hardware()));});
+                            come_back.probing(answer);
+                        }
+                        faults::Step::AskKey=>{lock.lock().unwrap().request_key=true;ctx.request_repaint();}
+                        faults::Step::Switch=>match Backend::new(preference,Codec::H264) {
+                            Ok(fresh) if fresh.is_hardware()=>{
+                                decoder=fresh;attach(&mut decoder,current,&shared,&ctx,keep);
+                                eprintln!("video_decoder back on the graphics card");
+                                secpar_client::connlog::note("video","decoder","back on the graphics card",0);
+                                decoded_at_open=lock.lock().unwrap().decoded;
+                                started=false;slow_fallback=false;bad_run=0;missing_output=0;
+                                budget=DecodeBudget::new(rate);pressure_attempts.clear();reopens=Reopens::default();
+                            }
+                            _=>come_back.fell(Instant::now(),true),
+                        }
+                    }
                 }
                 // Decoded to keep the decoder's pictures current, but not shown: still broken
                 // from a lost frame (the last good picture stays up until it heals).
@@ -708,17 +765,18 @@ impl Worker {
                         decoder.decode(&frame.data,codec,frame.header.capture_us,rate,generation,conceal)
                     };
                     secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Decode,timing);
-                    if !cfg!(target_os="linux") && decoder.is_hardware() && budget.exceeded(began.elapsed()) {
+                    if !cfg!(target_os="linux") && decoder.is_hardware() && budget.exceeded(began.elapsed(),wipes) {
                         slow_fallback = true;
                         result = Err(DecodeError::Device);
                     }
                     result
                 };
                 if matches!(decoded,Ok(Some(_))) {secpar_stream::timing::mark(secpar_stream::timing::Stage::Decoded);}
-                if !cfg!(target_os="linux") && decoder.is_hardware() && matches!(decoded,Ok(None)) {
-                    missing_output += 1;
-                    if missing_output >= 4 { missing_output=0;decoded=Err(DecodeError::Invalid); }
-                } else { missing_output=0; }
+                // Not shown while a refresh heals the loss, so nothing is wrong. Otherwise a key frame.
+                let healing=conceal && matches!(decoded,Err(DecodeError::Missing));
+                if healing {decoded=Ok(None);} else if matches!(decoded,Err(DecodeError::Missing)) {decoded=Err(DecodeError::Invalid);}
+                let empty=!cfg!(target_os="linux") && decoder.is_hardware() && matches!(decoded,Ok(None));
+                if faults::gone_quiet(&mut missing_output,empty,healing) {decoded=Err(DecodeError::Invalid);}
                 if matches!(decoded,Ok(Some(_))) {started=true;bad_run=0;}
                 let image = match decoded {
                     Ok(Some(image)) => Some(image),
@@ -736,7 +794,7 @@ impl Worker {
                         // A full queue while the GPU decoder starts up asks for a key frame but
                         // never counts toward giving up on it.
                         let warming=error==DecodeError::Backpressure && decoder.warming();
-                        if matches!(error,DecodeError::Invalid|DecodeError::Backpressure) && !warming {bad_run+=1;}
+                        if matches!(error,DecodeError::Invalid|DecodeError::Backpressure|DecodeError::Busy) && !warming {bad_run+=1;}
                         let pressure_failed=if error==DecodeError::Backpressure && !warming {
                             let now=Instant::now();
                             while pressure_attempts.front().is_some_and(|at|now.duration_since(*at)>Duration::from_secs(5)) {pressure_attempts.pop_front();}
@@ -789,11 +847,11 @@ impl Worker {
                                 if let Ok(idle)=Backend::new(Preference::Software,Codec::H264) {decoder=idle;}
                                 let mut state=lock.lock().unwrap();
                                 state.queue.clear();state.waiting_key=true;
-                                state.hevc_failed=Some(if slow_fallback {HevcFault::Slow} else if lost {HevcFault::Lost} else {HevcFault::Broken});
+                                state.hevc_failed=Some(faults::hevc_fault(slow_fallback,lost || error==DecodeError::Busy));
                                 drop(state);ctx.request_repaint();continue;
                             }
                             match Backend::new(Preference::Software,Codec::H264) {
-                                Ok(software)=>decoder=software,
+                                Ok(software)=>{decoder=software;come_back.fell(Instant::now(),lost && !slow_fallback);}
                                 Err(_)=> {lock.lock().unwrap().error=Some("H.264 decoder could not start".into());ctx.request_repaint();break;}
                             }
                         }
@@ -805,13 +863,16 @@ impl Worker {
                         None
                     }
                 };
+                let mut queued = false;
                 let mut state = lock.lock().unwrap();
                 if generation == state.generation && !state.stopped {
-                    if let Some(mut image) = image.filter(|_| !conceal) { state.finish(capture_us,&mut image); let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
+                    if let Some(mut image) = image.filter(|_| !conceal) { queued = true; state.finish(capture_us,&mut image); let on_gpu=image.gpu.is_some(); state.images.push_back(image); if state.images.len()>keep {state.images.pop_front(); state.skipped += 1;} state.decoded += 1;
                         state.backend=Some(if slow_fallback {"H.264 · software (hardware too slow)"} else if on_gpu {decoder.gpu_label(codec)} else {decoder.label(codec)}); }
                 }
                 drop(state);
-                crate::present::draw_once(&ctx);
+                // A picture that has to wait for the next refresh is drawn by that refresh.
+                let wait = queued && gate.as_ref().is_some_and(|gate| !gate.arrived(pace::nanos(Instant::now())));
+                if !wait { crate::present::draw_once(&ctx); }
             }
         });
         Self { state, thread: Some(thread), pacer }
@@ -825,6 +886,8 @@ impl Worker {
         let mut state = self.state.0.lock().unwrap();
         Progress { request_key: state.take_key_request(), error: state.error.take(), decoded: state.decoded, hevc_failed: state.hevc_failed.take(), colour_failed: std::mem::take(&mut state.colour_failed) }
     }
+    /// What the pacing did since the last call, for the log (macOS).
+    pub fn pacing(&self) -> Option<String> { self.pacer.as_ref()?.lock().unwrap().report() }
     pub fn output(&self) -> Output {
         let mut state = self.state.0.lock().unwrap();
         let request_key = state.take_key_request();
@@ -917,23 +980,45 @@ mod tests {
     #[test]
     fn rate_negotiation_changes_the_budget_without_preserving_an_old_slow_run() {
         let mut budget=DecodeBudget::new(60);
-        for _ in 0..200 {assert!(!budget.exceeded(Duration::from_millis(5)));}
-        for _ in 0..100 {budget.exceeded(Duration::from_millis(35));}
+        for _ in 0..200 {assert!(!budget.exceeded(Duration::from_millis(5),0));}
+        for _ in 0..100 {budget.exceeded(Duration::from_millis(35),0);}
         budget.set_rate(30);
-        for _ in 0..59 {assert!(!budget.exceeded(Duration::from_millis(35)),"35 ms fits 30 fps");}
+        for _ in 0..59 {assert!(!budget.exceeded(Duration::from_millis(35),0),"35 ms fits 30 fps");}
         budget.set_rate(60);
-        for _ in 0..119 {assert!(!budget.exceeded(Duration::from_millis(35)),"a new rate starts a new window");}
-        assert!(budget.exceeded(Duration::from_millis(35)));
+        for _ in 0..119 {assert!(!budget.exceeded(Duration::from_millis(35),0),"a new rate starts a new window");}
+        assert!(budget.exceeded(Duration::from_millis(35),0));
     }
     #[test]
     fn hardware_budget_rides_out_a_slow_start_but_rejects_sustained_slow_decode() {
         let mut budget=DecodeBudget::new(60);
         // The first second, and then short slow spells, never switch the decoder.
-        for _ in 0..60 {assert!(!budget.exceeded(Duration::from_millis(100)));}
-        for i in 0..600 {assert!(!budget.exceeded(Duration::from_millis(if i%4==0 {100} else {5})));}
+        for _ in 0..60 {assert!(!budget.exceeded(Duration::from_millis(100),0));}
+        for i in 0..600 {assert!(!budget.exceeded(Duration::from_millis(if i%4==0 {100} else {5}),0));}
         let mut slow=DecodeBudget::new(60);
-        let switched=(0..400).position(|_|slow.exceeded(Duration::from_millis(40)));
+        let switched=(0..400).position(|_|slow.exceeded(Duration::from_millis(40),0));
         assert_eq!(switched,Some(60+119),"two seconds of slow decoding after the first");
+    }
+    #[test]
+    fn a_decoder_that_keeps_wiping_the_queue_is_too_slow_after_its_first_second() {
+        let mut budget=DecodeBudget::new(60);
+        // Wipes while it warms up say nothing.
+        for _ in 0..60 {assert!(!budget.exceeded(Duration::from_millis(20),1));}
+        for _ in 0..400 {assert!(!budget.exceeded(Duration::from_millis(20),0));}
+        assert_eq!([1,1,1].map(|n|budget.exceeded(Duration::from_millis(20),n)),[false,false,true]);
+        let mut fast=DecodeBudget::new(60);
+        for _ in 0..1000 {assert!(!fast.exceeded(Duration::from_millis(5),1),"network bursts");}
+    }
+    #[test]
+    fn only_a_running_decoder_counts_overflows() {
+        let mut state=State {warming:true,..Default::default()};
+        for id in 0..400 {state.submit(frame(id,id==0));}
+        assert_eq!(state.overflows,0);
+        let mut state=State::default();
+        for id in 0..=BACKLOG as u32 {state.submit(frame(id,id==0));}
+        assert_eq!(state.overflows,0,"a burst");
+        state.behind_since=Instant::now().checked_sub(BEHIND);
+        state.submit(frame(BACKLOG as u32+1,false));
+        assert_eq!(state.overflows,1);
     }
     fn frame(id:u32,key:bool) -> VideoFrame {
         VideoFrame { id, header:FrameHeader {refresh: false, len:1,capture_us:0,keyframe:key,codec:Codec::H264},data:vec![0],conceal:false }

@@ -74,10 +74,10 @@ private fun rememberGuestSession(route: String): AgentSession? {
 
 /** Keeps the phone screen on while a mode is open. */
 @Composable
-fun KeepScreenOn() {
+fun KeepScreenOn(on: Boolean = true) {
     val window = (LocalContext.current as? android.app.Activity)?.window ?: return
-    DisposableEffect(window) {
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    DisposableEffect(window, on) {
+        if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 }
@@ -114,6 +114,8 @@ fun ModeScaffold(
     val locked by (session?.conn?.locked ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
     val unlock = rememberUnlocker(session?.pc?.id.orEmpty(), { m -> session?.send(m) == true }, session?.conn?.incoming)
     BackHandler(onBack = onBack)
+    // A friend's connection never comes back by itself: leave with the reason, as a stream does.
+    if (session != null) com.pcremote.guest.GuestSessionEffects(session, true, onBack)
     // Disconnected on the computer by its owner while this page was open: back to Computers with a
     // notice that clears itself, as a stream does. A page opened after that connects again instead.
     var wasOnline by remember { mutableStateOf(false) }
@@ -157,7 +159,7 @@ fun ModeScaffold(
                     GhostButton(stringResource(R.string.pcr_unlock), unlock, icon = R.drawable.lucide_fingerprint)
                 }
             }
-            AnimatedVisibility(state !is AgentState.Online) {
+            AnimatedVisibility(session != null && state !is AgentState.Online) {
                 val msg = when ((state as? AgentState.Failed)?.reason) {
                     null -> R.string.pcr_conn_connecting
                     FailReason.REVOKED, FailReason.UNAUTHORIZED -> R.string.pcr_conn_revoked

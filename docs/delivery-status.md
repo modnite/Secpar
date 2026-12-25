@@ -1653,19 +1653,34 @@ Linux
 Checked with unit tests, a simulated Intel runtime and pretend VA encoders. CI compiles
 the Windows host but does not run its own tests. Nothing here has run on a real Intel GPU.
 
+## 2026-12-25: Android streaming list (PR 186)
+
+- Heat lowers the quality in steps before the device throttles; 90 and 120 Hz are held where the
+  screen stays slower; Frame pacing has a Fastest choice.
+- A change of networks keeps the stream. Hosts that list `roam` wait 12 s for a silent device, send no
+  picture after 5 s and let go of held keys. The device sends its new public address and relay.
+- A stream that a lock or a call ended comes back within 5 minutes.
+- Sound: mute when headphones go, match Bluetooth sound (off by default), pause other sound (off by default).
+- Input: taps in dp, smooth and sideways scrolling, both rumble motors, and a stylus that hovers, clicks
+  right with its button and, on hosts that list `pen`, draws with pressure and tilt. Windows needs 10 1809
+  or later. Linux needs write access to /dev/uinput and a single screen; elsewhere the pen is the mouse.
+- Desktop: a graphics decoder that worked and then failed is tried again after 1, 2 and 4 minutes. On
+  Windows the app starts itself again after a graphics reset and opens the same computer.
+
+Checked with unit tests on Android, desktop and both host crates, and a Windows type check. Not run on a
+phone, with Bluetooth, a stylus, or through a real graphics reset.
+
 ## 2026-12-25: 4.4.3
 
-PRs 175, 177, 178 and 183. The full lists are in those pull requests.
+PRs 175, 177, 178 and 183 to 186, with the full lists there, and the fixes for the small dips found by
+comparing with 4.4.1 and 4.4.2.
 
-- Long distances: hosts keep sent frames long enough to answer a far client's resend request, resends
-  stay within a fifth of the bitrate, and desktop clients decode a repaired run of frames instead of
-  asking for a key frame. Path changes start the bitrate figures afresh.
-- Several viewers: remote viewers take turns on the upload, and each has its own control queue.
-- Android: a stalled decoder is opened again, a silent connection is found again, Bluetooth sound,
-  touchpads and controllers.
-- Intel hosts: bitrate changes without a key frame, recovery after a graphics driver restart, and
-  low-power encoders on Linux.
+- Long distances and several viewers: resends for far clients, turns on the upload, a control queue per
+  viewer, and fresh bitrate figures when the path changes.
+- Android: stuck decoders, networks that change, sound, stylus, two-finger scrolling, heat, frame pacing.
+- Intel hosts: bitrate changes without a key frame, driver restarts, low-power encoders on Linux.
+- Mac: decoding on older Intel Macs, sound outputs, Cmd shortcuts, sleep, updating.
+- Every screen: long names, long lists, errors, offline and signed-out states.
 
-Known: with 12% random loss the longest simulated freeze is 750 ms instead of 452, and a 3 Mbps link
-gets no picture. Checked with unit tests and simulations only. Not run on a phone, a real Intel GPU or
-a real long-distance connection.
+Checked with unit tests, renders and simulations only. Not run on a phone, a Mac, a real Intel GPU or a
+real long-distance connection.

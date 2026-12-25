@@ -358,10 +358,13 @@ pub fn choose(options: &mut eframe::NativeOptions) {
 }
 
 /// Set up for the window's Direct3D 12 renderer.
-pub fn new(render: &egui_wgpu::RenderState) -> Handle {
-    // The window can't draw again after this; Send logs should at least say why.
-    render.device.set_device_lost_callback(|reason, message| {
+pub fn new(ctx: Option<&eframe::egui::Context>, render: &egui_wgpu::RenderState) -> Handle {
+    // The window can't draw again after this, so the app starts again.
+    let ctx = ctx.cloned();
+    render.device.set_device_lost_callback(move |reason, message| {
         secpar_client::connlog::note("video", "renderer", &format!("Direct3D 12 device lost ({reason:?}): {message}"), 0);
+        // Dropping the device at the end of the app comes here too.
+        if let (Some(ctx), true) = (&ctx, reason != wgpu::DeviceLostReason::Destroyed) { crate::reset::device_lost(ctx.clone()); }
     });
     SHADER.store(true, Ordering::Relaxed);
     super::DIRECT3D.store(true, Ordering::Relaxed);

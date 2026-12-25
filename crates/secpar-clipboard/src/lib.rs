@@ -2,6 +2,8 @@
 //! the caller owns an active sharing session. Initial contents are never sent.
 use std::{sync::{Arc, atomic::{AtomicBool,Ordering},mpsc},time::Duration};
 pub const MAX_TEXT: usize = 1_000_000;
+/// Reads after one change that finds no text: a copying app clears the clipboard before it writes.
+const LOOKS: u8 = 7;
 pub fn valid(text:&str)->bool {text.len()<=MAX_TEXT}
 
 pub enum Event { Text(String), Unavailable }
@@ -14,14 +16,57 @@ pub struct Bridge {
 /// stand-in lets a test run without touching the real clipboard.
 pub trait Backend: Send+'static {
     fn read(&mut self)->Option<String>;
+    /// Whether the clipboard may have changed since the last call. False skips the read.
+    fn changed(&mut self)->bool {true}
     fn write(&mut self,text:&str)->bool;
 }
 impl Backend for arboard::Clipboard {
     fn read(&mut self)->Option<String> {self.get_text().ok()}
     fn write(&mut self,text:&str)->bool {self.set_text(text).is_ok()}
 }
+/// macOS counts clipboard changes. Asking for the count reads nothing, so text is only read after a
+/// real change, not at every look.
+#[cfg(target_os="macos")]
+mod mac {
+    use std::ffi::{c_char,c_void};
+    #[link(name="AppKit",kind="framework")]
+    extern "C" {}
+    #[link(name="objc")]
+    extern "C" {
+        fn objc_getClass(name:*const c_char)->*mut c_void;
+        fn sel_registerName(name:*const c_char)->*mut c_void;
+        fn objc_msgSend();
+    }
+    pub struct Clipboard {text:arboard::Clipboard,count:Option<isize>}
+    impl Clipboard {
+        pub fn new()->Result<Self,()> {Ok(Self{text:arboard::Clipboard::new().map_err(|_|())?,count:None})}
+    }
+    fn change_count()->Option<isize> {
+        // SAFETY: both messages take no arguments and are cast to their real signatures. The
+        // general pasteboard is one object that lives as long as the process.
+        unsafe {
+            let class=objc_getClass(c"NSPasteboard".as_ptr());
+            if class.is_null() {return None;}
+            let object:extern "C" fn(*mut c_void,*mut c_void)->*mut c_void=std::mem::transmute(objc_msgSend as *const ());
+            let number:extern "C" fn(*mut c_void,*mut c_void)->isize=std::mem::transmute(objc_msgSend as *const ());
+            let board=object(class,sel_registerName(c"generalPasteboard".as_ptr()));
+            (!board.is_null()).then(||number(board,sel_registerName(c"changeCount".as_ptr())))
+        }
+    }
+    impl super::Backend for Clipboard {
+        fn read(&mut self)->Option<String> {super::Backend::read(&mut self.text)}
+        fn write(&mut self,text:&str)->bool {super::Backend::write(&mut self.text,text)}
+        fn changed(&mut self)->bool {
+            let now=change_count();
+            now.is_none() || std::mem::replace(&mut self.count,now)!=now
+        }
+    }
+}
 impl Bridge {
+    #[cfg(not(target_os="macos"))]
     pub fn start()->Self {Self::spawn(||arboard::Clipboard::new().map_err(|_|()))}
+    #[cfg(target_os="macos")]
+    pub fn start()->Self {Self::spawn(mac::Clipboard::new)}
     /// Like `start`, on a clipboard the caller supplies instead of the OS one.
     pub fn on<B:Backend>(open:impl FnOnce()->Result<B,()>+Send+'static)->Self {Self::spawn(open)}
     fn spawn<B:Backend>(open:impl FnOnce()->Result<B,()>+Send+'static)->Self {
@@ -37,6 +82,9 @@ impl Bridge {
             // A read can also fail for a moment while another app holds the clipboard (Windows),
             // so try a few times before settling on "empty".
             let mut last=None;
+            // The baseline read below covers what is there now.
+            backend.changed();
+            let mut looks=0;
             for attempt in 0..3 {
                 if let Some(text)=backend.read() {last=valid(&text).then_some(text);break;}
                 if attempt<2 {std::thread::sleep(Duration::from_millis(40));}
@@ -52,8 +100,15 @@ impl Bridge {
                     Err(mpsc::RecvTimeoutError::Timeout)=>{},
                 }
                 if !running.load(Ordering::Acquire){break;}
-                if let Some(text)=backend.read().filter(|s|valid(s)) {
-                    if last.as_ref()!=Some(&text) && events.try_send(Event::Text(text.clone())).is_ok(){last=Some(text);}
+                if backend.changed() {looks=LOOKS;}
+                if looks==0 {continue;}
+                looks-=1;
+                if let Some(text)=backend.read() {
+                    looks=0;
+                    if valid(&text) && last.as_ref()!=Some(&text) {
+                        // A full queue: read and offered again next time.
+                        if events.try_send(Event::Text(text.clone())).is_ok(){last=Some(text);}else{looks=1;}
+                    }
                 }
             }
         });
@@ -87,6 +142,34 @@ mod tests {
         std::thread::sleep(Duration::from_millis(180));
         assert!(bridge.poll().is_none(),"Remote write must not echo back");
         assert!(!bridge.set("x".repeat(MAX_TEXT+1)));
+    }
+    /// A clipboard that counts its changes, as macOS does.
+    #[derive(Default)]
+    struct Counted {text:Option<String>,count:u32,reads:u32}
+    struct Counting(Arc<Mutex<Counted>>,Option<u32>);
+    impl Backend for Counting {
+        fn read(&mut self)->Option<String>{let mut c=self.0.lock().unwrap();c.reads+=1;c.text.clone()}
+        fn write(&mut self,text:&str)->bool{let mut c=self.0.lock().unwrap();c.text=Some(text.into());c.count+=1;true}
+        fn changed(&mut self)->bool{let now=Some(self.0.lock().unwrap().count);std::mem::replace(&mut self.1,now)!=now}
+    }
+    #[test] fn an_unchanged_clipboard_is_not_read_again() {
+        let os=Arc::new(Mutex::new(Counted{text:Some("Initial".into()),..Default::default()}));let other=os.clone();
+        let bridge=Bridge::spawn(move||Ok(Counting(other,None)));
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(os.lock().unwrap().reads,1,"only the baseline is read");
+        assert!(bridge.poll().is_none());
+        // The copying app clears first and writes a moment later.
+        {let mut c=os.lock().unwrap();c.text=None;c.count+=1;}
+        std::thread::sleep(Duration::from_millis(250));
+        os.lock().unwrap().text=Some("Local copy".into());
+        wait(||matches!(bridge.poll(),Some(Event::Text(t)) if t=="Local copy"));
+        let reads=os.lock().unwrap().reads;
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(os.lock().unwrap().reads,reads);
+        assert!(bridge.set("Remote copy".into()));
+        wait(||os.lock().unwrap().text.as_deref()==Some("Remote copy"));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(bridge.poll().is_none(),"a remote write must not echo back");
     }
     /// An OS clipboard that starts empty (or holds a picture) gives no text on the first read.
     struct Empty(Arc<Mutex<Option<String>>>);

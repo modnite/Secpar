@@ -94,6 +94,12 @@ fun StreamScreen(
     /** Its first picture is on its surface. */
     onPicture: () -> Unit = {},
     onBack: () -> Unit,
+    /** The page says the stream failed, or no longer does. */
+    onFailure: (Boolean) -> Unit = {},
+    /** The next stream needs this one's decoder: the picture stands still meanwhile. */
+    lend: Boolean = false,
+    /** Asks the stream on screen for its decoder. False when it already gave it. */
+    borrow: () -> Boolean = { false },
 ) {
     val ctx = LocalContext.current
     val session = rememberAgentSession(pcId) ?: run { LaunchedEffect(Unit) { onBack() }; return }
@@ -112,7 +118,7 @@ fun StreamScreen(
             fullColour = settings.fullColour; statsPinned = settings.statsPinned
             decoder = settings.decoder; codec = settings.codec
             hevcDecoder = runCatching { "hevc" in CodecPicker.supported() }.getOrDefault(true)
-            fps = settings.frameRate; bitrateMbps = settings.bitrateMbps
+            fps = settings.frameRate; bitrateMbps = settings.bitrateMbps; matchSoundMs = settings.matchSoundMs
             com.pcremote.prs.CodecPicker.preference = settings.decoder
             softwareDecoder = runCatching { com.pcremote.prs.CodecPicker.hasSoftware() }.getOrDefault(false)
         }
@@ -149,10 +155,12 @@ fun StreamScreen(
     }
     // One back gesture is easy to make by accident mid-game, so the first one only says how to
     // leave, on the stream's fading notice line, and a second within 3 s disconnects (owner, 2026-12-18).
+    var lost by remember { mutableStateOf<StreamUi.Failed?>(null) }
     var backAt by remember { androidx.compose.runtime.mutableLongStateOf(0L) }
     BackHandler(front) {
         val now = android.os.SystemClock.uptimeMillis()
-        if (backAt != 0L && now - backAt < BACK_AGAIN_MS) onBack()
+        // Nothing streams yet, or it failed: the screen's own Cancel or Back.
+        if (!toolbar.connected || lost != null || backAt != 0L && now - backAt < BACK_AGAIN_MS) onBack()
         else { backAt = now; toolbar.notice = "Back again to disconnect" }
     }
 
@@ -162,6 +170,7 @@ fun StreamScreen(
     var cursorShape by remember { mutableStateOf<HostPointer.Shape?>(null) }
     var cursorShapes by remember { mutableIntStateOf(0) }
     var pipe by remember { mutableStateOf<PrsPipeline?>(null) }
+    val heat = remember { HeatSteps() }
     var attempt by remember { mutableIntStateOf(0) }
 
     // one socket per stream.start: STUN runs on it before asking, so its candidates go in the request
@@ -201,13 +210,15 @@ fun StreamScreen(
                     if (dropFullColour.get()?.invoke() == true) toolbar.colourNotice = "Full colour off · too slow to draw here"
                 } },
                 onFullColourFailed = { scope.launch {
+                    settings.fullColourFailed(ready.w, ready.h, com.pcremote.BuildConfig.VERSION_CODE)
                     if (dropFullColour.get()?.invoke() == true) toolbar.colourNotice = "Full colour off" else failed()
                 } },
                 guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
                 pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true,
                 camSpare = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("camspare") == true,
+                roams = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("roam") == true,
                 cam264 = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("cam264") == true,
-                context = ctx.applicationContext, pcId = session.pc.id)
+                context = ctx.applicationContext, fastest = settings.fastestFrames, pcId = session.pc.id)
             hostPublic.filter { it.first == ready.session }.forEach { created.addPublic(it.second) }
             created.setMuted(toolbar.muted || !shown); created.setVolume(toolbar.volume)
             pipe = created
@@ -230,6 +241,7 @@ fun StreamScreen(
     }
     dropFullColour.set(controller::dropFullColour)
     currentStream.set(controller)
+    controller.roomMade = { !shown && borrow() }
     controller.onColourNotice = { line -> scope.launch { toolbar.colourNotice = line } }
     val ui by controller.ui.collectAsState()
 
@@ -251,20 +263,29 @@ fun StreamScreen(
     val reconnecting = agent is AgentState.Connecting ||
         (agent as? AgentState.Failed)?.reason == com.pcremote.agent.FailReason.UNREACHABLE
     var rideOver by remember { mutableStateOf(false) }
-    LaunchedEffect(reconnecting) { rideOver = false; if (reconnecting) { delay(RIDE_OUT_MS); rideOver = true } }
+    LaunchedEffect(reconnecting, attempt) { rideOver = false; if (reconnecting) { delay(RIDE_OUT_MS); rideOver = true } }
     val riding = reconnecting && !rideOver && pipe != null
     var wasOnline by remember { mutableStateOf(false) }
     LaunchedEffect(agent) { if (agent is AgentState.Online) wasOnline = true }
+    lost = if (front) connectionFailure(agent, wasOnline, rideOver)?.let { StreamUi.Failed(it, "") } else null
     val ready = (agent is AgentState.Online || riding) && surface != null
+    // A reconnect takes the computer's offers away for a moment; the bar keeps its controls meanwhile.
+    var caps by remember { mutableStateOf(emptySet<String>()) }
+    (agent as? AgentState.Online)?.let { caps = it.caps }
     DisposableEffect(controller, ready, surfaces) {
         if (ready) {
-            val base = request(ctx, settings).copy(display = savedDisplay(ctx, pcId))
+            val wanted = request(ctx, settings).copy(display = savedDisplay(ctx, pcId))
+            // Not another try where it failed before: that costs seconds at every start.
+            val base = HeatSteps.cooler(if (wanted.fullColour && settings.fullColourFailedAt(wanted.w, wanted.h, com.pcremote.BuildConfig.VERSION_CODE)) {
+                toolbar.fullColour = false; wanted.copy(fullColour = false)
+            } else wanted, heat.steps, 1080)
             // a friend hears the computer only when the grant has audio
             val friendNoAudio = com.pcremote.guest.GuestSessions.isGuest(pcId) && !com.pcremote.guest.GuestSessions.allows(pcId, "audio")
             controller.start(if (friendNoAudio) base.copy(audio = false) else base)
         }
         onDispose { controller.stop(); pipe = null; nextSock.getAndSet(null)?.close() }
     }
+    LaunchedEffect(lend, pipe) { pipe?.apply { if (lend) rest() else wake() } }
     LaunchedEffect(front, pipe) { pipe?.apply { setMuted(toolbar.muted || !front); setVolume(toolbar.volume) } }
     LaunchedEffect(front, pipe) {
         val waiting = pipe?.takeIf { !front } ?: return@LaunchedEffect
@@ -272,6 +293,13 @@ fun StreamScreen(
         onPicture()
     }
     val zoom = remember { ZoomPan() }
+    // What mobile data or heat take off the settings, on the running stream. True when it changes something.
+    var onMobile by remember { mutableStateOf<Boolean?>(null) }
+    fun followLimits(): Boolean {
+        val r = HeatSteps.cooler(request(ctx, settings), heat.steps, (controller.ui.value as? StreamUi.Streaming)?.h ?: 1080)
+        moving.set(true); scope.launch { delay(3_000); moving.set(false) }
+        return controller.limit(r.w, r.h, r.fps, r.maxKbps)
+    }
     // a picked size is pending until the host answers with a new stream.ready; older hosts never do
     val resize = remember { ResizeWait() }
     var resizeTick by remember { mutableIntStateOf(0) }
@@ -321,14 +349,37 @@ fun StreamScreen(
     // The network can change mid-stream.
     LaunchedEffect(pipe) {
         val p = pipe ?: return@LaunchedEffect
-        while (true) { p.setWired(NetLink.wired(ctx)); delay(5_000) }
+        while (true) {
+            p.setWired(NetLink.wired(ctx))
+            // The bitrate limit for mobile data holds in both directions.
+            val mobile = NetLink.mobile(ctx)
+            if (mobile != null && mobile != onMobile) {
+                val first = onMobile == null
+                onMobile = mobile
+                if (!first && followLimits()) toolbar.notice = if (mobile) "Mobile data · lower bitrate" else "Wi-Fi · full bitrate"
+            }
+            toolbar.bluetoothSound = p.bluetoothSound
+            p.matchSound(toolbar.matchSoundMs)
+            delay(3_000)
+        }
     }
+    HeatEffect(front && streaming != null, heat) {
+        if (followLimits()) toolbar.notice = if (heat.steps > 0) "Device is hot · lower quality" else "Quality restored"
+    }
+    HeadphonesEffect(front && pipe != null) {
+        if (!toolbar.muted) { toolbar.muted = true; pipe?.setMuted(true); toolbar.notice = "Headphones disconnected · muted" }
+    }
+    OtherSoundEffect(front && pipe != null && settings.pauseOtherSound) { pipe?.sounding == true }
+    if (front) ScreenRateEffect(streaming?.fps ?: 0)
     DisposableEffect(session) {
         val stop = NetLink.onChange(ctx) {
             android.util.Log.i("PcrLink", "the network changed")
             pipe?.networkChanged(); session.conn.check()
         }
         onDispose { stop() }
+    }
+    LaunchedEffect(session) {
+        session.conn.state.collect { if (it is com.pcremote.agent.AgentState.Online) pipe?.offerAgain() }
     }
     // The bar shows the short form, as the desktop does; the full line is on the Stats for nerds page
     // (the desktop's tooltip on the same numbers).
@@ -354,7 +405,7 @@ fun StreamScreen(
     var padOffered by remember { mutableStateOf(false) }
     val padNow = (agent as? AgentState.Online)?.caps?.contains("pad")
     LaunchedEffect(padNow) { padNow?.let { padOffered = it } }
-    com.pcremote.modes.PhysicalPadsEffect(send, session.conn.incoming, padOffered && front, keepOnDispose = true)
+    com.pcremote.modes.PhysicalPadsEffect(send, session.conn.incoming, padOffered && front, keepOnDispose = true, online = agent is AgentState.Online)
     val activity = ctx as? com.pcremote.MainActivity
     // Behind another stream there is as little on top as in a small picture-in-picture window.
     val inPip = !front || activity?.pipVisible == true
@@ -368,7 +419,11 @@ fun StreamScreen(
         activity?.onStreamHidden = {
             stopStream()
             // This page stays until its exit animation has run, which waits for the app to be seen again.
-            if (!com.pcremote.guest.GuestSessions.isGuest(pcId)) session.conn.close()
+            if (!com.pcremote.guest.GuestSessions.isGuest(pcId)) {
+                session.conn.close()
+                // The small window closed by hand is meant to end it; a locked device or a call isn't.
+                if (activity?.pipVisible != true) StreamReturn.hidden(pcId, android.os.SystemClock.elapsedRealtime())
+            }
             onBack()
         }
         onDispose { activity?.onStreamHidden = null }
@@ -415,7 +470,7 @@ fun StreamScreen(
     }
     // This device's microphone on the computer, as on the desktop: the menu row asks, the computer
     // answers dev.ready, then MIC packets flow on the stream until either side stops it.
-    toolbar.micOffered = (agent as? AgentState.Online)?.caps?.contains("mic") == true && MicCapture.supported
+    toolbar.micOffered = "mic" in caps && MicCapture.supported
     val mic = remember { java.util.concurrent.atomic.AtomicReference<MicCapture?>() }
     val currentPipe by rememberUpdatedState(pipe)
     val micStopped: (String?) -> Unit = { reason ->
@@ -429,7 +484,7 @@ fun StreamScreen(
     }
     // The camera the same way (cap `cam`): the stream bar's Camera glyph asks, dev.ready starts it.
     val camSupported = remember { CamCapture.supported(ctx) }
-    toolbar.camOffered = (agent as? AgentState.Online)?.caps?.contains("cam") == true && camSupported
+    toolbar.camOffered = "cam" in caps && camSupported
     val cam = remember { java.util.concurrent.atomic.AtomicReference<CamCapture?>() }
     val camStopped: (String?) -> Unit = { reason ->
         cam.getAndSet(null)?.stop()
@@ -512,9 +567,10 @@ fun StreamScreen(
             cam.getAndSet(null)?.stop(); if (toolbar.camOn) session.send(Msg.DevStop("cam")); toolbar.camOn = false; toolbar.camLive = false
         }
     }
-    val trackpad = remember { TrackpadModel(settings.pointerSpeed, settings.naturalScroll) }
+    val slop = with(androidx.compose.ui.platform.LocalDensity.current) { com.pcremote.modes.FingerScroll.SLOP_DP.dp.toPx() }
+    val trackpad = remember { TrackpadModel(settings.pointerSpeed, settings.naturalScroll, slop, settings.smoothScroll) }
     val pointer = remember(pipe) { LocalPointer() }
-    val direct = remember { DirectTouchModel(settings.naturalScroll) }
+    val direct = remember { DirectTouchModel(settings.naturalScroll, slop, settings.smoothScroll) }
     toolbar.mouseCaptured = captured
     toolbar.canCaptureMouse = false
     toolbar.canPip = activity?.supportsPip == true
@@ -572,7 +628,7 @@ fun StreamScreen(
             override fun setFullColour(on: Boolean) {
                 // Saved as the setting too. The old stream ends as the new one is asked for, so the
                 // reconnect guard holds for a moment, as for a display switch.
-                settings.fullColour = on
+                settings.fullColour = on; if (on) settings.fullColourRetry()
                 moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
                 currentController.setFullColour(on)
             }
@@ -590,15 +646,23 @@ fun StreamScreen(
             override fun setRate(fps: Int, bitrateMbps: Int) {
                 // Saved as the settings too, as the size is. The stream is asked for again.
                 settings.frameRate = fps; settings.bitrateMbps = bitrateMbps
+                heat.picked(android.os.SystemClock.elapsedRealtime())
                 val r = request(ctx, settings)
                 moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
                 currentController.setRate(r.fps, r.maxKbps)
             }
             override fun setVolume(v: Float) { pipe?.setVolume(v) }
+            override fun setMatchSound(ms: Int) { settings.matchSoundMs = ms; pipe?.matchSound(ms) }
             override fun setStatsPinned(on: Boolean) { settings.statsPinned = on }
             override fun selectSize(w: Int, h: Int) {
-                settings.resolution = w to h
-                currentController.selectSize(w, h); resize.asked(System.currentTimeMillis()); resizeTick++
+                settings.resolution = w to h; heat.picked(android.os.SystemClock.elapsedRealtime())
+                currentController.selectSize(w, h)
+                // Automatic follows the size; otherwise the old size's limit stayed.
+                if (settings.bitrateMbps == 0) request(ctx, settings).let { r ->
+                    moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
+                    currentController.setRate(r.fps, r.maxKbps)
+                }
+                resize.asked(System.currentTimeMillis()); resizeTick++
             }
         }
     }
@@ -710,23 +774,35 @@ fun StreamScreen(
                 else -> androidx.compose.ui.input.pointer.PointerIcon.Default
             }
             val touchpad = remember { TouchpadWatch() }
-            Box(Modifier.fillMaxSize().pointerHoverIcon(hoverIcon).motionEventSpy(touchpad::see).freeMouse(
+            val asPen = settings.stylusPen && (agent as? AgentState.Online)?.caps?.contains("pen") == true
+            val stylus = remember(pic, asPen) { StylusWatch(StylusModel(asPen), send) { x, y ->
+                (zoom.toStreamX(x) - pic.left) / pic.w to (zoom.toStreamY(y) - pic.top) / pic.h
+            } }
+            DisposableEffect(stylus) { onDispose { stylus.leave() } }
+            Box(Modifier.fillMaxSize().pointerHoverIcon(hoverIcon).motionEventSpy { e ->
+                touchpad.see(e)
+                if (stylus.see(e)) {
+                    val seen = stylus.seen
+                    scope.launch { delay(StylusWatch.GONE_MS); if (stylus.seen == seen) stylus.leave() }
+                }
+            }.freeMouse(
                 androidx.compose.ui.geometry.Rect(pic.left.toFloat(),pic.top.toFloat(),(pic.left+pic.w).toFloat(),(pic.top+pic.h).toFloat()),
                 zoom,desktop,{capture.forwarding},{hardwarePointerInView=it;capture.pointerInPicture(it)},{capture.pictureClicked()},touchpad
-            ).pointerInput(toolbar.trackpad, pic, pointer, streaming.w, streaming.h) {
+            ).pointerInput(toolbar.trackpad, pic, pointer, streaming.w, streaming.h, stylus) {
                 kotlinx.coroutines.coroutineScope {
                     val gestures = this
                     var hold: Job? = null
                     var view = false // this gesture zooms/pans the view instead of driving the PC
                     var span0 = 0f // finger distance when the second finger landed
                     val pinchStart = 40.dp.toPx()
+                    val still = 1.dp.toPx()
                     fun emit(ms: List<Msg>) { ms.forEach(send); if (ms.any { it is Msg.MouseButton && it.down }) haptics.click() }
                     try {
                         awaitPointerEventScope {
                             while (true) {
                                 val e = awaitPointerEvent()
                                 if (e.changes.any { it.type == androidx.compose.ui.input.pointer.PointerType.Mouse } || touchpad.active) continue
-                                if (e.touchesTaken()) { view = false; hold?.cancel(); emit(trackpad.cancel() + direct.cancel()); continue }
+                                if (e.touchesTaken() || stylus.near(e.changes.firstOrNull()?.uptimeMillis ?: 0L)) { view = false; hold?.cancel(); emit(trackpad.cancel() + direct.cancel()); continue }
                                 hardwarePointerInView = false
                                 val t = e.changes.firstOrNull()?.uptimeMillis ?: 0L
                                 val down = e.changes.filter { it.pressed }
@@ -767,8 +843,8 @@ fun StreamScreen(
                                             }
                                         }
                                         ch.pressed && ch.positionChanged() -> {
-                                            if ((p - ch.previousPosition).getDistance() > 2f) hold?.cancel()
-                                            emit(if (toolbar.trackpad) pointer.map(trackpad.move(id, p.x, p.y, t), streaming.w, streaming.h, android.os.SystemClock.uptimeMillis()) else direct.move(fx, fy, p.x, p.y, p.y - ch.previousPosition.y))
+                                            if ((p - ch.previousPosition).getDistance() > still) hold?.cancel()
+                                            emit(if (toolbar.trackpad) pointer.map(trackpad.move(id, p.x, p.y, t), streaming.w, streaming.h, android.os.SystemClock.uptimeMillis()) else direct.move(fx, fy, p.x, p.y, p.y - ch.previousPosition.y, p.x - ch.previousPosition.x))
                                         }
                                         !ch.pressed && ch.previousPressed -> { hold?.cancel(); emit(if (toolbar.trackpad) trackpad.up(id, t) else direct.up(t)) }
                                     }
@@ -780,16 +856,17 @@ fun StreamScreen(
                 }
             })
         }
+        // Under the open bar, and under its menus.
+        if (!inPip && zoom.isZoomed) ZoomChip(zoom.scale, Modifier.align(Alignment.TopCenter).padding(top = if (toolbar.showPerf || toolbar.resizeNotice) 60.dp else 12.dp), zoom::reset)
         // The bar sits over the video: dark in every theme, with the chosen accent (as on the desktop).
         if (!inPip) com.pcremote.ui.theme.MidnightTheme(dark = true, accent = LocalMidnight.current.accentChoice,
             customAccent = LocalMidnight.current.customAccent) {
             StreamOverlay(toolbar, actions) { capture.setUiOpen(it) }
         }
         // Files on this computer, over the stream (owner, 2026-12-15). A friend's guest stream has none.
-        val online = agent as? AgentState.Online
-        toolbar.filesOffered = !com.pcremote.guest.GuestSessions.isGuest(pcId) && online?.caps?.contains("fsbrowse") == true
+        toolbar.filesOffered = !com.pcremote.guest.GuestSessions.isGuest(pcId) && "fsbrowse" in caps
         if (!toolbar.filesOffered) toolbar.filesOpen = false
-        if (!inPip && toolbar.filesOpen) com.pcremote.modes.StreamFilesSheet(pcId, online?.caps?.contains("fsedit") == true) { toolbar.filesOpen = false }
+        if (!inPip && toolbar.filesOpen) com.pcremote.modes.StreamFilesSheet(pcId, "fsedit" in caps) { toolbar.filesOpen = false }
         // On the lock or sign-in screen: one tap and a fingerprint types the PIN
         val locked by session.conn.locked.collectAsState()
         val unlock = com.pcremote.modes.rememberUnlocker(pcId, session::send, session.conn.incoming)
@@ -799,13 +876,14 @@ fun StreamScreen(
                 icon = R.drawable.lucide_fingerprint)
         }
         if (!inPip) com.pcremote.modes.NearbyAskBanner(session.conn, Modifier.align(Alignment.TopCenter).padding(top = 56.dp, start = 12.dp, end = 12.dp))
-        if (!inPip && zoom.isZoomed) ZoomChip(zoom.scale, Modifier.align(Alignment.TopCenter).padding(top = 12.dp), zoom::reset)
         if (!inPip && toolbar.keyboardOpen && streaming != null) {
             Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(c.surface.copy(alpha = 0.9f))) {
                 TypingField(send, toolbar.bar) { toolbar.barTick++ }
             }
         }
-        ((ui as? StreamUi.Failed) ?: connectionFailure(agent, wasOnline, rideOver)?.takeIf { front }?.let { StreamUi.Failed(it, "") })?.let { f ->
+        val failure = (ui as? StreamUi.Failed) ?: lost
+        LaunchedEffect(failure != null, front) { if (front) onFailure(failure != null) }
+        failure?.let { f ->
             if (!front) { LaunchedEffect(f) { onBack() }; return@let }
             Failure(f, retry = {
                 attempt++

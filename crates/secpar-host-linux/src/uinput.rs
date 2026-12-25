@@ -3,6 +3,7 @@
 //! Xbox 360 pad (045e:028e), so SDL, Steam and Proton map it without configuration. Rumble comes
 //! back through the kernel's force-feedback protocol on the same file descriptor.
 use secpar_host_core::pad::{Bus, PadState, Rumble, Target};
+use secpar_host_core::pen::Pen;
 use std::{
     collections::HashMap,
     io,
@@ -26,6 +27,15 @@ const FF_RUMBLE: u16 = 0x50;
 const BUS_USB: u16 = 3;
 
 const ABS_X: u16 = 0x00;
+const ABS_PRESSURE: u16 = 0x18;
+const ABS_TILT_X: u16 = 0x1a;
+const ABS_TILT_Y: u16 = 0x1b;
+const BTN_TOOL_PEN: u16 = 0x140;
+const BTN_TOOL_RUBBER: u16 = 0x141;
+const BTN_TOUCH: u16 = 0x14a;
+const BTN_STYLUS: u16 = 0x14b;
+/// The tablet's hardest press.
+const PRESSURE: i32 = 4096;
 const ABS_Y: u16 = 0x01;
 const ABS_Z: u16 = 0x02;
 const ABS_RX: u16 = 0x03;
@@ -394,6 +404,8 @@ fn rumble_loop(fd: Arc<OwnedFd>, stop: Arc<AtomicBool>, rumble: Rumble) {
 const EV_REL: u16 = 2;
 const REL_HWHEEL: u16 = 0x06;
 const REL_WHEEL: u16 = 0x08;
+const REL_WHEEL_HI_RES: u16 = 0x0b;
+const REL_HWHEEL_HI_RES: u16 = 0x0c;
 const UI_SET_RELBIT: u64 = ioc(W, 102, 4);
 /// The virtual pointer's absolute range on each axis; the compositor spreads it over its screens.
 pub const DESK_RANGE: i32 = 65535;
@@ -402,6 +414,39 @@ pub const DESK_RANGE: i32 = 65535;
 /// is locked: the lock screen takes input from devices like these but not from the desktop portal.
 pub struct Desk {
     fd: OwnedFd,
+    wheel: Wheel,
+}
+
+/// Scroll arrives in 120ths of a wheel notch. The kernel takes those on the HI_RES axes and wants
+/// whole notches on the plain ones, so parts of a notch are kept until they add up.
+#[derive(Default)]
+struct Wheel {
+    /// Not yet sent as a whole notch: across, up.
+    rest: [i32; 2],
+}
+impl Wheel {
+    fn events(&mut self, dx: i32, dy: i32) -> Vec<(u16, u16, i32)> {
+        let mut events = Vec::new();
+        for (rest, units, fine, whole) in
+            [(1, dy, REL_WHEEL_HI_RES, REL_WHEEL), (0, dx, REL_HWHEEL_HI_RES, REL_HWHEEL)]
+        {
+            if units == 0 {
+                continue;
+            }
+            events.push((EV_REL, fine, units));
+            let rest = &mut self.rest[rest];
+            // Turning round starts a new notch.
+            if rest.signum() == -units.signum() {
+                *rest = 0;
+            }
+            let total = rest.saturating_add(units);
+            *rest = total % 120;
+            if total / 120 != 0 {
+                events.push((EV_REL, whole, total / 120));
+            }
+        }
+        events
+    }
 }
 
 impl Desk {
@@ -423,7 +468,7 @@ impl Desk {
         }
         ioctl(&fd, UI_DEV_SETUP, &setup)?;
         ioctl(&fd, UI_DEV_CREATE, std::ptr::null::<u8>())?;
-        Ok(Desk { fd })
+        Ok(Desk { fd, wheel: Wheel::default() })
     }
     /// A keyboard with every standard key.
     pub fn keyboard() -> io::Result<Self> {
@@ -445,7 +490,7 @@ impl Desk {
             for button in 0x110..=0x114 {
                 ioctl_int(fd, UI_SET_KEYBIT, button)?;
             }
-            for rel in [REL_WHEEL, REL_HWHEEL] {
+            for rel in [REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES] {
                 ioctl_int(fd, UI_SET_RELBIT, rel)?;
             }
             for code in [ABS_X, ABS_Y] {
@@ -459,6 +504,34 @@ impl Desk {
             Ok(())
         })
     }
+    /// A drawing tablet the size of the screen, for a stylus with pressure and tilt.
+    pub fn tablet((w, h): (u32, u32)) -> io::Result<Self> {
+        Self::open(b"Secpar pen", |fd| {
+            for kind in [EV_KEY, EV_ABS, EV_SYN] {
+                ioctl_int(fd, UI_SET_EVBIT, kind)?;
+            }
+            for key in [BTN_TOOL_PEN, BTN_TOOL_RUBBER, BTN_TOUCH, BTN_STYLUS] {
+                ioctl_int(fd, UI_SET_KEYBIT, key)?;
+            }
+            // Units a millimetre, as on a tablet 300 mm wide: libinput wants to know.
+            let across = DESK_RANGE / 300;
+            let down = (across as i64 * w.max(1) as i64 / h.max(1) as i64) as i32;
+            // Tilt counts units a radian.
+            for (code, minimum, maximum, resolution) in [
+                (ABS_X, 0, DESK_RANGE, across),
+                (ABS_Y, 0, DESK_RANGE, down),
+                (ABS_PRESSURE, 0, PRESSURE, 0),
+                (ABS_TILT_X, -90, 90, 57),
+                (ABS_TILT_Y, -90, 90, 57),
+            ] {
+                ioctl_int(fd, UI_SET_ABSBIT, code)?;
+                let absinfo = libc::input_absinfo { value: 0, minimum, maximum, fuzz: 0, flat: 0, resolution };
+                ioctl(fd, UI_ABS_SETUP, &libc::uinput_abs_setup { code, absinfo })?;
+            }
+            Ok(())
+        })
+    }
+    pub fn pen(&self, pen: &Pen) -> io::Result<()> { self.send(&pen_events(pen)) }
     /// Writes the events followed by a sync report.
     pub fn send(&self, events: &[(u16, u16, i32)]) -> io::Result<()> {
         let raw: Vec<libc::input_event> =
@@ -478,14 +551,9 @@ impl Desk {
     pub fn to(&self, x: i32, y: i32) -> io::Result<()> {
         self.send(&[(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y)])
     }
-    pub fn wheel(&self, dx: i32, dy: i32) -> io::Result<()> {
-        let mut events = Vec::new();
-        if dy != 0 {
-            events.push((EV_REL, REL_WHEEL, dy));
-        }
-        if dx != 0 {
-            events.push((EV_REL, REL_HWHEEL, dx));
-        }
+    /// `dx` right and `dy` up, in 120ths of a notch.
+    pub fn wheel(&mut self, dx: i32, dy: i32) -> io::Result<()> {
+        let events = self.wheel.events(dx, dy);
         if events.is_empty() { Ok(()) } else { self.send(&events) }
     }
 }
@@ -495,6 +563,50 @@ impl Drop for Desk {
         let _ = ioctl(&self.fd, UI_DEV_DESTROY, std::ptr::null::<u8>());
     }
 }
+
+/// The whole state of the pen; the kernel passes on what changed.
+fn pen_events(pen: &Pen) -> Vec<(u16, u16, i32)> {
+    let mut out = Vec::new();
+    if pen.on {
+        // The least pressure still counts as a touch: libinput ignores the first few percent.
+        let pressure = if pen.down { PRESSURE / 16 + pen.p as i32 * (PRESSURE - PRESSURE / 16) / secpar_host_core::pen::FULL as i32 } else { 0 };
+        out.extend([
+            (EV_ABS, ABS_X, (pen.x * DESK_RANGE as f64).round() as i32),
+            (EV_ABS, ABS_Y, (pen.y * DESK_RANGE as f64).round() as i32),
+            (EV_ABS, ABS_PRESSURE, pressure),
+            (EV_ABS, ABS_TILT_X, pen.tx),
+            (EV_ABS, ABS_TILT_Y, pen.ty),
+        ]);
+    }
+    out.extend([
+        (EV_KEY, BTN_TOOL_PEN, (pen.on && !pen.e) as i32),
+        (EV_KEY, BTN_TOOL_RUBBER, (pen.on && pen.e) as i32),
+        (EV_KEY, BTN_TOUCH, pen.down as i32),
+        (EV_KEY, BTN_STYLUS, (pen.on && pen.b) as i32),
+    ]);
+    out
+}
+
+/// The largest mode of each screen that is on.
+fn screens() -> Vec<(u32, u32)> {
+    let Ok(cards) = std::fs::read_dir("/sys/class/drm") else { return vec![] };
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+    cards.flatten().filter(|c| read(c.path().join("enabled")).trim() == "enabled")
+        .filter_map(|c| mode(&read(c.path().join("modes")))).collect()
+}
+fn mode(modes: &str) -> Option<(u32, u32)> {
+    let (w, h) = modes.lines().next()?.trim_end_matches('i').split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+/// The streamed picture is this computer's only screen: the shapes agree, or it stands upright.
+fn covers(screens: &[(u32, u32)], (w, h): (u32, u32)) -> bool {
+    let &[(sw, sh)] = screens else { return false };
+    let ratio = |w: u32, h: u32| w as f64 / h.max(1) as f64;
+    [ratio(sw, sh), ratio(sh, sw)].iter().any(|r| (r / ratio(w, h) - 1.).abs() < 0.02)
+}
+pub fn one_screen(size: (u32, u32)) -> bool { covers(&screens(), size) }
+/// Whether a stylus can come as a pen here. Elsewhere devices send the mouse themselves.
+pub fn pen_fits() -> bool { available() && screens().len() == 1 }
 
 /// The real bus. Stateless: each `plug` opens its own uinput device.
 pub struct UinputBus;
@@ -529,6 +641,47 @@ mod tests {
         PadState { btn, lt, rt, lx, ly, rx, ry }
     }
     const ZERO: PadState = PadState { btn: 0, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0 };
+
+    #[test]
+    fn a_pen_reports_its_whole_state() {
+        let pen = Pen { x: 1., y: 0.5, p: 1024, tx: 30, on: true, down: true, b: true, ..Default::default() };
+        let events = pen_events(&pen);
+        for want in [(EV_ABS, ABS_X, 65535), (EV_ABS, ABS_PRESSURE, PRESSURE), (EV_ABS, ABS_TILT_X, 30), (EV_KEY, BTN_TOOL_PEN, 1), (EV_KEY, BTN_TOUCH, 1), (EV_KEY, BTN_STYLUS, 1)] {
+            assert!(events.contains(&want), "{want:?}");
+        }
+        assert!(pen_events(&Pen { p: 0, ..pen }).contains(&(EV_ABS, ABS_PRESSURE, PRESSURE / 16)));
+        assert!(pen_events(&Pen { e: true, ..pen }).contains(&(EV_KEY, BTN_TOOL_RUBBER, 1)));
+        assert_eq!(pen_events(&Pen::default()).iter().map(|e| e.2).sum::<i32>(), 0);
+    }
+    #[test]
+    fn the_tablet_needs_the_streamed_screen_to_be_the_only_one() {
+        assert_eq!(mode("2560x1440\n1920x1080\n"), Some((2560, 1440)));
+        assert_eq!(mode(""), None);
+        assert!(covers(&[(2560, 1440)], (1707, 960)), "scaled");
+        assert!(covers(&[(1920, 1200)], (1200, 1920)), "upright");
+        assert!(!covers(&[(2560, 1440), (1920, 1080)], (2560, 1440)));
+        assert!(!covers(&[(1920, 1080)], (2340, 1080)), "a screen made for the device");
+        assert!(!covers(&[], (1920, 1080)));
+    }
+    #[test]
+    fn one_wheel_notch_is_one_notch() {
+        let mut wheel = Wheel::default();
+        assert_eq!(wheel.events(0, 120), [(EV_REL, REL_WHEEL_HI_RES, 120), (EV_REL, REL_WHEEL, 1)]);
+        assert_eq!(wheel.events(-240, 0), [(EV_REL, REL_HWHEEL_HI_RES, -240), (EV_REL, REL_HWHEEL, -2)]);
+        assert!(wheel.events(0, 0).is_empty());
+    }
+
+    #[test]
+    fn small_scrolls_add_up_to_a_notch() {
+        let mut wheel = Wheel::default();
+        assert_eq!(wheel.events(0, 50), [(EV_REL, REL_WHEEL_HI_RES, 50)]);
+        assert_eq!(wheel.events(0, 50), [(EV_REL, REL_WHEEL_HI_RES, 50)]);
+        assert_eq!(wheel.events(0, 50), [(EV_REL, REL_WHEEL_HI_RES, 50), (EV_REL, REL_WHEEL, 1)]);
+        assert_eq!(wheel.rest, [0, 30]);
+        // Turning round drops the part left over.
+        assert_eq!(wheel.events(0, -100), [(EV_REL, REL_WHEEL_HI_RES, -100)]);
+        assert_eq!(wheel.events(0, -20), [(EV_REL, REL_WHEEL_HI_RES, -20), (EV_REL, REL_WHEEL, -1)]);
+    }
 
     #[test]
     fn ioctl_numbers_match_the_kernel_headers() {

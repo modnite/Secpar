@@ -71,7 +71,7 @@ pub struct Form {
     /// What to fix, in plain words.
     error: String,
     /// What just happened, such as a code that was sent.
-    info: String,
+    pub(crate) info: String,
     /// The self-hosted account server in use, or None for Secpar's.
     pub server: Option<String>,
     /// What is typed on the server step.
@@ -109,6 +109,15 @@ impl Form {
         let server = self.server.take();
         *self = Self { server, ..Self::default() };
     }
+    /// Layout review: a step with the longest things it can say.
+    #[cfg(feature = "ui-review")]
+    pub fn review(&mut self, step: Step) {
+        self.step = step;
+        self.server = Some("https://secpar-accounts.upstairs-closet.home-server.example.org:8787".into());
+        self.email = "a.rather.long.address.for.a.person@mail.home-server.example.org".into();
+        if step != Step::SignIn { self.error = "Enter the six digit code from your authenticator app, or a backup code.".into(); }
+        if matches!(step, Step::Code { .. }) { self.info = format!("Code sent to {}", self.email); }
+    }
     pub fn email(&self) -> &str {
         self.email.trim()
     }
@@ -126,7 +135,12 @@ impl Form {
                         self.info = String::new();
                     }
                     Some(_) => self.error = "Update Secpar to sign in with two-step sign-in.".into(),
-                    None => self.error = note,
+                    None => {
+                        // Signing in by itself after the emailed code: that code is spent, so the
+                        // password form is where this can be put right.
+                        if self.step == (Step::Code { reset: false }) { self.step = Step::SignIn; }
+                        self.error = note;
+                    }
                 }
                 None
             }
@@ -301,7 +315,7 @@ impl Form {
                 Some(origin) => format!("Server: {}", origin.split_once("://").map_or(origin.as_str(), |(_, h)| h)),
                 None => "Other server".into(),
             };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.;
                 if ui.add(egui::Label::new(RichText::new(label).size(12.).color(design::c().muted)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.server_text = self.server.as_deref().map(|o| o.strip_prefix("https://").unwrap_or(o).to_string()).unwrap_or_default();
@@ -313,7 +327,8 @@ impl Form {
                 }
             });
         }
-        send
+        // One call at a time: a second click on a link while one runs asks for nothing more.
+        send.filter(|_| !busy)
     }
     /// Plain words for a problem the app can see before asking the service.
     fn check(&mut self) -> Option<Request> {
@@ -393,6 +408,8 @@ mod tests {
         assert_eq!(f.done("verify", Ok(())), Some(Request::SignIn { email: "a@b.co".into(), password: "long enough".into() }));
         f.done("sign-in", Err("The email or password is wrong, or the email is not confirmed yet.".into()));
         assert!(f.error.contains("not confirmed"));
+        // The code is spent by then, so the password form takes over.
+        assert_eq!(f.step, Step::SignIn);
         let mut r = filled(Step::Code { reset: true });
         assert_eq!(r.done("reset", Ok(())), None);
         assert_eq!(r.step, Step::SignIn);
