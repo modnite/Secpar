@@ -5,6 +5,7 @@ pub mod control;
 pub mod files;
 mod gaps;
 mod input_log;
+mod moved;
 pub mod pairing;
 pub mod receiver;
 pub mod priority;

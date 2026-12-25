@@ -9,6 +9,9 @@
 //!
 //! The relay refuses private, loopback and link-local peers, so it can't be used to reach the
 //! owner's own network, and it never forwards more than the owner's caps allow.
+//!
+//! A relay that takes no one new (paused, full, or out of its monthly budget) doesn't answer
+//! pings either, so devices choosing a relay pass it by.
 
 use crate::turn::{is_public, md5, read_xor_addr, xor_addr, Msg};
 use std::collections::HashMap;
@@ -44,6 +47,48 @@ const MAX_LIFETIME: u32 = 3600;
 const PERMISSION: Duration = Duration::from_secs(300);
 const CHANNEL: Duration = Duration::from_secs(600);
 const NONCE_ROTATE: Duration = Duration::from_secs(300);
+
+/// What may go out at once under an upload cap, at least: one large key frame.
+const KEY_FRAME: f64 = 400_000.0;
+/// An allocation quiet for this long leaves its share of the upload to the others.
+const QUIET: Duration = Duration::from_secs(1);
+
+/// The upload cap, shared fairly. Allocations send as they like while there is room. Once the
+/// room is down to the reserve, each gets an equal share of the cap, so one heavy stream can't
+/// push out the others.
+struct Upload {
+    left: f64,
+    at: Instant,
+    /// What each busy allocation may still take from the reserve, and when it last sent.
+    shares: HashMap<SocketAddr, (f64, Instant)>,
+}
+
+impl Upload {
+    fn free(rate: f64) -> f64 {
+        (rate / 4.0).max(KEY_FRAME)
+    }
+    fn new(rate: f64, now: Instant) -> Upload {
+        Upload { left: Self::free(rate) * 1.5, at: now, shares: HashMap::new() }
+    }
+    /// `n` bytes for `who` at `rate` bytes per second: true when they may go.
+    fn take(&mut self, who: SocketAddr, n: f64, rate: f64, now: Instant) -> bool {
+        let reserve = Self::free(rate) / 2.0;
+        self.left = (self.left + now.duration_since(self.at).as_secs_f64() * rate).min(reserve * 3.0);
+        self.at = now;
+        self.shares.retain(|_, (_, last)| now.duration_since(*last) < QUIET);
+        let busy = self.shares.len() + usize::from(!self.shares.contains_key(&who));
+        let most = (reserve / busy as f64).max(3_000.0);
+        let (own, last) = self.shares.entry(who).or_insert((most, now));
+        *own = (*own + now.duration_since(*last).as_secs_f64() * rate / busy as f64).min(most);
+        *last = now;
+        if self.left < n || (self.left - n < reserve && *own < n) {
+            return false;
+        }
+        self.left -= n;
+        *own = (*own - n).max(0.0);
+        true
+    }
+}
 
 /// What the owner set, plus where to listen.
 #[derive(Clone, Debug)]
@@ -106,6 +151,14 @@ impl Alloc {
     }
 }
 
+/// The next step for a packet a client sent through its allocation.
+enum Way {
+    Out(Arc<UdpSocket>, SocketAddrV4),
+    /// To another client of this relay: its address, its channel for the sender, the sender's
+    /// relayed address.
+    Here(SocketAddr, Option<u16>, SocketAddrV4),
+}
+
 struct Shared {
     cfg: Config,
     sock: UdpSocket,
@@ -114,8 +167,10 @@ struct Shared {
     paused: AtomicBool,
     stopped: AtomicBool,
     rate: AtomicU64,
-    bucket: Mutex<(f64, Instant)>,
+    upload: Mutex<Upload>,
     sent: AtomicU64,
+    /// Packets left out because of the owner's caps.
+    dropped: AtomicU64,
     /// Bytes still allowed this month; `u64::MAX` is no cap.
     budget: AtomicU64,
     count: AtomicUsize,
@@ -130,6 +185,7 @@ pub struct Relay {
 impl Relay {
     pub fn start(cfg: Config) -> std::io::Result<Relay> {
         let sock = UdpSocket::bind(cfg.listen)?;
+        big_buffers(&sock);
         sock.set_read_timeout(Some(Duration::from_millis(250)))?;
         let addr = sock.local_addr()?;
         let rate = cfg.rate;
@@ -141,8 +197,9 @@ impl Relay {
             paused: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             rate: AtomicU64::new(rate),
-            bucket: Mutex::new((0.0, Instant::now())),
+            upload: Mutex::new(Upload::new(rate as f64, Instant::now())),
             sent: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
             budget: AtomicU64::new(u64::MAX),
             count: AtomicUsize::new(0),
         });
@@ -170,6 +227,14 @@ impl Relay {
     pub fn bytes_sent(&self) -> u64 {
         self.shared.sent.load(Ordering::Relaxed)
     }
+    /// Packets it didn't forward because of the owner's upload or monthly cap, since it started.
+    pub fn packets_dropped(&self) -> u64 {
+        self.shared.dropped.load(Ordering::Relaxed)
+    }
+    /// It would take a new allocation now.
+    pub fn takes_new(&self) -> bool {
+        self.shared.open(self.allocations())
+    }
     pub fn allocations(&self) -> usize {
         self.shared.count.load(Ordering::Relaxed)
     }
@@ -180,6 +245,11 @@ impl Drop for Relay {
         self.shared.stopped.store(true, Ordering::Relaxed);
         self.shared.allocs.lock().unwrap().clear();
     }
+}
+
+fn big_buffers(sock: &UdpSocket) {
+    crate::big_receive_buffer(sock);
+    let _ = socket2::SockRef::from(sock).set_send_buffer_size(4 << 20);
 }
 
 fn now_unix() -> u64 {
@@ -261,31 +331,59 @@ impl Shared {
         }
     }
 
-    /// Counts `n` bytes against the caps; false drops the packet.
-    fn spend(&self, n: usize) -> bool {
-        let n = n as u64;
+    /// Counts `n` bytes for the allocation of `who` against the caps; false drops the packet.
+    fn spend(&self, who: SocketAddr, n: usize) -> bool {
+        let ok = self.within_caps(who, n as u64);
+        (if ok { &self.sent } else { &self.dropped }).fetch_add(if ok { n as u64 } else { 1 }, Ordering::Relaxed);
+        ok
+    }
+
+    fn within_caps(&self, who: SocketAddr, n: u64) -> bool {
         if self.budget.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| if b == u64::MAX { Some(b) } else { b.checked_sub(n) }).is_err() {
+            self.budget.store(0, Ordering::Relaxed); // used up: takes no one new either
             return false;
         }
         let rate = self.rate.load(Ordering::Relaxed);
-        if rate > 0 {
-            let mut b = self.bucket.lock().unwrap();
-            let now = Instant::now();
-            // At most a quarter second of burst.
-            b.0 = (b.0 + now.duration_since(b.1).as_secs_f64() * rate as f64).min(rate as f64 / 4.0);
-            b.1 = now;
-            if b.0 < n as f64 {
-                return false;
-            }
-            b.0 -= n as f64;
-        }
-        self.sent.fetch_add(n, Ordering::Relaxed);
-        true
+        rate == 0 || self.upload.lock().unwrap().take(who, n as f64, rate as f64, Instant::now())
     }
 
-    fn to_client(&self, to: SocketAddr, b: &[u8]) {
-        if self.spend(b.len()) {
-            let _ = self.sock.send_to(b, to);
+    /// Takes new allocations: not paused, not full, and with some of the month's budget left.
+    fn open(&self, allocations: usize) -> bool {
+        !self.paused.load(Ordering::Relaxed) && allocations < self.cfg.max_allocations && self.budget.load(Ordering::Relaxed) > 0
+    }
+
+    /// `data` from `peer` to `client`, counted for the allocation of `who`.
+    fn to_client(&self, who: SocketAddr, client: SocketAddr, channel: Option<u16>, peer: SocketAddrV4, data: &[u8]) {
+        let b = match channel {
+            Some(ch) => crate::turn::channel_data(ch, data),
+            None => Msg::new(DATA).add(A_PEER, xor_addr(peer)).add(A_DATA, data.to_vec()).encode(None),
+        };
+        if self.spend(who, b.len()) {
+            let _ = self.sock.send_to(&b, client);
+        }
+    }
+
+    /// Where data from the allocation `a` for `peer` goes, if `a` may send there.
+    fn way(&self, allocs: &HashMap<SocketAddr, Alloc>, a: &Alloc, peer: SocketAddrV4, now: Instant) -> Option<Way> {
+        if !a.permitted(peer.ip(), now) {
+            return None;
+        }
+        // Both ends on this relay: handed over here. Many routers don't send packets back in that
+        // go to their own public address.
+        if *peer.ip() == self.cfg.public_ip {
+            if let Some((client, b)) = allocs.iter().find(|(_, b)| b.relayed == peer) {
+                return b.permitted(a.relayed.ip(), now).then(|| Way::Here(*client, b.channel_for(a.relayed, now), a.relayed));
+            }
+        }
+        Some(Way::Out(a.relay.clone(), peer))
+    }
+
+    fn forward(&self, from: SocketAddr, way: Way, data: &[u8]) {
+        match way {
+            Way::Here(client, channel, relayed) => self.to_client(from, client, channel, relayed, data),
+            Way::Out(relay, peer) => if self.spend(from, data.len()) {
+                let _ = relay.send_to(data, peer);
+            },
         }
     }
 
@@ -311,6 +409,9 @@ impl Shared {
         let method = m.typ & 0x3EEF;
         if method == BINDING {
             let SocketAddr::V4(v4) = from else { return None };
+            if !self.open(self.allocs.lock().unwrap().len()) {
+                return None;
+            }
             return Some(success(m).add(A_MAPPED, xor_addr(v4)).encode(None));
         }
         if !matches!(method, ALLOCATE | REFRESH | CREATE_PERMISSION | CHANNEL_BIND) {
@@ -320,7 +421,9 @@ impl Shared {
         if m.get(A_USERNAME).is_none() || m.get(A_INTEGRITY).is_none() {
             return Some(self.unauthorized(m, 401).encode(None));
         }
-        let Some(key) = self.key_for(m) else { return Some(self.unauthorized(m, 401).encode(None)) };
+        // Credentials that ran out keep an allocation made with them: a long stream carries on.
+        let live = || self.allocs.lock().unwrap().get(&from).filter(|a| method != ALLOCATE && a.expires > Instant::now()).map(|a| a.key.clone());
+        let Some(key) = self.key_for(m).or_else(live) else { return Some(self.unauthorized(m, 401).encode(None)) };
         if !integrity_ok(raw, &key) {
             return Some(self.unauthorized(m, 401).encode(None));
         }
@@ -353,7 +456,7 @@ impl Shared {
             }
             return error(m, 437, "Allocation Mismatch");
         }
-        if self.paused.load(Ordering::Relaxed) || allocs.len() >= self.cfg.max_allocations || self.budget.load(Ordering::Relaxed) == 0 {
+        if !self.open(allocs.len()) {
             return error(m, 486, "Allocation Quota Reached");
         }
         let Some(sock) = self.relay_socket(&allocs) else { return error(m, 508, "Insufficient Capacity") };
@@ -379,6 +482,7 @@ impl Shared {
             (first..=last).filter(|p| !used.contains(p)).find_map(|p| UdpSocket::bind(SocketAddrV4::new(ip, p)).ok())?
         };
         sock.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
+        big_buffers(&sock);
         Some(sock)
     }
 
@@ -447,16 +551,12 @@ impl Shared {
     fn send_indication(&self, from: SocketAddr, m: &Msg) {
         let peers = Self::peers(m);
         let (Some(data), [peer]) = (m.get(A_DATA), peers.as_slice()) else { return };
-        let relay = {
+        let way = {
             let allocs = self.allocs.lock().unwrap();
-            let Some(a) = allocs.get(&from) else { return };
-            if !a.permitted(peer.ip(), Instant::now()) {
-                return;
-            }
-            a.relay.clone()
+            allocs.get(&from).and_then(|a| self.way(&allocs, a, *peer, Instant::now()))
         };
-        if self.spend(data.len()) {
-            let _ = relay.send_to(data, *peer);
+        if let Some(way) = way {
+            self.forward(from, way, data);
         }
     }
 
@@ -464,18 +564,18 @@ impl Shared {
         let ch = u16::from_be_bytes([pkt[0], pkt[1]]);
         let len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
         let Some(data) = pkt.get(4..4 + len) else { return };
-        let (relay, peer) = {
+        let way = {
             let allocs = self.allocs.lock().unwrap();
             let Some(a) = allocs.get(&from) else { return };
             let now = Instant::now();
             let Some((peer, t)) = a.channels.get(&ch) else { return };
-            if *t <= now || !a.permitted(peer.ip(), now) {
+            if *t <= now {
                 return;
             }
-            (a.relay.clone(), *peer)
+            self.way(&allocs, a, *peer, now)
         };
-        if self.spend(data.len()) {
-            let _ = relay.send_to(data, peer);
+        if let Some(way) = way {
+            self.forward(from, way, data);
         }
     }
 
@@ -498,12 +598,7 @@ impl Shared {
                 }
             };
             let (Some(channel), Ok((n, SocketAddr::V4(peer)))) = (channel, got) else { continue };
-            let data = &buf[..n];
-            let out = match channel {
-                Some(ch) => crate::turn::channel_data(ch, data),
-                None => Msg::new(DATA).add(A_PEER, xor_addr(peer)).add(A_DATA, data.to_vec()).encode(None),
-            };
-            self.to_client(client, &out);
+            self.to_client(client, client, channel, peer, &buf[..n]);
         }
     }
 }

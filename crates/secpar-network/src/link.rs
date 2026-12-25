@@ -4,7 +4,7 @@
 //! Std only: no platform API, so Windows, Linux and macOS hosts use the same code.
 
 use crate::marks::{Change, Class, Marks};
-use crate::turn::{self, Turn};
+use crate::turn::{self, Renewed, Turn};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,17 @@ use std::time::{Duration, Instant};
 pub const RELAY_PPS: u64 = 3_000;
 /// Phone candidates kept per stream.
 pub const MAX_CANDS: usize = 16;
+
+/// When the relay is renewed.
+#[derive(Clone, Copy)]
+struct Timing {
+    /// Permissions last five minutes.
+    every: Duration,
+    /// After a renewal that got no answer: the next one in four minutes would be too late.
+    again: Duration,
+    /// A relay without an answer for this long is given up.
+    give_up: Duration,
+}
 
 pub struct Link {
     cands: Mutex<Vec<SocketAddr>>,
@@ -35,6 +46,20 @@ pub struct Link {
     marks: Marks,
     /// To the thread that sends lost packets again through a relay.
     again: std::sync::OnceLock<std::sync::mpsc::SyncSender<(SocketAddr, Vec<Vec<u8>>)>>,
+    timing: Timing,
+    /// Called when the relay is lost while the stream runs.
+    on_lost: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Someone is getting a relay: see [`Link::opening`].
+    opening: std::sync::atomic::AtomicBool,
+}
+
+/// The right to open the relay, given back when dropped.
+pub struct Opening<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Default for Link {
@@ -50,6 +75,9 @@ impl Default for Link {
             setting_up: Default::default(),
             marks: Marks::new(Class::Video),
             again: Default::default(),
+            timing: Timing { every: Duration::from_secs(240), again: Duration::from_secs(5), give_up: Duration::from_secs(60) },
+            on_lost: Mutex::default(),
+            opening: Default::default(),
         }
     }
 }
@@ -104,8 +132,34 @@ impl Link {
         self.cands.lock().unwrap().clone()
     }
 
+    /// Our relay, while it works: one whose TLS connection ended is gone, so another can open.
     pub fn turn(&self) -> Option<Arc<Turn>> {
-        self.turn.lock().unwrap().clone()
+        self.turn.lock().unwrap().clone().filter(|t| t.alive())
+    }
+
+    /// `f` runs, on a thread of its own, when the relay is lost while the stream runs: its
+    /// connection ended, it stopped answering, or it no longer takes our credentials.
+    pub fn on_lost(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self.on_lost.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    /// For the one that gets this stream a relay. None: there is a relay, or someone is at it.
+    pub fn opening(&self) -> Option<Opening<'_>> {
+        if self.turn().is_some() || self.opening.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        Some(Opening(&self.opening))
+    }
+
+    /// Takes `t` out of use. Peers that came in through it are reached directly until they come in
+    /// through another.
+    fn forget(&self, t: &Arc<Turn>) {
+        let mut turn = self.turn.lock().unwrap();
+        if turn.as_ref().is_some_and(|now| Arc::ptr_eq(now, t)) {
+            *turn = None;
+            *self.tls_inbox.lock().unwrap() = None;
+            self.via_relay.lock().unwrap().clear();
+        }
     }
 
     pub fn is_relayed(&self, peer: &SocketAddr) -> bool {
@@ -221,10 +275,9 @@ impl Link {
         let inject = UdpSocket::bind("127.0.0.1:0").ok()?;
         let inbox = inject.local_addr().ok()?;
         let (tx, rx) = std::sync::mpsc::channel();
-        let keep = stopped.clone();
         // The relay's answers go straight to the waiting request; only relayed stream packets go
         // through the stream socket's receive loop.
-        let slot: Arc<Mutex<Option<Arc<Turn>>>> = Arc::default();
+        let slot: Arc<Mutex<std::sync::Weak<Turn>>> = Arc::default();
         let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (slot_in, frames_in) = (slot.clone(), frames.clone());
         std::thread::spawn(move || {
@@ -235,7 +288,7 @@ impl Link {
             rt.block_on(async move {
                 let deliver = move |b: &[u8]| {
                     frames_in.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let turn = slot_in.lock().unwrap().clone();
+                    let turn = slot_in.lock().unwrap().upgrade();
                     if turn.is_some_and(|t| t.on_packet(b).is_some()) {
                         let _ = inject.send_to(b, target);
                     }
@@ -243,8 +296,9 @@ impl Link {
                 match crate::turn_tls::connect(&host, port, deliver).await {
                     Ok((link, addr)) => {
                         let _ = tx.send(Some((link.clone(), addr)));
-                        // The connection lives as long as the stream.
-                        while !keep() {
+                        drop(tx);
+                        // The connection lives as long as its allocation.
+                        while Arc::strong_count(&link) > 1 && crate::turn::Link::alive(&*link) {
                             tokio::time::sleep(Duration::from_secs(1)).await;
                         }
                         drop(link);
@@ -258,7 +312,9 @@ impl Link {
                 }
             });
         });
-        let Ok(Some((link, server))) = rx.recv_timeout(Duration::from_secs(10)) else {
+        let connected = rx.recv_timeout(Duration::from_secs(10));
+        drop(rx);
+        let Ok(Some((link, server))) = connected else {
             if let Some(d) = diagnostics {
                 d("turn: no TLS connection to the relay within 10 s");
             }
@@ -270,7 +326,6 @@ impl Link {
         *self.tls_inbox.lock().unwrap() = Some(inbox);
         let relayed = self.allocate_on(sock, stopped, Turn::new(server, user, pass).with_link(link), diagnostics, Some(slot));
         if relayed.is_none() {
-            *self.tls_inbox.lock().unwrap() = None;
             if let Some(d) = diagnostics {
                 d(&format!("turn: {} frames came back over TLS", frames.load(std::sync::atomic::Ordering::Relaxed)));
             }
@@ -284,40 +339,71 @@ impl Link {
         stopped: Arc<dyn Fn() -> bool + Send + Sync>,
         mut t: Turn,
         diagnostics: Option<fn(&str)>,
-        tls_slot: Option<Arc<Mutex<Option<Arc<Turn>>>>>,
+        tls_slot: Option<Arc<Mutex<std::sync::Weak<Turn>>>>,
     ) -> Option<SocketAddrV4> {
         if let Some(d) = diagnostics {
             t = t.with_diagnostics(d);
         }
         let t = Arc::new(t);
+        let (link, own) = (self.clone(), sock.try_clone().ok()?);
         if let Some(slot) = tls_slot {
-            *slot.lock().unwrap() = Some(t.clone());
+            *slot.lock().unwrap() = Arc::downgrade(&t);
         }
         *self.turn.lock().unwrap() = Some(t.clone()); // the receive loop now routes the server's answers to it
         let Some(relayed) = t.allocate(sock) else {
-            *self.turn.lock().unwrap() = None;
+            self.forget(&t);
             if let Some(d) = diagnostics {
                 d("turn: allocation failed");
             }
             return None;
         };
-        t.permit(sock, &v4(&self.cands()));
+        let permitted = t.permit(sock, &v4(&self.cands()));
         if let Some(d) = diagnostics {
             d(&format!("turn: relaying at {relayed}"));
         }
-        let (link, sock) = (self.clone(), sock.try_clone().ok()?);
-        std::thread::spawn(move || loop {
-            for _ in 0..240 {
-                std::thread::sleep(Duration::from_secs(1));
-                if stopped() {
-                    t.refresh(&sock, 0); // free the allocation now
-                    return;
-                }
+        std::thread::spawn(move || {
+            let why = link.keep_relay(&t, &own, &*stopped, permitted);
+            link.forget(&t);
+            drop(t); // closes a TLS connection
+            let Some(why) = why else { return };
+            if let Some(d) = diagnostics {
+                d(&format!("turn: relay lost: {why}"));
             }
-            t.refresh(&sock, 600);
-            t.permit(&sock, &v4(&link.cands()));
+            let f = link.on_lost.lock().unwrap().clone();
+            if let Some(f) = f {
+                f();
+            }
         });
         Some(relayed)
+    }
+
+    /// Renews the relay until the stream stops (None) or the relay is lost (why).
+    fn keep_relay(&self, t: &Turn, sock: &UdpSocket, stopped: &dyn Fn() -> bool, permitted: bool) -> Option<&'static str> {
+        let Timing { every, again, give_up } = self.timing;
+        let mut next = Instant::now() + if permitted { every } else { again };
+        let mut silent: Option<Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(1).min(again));
+            if stopped() {
+                let _ = t.refresh(sock, 0); // free the allocation now
+                return None;
+            }
+            if !t.alive() {
+                return Some("its connection ended");
+            }
+            if Instant::now() < next {
+                continue;
+            }
+            next = Instant::now() + match t.renew(sock, &v4(&self.cands())) {
+                Renewed::Done => {
+                    silent = None;
+                    every
+                }
+                Renewed::Unanswered if silent.get_or_insert_with(Instant::now).elapsed() < give_up => again,
+                Renewed::Unanswered => return Some("no answer"),
+                Renewed::Gone => return Some("it refused to go on"),
+            };
+        }
     }
 
     /// Permits one new phone candidate on our relay, if we have one (off the calling thread).
@@ -504,6 +590,124 @@ mod tests {
     }
 
     #[test]
+    fn a_relay_whose_connection_ended_makes_room_for_another() {
+        struct Cable(std::sync::atomic::AtomicBool);
+        impl turn::Link for Cable {
+            fn send(&self, _: &[u8]) {}
+            fn alive(&self) -> bool {
+                self.0.load(std::sync::atomic::Ordering::Relaxed)
+            }
+        }
+        let cable = Arc::new(Cable(true.into()));
+        let link = Link::new();
+        *link.turn.lock().unwrap() = Some(Arc::new(Turn::new(sa("192.0.2.1:443"), "u".into(), "p".into()).with_link(cable.clone())));
+        assert!(link.turn().is_some() && link.opening().is_none());
+        cable.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(link.turn().is_none());
+        let first = link.opening();
+        assert!(first.is_some() && link.opening().is_none(), "one at a time");
+        drop(first);
+        assert!(link.opening().is_some());
+    }
+
+    /// A relay that says yes to everything (0), nothing at all (1), or no (2). Lists the requests.
+    fn moody_relay() -> (SocketAddr, Arc<std::sync::atomic::AtomicU8>, Arc<Mutex<Vec<u16>>>) {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (at, mood, seen) = (s.local_addr().unwrap(), Arc::new(std::sync::atomic::AtomicU8::new(0)), Arc::new(Mutex::new(vec![])));
+        let (m, l) = (mood.clone(), seen.clone());
+        std::thread::spawn(move || {
+            let mut b = [0u8; 2048];
+            while let Ok((n, from)) = s.recv_from(&mut b) {
+                let Some(q) = Msg::decode(&b[..n]) else { continue };
+                l.lock().unwrap().push(q.typ);
+                let answer = match (m.load(std::sync::atomic::Ordering::Relaxed), q.get(0x0006).is_some()) {
+                    (1, _) => continue,
+                    (0, true) => Msg::new(q.typ | 0x0100).add(0x0016, xor_addr("198.51.100.7:5000".parse().unwrap())),
+                    (0, false) => Msg::new(q.typ | 0x0110).add(0x0009, [0u8, 0, 4, 1]).add(0x0014, *b"r").add(0x0015, *b"n"),
+                    _ => Msg::new(q.typ | 0x0110).add(0x0009, [0u8, 0, 4, 37]),
+                };
+                let _ = s.send_to(&Msg { txid: q.txid, ..answer }.encode(None), from);
+            }
+        });
+        (at, mood, seen)
+    }
+
+    fn eventually(what: &str, f: impl Fn() -> bool) {
+        let t0 = Instant::now();
+        while !f() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_renewal_without_an_answer_is_tried_again_and_a_lost_relay_is_replaced() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (server, mood, seen) = moody_relay();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let link = Arc::new(Link {
+            timing: Timing { every: Duration::from_millis(1_500), again: Duration::from_millis(50), give_up: Duration::from_secs(1) },
+            ..Link::default()
+        });
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        receive_loop(link.clone(), sock.try_clone().unwrap(), stop.clone());
+        let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = lost.clone();
+        link.on_lost(move || { n.fetch_add(1, Relaxed); });
+        let open = || {
+            let ended = stop.clone();
+            link.start_turn(&sock, move || ended.load(Relaxed), server, "u".into(), "p".into(), None)
+        };
+        let peer = sa("203.0.113.9:4000");
+        link.punch([peer], Duration::from_secs(5));
+        assert!(open().is_some());
+        link.mark_relayed(peer);
+
+        // One renewal gets no answer to any of its three sends.
+        mood.store(1, Relaxed);
+        seen.lock().unwrap().clear();
+        eventually("a renewal", || seen.lock().unwrap().len() == 3);
+        mood.store(0, Relaxed);
+        eventually("the next one renews the permission too", || seen.lock().unwrap().contains(&0x0009));
+        assert!(link.turn().is_some());
+
+        // The relay no longer knows us.
+        mood.store(2, Relaxed);
+        eventually("lost", || lost.load(Relaxed) == 1);
+        assert!(link.turn().is_none() && !link.is_relayed(&peer));
+        assert!(link.opening().is_some(), "another may open");
+        mood.store(0, Relaxed);
+        assert!(open().is_some());
+
+        // The relay's computer was switched off.
+        mood.store(1, Relaxed);
+        eventually("given up", || lost.load(Relaxed) == 2);
+        assert!(link.turn().is_none());
+        stop.store(true, Relaxed);
+    }
+
+    #[test]
+    fn a_channel_counts_once_the_relay_confirmed_it() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (server, mood, _) = moody_relay();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let link = Arc::new(Link::new());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        receive_loop(link.clone(), sock.try_clone().unwrap(), stop.clone());
+        let ended = stop.clone();
+        link.start_turn(&sock, move || ended.load(Relaxed), server, "u".into(), "p".into(), None).unwrap();
+        let (t, peer) = (link.turn().unwrap(), "203.0.113.9:4000".parse().unwrap());
+        mood.store(1, Relaxed);
+        assert!(!t.permit(&sock, &[peer]));
+        assert_eq!(t.wrap(peer, b"x")[0], 0x00, "a Send indication");
+        assert_eq!(t.peers(), [peer], "still renewed later");
+        mood.store(0, Relaxed);
+        assert!(t.permit(&sock, &[peer]));
+        assert_eq!(t.wrap(peer, b"x")[0], 0x40, "ChannelData");
+        stop.store(true, Relaxed);
+    }
+
+    #[test]
     fn failed_allocation_leaves_no_relay() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let dead = UdpSocket::bind("127.0.0.1:0").unwrap(); // nobody answers
@@ -592,6 +796,10 @@ mod tests {
         // The thread ends with the stream and lets go of its socket.
         let weak = Arc::downgrade(&link);
         drop(link);
+        let t0 = Instant::now();
+        while weak.upgrade().is_some() && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5)); // the thread is done with the last packet soon
+        }
         assert!(weak.upgrade().is_none());
     }
 

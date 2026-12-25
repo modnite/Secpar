@@ -42,6 +42,10 @@ pub(super) struct Viewer {
     /// Frames go out from the first key frame on: a viewer joining mid-stream can't decode before it.
     pub started: bool,
     pub key_asked: bool,
+    /// A frame was left out because its sending is behind: nothing more until the next key frame.
+    pub behind: bool,
+    /// Where its pointer positions go, once the frames' metadata reports them.
+    pub pointer: Option<Arc<super::cursor::Mail>>,
     pub _permit: StreamPermit,
 }
 
@@ -98,9 +102,37 @@ impl Viewer {
         if !self.peer() || quiet || !(self.started || key) {
             return;
         }
+        if self.behind && !key {
+            return;
+        }
         self.started = true;
-        // Full only when its sending is frames behind; the client asks for what it missed.
-        let _ = self.send.try_send((packets.clone(), made));
+        self.shared.waiting.fetch_add(1, Ordering::Relaxed);
+        let sent = self.send.try_send((packets.clone(), made));
+        if sent.is_err() {
+            self.shared.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+        // Full only when its sending is frames behind. What follows a missing frame can't be shown.
+        self.behind = matches!(sent, Err(std::sync::mpsc::TrySendError::Full(_)));
+    }
+
+    /// Whether to ask for the key frame it waits for: once there is room to send one.
+    fn catches_up(&self) -> bool {
+        self.behind && self.shared.waiting.load(Ordering::Relaxed) <= 1 && self.shared.key_due()
+    }
+
+    /// Before it leads a capture of its own after all: what that one streams, in place of what it
+    /// was about to join.
+    pub(super) fn starts_over(&mut self, info: &Info) {
+        self.speak(&info.codec_name);
+        if let ServerMsg::StreamReady { chroma, colour, w, h, fps, .. } = &mut self.ready {
+            (*w, *h, *fps, *chroma) = (info.size.0, info.size.1, info.fps, info.packed.then(|| "444".into()));
+            *colour = full_colour_for(self.chroma444, self.max_kbps, info.size, info.fps, info.no_colour).1.map(Into::into);
+        }
+        self.announced = (info.size, info.packed, info.fps);
+        self.picture.store(pack_size(info.size.0, info.size.1), Ordering::Relaxed);
+        self.shared.every.store(1_000_000 / info.fps.max(1), Ordering::Relaxed);
+        *self.resize.lock().unwrap() = None;
+        self.fps_asked = None;
     }
 }
 
@@ -183,6 +215,23 @@ pub(super) fn find(display: &str, codecs: &[String]) -> Option<(Arc<Group>, Info
             && codecs.iter().any(|c| c.eq_ignore_ascii_case(&info.codec_name));
         fits.then(|| (g.clone(), info))
     })
+}
+
+/// The turn to look for a pipeline of `display` and open one: held until it can be found.
+pub(super) async fn opening(display: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static TURNS: Mutex<Vec<(String, Arc<tokio::sync::Mutex<()>>)>> = Mutex::new(Vec::new());
+    let turn = {
+        let mut turns = TURNS.lock().unwrap();
+        turns.retain(|(d, t)| d == display || Arc::strong_count(t) > 1);
+        match turns.iter().find(|(d, _)| d == display) {
+            Some((_, t)) => t.clone(),
+            None => {
+                turns.push((display.into(), Arc::default()));
+                turns[turns.len() - 1].1.clone()
+            }
+        }
+    };
+    turn.lock_owned().await
 }
 
 /// A stream ending: true when its screen-sharing session still feeds a pipeline, which then closes
@@ -295,6 +344,8 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
         // A new chain that would not start: not tried again until the viewers change.
         let mut stuck = false;
         let mut load = Load::default();
+        // Encoders this computer runs at once: fewer after too many were too slow, or one failed.
+        let mut most_lanes = secpar_host_core::lanes::MAX_LANES;
         let mut slow = Slow::default();
         // A panic in here must end these streams and say why. It would otherwise end only this
         // thread and leave the sessions open with a picture that never moves.
@@ -337,14 +388,14 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                 }
                 // Viewers that share an encoder because there were too many: with one less, there
                 // is room again.
-                if left && lanes.len() < secpar_host_core::lanes::MAX_LANES {
+                if left && lanes.len() < most_lanes {
                     part(&mut capture, &mut lanes, &mut no_colour);
                 }
                 if listening.is_some() {
                     let mut t = targets.lock().unwrap();
                     t.clear();
-                    t.extend(lanes.iter().flat_map(|l| l.viewers.iter()).filter(|v| v.gate.as_ref().is_none_or(|g| g.view())).map(|v| super::cursor::Target {
-                        shared: v.shared.clone(),
+                    t.extend(lanes.iter_mut().flat_map(|l| l.viewers.iter_mut()).filter(|v| v.gate.as_ref().is_none_or(|g| g.view())).map(|v| super::cursor::Target {
+                        pointer: v.pointer.get_or_insert_with(|| super::cursor::mail(&v.shared)).clone(),
                         out: v.out.clone(),
                         picture: v.picture.clone(),
                     }));
@@ -386,14 +437,22 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                     }
                 }
                 rates(&mut capture, &mut lanes, &mut no_colour);
-                // Two colours at once cost a second conversion and a taller encode. When that makes
-                // frames run late, everyone gets 4:2:0.
-                if lanes.iter().any(|l| l.packed) && lanes.iter().any(|l| !l.packed && !l.viewers.is_empty()) {
-                    let ids = lanes.iter().filter(|l| !l.viewers.is_empty()).map(|l| l.id).collect();
-                    if load.late(ids, capture.fps(), Instant::now(), || capture.arrived()) {
+                let ids: Vec<u32> = lanes.iter().filter(|l| !l.viewers.is_empty()).map(|l| l.id).collect();
+                if ids.len() > 1 {
+                    let mixed = lanes.iter().any(|l| l.packed) && lanes.iter().any(|l| !l.packed && !l.viewers.is_empty());
+                    let late = load.late(ids, capture.fps(), Instant::now(), || capture.arrived());
+                    if mixed && late {
+                        // Two colours at once cost a second conversion and a taller encode. When that
+                        // makes frames run late, everyone gets 4:2:0.
                         eprintln!("secpar: full colour for some viewers and not others is too slow here; 4:2:0 for all");
                         no_colour = true;
                         all_plain(&mut capture, &mut lanes);
+                        load = Load::default();
+                    } else if !mixed && (late || load.heavy()) {
+                        if let Some((a, b)) = merge(&mut capture, &mut lanes) {
+                            eprintln!("secpar: {} encoders are too slow for {} fps; the {a} and {b} kbps viewers now share one", lanes.len() + 1, capture.fps());
+                            most_lanes = lanes.len();
+                        }
                         load = Load::default();
                     }
                 } else {
@@ -422,7 +481,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                         eprintln!("secpar: bitrate {wanted} kbps (encoder {})", l.id + 1);
                     }
                     for v in &l.viewers {
-                        l.key |= v.shared.idr.swap(false, Ordering::Relaxed);
+                        l.key |= v.shared.idr.swap(false, Ordering::Relaxed) | v.catches_up();
                     }
                     if std::mem::take(&mut l.key) {
                         l.watch.asked(Instant::now());
@@ -436,14 +495,19 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                         g.close_because("locked");
                     }
                 }
-                // The chain's own encoder paces the loop; the others' frames of the same picture
-                // follow it within a few milliseconds.
+                // Whichever encoder has a frame: none waits for another.
+                capture.wait_frame(Duration::from_millis(100));
+                let mut failed = Vec::new();
                 for i in 0..lanes.len() {
-                    let mut wait = if i == 0 { Duration::from_millis(100) } else { Duration::from_millis(4) };
                     loop {
-                        let frame = match capture.lane_frame(lanes[i].id, wait) {
+                        let frame = match capture.lane_frame(lanes[i].id, Duration::ZERO) {
                             Ok(Some(f)) => f,
                             Ok(None) => break,
+                            Err(error) if i > 0 => {
+                                eprintln!("secpar: encoder {} failed: {error}", lanes[i].id + 1);
+                                failed.push(lanes[i].id);
+                                break;
+                            }
                             Err(error) => {
                                 if !capture.go_on(&error) {
                                     return Some(error);
@@ -462,7 +526,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                             v.deliver(&packets, (frame.encode_us, frame.encoded_us), frame.key);
                         }
                         l.frame = l.frame.wrapping_add(1);
-                        load.sent(l.id);
+                        load.sent(l.id, Duration::from_micros(frame.encoded_us.saturating_sub(frame.encode_us)));
                         if l.watch.frame(frame.key, Instant::now()) {
                             // Asked again at once: a viewer may still be waiting for its first picture.
                             l.key = true;
@@ -479,10 +543,13 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                                 slow = Slow::default();
                                 continue 'stream;
                             }
-                            break;
                         }
-                        wait = Duration::ZERO; // then whatever else is ready
                     }
+                }
+                for id in failed {
+                    drop_lane(&mut capture, &mut lanes, id, &mut no_colour);
+                    most_lanes = lanes.len();
+                    eprintln!("secpar: its viewers share another one ({} encoders)", lanes.len());
                 }
             }
         }));
@@ -536,22 +603,58 @@ fn seat(capture: &mut Capture, lanes: &mut Vec<Lane>, v: Viewer, no_colour: &mut
             eprintln!("secpar: the viewer gets its own encoder ({} encoders)", lanes.len());
         }
         None => {
-            let fits = |l: &Lane| v.chroma444 || !l.packed;
-            if !lanes.iter().any(fits) {
-                // Everyone else has full colour, which this viewer can't show.
-                *no_colour = true;
-                all_plain(capture, lanes);
-            }
-            let open: Vec<usize> = (0..lanes.len()).filter(|&i| v.chroma444 || !lanes[i].packed).collect();
-            let rates: Vec<u32> = open.iter().map(|&i| lanes[i].kbps).collect();
-            let Some(i) = secpar_host_core::lanes::closest(&rates, kbps).map(|i| open[i]) else {
-                v.end();
-                return;
-            };
-            lanes[i].viewers.push(v);
-            eprintln!("secpar: the viewer shares encoder {} ({} kbps)", i + 1, lanes[i].kbps);
+            share(capture, lanes, v, no_colour);
         }
     }
+}
+
+/// Puts a viewer on the encoder nearest its bitrate that it can show.
+fn share(capture: &mut Capture, lanes: &mut Vec<Lane>, v: Viewer, no_colour: &mut bool) {
+    let kbps = v.shared.kbps.load(Ordering::Relaxed);
+    if !lanes.iter().any(|l| v.chroma444 || !l.packed) {
+        // Everyone else has full colour, which this viewer can't show.
+        *no_colour = true;
+        all_plain(capture, lanes);
+    }
+    let open: Vec<usize> = (0..lanes.len()).filter(|&i| v.chroma444 || !lanes[i].packed).collect();
+    let rates: Vec<u32> = open.iter().map(|&i| lanes[i].kbps).collect();
+    let Some(i) = secpar_host_core::lanes::closest(&rates, kbps).map(|i| open[i]) else {
+        v.end();
+        return;
+    };
+    lanes[i].viewers.push(v);
+    eprintln!("secpar: the viewer shares encoder {} ({} kbps)", i + 1, lanes[i].kbps);
+}
+
+/// A lane whose encoder failed goes, and its viewers move to others.
+fn drop_lane(capture: &mut Capture, lanes: &mut Vec<Lane>, id: u32, no_colour: &mut bool) {
+    let Some(i) = lanes.iter().position(|l| l.id == id) else { return };
+    let gone = lanes.remove(i);
+    capture.remove_lane(id);
+    for mut v in gone.viewers {
+        (v.started, v.key_asked) = (false, false);
+        let who = v.shared.clone();
+        share(capture, lanes, v, no_colour);
+        if let Some((i, _)) = locate(lanes, &who) {
+            let l = &mut lanes[i];
+            l.frame = secpar_host_core::lanes::later_id(l.frame, gone.frame); // clients drop older ids
+            l.key = true;
+            if gone.packed && !l.packed {
+                l.off.get_or_insert("encoder");
+            }
+        }
+    }
+}
+
+/// Folds the two encoders nearest in bitrate into one; their bitrates.
+fn merge(capture: &mut Capture, lanes: &mut Vec<Lane>) -> Option<(u32, u32)> {
+    let rates: Vec<u32> = lanes.iter().map(|l| l.kbps).collect();
+    // The chain's own encoder is the first lane, so it is never the one that goes.
+    let (into, from) = secpar_host_core::lanes::merge_pair(&rates)?;
+    let gone = lanes.remove(from);
+    capture.remove_lane(gone.id);
+    lanes[into].absorb(gone);
+    Some((rates[into], rates[from]))
 }
 
 /// Gives a viewer that shares an encoder its own.
@@ -733,23 +836,28 @@ fn reopen(capture: &mut Capture, lanes: &mut Vec<Lane>, i: usize) {
     }
 }
 
-/// Whether the encoders keep up while two colours run at once: frames sent against frames the
-/// screen handed over.
+/// Whether several encoders keep up: frames sent against frames the screen handed over, and the time
+/// encoding takes.
 #[derive(Default)]
 struct Load {
     since: Option<Instant>,
     /// The lanes measured; other ones start it over.
     ids: Vec<u32>,
     sent: Vec<u32>,
+    /// Time spent encoding those.
+    spent: Vec<Duration>,
     /// Late stretches in a row. One can be an encoder starting up.
     late: u32,
+    /// Stretches in a row in which a frame took too much of its time.
+    slow: u32,
 }
 impl Load {
     const EVERY: Duration = Duration::from_secs(3);
 
-    fn sent(&mut self, id: u32) {
+    fn sent(&mut self, id: u32, took: Duration) {
         if let Some(i) = self.ids.iter().position(|&l| l == id) {
             self.sent[i] += 1;
+            self.spent[i] += took;
         }
     }
 
@@ -757,7 +865,7 @@ impl Load {
     fn late(&mut self, ids: Vec<u32>, fps: u32, now: Instant, arrived: impl FnOnce() -> u32) -> bool {
         let Some(since) = self.since.filter(|_| ids == self.ids) else {
             arrived();
-            *self = Load { since: Some(now), sent: vec![0; ids.len()], ids, late: 0 };
+            *self = Load { since: Some(now), sent: vec![0; ids.len()], spent: vec![Duration::ZERO; ids.len()], ids, late: 0, slow: 0 };
             return false;
         };
         let took = now.duration_since(since);
@@ -768,9 +876,20 @@ impl Load {
         let due = arrived().min((fps as f64 * took.as_secs_f64()) as u32);
         let behind = due as f64 >= 30. * took.as_secs_f64() && self.sent.iter().any(|&n| n * 100 < due * 85);
         self.late = if behind { self.late + 1 } else { 0 };
+        // They work side by side, so the slowest one's time is what a picture takes. Only a busy screen
+        // counts: a graphics card left mostly idle slows down.
+        let interval = Duration::from_secs(1) / fps.max(1);
+        let took_each = self.sent.iter().zip(&self.spent).filter(|(&n, _)| n > 0).map(|(&n, &t)| t / n).max().unwrap_or_default();
+        let busy = due as f64 >= took.as_secs_f64() * fps as f64 * 0.75;
+        self.slow = if busy && secpar_host_core::lanes::overloaded(took_each, interval) { self.slow + 1 } else { 0 };
         self.since = Some(now);
         self.sent.fill(0);
+        self.spent.fill(Duration::ZERO);
         self.late >= 2
+    }
+
+    fn heavy(&self) -> bool {
+        self.slow >= 2
     }
 }
 
@@ -841,7 +960,7 @@ mod tests {
         let rate = Arc::new(Mutex::new(None));
         let v = Viewer {
             shared: shared.clone(), out, ready: ready(), gate: None, picture: Arc::default(), resize: Arc::default(), rate: rate.clone(), max_kbps, chroma444,
-            fps_asked: None, send, announced: ((320, 180), chroma444, 30), started: false, key_asked: false, _permit: Arc::new(StreamSlots::default()).try_acquire().unwrap(),
+            fps_asked: None, send, announced: ((320, 180), chroma444, 30), started: false, key_asked: false, behind: false, pointer: None, _permit: Arc::new(StreamSlots::default()).try_acquire().unwrap(),
         };
         (v, Seen { packets, out: rx, shared, rate })
     }
@@ -1084,7 +1203,7 @@ mod tests {
         let (t0, mut load) = (Instant::now(), Load::default());
         let mut stretch = |n: u32, sent: [u32; 2], arrived: u32| {
             for (i, &count) in sent.iter().enumerate() {
-                (0..count).for_each(|_| load.sent(i as u32));
+                (0..count).for_each(|_| load.sent(i as u32, Duration::from_millis(5)));
             }
             load.late(vec![0, 1], 60, t0 + Load::EVERY * n, || arrived)
         };
@@ -1093,5 +1212,91 @@ mod tests {
         assert!(!stretch(2, [12, 3], 12), "a still screen");
         assert!(!stretch(3, [180, 90], 180), "once can be a start");
         assert!(stretch(4, [180, 90], 360), "twice is too slow");
+    }
+
+    #[test]
+    fn encoding_that_fills_the_frames_time_is_too_much() {
+        let (t0, mut load) = (Instant::now(), Load::default());
+        let mut stretch = |n: u32, frames: u32, ms: [u64; 2]| {
+            for (i, &ms) in ms.iter().enumerate() {
+                (0..frames).for_each(|_| load.sent(i as u32, Duration::from_millis(ms)));
+            }
+            load.late(vec![0, 1], 60, t0 + Load::EVERY * n, || frames);
+            load.heavy()
+        };
+        assert!(!stretch(0, 0, [0, 0]));
+        assert!(!stretch(1, 180, [6, 14]), "once can be a start");
+        assert!(!stretch(2, 90, [6, 14]), "a still screen");
+        assert!(!stretch(3, 180, [6, 14]));
+        assert!(stretch(4, 180, [6, 14]));
+        assert!(!stretch(5, 180, [6, 8]));
+    }
+
+    #[test]
+    fn a_failed_or_merged_encoder_leaves_everyone_watching() {
+        let (mut capture, mut lanes, a) = start(20_000, false);
+        let (mut no_colour, mut last_a, mut last_b, mut last_c) = (false, None, None, None);
+        let (b_viewer, b) = viewer(8_000, false);
+        seat(&mut capture, &mut lanes, b_viewer, &mut no_colour);
+        let (c_viewer, c) = viewer(8_000, false);
+        c.shared.kbps.store(4_000, Ordering::Relaxed);
+        seat(&mut capture, &mut lanes, c_viewer, &mut no_colour);
+        turn(&mut capture, &mut lanes, &mut no_colour, 40);
+        assert!(a.frames(&mut last_a).0 > 5 && b.frames(&mut last_b).0 > 5 && c.frames(&mut last_c).0 > 5);
+        let id = lanes[1].id;
+        drop_lane(&mut capture, &mut lanes, id, &mut no_colour);
+        assert_eq!(lanes.iter().map(|l| l.viewers.len()).sum::<usize>(), 3);
+        assert_eq!(lanes.len(), 2);
+        turn(&mut capture, &mut lanes, &mut no_colour, 40);
+        assert!(a.frames(&mut last_a).0 > 5 && c.frames(&mut last_c).0 > 5);
+        let moved = b.frames(&mut last_b);
+        assert!(moved.0 > 5 && moved.1, "goes on from a key frame: {moved:?}");
+        assert!(merge(&mut capture, &mut lanes).is_some());
+        assert_eq!((lanes.len(), lanes[0].viewers.len()), (1, 3));
+        turn(&mut capture, &mut lanes, &mut no_colour, 40);
+        assert!(a.frames(&mut last_a).0 > 5 && b.frames(&mut last_b).0 > 5 && c.frames(&mut last_c).0 > 5);
+    }
+
+    #[test]
+    fn a_viewer_whose_sending_is_behind_waits_for_one_key_frame() {
+        let (mut v, _seen) = viewer(8_000, false);
+        let (send, packets) = std::sync::mpsc::sync_channel(3);
+        v.send = send;
+        let frame = |id, key| -> Packets { Arc::new(packetize(id, &FrameHeader { refresh: false, len: 9, capture_us: 1, keyframe: key, codec: Codec::H264 }, &[0; 9], 5)) };
+        for id in 0..6 {
+            v.deliver(&frame(id, id == 0), (0, 0), id == 0);
+        }
+        assert!(v.behind && !v.catches_up(), "no room for a key frame yet");
+        let sent = |n: usize| (0..n).map(|_| packets.try_recv().unwrap().0[0].0.frame_id).collect::<Vec<_>>();
+        assert_eq!(sent(3), [0, 1, 2]);
+        v.shared.waiting.fetch_sub(3, Ordering::Relaxed);
+        v.deliver(&frame(6, false), (0, 0), false);
+        assert!(packets.try_recv().is_err(), "nothing that builds on a missing frame");
+        assert!(v.catches_up() && !v.catches_up(), "asked for once");
+        v.deliver(&frame(7, true), (0, 0), true);
+        v.deliver(&frame(8, false), (0, 0), false);
+        assert_eq!(sent(2), [7, 8]);
+        assert!(!v.behind);
+    }
+
+    #[tokio::test]
+    async fn a_second_viewer_waits_while_the_first_opens_the_screen() {
+        let first = opening("test-screen").await;
+        let short = Duration::from_millis(50);
+        assert!(tokio::time::timeout(short, opening("test-screen")).await.is_err());
+        assert!(tokio::time::timeout(short, opening("another-screen")).await.is_ok());
+        assert!(tokio::time::timeout(short, opening("test-screen")).await.is_err(), "still the first one's turn");
+        drop(first);
+        assert!(tokio::time::timeout(short, opening("test-screen")).await.is_ok());
+    }
+
+    #[test]
+    fn a_viewer_that_ends_up_leading_says_what_its_own_capture_streams() {
+        let (mut v, _seen) = viewer(20_000, true);
+        (v.fps_asked, *v.resize.lock().unwrap()) = (Some(60), Some((1280, 720)));
+        v.starts_over(&Info { codec: Codec::H264, codec_name: "h264".into(), size: (1280, 720), fps: 60, packed: false, no_colour: true });
+        assert!(matches!(&v.ready, ServerMsg::StreamReady { chroma: None, colour: Some(why), w: 1280, h: 720, fps: 60, session: 7, .. } if why == "encoder"));
+        assert!(v.fps_asked.is_none() && v.resize.lock().unwrap().is_none(), "it runs at its own rates already");
+        assert_eq!(v.announced, ((1280, 720), false, 60));
     }
 }

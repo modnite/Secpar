@@ -588,6 +588,16 @@ fn source_clock_samples_the_new_frame_when_capture_is_faster_than_the_stream() {
 }
 
 #[test]
+fn a_pointer_at_rest_is_repeated() {
+    let (now, ms) = (Instant::now(), Duration::from_millis);
+    let at = (10, 20, true);
+    assert!(pointer_due(None, at, now));
+    assert!(!pointer_due(Some((at, now)), at, now + ms(499)));
+    assert!(pointer_due(Some((at, now)), at, now + ms(500)));
+    assert!(pointer_due(Some((at, now)), (10, 20, false), now + ms(1)));
+}
+
+#[test]
 fn the_send_slot_follows_the_encoder_but_stays_between_5_and_10_ms() {
     let ms = Duration::from_millis;
     let t = Instant::now();
@@ -772,4 +782,43 @@ fn viewers_with_and_without_full_colour_watch_together() {
     let before = (a.frames(), b.frames());
     std::thread::sleep(Duration::from_secs(1));
     assert!(a.frames() > before.0 && b.frames() > before.1, "video goes on after one leaves");
+}
+
+#[test]
+fn a_viewer_whose_sending_is_behind_waits_for_one_key_frame() {
+    let sh = Arc::new(Shared::new(UdpSocket::bind("127.0.0.1:0").unwrap(), &[7; 32], 1, Bitrate::new(3000, 0).target()));
+    *sh.peer.lock().unwrap() = Some("127.0.0.1:9".parse().unwrap());
+    let p = Params { w: 640, h: 360, fps: 30, codecs: vec!["h264".into()], max_kbps: 3000, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444: false, mic: Default::default(), cam: Default::default(), device: Default::default(), late_cands: false };
+    let ready = ReadyInfo { codec: Codec::H264, fps: 30, port: 0, session: 1, key: String::new(), cands: vec![] };
+    let (out, queue) = std::sync::mpsc::sync_channel::<Outgoing>(3);
+    let mut m = Member { sh: sh.clone(), p, notify: Arc::new(|_| {}), ready, out, announced: None, started: false, key_asked: false, cursor: None, fps_asked: None, asked: false, next_id: None, behind: false };
+    let packets = Arc::new(Vec::new());
+    for id in 0..4 {
+        m.deliver(&packets, Instant::now(), (0, 0), id, id == 0);
+    }
+    assert!(m.behind && !m.catches_up(), "no room for a key frame yet");
+    for _ in 0..3 {
+        queue.try_recv().unwrap();
+        sh.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+    m.deliver(&packets, Instant::now(), (0, 0), 4, false);
+    assert!(queue.try_recv().is_err(), "it can't be shown without the lost one");
+    assert!(m.catches_up() && !m.catches_up(), "asked for once");
+    m.deliver(&packets, Instant::now(), (0, 0), 5, true);
+    m.deliver(&packets, Instant::now(), (0, 0), 6, false);
+    assert_eq!(queue.try_iter().count(), 2);
+}
+
+#[test]
+fn a_stream_starting_again_waits_for_its_old_slot() {
+    let slots: Arc<secpar_host_core::limits::StreamSlots> = Default::default();
+    let mut held: Vec<_> = std::iter::from_fn(|| slots.try_acquire()).collect();
+    assert!(free_slot(&slots, Duration::from_millis(50)).is_none());
+    let old = held.pop();
+    let ending = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(old);
+    });
+    assert!(free_slot(&slots, Duration::from_secs(5)).is_some());
+    ending.join().unwrap();
 }

@@ -227,6 +227,36 @@ struct Auth {
 /// Another way to reach the TURN server than the stream's UDP socket (TURN over TLS).
 pub trait Link: Send + Sync {
     fn send(&self, b: &[u8]);
+    /// False once the connection is gone for good.
+    fn alive(&self) -> bool {
+        true
+    }
+}
+
+/// Why a request to the relay failed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Failed {
+    /// No answer to any of the three sends.
+    Silent,
+    /// The relay said no.
+    Refused(u16),
+}
+
+/// How renewing an allocation went.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Renewed {
+    Done,
+    /// Something got no answer: worth another try soon.
+    Unanswered,
+    /// The relay no longer has the allocation, or no longer takes the credentials.
+    Gone,
+}
+
+struct Channel {
+    number: u16,
+    /// The relay confirmed it. Before that, data for the peer goes in Send indications: the relay
+    /// drops data on a channel it doesn't know.
+    bound: bool,
 }
 
 /// One TURN allocation. Requests block the calling (non-receive) thread until the receive
@@ -238,7 +268,7 @@ pub struct Turn {
     diagnostic: Option<Box<dyn Fn(&str) + Send + Sync>>,
     auth: Mutex<Option<Auth>>,
     pending: Mutex<HashMap<[u8; 12], mpsc::Sender<Msg>>>,
-    channels: Mutex<HashMap<SocketAddrV4, u16>>,
+    channels: Mutex<HashMap<SocketAddrV4, Channel>>,
     next_channel: Mutex<u16>,
     pub relayed: Mutex<Option<SocketAddrV4>>,
     /// When set, everything for the server goes through it instead of the UDP socket.
@@ -265,6 +295,11 @@ impl Turn {
     pub fn with_link(mut self, link: std::sync::Arc<dyn Link>) -> Self {
         self.link = Some(link);
         self
+    }
+
+    /// False once the TLS connection to the relay is gone. Always true over UDP.
+    pub fn alive(&self) -> bool {
+        self.link.as_ref().is_none_or(|l| l.alive())
     }
 
     /// Sends `b` to the server: through the link when there is one, else on `sock`.
@@ -311,7 +346,8 @@ impl Turn {
     }
 
     /// Signed request; refreshes realm/nonce on 401/438 and retries once.
-    fn request(&self, sock: &UdpSocket, build: impl Fn() -> Msg) -> Option<Msg> {
+    fn request(&self, sock: &UdpSocket, build: impl Fn() -> Msg) -> Result<Msg, Failed> {
+        let mut last = Failed::Silent;
         for _ in 0..2 {
             let mut m = build();
             let key = self.auth.lock().unwrap().as_ref().map(|a| {
@@ -320,10 +356,11 @@ impl Turn {
                 m.attrs.push((NONCE, a.nonce.clone()));
                 a.key.clone()
             });
-            let r = self.transact(sock, &m, key.as_deref())?;
+            let r = self.transact(sock, &m, key.as_deref()).ok_or(Failed::Silent)?;
             if r.is_success() {
-                return Some(r);
+                return Ok(r);
             }
+            last = Failed::Refused(r.error_code().unwrap_or(0));
             match (r.error_code(), r.get(NONCE)) {
                 (Some(401 | 438), Some(nonce)) => {
                     let realm = r
@@ -348,26 +385,40 @@ impl Turn {
                     } else {
                         log::debug!("turn: request {:04x} failed ({code:?})", m.typ);
                     }
-                    return None;
+                    return Err(last);
                 }
             }
         }
-        None
+        Err(last)
     }
 
     pub fn allocate(&self, sock: &UdpSocket) -> Option<SocketAddrV4> {
         let r = self.request(sock, || {
             Msg::new(ALLOCATE).add(REQUESTED_TRANSPORT, [17u8, 0, 0, 0])
-        })?;
+        }).ok()?;
         let a = r.get(XOR_RELAYED_ADDRESS).and_then(read_xor_addr)?;
         *self.relayed.lock().unwrap() = Some(a);
         Some(a)
     }
 
-    pub fn refresh(&self, sock: &UdpSocket, lifetime: u32) {
+    pub fn refresh(&self, sock: &UdpSocket, lifetime: u32) -> Result<(), Failed> {
         self.request(sock, || {
             Msg::new(REFRESH).add(LIFETIME, lifetime.to_be_bytes())
-        });
+        }).map(|_| ())
+    }
+
+    /// Keeps the allocation and the permissions of `peers` (and of every peer so far) going.
+    pub fn renew(&self, sock: &UdpSocket, peers: &[SocketAddrV4]) -> Renewed {
+        match self.refresh(sock, 600) {
+            Ok(()) => {}
+            Err(Failed::Silent) => return Renewed::Unanswered,
+            Err(Failed::Refused(_)) => return Renewed::Gone,
+        }
+        let mut all = self.peers();
+        all.extend(peers.iter().filter(|p| is_public(p)));
+        all.sort_unstable();
+        all.dedup();
+        if self.permit(sock, &all) { Renewed::Done } else { Renewed::Unanswered }
     }
 
     /// Every peer permitted so far, to renew their permissions before they lapse.
@@ -375,38 +426,46 @@ impl Turn {
         self.channels.lock().unwrap().keys().copied().collect()
     }
 
-    /// CreatePermission for the public peers, then a ChannelBind each.
-    pub fn permit(&self, sock: &UdpSocket, peers: &[SocketAddrV4]) {
+    /// CreatePermission for the public peers, then a ChannelBind each. False when any of them got
+    /// no answer.
+    pub fn permit(&self, sock: &UdpSocket, peers: &[SocketAddrV4]) -> bool {
         let peers: Vec<SocketAddrV4> = peers.iter().copied().filter(is_public).collect();
         if peers.is_empty() {
-            return;
+            return true;
         }
-        self.request(sock, || {
+        let r = self.request(sock, || {
             peers.iter().fold(Msg::new(CREATE_PERMISSION), |m, p| {
                 m.add(XOR_PEER_ADDRESS, xor_addr(*p))
             })
         });
+        let mut answered = r.err() != Some(Failed::Silent);
         for p in peers {
-            let ch = *self.channels.lock().unwrap().entry(p).or_insert_with(|| {
+            let ch = self.channels.lock().unwrap().entry(p).or_insert_with(|| {
                 let mut n = self.next_channel.lock().unwrap();
                 *n += 1;
-                *n - 1
-            });
+                Channel { number: *n - 1, bound: false }
+            }).number;
             let mut num = ch.to_be_bytes().to_vec();
             num.extend([0, 0]);
-            self.request(sock, || {
+            let r = self.request(sock, || {
                 Msg::new(CHANNEL_BIND)
                     .add(CHANNEL_NUMBER, num.clone())
                     .add(XOR_PEER_ADDRESS, xor_addr(p))
             });
+            match r {
+                // An older bind lasts ten minutes, so one without an answer changes nothing.
+                Err(Failed::Silent) => answered = false,
+                r => if let Some(c) = self.channels.lock().unwrap().get_mut(&p) { c.bound = r.is_ok() },
+            }
         }
+        answered
     }
 
     /// The datagram to send to [`Turn::server`] so `data` reaches `to` through the relay.
     pub fn wrap(&self, to: SocketAddrV4, data: &[u8]) -> Vec<u8> {
         match self.channels.lock().unwrap().get(&to) {
-            Some(ch) => channel_data(*ch, data),
-            None => Msg::new(SEND_INDICATION)
+            Some(c) if c.bound => channel_data(c.number, data),
+            _ => Msg::new(SEND_INDICATION)
                 .add(XOR_PEER_ADDRESS, xor_addr(to))
                 .add(DATA, data)
                 .encode(None),
@@ -424,7 +483,7 @@ impl Turn {
                     .lock()
                     .unwrap()
                     .iter()
-                    .find(|(_, c)| **c == ch)
+                    .find(|(_, c)| c.number == ch)
                     .map(|(p, _)| *p)?;
                 Some((peer, b.get(4..4 + len)?.to_vec()))
             }
@@ -552,7 +611,9 @@ mod tests {
             .encode(None);
         assert_eq!(t.on_packet(&di), Some((a, b"yo".to_vec())));
         // with a channel, ChannelData both ways
-        t.channels.lock().unwrap().insert(a, 0x4001);
+        t.channels.lock().unwrap().insert(a, Channel { number: 0x4001, bound: false });
+        assert_eq!(Msg::decode(&t.wrap(a, b"x")).unwrap().typ, SEND_INDICATION, "the relay hasn't confirmed it");
+        t.channels.lock().unwrap().get_mut(&a).unwrap().bound = true;
         assert_eq!(t.wrap(a, b"x"), channel_data(0x4001, b"x"));
         assert_eq!(
             t.on_packet(&channel_data(0x4001, b"zz")),

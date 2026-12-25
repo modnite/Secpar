@@ -12,7 +12,9 @@ import javax.net.ssl.SSLSocketFactory
  * own lengths, ChannelData padded to four bytes). Each framed message goes to `deliver` as if
  * it were a datagram from [addr]. The relay still talks UDP to the PC.
  */
-class TlsLink(host: String, port: Int, private val deliver: (ByteArray, Int, InetSocketAddress) -> Unit) {
+class TlsLink(host: String, port: Int, private val deliver: (ByteArray, Int, InetSocketAddress) -> Unit,
+    /** The connection ended without [close]. */
+    private val died: (TlsLink) -> Unit = {}) {
     val addr: InetSocketAddress = InetSocketAddress(host, port)
     private val socket: SSLSocket = (SSLSocketFactory.getDefault().createSocket() as SSLSocket).apply {
         connect(addr, 5_000)
@@ -24,8 +26,16 @@ class TlsLink(host: String, port: Int, private val deliver: (ByteArray, Int, Ine
     }
     private val out: OutputStream = socket.outputStream
     @Volatile private var closed = false
+    private val line = SendLine()
 
     private val reader = Thread({ readLoop() }, "pcr-turn-tls").apply { isDaemon = true; priority = Thread.MAX_PRIORITY; start() }
+
+    private val writer = Thread({ writeLoop() }, "pcr-turn-tls-tx").apply { isDaemon = true; priority = Thread.MAX_PRIORITY; start() }
+
+    private fun writeLoop() {
+        runCatching { while (true) { out.write(line.take() ?: break); out.flush() } }
+            .onFailure { end("can't send: ${it.message}") }
+    }
 
     private fun readLoop() {
         val input = DataInputStream(socket.inputStream.buffered(1 shl 16))
@@ -38,18 +48,22 @@ class TlsLink(host: String, port: Int, private val deliver: (ByteArray, Int, Ine
                 deliver(buf, n, addr)
             }
         } catch (e: Exception) {
-            if (!closed) Log.w("PcrTurn", "TURN over TLS closed: ${e.message}")
+            end("closed: ${e.message}")
         }
     }
 
-    @Synchronized
-    fun write(b: ByteArray) {
-        if (closed) return
-        runCatching { out.write(b); out.flush() }
+    private fun end(why: String) {
+        synchronized(line) { if (closed) return; close() }
+        Log.w("PcrTurn", "TURN over TLS $why")
+        died(this)
     }
+
+    /** Never waits: the stream's receive thread sends too. */
+    fun write(b: ByteArray) = line.add(b)
 
     fun close() {
         closed = true
+        line.close()
         runCatching { socket.close() }
     }
 
