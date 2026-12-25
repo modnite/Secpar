@@ -183,6 +183,7 @@ pub(super) struct Lane {
     /// Its frames carry 4:4:4 packed; if not, why, for viewers who asked for it.
     pub packed: bool,
     off: Option<&'static str>,
+    thin: secpar_host_core::speed::Thin,
     /// Its next frame must be a key frame.
     pub key: bool,
     /// Frame ids are per lane: each viewer sees one lane's frames, in order.
@@ -193,7 +194,7 @@ pub(super) struct Lane {
 
 impl Lane {
     fn new(id: u32, viewers: Vec<Viewer>, kbps: u32, packed: bool, off: Option<&'static str>) -> Lane {
-        Lane { id, viewers, kbps, rated: None, packed, off, key: true, frame: 0, watch: Default::default() }
+        Lane { id, viewers, kbps, rated: None, packed, off, thin: Default::default(), key: true, frame: 0, watch: Default::default() }
     }
 
     /// Takes in another lane's viewers. They start again on this lane's next key frame, with ids
@@ -523,6 +524,10 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                         v.announce(capture.size(), l.packed, capture.fps(), l.off, news);
                     }
                 }
+                if giving.is_none() && follow_bitrate(&mut capture, &mut lanes, no_colour, Instant::now()) {
+                    load = Load::default();
+                    busy.restart();
+                }
                 {
                     let mut i = group.info.lock().unwrap();
                     (i.size, i.packed, i.fps, i.no_colour) = (capture.size(), capture.packed(), capture.fps(), no_colour);
@@ -821,7 +826,11 @@ fn rates(capture: &mut Capture, lanes: &mut Vec<Lane>, no_colour: &mut bool) -> 
         if let Some(fps) = fps.filter(|&fps| fps != capture.fps()) {
             by_hand = true;
             let v = &lanes[i].viewers[n];
-            let (want, off) = full_colour_for(v.chroma444, v.max_kbps, capture.size(), fps, *no_colour);
+            if colour {
+                lanes[i].thin.restart();
+            }
+            let v = &lanes[i].viewers[n];
+            let (want, off) = colour_for(&lanes[i], (v.chroma444, v.max_kbps), capture.size(), fps, *no_colour);
             let done = if want == lanes[i].packed {
                 capture.set_fps(fps)
             } else {
@@ -842,7 +851,11 @@ fn rates(capture: &mut Capture, lanes: &mut Vec<Lane>, no_colour: &mut bool) -> 
         let v = &lanes[i].viewers[n];
         let max = v.max_kbps;
         // Full colour a slow encoder took away stays off until it is asked for again.
-        let (want, off) = full_colour_for(v.chroma444, max, capture.size(), capture.fps(), *no_colour);
+        if colour {
+            lanes[i].thin.restart();
+        }
+        let v = &lanes[i].viewers[n];
+        let (want, off) = colour_for(&lanes[i], (v.chroma444, max), capture.size(), capture.fps(), *no_colour);
         let least = secpar_host_core::bitrate::full_colour_kbps(capture.size(), capture.fps());
         if want != lanes[i].packed {
             let kbps = colour_kbps(v, want, capture.size(), capture.fps());
@@ -857,6 +870,58 @@ fn rates(capture: &mut Capture, lanes: &mut Vec<Lane>, no_colour: &mut bool) -> 
         lanes[i].viewers[n].announce(capture.size(), packed, capture.fps(), off, true);
     }
     by_hand
+}
+
+/// As [`full_colour_for`], but full colour that a thin link took away comes back by itself
+/// ([`follow_bitrate`]) or when somebody asks for it by hand.
+fn colour_for(l: &Lane, (chroma444, max): (bool, u32), size: (u32, u32), fps: u32, no_colour: bool) -> (bool, Option<&'static str>) {
+    if chroma444 && !no_colour && l.thin.off() {
+        return (false, Some("bitrate"));
+    }
+    full_colour_for(chroma444, max, size, fps, no_colour)
+}
+
+/// Full colour goes where the link stays too thin for it, and comes back with room. True when an
+/// encoder changed.
+fn follow_bitrate(capture: &mut Capture, lanes: &mut Vec<Lane>, no_colour: bool, now: Instant) -> bool {
+    let due = |l: &mut Lane| {
+        let allowed = !no_colour && l.viewers.iter().all(|v| v.chroma444);
+        let watched = l.viewers.iter().any(|v| !v.shared.quiet.load(Ordering::Relaxed));
+        l.thin.review(l.packed, allowed, l.kbps, capture.size(), capture.fps(), now).filter(|_| watched)
+    };
+    let Some((i, on)) = lanes.iter_mut().enumerate().find_map(|(i, l)| Some((i, due(l)?))) else { return false };
+    let kbps = lanes[i].kbps.max(1);
+    let mut fresh = false;
+    let done = if i == 0 {
+        if !capture.prepared(Change { colour: Some(on), ..Change::default() }, &others(lanes, 0)) {
+            return false;
+        }
+        fresh = capture.set_colour(on, kbps).is_some();
+        fresh && capture.packed() == on
+    } else {
+        if !capture.prepared(Change { beside: Some(on), ..Change::default() }, &[(kbps, on)]) {
+            return false;
+        }
+        match capture.add_lane(kbps, on) {
+            Some(id) => {
+                capture.remove_lane(std::mem::replace(&mut lanes[i].id, id));
+                (lanes[i].key, lanes[i].watch) = (true, Default::default());
+                true
+            }
+            None => false,
+        }
+    };
+    // One that would not start is tried again later, as after another drop.
+    lanes[i].thin.changed(on && done);
+    if done {
+        eprintln!("secpar: {kbps} kbps {}", if on { "has room for full colour again; switching back" } else { "is too little for full colour; 4:2:0" });
+        (lanes[i].packed, lanes[i].off) = (on, (!on).then_some("bitrate"));
+    }
+    if fresh {
+        lanes[0].packed = capture.packed();
+        again(capture, lanes);
+    }
+    done
 }
 
 /// The bitrate a viewer's encoder starts with in its new colour.
@@ -877,7 +942,11 @@ fn rate_ready(capture: &mut Capture, lanes: &[Lane], i: usize, n: usize, no_colo
     };
     let fps = if alone { fps.unwrap_or(capture.fps()) } else { capture.fps() };
     let by_hand = chroma444 && !v.chroma444;
-    let (want, _) = full_colour_for(chroma444, max, capture.size(), fps, no_colour && !by_hand);
+    let (want, _) = if chroma444 == v.chroma444 {
+        colour_for(&lanes[i], (chroma444, max), capture.size(), fps, no_colour)
+    } else {
+        full_colour_for(chroma444, max, capture.size(), fps, no_colour && !by_hand)
+    };
     if alone {
         capture.prepared(Change { fps: Some(fps), colour: Some(want), ..Change::default() }, &[])
     } else {
@@ -890,7 +959,7 @@ fn can_be_back(capture: &Capture, lanes: &[Lane]) -> bool {
     let [l] = lanes else { return false };
     let [v] = l.viewers.as_slice() else { return false };
     let least = secpar_host_core::bitrate::full_colour_kbps(capture.size(), capture.fps());
-    full_colour_for(v.chroma444, v.max_kbps, capture.size(), capture.fps(), false).0 && !l.packed && l.kbps >= least
+    full_colour_for(v.chroma444, v.max_kbps, capture.size(), capture.fps(), false).0 && !l.packed && !l.thin.off() && l.kbps >= least
 }
 
 /// Full colour again after a slow encoder took it away, for a viewer who has the picture alone.
@@ -1332,6 +1401,53 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(500), "it was ready: {:?}", t0.elapsed());
         assert_eq!((capture.packed(), capture.kbps()), (true, 5000));
         assert!(capture.add_lane(3000, false).is_some());
+    }
+
+    #[test]
+    fn full_colour_goes_while_the_link_is_thin() {
+        let (mut capture, mut lanes, mut a) = start(20_000, true);
+        let (mut no_colour, mut last_a, mut last_b) = (false, None, None);
+        let (v, mut b) = viewer(20_000, true);
+        seat(&mut capture, &mut lanes, v, &mut no_colour);
+        turn(&mut capture, &mut lanes, &mut no_colour, 20);
+        assert!(lanes.iter().all(|l| l.packed) && lanes.len() == 2);
+        (a.ready(), b.ready());
+        let mut t = Instant::now();
+        let mut follow = |capture: &mut Capture, lanes: &mut Vec<Lane>, rates: [u32; 2], secs: u64| {
+            for s in 0..=secs {
+                for (l, kbps) in lanes.iter_mut().zip(rates) {
+                    l.kbps = kbps;
+                }
+                follow_bitrate(capture, lanes, false, t + Duration::from_secs(s));
+            }
+            t += Duration::from_secs(secs);
+            // The new chain is on its way.
+            for _ in 0..300 {
+                if follow_bitrate(capture, lanes, false, t) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // The second viewer's link: the first keeps full colour.
+        follow(&mut capture, &mut lanes, [20_000, 100], 5);
+        turn(&mut capture, &mut lanes, &mut no_colour, 40);
+        assert_eq!((a.ready(), b.ready()), (None, Some((false, Some("bitrate".into()), 30))));
+        assert!(a.frames(&mut last_a).0 > 5 && b.frames(&mut last_b).0 > 5);
+        // A new frame rate or bitrate doesn't bring it back, and then it does by itself.
+        *b.rate.lock().unwrap() = Some(crate::stream::Rate { fps: 30, max_kbps: 15_000, chroma444: true, smooth: false });
+        turn(&mut capture, &mut lanes, &mut no_colour, 5);
+        assert_eq!(b.ready(), Some((false, Some("bitrate".into()), 30)));
+        follow(&mut capture, &mut lanes, [20_000, 15_000], 60);
+        turn(&mut capture, &mut lanes, &mut no_colour, 40);
+        assert_eq!(b.ready(), Some((true, None, 30)));
+        assert!(b.frames(&mut last_b).0 > 5);
+        // The first one's, whose encoder is the chain's own.
+        follow(&mut capture, &mut lanes, [100, 20_000], 5);
+        turn(&mut capture, &mut lanes, &mut no_colour, 40);
+        assert_eq!(a.ready(), Some((false, Some("bitrate".into()), 30)));
+        assert_eq!(lanes.iter().map(|l| l.packed).collect::<Vec<_>>(), [false, true]);
+        assert!(a.frames(&mut last_a).0 > 5 && b.frames(&mut last_b).0 > 5);
     }
 
     #[test]

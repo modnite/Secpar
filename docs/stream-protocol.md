@@ -26,7 +26,7 @@ All integers are big-endian.
   - `port` is the host's UDP port for this session: 47998 when free (the port UPnP maps for access from anywhere), otherwise any. The agent advertises `stream` in `caps`.
   - `"chroma":"444"` is present when the frames carry full colour; `w`/`h` stay the picture's size.
   - `encoder` is present when the host's encoder holds the picture back: `"slow"` (it can't keep the frame rate asked for) or `"software"` (no graphics chip encodes, the processor does). It comes and goes with later `stream.ready`s of the same session.
-  - `colour` (from 4.3.3 hosts) says why full colour is off for a client that asked for it: `bitrate`, `encoder` or `size`. The Windows host sets it at open and on every switch during the stream, the Linux host at start. Clients show a short line when it changes; older clients ignore it.
+  - `colour` (from 4.3.3 hosts) says why full colour is off for a client that asked for it: `bitrate`, `encoder` or `size`. Hosts set it at open and on every switch during the stream. Clients show a short line when it changes; older clients ignore it.
 - Full colour (4:4:4) travels as an ordinary 4:2:0 frame twice the picture's height, so any H.264 or HEVC encoder and decoder carries it:
   - luma rows 0 to h−1 hold Y, and rows h to 2h−1 hold Cb at full resolution;
   - the chroma plane (w/2 by h) holds Cr: its first channel is pixel 2x, its second pixel 2x+1.

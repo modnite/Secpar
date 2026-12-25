@@ -1270,7 +1270,7 @@ impl Video {
                         (img, conv) = (None, [None, None]);
                         let l = &mut lanes[0];
                         l.replace(opened);
-                        l.thin = Thin::default();
+                        l.thin = Default::default();
                         l.pending = false;
                         l.members[0].cursor = None;
                         l.applied = Target { kbps, ..l.applied };
@@ -1842,7 +1842,7 @@ struct Lane {
     /// This lane's frames carry 4:4:4 packed; if not, why, for a viewer who asked for it.
     packed: bool,
     colour_off: Option<&'static str>,
-    thin: Thin,
+    thin: secpar_host_core::speed::Thin,
     /// Open the encoder again (a new size, colour, or frame rate, or new settings).
     reopen: bool,
     /// Its viewers asked for new rates: they get a `stream.ready` with what they have now.
@@ -1885,18 +1885,6 @@ struct Lane {
     frame_id: u32,
 }
 
-/// How a lane's full colour follows its bitrate.
-#[derive(Default)]
-struct Thin {
-    /// Since when the bitrate has been too low for full colour.
-    since: Option<Instant>,
-    /// That turned full colour off, and since when the bitrate has had room for it again.
-    off: bool,
-    wide_since: Option<Instant>,
-    /// How often a thin link has taken full colour away; each time it waits longer to come back.
-    drops: u32,
-}
-
 /// What a video runs as, by its name in [`secpar_host_core::known`].
 fn known(v: &Video, packed: bool, settings: &super::encode::Settings) -> String {
     secpar_host_core::known::format(codec_name(v.codec), v.size, packed, &settings.preset)
@@ -1916,7 +1904,7 @@ impl Lane {
     fn new(Opened { enc, packed, colour_off }: Opened, members: Vec<Member>) -> Lane {
         let frame_id = members.iter().filter_map(|m| m.next_id).reduce(secpar_host_core::lanes::later_id).unwrap_or(0);
         let mut l = Lane {
-            enc, packed, colour_off, thin: Thin::default(), reopen: false, tell: false, repeat: false, members, applied: Target { kbps: 0, fec: 0, notch: 0 }, prepared: Default::default(), prepared_packets: None, times: Default::default(),
+            enc, packed, colour_off, thin: Default::default(), reopen: false, tell: false, repeat: false, members, applied: Target { kbps: 0, fec: 0, notch: 0 }, prepared: Default::default(), prepared_packets: None, times: Default::default(),
             pending: false, held: false, sweep_remaining: 0, settle_left: 0, last_new: None,
             last_send: Instant::now() - Duration::from_secs(1), key_all: false, fails: Default::default(), rates: Default::default(), through_ffmpeg: false, frame_id,
         };
@@ -1951,13 +1939,13 @@ impl Lane {
     /// The rest of the stream in 4:2:0.
     fn plain(&mut self, why: &'static str) {
         (self.packed, self.colour_off, self.reopen) = (false, Some(why), true);
-        self.thin.off = false;
+        self.thin.restart();
     }
 
     /// Full colour or 4:2:0 after its viewers asked for new rates. `colour`: they changed the colour
     /// itself; otherwise full colour that a slow encoder or a thin link took away stays off.
     fn choose_colour(&mut self, size: (u32, u32), fps: u32, no_colour: bool, colour: bool) {
-        if !(colour || self.packed || (self.colour_off == Some("bitrate") && !self.thin.off)) {
+        if !(colour || self.packed || (self.colour_off == Some("bitrate") && !self.thin.off())) {
             return;
         }
         let max = self.members.iter().map(|m| m.p.max_kbps).min().unwrap_or(0);
@@ -1965,34 +1953,24 @@ impl Lane {
         let (packed, off) = full_colour_for(all, max, size, fps, no_colour);
         self.reopen |= packed != self.packed;
         (self.packed, self.colour_off) = (packed, off);
-        self.thin = Thin { drops: self.thin.drops, ..Thin::default() };
+        self.thin.restart();
     }
 
-    /// Full colour needs about twice the bits. When this lane's link stays too thin for it, its
-    /// stream goes on in 4:2:0: one new encoder instead of a soupy picture.
+    /// Full colour goes while this lane's link is too thin for it, see [`secpar_host_core::speed::Thin`].
     fn follow_bitrate(&mut self, kbps: u32, size: (u32, u32), fps: u32, no_colour: bool) {
-        if self.packed {
-            if secpar_host_core::bitrate::full_colour_fits(kbps, size, fps) {
-                self.thin.since = None;
-            } else if self.thin.since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5) {
+        let allowed = !no_colour && can_pack(size) && self.members.iter().all(|m| m.p.chroma444);
+        match self.thin.review(self.packed, allowed, kbps, size, fps, Instant::now()) {
+            Some(false) => {
                 crate::log::line(&format!("stream: {kbps} kbps is too little for full colour; switching to 4:2:0"));
                 self.plain("bitrate");
-                self.thin = Thin { off: true, drops: self.thin.drops + 1, ..Thin::default() };
+                self.thin.changed(false);
             }
-        } else if self.thin.off {
-            // A dip (a Wi-Fi hiccup) shouldn't cost full colour for the rest of the stream: once
-            // the bitrate has 10% to spare, and every viewer still asks for it, it comes back. Each
-            // switch restarts the encoder with a key frame, so a link that keeps dipping (weak Wi-Fi)
-            // waits 60 s the first time, then 2, 4 and at most 8 minutes.
-            let room = kbps as u64 * 100 >= secpar_host_core::bitrate::full_colour_kbps(size, fps) as u64 * 110;
-            let wanted = self.members.iter().all(|m| m.p.chroma444);
-            if !room || !wanted || no_colour || !can_pack(size) {
-                self.thin.wide_since = None;
-            } else if self.thin.wide_since.get_or_insert_with(Instant::now).elapsed() >= secpar_host_core::speed::colour_back_after(self.thin.drops) {
+            Some(true) => {
                 crate::log::line(&format!("stream: {kbps} kbps has room for full colour again; switching back"));
                 (self.packed, self.colour_off, self.reopen) = (true, None, true);
-                (self.thin.off, self.thin.wide_since) = (false, None);
+                self.thin.changed(true);
             }
+            None => {}
         }
     }
 
