@@ -16,6 +16,7 @@ pub mod mic;
 pub mod net;
 pub mod notify;
 pub mod pad;
+mod pen;
 pub mod power;
 pub mod proto;
 pub mod prs;

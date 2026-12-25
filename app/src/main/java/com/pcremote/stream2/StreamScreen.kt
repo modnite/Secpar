@@ -762,10 +762,21 @@ fun StreamScreen(
                 else -> androidx.compose.ui.input.pointer.PointerIcon.Default
             }
             val touchpad = remember { TouchpadWatch() }
-            Box(Modifier.fillMaxSize().pointerHoverIcon(hoverIcon).motionEventSpy(touchpad::see).freeMouse(
+            val asPen = settings.stylusPen && (agent as? AgentState.Online)?.caps?.contains("pen") == true
+            val stylus = remember(pic, asPen) { StylusWatch(StylusModel(asPen), send) { x, y ->
+                (zoom.toStreamX(x) - pic.left) / pic.w to (zoom.toStreamY(y) - pic.top) / pic.h
+            } }
+            DisposableEffect(stylus) { onDispose { stylus.leave() } }
+            Box(Modifier.fillMaxSize().pointerHoverIcon(hoverIcon).motionEventSpy { e ->
+                touchpad.see(e)
+                if (stylus.see(e)) {
+                    val seen = stylus.seen
+                    scope.launch { delay(StylusWatch.GONE_MS); if (stylus.seen == seen) stylus.leave() }
+                }
+            }.freeMouse(
                 androidx.compose.ui.geometry.Rect(pic.left.toFloat(),pic.top.toFloat(),(pic.left+pic.w).toFloat(),(pic.top+pic.h).toFloat()),
                 zoom,desktop,{capture.forwarding},{hardwarePointerInView=it;capture.pointerInPicture(it)},{capture.pictureClicked()},touchpad
-            ).pointerInput(toolbar.trackpad, pic, pointer, streaming.w, streaming.h) {
+            ).pointerInput(toolbar.trackpad, pic, pointer, streaming.w, streaming.h, stylus) {
                 kotlinx.coroutines.coroutineScope {
                     val gestures = this
                     var hold: Job? = null
@@ -779,7 +790,7 @@ fun StreamScreen(
                             while (true) {
                                 val e = awaitPointerEvent()
                                 if (e.changes.any { it.type == androidx.compose.ui.input.pointer.PointerType.Mouse } || touchpad.active) continue
-                                if (e.touchesTaken()) { view = false; hold?.cancel(); emit(trackpad.cancel() + direct.cancel()); continue }
+                                if (e.touchesTaken() || stylus.near(e.changes.firstOrNull()?.uptimeMillis ?: 0L)) { view = false; hold?.cancel(); emit(trackpad.cancel() + direct.cancel()); continue }
                                 hardwarePointerInView = false
                                 val t = e.changes.firstOrNull()?.uptimeMillis ?: 0L
                                 val down = e.changes.filter { it.pressed }

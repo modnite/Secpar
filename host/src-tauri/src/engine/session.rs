@@ -433,6 +433,7 @@ impl Held {
         let (up, down) = match ev {
             ClientMsg::Key { vk, down } => (ClientMsg::Key { vk: *vk, down: false }, *down),
             ClientMsg::MouseButton { b, down } => (ClientMsg::MouseButton { b: b.clone(), down: false }, *down),
+            ClientMsg::Pen(pen) => (ClientMsg::Pen(Default::default()), pen.on),
             _ => return,
         };
         self.0.retain(|held| *held != up);

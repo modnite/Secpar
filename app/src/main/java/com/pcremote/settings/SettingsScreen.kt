@@ -90,6 +90,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     var padKind by remember { mutableStateOf(model.padKind) }
     var escapeKeys by remember { mutableStateOf(model.escapeKeys) }
     var fastest by remember { mutableStateOf(model.fastestFrames) }
+    var stylusPen by remember { mutableStateOf(model.stylusPen) }
     var smoothScroll by remember { mutableStateOf(model.smoothScroll) }
     var pauseOthers by remember { mutableStateOf(model.pauseOtherSound) }
     var audio by remember { mutableStateOf(model.playHostAudio) }
@@ -187,6 +188,9 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         }
                         Hint("Two-finger scrolling in small steps. Off sends whole wheel steps.") {
                             SwitchRow("Smooth scrolling", smoothScroll) { smoothScroll = it; model.smoothScroll = it }
+                        }
+                        if (remember { com.pcremote.stream2.StylusModel.present() }) Hint("Pressure and tilt for drawing. Off makes it a mouse.") {
+                            SwitchRow("Pen pressure", stylusPen) { stylusPen = it; model.stylusPen = it }
                         }
                         Hint("How far the pointer moves for each swipe on the trackpad.") {
                             SliderRow(R.string.pcr_pointer_speed, pointer, 0.5f..3f) { pointer = it; model.pointerSpeed = it }

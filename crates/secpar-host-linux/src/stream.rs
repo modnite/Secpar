@@ -882,6 +882,7 @@ fn dedup_inputs(bytes: &[u8], last: &mut Option<u64>) -> Vec<ClientMsg> {
                 msg,
                 ClientMsg::MouseMove { .. }
                     | ClientMsg::MousePos { .. }
+                    | ClientMsg::Pen(_)
                     | ClientMsg::MouseButton { .. }
                     | ClientMsg::MouseScroll { .. }
                     | ClientMsg::Key { .. }

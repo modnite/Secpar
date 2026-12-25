@@ -79,6 +79,11 @@ class SettingsModel(private val kv: KeyValue) {
         get() = bool("pcremote_smooth_scroll", true)
         set(v) = kv.put("pcremote_smooth_scroll", v.toString())
 
+    /** A stylus reaches the computer as a pen, not as the mouse. */
+    var stylusPen: Boolean
+        get() = bool("pcremote_stylus_pen", true)
+        set(v) = kv.put("pcremote_stylus_pen", v.toString())
+
     /** Music on this device pauses while the computer plays sound. */
     var pauseOtherSound: Boolean
         get() = bool("pcremote_pause_other_sound", false)
