@@ -72,6 +72,7 @@ mfxStatus MFXVideoENCODE_Init(mfxSession, mfxVideoParam* p) {
     return MFX_ERR_NONE;
 }
 mfxStatus MFXVideoENCODE_Close(mfxSession) {
+    rt.lost += rt.held.size(); rt.held.clear(); rt.running.clear(); rt.first = true; // nothing comes out after this
     if (rt.hangs) { closing.set_value(); let_go.get_future().wait(); }
     return MFX_ERR_NONE;
 }
@@ -199,23 +200,27 @@ static void a_loss_during_a_sweep_gets_a_whole_sweep() {
 }
 static void the_bitrate_follows_the_link() {
     for (unsigned codec : {1u, 2u, 3u}) for (bool strict : {false, true}) {
-        rt = {}; rt.hevc_cbr_fixed = strict;
+        const bool fixed = strict && codec == 2;
+        rt = {}; rt.hevc_cbr_fixed = strict; rt.low_power = !fixed; rt.keeps = fixed ? 1 : 0;
         for (auto& c : rate_that_works) for (auto& r : c) r = Rate::Untried;
-        Stream s(codec); s.frames(3);
-        for (unsigned kbps : {7000u, 1000u, 12000u, 16000u}) {
-            const bool fixed = strict && codec == 2;
+        Stream s(codec); s.frames(5);
+        std::vector<uint64_t> keys{1};
+        for (unsigned kbps : {7000u, 1000u, 12000u, 16000u, 9000u, 16000u}) {
             CHECK((secpar_qsv_bitrate(s.enc, kbps) == 0) == !fixed);
-            CHECK((secpar_qsv_renew(s.enc, kbps) == 0) == fixed);
-            const size_t before = s.out.size();
-            s.frames(3);
-            for (size_t i = before; i < s.out.size(); i++) CHECK(s.out[i].key == (fixed && i == before));
+            if (fixed) { CHECK(secpar_qsv_renew(s.enc, kbps) == 0); keys.push_back(s.stamp + 1); }
+            s.frames(5);
             CHECK(rt.kbps == kbps && s.out.back().kbps == kbps);
         }
-        // Past what its buffer was made for: the host opens another. This one goes on.
-        CHECK(secpar_qsv_bitrate(s.enc, 16001) < 0 && secpar_qsv_bitrate(s.enc, 999) < 0 && secpar_qsv_renew(s.enc, 16001) < 0);
+        CHECK(rt.lost == 0 && s.stamp - s.out.size() <= 2);
+        for (size_t i = 0; i < s.out.size(); i++) CHECK(s.out[i].stamp == i + 1 && s.out[i].key == (std::find(keys.begin(), keys.end(), i + 1) != keys.end()));
+        // Past what its buffer was made for: it goes on until the host has it start over.
+        CHECK(secpar_qsv_bitrate(s.enc, 16001) < 0 && secpar_qsv_bitrate(s.enc, 999) < 0);
         s.frames(3);
         CHECK(rt.kbps == 16000);
         CHECK(rt.method == MFX_RATECONTROL_CBR);
+        CHECK(secpar_qsv_renew(s.enc, 40000) == 0);
+        s.frames(5);
+        CHECK(rt.kbps == 40000 && rt.lost == 0 && s.out.back().kbps == 40000 && s.out[s.out.size() - 5 + (fixed ? 1 : 0)].key);
         // The second stream knows what works.
         rt.opened = 0; const auto resets = rt.resets;
         Stream again(codec);
@@ -232,9 +237,12 @@ static void a_runtime_that_never_changes_the_bitrate_still_streams() {
     for (unsigned codec : {1u, 2u}) {
         rt = {}; rt.refuse_rates = true;
         Stream s(codec); s.frames(3);
-        CHECK(secpar_qsv_bitrate(s.enc, 4000) < 0 && secpar_qsv_renew(s.enc, 4000) < 0);
+        CHECK(secpar_qsv_bitrate(s.enc, 4000) < 0);
         s.frames(3);
         CHECK(s.out.size() == 6 && rt.kbps == 8000);
+        CHECK(secpar_qsv_renew(s.enc, 4000) == 0); // it starts over
+        s.frames(3);
+        CHECK(s.out.size() == 9 && rt.kbps == 4000 && s.out[6].key && !s.out[7].key);
         for (auto& c : rate_that_works) for (auto& r : c) r = Rate::Untried;
     }
 }
