@@ -7,9 +7,12 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 const MAX_SHARDS: usize = 4096;
-/// Incomplete frames waiting for their missing packets: as many as the host keeps for resending,
-/// so at 120 fps too a frame can wait the 900 ms that a resend may take on a far path.
+/// Incomplete frames waiting for their missing packets: as many as the host keeps for resending.
 const MAX_PENDING: usize = secpar_stream::nack::HISTORY_FRAMES;
+/// With this many the oldest waits [`MANY_WAIT`] at most, a third of a second at any frame rate. That
+/// many broken frames in a row are a full link, where waiting longer only makes the picture later.
+const MANY_PENDING: usize = 20;
+const MANY_WAIT: Duration = Duration::from_millis(320);
 /// Waiting for a frame's packets before asking for them again: reordering on Wi-Fi.
 const NACK_WAIT: Duration = Duration::from_millis(3);
 /// Asks per frame: the first NACK, then again with the wait doubling each time (from 1.5 round
@@ -96,7 +99,8 @@ pub struct Assembler {
     held: Vec<(VideoFrame, Instant)>,
     /// (capture time on the host, µs; first packet's arrival) of each complete frame, for the
     /// client's queueing-delay measurement. Taken when the frame is complete, not when it is handed
-    /// out, and not for a frame that needed a resend: a loss on a far path read as a full queue.
+    /// out, and not for a frame that sent nothing before it was asked for: a loss on a far path read as
+    /// a full queue. Losses of part of a frame count, since a full link shows in just those.
     /// Drained by the session.
     pub arrivals: Vec<(u64, Instant)>,
     /// Frames ready to hand out, oldest first.
@@ -437,9 +441,10 @@ impl Assembler {
         if self.newest.is_none_or(|n| newer(h.frame_id, n)) {
             self.newest = Some(h.frame_id);
         }
-        if !self.pending.contains_key(&h.frame_id) && self.pending.len() >= MAX_PENDING {
-            let oldest = self.pending.keys().copied().min_by(oldest_first);
-            if let Some(id) = oldest {
+        if !self.pending.contains_key(&h.frame_id) && self.pending.len() >= MANY_PENDING {
+            let oldest = self.pending.iter().min_by(|a, b| oldest_first(a.0, b.0)).map(|(id, f)| (*id, f.first));
+            let many = self.pending.len() >= MAX_PENDING;
+            if let Some((id, _)) = oldest.filter(|(_, first)| many || now.saturating_duration_since(*first) >= MANY_WAIT) {
                 self.pending.remove(&id);
                 self.drop_frame(id, now);
                 self.release(now);
@@ -477,7 +482,7 @@ impl Assembler {
                 if header.keyframe {
                     self.skip_to_key(h.frame_id);
                 }
-                if f.nacks == 0 && !f.resent && self.arrivals.len() < 1024 {
+                if !f.resent && self.arrivals.len() < 1024 {
                     self.arrivals.push((header.capture_us, f.first));
                 }
                 self.held.push((VideoFrame { id: h.frame_id, header, data, conceal: false }, f.first));
@@ -974,22 +979,22 @@ mod tests {
     #[test]
     fn at_120_fps_a_frame_waits_out_a_far_resend() {
         let mut a = Assembler::default();
-        a.rtt = Duration::from_millis(400);
+        a.rtt = Duration::from_millis(200);
         let now = Instant::now();
         assert_eq!(whole(&mut a, 1, true, now), [1]);
         // Frame 2 lost too much; every later frame also misses a packet, and none is given up.
         let first = packets(2, false);
         a.push(first[0].0, first[0].1.clone(), now);
-        for id in 3..60u32 {
+        for id in 3..34u32 {
             let (h, b) = packets(id, false).remove(0);
             a.push(h, b, now + Duration::from_micros(u64::from(id) * 8_333));
         }
-        assert_eq!((a.pending.len(), a.dropped), (58, 0));
+        assert_eq!((a.pending.len(), a.dropped), (32, 0));
         let mut got = vec![];
-        for id in 2..60 {
-            got.extend(whole(&mut a, id, false, now + Duration::from_millis(500)));
+        for id in 2..34 {
+            got.extend(whole(&mut a, id, false, now + Duration::from_millis(290)));
         }
-        assert_eq!(got, (2..60).collect::<Vec<_>>());
+        assert_eq!(got, (2..34).collect::<Vec<_>>());
     }
     #[test]
     fn a_resend_does_not_read_as_a_queue() {
@@ -1005,7 +1010,7 @@ mod tests {
         assert_eq!(a.nacks(at(50)).len() + a.nacks(at(60)).len(), 2);
         assert!(whole(&mut a, 2, false, at(360)) == [2]);
         assert_eq!(whole(&mut a, 3, false, at(361)), [3, 4]);
-        assert_eq!(a.arrivals.iter().map(|x| x.1).collect::<Vec<_>>(), [now, at(48)]);
+        assert_eq!(a.arrivals.iter().map(|x| x.1).collect::<Vec<_>>(), [now, at(48), at(16)], "not frame 3, which came 300 ms late");
     }
     #[test]
     fn repeated_losses_do_not_hide_the_picture_for_good() {

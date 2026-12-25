@@ -242,16 +242,16 @@ class FrameAssemblerTest {
         two.drop(1).forEach { (h, d) -> b.onShard(h, d, 360_000) }
         b.whole(3, false, 361_000)
         assertEquals(listOf(1, 2, 3, 4), frames.map { it.id })
-        assertEquals(2, arrivals.size)
+        assertEquals("not frame 3, which came 300 ms late", listOf(1, 4, 2), arrivals.map { it.first })
     }
 
     @Test fun at120FpsAFrameWaitsOutAFarResend() {
-        a.rttUs = 400_000
+        a.rttUs = 200_000
         a.whole(1, true, 0)
-        val late = (2..60).map { packetize(it, false, ByteArray(5000)) }
+        val late = (2..34).map { packetize(it, false, ByteArray(5000)) }
         late.forEachIndexed { i, f -> f.take(1).forEach { (h, d) -> a.onShard(h, d, i * 8_333L) } }
-        late.forEach { f -> f.drop(1).forEach { (h, d) -> a.onShard(h, d, 500_000) } }
-        assertEquals((1..60).toList(), frames.map { it.id }); assertEquals(0, a.dropped)
+        late.forEach { f -> f.drop(1).forEach { (h, d) -> a.onShard(h, d, 290_000) } }
+        assertEquals((1..34).toList(), frames.map { it.id }); assertEquals(0, a.dropped)
     }
 
     @Test fun repairTimesGoByTheSmallestOfTheLastFourRoundTrips() {

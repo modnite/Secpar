@@ -172,8 +172,9 @@ class FrameAssembler(
         val f = pending[h.frameId] ?: run {
             val n = Prs.layout(h.k, h.flags).sumOf { it.first + it.second }
             if (h.k == 0 || h.count != n || n > 4096) return
-            if (pending.size >= MAX_PENDING) {
-                pending.keys.minWithOrNull { a, b -> a - b }?.let { pending.remove(it); giveUp(it, nowUs) }
+            val oldest = if (pending.size >= MANY_PENDING) pending.keys.minWithOrNull { a, b -> a - b } else null
+            if (oldest != null && (pending.size >= MAX_PENDING || nowUs - pending.getValue(oldest).firstUs >= MANY_WAIT_US)) {
+                pending.remove(oldest); giveUp(oldest, nowUs)
                 release(nowUs)
                 if (started && h.frameId - lastDone <= 0) return
             }
@@ -189,7 +190,7 @@ class FrameAssembler(
             val built = Frames.assemble(f.k, f.p, f.shards)
             if (built == null) giveUp(h.frameId, nowUs) else {
                 val frame = Frame(h.frameId, built.first, built.second, nowUs, f.firstUs)
-                if (f.nacks == 0 && !f.askedWhole) onArrival(frame)
+                if (!f.askedWhole) onArrival(frame)
                 if (frame.header.keyframe) skipToKey(h.frameId)
                 held += frame
             }
@@ -345,8 +346,14 @@ class FrameAssembler(
     companion object {
         /** Frames a host keeps for resending. */
         const val HISTORY_FRAMES = 128
-        /** As many as a host keeps for resending: at 120 fps too a frame can wait the 900 ms that a resend may take. */
+        /** As many as a host keeps for resending. */
         const val MAX_PENDING = HISTORY_FRAMES
+        /**
+         * With this many the oldest waits [MANY_WAIT_US] at most, a third of a second at any frame rate. That
+         * many broken frames in a row are a full link, where waiting longer only makes the picture later.
+         */
+        const val MANY_PENDING = 20
+        const val MANY_WAIT_US = 320_000L
         /** How long a frame waits for one before it that sent no packet at all (it is asked for
          *  meanwhile). On a still screen a Wi-Fi burst loses whole frames: 30 ms gave up too soon. */
         const val GAP_WAIT_US = 120_000L
