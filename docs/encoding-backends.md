@@ -31,9 +31,9 @@ key frames.
 
 Intel's runtime refuses a bitrate change that alters the encoder's buffer, and older ones refuse any
 in HEVC with constant bitrate (read in Intel's published Media SDK 22.5.4 and oneVPL 23.2.3). The
-bridge sizes the buffer once, for twice the opening bitrate, and tries a change when it opens;
-older chips then start HEVC over at the new bitrate with a key frame, in the same encoder. Past twice the opening bitrate, below an eighth of it, or
-when the driver refuses, the host opens the encoder again, with a wait between: 1 s for a deep cut, 5 s for a small one and 15 s for a raise.
+bridge tries a change when it first opens. Where that works, it sizes the buffer for twice the opening
+bitrate. Past that, below an eighth of the opening bitrate, or when the driver refuses, the encoder starts
+over with a key frame, with a wait between: 1 s for a deep cut, 5 s for a small one and 15 s for a raise.
 The older runtime can wait without end when it is closed with a frame the GPU never finished, so the bridge
 closes such an encoder on its own thread and the stream goes on with a new one.
 `scripts/test-quick-sync-bridge.sh` runs the bridge on Linux against a simulated runtime with those rules.
