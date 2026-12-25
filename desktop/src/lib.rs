@@ -1329,6 +1329,7 @@ impl App {
         self.mac_menu.update(wanted);
         if !self.stream_active() {self.shared_radio=false;}
         self.airdrop.update(self.shared_radio && self.client.pause_airdrop,secpar_client::connlog::state_dir,mac_airdrop::ask);
+        video::even_motion(self.client.even_motion);
         for message in self.input.command_as_control(self.client.command_as_control) {self.send(Command::Input(message));}
         let before=self.client.mac_keys_allowed;
         let (active,events,notice)=self.mac_keys.update(wanted,self.client.escape,self.client.command_as_control,&mut self.client.mac_keys_allowed,ctx);

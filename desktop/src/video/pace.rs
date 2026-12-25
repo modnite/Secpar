@@ -17,6 +17,7 @@ mod gate;
 #[cfg(target_os = "macos")]
 mod mac;
 mod meter;
+mod trial;
 #[cfg(test)]
 mod order;
 pub use gate::nanos;
@@ -29,6 +30,16 @@ pub use meter::swapped;
 /// standing delay. (It was 30; with no display clock on Windows, jitter kept a picture waiting
 /// so often that one was thrown away every second or two on a laptop on Wi-Fi, 2026-12-19.)
 pub const BEHIND_LIMIT: u32 = 6;
+
+/// Each picture stays up equally long where the display refreshes twice as often as pictures come.
+static EVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn even_motion(on: bool) { EVEN.store(on, std::sync::atomic::Ordering::Relaxed); }
+/// How many refreshes each picture gets then. Only where that comes out even.
+fn share(fps: u32, refresh: Duration) -> u64 {
+    let refreshes = 1.0 / (fps.max(1) as f64 * refresh.as_secs_f64());
+    let whole = refreshes.round();
+    if (2.0..=8.0).contains(&whole) && (refreshes - whole).abs() <= 0.02 * whole { whole as u64 } else { 1 }
+}
 
 pub struct Pacer {
     /// Counts the display's refreshes (macOS).
@@ -43,6 +54,7 @@ pub struct Pacer {
     behind: u32,
     /// Pictures come faster than the display refreshes, by `came` since `counted`.
     faster: bool,
+    even: bool,
     came: u32,
     counted: Option<Instant>,
     /// Pictures waiting after the last call.
@@ -78,7 +90,7 @@ impl Pacer {
             last_tick: 0,
             released_at: None,
             behind: 0,
-            faster: false, came: 0, counted: None, left: 0,
+            faster: false, came: 0, counted: None, left: 0, even: false,
         })
     }
 
@@ -96,7 +108,7 @@ impl Pacer {
     pub fn report(&self) -> Option<String> {
         let text = meter::report(self.gate.as_ref()?);
         #[cfg(target_os = "macos")]
-        let text = format!("{text}, Rosetta {}, at latch {}", if mac::translated() { "yes" } else { "no" }, if mac::at_latch() { "yes" } else { "no" });
+        let text = format!("{text}, Rosetta {}, at latch {}", if mac::translated() { "yes" } else { "no" }, if mac::at_latch(self.gate.as_ref()?) { "yes" } else { "no" });
         Some(text)
     }
 
@@ -116,6 +128,7 @@ impl Pacer {
 
     /// `waiting`: pictures decoded and not yet shown. Called with their queue locked.
     pub fn release(&mut self, waiting: usize, fps: u32) -> Release {
+        self.even = EVEN.load(std::sync::atomic::Ordering::Relaxed);
         self.release_at(waiting, fps, Instant::now())
     }
 
@@ -125,6 +138,9 @@ impl Pacer {
             self.behind = 0;
             if let Some(gate) = &self.gate { gate.idle(); }
             return Release::Later(None);
+        }
+        if let Some(gate) = &self.gate {
+            gate.every(if self.even && !self.faster { share(fps, self.period(fps)) } else { 1 });
         }
         let turn = self.gate.as_ref().map(|gate| gate.turn(nanos(now)));
         let fresh_refresh = match turn {

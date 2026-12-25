@@ -37,6 +37,7 @@ pub fn mac_hardware()->mac::Hardware {mac::Hardware::open()}
 mod faults;
 mod nal;
 mod pace;
+pub use pace::even_motion;
 /// The window's frame was drawn and its swap returned.
 pub fn frame_swapped() { pace::swapped(Instant::now()); }
 use secpar_stream::frame::Codec;

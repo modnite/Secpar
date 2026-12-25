@@ -1,7 +1,7 @@
 //! What the pacing did, for the log. "Refresh" here is the compositor's estimated turn to take the
 //! window's picture, which is what decides whether a picture is ever seen.
 use std::sync::{Arc, Mutex};
-use super::gate::Gate;
+use super::{gate::Gate, trial::Trial};
 
 /// Longer than this without a picture is a still screen or a stalled stream, not a missed refresh.
 const PAUSE: u64 = 100_000_000;
@@ -16,13 +16,22 @@ pub struct Meter {
     missed: u64,
     pauses: u32,
     doubled: u32,
+    /// Decides over the whole stream, not from one report to the next.
+    trial: Trial,
     /// Microseconds from a refresh asking for a frame to the end of its swap.
     drawing: Vec<u32>,
 }
 
 impl Meter {
     /// A new picture's swap returned at `now`. `woken`: when a refresh asked for the frame.
-    fn swapped(&mut self, now: u64, woken: Option<u64>, timing: Option<(u64, u64)>) {
+    /// Returns whether to release at the latch.
+    fn swapped(&mut self, now: u64, woken: Option<u64>, timing: Option<(u64, u64)>) -> bool {
+        let doubled = self.doubled;
+        self.count(now, woken, timing);
+        self.trial.picture(self.doubled > doubled, woken.map(|at| (now.saturating_sub(at) / 1000) as u32))
+    }
+    pub fn other_display(&mut self) { self.trial.restart(); }
+    fn count(&mut self, now: u64, woken: Option<u64>, timing: Option<(u64, u64)>) {
         self.pictures += 1;
         if let Some(at) = woken { if self.drawing.len() < 4096 { self.drawing.push((now.saturating_sub(at) / 1000) as u32); } }
         let last = self.last.replace(now);
@@ -42,7 +51,7 @@ impl Meter {
         let text = format!("pictures {} (by time {}), refreshes without a new picture {} (pauses {}), two pictures in one refresh {}, refresh to swapped {} ms median {} ms worst ({} drawn at a refresh)",
             self.pictures, self.timed, self.missed, self.pauses, self.doubled,
             ms(self.drawing.get(self.drawing.len() / 2)), ms(self.drawing.last()), self.drawing.len());
-        *self = Meter { fps: self.fps, last: self.last, ..Default::default() };
+        *self = Meter { fps: self.fps, last: self.last, trial: std::mem::take(&mut self.trial), ..Default::default() };
         text
     }
 }
@@ -63,7 +72,8 @@ pub fn taken(gate: &Arc<Gate>, fps: u32, timed: bool, woken: Option<u64>) {
 pub fn swapped(now: std::time::Instant) {
     let Some((gate, woken)) = DRAWING.lock().unwrap().take() else { return };
     let timing = gate.latch();
-    gate.meter.lock().unwrap().swapped(super::gate::nanos(now), woken, timing);
+    let at_latch = gate.meter.lock().unwrap().swapped(super::gate::nanos(now), woken, timing);
+    gate.at_latch.store(at_latch, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn report(gate: &Gate) -> String {

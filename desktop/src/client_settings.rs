@@ -24,6 +24,8 @@ pub struct Settings {
     pub system_keys:bool,
     /// On a Mac: Cmd+C goes out as Ctrl+C. Off, Command is the Windows key.
     pub command_as_control:bool,
+    /// On a Mac: 60 pictures a second on a 120 Hz display stay up two refreshes each.
+    pub even_motion:bool,
     /// On a Mac: AirDrop's radio stays off during a stream over Wi-Fi.
     pub pause_airdrop:bool,
     /// The person was told that AirDrop interrupts the Wi-Fi.
@@ -62,7 +64,7 @@ pub struct Settings {
     #[serde(skip)] note:String,
 }
 impl Default for Settings {
-    fn default()->Self {Self{command_as_control:true,pause_airdrop:false,airdrop_told:false,width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),cam_height:720,mic_cleaning:crate::mic::Cleaning::default(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,stats_pinned:false,mac_keys_allowed:false,active_decoder:None,note:String::new()}}
+    fn default()->Self {Self{command_as_control:true,pause_airdrop:false,even_motion:false,airdrop_told:false,width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),cam_height:720,mic_cleaning:crate::mic::Cleaning::default(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,stats_pinned:false,mac_keys_allowed:false,active_decoder:None,note:String::new()}}
 }
 /// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
 pub(crate) const CONTROLLERS:[(&str,&str);3]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense")];
@@ -173,6 +175,8 @@ impl Settings {
                 }));
                 if let Some(active)=&self.active_decoder {ui.label(egui::RichText::new(active).size(12.).color(design::c().muted));}
             });
+            #[cfg(target_os="macos")]
+            if let Some(i)=design::tip(ui,"For streams with fewer frames than the display. Even is smoother for video, about 8 ms later.",|ui|design::choice_row(ui,"client-motion","Motion",&["Fastest","Even"],usize::from(self.even_motion))) {self.even_motion=i==1;}
             #[cfg(target_os="macos")]
             design::tip(ui,"On Wi-Fi, looking for AirDrop devices interrupts the stream about once a second. macOS asks for your password.",|ui|design::switch_row(ui,&mut self.pause_airdrop,"Pause AirDrop"));
         });
