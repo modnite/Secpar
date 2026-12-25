@@ -1945,7 +1945,7 @@ impl Api {
             match self.call(Method::POST, "/v1/devices/relay", None).await {
                 Ok(v) => {
                     let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
-                    let turn = (|| Some(secpar_client::session::GuestTurn { server: text("server")?, user: text("username")?, pass: text("credential")? }))();
+                    let turn = (|| Some(secpar_client::session::GuestTurn { server: text("server")?, user: text("username")?, pass: text("credential")?, fallback: None }))();
                     if let Some(turn) = turn {
                         connlog::note("account", "guest_turn", &format!("relay credentials on try {attempt}"), ms(started));
                         let community = community_relays(&v);
@@ -2044,18 +2044,22 @@ fn community_relays(v: &serde_json::Value) -> Vec<secpar_client::session::GuestT
         .filter_map(|r| {
             let text = |k: &str| r[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
             let server = text("server").filter(|s| s.parse::<std::net::SocketAddrV4>().is_ok())?;
-            Some(secpar_client::session::GuestTurn { server, user: text("username")?, pass: text("credential")? })
+            Some(secpar_client::session::GuestTurn { server, user: text("username")?, pass: text("credential")?, fallback: None })
         })
         .collect()
 }
-/// Secpar's relay or a community one, by ping; true when it is a community relay. Blocking.
+/// Secpar's relay or a community one, by ping; true when it is a community relay, which keeps
+/// Secpar's behind it. Blocking.
 fn nearest_relay(secpar: secpar_client::session::GuestTurn, community: Vec<secpar_client::session::GuestTurn>) -> (secpar_client::session::GuestTurn, bool) {
     use std::net::ToSocketAddrs;
     let Some(addr) = secpar.server.to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4())) else { return (secpar, false) };
     let mut all = vec![(addr, false)];
     all.extend(community.iter().filter_map(|t| t.server.parse().ok().map(|a| (a, true))));
     match secpar_network::relay_pick::pick(&all, std::time::Duration::from_millis(600)) {
-        Some(i) if i > 0 => (community.into_iter().nth(i - 1).unwrap_or(secpar.clone()), true),
+        Some(i) if i > 0 => match community.into_iter().filter(|t| t.server.parse::<std::net::SocketAddr>().is_ok()).nth(i - 1) {
+            Some(t) => (secpar_client::session::GuestTurn { fallback: Some(Box::new(secpar)), ..t }, true),
+            None => (secpar, false),
+        },
         _ => (secpar, false),
     }
 }

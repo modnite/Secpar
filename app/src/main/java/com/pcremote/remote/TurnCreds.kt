@@ -14,8 +14,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
 
 /** A TURN server from the Worker's `/v1/turn` (Cloudflare Realtime ICE servers). `tlsPort` is
- * the same server over TLS, for networks that block UDP. */
-data class TurnServer(val host: String, val port: Int, val user: String, val pass: String, val tlsHost: String? = null, val tlsPort: Int = 0)
+ * the same server over TLS, for networks that block UDP. [fallback]: Secpar's own relay behind a
+ * community one, which can fill up or stop at any moment. */
+data class TurnServer(val host: String, val port: Int, val user: String, val pass: String, val tlsHost: String? = null, val tlsPort: Int = 0, val fallback: TurnServer? = null)
 
 object TurnCreds {
     private val http = OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build()

@@ -103,6 +103,24 @@ class FrameAssemblerTest {
         assertEquals(2, idrs); assertEquals(2, a.dropped)
     }
 
+    @Test fun anUnansweredAskBringsTheSweepEarlyAndALongWaitAKeyFrame() {
+        val asked = ArrayList<String>()
+        fun fresh() = FrameAssembler({}, { asked += "key" }, { _, _ -> }, onRecover = { asked += "sweep" }).apply { rttUs = 100_000 }
+        fun FrameAssembler.whole(id: Int) = packetize(id, id == 1, ByteArray(100), refresh = true).forEach { (h, d) -> onShard(h, d, 0) }
+        var b = fresh()
+        b.whole(1); b.whole(3) // 2 is gone
+        b.tick(5_000); b.tick(120_000)
+        assertTrue(asked.isEmpty())
+        b.tick(151_000)
+        assertEquals(listOf("sweep"), asked)
+        b.tick(200_000) // given up, and the sweep is on its way
+        assertEquals(listOf("sweep"), asked)
+        asked.clear(); b = fresh()
+        b.whole(1); for (id in 3..12) b.whole(id)
+        b.tick(200_000)
+        assertEquals(listOf("key"), asked)
+    }
+
     @Test fun framesBrokenByALossStayHiddenUntilTheSweepHeals() {
         // A P-slice, or with sweep a recovery point SEI of 3 frames (ue(3) = 00100).
         fun body(sweep: Boolean) = (if (sweep) byteArrayOf(0, 0, 1, 6, 6, 1, 0b0010_0000, 0x80.toByte()) else ByteArray(0)) + byteArrayOf(0, 0, 1, 0x41, 9, 9)
@@ -130,6 +148,118 @@ class FrameAssemblerTest {
         assertEquals(listOf(2 to emptyList<Int>()), nacks)
         packetize(2, false, ByteArray(100)).forEach { (h, d) -> a.onShard(h, d, 10_000) }
         assertEquals(listOf(1, 2, 3), frames.map { it.id }); assertEquals(0, idrs)
+    }
+
+    private fun FrameAssembler.whole(id: Int, key: Boolean, at: Long, refresh: Boolean = false) = packetize(id, key, ByteArray(100), refresh = refresh).forEach { (h, d) -> onShard(h, d, at) }
+
+    @Test fun aCompleteKeyFrameWaitsForNothing() {
+        a.rttUs = 300_000
+        a.whole(1, true, 0)
+        packetize(2, false, ByteArray(5000)).take(1).forEach { (h, d) -> a.onShard(h, d, 10_000) } // broken
+        a.whole(3, false, 20_000) // held behind it
+        // 4 sent nothing at all
+        a.whole(5, true, 30_000)
+        assertEquals(listOf(1, 5), frames.map { it.id })
+        assertEquals("2, 3 and 4", 3, a.dropped)
+        assertEquals("a key frame is here: none is asked for", 0, idrs)
+        a.whole(6, false, 40_000)
+        a.tick(2_000_000)
+        assertEquals(listOf(1, 5, 6), frames.map { it.id }); assertEquals(0, idrs)
+    }
+
+    @Test fun aKeyFrameAfterALossOnARefreshingStreamAsksForNoSweep() {
+        a.whole(1, true, 0, refresh = true)
+        a.whole(3, true, 1_000, refresh = true) // 2 sent nothing
+        a.tick(1_000_000)
+        assertEquals(listOf(1, 3), frames.map { it.id }); assertEquals(0, idrs)
+        assertFalse(frames.last().conceal)
+    }
+
+    @Test fun aSweepAskedForTooSoonIsAskedForWhenItMayBe() {
+        val at = ArrayList<Long>(); var now = 0L
+        val b = FrameAssembler({}, { }, onRecover = { at += now })
+        b.rttUs = 20_000
+        fun tickTo(until: Long) { while (now < until) { now += 1_000; b.tick(now) } }
+        b.whole(1, true, 0, refresh = true)
+        b.whole(3, false, 1_000, refresh = true); tickTo(130_000)
+        assertEquals(1, at.size)
+        b.whole(5, false, 131_000, refresh = true); tickTo(300_000) // lost 120 ms later, too soon
+        assertEquals(1, at.size)
+        tickTo(at[0] + 251_000)
+        assertEquals("250 ms after the first", listOf(at[0], at[0] + 250_000), at)
+    }
+
+    @Test fun repeatedLossesDoNotHideThePictureForGood() {
+        a.whole(1, true, 0, refresh = true)
+        var hidden = 0; var most = 0
+        for (id in 2..180) {
+            val at = id * 16_667L
+            val before = frames.size
+            a.tick(at)
+            if (id % 10 != 5) a.whole(id, false, at, refresh = true)
+            for (f in frames.drop(before)) { hidden = if (f.conceal) hidden + 1 else 0; most = maxOf(most, hidden) }
+        }
+        assertTrue("hidden for $most frames", most in 10..60)
+    }
+
+    @Test fun onAFarPathSweepsAreGivenTheTimeTheyTake() {
+        val at = ArrayList<Long>(); var now = 0L; var hidden = 0L
+        val b = FrameAssembler({ frames += it; if (it.conceal && hidden == 0L) hidden = now }, { }, onRecover = { at += now })
+        b.rttUs = 400_000
+        b.whole(1, true, 0, refresh = true)
+        b.whole(3, false, 1_000, refresh = true)
+        while (now < 2_000_000) { now += 1_000; b.tick(now) }
+        assertEquals("round trip and 200 ms", 600_000L, at[1] - at[0])
+        b.whole(4, false, hidden + 990_000, refresh = true); assertTrue(frames.last().conceal)
+        b.whole(5, false, hidden + 1_010_000, refresh = true); assertFalse(frames.last().conceal)
+    }
+
+    @Test fun aLongGapIsAskedForWholeAndAHopelessOneNotAtAll() {
+        a.rttUs = 80_000
+        a.whole(1, true, 0)
+        a.whole(26, false, 1_000)
+        a.tick(5_000)
+        assertEquals((2..25).toList(), nacks.map { it.first })
+        for (id in 2..25) a.whole(id, false, 85_000)
+        assertEquals((1..26).toList(), frames.map { it.id })
+        nacks.clear()
+        a.whole(200, false, 100_000)
+        a.tick(110_000)
+        assertTrue(nacks.isEmpty())
+    }
+
+    @Test fun theQueueIsMeasuredWhenAFrameIsCompleteAndNotFromResends() {
+        val arrivals = ArrayList<Pair<Int, Long>>()
+        val b = FrameAssembler({ frames += it }, { }, onArrival = { arrivals += it.id to it.firstUs })
+        b.rttUs = 300_000
+        b.whole(1, true, 0)
+        val two = packetize(2, false, ByteArray(5000))
+        two.take(1).forEach { (h, d) -> b.onShard(h, d, 16_000) }
+        b.whole(4, false, 48_000) // 3 sent nothing; 4 waits for both
+        b.tick(60_000)
+        assertEquals(listOf(1), frames.map { it.id })
+        assertEquals("known while it still waits", listOf(1 to 0L, 4 to 48_000L), arrivals)
+        two.drop(1).forEach { (h, d) -> b.onShard(h, d, 360_000) }
+        b.whole(3, false, 361_000)
+        assertEquals(listOf(1, 2, 3, 4), frames.map { it.id })
+        assertEquals("not frame 3, which came 300 ms late", listOf(1, 4, 2), arrivals.map { it.first })
+    }
+
+    @Test fun at120FpsAFrameWaitsOutAFarResend() {
+        a.rttUs = 200_000
+        a.whole(1, true, 0)
+        val late = (2..34).map { packetize(it, false, ByteArray(5000)) }
+        late.forEachIndexed { i, f -> f.take(1).forEach { (h, d) -> a.onShard(h, d, i * 8_333L) } }
+        late.forEach { f -> f.drop(1).forEach { (h, d) -> a.onShard(h, d, 290_000) } }
+        assertEquals((1..34).toList(), frames.map { it.id }); assertEquals(0, a.dropped)
+    }
+
+    @Test fun repairTimesGoByTheSmallestOfTheLastFourRoundTrips() {
+        for (ms in listOf(30, 700, 650, 600)) a.onRtt(ms * 1000L)
+        assertEquals(30_000L, a.rttUs)
+        a.onRtt(500_000); assertEquals(500_000L, a.rttUs)
+        a.newRoute(); assertEquals("until it is measured", 500_000L, a.rttUs)
+        a.onRtt(900_000); assertEquals(900_000L, a.rttUs)
     }
 
     @Test fun recoveryFrameCountsFromH264AndHevc() {
@@ -402,6 +532,65 @@ class ReceiverTest {
         assertEquals("packets the report covers", pkts.size + 3, b.getShort(14).toInt())
     }
 
+    private fun report() = ByteBuffer.wrap(sentOf(Prs.REPORT).last().second)
+    private val nothing = ByteArray(5)
+
+    @Test fun aResendInALaterReportAndACopyDoNotHideLoss() {
+        r.step(0)
+        for (seq in 0..99) if (seq !in 10..19) fromHost(Header(if (seq == 0) Prs.VIDEO else Prs.CURSOR), nothing, 1_000, seq)
+        r.step(100_000)
+        assertEquals(100, report().getShort(4).toInt())
+        // The ten lost ones come now, while another ten of a hundred get lost; ten come twice.
+        for (seq in 10..19) fromHost(Header(Prs.CURSOR), nothing, 101_000, seq)
+        for (seq in 100..199) if (seq !in 150..159) fromHost(Header(Prs.CURSOR), nothing, 102_000, seq)
+        for (seq in 100..109) fromHost(Header(Prs.CURSOR), nothing, 103_000, seq)
+        r.step(200_000)
+        assertEquals(100, report().getShort(4).toInt())
+        assertEquals(100, report().getShort(14).toInt())
+    }
+
+    @Test fun packetNumbersGoOnPast31And32Bits() {
+        r.step(0)
+        for (n in 0 until 20) fromHost(Header(if (n == 0) Prs.VIDEO else Prs.CURSOR), nothing, 1_000, Int.MAX_VALUE - 9 + n)
+        r.step(100_000)
+        assertEquals(0, report().getShort(4).toInt()); assertEquals(20, report().getShort(14).toInt())
+        val w = SeqWindow(8)
+        assertEquals(listOf(0xFFFFFFFEL, 0xFFFFFFFFL, 0x100000000L, null, null, 0xFFFFFFFDL), listOf(-2, -1, 0, -1, 0, -3).map { w.accept(it) })
+        assertEquals("too old to tell", null, w.accept(-8))
+    }
+
+    @Test fun answersToPathTestsAreNotLoss() {
+        r.step(0)
+        fun answer(seq: Int, now: Long) = fromHost(Header(Prs.PROBE, flags = Prs.PATH_TEST), ByteBuffer.allocate(16).putLong(1).putLong(now - 1).array(), now, seq)
+        for (seq in 0..99) if (seq == 50) answer(seq, 1_000) else fromHost(Header(if (seq == 0) Prs.VIDEO else Prs.CURSOR), nothing, 1_000, seq)
+        r.step(100_000)
+        assertEquals(0, report().getShort(4).toInt())
+    }
+
+    @Test fun anotherNetworkForgetsThePathAndItsTimesAtOnce() {
+        var forgotten = 0
+        val sent = ArrayList<ByteArray>()
+        val pt = object : Transport {
+            override fun send(b: ByteArray) { sent += b }
+            override fun receive(buf: ByteArray, timeoutMs: Int) = -1
+            override fun lost(): Boolean { forgotten++; return false }
+            override fun close() {}
+        }
+        val rx = Receiver(pt, Crypt(key, 99), object : ReceiverListener { override fun onFrame(f: Frame) {} }, clock = { 0 })
+        var seq = 0
+        fun video(id: Int, now: Long, pathUs: Long) = packetize(id, id == 1, ByteArray(100), captureUs = now - pathUs).forEach { (h, d) ->
+            val p = host.seal(Crypt.HOST_TO_PHONE, h.copy(seq = seq++), d); rx.onPacket(p, p.size, now) }
+        fun queued() = ByteBuffer.wrap(sent.mapNotNull { host.open(Crypt.PHONE_TO_HOST, it) }.last { it.first.typ == Prs.REPORT }.second).getShort(12).toInt()
+        for (id in 1..10) video(id, id * 16_000L, 5_000)
+        rx.step(200_000)
+        rx.networkChanged()
+        rx.step(205_000); assertEquals(1, forgotten)
+        for (id in 11..20) video(id, 210_000 + id * 1_000L, 45_000) // 40 ms further away
+        rx.step(310_000)
+        assertEquals("the new path's usual delay is no queue", 0, queued())
+        assertEquals(1, forgotten)
+    }
+
     @Test fun measuresRttFromProbeEcho() {
         assertTrue(r.audioCaptureToLocalUs(50_000_000L) == null)
         r.step(1_000_000) // probe t=1_000_000
@@ -539,8 +728,9 @@ class ReceiverTest {
         r.watch(0); answer(1_000, 2_000)
         t.ownRelay = true
         r.networkChanged(); r.step(100_000)
-        r.watch(2_000_000); assertTrue(gone.isEmpty())
-        r.watch(2_700_000); assertEquals(listOf(true), gone)
+        // Another relay gets the time to open.
+        r.watch(4_500_000); assertTrue(gone.isEmpty())
+        r.watch(4_700_000); assertEquals(listOf(true), gone)
     }
 
     @Test fun aComputerThatWaitsKeepsTheStreamThroughAChangeOfNetworks() {

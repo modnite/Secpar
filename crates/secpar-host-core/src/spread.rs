@@ -16,6 +16,13 @@ const CLEAN: Duration = Duration::from_secs(10);
 /// Frames held up this long on the network, ms over the recent minimum, count as late.
 const LATE_MS: u16 = 5;
 
+/// How much earlier a frame of `packets` starts out to a viewer elsewhere. The link there takes longer
+/// for a larger one: 100 µs a packet at 100 Mbps. At most the 1.5 ms the frame is ready early anyway.
+/// On the local network it takes next to nothing, and starting early would make frames uneven.
+pub fn head_start(packets: usize) -> Duration {
+    Duration::from_micros((packets.saturating_sub(12) as u64 * 100).min(1_500))
+}
+
 /// Whether a client's REPORT says it is on a cable (byte 16, bit 1; absent from older clients).
 pub fn report_wired(report: &[u8]) -> bool {
     report.get(16).is_some_and(|flags| flags & 2 != 0)
@@ -149,6 +156,12 @@ mod tests {
         s.step(t, Seen { loss_permille: 4, ..seen() }, true);
         assert_eq!(run(&s, &mut t, 9, seen(), true), 3);
         assert_eq!(run(&s, &mut t, 30, seen(), true), 1);
+    }
+
+    #[test]
+    fn larger_frames_leave_a_little_earlier() {
+        let us = |n| head_start(n).as_micros();
+        assert_eq!((us(0), us(12), us(17), us(27), us(500)), (0, 0, 500, 1_500, 1_500));
     }
 
     #[test]

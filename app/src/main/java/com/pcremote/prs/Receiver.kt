@@ -76,9 +76,9 @@ class Receiver(
     private val input = InputSender()
     private val moves = MovePace()
     private var cursorSeq = 0
-    private val assembler = FrameAssembler(::delivered, ::requestIdr, ::requestResend, onRecover = ::requestSweep)
+    private val assembler = FrameAssembler(::delivered, ::requestIdr, ::requestResend, onRecover = ::requestSweep, onArrival = { queue.add(it.header.captureUs, it.firstUs) })
     private val queue = QueueDelay()
-    private var queuePath = 0
+    private var path = 0
 
     private val _cursor = MutableStateFlow(Cursor(0, 0, false))
     val cursor: StateFlow<Cursor> = _cursor
@@ -108,9 +108,11 @@ class Receiver(
     private val clockSamples = java.util.ArrayDeque<ClockSample>()
     @Volatile private var clockReady = false
     @Volatile private var offsetUs = 0L // host clock − our clock
-    private var maxSeq = -1
-    private var periodStartSeq = -1
-    private var periodReceived = 0
+    private val seqs = SeqWindow()
+    private var counting = false
+    private var maxSeq = 0L
+    private var periodStartSeq = 0L
+    private var periodReceived = 0L
     private var lossPermille = 0
     private var statExpected = 0L
     private var statMissing = 0L
@@ -141,7 +143,7 @@ class Receiver(
     private var pathTestAtUs = 0L
     private var switchedAtUs = Long.MIN_VALUE / 2
     /** Path-test answers that left a hole in the packet numbers, or will: not packets lost on the way here. */
-    private var testHoles = 0
+    private var testHoles = 0L
     // Whether the path still works, see [watch].
     private var startedUs: Long? = null
     private var heardUs: Long? = null
@@ -309,12 +311,13 @@ class Receiver(
 
     internal fun onPacket(buf: ByteArray, len: Int, nowUs: Long) {
         val (h, plain) = crypt.open(Crypt.HOST_TO_PHONE, buf, len) ?: run { invalidPackets++; return }
+        val n = seqs.accept(h.seq) ?: return // came twice
         // A path-test reply came on the other path: timed, but the stream stays where it is.
         if (h.typ == Prs.PROBE && (h.flags and Prs.PATH_TEST) != 0) {
             // Its number is one of the stream's. One that comes ahead, or after its report went out, leaves a hole there.
-            if (maxSeq >= 0) {
-                if (h.seq - maxSeq > 0) testHoles = if (transport.directPaths().isEmpty()) 1 else testHoles + 1
-                else if (h.seq - periodStartSeq > 0) { periodReceived++; testHoles = 0 }
+            if (counting) {
+                if (n > maxSeq) testHoles = if (transport.directPaths().isEmpty()) 1 else testHoles + 1
+                else if (n > periodStartSeq) { periodReceived++; testHoles = 0 }
             }
             if (plain.size >= 16) {
                 val echo = ByteBuffer.wrap(plain).getLong(8)
@@ -328,17 +331,16 @@ class Receiver(
         // While searching, packets still on their way over the old path prove nothing: only an answer to a probe sent since does.
         val answers = h.typ == Prs.PROBE && plain.size >= 16 && ByteBuffer.wrap(plain).getLong(8).let { it != 0L && it >= (searchUs ?: 0L) }
         if (searchUs == null || answers) transport.confirm()
+        transport.pathId().let { if (it != path) { path = it; forgetTimes() } }
         if (answers) { answeredUs = nowUs; unansweredUs = nowUs; searchUs = null; relayLeft = false; movedUs = null }
         // What changed on the screen meanwhile never came, and a still screen sends nothing that would show it.
         heardUs.let { if (it == null) unansweredUs = nowUs else if (nowUs - it >= 1_000_000) requestSweep() }
         heardUs = nowUs
         // Loss counts from the first video packet: before that the host punches to several
         // addresses, and those PROBEs' sequence numbers never reach us (they'd look like loss).
-        if (maxSeq < 0 && (h.typ == Prs.VIDEO || h.typ == Prs.FEC)) { maxSeq = h.seq; periodStartSeq = h.seq - 1 }
-        if (maxSeq >= 0) {
-            if (h.seq - maxSeq > 0) maxSeq = h.seq
-            periodReceived++
-        }
+        if (!counting && (h.typ == Prs.VIDEO || h.typ == Prs.FEC)) { counting = true; maxSeq = n; periodStartSeq = n - 1 }
+        // A resent packet carries its first number: counted in a later report, it hid as much real loss.
+        if (counting && n > periodStartSeq) { maxSeq = maxOf(maxSeq, n); periodReceived++ }
         statBytes += len
         when (h.typ) {
             Prs.VIDEO, Prs.FEC -> { lastVideoUs = nowUs; assembler.onShard(h, plain, nowUs) }
@@ -374,7 +376,7 @@ class Receiver(
                     followCam(nowUs, reached, lost)
                     delay.answer(nowUs, rttUs, plain)
                     paths.current((rttUs / 1000).toInt())
-                    assembler.rttUs = rttUs
+                    assembler.onRtt(rttUs)
                     // A lifetime minimum freezes the clock estimate after an
                     // unusually fast probe. Host/phone clock drift and changed
                     // routes must not make live audio permanently look stale.
@@ -440,7 +442,8 @@ class Receiver(
             listener.onSilent()
         }
         val answered = answeredUs
-        // The relay was opened for the address this device had before: a new stream opens a new one.
+        // The relay was opened for the address this device had before. Another one is opened meanwhile;
+        // if that brings no answer either, a new stream does, before the host gives this one up (5 s).
         val roaming = roams && movedUs != null
         val gone = if (roaming) ROAM_US else GONE_US
         val relayGone = !roaming && relayLeft && searchUs?.let { nowUs - it >= RELAY_GONE_US } == true
@@ -453,7 +456,14 @@ class Receiver(
     private fun search(nowUs: Long): Boolean {
         searchUs = nowUs
         lastProbeUs = Long.MIN_VALUE / 2
+        forgetTimes()
         return transport.lost()
+    }
+
+    /** Another path has its own round trip and its own usual delay. */
+    private fun forgetTimes() {
+        paths.clear(); direct.clear(); queue.reset(); assembler.newRoute()
+        rttLeastUs = Long.MAX_VALUE; camRate = null
     }
 
     @Volatile private var newPath = false
@@ -490,17 +500,18 @@ class Receiver(
     }
 
     private fun report() {
-        var expected = 0
-        if (maxSeq >= 0) {
+        var expected = 0L
+        if (counting) {
             expected = maxSeq - periodStartSeq
             minOf(testHoles, expected - periodReceived).takeIf { it > 0 }?.let { testHoles -= it; periodReceived += it }
-            if (expected > 0) { statExpected += expected; statMissing += (expected - periodReceived).coerceAtLeast(0) }
-            lossPermille = if (expected <= 0) 0 else ((expected - periodReceived).coerceAtLeast(0) * 1000L / expected).toInt().coerceAtMost(1000)
+            statExpected += expected; statMissing += expected - periodReceived
+            lossPermille = if (expected == 0L) 0 else ((expected - periodReceived) * 1000 / expected).toInt()
             if (expected > periodReceived) lostAtUs = lastReportUs
             periodStartSeq = maxSeq; periodReceived = 0
         }
         val queueMs = queue.takeMs()
-        send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt(), queueMs, expected, !soundOn, wired,
+        assembler.full = queueMs >= FrameAssembler.FULL_MS
+        send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt(), queueMs, expected.coerceAtMost(65_535).toInt(), !soundOn, wired,
             twice = lostAtUs?.let { lastReportUs - it < PairedSound.TWICE_FOR_US } == true))
         transport.onArrivals(0, 0)
         listener.onLink(maxOf(lossPermille, (upLoss.pct() * 10).toInt()), queueMs, (rttUs / 1000).toInt())
@@ -513,8 +524,6 @@ class Receiver(
             jitterUs += (kotlin.math.abs(d) - jitterUs) / 16
         }
         prevArrival = f.receivedUs; prevCapture = f.header.captureUs
-        transport.pathId().let { if (it != queuePath) { queuePath = it; queue.reset() } }
-        queue.add(f.header.captureUs, f.firstUs)
         delay.frame(f.receivedUs, f.header.captureUs)
         lastFrameId = f.id; statFrames++
         listener.onFrame(f)
@@ -534,7 +543,7 @@ class Receiver(
         private const val GONE_US = 7_000_000L
         /** After a change of networks, with a computer that keeps the stream for 12 s. */
         private const val ROAM_US = 11_000_000L
-        private const val RELAY_GONE_US = 2_500_000L
+        private const val RELAY_GONE_US = 4_500_000L
         private const val NEVER_US = 20_000_000L
         /** H.264 pictures that wait to be sent, at most. */
         private const val CAM_LINE = 8

@@ -2,8 +2,9 @@
 //! controller only sees its own path, so two remote viewers (a phone and a laptop on the same
 //! office network, owner 2026-12-11) each climbed into the room the other needed, the host's
 //! upload queued, and both lost packets and resent hundreds every 10 s. When a remote stream
-//! cuts for congestion while another remote stream runs, the total they were sending becomes a
-//! shared ceiling: no stream climbs past it, and one above its fair share comes down to it so the
+//! cuts for congestion while another remote stream's path is strained too, the total they were
+//! sending becomes a shared ceiling (one viewer on a thin line of its own says nothing about the
+//! upload, and held the others back): no stream climbs past it, and one above its fair share comes down to it so the
 //! other gets room. The ceiling rises 5% a second while nobody queues, and goes once no stream
 //! is held by it. Streams on the local network never share it.
 
@@ -17,6 +18,8 @@ use crate::bitrate::FLOOR_KBPS;
 const OPEN_PER_SECOND: f64 = 1.05;
 /// A stream that hasn't reported for this long has ended.
 const GONE: Duration = Duration::from_secs(5);
+/// A full upload link shows on every stream that leaves through it within this long.
+const TOGETHER: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub struct Uplink {
@@ -35,6 +38,8 @@ struct Entry {
     kbps: u32,
     remote: bool,
     seen: Instant,
+    /// When its path last showed queueing or heavy loss.
+    strained: Option<Instant>,
 }
 
 impl Uplink {
@@ -50,10 +55,12 @@ impl Uplink {
     }
 
     /// One stream's report: its wanted kbps, whether it leaves the local network, and whether it
-    /// just cut for congestion. Returns the kbps it may send.
-    fn report(&self, id: u64, kbps: u32, remote: bool, congested: bool, now: Instant) -> u32 {
+    /// just cut for congestion; `strained`: its path shows queueing or heavy loss. Returns the kbps
+    /// it may send.
+    fn report(&self, id: u64, kbps: u32, remote: bool, congested: bool, strained: bool, now: Instant) -> u32 {
         let mut s = self.state.lock().unwrap();
-        s.streams.insert(id, Entry { kbps, remote, seen: now });
+        let strained = if strained { Some(now) } else { s.streams.get(&id).and_then(|e| e.strained) };
+        s.streams.insert(id, Entry { kbps, remote, seen: now, strained });
         s.streams.retain(|_, e| now.saturating_duration_since(e.seen) < GONE);
         let remotes: Vec<(u64, u32)> = s.streams.iter().filter(|(_, e)| e.remote).map(|(&i, e)| (i, e.kbps)).collect();
         if !remote || remotes.len() < 2 {
@@ -63,7 +70,8 @@ impl Uplink {
             return kbps;
         }
         let total: f64 = remotes.iter().map(|&(_, k)| k as f64).sum();
-        if congested {
+        let others_too = s.streams.iter().any(|(&i, e)| i != id && e.remote && e.strained.is_some_and(|t| now.saturating_duration_since(t) < TOGETHER));
+        if congested && others_too {
             // The total after this stream's cut is what the link carries for now.
             let c = s.ceiling.map_or(total, |(c, _)| c.min(total));
             s.ceiling = Some((c, now));
@@ -104,12 +112,12 @@ pub struct Share {
 }
 
 impl Share {
-    pub fn report(&self, kbps: u32, remote: bool, congested: bool) -> u32 {
-        self.uplink.report(self.id, kbps, remote, congested, Instant::now())
+    pub fn report(&self, kbps: u32, remote: bool, congested: bool, strained: bool) -> u32 {
+        self.uplink.report(self.id, kbps, remote, congested, strained, Instant::now())
     }
     #[cfg(test)]
     fn report_at(&self, kbps: u32, remote: bool, congested: bool, now: Instant) -> u32 {
-        self.uplink.report(self.id, kbps, remote, congested, now)
+        self.uplink.report(self.id, kbps, remote, congested, congested, now)
     }
 }
 
@@ -144,7 +152,7 @@ mod tests {
         let u = uplink();
         let (a, b) = (u.join(), u.join());
         let t = Instant::now();
-        a.report_at(14_000, true, false, t);
+        a.uplink.report(a.id, 14_000, true, false, true, t); // a's packets queue as well
         b.report_at(4_000, true, false, t);
         // b queues and cuts to 3000: 17 Mbps is what the link carries
         assert_eq!(b.report_at(3_000, true, true, t), 3_000);
@@ -164,9 +172,27 @@ mod tests {
         let u = uplink();
         let (a, b) = (u.join(), u.join());
         let t = Instant::now();
-        a.report_at(4_000, true, false, t);
+        a.uplink.report(a.id, 4_000, true, false, true, t);
         b.report_at(8_000, true, true, t); // ceiling 12 Mbps
         assert_eq!(a.report_at(10_000, true, false, t), 6_000, "fair share: half of 12");
+    }
+
+    #[test]
+    fn a_viewer_on_a_thin_line_of_its_own_holds_nobody_back() {
+        let u = uplink();
+        let (good, thin) = (u.join(), u.join());
+        let t = Instant::now();
+        good.report_at(20_000, true, false, t);
+        for i in 0..100u64 {
+            let now = t + Duration::from_millis(i * 100);
+            thin.report_at(4_000, true, i % 3 == 0, now);
+            assert_eq!(good.report_at(20_000 + i as u32 * 100, true, false, now), 20_000 + i as u32 * 100);
+        }
+        // The good one's packets queue too: now it is the upload.
+        let now = t + Duration::from_secs(10);
+        good.uplink.report(good.id, 30_000, true, false, true, now);
+        thin.report_at(4_000, true, true, now);
+        assert_eq!(good.report_at(36_000, true, false, now), 30_000);
     }
 
     #[test]

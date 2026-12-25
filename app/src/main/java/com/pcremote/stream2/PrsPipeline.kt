@@ -74,6 +74,7 @@ class PrsPipeline(
     /** The stream this is, for addresses that follow it. */
     val session = ready.session
     private var relayWorker: Thread? = null
+    private var keeper: RelayKeeper? = null
 
     init {
         val direct = agentHost.takeIf { it != RELAY_HOST }?.let { StunMsg.parseHostPort("$it:${ready.port}") }
@@ -95,7 +96,7 @@ class PrsPipeline(
             override fun onFrame(f: Frame) { if (ofFormat(f.header.codec, shown.codec)) decoder.submit(f) }
             override fun onAudio(a: AudioPacket) = audio.play(a)
             override fun onBye() { if (!closed) onEnded() }
-            override fun onSilent() = this@PrsPipeline.onSilent()
+            override fun onSilent() { keeper?.pathLost(); this@PrsPipeline.onSilent() }
             override fun onGone(answered: Boolean) = this@PrsPipeline.onGone(answered)
             override fun onStats(stats: Stats) {
                 kbps = stats.kbps
@@ -118,40 +119,32 @@ class PrsPipeline(
         receiver.camSpare = camSpare
         audio = AudioPlayer(receiver::audioCaptureToLocalUs)
         decoder = newDecoder(ready)
+        val remote = direct == null || guestTurn != null
+        if (relay != null || guestTurn != null) {
+            // The host doesn't pace or cap a stream through a relay it wasn't told about.
+            val told = java.util.concurrent.atomic.AtomicReference<InetSocketAddress?>()
+            fun announce() { sock.relayAddress?.let { a -> StunMsg.hostPort(a)?.let { if (!closed) { told.set(a); Log.i(TAG, "relaying via TURN at $it"); sendAgent(Msg.StreamCand(it)) } } } }
+            sock.beforeRelay = { if (told.get() != sock.relayAddress) announce() }
+            val k = RelayKeeper(if (remote) 700L else 2_500L, pathProbe, sock::confirmed, { sock.viaRelay }, { sock.relayAddress != null },
+                open = { openRelay(relay, guestTurn) }, drop = sock::dropRelay, announce = ::announce)
+            keeper = k
+            sock.relayLost = k::relayLost
+            relayWorker = thread(name = "pcr-turn-start") { try { k.run() } catch (_: InterruptedException) { } }
+        }
         thread(name = "pcr-rx", priority = Thread.MAX_PRIORITY) {
             runCatching { audio.prepare() }.onFailure { Log.w(TAG, "Audio preparation failed", it) }
             if (!closed) receiver.run()
         }
-        val remote = direct == null || guestTurn != null
-        if (relay != null || guestTurn != null) relayWorker = thread(name = "pcr-turn-start") {
-            val forTest: Boolean
-            try {
-                val wait = if (remote) 700L else 2_500L
-                Thread.sleep(wait)
-                // A host that answers path-test probes can time both paths while streaming direct.
-                forTest = sock.confirmed()
-                if (forTest) {
-                    if (!pathProbe) return@thread
-                    Thread.sleep(8_000 - wait)
-                    if (closed || sock.viaRelay) return@thread
-                }
-                for (fresh in listOf(false, true)) {
-                    val t = guestTurn ?: relay?.let { TurnCreds.fetch(it, fresh) } ?: run { Log.i(TAG, "no TURN relay configured"); return@thread }
-                    if (closed) return@thread
-                    val relayed = sock.openRelay(t)
-                    if (relayed != null) {
-                        // Told to the host only when there is no direct path: it would open its relay too.
-                        if (forTest || sock.confirmed()) { Log.i(TAG, "relay open for path timing"); return@thread }
-                        StunMsg.hostPort(relayed)?.let { if (!closed) { Log.i(TAG, "relaying via TURN at $it"); sendAgent(Msg.StreamCand(it)) } }
-                        return@thread
-                    }
-                    if (guestTurn != null || closed) break
-                }
-                Log.w(TAG, "TURN allocation failed")
-            } catch (_: InterruptedException) {
-                return@thread
-            }
+    }
+
+    private fun openRelay(relay: RelayInfo?, guestTurn: com.pcremote.remote.TurnServer?) {
+        for (fresh in listOf(false, true)) {
+            val t = guestTurn ?: relay?.let { TurnCreds.fetch(it, fresh) } ?: return Unit.also { Log.i(TAG, "no TURN relay configured") }
+            if (closed) return
+            if (sock.openRelay(t) != null) { Log.i(TAG, "relay open"); return }
+            if (guestTurn != null || closed) break
         }
+        Log.w(TAG, "TURN allocation failed")
     }
 
     private fun newDecoder(r: Msg.StreamReady): VideoDecoder {
@@ -277,33 +270,22 @@ class PrsPipeline(
 
     /**
      * This device moved to another network. A computer that waits for it ([roams]) hears the new public
-     * address, and the new relay's when no direct way opens; the same stream goes on.
+     * address, and from [keeper] the new relay's; the same stream goes on.
      */
     fun networkChanged() {
         receiver.networkChanged()
+        keeper?.networkChanged()
         if (!roams) return
         val move = moves.incrementAndGet()
         offers = emptyList()
         thread(name = "pcr-moved") {
             fun over() = closed || moves.get() != move
-            val began = System.nanoTime()
             // The new network can take a moment before it answers.
             for (i in 1..4) {
                 val a = PeerSocket.CLOUDFLARE_STUN?.let(sock::publicNow)
                 if (over()) return@thread
                 if (a != null) { offer(Msg.StreamCand(a, public = true)); break }
                 Thread.sleep(300)
-            }
-            Thread.sleep((RELAY_AFTER_MOVE_MS - (System.nanoTime() - began) / 1_000_000).coerceAtLeast(0))
-            if (over() || !receiver.searching) return@thread
-            sock.dropRelay()
-            for (fresh in listOf(false, true)) {
-                val t = guestTurn ?: relay?.let { TurnCreds.fetch(it, fresh) } ?: return@thread
-                if (over() || !receiver.searching) return@thread
-                val at = sock.openRelay(t)?.let(StunMsg::hostPort)
-                if (over()) return@thread
-                if (at != null) { Log.i(TAG, "relaying via TURN at $at after the move"); offer(Msg.StreamCand(at)); return@thread }
-                if (guestTurn != null) return@thread
             }
         }
     }
@@ -346,6 +328,7 @@ class PrsPipeline(
     override fun close() {
         closed = true
         files.close()
+        keeper?.close()
         relayWorker?.interrupt()
         relayWorker = null
         decoder.release()
@@ -359,8 +342,6 @@ class PrsPipeline(
 
     private companion object {
         const val TAG = "PcrPipeline"
-        /** How long a new network gets to find a direct way before the relay opens. */
-        const val RELAY_AFTER_MOVE_MS = 2_500L
         /** Bluetooth's delay with the usual codecs, when the device doesn't tell it. */
         const val USUAL_BLUETOOTH_MS = 180
     }
