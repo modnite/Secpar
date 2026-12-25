@@ -198,7 +198,7 @@ A host spreads a frame's packets over 3 ms. When the client says it is on a cabl
 - A client asks for a refresh sweep as soon as a request for lost packets has gone unanswered for a round trip and a quarter (at least 60 ms, at most 200 ms), not only when it gives the frame up. When three or more frames already wait behind a lost one, it asks for a key frame instead, which is quicker. Above 100 ms of round trip, and for two minutes after a request went unanswered, the second request follows the first after 40 ms, unless packets queue on the way.
 - Resends through a relay leave on their own thread. Live video, input and reports don't wait for them.
 - A NACK for packets the host no longer has is answered with a refresh or a key frame at once. So is one that would take resends past half the bitrate, or a fifth while the link may be full (saved up over half a second): there they only add to the queue.
-- A viewer left alone gets the size and frame rate it asked for when it joined.
+- With its own encoder, a viewer has the size and frame rate it asked for, also when it changes them while others watch. The host still captures the screen once. Two viewers who share an encoder both get the picture of whoever joined first; the other gets its own picture once it has an encoder alone, with a new `stream.ready`. On a Linux host whose driver gives no picture for a second size, everyone gets the first one's.
 
 ## Packet priority
 

@@ -368,7 +368,7 @@ async fn open_capture(portal: &Arc<Portal>, options: &Options, codecs: Vec<Strin
         "hevc" => Codec::Hevc,
         _ => return Err("Unsupported negotiated codec".into()),
     };
-    let info = group::Info { codec, codec_name, size: capture.size(), fps: capture.fps(), packed: capture.packed(), no_colour: chroma444 && !capture.packed(), known_slow, software: busy::software(capture.encoder_name()) };
+    let info = group::Info { codec, codec_name, size: capture.size(), native: capture.native(), fps: capture.fps(), packed: capture.packed(), no_colour: chroma444 && !capture.packed(), known_slow, software: busy::software(capture.encoder_name()) };
     Ok((capture, info))
 }
 impl Stream {
@@ -413,8 +413,11 @@ impl Stream {
         let (capture, info) = match &join {
             // Its own encoder carries its own colour; the video thread says so if it turns out otherwise.
             Some((_, info)) => {
+                let mut info = info.clone();
+                info.packed = false;
+                group::own_picture(&mut info, (options.width, options.height), options.fps);
                 let (packed, _) = secpar_host_core::bitrate::full_colour_for(options.chroma444, options.kbps, info.size, info.fps, info.no_colour);
-                (None, group::Info { packed, ..info.clone() })
+                (None, group::Info { packed, ..info })
             }
             None => {
                 secpar_host_core::known::on(&busy::gpus(&options.encoder));
@@ -729,9 +732,7 @@ impl Stream {
                 reflexive,
             ),
         };
-        // A viewer that joins gets the size and frame rate already running. Its own wait here until it
-        // has the picture alone: it kept the first viewer's for good after that one had left.
-        let resize = Arc::new(Mutex::new(join.as_ref().map(|_| (options.width, options.height))));
+        let resize = Arc::new(Mutex::new(None));
         let rate = Arc::new(Mutex::new(None::<Rate>));
         // Its own thread paces this viewer's packets out, so a slow one never holds up the others.
         let (send, packets_rx) = std::sync::mpsc::sync_channel::<group::Outgoing>(3);
@@ -758,7 +759,8 @@ impl Stream {
             max_kbps: options.kbps,
             chroma444: options.chroma444,
             smooth: options.smooth,
-            fps_asked: join.is_some().then_some(options.fps),
+            fps_asked: None,
+            wants: ((options.width, options.height), options.fps),
             send,
             announced: ((width, height), info.packed, fps),
             started: false,
