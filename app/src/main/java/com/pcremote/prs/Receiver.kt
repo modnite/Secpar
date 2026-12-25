@@ -19,6 +19,8 @@ interface Transport {
     fun sendOther(b: ByteArray) {}
     /** Moves sending to our relay; arrivals on the old one don't move it back for a moment. */
     fun switchPath() {}
+    /** The computer's address while the stream runs straight to it over the internet and [otherPathReady]. */
+    fun farPeer(): java.net.InetSocketAddress? = null
     /** While the stream runs through a relay: the computer's own addresses, to get back to a direct path. */
     fun directPaths(): List<java.net.InetSocketAddress> = emptyList()
     fun sendDirect(b: ByteArray, to: java.net.InetSocketAddress) {}
@@ -140,6 +142,9 @@ class Receiver(
     @Volatile var cam264 = false
     private val paths = PathTimes()
     private val direct = DirectTimes()
+    private val lossy = Lossy()
+    /** The direct address the stream left because it lost packets. */
+    private var leftPath: java.net.InetSocketAddress? = null
     private var pathTestAtUs = 0L
     private var switchedAtUs = Long.MIN_VALUE / 2
     /** Path-test answers that left a hole in the packet numbers, or will: not packets lost on the way here. */
@@ -314,16 +319,22 @@ class Receiver(
         val n = seqs.accept(h.seq) ?: return // came twice
         // A path-test reply came on the other path: timed, but the stream stays where it is.
         if (h.typ == Prs.PROBE && (h.flags and Prs.PATH_TEST) != 0) {
+            val relayed = transport.directPaths().isNotEmpty()
+            val source = transport.directSource()
+            // Answers from the other path are expected holes since their test went out; the rest aren't.
+            val other = relayed == (source != null)
+            val ours = plain.size >= 16 && lossy.answer(ByteBuffer.wrap(plain).getLong(8), other)
+            val counted = other && (ours || !relayed)
             // Its number is one of the stream's. One that comes ahead, or after its report went out, leaves a hole there.
             if (counting) {
-                if (n > maxSeq) testHoles = if (transport.directPaths().isEmpty()) 1 else testHoles + 1
-                else if (n > periodStartSeq) { periodReceived++; testHoles = 0 }
+                if (n > maxSeq) testHoles = if (counted) maxOf(testHoles, 1) else testHoles + 1
+                else if (n > periodStartSeq) { periodReceived++; if (counted && testHoles > 0) testHoles-- }
             }
             if (plain.size >= 16) {
                 val echo = ByteBuffer.wrap(plain).getLong(8)
                 if (echo != 0L && nowUs - echo in 0..10_000_000) {
                     val ms = ((nowUs - echo) / 1000).toInt()
-                    if (transport.directPaths().isEmpty()) paths.other(ms) else transport.directSource()?.let { direct.answer(it, ms) }
+                    if (relayed) source?.let { direct.answer(it, ms) } else if (source == null) paths.other(ms)
                 }
             }
             return
@@ -463,6 +474,7 @@ class Receiver(
     /** Another path has its own round trip and its own usual delay. */
     private fun forgetTimes() {
         paths.clear(); direct.clear(); queue.reset(); assembler.newRoute()
+        lossy.moved(); leftPath = null
         rttLeastUs = Long.MAX_VALUE; camRate = null
     }
 
@@ -474,26 +486,42 @@ class Receiver(
     private fun testPaths(nowUs: Long) {
         if (newPath) { newPath = false; pathTestAtUs = nowUs - 60_000_000 }
         if (!pathTest || nowUs - switchedAtUs < 10_000_000) return
+        // Several of these can be on their way at once.
+        fun hole() { testHoles = maxOf(testHoles, minOf(testHoles + 1, 2 + rttUs / Lossy.TEST_EVERY_US)) }
         fun probe() = ByteBuffer.allocate(16).putLong(nowUs).putLong(peerT).array()
         fun test(send: (ByteArray) -> Unit) = synchronized(sendLock) { upLoss.sentTest(seq); send(crypt.seal(Crypt.PHONE_TO_HOST, Header(Prs.PROBE, flags = Prs.PATH_TEST, seq = seq++), probe())) }
         val own = transport.directPaths()
+        // A direct path that loses packets, and the relay beside it; on the relay, the path that was left.
+        val left = leftPath
+        val far = if (own.isEmpty()) transport.farPeer() else null
+        if ((if (left != null) own.isNotEmpty() else far != null) && lossy.testDue(nowUs)) {
+            lossy.sent(nowUs)
+            hole()
+            (left ?: far)?.let { to -> test { transport.sendDirect(it, to) } }
+            if (left == null) test(transport::sendOther)
+        }
+        var forLoss = false
         if (own.isNotEmpty()) {
             if (nowUs - pathTestAtUs >= direct.everyUs) {
                 pathTestAtUs = nowUs
                 direct.round()
                 for (to in own.take(8)) test { transport.sendDirect(it, to) }
             }
-            transport.switchDirect(paths.currentMs()?.let(direct::good) ?: return)
+            transport.switchDirect(paths.currentMs()?.let(direct::good)?.takeIf { lossy.mayReturn(nowUs) } ?: return)
         } else {
             if (nowUs - pathTestAtUs < 1_000_000 || !transport.otherPathReady()) return
             pathTestAtUs = nowUs
-            testHoles = 1
+            hole()
+            paths.test()
             test(transport::sendOther)
-            if (!paths.otherFaster()) return
+            forLoss = far != null && !paths.otherFaster() && paths.otherClose() && lossy.leave(nowUs, _stats.value.kbps / 1000f)
+            if (!forLoss && !paths.otherFaster()) return
             transport.switchPath()
         }
         switchedAtUs = nowUs
-        paths.clear(); direct.clear()
+        path = transport.pathId()
+        forgetTimes()
+        if (forLoss) { lossy.left(nowUs); leftPath = far; runCatching { Log.i("PcrReceive", "left the direct path: it kept losing packets") } }
         // A normal probe on the new path moves the host's stream there.
         lastProbeUs = nowUs
         send(Header(Prs.PROBE), probe())
@@ -505,6 +533,7 @@ class Receiver(
             expected = maxSeq - periodStartSeq
             minOf(testHoles, expected - periodReceived).takeIf { it > 0 }?.let { testHoles -= it; periodReceived += it }
             statExpected += expected; statMissing += expected - periodReceived
+            lossy.report(lastReportUs, expected, expected - periodReceived, (assembler.dropped + assembler.concealed).toLong())
             lossPermille = if (expected == 0L) 0 else ((expected - periodReceived) * 1000 / expected).toInt()
             if (expected > periodReceived) lostAtUs = lastReportUs
             periodStartSeq = maxSeq; periodReceived = 0

@@ -270,8 +270,10 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
         val to = peer ?: return
         beforeRelay()
         moveTo(to, relay = true)
-        Log.i(TAG, "switched to the relay: it answered faster")
+        Log.i(TAG, "switched to the relay")
     }
+
+    override fun farPeer() = peer?.takeIf { otherPathReady() && remote() }
 
     override fun directPaths() = if (relayed()) targets.filter { it !in hostRelays } else emptyList()
 

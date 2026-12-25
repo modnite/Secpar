@@ -104,6 +104,12 @@ The phone stores it with the paired PC.
 Carrier NATs can give the same PC (or phone) a different public IP for different destinations. A TURN permission is per exact IP, so the relay must talk relay-to-relay. Cloudflare routes that internally.
 - **Phone:** without an authenticated packet for as long as above, the phone allocates (below) and sends `stream.cand` with its relayed address. If a direct path was found meanwhile, the allocation stays open unannounced, to time the relay. Reached through the Worker, the phone fetches its credentials before it asks for the stream, and keeps them for an hour per computer.
 - **Back to direct:** while the stream is relayed (through either side's relay) and the host lists `pathprobe`, the phone sends a path-test PROBE to each of the host's own candidates every second, every 5 s once ten rounds went unanswered. An address that answers three rounds in a row, with a median at most 30 % or 15 ms over the relay's, takes over.
+- **Leaving a direct path that loses packets:** while a direct path outside the local network loses 1% or
+  more, the client sends the same path-test PROBE over it and over its relay five times a second. After a
+  minute with at least 2% loss, pictures that resends could not save, and a relay that is clearly cleaner
+  and not much slower, the stream moves to the relay (streams above 20 Mbps stay: a relay carries less).
+  It returns once the direct path has been clean for a minute, and stays on the relay twice as long after
+  each return, up to 16 minutes. No change on the host. `Lossy` in the client crate and in the Android app.
 - **Host:** on the first `stream.cand` while it has no relay, the host fetches credentials (`/v1/turn?role=host`) and allocates on its stream socket. It then:
   1. permits every phone candidate;
   2. sends `{"t":"stream.cand","c":"<host relayed ip:port>"}` to the phone over the agent;

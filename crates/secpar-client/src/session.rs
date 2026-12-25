@@ -458,6 +458,14 @@ impl PathTimes {
         let (cur, other) = (Self::median(&self.current) as u32, Self::median(&self.other) as u32);
         other * 10 < cur * 7 && cur >= other + 20
     }
+    /// The other path answers, and not much later than the current one.
+    fn other_close(&self) -> bool {
+        if self.current.len() < 5 || self.other.len() < 5 || self.unanswered > 2 {
+            return false;
+        }
+        let (cur, other) = (Self::median(&self.current) as u32, Self::median(&self.other) as u32);
+        other <= (cur * 13 / 10).max(cur + 30)
+    }
 }
 
 /// Whether a route goes through a relay: ours (`via`), or the host's by its address.
@@ -824,6 +832,8 @@ pub async fn run_with(
     let (mut rtt_least, mut mbps) = (u16::MAX, 0f32);
     let mut paths = PathTimes::default();
     let mut direct_paths = relay::DirectTimes::default();
+    // Leaving a direct path that loses packets, and the address the stream left that way.
+    let (mut lossy, mut left_path) = (crate::lossy::Lossy::default(), None::<SocketAddr>);
     let mut test_at = Instant::now();
     // After a switch, packets still on their way on the old path must not switch back.
     let mut switched_at: Option<Instant> = None;
@@ -1075,17 +1085,22 @@ pub async fn run_with(
                 stats_bytes=stats_bytes.saturating_add(packet.data.len() as u64);
                 let route=Some((packet.from,packet.relayed));
                 let test_reply=h.typ==Type::Probe && h.flags & secpar_stream::header::PATH_TEST!=0;
-                if !test_reply && peer.confirmed!=route && switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(2)) {peer.on_route(packet.from,packet.relayed);rtt_least=u16::MAX;paths=PathTimes::default();direct_paths=Default::default();crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if packet.relayed{"relay"}else{"direct"},start.elapsed().as_millis() as u64);events.emit(Event::Status(if relayed_by(&host_relays,(packet.from,packet.relayed)){"Relay"}else{"Direct"}.into()))?;}
+                if !test_reply && peer.confirmed!=route && switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(2)) {peer.on_route(packet.from,packet.relayed);rtt_least=u16::MAX;paths=PathTimes::default();direct_paths=Default::default();lossy.moved();left_path=None;crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if packet.relayed{"relay"}else{"direct"},start.elapsed().as_millis() as u64);events.emit(Event::Status(if relayed_by(&host_relays,(packet.from,packet.relayed)){"Relay"}else{"Direct"}.into()))?;}
                 // An answer to a path test says nothing about this path: a relay that still answered kept the
                 // stream on a direct path that was gone.
                 if !test_reply {last_packet=Instant::now();if !packet.relayed {lan_access::worked(packet.from);}}
                 received_authenticated=true;
                 if high_seq.is_none() && matches!(h.typ,Type::Video|Type::Fec){report_base=h.seq;high_seq=Some(h.seq);}
                 if test_reply {
+                    let over_relay=|c|relayed_by(&host_relays,c);
+                    // Answers from the other path are expected holes since their test went out; the rest aren't.
+                    let other=peer.confirmed.is_some_and(|c|over_relay(c)!=over_relay((packet.from,packet.relayed)));
+                    let ours=plain.get(8..16).is_some_and(|t|lossy.answer(u64::from_be_bytes(t.try_into().unwrap()),other));
+                    let counted=other && (ours || packet.relayed);
                     // Its number is one of the stream's. One that comes ahead, or after its report went out, leaves a hole there.
                     if let Some(high)=high_seq {
-                        if h.seq>high {test_holes=if packet.relayed {1} else {test_holes+1};}
-                        else if h.seq>report_base {received=received.saturating_add(1);test_holes=0;}
+                        if h.seq>high {test_holes=if counted {test_holes.max(1)} else {test_holes+1};}
+                        else if h.seq>report_base {received=received.saturating_add(1);test_holes-=(counted && test_holes>0) as u32;}
                     }
                 } else if let Some(high)=high_seq.as_mut(){*high=(*high).max(h.seq);
                     // A resent packet carries its first number: counted, it hid as much real loss.
@@ -1110,7 +1125,7 @@ pub async fn run_with(
                             else{events.emit(Event::Audio{sound,received_at:Instant::now()})?;}
                         }
                     },
-                    Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{let ms=((now-echo)/1000).min(u16::MAX as u64) as u16;if !packet.relayed && peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)){if !host_relays.contains(&packet.from){direct_paths.answer(packet.from,ms);}}else{paths.other(ms);}}},
+                    Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{let ms=((now-echo)/1000).min(u16::MAX as u64) as u16;if !packet.relayed && peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)){if !host_relays.contains(&packet.from){direct_paths.answer(packet.from,ms);}}else if packet.relayed{paths.other(ms);}}},
                     Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let (sent,lost)=up_loss.on_answer(&plain[16..]);if let Some(change)=peer.marks.report(&peer.socket,sent,lost) {marks_note(&conn.computer.id,change);}if let Some(again)=inputs.on_answer(&plain[16..],Instant::now()){emit(r,&peer,Type::Input,again)?;}let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_least=rtt_least.min(rtt);rtt_window.add(now-echo);cam_spares.answer(Instant::now(),sent,lost);if cam_feed.is_some() {
                         let rate=cam_rate.get_or_insert_with(||camera::Rate::new(cam_local,Instant::now()));
                         let before=rate.step();let step=rate.answer(Instant::now(),sent,lost,rtt);cam_video|=conn.caps.iter().any(|c|c=="cam264")&&camera::as_video(cam_local,step);let video=cam_video;crate::camera::set(step,video);
@@ -1220,7 +1235,7 @@ pub async fn run_with(
                     if queue_route!=peer.confirmed {queue_route=peer.confirmed;queue.reset(Instant::now());}
                     for (capture_us,arrived) in r.assembler.arrivals.drain(..){queue.add(capture_us,arrived);}
                     if probe_at.elapsed()>Duration::from_millis(if peer.confirmed.is_some(){500}else{200}){probe_at=Instant::now();let mut body=(start.elapsed().as_micros() as u64).to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());emit(r,&peer,Type::Probe,&body)?;}
-                    if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let holes=test_holes.min(expected.saturating_sub(received));test_holes-=holes;received=received.saturating_add(holes);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};stats_expected=stats_expected.saturating_add(expected);stats_missing=stats_missing.saturating_add(expected.saturating_sub(received));if expected>received{lost_at=Some(Instant::now());}let mut body=[0;17];body[16]=options.sound_on.is_some_and(|on|!on()) as u8|(peer.confirmed.is_some_and(|(a,_)|wired.toward(a.ip())) as u8)<<1;if lost_at.is_some_and(|t|t.elapsed()<TWICE_FOR){body[16]|=secpar_stream::sound::TWICE;}body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());let queue_ms=queue.take_ms();body[12..14].copy_from_slice(&queue_ms.to_be_bytes());
+                    if report_at.elapsed()>Duration::from_millis(100){report_at=Instant::now();let expected=high_seq.map(|h|h.saturating_sub(report_base)).unwrap_or(0);let holes=test_holes.min(expected.saturating_sub(received));test_holes-=holes;received=received.saturating_add(holes);let loss=if expected==0{0}else{expected.saturating_sub(received).saturating_mul(1000)/expected};stats_expected=stats_expected.saturating_add(expected);stats_missing=stats_missing.saturating_add(expected.saturating_sub(received));if expected>received{lost_at=Some(Instant::now());}lossy.report(start.elapsed().as_micros() as u64,expected,expected.saturating_sub(received),r.assembler.dropped+r.assembler.concealed);let mut body=[0;17];body[16]=options.sound_on.is_some_and(|on|!on()) as u8|(peer.confirmed.is_some_and(|(a,_)|wired.toward(a.ip())) as u8)<<1;if lost_at.is_some_and(|t|t.elapsed()<TWICE_FOR){body[16]|=secpar_stream::sound::TWICE;}body[..4].copy_from_slice(&last_frame.to_be_bytes());body[4..6].copy_from_slice(&(loss.min(1000) as u16).to_be_bytes());body[10..12].copy_from_slice(&rtt.to_be_bytes());let queue_ms=queue.take_ms();body[12..14].copy_from_slice(&queue_ms.to_be_bytes());
                         if peer.confirmed.is_some() {if let Some(change)=peer.marks.report(&peer.socket,0,0) {marks_note(&conn.computer.id,change);}}
                         files.report(yielding::Report{
                             remote:peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)||!is_local(c.0.ip())),
@@ -1239,9 +1254,21 @@ pub async fn run_with(
                 if let (Some(r),Some((addr,via)))=(receiver.as_mut(),peer.confirmed) {
                     let settled=switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(10));
                     let probe=||{let mut body=(start.elapsed().as_micros() as u64).to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());body};
-                    let mut to=None;
+                    let (mut to,mut for_loss)=(None,false);
+                    let now=start.elapsed().as_micros() as u64;
+                    let relayed=relayed_by(&host_relays,(addr,via));
+                    // Several of these can be on their way at once.
+                    let holes=2+(rtt as u64*1000/crate::lossy::TEST_EVERY) as u32;
+                    // A direct path that loses packets, and the relay beside it; on the relay, the path that was left.
+                    if path_test && settled && (left_path.is_some()==relayed) && (relayed || own_relay.is_some() && !is_local(addr.ip())) && lossy.test_due(now) {
+                        let mut body=now.to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());
+                        lossy.sent(now);test_holes=(test_holes+1).min(holes.max(test_holes));
+                        for (to,relay) in if let Some(left)=left_path {[Some((left,false)),None]} else {[Some((addr,false)),Some((addr,true))]}.into_iter().flatten() {
+                            up_loss.sent_test(r.next_seq());if let Some(pkt)=r.seal_flags(Type::Probe,secpar_stream::header::PATH_TEST,&body){peer.send_on(&pkt,to,relay);}
+                        }
+                    }
                     if !path_test || !settled {
-                    } else if relayed_by(&host_relays,(addr,via)) {
+                    } else if relayed {
                         // Relayed: try the computer's own addresses, and leave the relay when one answers.
                         if test_at.elapsed()>direct_paths.every() {
                             test_at=Instant::now();direct_paths.round();
@@ -1249,15 +1276,17 @@ pub async fn run_with(
                                 up_loss.sent_test(r.next_seq());if let Some(pkt)=r.seal_flags(Type::Probe,secpar_stream::header::PATH_TEST,&probe()){peer.send_on(&pkt,*target,false);}
                             }
                         }
-                        to=paths.current_ms().and_then(|ms|direct_paths.good(ms)).map(|a|(a,false));
+                        to=paths.current_ms().and_then(|ms|direct_paths.good(ms)).filter(|_|lossy.may_return(now)).map(|a|(a,false));
                     } else if own_relay.is_some() && test_at.elapsed()>Duration::from_secs(1) {
-                        test_at=Instant::now();test_holes=1;paths.test();
+                        test_at=Instant::now();test_holes=(test_holes+1).min(holes.max(test_holes));paths.test();
                         up_loss.sent_test(r.next_seq());if let Some(pkt)=r.seal_flags(Type::Probe,secpar_stream::header::PATH_TEST,&probe()){peer.send_on(&pkt,addr,true);}
-                        to=paths.other_faster().then_some((addr,true));
+                        for_loss=!paths.other_faster() && paths.other_close() && !is_local(addr.ip()) && lossy.leave(now,mbps);
+                        to=(for_loss || paths.other_faster()).then_some((addr,true));
                     }
                     if let Some(route)=to {
                         peer.on_route(route.0,route.1);rtt_least=u16::MAX;switched_at=Some(Instant::now());paths=PathTimes::default();direct_paths=Default::default();
-                        crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if route.1{"switched_relay"}else{"switched_direct"},start.elapsed().as_millis() as u64);
+                        if for_loss {lossy.left(now);left_path=Some(addr);}else{lossy.moved();left_path=None;}
+                        crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if for_loss{"switched_relay_loss"}else if route.1{"switched_relay"}else{"switched_direct"},start.elapsed().as_millis() as u64);
                         events.emit(Event::Status(if route.1{"Relay"}else{"Direct"}.into()))?;
                         // The host only knows a relay by being told: taken for a direct path, it got key
                         // frames in one burst and no limit on the bitrate, and dropped packets.
