@@ -120,7 +120,7 @@ impl Pacer {
     pub fn report(&self) -> Option<String> {
         let text = meter::report(self.gate.as_ref()?);
         #[cfg(target_os = "macos")]
-        let text = format!("{text}, Rosetta {}, at latch {}", if mac::translated() { "yes" } else { "no" }, if mac::at_latch(self.gate.as_ref()?) { "yes" } else { "no" });
+        let text = format!("{text}, {}, Rosetta {}, at latch {}", crate::gpu::metal::report(), if mac::translated() { "yes" } else { "no" }, if mac::at_latch(self.gate.as_ref()?) { "yes" } else { "no" });
         Some(text)
     }
 

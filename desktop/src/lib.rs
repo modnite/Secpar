@@ -1411,6 +1411,7 @@ impl App {
         if !self.stream_active() {self.shared_radio=false;}
         self.airdrop.update(self.shared_radio && self.client.pause_airdrop,secpar_client::connlog::state_dir,mac_airdrop::ask);
         video::even_motion(self.client.even_motion);
+        gpu::metal::want(self.client.metal);
         self.half.update(self.stream_active().then_some(self.dimensions));
         for message in self.input.command_as_control(self.client.command_as_control) {self.send(Command::Input(message));}
         let before=self.client.mac_keys_allowed;
