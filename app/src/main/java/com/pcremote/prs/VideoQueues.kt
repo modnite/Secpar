@@ -18,6 +18,9 @@ internal class VideoInputQueue(@Volatile var fps: Int) {
     /** When each of [frames] came in here. */
     private val since = ArrayDeque<Long>()
     private var waitingForKey = true
+    /** Until the decoder is ready, waiting says nothing about its speed: frames are kept, not aged out. */
+    private var ready = false
+    private fun late(nowUs: Long) = ready && since.peekFirst()?.let { nowUs - it > budgetUs } == true
     var resyncs = 0; private set
     private var lastRequestUs = Long.MIN_VALUE / 2
     data class Admission(val accepted: Boolean, val requestKey: Boolean)
@@ -28,7 +31,7 @@ internal class VideoInputQueue(@Volatile var fps: Int) {
             drop()
             waitingForKey = false
         } else if (waitingForKey) return Admission(false, request(nowUs))
-        if (frames.size >= capacity || since.peekFirst()?.let { nowUs - it > budgetUs } == true) {
+        if (frames.size >= capacity || late(nowUs)) {
             resyncs++
             drop()
             waitingForKey = true
@@ -38,7 +41,7 @@ internal class VideoInputQueue(@Volatile var fps: Int) {
         return Admission(true, false)
     }
     fun poll(nowUs: Long): Frame? {
-        if (since.peekFirst()?.let { nowUs - it > budgetUs } == true) {
+        if (late(nowUs)) {
             resyncs++
             drop()
             waitingForKey = true
@@ -52,6 +55,15 @@ internal class VideoInputQueue(@Volatile var fps: Int) {
         if (!waitingForKey) resyncs++
         drop(); waitingForKey = true; return request(nowUs)
     }
+    /** The decoder takes frames from now on; the wait so far was for it to open. */
+    fun opened(nowUs: Long) {
+        ready = true
+        repeat(since.size) { since.removeFirst(); since.addLast(nowUs) }
+    }
+    /** The decoder is being opened again and has lost its pictures: only a key frame helps now, and one that comes meanwhile is kept. */
+    fun reopening(nowUs: Long) { ready = false; invalidate(nowUs) }
+    /** The key frame a decoder being opened can start from. */
+    fun first(): Frame? = frames.peekFirst()
     fun clear() { drop() }
     private fun drop() { frames.clear(); since.clear() }
     private fun request(nowUs: Long): Boolean {
@@ -72,18 +84,82 @@ internal class VideoOutputQueue(@Volatile var fps: Int) {
     data class Picture(val index: Int, val receivedUs: Long, val decodedUs: Long = 0)
     private val pictures = ArrayDeque<Picture>()
     private val minSpacingNs get() = 800_000_000L / fps.coerceAtLeast(1)
-    private var lastRenderNs: Long? = null
+    /** The earliest refresh for the next picture. */
+    private var dueNs: Long? = null
+    /** Pictures shown in a row with another one still waiting behind. */
+    private var behind = 0
     @Synchronized fun offer(picture: Picture): Picture? {
         val dropped = if (pictures.size == 2) pictures.removeFirst() else null
         pictures.addLast(picture)
         return dropped
     }
     @Synchronized fun poll(vsyncNs: Long): Picture? {
-        if (lastRenderNs?.let { vsyncNs - it < minSpacingNs } == true) return null
+        val spacing = minSpacingNs
+        // A new, faster rate must not wait out the old one's spacing.
+        if (dueNs?.let { vsyncNs < minOf(it, shownNs + spacing) } == true) return null
         val picture = pictures.pollFirst() ?: return null
-        lastRenderNs = vsyncNs
+        // A picture that had to wait for a refresh doesn't push the next one back. Counted from the
+        // refresh itself, a rate the display is no multiple of lost pictures: 60 fps on 90 Hz showed 45.
+        dueNs = maxOf(dueNs ?: vsyncNs, vsyncNs - spacing) + spacing
+        shownNs = vsyncNs
+        behind = if (pictures.isEmpty()) 0 else behind + 1
         return picture
     }
-    @Synchronized fun clear(): List<Picture> = pictures.toList().also { pictures.clear() }
+    private var shownNs = 0L
+    /**
+     * A picture to give back unshown, when one has been waiting behind each shown picture for
+     * [BEHIND_LIMIT] in a row. On a display at the stream's own rate a single pair would otherwise
+     * keep the stream a frame late for good. The desktop client does the same (pace.rs).
+     */
+    @Synchronized fun trim(): Picture? {
+        if (behind < BEHIND_LIMIT || pictures.size < 2) return null
+        behind = 0
+        return pictures.pollFirst()
+    }
+    @Synchronized fun clear(): List<Picture> = pictures.toList().also { pictures.clear(); behind = 0 }
     @Synchronized fun isEmpty() = pictures.isEmpty()
+    private companion object { const val BEHIND_LIMIT = 6 }
+}
+
+/**
+ * Notices a decoder that takes frames and gives no pictures back, without an error: the picture stands
+ * still while everything else goes on. A still screen sends few frames, so both the time and the
+ * number of frames since the last picture count.
+ */
+internal class StallWatch {
+    private var sinceUs = 0L
+    private var waiting = 0
+    /** A frame arrived for the decoder. True when it has stalled. */
+    @Synchronized fun frame(nowUs: Long): Boolean {
+        if (waiting++ == 0) sinceUs = nowUs
+        return waiting >= FRAMES && nowUs - sinceUs >= STALL_US
+    }
+    /** A picture came out, or the decoder starts anew. */
+    @Synchronized fun reset() { waiting = 0 }
+    private companion object {
+        const val STALL_US = 2_000_000L
+        /** More than any decoder keeps back. */
+        const val FRAMES = 20
+    }
+}
+
+/**
+ * Whether to open a failed decoder again. The system takes decoders away and drivers fail for a moment;
+ * giving up at once dropped the format although it worked. Failing again and again means it is broken.
+ */
+internal class Reopens {
+    private val at = ArrayDeque<Long>()
+    /** How many configurations to skip: one that fails before showing much is not tried again. */
+    var skip = 0; private set
+    fun allow(nowUs: Long, decodedSinceOpen: Int): Boolean {
+        while (at.peekFirst()?.let { nowUs - it > WINDOW_US } == true) at.removeFirst()
+        if (at.size >= LIMIT) return false
+        at.addLast(nowUs)
+        if (decodedSinceOpen < 30) skip++
+        return true
+    }
+    private companion object {
+        const val LIMIT = 3
+        const val WINDOW_US = 60_000_000L
+    }
 }

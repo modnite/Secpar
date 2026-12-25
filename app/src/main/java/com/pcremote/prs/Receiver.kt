@@ -30,6 +30,8 @@ interface Transport {
     fun pathId(): Int = 0
     /** Packets that should have reached the computer since the last call and those that didn't; none expected: nothing was heard. */
     fun onArrivals(expected: Int, lost: Int) {}
+    /** The path went silent or this device's network changed: send to every address again until [confirm]. True when it ran through this device's own relay. */
+    fun lost(): Boolean = false
     fun backlog(): Int = 0
     fun droppedPackets(): Int = 0
     fun close()
@@ -51,6 +53,10 @@ interface ReceiverListener {
     fun onAudio(a: AudioPacket) {}
     fun onBye() {}
     fun onStats(stats: Stats) {}
+    /** Nothing gets through any more; every address is being tried. */
+    fun onSilent() {}
+    /** No way to the computer was found. [answered]: there was one before. Told once. */
+    fun onGone(answered: Boolean) {}
     /** With every report: loss in tenths of a percent, the delay above the least seen lately, and the round trip. */
     fun onLink(lossPermille: Int, queueMs: Int, rttMs: Int) {}
 }
@@ -68,6 +74,8 @@ class Receiver(
     private val sendLock = Any()
     private var seq = 0
     private val input = InputSender()
+    private val moves = MovePace()
+    private var cursorSeq = 0
     private val assembler = FrameAssembler(::delivered, ::requestIdr, ::requestResend, onRecover = ::requestSweep)
     private val queue = QueueDelay()
     private var queuePath = 0
@@ -132,6 +140,18 @@ class Receiver(
     private val direct = DirectTimes()
     private var pathTestAtUs = 0L
     private var switchedAtUs = Long.MIN_VALUE / 2
+    /** Path-test answers that left a hole in the packet numbers, or will: not packets lost on the way here. */
+    private var testHoles = 0
+    // Whether the path still works, see [watch].
+    private var startedUs: Long? = null
+    private var heardUs: Long? = null
+    private var answeredUs: Long? = null
+    private var unansweredUs = 0L
+    private var searchUs: Long? = null
+    /** The network changed under a stream that ran through this device's relay. */
+    private var relayLeft = false
+    private var goneTold = false
+    @Volatile private var newNetwork = false
 
     fun run() {
         val buf = ByteArray(2048)
@@ -142,7 +162,7 @@ class Receiver(
                 val before = clock()
                 onPacket(buf, n, before)
                 processPeakUs = maxOf(processPeakUs, clock() - before)
-            }
+            } else watch(clock())
             step(clock())
         }
     }
@@ -178,7 +198,13 @@ class Receiver(
     }
 
     fun sendInput(m: Msg) {
-        val payload = input.payload(m, clock()) // ids assigned in call order
+        val now = clock()
+        synchronized(moves) { moves.offer(m, now).forEach { number(it, now) } }
+    }
+
+    /** Ids are assigned in call order; called under the [moves] lock. */
+    private fun number(m: Msg, nowUs: Long) {
+        val payload = input.payload(m, nowUs)
         later { send(Header(Prs.INPUT), payload) }
     }
 
@@ -280,6 +306,11 @@ class Receiver(
         val (h, plain) = crypt.open(Crypt.HOST_TO_PHONE, buf, len) ?: run { invalidPackets++; return }
         // A path-test reply came on the other path: timed, but the stream stays where it is.
         if (h.typ == Prs.PROBE && (h.flags and Prs.PATH_TEST) != 0) {
+            // Its number is one of the stream's. One that comes ahead, or after its report went out, leaves a hole there.
+            if (maxSeq >= 0) {
+                if (h.seq - maxSeq > 0) testHoles = if (transport.directPaths().isEmpty()) 1 else testHoles + 1
+                else if (h.seq - periodStartSeq > 0) { periodReceived++; testHoles = 0 }
+            }
             if (plain.size >= 16) {
                 val echo = ByteBuffer.wrap(plain).getLong(8)
                 if (echo != 0L && nowUs - echo in 0..10_000_000) {
@@ -289,7 +320,13 @@ class Receiver(
             }
             return
         }
-        transport.confirm()
+        // While searching, packets still on their way over the old path prove nothing: only an answer to a probe sent since does.
+        val answers = h.typ == Prs.PROBE && plain.size >= 16 && ByteBuffer.wrap(plain).getLong(8).let { it != 0L && it >= (searchUs ?: 0L) }
+        if (searchUs == null || answers) transport.confirm()
+        if (answers) { answeredUs = nowUs; unansweredUs = nowUs; searchUs = null; relayLeft = false }
+        // What changed on the screen meanwhile never came, and a still screen sends nothing that would show it.
+        heardUs.let { if (it == null) unansweredUs = nowUs else if (nowUs - it >= 1_000_000) requestSweep() }
+        heardUs = nowUs
         // Loss counts from the first video packet: before that the host punches to several
         // addresses, and those PROBEs' sequence numbers never reach us (they'd look like loss).
         if (maxSeq < 0 && (h.typ == Prs.VIDEO || h.typ == Prs.FEC)) { maxSeq = h.seq; periodStartSeq = h.seq - 1 }
@@ -313,7 +350,9 @@ class Receiver(
                 if (gap == null || gap >= 0) lastAudioId = piece.id
                 listener.onAudio(piece)
             }
-            Prs.CURSOR -> if (plain.size >= 5) {
+            // One that was overtaken on the way would put the pointer back where it was.
+            Prs.CURSOR -> if (plain.size >= 5 && (!_cursorKnown.value || h.seq - cursorSeq > 0)) {
+                cursorSeq = h.seq
                 val b = ByteBuffer.wrap(plain)
                 _cursor.value = Cursor(b.getShort(0).toInt(), b.getShort(2).toInt(), plain[4].toInt() != 0)
                 _cursorKnown.value = true
@@ -348,9 +387,11 @@ class Receiver(
 
     internal fun step(nowUs: Long) {
         assembler.tick(nowUs)
+        synchronized(moves) { moves.due(nowUs)?.let { number(it, nowUs) } }
         repeatInput(input.due(nowUs))
         // fast probing until video flows; back to fast if it stops (network change, host restart)
-        val gap = if (nowUs - lastVideoUs < 1_000_000) 500_000 else 200_000
+        if (newNetwork) { newNetwork = false; if (heardUs != null) relayLeft = search(nowUs) }
+        val gap = if (searchUs == null && nowUs - lastVideoUs < 1_000_000) 500_000 else 200_000
         if (nowUs - lastProbeUs >= gap) {
             lastProbeUs = nowUs
             send(Header(Prs.PROBE), ByteBuffer.allocate(16).putLong(nowUs).putLong(peerT).array())
@@ -376,6 +417,38 @@ class Receiver(
         }
     }
 
+    /** This device moved to another network, or a VPN went on or off: look for the way at once. */
+    fun networkChanged() { newNetwork = true }
+
+    /**
+     * Called while no packet waits. The computer answers a probe twice a second: without answers the
+     * path is dead (Wi-Fi to mobile data, a VPN switched on or off), so every address is tried again.
+     * Packets can go on arriving for a while when only the way there broke. A host ends a stream it
+     * hasn't heard for 5 s, so past that only a new one helps.
+     */
+    internal fun watch(nowUs: Long) {
+        val started = startedUs ?: nowUs.also { startedUs = it }
+        val heard = heardUs
+        if (heard != null && searchUs == null && (nowUs - heard >= SILENT_US || nowUs - unansweredUs >= UNANSWERED_US)) {
+            runCatching { Log.i("PcrReceive", "no answer for ${(nowUs - unansweredUs) / 1000} ms, trying every address") }
+            search(nowUs)
+            listener.onSilent()
+        }
+        val answered = answeredUs
+        // The relay was opened for the address this device had before: a new stream opens a new one.
+        val relayGone = relayLeft && searchUs?.let { nowUs - it >= RELAY_GONE_US } == true
+        if (!goneTold && (relayGone || if (answered != null) nowUs - answered >= GONE_US else nowUs - started >= NEVER_US)) {
+            goneTold = true
+            listener.onGone(answered != null)
+        }
+    }
+
+    private fun search(nowUs: Long): Boolean {
+        searchUs = nowUs
+        lastProbeUs = Long.MIN_VALUE / 2
+        return transport.lost()
+    }
+
     @Volatile private var newPath = false
     /** The computer sent another address of its own: a relayed stream tries it at once. */
     fun tryPaths() { newPath = true }
@@ -397,6 +470,7 @@ class Receiver(
         } else {
             if (nowUs - pathTestAtUs < 1_000_000 || !transport.otherPathReady()) return
             pathTestAtUs = nowUs
+            testHoles = 1
             test(transport::sendOther)
             if (!paths.otherFaster()) return
             transport.switchPath()
@@ -412,6 +486,7 @@ class Receiver(
         var expected = 0
         if (maxSeq >= 0) {
             expected = maxSeq - periodStartSeq
+            minOf(testHoles, expected - periodReceived).takeIf { it > 0 }?.let { testHoles -= it; periodReceived += it }
             if (expected > 0) { statExpected += expected; statMissing += (expected - periodReceived).coerceAtLeast(0) }
             lossPermille = if (expected <= 0) 0 else ((expected - periodReceived).coerceAtLeast(0) * 1000L / expected).toInt().coerceAtMost(1000)
             if (expected > periodReceived) lostAtUs = lastReportUs
@@ -445,6 +520,13 @@ class Receiver(
     companion object {
         /** An answer this quick comes from the same network, where the camera may start at its best. */
         private const val NEAR_US = 6_000L
+        /** Without any packet, and without an answer while packets still come, before every address is tried. */
+        private const val SILENT_US = 2_000_000L
+        private const val UNANSWERED_US = 3_000_000L
+        /** Without an answer until the stream is given up, and the same when there never was one. */
+        private const val GONE_US = 7_000_000L
+        private const val RELAY_GONE_US = 2_500_000L
+        private const val NEVER_US = 20_000_000L
         /** H.264 pictures that wait to be sent, at most. */
         private const val CAM_LINE = 8
         private const val CAM_TURNS = 4

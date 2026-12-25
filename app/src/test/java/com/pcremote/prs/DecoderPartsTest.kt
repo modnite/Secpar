@@ -21,8 +21,8 @@ class DecoderPartsTest {
 
     @Test fun vendorKeysByDecoderName() {
         assertEquals(1, CodecPicker.vendorLowLatencyKeys("c2.qti.hevc.decoder")["vendor.qti-ext-dec-low-latency.enable"])
-        assertEquals(mapOf("vendor.mtk.vdec.lowlatency.mode" to 1), CodecPicker.vendorLowLatencyKeys("c2.mtk.hevc.decoder"))
-        assertEquals(mapOf("vendor.mtk.vdec.lowlatency.mode" to 1), CodecPicker.vendorLowLatencyKeys("OMX.MTK.VIDEO.DECODER.AVC"))
+        assertEquals(mapOf("vendor.mtk.vdec.lowlatency.mode" to 1, "vdec-lowlatency" to 1), CodecPicker.vendorLowLatencyKeys("c2.mtk.hevc.decoder"))
+        assertEquals(mapOf("vendor.mtk.vdec.lowlatency.mode" to 1, "vdec-lowlatency" to 1), CodecPicker.vendorLowLatencyKeys("OMX.MTK.VIDEO.DECODER.AVC"))
         assertTrue(CodecPicker.vendorLowLatencyKeys("c2.exynos.h264.decoder").isNotEmpty())
         assertTrue(CodecPicker.vendorLowLatencyKeys("c2.android.avc.decoder").isEmpty())
     }
@@ -55,6 +55,8 @@ class DecoderPartsTest {
         val attempts=CodecPicker.lowLatencyConfigurations("c2.qti.hevc.decoder.low_latency",true,37)
         assertEquals(mapOf("low-latency" to 1),attempts.first())
         assertTrue(attempts[1].containsKey("vendor.qti-ext-dec-low-latency.enable"))
+        assertTrue(attempts[2].containsKey("vendor.qti-ext-dec-low-latency.enable"))
+        org.junit.Assert.assertFalse(attempts[2].containsKey("vendor.qti-ext-dec-picture-order.enable"))
         assertTrue(attempts.last().isEmpty())
         assertTrue(attempts.none { "operating-rate" in it })
     }

@@ -359,6 +359,10 @@ pub fn choose(options: &mut eframe::NativeOptions) {
 
 /// Set up for the window's Direct3D 12 renderer.
 pub fn new(render: &egui_wgpu::RenderState) -> Handle {
+    // The window can't draw again after this; Send logs should at least say why.
+    render.device.set_device_lost_callback(|reason, message| {
+        secpar_client::connlog::note("video", "renderer", &format!("Direct3D 12 device lost ({reason:?}): {message}"), 0);
+    });
     SHADER.store(true, Ordering::Relaxed);
     super::DIRECT3D.store(true, Ordering::Relaxed);
     Arc::new(std::sync::Mutex::new(Shared { format: Some(render.target_format), ..Default::default() }))

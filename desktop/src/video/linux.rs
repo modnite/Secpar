@@ -11,7 +11,7 @@ use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicBool, Orderin
 #[derive(Debug)]
 pub enum Failure { Backpressure, Device }
 
-struct Pending { pts: u64, capture_us: u64, generation: u64, submitted: Instant, limit: Duration }
+struct Pending { pts: u64, capture_us: u64, generation: u64, conceal: bool, timed: bool, submitted: Instant, limit: Duration }
 
 #[derive(Default)]
 struct DecodeTimes(VecDeque<(Instant, bool)>);
@@ -39,6 +39,8 @@ pub struct Hardware {
     /// The window can't draw them: this pipeline should be opened again with copies.
     copies: Arc<AtomicBool>,
     pipeline: gst::Pipeline,
+    /// Frames kept while the decoder opened are being fed, many at once: not timed.
+    pub catching_up: bool,
     input: AppSrc,
     output: AppSink,
     sequence: u64,
@@ -70,6 +72,8 @@ impl Hardware {
     /// Pictures come back in memory.
     pub fn open_for(codec: Codec, factory: &str) -> Result<Self, ()> {Self::open_with(codec,factory,false)}
     pub fn reopen_copying(&self) -> Result<Self, ()> {Self::open_for(self.codec,&self.factory)}
+    /// What it was opened with, to open it again (see `open_with`).
+    pub fn setup(&self) -> (String, bool) {(self.factory.clone(), self.keep && crate::gpu::interop_usable())}
     pub(crate) fn open_with(codec: Codec, factory: &str, keep: bool) -> Result<Self, ()> {
         gst::init().map_err(|_| ())?;
         let format=if codec==Codec::Hevc {"h265"} else {"h264"};
@@ -78,7 +82,7 @@ impl Hardware {
         let pipeline = gst::parse::launch(&description).map_err(|_| ())?.downcast::<gst::Pipeline>().map_err(|_| ())?;
         let input = pipeline.by_name("input").ok_or(())?.downcast::<AppSrc>().map_err(|_| ())?;
         let output = pipeline.by_name("output").ok_or(())?.downcast::<AppSink>().map_err(|_| ())?;
-        let hardware = Self { codec, factory:factory.to_string(), keep, copies:Arc::default(), pipeline, input, output, sequence:0, epoch:None, last_pts:None,
+        let hardware = Self { codec, factory:factory.to_string(), keep, copies:Arc::default(), catching_up:false, pipeline, input, output, sequence:0, epoch:None, last_pts:None,
             asynchronous:false, pending:Arc::new(Mutex::new(VecDeque::new())), failed:Arc::new(AtomicBool::new(false)), progressed:Arc::new(AtomicBool::new(false)), warmed:Arc::new(AtomicBool::new(false)), since:Instant::now(),
             slow:Arc::new(AtomicBool::new(false)), times:Arc::default() };
         hardware.pipeline.set_state(gst::State::Playing).map_err(|_| ())?;
@@ -138,11 +142,12 @@ impl Hardware {
                 progressed.store(true,Ordering::Relaxed);
                 warmed.store(true,Ordering::Relaxed);
                 let now = Instant::now();
-                let exceeded = times.lock().unwrap().record(now, now.duration_since(frame.submitted) > frame.limit);
+                let exceeded = frame.timed && times.lock().unwrap().record(now, now.duration_since(frame.submitted) > frame.limit);
                 if exceeded && !slow.swap(true, Ordering::AcqRel) {
                     wake_worker();
                 }
-                deliver(frame.generation,frame.capture_us,image);
+                // Still broken from a lost frame: decoded, but not to be seen.
+                if !frame.conceal {deliver(frame.generation,frame.capture_us,image);}
                 Ok(gst::FlowSuccess::Ok)
             })();
             if result.is_err() { failed.store(true, Ordering::Release); wake_worker(); }
@@ -150,6 +155,14 @@ impl Hardware {
         }).build());
         self.asynchronous=true;
     }
+    /// Full, but still working through what it has.
+    pub fn busy(&self)->bool {
+        if !self.asynchronous || self.failed.load(Ordering::Relaxed) {return false;}
+        let queued=self.pending.lock().unwrap();
+        queued.len()>=8 && queued.front().is_some_and(|p|p.submitted.elapsed()<=self.patience())
+    }
+    /// How long the oldest frame may take before the decoder counts as stuck.
+    fn patience(&self)->Duration {Duration::from_millis(if self.warmed.load(Ordering::Relaxed) {250} else {2000})}
     pub fn take_progress(&self)->bool {self.progressed.swap(false,Ordering::Relaxed)}
     /// No picture yet, in the first 3 s: a full queue then is the GPU starting up, not a stall.
     pub fn warming(&self)->bool {!self.warmed.load(Ordering::Relaxed) && self.since.elapsed()<Duration::from_secs(3)}
@@ -181,9 +194,9 @@ impl Hardware {
     pub fn decode(&mut self, bytes:&[u8]) -> Result<Option<Picture>, ()> {
         let capture=self.sequence*16_667;
         self.sequence+=1;
-        self.decode_timed(bytes,capture,60,0).map_err(|_| ())
+        self.decode_timed(bytes,capture,60,0,false).map_err(|_| ())
     }
-    pub fn decode_timed(&mut self, bytes:&[u8], capture_us:u64, fps:u32, generation:u64) -> Result<Option<Picture>, Failure> {
+    pub fn decode_timed(&mut self, bytes:&[u8], capture_us:u64, fps:u32, generation:u64, conceal:bool) -> Result<Option<Picture>, Failure> {
         if self.failed.load(Ordering::Relaxed) {return Err(Failure::Device);}
         if let Some(bus)=self.pipeline.bus() {
             if bus.pop_filtered(&[gst::MessageType::Error]).is_some() {return Err(Failure::Device);}
@@ -196,7 +209,7 @@ impl Hardware {
             let mut full=self.input.property::<u64>("current-level-buffers")>=8;
             if self.asynchronous {
                 let queued=self.pending.lock().unwrap();
-                if queued.front().is_some_and(|p|p.submitted.elapsed()>Duration::from_millis(if self.warmed.load(Ordering::Relaxed) {250} else {2000})) {return Err(Failure::Backpressure);}
+                if queued.front().is_some_and(|p|p.submitted.elapsed()>self.patience()) {return Err(Failure::Backpressure);}
                 full|=queued.len()>=8;
             }
             if !full {break;}
@@ -214,7 +227,7 @@ impl Hardware {
         data.set_duration(gst::ClockTime::from_nseconds(1_000_000_000/fps.clamp(1,240) as u64));
         if self.asynchronous {
             // Publish metadata before push_buffer: output may run immediately.
-            self.pending.lock().unwrap().push_back(Pending{pts,capture_us,generation,submitted:Instant::now(),limit:Duration::from_secs_f64(1.5 / fps.clamp(1,240) as f64)});
+            self.pending.lock().unwrap().push_back(Pending{pts,capture_us,generation,conceal,timed:!self.catching_up,submitted:Instant::now(),limit:Duration::from_secs_f64(1.5 / fps.clamp(1,240) as f64)});
         }
         self.input.push_buffer(buffer).map_err(|_| Failure::Device)?;
         if self.asynchronous {return Ok(None);}
@@ -290,7 +303,7 @@ mod tests {
         // Slower than the frames come in, as a graphics card is for a repaired run.
         decoder.enable_async_output(move|_,_,_|{std::thread::sleep(Duration::from_millis(5));count.fetch_add(1,Ordering::Relaxed);},||{});
         let picture=fixture();
-        for i in 0..60u64 {assert!(decoder.decode_timed(&picture,i*16_667,60,0).is_ok(),"frame {i} was refused");}
+        for i in 0..60u64 {assert!(decoder.decode_timed(&picture,i*16_667,60,0,false).is_ok(),"frame {i} was refused");}
         assert!(shown.load(Ordering::Relaxed)>=40);
     }
     #[test]

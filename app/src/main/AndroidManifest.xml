@@ -64,7 +64,7 @@
             android:resizeableActivity="true"
             android:supportsPictureInPicture="true"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|fontScale|keyboard|keyboardHidden|navigation|uiMode|layoutDirection">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|fontScale|keyboard|keyboardHidden|navigation|touchscreen|colorMode|uiMode|layoutDirection">
             <!-- DeX and desktop windowing open it at the desktop app's size, in the wide layout. -->
             <layout android:defaultWidth="1024dp" android:defaultHeight="680dp" android:gravity="center"
                 android:minWidth="320dp" android:minHeight="320dp" />
