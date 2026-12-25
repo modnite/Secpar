@@ -1719,3 +1719,19 @@ eight a session is no longer used up by reconnecting or by going back to an earl
 not start again within a second is left alone, and new ones are opened from then on.
 
 Checked with unit tests and the software encoder. Not run on a real slow graphics chip.
+
+## Several viewers and long distances (December 25)
+
+Twelve of the 13 improvements are built. These are new since the first three went in:
+
+- A short drop keeps a friend's stream, a lossy direct path gives way to a cleaner relay, the relay is
+  picked by the whole trip, and IPv6 is tried when IPv4 finds no direct path.
+- A quiet viewer leaves unused upload to the busy one. A lost last frame before a still screen is sent again.
+- Each viewer has their own size and frame rate on Windows and Linux hosts.
+- Linux hosts build a new encoder beside the running one and drop full colour on a thin link.
+
+Not built: strip refresh on Linux hosts. GStreamer's NVIDIA encoder has no option for it, so it needs an
+encoder of our own and a Linux PC with an NVIDIA card.
+
+Checked with unit and integration tests, the software encoder on Linux, and the network simulator. Not
+tried on real networks or real graphics cards.
