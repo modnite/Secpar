@@ -1141,6 +1141,7 @@ impl Video {
         let mut failed = false;
         // How many encoders ran in a frame's time, once more of them turned out not to.
         let mut most_lanes = secpar_host_core::lanes::MAX_LANES;
+        let mut again = secpar_host_core::lanes::Again::default();
         let mut notch_applied = lanes[0].applied.notch;
         if self.known_slow {
             slow_colour.dropped();
@@ -1407,6 +1408,7 @@ impl Video {
                         let gone = lanes.remove(from);
                         lanes[into].absorb(gone);
                         most_lanes = lanes.len();
+                        again.folded(Instant::now());
                         crate::log::line(&format!("stream: {} encoders take {:.0} ms a frame, too slow for {} fps; {} and {} kbps viewers now share one",
                             lanes.len() + 1, avg.as_secs_f64() * 1000., self.fps, rates[into], rates[from]));
                     }
@@ -1423,6 +1425,22 @@ impl Video {
                     crate::log::line(&format!("stream: gradual refresh slows this encoder ({:.0} ms a frame); recovering with key frames instead", avg.as_secs_f64() * 1000.));
                     settings.no_refresh = true;
                     lanes.iter_mut().for_each(|l| l.reopen = true);
+                } else if lanes.len() < secpar_host_core::lanes::MAX_LANES
+                    && lanes.iter().any(|l| l.members.len() > 1)
+                    && speed_notch == 0
+                    && (self.fps == self.asked || self.software)
+                    && again.due(window.each, lanes.len(), interval, Instant::now())
+                {
+                    crate::log::line(&format!("stream: encoding takes {:.0} ms a frame; room for another encoder again", avg.as_secs_f64() * 1000.));
+                    self.each = (avg, Some(Instant::now()));
+                    let before = lanes.len();
+                    if let Some(m) = Lane::one_too_many(&mut lanes) {
+                        self.seat(&mut lanes, m, &settings);
+                    }
+                    most_lanes = most_lanes.max(lanes.len());
+                    if lanes.len() == before {
+                        again.folded(Instant::now());
+                    }
                 } else if slow_colour.back(window, self.asked, Instant::now()) {
                     self.no_colour = false;
                     for l in &mut lanes {

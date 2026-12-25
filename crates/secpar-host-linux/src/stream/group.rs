@@ -342,6 +342,9 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
         // Encoders this computer runs at once: fewer after too many were too slow, or one failed.
         let mut most_lanes = secpar_host_core::lanes::MAX_LANES;
         let mut busy = super::busy::Busy::new(info.known_slow);
+        let mut again = secpar_host_core::lanes::Again::default();
+        // Since when, the pictures encoded and the time every lane together took for them.
+        let mut cost = (Instant::now(), 0u32, Duration::ZERO);
         // A panic in here must end these streams and say why. It would otherwise end only this
         // thread and leave the sessions open with a picture that never moves.
         let mut stats = Stats::default();
@@ -468,11 +471,27 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                         if let Some((a, b)) = merge(&mut capture, &mut lanes) {
                             eprintln!("secpar: {} encoders are too slow for {} fps; the {a} and {b} kbps viewers now share one", lanes.len() + 1, capture.fps());
                             most_lanes = lanes.len();
+                            again.folded(Instant::now());
                         }
                         load = Load::default();
                     }
                 } else {
                     load = Load::default();
+                }
+                if cost.0.elapsed() >= Duration::from_secs(3) {
+                    let each = if cost.1 >= 10 { cost.2 / cost.1 } else { Duration::ZERO };
+                    cost = (Instant::now(), 0, Duration::ZERO);
+                    let shared = lanes.len() < secpar_host_core::lanes::MAX_LANES && lanes.iter().any(|l| l.viewers.len() > 1);
+                    if shared && !busy.slow && again.due(each, lanes.len(), Duration::from_secs(1) / capture.fps().max(1), Instant::now()) {
+                        eprintln!("secpar: encoding takes {:.1} ms a frame; room for another encoder again", each.as_secs_f64() * 1000.);
+                        let before = lanes.len();
+                        part(&mut capture, &mut lanes, &mut no_colour);
+                        most_lanes = most_lanes.max(lanes.len());
+                        if lanes.len() == before {
+                            again.folded(Instant::now());
+                        }
+                        busy.restart();
+                    }
                 }
                 for l in &mut lanes {
                     for v in &mut l.viewers {
@@ -543,7 +562,9 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                             v.deliver(&packets, (frame.encode_us, frame.encoded_us), frame.key);
                         }
                         l.frame = l.frame.wrapping_add(1);
-                        load.sent(l.id, Duration::from_micros(frame.encoded_us.saturating_sub(frame.encode_us)));
+                        let took = Duration::from_micros(frame.encoded_us.saturating_sub(frame.encode_us));
+                        load.sent(l.id, took);
+                        (cost.1, cost.2) = (cost.1 + (i == 0) as u32, cost.2 + took);
                         if l.watch.frame(frame.key, Instant::now()) {
                             // Asked again at once: a viewer may still be waiting for its first picture.
                             l.key = true;
@@ -563,6 +584,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                 for id in failed {
                     drop_lane(&mut capture, &mut lanes, id, &mut no_colour);
                     most_lanes = lanes.len();
+                    again.folded(Instant::now());
                     eprintln!("secpar: its viewers share another one ({} encoders)", lanes.len());
                 }
             }

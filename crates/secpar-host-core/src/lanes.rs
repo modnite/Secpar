@@ -6,7 +6,7 @@
 //! [`MAX_LANES`], fed by the same capture and colour conversion. When the GPU can't run them all
 //! in a frame's time, the two lanes with the closest bitrates share one again.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Encoders per screen: one for each of the three viewers a host allows.
 pub const MAX_LANES: usize = 3;
@@ -59,6 +59,50 @@ pub fn overloaded(per_frame: Duration, interval: Duration) -> bool {
     per_frame * 100 > interval * 70
 }
 
+/// When viewers that share an encoder because the graphics card could not run one for each get their
+/// own again. They used to share until someone left, also when the cause was a game that loaded for
+/// ten seconds.
+#[derive(Default)]
+pub struct Again {
+    /// Tries in a row that did not last.
+    failed: u32,
+    room_since: Option<Instant>,
+    tried: Option<Instant>,
+}
+
+impl Again {
+    const WAIT: Duration = Duration::from_secs(30);
+    const LONGEST: Duration = Duration::from_secs(600);
+    /// Encoders that were too many show it well within this.
+    const LASTED: Duration = Duration::from_secs(60);
+
+    /// Two encoders were folded into one, or another one would not run.
+    pub fn folded(&mut self, now: Instant) {
+        let again = self.tried.take().is_some_and(|t| now.saturating_duration_since(t) < Self::LASTED);
+        self.failed = if again { self.failed + 1 } else { 0 };
+        self.room_since = None;
+    }
+
+    /// Whether to try one more encoder now. `each`: the time a picture takes in the `running` ones
+    /// together; zero says nothing (a still screen). One more has to leave half the frame's time free,
+    /// for as long as the last tries call for.
+    pub fn due(&mut self, each: Duration, running: usize, interval: Duration, now: Instant) -> bool {
+        if each.is_zero() {
+            return false;
+        }
+        if each * (running as u32 + 1) * 2 > interval * running.max(1) as u32 {
+            self.room_since = None;
+            return false;
+        }
+        let wait = (Self::WAIT * (1 << self.failed.min(5))).min(Self::LONGEST);
+        if now.saturating_duration_since(*self.room_since.get_or_insert(now)) < wait {
+            return false;
+        }
+        (self.room_since, self.tried) = (None, Some(now));
+        true
+    }
+}
+
 /// Frame ids of a lane that viewers move into: past the ids of the lane they leave, so their
 /// first frame there is newer than the last one they got (clients drop older ids).
 pub fn later_id(into: u32, from: u32) -> u32 {
@@ -91,6 +135,28 @@ mod tests {
         assert_eq!(split(&[vec![4_000, 50_000, 45_000]]), Some((0, 0)));
         assert_eq!(split(&[vec![50_000], vec![4_000]]), None);
         assert_eq!(split(&[]), None);
+    }
+
+    #[test]
+    fn encoders_part_again_after_a_busy_spell_and_wait_longer_after_each_failure() {
+        let (ms, s) = (Duration::from_millis, Duration::from_secs);
+        let frame = ms(16);
+        let mut now = Instant::now();
+        let mut a = Again::default();
+        // Seconds until the next try, measured every 3 s.
+        let mut next = |a: &mut Again, each: Duration| {
+            (1..400).find(|_| { now += s(3); a.due(each, 1, frame, now) }).map(|n| n * 3)
+        };
+        a.folded(Instant::now());
+        assert_eq!(next(&mut a, ms(5)), None, "two would take 10 of 16 ms");
+        assert_eq!(next(&mut a, ms(0)), None, "a still screen says nothing");
+        assert_eq!(next(&mut a, ms(3)), Some(33));
+        for wait in [63, 123, 243, 483, 603, 603] {
+            a.folded(a.tried.unwrap() + s(6));
+            assert_eq!(next(&mut a, ms(3)), Some(wait));
+        }
+        a.folded(a.tried.unwrap() + s(300));
+        assert_eq!(next(&mut a, ms(3)), Some(33), "that one had lasted");
     }
 
     #[test]
