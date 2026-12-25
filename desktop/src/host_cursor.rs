@@ -199,7 +199,10 @@ impl ApplicationHandler<eframe::UserEvent> for Loop<'_> {
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: winit::window::WindowId, event: winit::event::WindowEvent) {
         realize(event_loop);
+        let frame = matches!(event, winit::event::WindowEvent::RedrawRequested);
         self.app.window_event(event_loop, id, event);
+        // eframe draws and swaps inside this event.
+        if frame { crate::video::frame_swapped(); }
     }
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
         realize(event_loop);

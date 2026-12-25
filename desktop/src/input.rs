@@ -12,8 +12,25 @@ pub enum Shortcut {
     Release,
 }
 
-pub fn shortcut(event: &Event, escape: crate::keys::EscapeKeys) -> Option<(Shortcut, Key)> {
-    let Event::Key { key, pressed: true, repeat: false, modifiers: m, .. } = event else { return None };
+/// The letter of a client hotkey that is still held. Its release can carry another letter: Option
+/// changes what a Mac key types, and the modifiers may be let go first.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Chord {
+    key: Key,
+    physical: Option<Key>,
+}
+impl Chord {
+    pub fn is(&self, key: Key, physical: Option<Key>) -> bool {
+        if self.physical.is_some() && physical.is_some() { self.physical == physical } else { self.key == key }
+    }
+}
+/// A client hotkey pressed in this frame. egui marks repeats only later, so a held one looks pressed
+/// again each time: `held` is the one that already acted.
+pub fn pressed(events: &[Event], escape: crate::keys::EscapeKeys, held: Option<Chord>) -> Option<(Shortcut, Chord)> {
+    events.iter().filter_map(|e| shortcut(e, escape)).find(|(_, chord)| held != Some(*chord))
+}
+fn shortcut(event: &Event, escape: crate::keys::EscapeKeys) -> Option<(Shortcut, Chord)> {
+    let Event::Key { key, physical_key, pressed: true, repeat: false, modifiers: m, .. } = event else { return None };
     if m.mac_cmd || !escape.matches(m.ctrl, m.alt, m.shift) {
         return None;
     }
@@ -24,7 +41,7 @@ pub fn shortcut(event: &Event, escape: crate::keys::EscapeKeys) -> Option<(Short
         Key::E => Shortcut::Release,
         _ => return None,
     };
-    Some((found, *key))
+    Some((found, Chord { key: *key, physical: *physical_key }))
 }
 
 #[derive(Default)]
@@ -38,7 +55,27 @@ pub struct Input {
     ignore_ctrl: bool,
     ignore_alt: bool,
     ignore_shift: bool,
+    ignore_cmd: bool,
     fractional: [f32; 2],
+    scrolled: [f32; 2],
+}
+/// Wheel units (120 a notch, right and up positive) for one scroll, whole ones out and the rest kept
+/// in `rest`. egui's sideways scroll counts the content's movement, so right is negative there.
+/// `notched`: macOS reports a slow notch of a wheel mouse as a tenth of a line; each is at least one.
+fn wheel(unit: MouseWheelUnit, delta: eframe::egui::Vec2, notched: bool, rest: &mut [f32; 2]) -> (i32, i32) {
+    let scale = match unit {
+        MouseWheelUnit::Line => 120.,
+        MouseWheelUnit::Point => 3.,
+        MouseWheelUnit::Page => 1200.,
+    };
+    let mut axis = |i: usize, d: f32| {
+        let d = if notched && unit == MouseWheelUnit::Line && d != 0. { d.signum() * d.abs().ceil() } else { d };
+        rest[i] += d * scale;
+        let whole = rest[i].trunc();
+        rest[i] -= whole;
+        whole as i32
+    };
+    (axis(0, -delta.x), axis(1, delta.y))
 }
 impl Input {
     pub fn capture(&mut self) {
@@ -47,7 +84,9 @@ impl Input {
         self.ignore_ctrl = true;
         self.ignore_alt = true;
         self.ignore_shift = true;
+        self.ignore_cmd = true;
         self.fractional = [0.; 2];
+        self.scrolled = [0.; 2];
     }
     pub fn free(&mut self) {
         self.capture();
@@ -92,6 +131,7 @@ impl Input {
             self.ignore_ctrl = true;
             self.ignore_alt = true;
             self.ignore_shift = true;
+            self.ignore_cmd = true;
             vec![]
         }
     }
@@ -106,12 +146,13 @@ impl Input {
         }
         if !m.alt {self.ignore_alt=false;}
         if !m.shift {self.ignore_shift=false;}
+        if !m.mac_cmd {self.ignore_cmd=false;}
         let mut out = vec![];
         for (vk, down) in [
             (0x10, m.shift && !self.ignore_shift),
             (0x11, m.ctrl && !self.ignore_ctrl),
             (0x12, m.alt && !self.ignore_alt),
-            (0x5B, m.mac_cmd),
+            (0x5B, m.mac_cmd && !self.ignore_cmd),
         ] {
             if down && self.held.insert(vk) || !down && self.held.remove(&vk) {
                 out.push(json!({"t":"key","vk":vk,"down":down}));
@@ -189,22 +230,22 @@ impl Input {
                 vec![json!({"t":"mouse.button","b":b,"down":pressed})]
             }
             Event::MouseWheel { unit, delta, .. } => {
-                let scale = match unit {
-                    MouseWheelUnit::Line => 120.,
-                    MouseWheelUnit::Point => 3.,
-                    MouseWheelUnit::Page => 1200.,
-                };
-                vec![
-                    json!({"t":"mouse.scroll","dx":(delta.x*scale) as i32,"dy":(delta.y*scale) as i32}),
-                ]
+                let (dx, dy) = wheel(*unit, *delta, cfg!(target_os = "macos"), &mut self.scrolled);
+                if dx == 0 && dy == 0 { vec![] } else { vec![json!({"t":"mouse.scroll","dx":dx,"dy":dy})] }
             }
             _ => vec![],
         }
     }
-    fn clipboard_chord(&self,vk:u32)->Vec<Value> {
+    /// Copy, cut or paste on the host. A Mac's Cmd is held as the Windows key there and would make it
+    /// another shortcut: it is lifted for good. Ctrl goes down first, or Windows would open Start.
+    fn clipboard_chord(&mut self,vk:u32)->Vec<Value> {
         let held=self.held.contains(&0x11);
         let mut out=vec![];
         if !held {out.push(json!({"t":"key","vk":0x11,"down":true}));}
+        if self.held.remove(&0x5B) {
+            self.ignore_cmd=true;
+            out.push(json!({"t":"key","vk":0x5B,"down":false}));
+        }
         out.push(json!({"t":"key","vk":vk,"down":true}));
         out.push(json!({"t":"key","vk":vk,"down":false}));
         if !held {out.push(json!({"t":"key","vk":0x11,"down":false}));}
@@ -275,6 +316,73 @@ mod tests {
         assert!(input.release().iter().any(|v|v["vk"]==0x11 && v["down"]==false));
     }
     use super::*;
+    fn sent(out: &[Value]) -> Vec<(u64, bool)> {
+        out.iter().map(|v| (v["vk"].as_u64().unwrap(), v["down"].as_bool().unwrap())).collect()
+    }
+    #[test]
+    fn cmd_c_and_cmd_v_copy_and_paste_on_the_host() {
+        let cmd = Modifiers { mac_cmd: true, command: true, ..Default::default() };
+        let mut i = Input::default();
+        i.free();
+        i.modifiers(Modifiers::default());
+        assert_eq!(sent(&i.modifiers(cmd)), [(0x5B, true)]);
+        assert_eq!(sent(&i.event(&Event::Copy)), [(0x11, true), (0x5B, false), (0x43, true), (0x43, false), (0x11, false)]);
+        assert!(i.modifiers(cmd).is_empty(), "Cmd is still down but stays lifted there");
+        assert_eq!(sent(&i.event(&Event::Paste("text".into()))), [(0x11, true), (0x56, true), (0x56, false), (0x11, false)]);
+        assert!(i.modifiers(Modifiers::default()).is_empty());
+        assert_eq!(sent(&i.modifiers(cmd)), [(0x5B, true)], "the next press counts again");
+    }
+    #[test]
+    fn keys_change_hands_with_cmd_down_and_nothing_sticks() {
+        let cmd = Modifiers { mac_cmd: true, command: true, ..Default::default() };
+        let mut i = Input::default();
+        i.free();
+        i.modifiers(Modifiers::default());
+        i.modifiers(cmd);
+        assert_eq!(sent(&i.keys_to_hook(true)), [(0x5B, false)]);
+        assert!(i.modifiers(Modifiers::default()).is_empty());
+        assert!(i.keys_to_hook(false).is_empty());
+        assert!(i.modifiers(cmd).is_empty(), "still held from before: not pressed again");
+        assert!(i.modifiers(Modifiers::default()).is_empty());
+        assert!(i.release().is_empty());
+    }
+    #[test]
+    fn scrolling_right_goes_right() {
+        let mut rest = [0.; 2];
+        assert_eq!(wheel(MouseWheelUnit::Line, eframe::egui::vec2(1., 1.), false, &mut rest), (-120, 120));
+        assert_eq!(wheel(MouseWheelUnit::Point, eframe::egui::vec2(-10., 0.), false, &mut rest), (30, 0));
+    }
+    #[test]
+    fn a_slow_wheel_notch_on_a_mac_is_a_whole_one() {
+        let up = |y| eframe::egui::vec2(0., y);
+        let mut rest = [0.; 2];
+        assert_eq!(wheel(MouseWheelUnit::Line, up(0.1), true, &mut rest), (0, 120));
+        assert_eq!(wheel(MouseWheelUnit::Line, up(-0.1), true, &mut rest), (0, -120));
+        assert_eq!(wheel(MouseWheelUnit::Line, up(3.), true, &mut rest), (0, 360));
+        assert_eq!(wheel(MouseWheelUnit::Line, up(0.), true, &mut rest), (0, 0));
+        assert_eq!(wheel(MouseWheelUnit::Line, up(0.5), false, &mut rest), (0, 60));
+    }
+    #[test]
+    fn small_scrolls_add_up() {
+        let mut i = Input::default();
+        i.free();
+        let event = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: eframe::egui::vec2(0., 0.25), modifiers: Modifiers::default() };
+        assert!(i.event(&event).is_empty());
+        assert_eq!(i.event(&event)[0]["dy"], 1);
+    }
+    #[test]
+    fn a_held_hotkey_acts_once() {
+        let chord = Modifiers { ctrl: true, alt: true, ..Default::default() };
+        let escape = crate::keys::EscapeKeys::CtrlAlt;
+        let down = |key| Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: chord };
+        let (action, held) = pressed(&[down(Key::W)], escape, None).unwrap();
+        assert_eq!(action, Shortcut::Fullscreen);
+        assert!(pressed(&[down(Key::W)], escape, Some(held)).is_none(), "a repeat is not a second press");
+        assert_eq!(pressed(&[down(Key::W), down(Key::S)], escape, Some(held)).unwrap().0, Shortcut::MenuButton);
+        // The same key by position, whatever letter its release carries.
+        assert!(held.is(Key::Z, Some(Key::W)) && !held.is(Key::W, Some(Key::Z)));
+        assert!(held.is(Key::W, None));
+    }
     #[test]
     fn release_lifts_held_keys_and_buttons() {
         let mut i = Input::default();

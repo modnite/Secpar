@@ -394,7 +394,6 @@ fn rumble_loop(fd: Arc<OwnedFd>, stop: Arc<AtomicBool>, rumble: Rumble) {
 const EV_REL: u16 = 2;
 const REL_HWHEEL: u16 = 0x06;
 const REL_WHEEL: u16 = 0x08;
-/// The same wheels in 120ths of a notch.
 const REL_WHEEL_HI_RES: u16 = 0x0b;
 const REL_HWHEEL_HI_RES: u16 = 0x0c;
 const UI_SET_RELBIT: u64 = ioc(W, 102, 4);
@@ -405,6 +404,39 @@ pub const DESK_RANGE: i32 = 65535;
 /// is locked: the lock screen takes input from devices like these but not from the desktop portal.
 pub struct Desk {
     fd: OwnedFd,
+    wheel: Wheel,
+}
+
+/// Scroll arrives in 120ths of a wheel notch. The kernel takes those on the HI_RES axes and wants
+/// whole notches on the plain ones, so parts of a notch are kept until they add up.
+#[derive(Default)]
+struct Wheel {
+    /// Not yet sent as a whole notch: across, up.
+    rest: [i32; 2],
+}
+impl Wheel {
+    fn events(&mut self, dx: i32, dy: i32) -> Vec<(u16, u16, i32)> {
+        let mut events = Vec::new();
+        for (rest, units, fine, whole) in
+            [(1, dy, REL_WHEEL_HI_RES, REL_WHEEL), (0, dx, REL_HWHEEL_HI_RES, REL_HWHEEL)]
+        {
+            if units == 0 {
+                continue;
+            }
+            events.push((EV_REL, fine, units));
+            let rest = &mut self.rest[rest];
+            // Turning round starts a new notch.
+            if rest.signum() == -units.signum() {
+                *rest = 0;
+            }
+            let total = rest.saturating_add(units);
+            *rest = total % 120;
+            if total / 120 != 0 {
+                events.push((EV_REL, whole, total / 120));
+            }
+        }
+        events
+    }
 }
 
 impl Desk {
@@ -426,7 +458,7 @@ impl Desk {
         }
         ioctl(&fd, UI_DEV_SETUP, &setup)?;
         ioctl(&fd, UI_DEV_CREATE, std::ptr::null::<u8>())?;
-        Ok(Desk { fd })
+        Ok(Desk { fd, wheel: Wheel::default() })
     }
     /// A keyboard with every standard key.
     pub fn keyboard() -> io::Result<Self> {
@@ -481,17 +513,9 @@ impl Desk {
     pub fn to(&self, x: i32, y: i32) -> io::Result<()> {
         self.send(&[(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y)])
     }
-    /// In 120ths of a notch, with the whole `notches` they add up to for programs that only read those.
-    pub fn wheel(&self, (dx, dy): (i32, i32), notches: (i32, i32)) -> io::Result<()> {
-        let events: Vec<_> = [
-            (EV_REL, REL_WHEEL_HI_RES, dy),
-            (EV_REL, REL_WHEEL, notches.1),
-            (EV_REL, REL_HWHEEL_HI_RES, dx),
-            (EV_REL, REL_HWHEEL, notches.0),
-        ]
-        .into_iter()
-        .filter(|e| e.2 != 0)
-        .collect();
+    /// `dx` right and `dy` up, in 120ths of a notch.
+    pub fn wheel(&mut self, dx: i32, dy: i32) -> io::Result<()> {
+        let events = self.wheel.events(dx, dy);
         if events.is_empty() { Ok(()) } else { self.send(&events) }
     }
 }
@@ -535,6 +559,26 @@ mod tests {
         PadState { btn, lt, rt, lx, ly, rx, ry }
     }
     const ZERO: PadState = PadState { btn: 0, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0 };
+
+    #[test]
+    fn one_wheel_notch_is_one_notch() {
+        let mut wheel = Wheel::default();
+        assert_eq!(wheel.events(0, 120), [(EV_REL, REL_WHEEL_HI_RES, 120), (EV_REL, REL_WHEEL, 1)]);
+        assert_eq!(wheel.events(-240, 0), [(EV_REL, REL_HWHEEL_HI_RES, -240), (EV_REL, REL_HWHEEL, -2)]);
+        assert!(wheel.events(0, 0).is_empty());
+    }
+
+    #[test]
+    fn small_scrolls_add_up_to_a_notch() {
+        let mut wheel = Wheel::default();
+        assert_eq!(wheel.events(0, 50), [(EV_REL, REL_WHEEL_HI_RES, 50)]);
+        assert_eq!(wheel.events(0, 50), [(EV_REL, REL_WHEEL_HI_RES, 50)]);
+        assert_eq!(wheel.events(0, 50), [(EV_REL, REL_WHEEL_HI_RES, 50), (EV_REL, REL_WHEEL, 1)]);
+        assert_eq!(wheel.rest, [0, 30]);
+        // Turning round drops the part left over.
+        assert_eq!(wheel.events(0, -100), [(EV_REL, REL_WHEEL_HI_RES, -100)]);
+        assert_eq!(wheel.events(0, -20), [(EV_REL, REL_WHEEL_HI_RES, -20), (EV_REL, REL_WHEEL, -1)]);
+    }
 
     #[test]
     fn ioctl_numbers_match_the_kernel_headers() {

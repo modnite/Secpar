@@ -21,6 +21,13 @@ pub static LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 fn live(on: bool) { LIVE.store(on, std::sync::atomic::Ordering::Relaxed); }
 pub fn is_live() -> bool { LIVE.load(std::sync::atomic::Ordering::Relaxed) }
 
+const CHECK: Duration = Duration::from_secs(2);
+/// Whether the computer slept between two checks. Windows counts sleep in `late`, where a machine
+/// that was only very slow costs one needless reconnect.
+fn was_away(slept: Duration, late: Duration) -> bool {
+    slept >= Duration::from_secs(5) || late >= CHECK + Duration::from_secs(20)
+}
+
 /// Runs until aborted: connects, reports each change, and reconnects with a short backoff.
 pub async fn run(token: String, changed: mpsc::Sender<crate::account::Command>) {
     let mut wait = Duration::from_secs(1);
@@ -45,6 +52,9 @@ async fn session(token: &str, changed: &mpsc::Sender<crate::account::Command>) -
     let _ = changed.try_send(crate::account::Command::Changed);
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     ping.tick().await;
+    // Asleep, this computer missed whatever ended the connection: start over right after waking.
+    let mut awake = tokio::time::interval(CHECK);
+    let (mut clocks, mut checked) = (secpar_client::slept::Watch::default(), std::time::Instant::now());
     let mut answered = true;
     loop {
         tokio::select! {
@@ -54,6 +64,10 @@ async fn session(token: &str, changed: &mpsc::Sender<crate::account::Command>) -
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(()),
                 Some(Ok(_)) => {}
             },
+            _ = awake.tick() => {
+                let late = std::mem::replace(&mut checked, std::time::Instant::now()).elapsed();
+                if was_away(clocks.take(), late) { return Err(()); }
+            }
             _ = ping.tick() => {
                 // No answer to the last ping: the route is dead even if the socket says otherwise.
                 if !answered { return Err(()); }
@@ -61,5 +75,18 @@ async fn session(token: &str, changed: &mpsc::Sender<crate::account::Command>) -
                 socket.send(Message::Text("ping".into())).await.map_err(|_| ())?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_sleep_ends_the_channel_and_a_busy_moment_does_not() {
+        let s = Duration::from_secs;
+        assert!(!was_away(s(0), CHECK));
+        assert!(!was_away(s(1), s(10)));
+        assert!(was_away(s(5), CHECK), "Mac and Linux");
+        assert!(was_away(s(0), s(60)), "Windows");
     }
 }
