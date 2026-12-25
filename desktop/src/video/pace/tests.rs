@@ -13,6 +13,7 @@ fn pacer(gate: Option<Arc<Gate>>) -> Pacer {
         #[cfg(windows)]
         clock: None,
         last_tick: 0, released_at: None, behind: 0,
+        faster: false, came: 0, counted: None, left: 0,
     }
 }
 /// A pacer on a clock the test turns, already running at 59.94 Hz.
@@ -296,4 +297,38 @@ fn a_made_up_display_gets_its_pictures() {
             }
         }
     }
+}
+
+/// What a 60 Hz display shows of pictures that come at `at` (ms): how many are skipped after the
+/// first two seconds, and how many wait at most behind the one shown.
+fn on_60hz(at: &[f64], keep: usize) -> (usize, usize) {
+    let (mut pace, start, refresh) = (pacer(None), Instant::now(), 1000.0 / 60.0);
+    let (mut waiting, mut next, mut skipped, mut most) = (0, 0, 0, 0);
+    for n in 1..(at.last().unwrap() / refresh) as usize {
+        let now = n as f64 * refresh;
+        let settled = now > 2000.0;
+        while next < at.len() && at[next] <= now {
+            waiting += 1; next += 1;
+            if waiting > keep { waiting = keep; if settled { skipped += 1; } }
+            pace.count(start + Duration::from_secs_f64(at[next - 1] / 1000.0), waiting, Duration::from_secs_f64(refresh / 1000.0));
+        }
+        if waiting == 0 { pace.behind = 0; continue; }
+        let skip = pace.skip(waiting);
+        waiting -= 1 + skip;
+        if settled { skipped += skip; most = most.max(waiting); }
+    }
+    (skipped, most)
+}
+#[test]
+fn a_60_fps_game_in_a_120_fps_stream_loses_nothing_to_jitter() {
+    // Every fifth picture misses its refresh and arrives together with the next.
+    let at: Vec<f64> = (0..600).map(|n| n as f64 * 1000.0 / 60.0 + if n % 5 == 0 { 20.0 } else { 4.0 }).collect();
+    assert_eq!(on_60hz(&at, 3).0, 0);
+}
+#[test]
+fn a_true_120_fps_stream_shows_the_newest_on_60_hz() {
+    let at: Vec<f64> = (0..1200).map(|n| n as f64 * 1000.0 / 120.0 + 1.0).collect();
+    let (skipped, waiting) = on_60hz(&at, 3);
+    assert_eq!(waiting, 0, "nothing older is left for the next refresh");
+    assert!(skipped > 400);
 }

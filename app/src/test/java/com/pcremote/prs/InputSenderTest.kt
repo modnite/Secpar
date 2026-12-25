@@ -34,6 +34,15 @@ class InputSenderTest {
         assertEquals(listOf(74L, 75L, 76L), ids(s.payload(move, 400_000)))
     }
 
+    @Test fun aReleaseLostInALongOutageStaysUntilTheHostHasIt() {
+        val s = InputSender()
+        s.onAnswer(answer(0), 0)
+        s.payload(up, 0)
+        assertEquals(1L, ids((0..200).map { s.payload(move, 4_000L * it) }.last()).first())
+        s.onAnswer(answer(202), 900_000)
+        assertEquals(3, ids(s.payload(move, 904_000)).size)
+    }
+
     @Test fun hostThatMissedTheReleaseGetsItAgain() {
         val s = InputSender()
         s.payload(up, 0)

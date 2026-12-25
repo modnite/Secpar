@@ -37,13 +37,12 @@ pub fn hevc_usable(in_hardware: bool, shows: impl FnOnce() -> bool) -> bool {
     in_hardware && shows()
 }
 
-/// Pictures after which a decoder has shown that it can decode HEVC.
-const PROVEN: u32 = 60;
-/// Why HEVC was given up. Only a decoder that never worked is remembered as broken.
-pub fn hevc_fault(slow: bool, busy: bool, pictures: u32) -> HevcFault {
+/// Why HEVC was given up. Only a decoder that never worked is remembered as broken. `lost`: it is
+/// away or busy, or has decoded enough to show that it can.
+pub fn hevc_fault(slow: bool, lost: bool) -> HevcFault {
     if slow {
         HevcFault::Slow
-    } else if busy || pictures >= PROVEN {
+    } else if lost {
         HevcFault::Lost
     } else {
         HevcFault::Broken
@@ -109,11 +108,9 @@ mod tests {
     }
     #[test]
     fn hevc_is_remembered_as_broken_only_when_it_never_worked() {
-        assert_eq!(hevc_fault(false, false, 0), HevcFault::Broken);
-        assert_eq!(hevc_fault(false, false, PROVEN - 1), HevcFault::Broken);
-        assert_eq!(hevc_fault(false, false, PROVEN), HevcFault::Lost);
-        assert_eq!(hevc_fault(false, true, 0), HevcFault::Lost);
-        assert_eq!(hevc_fault(true, false, PROVEN), HevcFault::Slow);
+        assert_eq!(hevc_fault(false, false), HevcFault::Broken);
+        assert_eq!(hevc_fault(false, true), HevcFault::Lost);
+        assert_eq!(hevc_fault(true, true), HevcFault::Slow);
     }
     #[test]
     fn four_empty_frames_ask_for_a_key_frame_but_healing_ones_do_not() {

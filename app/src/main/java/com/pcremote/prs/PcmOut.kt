@@ -26,6 +26,8 @@ internal interface PcmOut {
     fun queuedFrames(): Long? = null
     /** The output reads ahead of what was written: whatever is written now has already played. */
     fun behind(): Boolean = false
+    /** The sound now goes to another device than the one this output was opened for. */
+    fun moved(nowUs: Long): Boolean = false
     /** Whether the player trims its queue by dropping packets (outputs read at the exact rate). */
     val trims: Boolean get() = false
 }
@@ -60,8 +62,9 @@ internal class AAudioOut private constructor(private val rate: Int, private val 
     override fun play() { check(AAudioNative.start(h) >= 0) { "AAudio start failed" } }
     override fun reset() {
         underrunsBefore += AAudioNative.underruns(h)
-        AAudioNative.close(h)
-        h = AAudioNative.open(rate, bufferFrames)
+        release()
+        val opened = AAudioNative.open(rate, bufferFrames)
+        synchronized(this) { h = opened }
         check(h != 0L && AAudioNative.mmapUsed(h)) { "AAudio reopen failed" } // the player restarts and may fall back
     }
     override fun playedFrames() = AAudioNative.framesRead(h)
@@ -70,12 +73,17 @@ internal class AAudioOut private constructor(private val rate: Int, private val 
     // the write position forward: every later write lands behind it, silently.
     override fun behind() = AAudioNative.framesWritten(h) < AAudioNative.framesRead(h)
     override fun underruns() = underrunsBefore + AAudioNative.underruns(h)
-    override fun describe(): String {
+    // The stream menu asks from the UI thread; a stream closed meanwhile would crash the app.
+    @Synchronized override fun describe(): String {
+        if (h == 0L) return "AAudio MMAP, not open"
         val latency = AAudioNative.latencyUs(h)
         return "AAudio MMAP, burst ${AAudioNative.burst(h) * 1000 / rate} ms" +
             (if (latency >= 0) ", output delay ${latency / 1000} ms" else "")
     }
-    override fun release() { if (h != 0L) AAudioNative.close(h); h = 0 }
+    override fun release() {
+        val old = synchronized(this) { h.also { h = 0 } }
+        if (old != 0L) AAudioNative.close(old)
+    }
 
     companion object {
         fun open(rate: Int, bufferFrames: Int): AAudioOut? {
@@ -98,11 +106,16 @@ internal class TrackOut(rate: Int, bufferBytes: Int, startFrames: Int) : PcmOut 
         .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
         .setTransferMode(AudioTrack.MODE_STREAM)
         .build()
-        .also { if (android.os.Build.VERSION.SDK_INT >= 31) it.setStartThresholdInFrames(startFrames) }
+        .also {
+            if (android.os.Build.VERSION.SDK_INT >= 31) it.setStartThresholdInFrames(startFrames)
+            else it.setBufferSizeInFrames(usedFrames(it.bufferSizeInFrames))
+        }
     private var head = PlaybackHead()
+    private val route = OutputRoute()
 
     override fun write(data: ByteArray, offset: Int, size: Int) = track.write(data, offset, size, AudioTrack.WRITE_NON_BLOCKING)
     override fun play() = track.play()
+    override fun moved(nowUs: Long) = route.moved(nowUs) { runCatching { track.routedDevice?.id }.getOrNull() }
     override fun reset() { track.pause(); track.flush(); head = PlaybackHead() }
     override fun playedFrames() = head.frames(track.playbackHeadPosition)
     override fun underruns() = track.underrunCount
@@ -112,4 +125,30 @@ internal class TrackOut(rate: Int, bufferBytes: Int, startFrames: Int) : PcmOut 
         return "AudioTrack, ${device ?: "no device"}, buffer ${track.bufferSizeInFrames * 1000 / track.sampleRate} ms"
     }
     override fun release() { runCatching { track.stop() }; track.release() }
+
+    companion object {
+        /** Before Android 12 a track is silent until its buffer is full. Bluetooth asks for 150 ms and
+         *  more, which the player never queues, so only as much as it does queue is used. */
+        internal fun usedFrames(allocated: Int) = minOf(allocated, (AudioPlayer.RATE * AudioPlayout.MAX_LATENCY_US / 1_000_000).toInt())
+    }
+}
+
+/** Tells when the system moved a playing track to another device for good (Bluetooth connected or gone). */
+internal class OutputRoute {
+    private var device: Int? = null
+    private var other: Int? = null
+    private var askedUs: Long? = null
+
+    /** Asks [current] every few seconds. A move has to be seen twice: a notification can move the sound for a moment. */
+    fun moved(nowUs: Long, current: () -> Int?): Boolean {
+        if (nowUs - (askedUs ?: nowUs.also { askedUs = it }) < ASK_EVERY_US) return false
+        askedUs = nowUs
+        val now = current() ?: return false
+        if (device == null) device = now
+        val settled = now != device && now == other
+        other = now
+        return settled
+    }
+
+    companion object { const val ASK_EVERY_US = 3_000_000L }
 }

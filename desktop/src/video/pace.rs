@@ -41,6 +41,12 @@ pub struct Pacer {
     released_at: Option<Instant>,
     /// Refreshes in a row that ended with another picture still waiting.
     behind: u32,
+    /// Pictures come faster than the display refreshes, by `came` since `counted`.
+    faster: bool,
+    came: u32,
+    counted: Option<Instant>,
+    /// Pictures waiting after the last call.
+    left: usize,
 }
 
 #[derive(Debug, PartialEq)]
@@ -72,6 +78,7 @@ impl Pacer {
             last_tick: 0,
             released_at: None,
             behind: 0,
+            faster: false, came: 0, counted: None, left: 0,
         })
     }
 
@@ -113,6 +120,7 @@ impl Pacer {
     }
 
     fn release_at(&mut self, waiting: usize, fps: u32, now: Instant) -> Release {
+        self.count(now, waiting, self.period(fps));
         if waiting == 0 {
             self.behind = 0;
             if let Some(gate) = &self.gate { gate.idle(); }
@@ -130,7 +138,7 @@ impl Pacer {
         };
         if !fresh_refresh { return Release::Later(Some(self.next_refresh(fps, now))); }
         self.released_at = Some(now);
-        let skip = self.skip(waiting, fps);
+        let skip = self.skip(waiting);
         let left = waiting - 1 - skip;
         if let Some(gate) = &self.gate {
             let timed = turn != Some(Turn::Open);
@@ -142,12 +150,29 @@ impl Pacer {
 
     /// How many of the `waiting` pictures to drop before the one shown now. The one place that
     /// decides it, for every kind of clock.
-    fn skip(&mut self, waiting: usize, _fps: u32) -> usize {
+    fn skip(&mut self, waiting: usize) -> usize {
         // Still another picture waiting after this one: the stream is a frame behind the display.
         self.behind = if waiting > 1 { self.behind + 1 } else { 0 };
-        let skip = usize::from(self.behind >= BEHIND_LIMIT);
+        let skip = if self.faster { waiting - 1 } else { usize::from(self.behind >= BEHIND_LIMIT) };
         if skip > 0 { self.behind = 0; }
+        self.left = waiting - 1 - skip;
         skip
+    }
+
+    /// Counts the pictures that come, over a second or so. A display that refreshes less often (90 or
+    /// 120 fps on 60 Hz) can't show them all, and going through them in order showed each two or three
+    /// pictures late: the newest is shown then. The rate asked for says little: a 120 fps stream of a
+    /// 60 fps game has none to spare.
+    fn count(&mut self, now: Instant, waiting: usize, refresh: Duration) {
+        self.came += waiting.saturating_sub(self.left) as u32;
+        self.left = waiting;
+        let since = *self.counted.get_or_insert(now);
+        let span = now.duration_since(since);
+        if span >= Duration::from_secs(1) {
+            // Pairs from network jitter shift a few pictures from one second to the next.
+            self.faster = self.came as f64 * refresh.as_secs_f64() > span.as_secs_f64() * 1.1;
+            (self.came, self.counted) = (0, Some(now));
+        }
     }
 
     /// Time until another picture may be shown, without a display link.

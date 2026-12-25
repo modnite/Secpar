@@ -2,6 +2,7 @@ package com.pcremote.modes
 
 import android.view.KeyEvent
 import com.pcremote.agent.Msg
+import kotlinx.coroutines.channels.Channel
 import kotlin.math.hypot
 
 /** One physical controller's axes, already chosen per device: sticks -1..1 (down = +y), triggers 0..1, hat -1/0/1. */
@@ -19,6 +20,8 @@ data class PadAxes(
 class PhysicalPads(private val send: (Msg) -> Unit, private val firstId: Int = 0) {
     private class Slot(val device: Int) {
         var keys = 0
+        /** Buttons pressed since the last state went out: a quick tap still reaches the host. */
+        var fresh = 0
         var l2 = false
         var r2 = false
         var axes = PadAxes()
@@ -28,6 +31,9 @@ class PhysicalPads(private val send: (Msg) -> Unit, private val firstId: Int = 0
     }
 
     private val slots = arrayOfNulls<Slot>(MAX_ID + 1 - firstId)
+
+    /** Something happened that [flush] should look at. */
+    val changed = Channel<Unit>(Channel.CONFLATED)
 
     val count get() = slots.count { it != null }
 
@@ -49,20 +55,23 @@ class PhysicalPads(private val send: (Msg) -> Unit, private val firstId: Int = 0
         if (mask == 0 && !l2 && !r2) return false
         val s = slot(device) ?: return true
         if (mask != 0) s.keys = if (down) s.keys or mask else s.keys and mask.inv()
+        if (down) s.fresh = s.fresh or mask
         if (l2) s.l2 = down
         if (r2) s.r2 = down
+        changed.trySend(Unit)
         return true
     }
 
     fun axes(device: Int, a: PadAxes): Boolean {
         val s = slot(device) ?: return true
         s.axes = a
+        changed.trySend(Unit)
         return true
     }
 
     /** The state the host should see for this slot. */
     private fun state(s: Slot): PadState {
-        var st = PadState(btn = s.keys)
+        var st = PadState(btn = s.keys or s.fresh)
         val a = s.axes
         if (a.hatX < 0) st = st.press(PadButton.LEFT) else if (a.hatX > 0) st = st.press(PadButton.RIGHT)
         if (a.hatY < 0) st = st.press(PadButton.UP) else if (a.hatY > 0) st = st.press(PadButton.DOWN)
@@ -74,20 +83,25 @@ class PhysicalPads(private val send: (Msg) -> Unit, private val firstId: Int = 0
         return st.trigger(true, lt).trigger(false, rt)
     }
 
-    /** Call every few milliseconds. [now] is a monotonic clock in ms. */
+    /** How long until this slot's state may or must go out again; null when it can wait for the next change. */
+    private fun wait(s: Slot, st: PadState, now: Long): Long? = when {
+        st != s.last -> MIN_GAP_MS
+        s.quick > 0 -> QUICK_GAP_MS
+        st != PadState() -> HELD_GAP_MS
+        else -> null
+    }?.let { it - (now - s.lastAt) }
+
+    /** When to call [flush] next, in ms; null: not before [changed]. */
+    fun nextMs(now: Long): Long? = slots.mapNotNull { s -> s?.let { wait(it, state(it), now) } }.minOrNull()?.coerceAtLeast(1)
+
+    /** Call on [changed] and after [nextMs]. [now] is a monotonic clock in ms. */
     fun flush(now: Long) {
         slots.forEachIndexed { i, s ->
             if (s == null) return@forEachIndexed
             val st = state(s)
-            val gap = now - s.lastAt
-            val changed = st != s.last
-            val due = when {
-                changed -> gap >= MIN_GAP_MS
-                s.quick > 0 -> gap >= QUICK_GAP_MS
-                else -> st != PadState() && gap >= HELD_GAP_MS
-            }
-            if (!due) return@forEachIndexed
-            s.quick = if (changed) 2 else s.quick - 1
+            if ((wait(s, st, now) ?: 1) > 0) return@forEachIndexed
+            s.quick = if (st != s.last) 2 else s.quick - 1
+            s.fresh = 0
             s.last = st
             s.lastAt = now
             send(st.toMsg(i + firstId))
@@ -107,6 +121,7 @@ class PhysicalPads(private val send: (Msg) -> Unit, private val firstId: Int = 0
         slots.forEachIndexed { i, s ->
             if (s != null) {
                 s.keys = 0
+                s.fresh = 0
                 s.l2 = false
                 s.r2 = false
                 s.axes = PadAxes()
@@ -114,6 +129,7 @@ class PhysicalPads(private val send: (Msg) -> Unit, private val firstId: Int = 0
                 s.lastAt = Long.MIN_VALUE / 2
                 s.quick = 2
                 send(PadState().toMsg(i + firstId))
+                changed.trySend(Unit)
             }
         }
     }

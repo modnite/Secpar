@@ -126,10 +126,10 @@ impl Settings {
     pub fn hevc_refused(&self)->bool {self.hevc_failed==env!("CARGO_PKG_VERSION")}
     /// A codec picked by hand. HEVC gets another try, whatever happened before.
     pub fn pick_codec(&mut self,codec:video::CodecChoice) {self.codec=codec;if codec==video::CodecChoice::Hevc {self.hevc_failed.clear();}}
-    /// The formats this computer asks for (see `CodecChoice::offer`: not on the interface thread
-    /// before the first check has run).
-    pub fn codecs(&self)->Vec<String> {self.codec.offer(self.decoder,self.hevc_refused())}
-    /// The same list, to be worked out on another thread.
+    /// The formats this computer asks for, going by the last check of its HEVC decoder: for the
+    /// interface thread.
+    pub fn codecs_known(&self)->Vec<String> {self.codec.offer_known(self.decoder,self.hevc_refused())}
+    /// The same list after a check, to be worked out on another thread.
     pub fn codec_check(&self)->impl FnOnce()->Vec<String>+Send+'static+use<> {
         let (codec,decoder,refused)=(self.codec,self.decoder,self.hevc_refused());
         move||codec.offer(decoder,refused)

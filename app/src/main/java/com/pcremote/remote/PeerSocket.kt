@@ -36,6 +36,8 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     override fun pathId() = path
     /** After a path switch, packets still arriving on the old path don't move the peer back. */
     @Volatile private var holdUntilNs = 0L
+    /** Since [lost], until an address answers. */
+    @Volatile private var searching = false
     @Volatile var turn: TurnClient? = null; private set
     @Volatile private var closed = false
     private val marks = com.pcremote.prs.Marks { sock.trafficClass = it }
@@ -219,8 +221,11 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
         val f = lastFrom ?: return
         if (peer != null && System.nanoTime() < holdUntilNs) return
         val relayed = lastRelayed
+        // The search went out through the relay as well, and a host that heard that copy last answers
+        // there: the direct path that answered keeps the stream while the host follows it.
+        if (searching) { searching = false; if (!relayed) holdUntilNs = System.nanoTime() + 2_000_000_000L }
         _route.value = if (relayed || f in hostRelays) "Relay" else "Direct"
-        if (f != peer || relayed != viaRelay) { Log.i(TAG, "peer ${if (peer == null) "found" else "moved"}: $f${if (relayed) " (relay)" else ""}"); peer = f; viaRelay = relayed; path++; marksPath() }
+        if (f != peer || relayed != viaRelay) { runCatching { Log.i(TAG, "peer ${if (peer == null) "found" else "moved"}: $f${if (relayed) " (relay)" else ""}") }; peer = f; viaRelay = relayed; path++; marksPath() }
     }
 
     private fun relayed() = viaRelay || peer in hostRelays
@@ -254,6 +259,16 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
         _route.value = if (relay) "Relay" else "Direct"
     }
 
+    override fun lost(): Boolean {
+        val p = peer ?: return false
+        val ours = viaRelay
+        // An address learned from its packets is in no list.
+        if (p !in hostRelays) targets = (targets + p).distinct()
+        peer = null; viaRelay = false; holdUntilNs = 0; searching = true
+        _route.value = "Connecting"
+        return ours
+    }
+
     override fun close() {
         closed = true
         turn?.close()
@@ -263,6 +278,9 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
 
     companion object {
         private const val TAG = "PcrPeer"
-        val CLOUDFLARE_STUN get() = runCatching { InetSocketAddress("stun.cloudflare.com", 3478) }.getOrNull()
+        val CLOUDFLARE_STUN get() = runCatching { InetSocketAddress(ipv4(java.net.InetAddress.getAllByName("stun.cloudflare.com").toList()), 3478) }.getOrNull()
+
+        /** Hosts are reached over IPv4, and Android lists IPv6 first: asked there, the server sees an address nobody can use. */
+        internal fun ipv4(all: List<java.net.InetAddress>) = all.firstOrNull { it is Inet4Address } ?: all.first()
     }
 }

@@ -139,7 +139,7 @@ mod tests {
     #[cfg(unix)]
     mod script {
         use super::super::*;
-        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+        use std::{fs, process::Command};
 
         struct Run { root: PathBuf, opened: String, took: std::time::Duration }
         impl Run {
@@ -152,9 +152,11 @@ mod tests {
         }
         impl Drop for Run { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); } }
 
+        /// Written by a program of its own: a child that another test starts meanwhile would hold a file
+        /// this process has open for writing, and then it can't be run ("Text file busy").
         fn program(path: &Path, text: &str) {
-            fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            let write = r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 755 "$1""#;
+            assert!(Command::new("/bin/sh").args(["-c", write, "write"]).arg(path).arg(text).status().unwrap().success());
         }
         fn app(at: &Path, version: &str, start: &str) {
             fs::create_dir_all(at.join("Contents/MacOS")).unwrap();
@@ -231,7 +233,7 @@ mod tests {
             let mut window = None;
             let run = update("window", "exit 0", "10.15", 50, |apps| {
                 let exe = apps.join("Secpar.app/Contents/MacOS/SecparDesktop");
-                fs::copy("/bin/sleep", &exe).unwrap();
+                assert!(Command::new("cp").arg("/bin/sleep").arg(&exe).status().unwrap().success());
                 window = Some(Command::new(&exe).arg("60").spawn().unwrap());
             });
             let mut window = window.unwrap();

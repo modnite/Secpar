@@ -34,6 +34,7 @@ class VideoQueuesTest {
 
     @Test fun stalledInputIsExpiredEvenWithOnlyOneQueuedFrame() {
         val queue = VideoInputQueue(120)
+        queue.opened(0)
         queue.offer(frame(0, true), 1_000)
         assertNotNull(queue.poll(80_000)) // a 79 ms hold is ridden out now
         queue.offer(frame(1, true, 90_000), 90_000)
@@ -100,5 +101,94 @@ class VideoQueuesTest {
         org.junit.Assert.assertNull(queue.poll(vsync))
         queue.fps = 60
         org.junit.Assert.assertNotNull(queue.poll(vsync))
+    }
+
+    @Test fun framesAreKeptWhileTheDecoderIsStillOpening() {
+        val queue = VideoInputQueue(60)
+        queue.offer(frame(0, true), 1_000)
+        for (i in 1..20) assertTrue(queue.offer(frame(i), 1_000L + i * 16_667).accepted)
+        queue.opened(340_000)
+        for (i in 0..20) assertEquals(i, queue.poll(341_000)?.id)
+        // Once it runs, a frame that waits this long means it can't keep up.
+        queue.offer(frame(21), 350_000)
+        assertNull(queue.poll(700_000))
+    }
+
+    @Test fun aReopenedDecoderStartsAtAKeyframe() {
+        val queue = VideoInputQueue(60)
+        queue.offer(frame(0, true), 1_000); queue.opened(1_000)
+        queue.reopening(900_000)
+        assertFalse(queue.offer(frame(1), 910_000).accepted)
+        assertNull(queue.first())
+        // It comes while the old decoder is still closing: the new one starts from it.
+        assertTrue(queue.offer(frame(2, true), 920_000).accepted)
+        assertTrue(queue.offer(frame(3), 930_000).accepted)
+        assertEquals(2, queue.first()?.id)
+    }
+
+    /** Pictures shown in ten seconds of a steady stream at [fps] on a display at [hz]. */
+    private fun shown(fps: Int, hz: Int): Int {
+        val queue = VideoOutputQueue(fps)
+        var next = 0
+        var shown = 0
+        for (refresh in 0 until hz * 10) {
+            val now = refresh * 1_000_000_000L / hz
+            while (next * 1_000_000_000L / fps + 2_000_000 <= now) queue.offer(VideoOutputQueue.Picture(next++, 0))
+            queue.trim()
+            if (queue.poll(now) != null) shown++
+        }
+        return shown
+    }
+
+    @Test fun everyPictureIsShownOnDisplaysThatAreNoMultipleOfTheStream() {
+        for ((fps, hz) in listOf(60 to 60, 60 to 90, 60 to 120, 60 to 144, 90 to 120, 120 to 144, 120 to 165, 30 to 90))
+            assertTrue("$fps fps on $hz Hz showed ${shown(fps, hz)}", shown(fps, hz) >= fps * 10 - 3)
+    }
+
+    @Test fun aPairDoesNotKeepTheStreamAFrameLateForGood() {
+        val queue = VideoOutputQueue(60)
+        val vsync = 1_000_000_000L / 60
+        var id = 0
+        queue.offer(VideoOutputQueue.Picture(id++, 0))
+        var trimmed = 0
+        for (refresh in 0L until 30L) {
+            queue.offer(VideoOutputQueue.Picture(id++, 0))
+            if (queue.trim() != null) trimmed++
+            assertNotNull(queue.poll(refresh * vsync))
+        }
+        assertEquals(1, trimmed)
+        assertTrue(queue.isEmpty())
+    }
+
+    @Test fun aDecoderThatTakesFramesAndGivesNoneBackHasStalled() {
+        val watch = StallWatch()
+        for (i in 0 until 120) assertFalse(watch.frame(i * 16_667L))
+        assertTrue(watch.frame(2_000_100))
+        watch.reset()
+        assertFalse(watch.frame(2_100_000))
+        // A still screen: a frame now and then, and the decoder may keep the last ones back.
+        watch.reset()
+        for (i in 0 until 10) assertFalse(watch.frame(i * 1_000_000L))
+    }
+
+    @Test fun aDecoderIsOpenedAgainAFewTimesAndThenGivenUp() {
+        val reopens = Reopens()
+        assertTrue(reopens.allow(0, 5_000)); assertEquals(0, reopens.skip)
+        assertTrue(reopens.allow(10_000_000, 3)); assertEquals(1, reopens.skip)
+        assertTrue(reopens.allow(20_000_000, 0))
+        assertFalse(reopens.allow(30_000_000, 0))
+        assertTrue(Reopens().run { repeat(3) { allow(0, 100) }; allow(61_000_000, 100) })
+    }
+
+    @Test fun aViewIsWaitedForUntilTheDecoderBeforeLetsGo() {
+        val view = Any()
+        val first = SurfaceHold.takeKey(view)
+        assertTrue(first.await(0))
+        val second = SurfaceHold.takeKey(view)
+        assertFalse(second.await(20))
+        Thread { Thread.sleep(50); first.free() }.start()
+        assertTrue(second.await(2_000))
+        second.free()
+        assertTrue(SurfaceHold.takeKey(view).await(0))
     }
 }

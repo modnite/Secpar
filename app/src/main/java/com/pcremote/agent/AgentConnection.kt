@@ -151,6 +151,10 @@ class AgentConnection(
     @Volatile private var closed = false
     @Volatile private var handshake: CompletableDeferred<Msg>? = null
     @Volatile private var rxSincePing = true
+    @Volatile private var rxSinceCheck = true
+    private var checkJob: Job? = null
+    /** Ends the wait before the next try to reconnect. */
+    private val again = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
     /** A friend's connection: the grant works once, so a dropped socket ends it instead of reconnecting. */
     @Volatile private var guestMode = false
     /**
@@ -246,7 +250,7 @@ class AgentConnection(
 
         override fun onText(s: String) {
             if (id != session) return
-            rxSincePing = true
+            rxSincePing = true; rxSinceCheck = true
             val m = Wire.decode(s) ?: return
             if (m is Msg.Remote) _remote.value = m
             if (m is Msg.Lock) _locked.value = m.locked
@@ -261,7 +265,7 @@ class AgentConnection(
 
         override fun onBinary(b: ByteArray) {
             if (id != session) return
-            rxSincePing = true
+            rxSincePing = true; rxSinceCheck = true
             binaryListener?.invoke(b) ?: _binary.tryEmit(b)
         }
 
@@ -297,7 +301,7 @@ class AgentConnection(
         if (reconnectJob?.isActive == true) return
         reconnectJob = scope.launch {
             for (d in BACKOFF_MS) {
-                delay(d)
+                withTimeoutOrNull(d) { again.receive() }
                 if (closed || endedByHost != null) return@launch
                 doHello()
                 when (val s = _state.value) {
@@ -307,7 +311,7 @@ class AgentConnection(
                 }
             }
             while (!closed && isActive && endedByHost == null) { // keep trying every 10 s
-                delay(BACKOFF_MS.last())
+                withTimeoutOrNull(BACKOFF_MS.last()) { again.receive() }
                 if (endedByHost != null) return@launch
                 doHello()
                 if (_state.value !is AgentState.Failed || (_state.value as AgentState.Failed).reason != FailReason.UNREACHABLE) return@launch
@@ -365,6 +369,25 @@ class AgentConnection(
                 if (missed >= 3) { ws?.close(); dropped(id); return@launch }
                 ws?.send(Wire.encode(Msg.Ping))
             }
+        }
+    }
+
+    /**
+     * The network changed or the stream went silent. A dead connection is noticed within [CHECK_MS]
+     * instead of over half a minute, and one that is down tries again now. A friend's grant works
+     * once, so theirs is left alone.
+     */
+    @Synchronized
+    fun check() {
+        if (closed || guestMode) return
+        if (_state.value !is AgentState.Online) { again.trySend(Unit); return }
+        if (checkJob?.isActive == true) return
+        val id = session
+        rxSinceCheck = false
+        ws?.send(Wire.encode(Msg.Ping))
+        checkJob = scope.launch {
+            delay(CHECK_MS)
+            if (!rxSinceCheck && id == session) { ws?.close(); dropped(id) }
         }
     }
 
@@ -484,6 +507,7 @@ class AgentConnection(
         private val HOST_ENDED = setOf("disconnected", "revoked")
         private val BACKOFF_MS = longArrayOf(1_000, 2_000, 5_000, 10_000)
         private const val PING_MS = 10_000L
+        private const val CHECK_MS = 4_000L
         private const val STAGGER_MS = 200L
         private const val HANDSHAKE_TIMEOUT_MS = 8_000L
         /** The host waits two minutes for its owner; a little longer here. */
