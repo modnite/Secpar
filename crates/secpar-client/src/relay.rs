@@ -2,7 +2,7 @@
 //! side by side, and the way back to a direct path once one answers.
 
 use crate::session::GuestTurn;
-use secpar_network::turn::Turn;
+use secpar_network::turn::{Renewed, Turn};
 use crate::control::Computer;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -20,6 +20,12 @@ pub const LOCAL_WAIT: Duration = Duration::from_secs(3);
 const TLS_AFTER: Duration = Duration::from_millis(300);
 /// Credentials last six hours and the service hands out ones up to four hours old.
 const KEEP_CREDS: Duration = Duration::from_secs(60 * 60);
+/// Permissions on the relay last five minutes.
+const RENEW: Duration = Duration::from_secs(200);
+/// After a renewal without an answer: the next one in 200 s would be too late.
+const RENEW_AGAIN: Duration = Duration::from_secs(5);
+/// A relay without an answer for this long is given up.
+const GIVE_UP: Duration = Duration::from_secs(60);
 
 /// The relay's address over UDP, and over TLS for networks that block UDP.
 #[derive(Clone)]
@@ -35,7 +41,9 @@ pub struct TurnCreds {
 async fn guest_credentials(t: &GuestTurn) -> Option<TurnCreds> {
     let host = t.server.rsplit_once(':').map(|(h, _)| h.to_string())?;
     let udp = tokio::net::lookup_host(t.server.as_str()).await.ok()?.find(SocketAddr::is_ipv4);
-    Some(TurnCreds { udp, tls: Some((host, 443)), user: t.user.clone(), pass: t.pass.clone() })
+    // A community relay has no TLS, only Secpar's behind it does.
+    let tls = t.fallback.is_none().then_some((host, 443));
+    Some(TurnCreds { udp, tls, user: t.user.clone(), pass: t.pass.clone() })
 }
 
 async fn turn_credentials(computer: &Computer) -> Option<TurnCreds> {
@@ -102,10 +110,11 @@ async fn turn_credentials(computer: &Computer) -> Option<TurnCreds> {
 static KEPT: Mutex<Option<HashMap<String, (Instant, TurnCreds)>>> = Mutex::new(None);
 
 /// Relay credentials: the account's for a friend's computer, else the ones kept for this
-/// computer or fresh ones. `fresh` skips the kept ones.
+/// computer or fresh ones. `fresh` skips the kept ones, and for a friend's computer takes Secpar's
+/// relay instead of the community one.
 pub async fn credentials(computer: &Computer, guest: Option<&GuestTurn>, fresh: bool) -> Option<TurnCreds> {
     if let Some(t) = guest {
-        return guest_credentials(t).await;
+        return guest_credentials(if fresh { t.fallback.as_deref()? } else { t }).await;
     }
     if !fresh {
         let kept = KEPT.lock().unwrap().as_ref().and_then(|k| k.get(&computer.id).cloned());
@@ -122,7 +131,8 @@ pub async fn credentials(computer: &Computer, guest: Option<&GuestTurn>, fresh: 
 pub type Slot = Arc<Mutex<Option<Arc<Turn>>>>;
 
 /// Opens the relay over UDP and, 300 ms behind, over TLS on 443 for networks that block UDP. The
-/// first to allocate goes in `slot`. `deliver` takes relayed packets that arrive over TLS.
+/// first to allocate goes in `slot`. `deliver` takes relayed packets that arrive over TLS. When the
+/// relay is lost later on, `slot` is emptied and `lost` runs, unless `slot` was emptied before.
 pub async fn open(
     creds: TurnCreds,
     socket: Arc<UdpSocket>,
@@ -130,6 +140,7 @@ pub async fn open(
     peers: Vec<SocketAddrV4>,
     live: Arc<AtomicBool>,
     deliver: impl Fn(SocketAddrV4, Vec<u8>) + Send + 'static,
+    lost: impl FnOnce() + Send + 'static,
 ) -> Option<SocketAddrV4> {
     let udp = async {
         let t = Arc::new(Turn::new(creds.udp?, creds.user.clone(), creds.pass.clone()));
@@ -168,21 +179,46 @@ pub async fn open(
     *slot.lock().unwrap() = Some(turn.clone());
     tokio::spawn(async move {
         let (t, s) = (turn.clone(), socket.clone());
-        let _ = tokio::task::spawn_blocking(move || t.permit(&s, &peers)).await;
-        loop {
-            tokio::time::sleep(Duration::from_secs(200)).await;
-            if !live.load(Ordering::Relaxed) {
-                break;
+        let permitted = tokio::task::spawn_blocking(move || t.permit(&s, &peers)).await.unwrap_or(false);
+        if keep(&turn, &socket, &live, permitted).await {
+            let mut now = slot.lock().unwrap();
+            // Another one, or none: the stream let go of this one itself.
+            if !now.as_ref().is_some_and(|t| Arc::ptr_eq(t, &turn)) {
+                return;
             }
-            let (t, s) = (turn.clone(), socket.clone());
-            let _ = tokio::task::spawn_blocking(move || {
-                t.refresh(&s, 600);
-                t.permit(&s, &t.peers());
-            })
-            .await;
+            *now = None;
+            drop(now);
+            lost();
         }
     });
     Some(relayed)
+}
+
+/// Renews the relay until the stream ends (false) or the relay is lost (true).
+async fn keep(turn: &Arc<Turn>, socket: &Arc<UdpSocket>, live: &AtomicBool, permitted: bool) -> bool {
+    let mut next = Instant::now() + if permitted { RENEW } else { RENEW_AGAIN };
+    let mut silent: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if !live.load(Ordering::Relaxed) {
+            return false;
+        }
+        if !turn.alive() {
+            return true;
+        }
+        if Instant::now() < next {
+            continue;
+        }
+        let (t, s) = (turn.clone(), socket.clone());
+        next = Instant::now() + match tokio::task::spawn_blocking(move || t.renew(&s, &[])).await {
+            Ok(Renewed::Done) => {
+                silent = None;
+                RENEW
+            }
+            Ok(Renewed::Unanswered) if silent.get_or_insert_with(Instant::now).elapsed() < GIVE_UP => RENEW_AGAIN,
+            _ => return true,
+        };
+    }
 }
 
 async fn allocate(t: Arc<Turn>, socket: Arc<UdpSocket>) -> Option<(Arc<Turn>, SocketAddrV4)> {
@@ -311,10 +347,43 @@ mod tests {
         });
         let creds = TurnCreds { udp: Some(server(answers)), tls: None, user: "u".into(), pass: "p".into() };
         let began = Instant::now();
-        let got = open(creds, socket, slot.clone(), vec![], live.clone(), |_, _| {}).await;
+        let got = open(creds, socket, slot.clone(), vec![], live.clone(), |_, _| {}, || {}).await;
         live.store(false, Ordering::Relaxed);
         let kept = slot.lock().unwrap().is_some();
         (got, kept, began.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_community_relay_leaves_secpar_s_behind_it_for_the_second_try() {
+        let t = |server: &str, fallback| GuestTurn { server: server.into(), user: "u".into(), pass: "p".into(), fallback };
+        let secpar = t("192.0.2.1:3478", None);
+        let both = t("192.0.2.9:3478", Some(Box::new(secpar.clone())));
+        let first = guest_credentials(&both).await.unwrap();
+        assert_eq!((first.udp, first.tls), (Some("192.0.2.9:3478".parse().unwrap()), None), "no TLS to a community relay");
+        let second = guest_credentials(both.fallback.as_deref().unwrap()).await.unwrap();
+        assert_eq!((second.udp, second.tls), (Some("192.0.2.1:3478".parse().unwrap()), Some(("192.0.2.1".into(), 443))));
+    }
+
+    /// The relay connection's end, as a TLS connection has one.
+    struct Cable(AtomicBool);
+    impl secpar_network::turn::Link for Cable {
+        fn send(&self, _: &[u8]) {}
+        fn alive(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relay_whose_connection_ended_is_lost_and_one_of_an_ended_stream_is_not() {
+        let cable = Arc::new(Cable(AtomicBool::new(true)));
+        let turn = Arc::new(Turn::new("192.0.2.1:443".parse().unwrap(), "u".into(), "p".into()).with_link(cable.clone()));
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let live = AtomicBool::new(true);
+        assert!(tokio::time::timeout(Duration::from_millis(1_200), keep(&turn, &socket, &live, true)).await.is_err(), "it works");
+        cable.0.store(false, Ordering::Relaxed);
+        assert!(keep(&turn, &socket, &live, true).await);
+        live.store(false, Ordering::Relaxed);
+        assert!(!keep(&turn, &socket, &live, true).await);
     }
 
     #[tokio::test]
