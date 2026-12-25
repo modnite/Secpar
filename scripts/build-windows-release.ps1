@@ -102,6 +102,7 @@ try {
     $buildArgs = @('build','--release','--locked','--manifest-path',(Join-Path $repo 'desktop/Cargo.toml'))
     $buildArgs += @('--features', ((@($Features, 'windows-helpers') | Where-Object {$_}) -join ','), '--bin', 'secpar-desktop')
     foreach ($helper in $helpers) { $buildArgs += @('--bin', $helper) }
+    if (!(Get-Command nasm -ErrorAction SilentlyContinue)) { throw 'nasm is missing: OpenH264 would be about three times slower' }
     & cargo @buildArgs
     if ($LASTEXITCODE) { throw 'Desktop release build failed' }
     $desktop = Join-Path $DesktopTarget 'release/secpar-desktop.exe'
