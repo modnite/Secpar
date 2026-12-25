@@ -5,7 +5,7 @@ use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::AppSink;
 use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering}, Condvar}, time::Duration};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct VideoOptions {
     pub width: u32,
     pub height: u32,
@@ -473,9 +473,48 @@ pub struct Capture {
     options: VideoOptions,
     /// When the encoder last failed and was opened again.
     failed: Option<std::time::Instant>,
+    /// The chain that will take over from this one, while it starts.
+    coming: Option<Coming>,
     /// Our own PipeWire stream, when the chain starts with its appsrc.
     _screen: Option<crate::pwscreen::PwScreen>,
     _portal: Option<Arc<Portal>>,
+}
+/// What a running stream changes about its chain.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Change {
+    pub size: Option<(u32, u32)>,
+    pub fps: Option<u32>,
+    pub colour: Option<bool>,
+    /// Another encoder joins, with this colour ([`Capture::add_lane`]).
+    pub beside: Option<bool>,
+}
+/// A chain being built while the old one runs on.
+struct Coming {
+    options: VideoOptions,
+    card: bool,
+    answer: std::sync::mpsc::Receiver<Result<Capture, String>>,
+    done: Option<Box<Result<Capture, String>>>,
+    /// When somebody last wanted it.
+    asked: std::time::Instant,
+}
+/// A chain nobody has wanted for this long is dropped.
+const UNWANTED: Duration = Duration::from_millis(300);
+impl Coming {
+    fn is(&self, options: &VideoOptions, card: bool) -> bool {
+        let o = &self.options;
+        // The bitrate is set again when it takes over.
+        card == self.card && VideoOptions { kbps: 0, ..o.clone() } == VideoOptions { kbps: 0, ..options.clone() }
+    }
+    fn ready(&mut self) -> bool {
+        if self.done.is_none() {
+            self.done = match self.answer.try_recv() {
+                Ok(answer) => Some(Box::new(answer)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Box::new(Err("the new encoder's thread stopped".into()))),
+                Err(_) => None,
+            };
+        }
+        self.done.is_some()
+    }
 }
 impl Capture {
     pub fn start(portal: Arc<Portal>, options: VideoOptions) -> Result<Self, String> {
@@ -622,6 +661,7 @@ impl Capture {
                 source: source.to_string(),
                 options: options.clone(),
                 failed: None,
+                coming: None,
                 _screen: screen,
                 _portal: portal.clone(),
             };
@@ -744,20 +784,122 @@ impl Capture {
         self.new_chain_with(options, Some(self.encoder_name), card)
     }
     fn new_chain_with(&mut self, options: VideoOptions, only: Option<&str>, card: bool) -> Option<(u32, u32)> {
+        if let Some(coming) = self.coming.take() {
+            if only == Some(self.encoder_name) && coming.is(&options, card) {
+                let mut fresh = match coming.done {
+                    Some(done) => *done,
+                    None => coming.answer.recv().unwrap_or_else(|_| Err("the new encoder's thread stopped".into())),
+                }.inspect_err(|e| eprintln!("secpar: {e}")).ok()?;
+                if fresh.options.kbps != options.kbps {
+                    fresh.set_bitrate(options.kbps);
+                }
+                return Some(self.give_way(fresh));
+            }
+        }
         // two captures of one stream would compete for its frames while the new one starts
         let _ = self.pipeline.set_state(gst::State::Paused);
         match Self::build(&self.source, self.native, options, self._portal.clone(), only, card) {
-            Ok(mut fresh) => {
-                std::mem::swap(self, &mut fresh);
-                std::mem::swap(&mut self.race, &mut fresh.race);
-                self.race.restart();
-                // `fresh` is the old chain now and is parked when it goes out of scope
-                Some(self.size)
-            }
+            Ok(fresh) => Some(self.give_way(fresh)),
             Err(_) => {
                 let _ = self.pipeline.set_state(gst::State::Playing);
                 None
             }
+        }
+    }
+    /// The new chain in place of this one, which is parked.
+    fn give_way(&mut self, mut fresh: Capture) -> (u32, u32) {
+        std::mem::swap(self, &mut fresh);
+        std::mem::swap(&mut self.race, &mut fresh.race);
+        self.race.restart();
+        self.size
+    }
+    /// Whether two chains can take the same screen's frames. Each of our own PipeWire streams gets
+    /// all of them; `pipewiresrc` elements on one connection share them out.
+    fn runs_beside(&self) -> bool {
+        !self.source.starts_with("pipewiresrc")
+    }
+    /// The options and place of conversion of the chain that `change` needs; None when this one can
+    /// make it, or it can't be made.
+    fn chain_for(&self, change: Change) -> Option<(VideoOptions, bool)> {
+        let (mut options, va) = (self.options.clone(), is_va(self.encoder_name));
+        let comes = |o: &VideoOptions, card| self.coming.as_ref().is_some_and(|c| c.is(o, card));
+        if let Some(packed) = change.beside {
+            let moves = self.lanes.is_empty() && self.leaves_card(packed);
+            return (moves && (comes(&options, false) || VA_CHAINS.load(Ordering::Relaxed) + 2 <= MAX_VA_LANES)).then_some((options, false));
+        }
+        let in_place = !(va || self.packed || self.on_card);
+        let mut needed = false;
+        if let Some(size) = change.size.filter(|&s| self.lanes.is_empty() && fit(self.native, s) != self.size) {
+            (options.width, options.height) = size;
+            needed |= !in_place;
+        }
+        if let Some(fps) = change.fps.map(|f| f.clamp(1, 120)).filter(|&f| self.lanes.is_empty() && f != self.fps) {
+            options.fps = fps;
+            needed |= !in_place;
+        }
+        if let Some(on) = change.colour.filter(|&on| on != self.packed) {
+            options.chroma444 = on;
+            needed = true;
+        }
+        (needed && (comes(&options, true) || self.room_for(&options))).then_some((options, true))
+    }
+    /// Its frames never reach the system's memory, where the other colour is converted: the processor
+    /// has to take over for both.
+    fn leaves_card(&self, packed: bool) -> bool {
+        packed != self.packed && self.on_card && is_va(self.encoder_name) && (!packed || gst::ElementFactory::find("rawvideoparse").is_some())
+    }
+    /// Whether `change` can be made now without a pause. Until then its chain starts beside this one,
+    /// which runs on: ask again. `others`: the bitrate and colour of the encoders it needs besides its own.
+    pub fn prepared(&mut self, change: Change, others: &[(u32, bool)]) -> bool {
+        if !self.runs_beside() {
+            return true;
+        }
+        let Some((options, card)) = self.chain_for(change) else { return true };
+        if let Some(c) = &mut self.coming {
+            if c.is(&options, card) {
+                c.asked = std::time::Instant::now();
+                return c.ready();
+            }
+            if c.asked.elapsed() < UNWANTED {
+                return false; // one at a time
+            }
+            self.coming = None;
+        }
+        let (tell, answer) = std::sync::mpsc::channel();
+        let (source, native, portal, only, ready) = (self.source.clone(), self.native, self._portal.clone(), self.encoder_name, self.ready.clone());
+        let (others, wanted) = (others.to_vec(), options.clone());
+        let started = std::thread::Builder::new().name("secpar-next-chain".into()).spawn(move || {
+            let t0 = std::time::Instant::now();
+            let fresh = Self::build(&source, native, wanted, portal, Some(only), card).map(|mut fresh| {
+                fresh.warm(&others);
+                eprintln!("secpar: new encoder in {} ms, beside the running one", t0.elapsed().as_millis());
+                fresh
+            });
+            // Nobody waits for it any more: it is parked here.
+            let _ = tell.send(fresh);
+            *ready.came.lock().unwrap() = true;
+            ready.wake.notify_one();
+        });
+        if started.is_err() {
+            return true;
+        }
+        self.coming = Some(Coming { options, card, answer, done: None, asked: std::time::Instant::now() });
+        false
+    }
+    /// Lets go of a new chain nobody wants any more.
+    pub fn forget_unwanted(&mut self) {
+        if self.coming.as_ref().is_some_and(|c| c.asked.elapsed() >= UNWANTED) {
+            self.coming = None;
+        }
+    }
+    /// Encoders ready for the next [`Capture::add_lane`].
+    fn warm(&mut self, others: &[(u32, bool)]) {
+        for &(kbps, packed) in others {
+            self.add_lane(kbps, packed);
+        }
+        for lane in self.lanes.drain(..) {
+            *lane.open.lock().unwrap() = false;
+            self.spare.push(lane);
         }
     }
     /// After an encoder failed: the same one opened again, and on a second failure within a minute the
@@ -817,7 +959,7 @@ impl Capture {
     }
     /// A chain for `options` can be had: a new one, or one that stopped earlier.
     fn room_for(&self, options: &VideoOptions) -> bool {
-        if !is_va(self.encoder_name) || VA_CHAINS.load(Ordering::Relaxed) < MAX_VA_CHAINS {
+        if !is_va(self.encoder_name) || VA_CHAINS.load(Ordering::Relaxed) < MAX_VA_CHAINS || self.coming.as_ref().is_some_and(|c| c.is(options, true)) {
             return true;
         }
         let what = |o: &VideoOptions| (fit(self.native, (o.width, o.height)), o.fps.clamp(1, 120), o.preset.clone());
@@ -1022,6 +1164,14 @@ impl Capture {
         (options.chroma444, options.kbps) = (on, kbps);
         self.rebuild(options)
     }
+    /// Another frame rate and colour in one new chain.
+    pub fn set_rate(&mut self, fps: u32, on: bool, kbps: u32) -> Option<u32> {
+        if !self.lanes.is_empty() {
+            return None;
+        }
+        self.rebuild(VideoOptions { fps: fps.clamp(1, 120), chroma444: on, kbps, ..self.options.clone() })?;
+        Some(self.fps)
+    }
     fn rebuild(&mut self, options: VideoOptions) -> Option<()> {
         if !self.room_for(&options) {
             return None;
@@ -1063,13 +1213,9 @@ impl Capture {
         if packed && gst::ElementFactory::find("rawvideoparse").is_none() {
             return None;
         }
-        if packed != self.packed && self.on_card && is_va(self.encoder_name) {
-            // Its frames never reach the system's memory, where the other colour is converted: the
-            // processor takes over for both.
-            if !self.lanes.is_empty() || VA_CHAINS.load(Ordering::Relaxed) + 2 > MAX_VA_LANES {
-                return None;
-            }
-            self.new_chain_on(self.options.clone(), false)?;
+        if self.leaves_card(packed) {
+            let (options, card) = self.chain_for(Change { beside: Some(packed), ..Change::default() })?;
+            self.new_chain_on(options, card)?;
         }
         self.hear_errors();
         if let Some(i) = self.spare.iter().position(|l| l.packed == packed) {
@@ -1433,6 +1579,7 @@ impl Drop for Capture {
             source: self.source.clone(),
             options: self.options.clone(),
             failed: None,
+            coming: None,
             _screen: None,
             _portal: None,
         };
