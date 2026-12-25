@@ -26,7 +26,7 @@ class TurnClient(private val sock: PeerSocket, val server: InetSocketAddress, pr
     private fun request(build: () -> StunMsg): StunMsg? {
         repeat(2) {
             val m = build()
-            if (key != null) m.add(StunMsg.USERNAME, user.toByteArray()).add(StunMsg.REALM, realm.toByteArray()).add(StunMsg.NONCE, nonce)
+            if (key != null) signed(m)
             val r = sock.transact(m, server, key) ?: return null
             if (r.isSuccess) return r
             val code = r.errorCode
@@ -41,6 +41,8 @@ class TurnClient(private val sock: PeerSocket, val server: InetSocketAddress, pr
         }
         return null
     }
+
+    private fun signed(m: StunMsg) = m.add(StunMsg.USERNAME, user.toByteArray()).add(StunMsg.REALM, realm.toByteArray()).add(StunMsg.NONCE, nonce)
 
     fun allocate(): InetSocketAddress? {
         val r = request { StunMsg(StunMsg.ALLOCATE).add(StunMsg.REQUESTED_TRANSPORT, byteArrayOf(17, 0, 0, 0)) } ?: return null
@@ -97,7 +99,8 @@ class TurnClient(private val sock: PeerSocket, val server: InetSocketAddress, pr
 
     fun close() {
         timer.shutdownNow()
-        if (key != null) Thread { request { StunMsg(StunMsg.REFRESH).add(StunMsg.LIFETIME, ByteArray(4)) } }.start()
+        // Sent here, not from a thread: the socket closes right after this.
+        key?.let { k -> runCatching { sock.sendRaw(signed(StunMsg(StunMsg.REFRESH).add(StunMsg.LIFETIME, ByteArray(4))).encode(k), server) } }
     }
 
     companion object {

@@ -179,6 +179,12 @@ impl Hardware {
         Ok(())
     }
 
+    /// The graphics card was removed or reset, or its driver updated: this device is no more use.
+    pub fn gone(&self) -> bool {
+        // SAFETY: valid device.
+        unsafe { self.dev.GetDeviceRemovedReason() }.is_err()
+    }
+
     fn direct(&mut self) -> Option<&mut super::dxva_hevc::Direct> {
         let (dev, ctx) = (&self.dev, &self.ctx);
         self.direct.get_or_insert_with(|| super::dxva_hevc::Direct::open(dev, ctx)).as_mut()

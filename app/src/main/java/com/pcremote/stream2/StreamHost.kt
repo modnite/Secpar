@@ -12,6 +12,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -88,7 +89,8 @@ fun StreamHost(pcId: String, pings: Map<String, List<Int>>, onBack: () -> Unit) 
     val account = remember { AccountRuntime.get(ctx).controller }
     val state by account.state.collectAsState()
     val leave by rememberUpdatedState(onBack)
-    var current by remember { mutableStateOf(pcId) }
+    // Saved, so a rebuilt page comes back to the computer switched to.
+    var current by rememberSaveable { mutableStateOf(pcId) }
     var next by remember { mutableStateOf<String?>(null) }
     var wanted by remember { mutableStateOf<Wanted?>(null) }
     var failed by remember { mutableStateOf<String?>(null) }

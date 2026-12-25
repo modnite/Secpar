@@ -2,6 +2,7 @@ package com.pcremote.stream2
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
@@ -20,6 +21,21 @@ object NetLink {
         val caps = cm.getNetworkCapabilities(cm.activeNetwork)
         caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     }.getOrDefault(false)
+
+    /** Calls [f] when this device moves to another network or a VPN goes on or off. Returns how to stop. */
+    fun onChange(ctx: Context, f: () -> Unit): () -> Unit {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return {}
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private var before: Network? = null
+            override fun onAvailable(network: Network) {
+                val changed = before.let { it != null && it != network }
+                before = network
+                if (changed) f()
+            }
+        }
+        if (runCatching { cm.registerDefaultNetworkCallback(callback) }.isFailure) return {}
+        return { runCatching { cm.unregisterNetworkCallback(callback) } }
+    }
 
     fun describe(ctx: Context): String? = runCatching {
         val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return null

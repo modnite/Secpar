@@ -1631,11 +1631,43 @@ Not yet verified on real hardware: the frozen picture fix on a real Intel host a
 Windows host, a phone's H.264 camera, a USB webcam on a phone, echo removal in a room, two cameras on
 a Linux host and a laptop camera behind libcamera.
 
-## 2026-12-24: 4.4.3
+<<<<<<< HEAD
+## 2026-12-25: 4.4.3
 
-Long-distance streams (PR 178). Hosts on Windows and Linux keep up to 128 sent frames, at most 12 MB
-per viewer, so a far client's resend request can still be answered. Desktop clients decode a repaired
-run of frames instead of clearing the queue and asking for a key frame. In simulation the 4.4.2
-desktop clients froze longer than 4.4.1 above about 150 ms round trip with loss bursts.
+PRs 175, 177, 178 and 183. The full lists are in those pull requests.
 
-Checked with unit tests and simulations. Not yet tried on a real long-distance connection.
+- Long distances: hosts keep sent frames long enough to answer a far client's resend request, resends
+  stay within a fifth of the bitrate, and desktop clients decode a repaired run of frames instead of
+  asking for a key frame. Path changes start the bitrate figures afresh.
+- Several viewers: remote viewers take turns on the upload, and each has its own control queue.
+- Android: a stalled decoder is opened again, a silent connection is found again, Bluetooth sound,
+  touchpads and controllers.
+- Intel hosts: bitrate changes without a key frame, recovery after a graphics driver restart, and
+  low-power encoders on Linux.
+
+Known: with 12% random loss the longest simulated freeze is 750 ms instead of 452, and a 3 Mbps link
+gets no picture. Checked with unit tests and simulations only. Not run on a phone, a real Intel GPU or
+a real long-distance connection.
+
+## 2026-12-24: Intel hosts, second round
+
+Windows
+- Bitrate changes reach a running Quick Sync encoder. The driver refused nearly all of them by the
+  rules in Intel's published source, and the host recorded them as done.
+- A second loss or a bitrate change during a refresh sweep no longer leaves part of the picture broken.
+- A graphics driver restart reopens the screen and the encoders instead of leaving the last picture up.
+- Encoders slower than 30 pictures a second are noticed, so full colour goes back to normal colour.
+- An encoder that fails after every frame no longer restarts forever. FFmpeg's is tried first.
+- A saved encoder that belongs to the laptop's other GPU no longer stops a stream.
+
+Linux
+- Intel GPUs with only the low-power encoder (Arc, Core Ultra) use it instead of the processor.
+- Key frame requests work before GStreamer 1.26. The encoder's buffer is half a second and follows the
+  bitrate; bitrate rises are grouped because each one costs a key frame.
+- The preset reaches Intel's encoder. The default is now its fastest setting, as on Windows.
+- A failing encoder is opened again once, then replaced. HEVC slower than the frame rate becomes H.264.
+- Full colour that the GPU refuses goes to normal colour instead of the processor.
+
+Checked with unit tests, a simulated Intel runtime and pretend VA encoders. CI compiles
+the Windows host but does not run its own tests. Nothing here has run on a real Intel GPU.
+>>>>>>> origin/main

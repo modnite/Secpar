@@ -29,7 +29,10 @@ class VideoDecoder(
     private val appVsyncOffsetNs: Long = 0,
     private val images: ((android.media.Image) -> Unit)? = null,
     private val context: android.content.Context? = null,
+    /** The view the pictures end up on, when [surface] is only a texture on the way there. */
+    private val view: Surface? = surface,
 ) {
+    private val hold = if (images == null) surface?.let(SurfaceHold::take) else null
     private val thread = HandlerThread("pcr-video", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
     // A balanced renderer keeps vsync off the decoder thread.
@@ -42,10 +45,23 @@ class VideoDecoder(
     private val inputs = ArrayDeque<Int>()
     @Volatile private var mc: MediaCodec? = null
     private var configureScheduled = false
-    private var retried = false
+    private var tries = 0
+    /** The system has no decoder free, another app holds it: that says nothing about the format. */
+    @Volatile var noneFree = false; private set
+    private val stall = StallWatch()
+    private val reopens = Reopens()
+    /** [decoded] when the decoder now running was opened. */
+    private var decodedAtOpen = 0
+    private var lastPtsUs = Long.MIN_VALUE
     private var choreographer: Choreographer? = null
     private val feedPosted = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var dead = false
+    /** No picture for [REST_REFRESHES]: the refresh callback rests until the next one, so a still screen costs nothing. */
+    @Volatile private var resting = false
+    private var emptyRefreshes = 0
+    private val wake = Runnable {
+        if (resting && !dead) { resting = false; emptyRefreshes = 0; choreographer?.postFrameCallback(renderFrame) }
+    }
 
     /** Average time from frame arrival to render, ms (for REPORT and stats). */
     @Volatile var decodeMs = 0; private set
@@ -105,6 +121,8 @@ class VideoDecoder(
             val admission = frames.offer(f, System.nanoTime() / 1000)
             if (admission.requestKey) onNeedKeyframe()
             if (!admission.accepted) return
+            val c = mc
+            if (c != null && stall.frame(System.nanoTime() / 1000)) handler.post { reopen(c, "no picture for 2 s") }
             if (mc == null && !configureScheduled) {
                 configureScheduled = true
                 handler.post { configure(f) }
@@ -124,7 +142,7 @@ class VideoDecoder(
 
     private fun displayRate() {
         if (Build.VERSION.SDK_INT >= 30) runCatching {
-            surface?.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            view?.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
         }
     }
 
@@ -138,6 +156,8 @@ class VideoDecoder(
             handler.post {
                 synchronized(lock) { frames.clear(); inputs.clear() }
                 runCatching { mc?.stop() }; runCatching { mc?.release() }; mc = null
+                // One that never got to draw may still have been waiting for the one before.
+                hold?.await(); hold?.free()
                 hints?.close(); hints = null
                 thread.quitSafely()
             }
@@ -145,8 +165,45 @@ class VideoDecoder(
         }
     }
 
+    /**
+     * Closes a decoder that failed or stalled and opens it again at the next key frame. Gives the format
+     * up only when that keeps happening. Decoder thread only.
+     */
+    private fun reopen(broken: MediaCodec, why: String) {
+        if (dead || mc !== broken) return
+        if (!reopens.allow(System.nanoTime() / 1000, decoded - decodedAtOpen)) return fail(why)
+        Log.w(TAG, "$why; opening the decoder again, skipping ${reopens.skip} configurations")
+        synchronized(lock) { mc = null; inputs.clear(); frames.reopening(System.nanoTime() / 1000) }
+        stall.reset()
+        fun close() { runCatching { broken.stop() }; runCatching { broken.release() } }
+        // The display thread may be drawing one of its pictures: they go first.
+        val posted = displayHandler.post {
+            pictures.clear()
+            handler.post {
+                close()
+                synchronized(hidden) { hidden.clear() }
+                tries = 0
+                val key = synchronized(lock) { frames.first().also { configureScheduled = it != null } }
+                if (key != null) configure(key) else askForKey()
+            }
+        }
+        if (!posted) close()
+    }
+
+    /**
+     * Until the key frame for a reopened decoder comes: one request can get lost or come too soon after
+     * the last one, and on a still screen no later frame would ask again. Decoder thread only.
+     */
+    private fun askForKey() {
+        if (dead || synchronized(lock) { mc != null || configureScheduled }) return
+        onNeedKeyframe()
+        handler.postDelayed(::askForKey, 400)
+    }
+
     private fun configure(first: Frame) {
         if (mc != null || dead) return
+        if (hold?.await() == false) Log.w(TAG, "the view is still held by the decoder before")
+        if (dead) return
         val mime = CodecPicker.MIME[codec] ?: return fail("unknown codec $codec")
         val info = CodecPicker.decoderFor(codec) ?: return fail("no decoder for $codec")
         fun format(options: Map<String, Int>) = MediaFormat.createVideoFormat(mime, width, height).apply {
@@ -163,7 +220,7 @@ class VideoDecoder(
             configuring = c
             c.setCallback(callback, handler)
             if (images == null) c.setOnFrameRenderedListener({ _, receivedUs, atNs -> renderedTotal.incrementAndGet(); shown(receivedUs, atNs / 1000) }, handler)
-            val attempts = CodecPicker.lowLatencyConfigurations(info.name, info.lowLatency)
+            val attempts = CodecPicker.lowLatencyConfigurations(info.name, info.lowLatency).let { it.drop(minOf(reopens.skip, it.lastIndex)) }
             for ((attempt, options) in attempts.withIndex()) {
                 try {
                     c.configure(format(options), if (images != null) null else surface, null, 0)
@@ -176,11 +233,15 @@ class VideoDecoder(
                 }
             }
             c.start()
+            stall.reset()
+            decodedAtOpen = decoded
+            synchronized(lock) { frames.opened(System.nanoTime() / 1000) }
             mc = c
+            noneFree = false
             configuring = null
             name = info.name
             displayHandler.post {
-                if (!dead) {
+                if (!dead && choreographer == null) {
                     choreographer = Choreographer.getInstance()
                     choreographer?.postFrameCallback(renderFrame)
                 }
@@ -189,11 +250,11 @@ class VideoDecoder(
             Log.i(TAG, "decoder ${info.name} $codec ${width}x$height@$fps lowLatency=${info.lowLatency}")
         } catch (e: Exception) {
             runCatching { configuring?.release() }
-            // The view can still be held for a moment by the decoder before this one.
-            if (!retried) {
-                retried = true
-                Log.w(TAG, "decoder ${info.name} did not start; trying once more", e)
-                handler.postDelayed({ configure(first) }, 100)
+            noneFree = e is MediaCodec.CodecException && (e.isTransient || e.errorCode == MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE)
+            // The view or the video chip can still be held for a moment by the decoder before this one.
+            if (++tries <= if (noneFree) 10 else 1) {
+                Log.w(TAG, "decoder ${info.name} did not start; trying again", e)
+                handler.postDelayed({ configure(first) }, 100L * minOf(tries, 3))
                 return
             }
             fail("decoder ${info.name}: ${e.message}")
@@ -212,7 +273,7 @@ class VideoDecoder(
                 inputs.removeFirst() to frame
             }
             try {
-                val buf = c.getInputBuffer(idx) ?: return fail("decoder input buffer unavailable")
+                val buf = c.getInputBuffer(idx) ?: return reopen(c, "decoder input buffer unavailable")
                 buf.clear()
                 if (f.data.size > buf.remaining()) {
                     c.queueInputBuffer(idx, 0, 0, 0, 0)
@@ -220,11 +281,15 @@ class VideoDecoder(
                     continue
                 }
                 buf.put(f.data)
-                if (f.conceal) synchronized(hidden) { hidden.addLast(f.receivedUs); while (hidden.size > 64) hidden.removeFirst() }
-                c.queueInputBuffer(idx, 0, f.data.size, f.receivedUs, if (f.header.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                // Frames held behind a lost one can carry an earlier time than it does. Decoders expect
+                // times that only go up, and a picture is found again by its time.
+                val pts = maxOf(f.receivedUs, lastPtsUs + 1)
+                lastPtsUs = pts
+                if (f.conceal) synchronized(hidden) { hidden.addLast(pts); while (hidden.size > 64) hidden.removeFirst() }
+                c.queueInputBuffer(idx, 0, f.data.size, pts, if (f.header.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
                 val work = System.nanoTime() - f.receivedUs * 1000 + drawNs
                 if (work in 1 until FrameHints.NOT_A_FRAME_NS) { hints?.report(work); synchronized(workTimes) { workTimes.add(work) } }
-            } catch (e: IllegalStateException) { return fail("decoder input: ${e.message}") }
+            } catch (e: IllegalStateException) { return reopen(c, "decoder input: ${e.message}") }
         }
     }
 
@@ -233,13 +298,15 @@ class VideoDecoder(
 
     private val callback = object : MediaCodec.Callback() {
         override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
-            if (dead) return
+            if (dead || codec !== mc) return
             synchronized(lock) { inputs.addLast(index) }
             feed()
         }
 
         override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
             if (dead) { runCatching { codec.releaseOutputBuffer(index, false) }; return }
+            if (codec !== mc) return
+            stall.reset()
             decodedTotal.incrementAndGet()
             // Decoded to keep the decoder's pictures current, but not shown (see Frame.conceal).
             if (synchronized(hidden) { hidden.remove(info.presentationTimeUs) }) { runCatching { codec.releaseOutputBuffer(index, false) }; return }
@@ -249,11 +316,14 @@ class VideoDecoder(
                 outputDrops.incrementAndGet()
                 runCatching { codec.releaseOutputBuffer(it.index, false) }
             }
+            if (resting) displayHandler.post(wake)
         }
 
         override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-            if (e.isRecoverable) { onNeedKeyframe(); return }
-            fail("decoder error: ${e.diagnosticInfo}")
+            // After any of these the decoder takes nothing more until it is set up anew, the
+            // recoverable ones included; a key frame alone left the picture standing.
+            if (e.isTransient) return
+            reopen(codec, "decoder error: ${e.diagnosticInfo}")
         }
 
         override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
@@ -263,7 +333,10 @@ class VideoDecoder(
         override fun doFrame(frameTimeNanos: Long) {
             if (dead) return
             val presentTimeNs = frameTimeNanos - appVsyncOffsetNs
+            pictures.trim()?.let { old -> outputDrops.incrementAndGet(); runCatching { mc?.releaseOutputBuffer(old.index, false) } }
+            val c = mc
             pictures.poll(presentTimeNs)?.let { picture ->
+                emptyRefreshes = 0
                 try {
                     val began = System.nanoTime()
                     val sink = images
@@ -292,11 +365,20 @@ class VideoDecoder(
                         statsAtNs = now
                         presented = 0
                     }
-                } catch (error: IllegalStateException) { fail("decoder render: ${error.message}") }
+                } catch (error: IllegalStateException) {
+                    if (c != null) handler.post { reopen(c, "decoder render: ${error.message}") }
+                }
             }
             // Stay subscribed during empty slots. A frame arriving
             // just after a callback must not have to restart vsync registration.
-            if (!dead) choreographer?.postFrameCallback(this)
+            if (dead) return
+            if (++emptyRefreshes > REST_REFRESHES) {
+                resting = true
+                // One that came in just now didn't see the flag and won't wake this.
+                if (pictures.isEmpty()) return
+                resting = false
+            }
+            choreographer?.postFrameCallback(this)
         }
     }
 
@@ -309,6 +391,8 @@ class VideoDecoder(
 
     companion object {
         private const val TAG = "PcrVideo"
+        /** One to two seconds, by the display's rate. */
+        private const val REST_REFRESHES = 120
 
         /** Annex B NAL units (start codes stripped). */
         fun nals(b: ByteArray): List<IntRange> {

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 /// to drain on its own, but never more than about 100 ms at 60 Hz: the stream is meant to have no
 /// standing delay. (It was 30; with no display clock on Windows, jitter kept a picture waiting
 /// so often that one was thrown away every second or two on a laptop on Wi-Fi, 2026-12-19.)
-const BEHIND_LIMIT: u32 = 6;
+pub const BEHIND_LIMIT: u32 = 6;
 
 pub struct Pacer {
     #[cfg(target_os = "macos")]
@@ -27,12 +27,18 @@ pub struct Pacer {
     released_at: Option<Instant>,
     /// Refreshes in a row that ended with another picture still waiting.
     behind: u32,
+    /// Pictures come faster than the display refreshes, by `came` since `counted`.
+    faster: bool,
+    came: u32,
+    counted: Option<Instant>,
+    /// Pictures waiting after the last call.
+    left: usize,
 }
 
 pub enum Release {
-    /// Show the front picture now. `again`: another one waits, ask after this long (None: nothing
+    /// Show the front picture now, after dropping `skip` older ones. `again`: another one waits, ask after this long (None: nothing
     /// waits, or the display link wakes the window itself).
-    Now { skip_one: bool, again: Option<Duration> },
+    Now { skip: usize, again: Option<Duration> },
     /// Keep it: a picture was already shown this refresh. Ask again after this long (None: the
     /// display link wakes the window itself).
     Later(Option<Duration>),
@@ -51,6 +57,7 @@ impl Pacer {
             last_tick: 0,
             released_at: None,
             behind: 0,
+            faster: false, came: 0, counted: None, left: 0,
         })
     }
 
@@ -82,13 +89,14 @@ impl Pacer {
 
     /// `waiting`: pictures decoded and not yet shown.
     pub fn release(&mut self, waiting: usize, fps: u32) -> Release {
+        let now = Instant::now();
+        self.count(now, waiting, self.period(fps));
         if waiting == 0 {
             self.behind = 0;
             #[cfg(target_os = "macos")]
             if let Some(link) = &self.link { link.wake(false); }
             return Release::Later(None);
         }
-        let now = Instant::now();
         let fresh_refresh = match self.tick() {
             Some(tick) => tick != self.last_tick,
             // No display clock: a little under a refresh between two pictures.
@@ -101,17 +109,40 @@ impl Pacer {
         }
         if let Some(tick) = self.tick() { self.last_tick = tick; }
         self.released_at = Some(now);
-        // Still another picture waiting after this one: the stream is a frame behind the display.
-        self.behind = if waiting > 1 { self.behind + 1 } else { 0 };
-        let skip_one = self.behind >= BEHIND_LIMIT;
-        if skip_one { self.behind = 0; }
+        let skip = self.skip(waiting);
+        let left = waiting - 1 - skip;
         #[cfg(target_os = "macos")]
         if let Some(link) = &self.link {
-            link.wake(waiting > 1 && !skip_one);
-            return Release::Now { skip_one, again: None };
+            link.wake(left > 0);
+            return Release::Now { skip, again: None };
         }
-        let left = waiting - 1 - usize::from(skip_one);
-        Release::Now { skip_one, again: (left > 0).then(|| self.next_refresh(fps, now)) }
+        Release::Now { skip, again: (left > 0).then(|| self.next_refresh(fps, now)) }
+    }
+
+    /// How many older pictures to drop before showing one of `waiting`.
+    fn skip(&mut self, waiting: usize) -> usize {
+        // Still another picture waiting after this one: the stream is a frame behind the display.
+        self.behind = if waiting > 1 { self.behind + 1 } else { 0 };
+        let skip = if self.faster { waiting - 1 } else { usize::from(self.behind >= BEHIND_LIMIT) };
+        if skip > 0 { self.behind = 0; }
+        self.left = waiting - 1 - skip;
+        skip
+    }
+
+    /// Counts the pictures that come, over a second or so. A display that refreshes less often (90 or
+    /// 120 fps on 60 Hz) can't show them all, and going through them in order showed each two or three
+    /// pictures late: the newest is shown then. The rate asked for says little: a 120 fps stream of a
+    /// 60 fps game has none to spare.
+    fn count(&mut self, now: Instant, waiting: usize, refresh: Duration) {
+        self.came += waiting.saturating_sub(self.left) as u32;
+        self.left = waiting;
+        let since = *self.counted.get_or_insert(now);
+        let span = now.duration_since(since);
+        if span >= Duration::from_secs(1) {
+            // Pairs from network jitter shift a few pictures from one second to the next.
+            self.faster = self.came as f64 * refresh.as_secs_f64() > span.as_secs_f64() * 1.1;
+            (self.came, self.counted) = (0, Some(now));
+        }
     }
 
     /// Time until another picture may be shown, without a display link.
@@ -321,13 +352,14 @@ mod tests {
             #[cfg(windows)]
             clock: None,
             last_tick: 0, released_at: None, behind: 0,
+            faster: false, came: 0, counted: None, left: 0,
         }
     }
     #[test]
     fn a_pair_of_pictures_is_shown_on_two_refreshes() {
         let mut pace = pacer();
         // The first asks for a frame for the second itself: nothing else draws one.
-        assert!(matches!(pace.release(2, 60), Release::Now { skip_one: false, again: Some(_) }));
+        assert!(matches!(pace.release(2, 60), Release::Now { skip: 0, again: Some(_) }));
         // The second of the pair, a moment later: held for the next refresh.
         match pace.release(1, 60) { Release::Later(Some(wait)) => assert!(wait <= Duration::from_millis(15)), _ => panic!("shown twice in one refresh") }
         std::thread::sleep(Duration::from_millis(16));
@@ -339,10 +371,43 @@ mod tests {
         let mut skipped = 0;
         for _ in 0..(BEHIND_LIMIT * 2) {
             pace.released_at = None;
-            if let Release::Now { skip_one: true, again: None } = pace.release(2, 60) { skipped += 1; }
+            if let Release::Now { skip: 1, again: None } = pace.release(2, 60) { skipped += 1; }
         }
         assert_eq!(skipped, 2);
         pace.released_at = None;
-        assert!(matches!(pace.release(1, 60), Release::Now { skip_one: false, again: None }));
+        assert!(matches!(pace.release(1, 60), Release::Now { skip: 0, again: None }));
+    }
+    /// What a 60 Hz display shows of pictures that come at `at` (ms): how many are skipped after the
+    /// first two seconds, and how many wait at most behind the one shown.
+    fn on_60hz(at: &[f64], keep: usize) -> (usize, usize) {
+        let (mut pace, start, refresh) = (pacer(), Instant::now(), 1000.0 / 60.0);
+        let (mut waiting, mut next, mut skipped, mut most) = (0, 0, 0, 0);
+        for n in 1..(at.last().unwrap() / refresh) as usize {
+            let now = n as f64 * refresh;
+            let settled = now > 2000.0;
+            while next < at.len() && at[next] <= now {
+                waiting += 1; next += 1;
+                if waiting > keep { waiting = keep; if settled { skipped += 1; } }
+                pace.count(start + Duration::from_secs_f64(at[next - 1] / 1000.0), waiting, Duration::from_secs_f64(refresh / 1000.0));
+            }
+            if waiting == 0 { pace.behind = 0; continue; }
+            let skip = pace.skip(waiting);
+            waiting -= 1 + skip;
+            if settled { skipped += skip; most = most.max(waiting); }
+        }
+        (skipped, most)
+    }
+    #[test]
+    fn a_60_fps_game_in_a_120_fps_stream_loses_nothing_to_jitter() {
+        // Every fifth picture misses its refresh and arrives together with the next.
+        let at: Vec<f64> = (0..600).map(|n| n as f64 * 1000.0 / 60.0 + if n % 5 == 0 { 20.0 } else { 4.0 }).collect();
+        assert_eq!(on_60hz(&at, 3).0, 0);
+    }
+    #[test]
+    fn a_true_120_fps_stream_shows_the_newest_on_60_hz() {
+        let at: Vec<f64> = (0..1200).map(|n| n as f64 * 1000.0 / 120.0 + 1.0).collect();
+        let (skipped, waiting) = on_60hz(&at, 3);
+        assert_eq!(waiting, 0, "nothing older is left for the next refresh");
+        assert!(skipped > 400);
     }
 }
