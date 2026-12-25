@@ -28,10 +28,17 @@ pub enum EscapeKeys {
 impl EscapeKeys {
     pub const ALL: [Self; 3] = [Self::CtrlAlt, Self::CtrlShift, Self::CtrlAltShift];
     pub fn label(self) -> &'static str {
-        match self {
-            Self::CtrlAltShift => "Ctrl+Alt+Shift",
-            Self::CtrlShift => "Ctrl+Shift",
-            Self::CtrlAlt => "Ctrl+Alt",
+        self.label_on(cfg!(target_os = "macos"))
+    }
+    /// The names as they are printed on the keyboard: a Mac's Alt is Option.
+    fn label_on(self, mac: bool) -> &'static str {
+        match (self, mac) {
+            (Self::CtrlAltShift, false) => "Ctrl+Alt+Shift",
+            (Self::CtrlShift, false) => "Ctrl+Shift",
+            (Self::CtrlAlt, false) => "Ctrl+Alt",
+            (Self::CtrlAltShift, true) => "Control+Option+Shift",
+            (Self::CtrlShift, true) => "Control+Shift",
+            (Self::CtrlAlt, true) => "Control+Option",
         }
     }
     /// Exactly these modifiers must be down: (ctrl, alt, shift).
@@ -296,9 +303,11 @@ mod tests {
     #[test]
     fn escape_chord_text_and_exact_modifiers() {
         assert_eq!(EscapeKeys::default(), EscapeKeys::CtrlAlt);
-        assert_eq!(EscapeKeys::CtrlAltShift.chord(Escape::Disconnect), "Ctrl+Alt+Shift+Q");
-        assert_eq!(EscapeKeys::CtrlAlt.chord(Escape::Fullscreen), "Ctrl+Alt+W");
-        assert_eq!(EscapeKeys::CtrlShift.chord(Escape::MenuButton), "Ctrl+Shift+S");
+        assert_eq!(EscapeKeys::CtrlAltShift.label_on(false), "Ctrl+Alt+Shift");
+        assert_eq!(EscapeKeys::CtrlAlt.label_on(false), "Ctrl+Alt");
+        assert_eq!(EscapeKeys::CtrlAlt.label_on(true), "Control+Option");
+        assert_eq!(EscapeKeys::CtrlShift.label_on(true), "Control+Shift");
+        assert_eq!(EscapeKeys::CtrlShift.chord(Escape::MenuButton), format!("{}+S", EscapeKeys::CtrlShift.label()));
         assert!(EscapeKeys::CtrlAltShift.matches(true, true, true));
         assert!(!EscapeKeys::CtrlAltShift.matches(true, true, false));
         assert!(!EscapeKeys::CtrlAlt.matches(true, true, true));

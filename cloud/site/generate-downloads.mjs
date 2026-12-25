@@ -7,6 +7,9 @@ const releases = await response.json(), result = {};
 const names = { windows: 'Secpar-Windows-x64-setup.exe', linux: 'Secpar-Linux-x64.AppImage', arch: 'Secpar-Linux-x64.pkg.tar.zst', android: 'Secpar.apk' };
 // Newer formats: listed once a release carries them, and never a reason to fail the deploy.
 const optional = { 'windows-portable': 'Secpar-Windows-x64-portable.zip', 'linux-portable': 'Secpar-Linux-x64-portable.tar.gz', 'mac-x64': 'Secpar-macOS-Intel.tar.gz', 'mac-arm64': 'Secpar-macOS-AppleSilicon.tar.gz' };
+// The oldest macOS each Mac app runs on. The app doesn't offer a version its Mac can't run. Raise it
+// with the release that needs it, together with LSMinimumSystemVersion in desktop/packaging/mac_info.py.
+const minimum = { 'mac-x64': '10.15', 'mac-arm64': '11.0' };
 for (const [platform, name] of [...Object.entries(names), ...Object.entries(optional)]) {
   // vX.Y.Z or a revision of it, vX.Y.Z-rN, which follows vX.Y.Z and comes before the next release.
   const part = tag => { const [base, rev] = tag.slice(1).split('-r'); return [...base.split('.').map(Number), Number(rev ?? 0)]; };
@@ -19,7 +22,7 @@ for (const [platform, name] of [...Object.entries(names), ...Object.entries(opti
     if (!asset) continue;
     const expected = `https://github.com/modnite/Secpar/releases/download/${release.tag_name}/${name}`;
     if (asset.browser_download_url !== expected || !/^sha256:[a-f0-9]{64}$/.test(asset.digest) || !(asset.size > 0)) continue;
-    result[platform] = { version: release.tag_name.slice(1), url: expected, size: asset.size, sha256: asset.digest.slice(7) };
+    result[platform] = { version: release.tag_name.slice(1), url: expected, size: asset.size, sha256: asset.digest.slice(7), minimum: minimum[platform] };
     break;
   }
   if (!result[platform] && names[platform]) throw Error(`No verified ${platform} download found`);

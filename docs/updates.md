@@ -4,10 +4,10 @@
 
 Every app reads `https://secpar.win/releases.json` (about 2 KB, written by
 `cloud/site/generate-downloads.mjs` on each release). It only says which version is newest for each
-system. The file, its size and its SHA-256 come from that one release on GitHub. If the website or
-that release doesn't answer, the app asks GitHub for its release list, as it did up to 4.4.0.
-Checks run on start, every hour, and on coming back to the app after 15 minutes. Nothing installs
-until someone presses Install.
+system, and for the Mac apps the oldest macOS it runs on (`minimum`). The file, its size and its
+SHA-256 come from that one release on GitHub. If the website or that release doesn't answer, the app
+asks GitHub for its release list, as it did up to 4.4.0. Checks run on start, every hour, and on
+coming back to the app after 15 minutes. Nothing installs until someone presses Install.
 
 ## Downloads
 
@@ -40,7 +40,9 @@ Every release after that must keep the installer's trailer format (`setup/src/pa
 - Portable copies: the new version is unpacked into `.secpar-update` in the copy's folder and
   started once with `--warmup`. Then the files trade places by renaming. An error, or a power cut
   halfway, puts the old files back. Only files listed in `secpar-files.txt` are ever removed.
-- Mac: the new app is started once before it takes the old one's place.
+- Mac (`desktop/src/mac_update.rs`): the new app is started once, for 90 seconds at most, before it
+  takes the old one's place. One that needs a newer macOS is left out, and the old version opens
+  again and says so. If the app's folder can't be written, Finder shows the archive.
 - AppImage and Arch package: if installing fails, the old version opens again and says so.
 - Android checks the package name, version code and signing key itself. From Android 12 on it
   installs without a second question, and never while a stream is open.
