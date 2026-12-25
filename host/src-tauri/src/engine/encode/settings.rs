@@ -12,8 +12,11 @@ pub struct Settings {
     /// The native Quick Sync or AMF encoder kept failing in this stream: use FFmpeg's.
     #[serde(skip)]
     pub through_ffmpeg:bool,
+    /// No graphics chip here encodes: the processor does.
+    #[serde(skip)]
+    pub software:bool,
 }
-impl Default for Settings {fn default()->Self {Self{backend:"auto".into(),preset:"fast".into(),no_refresh:false,through_ffmpeg:false}}}
+impl Default for Settings {fn default()->Self {Self{backend:"auto".into(),preset:"fast".into(),no_refresh:false,through_ffmpeg:false,software:false}}}
 impl Settings {
     pub fn validate(&self)->Result<(),String> {
         if !["auto","nvenc","amf","qsv","ffmpeg-nvenc","ffmpeg-amf","ffmpeg-qsv","media-foundation"].contains(&self.backend.as_str()) {
@@ -49,6 +52,16 @@ pub fn automatic(dev:&ID3D11Device)->&'static str {
     // SAFETY: the live D3D device retains its DXGI adapter; no raw pointer ownership changes.
     let vendor=unsafe {dev.cast::<IDXGIDevice>().and_then(|d|d.GetAdapter()).and_then(|a|a.GetDesc()).map(|d|d.VendorId)}.unwrap_or(0);
     backend_for_vendor(vendor)
+}
+/// The graphics chip and its driver, as [`secpar_host_core::known`] keeps them apart.
+pub fn gpu(dev:&ID3D11Device)->String {
+    // SAFETY: as in `automatic`; the driver's version is a plain number.
+    unsafe {
+        let Ok(adapter)=dev.cast::<IDXGIDevice>().and_then(|d|d.GetAdapter()) else {return String::new()};
+        let Ok(d)=adapter.GetDesc() else {return String::new()};
+        let driver=adapter.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0);
+        format!("{:04x}:{:04x} {driver:x}",d.VendorId,d.DeviceId)
+    }
 }
 fn backend_for_vendor(vendor: u32) -> &'static str {
     match vendor {0x10de=>"nvenc",0x1002=>"amf",0x8086=>"qsv",_=>"unsupported"}

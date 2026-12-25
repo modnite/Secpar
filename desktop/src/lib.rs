@@ -393,6 +393,8 @@ struct App {
     cam: Option<cam::Capture>,
     /// The stream's frames carry 4:4:4 packed.
     full_colour: bool,
+    /// What holds the picture back on the host: "slow", "software" or nothing.
+    host_encoder: String,
     events: Option<mpsc::Receiver<Event>>,
     /// What a stream said before it was switched to, handled before anything newer.
     held_events: Vec<Event>,
@@ -733,6 +735,7 @@ impl App {
             options,
             displays: vec![],
             full_colour: false,
+            host_encoder: String::new(),
             display: String::new(),
             cursor: (0, 0, false),
             cursor_shape: None,
@@ -820,13 +823,13 @@ impl App {
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("mic-sources")) {app.stream_menu_open=true;app.menu_page=5;app.mic_asked=true;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("cam-sources")) {app.stream_menu_open=true;app.menu_page=6;}
             app.show_stream_stats=std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("stats"));
-            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("nerds")) {app.stream_menu_open=true;app.menu_page=3;}
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("nerds")) {app.stream_menu_open=true;app.menu_page=3;if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("slow")) {app.host_encoder="slow".into();}}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("pinned")) {app.client.stats_pinned=true;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("bar-closed")) {app.show_stream_stats=false;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("resolution")) {app.menu_page=4;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("audio")) {app.menu_page=3;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("audio-menu")) {app.stream_menu_open=true;app.menu_page=7;}
-            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("more-menu")) {app.stream_menu_open=true;app.menu_page=8;}
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("more-menu")) {app.stream_menu_open=true;app.menu_page=8;if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("slow")) {app.host_encoder="slow".into();app.client.smooth=true;}}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("one-display")) {app.displays.truncate(1);}
             // The Display menu as most people see it; with "owned", the sample account's computers under it.
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("display-menu")) {app.stream_menu_open=true;app.menu_page=2;}
@@ -1009,6 +1012,7 @@ impl App {
         let options = Options {
             audio: self.client.audio && guest.as_ref().is_none_or(|g|g.allows("audio")),
             chroma444: self.client.full_colour,
+            smooth: self.client.smooth,
             turn: guest.as_ref().and_then(|g| g.turn.clone()),
             audio_sink:Some(self.audio_route.sink()),
             sound_on:Some(audio::audible),
@@ -1575,6 +1579,7 @@ impl App {
                 Event::ClipboardUnavailable(error)=>{self.clipboard=None;self.notice=Some(error);},
                 Event::Clipboard(text)=>{if let Some(bridge)=&self.clipboard {bridge.set(text);}},
                 Event::FullColour(on)=>self.full_colour=on,
+                Event::HostEncoder(limit)=>self.host_encoder=limit,
                 Event::ColourNotice(line)=>self.colour_note=Some((line,std::time::Instant::now())),
                 Event::StreamInfo{width,height,fps}=>{
                     let first = self.before_stream.is_none();

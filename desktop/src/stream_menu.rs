@@ -335,6 +335,10 @@ impl App {
             if menu_at.is_none() && self.stream_menu_open {ctx.request_repaint();}
             match self.stream_menu_page(ctx,menu_at,&full,sending,cam_offered,&others) {
                 Some(More::Colour)=>colour_click=true,
+                Some(More::Smooth)=>{
+                    self.client.smooth=!self.client.smooth;self.client.save();
+                    self.send(Command::Smooth(self.client.smooth));
+                }
                 Some(More::Logs)=>clicks.1=true,
                 Some(More::Camera)=>cam_click=true,
                 Some(More::CtrlAltDel)=>self.send_keys(&[0xA2,0xA4,0x2E]),
@@ -421,6 +425,7 @@ impl App {
             format!("{:.0} decoded · {:.0} drawn fps   ·   {d}", self.frame_rates.3, self.frame_rates.4)
         });
         let full=strip_text(self.dimensions,self.stream_fps,&self.status,self.stream_stats,decoder.as_deref());
+        let full=match self.host_encoder.as_str() {"slow"=>format!("{full}   ·   Host encoder limit"),"software"=>format!("{full}   ·   Software encoder"),_=>full};
         match self.stream_loss {Some(l) if self.stream_stats.is_some()=>format!("{full}   ·   {}",loss_text(l)),_=>full}
     }
     /// Stats for nerds pinned over the stream, bar open or closed: the delay and the video. Clicks go
@@ -677,6 +682,8 @@ impl App {
                             if row(ui,Icon::Video,"Choose the camera","",true,false,false).clicked(){self.menu_page=6;}
                         }
                         if row(ui,Icon::Palette,"Full colour (4:4:4)","",false,self.client.full_colour,false).clicked(){chosen=Some(More::Colour);self.stream_menu_open=false;}
+                        // Only where it changes something: a computer whose encoder can't keep up.
+                        if (self.client.smooth || self.host_encoder=="slow") && row(ui,Icon::Speed,"Prefer smooth motion","",false,self.client.smooth,false).clicked() {chosen=Some(More::Smooth);self.stream_menu_open=false;}
                         if row(ui,Icon::Stats,"Stats for nerds","",true,false,false).clicked(){self.menu_page=3;}
                         ui.add_enabled_ui(!sending,|ui|{
                             if row(ui,Icon::FileUp,if sending {"Sending logs…"} else {"Send logs"},"",false,false,false).clicked(){chosen=Some(More::Logs);self.stream_menu_open=false;}
@@ -852,7 +859,7 @@ fn delay_rows(ui:&mut egui::Ui,parts:&[(&'static str,f32)]) {
 
 /// What a row in More asks the bar to do.
 #[derive(Debug,Clone,Copy,PartialEq)]
-pub(crate) enum More {Colour,Logs,Camera,CtrlAltDel,WindowsKey}
+pub(crate) enum More {Colour,Smooth,Logs,Camera,CtrlAltDel,WindowsKey}
 
 /// The tint behind a glyph whose thing is on: a little of the accent on the bar's own dark.
 fn on_fill()->Color32 {Color32::from_rgb(18,24,31).lerp_to_gamma(design::c().stream_accent,0.12)}

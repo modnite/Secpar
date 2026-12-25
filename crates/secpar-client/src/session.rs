@@ -30,6 +30,8 @@ pub enum Command {
     /// switch for a running stream, so this stops it and starts it again on the same route, as the
     /// Android client does when full colour is too slow.
     FullColour(bool),
+    /// Rather a smaller picture than fewer frames, on a host whose encoder is too slow for both.
+    Smooth(bool),
     /// Ask for the same stream again at another frame rate and bitrate ceiling (kb/s, 0 = the
     /// host's own ceiling). A restart on the same route, as for full colour.
     Rate(u32,u32),
@@ -75,6 +77,9 @@ pub enum Event {
     /// The frames carry 4:4:4 packed into twice the stream's height (sent before StreamInfo).
     /// Frames from before the change can still be on their way: see `packed`.
     FullColour(bool),
+    /// What holds the picture back on the host: "slow" (its encoder can't keep up), "software"
+    /// (its processor encodes) or nothing (empty).
+    HostEncoder(String),
     /// Full colour was asked for and the host turned it off or back on: a short line to show.
     ColourNotice(String),
     /// Loss in tenths of a percent: `down_loss` host to this device, `up_loss` this device to the host
@@ -154,6 +159,8 @@ pub struct Options {
     pub display: String,
     /// Ask for full colour (4:4:4 packed into a double-height frame).
     pub chroma444: bool,
+    /// Rather a smaller picture than fewer frames, when the host's encoder is too slow for both.
+    pub smooth: bool,
     /// The video formats to ask for ("hevc", "h264"), best first. Shared, so what is learned during
     /// a stream (a decoder that can't take HEVC) holds for its reconnects too.
     pub codecs: Arc<std::sync::Mutex<Vec<String>>>,
@@ -191,6 +198,7 @@ impl Default for Options {
             clipboard: true,
             display: String::new(),
             chroma444: false,
+            smooth: false,
             codecs: Arc::new(std::sync::Mutex::new(vec!["h264".into()])),
             pad_kind: String::new(),
             turn: None,
@@ -756,11 +764,11 @@ pub async fn run_with(
     let mut peer = peer;
     // The system can give less than was asked for.
     if let Ok(bytes)=socket2::SockRef::from(&*peer.socket).recv_buffer_size() {crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"socket",&format!("receive buffer {} KB",bytes/1024),0);}
-    let start_message=|cands:&[String],w:u32,h:u32,display:&str,chroma444:bool,fps:u32,kbps:u32|json!({"t":"stream.start","w":w,"h":h,"fps":fps,"maxKbps":kbps,"codecs":*options.codecs.lock().unwrap(),"audio":options.audio,"cands":cands,"display":display,"chroma":if chroma444 {"444"} else {""},"lateCands":late});
-    control::send(&mut conn.socket,start_message(&cands,options.width,options.height,&options.display,options.chroma444,options.fps,options.max_kbps)).await?;
+    let start_message=|cands:&[String],w:u32,h:u32,display:&str,chroma444:bool,smooth:bool,fps:u32,kbps:u32|json!({"t":"stream.start","w":w,"h":h,"fps":fps,"maxKbps":kbps,"codecs":*options.codecs.lock().unwrap(),"audio":options.audio,"cands":cands,"display":display,"chroma":if chroma444 {"444"} else {""},"smooth":smooth,"lateCands":late});
+    control::send(&mut conn.socket,start_message(&cands,options.width,options.height,&options.display,options.chroma444,options.smooth,options.fps,options.max_kbps)).await?;
     // What the stream is now, so a restart for full colour or a new rate keeps what was picked since.
     let (mut now_size,mut now_display)=((options.width,options.height),options.display.clone());
-    let (mut now_chroma,mut now_rate)=(options.chroma444,(options.fps,options.max_kbps));
+    let (mut now_chroma,mut now_smooth,mut now_rate)=(options.chroma444,options.smooth,(options.fps,options.max_kbps));
     // Whether the last stream.ready since full colour was asked for carried it.
     let mut colour_shown:Option<bool>=None;
     if let Some(kind)=pad_kind_message(&options.pad_kind,&conn.caps) {control::send(&mut conn.socket,kind).await?;}
@@ -861,11 +869,11 @@ pub async fn run_with(
     let result:Result<(),String>=async {loop{
         if std::mem::take(&mut ask_again) {
             if !std::mem::take(&mut new_format) && !live_refused && conn.caps.iter().any(|c|c=="liverate") {
-                ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.rate","fps":now_rate.0,"maxKbps":now_rate.1,"chroma":if now_chroma {"444"} else {""}})).await?;
+                ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.rate","fps":now_rate.0,"maxKbps":now_rate.1,"chroma":if now_chroma {"444"} else {""},"smooth":now_smooth})).await?;
             } else {
                 // The new stream.ready carries a new session, which resets the receiver.
                 ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.stop"})).await?;
-                ctl(&mut conn.socket,control_down.is_some(),start_message(&cands,now_size.0,now_size.1,&now_display,now_chroma,now_rate.0,now_rate.1)).await?;
+                ctl(&mut conn.socket,control_down.is_some(),start_message(&cands,now_size.0,now_size.1,&now_display,now_chroma,now_smooth,now_rate.0,now_rate.1)).await?;
                 // The old session is over from here: its goodbye, which can beat the new
                 // stream.ready here, must not end the stream (owner, 2026-12-13).
                 receiver=None;session_id=None;high_seq=None;cursor_seq=None;restart_at=Some(Instant::now());
@@ -880,6 +888,7 @@ pub async fn run_with(
                     now_chroma=on;colour_shown=None;
                     ask_again=true;
                 },
+                Some(Command::Smooth(on))=>if control_down.is_none() {now_smooth=on;ask_again=true;},
                 Some(Command::Rate(fps,kbps))=>if control_down.is_none() && now_rate!=(fps,kbps) {
                     now_rate=(fps,kbps);
                     ask_again=true;
@@ -986,6 +995,9 @@ pub async fn run_with(
                         now_codec=v["codec"].as_str().unwrap_or("").into();
                         if !matches!(now_codec.as_str(),"h264"|"hevc") {return Err("The host sent a video format this app doesn't know".into());}
                         events.emit(Event::FullColour(v["chroma"]=="444"))?;
+                        let encoder=v["encoder"].as_str().unwrap_or("");
+                        events.emit(Event::HostEncoder(encoder.into()))?;
+                        if !encoder.is_empty() {crate::connlog::note("video","host encoder",if encoder=="software" {"the processor"} else {"too slow for the rate asked"},0);}
                         let got=v["chroma"]=="444";
                         if now_chroma {
                             if let Some(line)=colour_notice(colour_shown,got,v["colour"].as_str()) {events.emit(Event::ColourNotice(line))?;}

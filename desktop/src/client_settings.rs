@@ -18,6 +18,8 @@ pub struct Settings {
     pub hevc_failed:String,
     /// Ask for 4:4:4 colour: sharper coloured text, about twice the video to send.
     pub full_colour:bool,
+    /// Rather a smaller picture than fewer frames, on a host whose encoder is too slow for both.
+    pub smooth:bool,
     /// Where Files downloads go. Empty means Downloads/Secpar.
     pub files_dir:String,
     /// While streaming, Win, Alt+Tab, Alt+F4 and the like go to the host (Windows keyboard hook).
@@ -66,7 +68,7 @@ pub struct Settings {
     #[serde(skip)] note:String,
 }
 impl Default for Settings {
-    fn default()->Self {Self{command_as_control:true,pause_airdrop:false,copied_passwords:false,even_motion:false,airdrop_told:false,width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),cam_height:720,mic_cleaning:crate::mic::Cleaning::default(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,stats_pinned:false,mac_keys_allowed:false,active_decoder:None,note:String::new()}}
+    fn default()->Self {Self{command_as_control:true,pause_airdrop:false,copied_passwords:false,even_motion:false,airdrop_told:false,width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,smooth:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),cam_height:720,mic_cleaning:crate::mic::Cleaning::default(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,stats_pinned:false,mac_keys_allowed:false,active_decoder:None,note:String::new()}}
 }
 /// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
 pub(crate) const CONTROLLERS:[(&str,&str);3]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense")];
