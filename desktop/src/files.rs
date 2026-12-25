@@ -443,7 +443,11 @@ pub fn date(secs: u64) -> String {
     if secs == 0 {
         return String::new();
     }
-    let z = (secs as i64 + utc_offset(secs)).div_euclid(86_400) + 719_468;
+    day(secs as i64 + utc_offset(secs))
+}
+/// The date of a time that already counts from this computer's own midnight.
+fn day(secs: i64) -> String {
+    let z = secs.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -1816,9 +1820,14 @@ mod tests {
         assert_eq!(human_size(10 * 1024 * 1024), "10.0 MB");
         assert_eq!(human_size(3 * 1024 * 1024 * 1024), "3.0 GB");
         assert_eq!(date(0), "");
-        assert_eq!(date(86_400 * 365), "1971-01-01");
-        assert_eq!(date(1_709_164_800), "2024-02-29");
-        assert_eq!(date(1_794_000_000), "2026-11-06");
+        assert_eq!(day(86_400 * 365), "1971-01-01");
+        assert_eq!(day(1_709_164_800), "2024-02-29");
+        assert_eq!(day(1_794_000_000), "2026-11-06");
+        // Just before midnight and just after it, wherever this runs.
+        assert_eq!((day(1_709_164_799), day(-1)), ("2024-02-28".into(), "1969-12-31".into()));
+        let offset = utc_offset(1_794_000_000);
+        assert!(offset.abs() <= 14 * 3600 && offset % 900 == 0, "{offset}");
+        assert_eq!(date(1_794_000_000), day(1_794_000_000 + offset));
     }
     #[test]
     fn the_roots_list_loads_when_the_host_is_ready() {
