@@ -36,6 +36,8 @@ pub fn linux_hardware(factory:&str)->linux::Hardware {linux::Hardware::open_with
 pub fn mac_hardware()->mac::Hardware {mac::Hardware::open()}
 mod faults;
 mod nal;
+#[cfg(any(target_os="macos",test))]
+mod overlap;
 mod pace;
 pub use pace::even_motion;
 /// The window's frame was drawn and its swap returned.
@@ -339,6 +341,20 @@ impl Backend {
             (Codec::Av1,_,false)=>"AV1 · VA-API",
         }
     }
+    /// The system's decoder says it works without the media engine or the GPU.
+    fn on_processor(&self)->bool {
+        #[cfg(target_os="macos")]
+        return matches!(self,Self::Hardware(hardware) if !hardware.accelerated());
+        #[cfg(not(target_os="macos"))]
+        false
+    }
+    /// Pictures come by themselves, not from `decode`. Always so on Linux.
+    fn overlapping(&self)->bool {
+        #[cfg(target_os="macos")]
+        return matches!(self,Self::Hardware(hardware) if hardware.overlapping());
+        #[cfg(not(target_os="macos"))]
+        cfg!(target_os="linux")
+    }
     /// The label for pictures drawn without a copy.
     fn gpu_label(&self,codec:Codec)->&'static str {
         if cfg!(windows) {return if codec==Codec::Hevc {"HEVC · Hardware (D3D11, drawn from the GPU)"} else {"H.264 · Hardware (D3D11, drawn from the GPU)"};}
@@ -364,7 +380,7 @@ impl Backend {
             #[cfg(windows)]
             Self::Hardware(decoder)=>decoder.decode(codec,bytes),
             #[cfg(target_os="macos")]
-            Self::Hardware(decoder)=>decoder.decode(codec,bytes).map_err(|error|match error {mac::Failure::Invalid=>DecodeError::Invalid,mac::Failure::Device=>DecodeError::Device,mac::Failure::Missing=>DecodeError::Missing,mac::Failure::Busy=>DecodeError::Busy}),
+            Self::Hardware(decoder)=>decoder.decode_next(codec,bytes,mac::Job{generation,capture_us},fps,conceal).map_err(|error|match error {mac::Failure::Invalid=>DecodeError::Invalid,mac::Failure::Device=>DecodeError::Device,mac::Failure::Missing=>DecodeError::Missing,mac::Failure::Busy=>DecodeError::Busy}),
         }
     }
 }
@@ -610,7 +626,7 @@ impl Worker {
                     return;
                 }
             };
-            attach(&mut decoder, current, &shared, &ctx, keep);
+            attach(&mut decoder, current, &shared, &ctx, &gate, keep);
             // Start from the newest keyframe that arrived while the decoder was being made.
             lock.lock().unwrap().opened();
             let mut missing_output = 0;
@@ -631,6 +647,7 @@ impl Worker {
             // Full colour was given up, and when: frames are thrown away until the host has turned it off.
             let mut colour_off:Option<Instant>=None;
             let mut colour_tried=false;
+            let mut colour_slow=false;
             // What came meanwhile, from the newest key frame on: it may be the first in normal colour.
             let mut colour_held:VecDeque<VideoFrame>=VecDeque::new();
             loop {
@@ -661,7 +678,7 @@ impl Worker {
                 if fault==Some(AsyncFault::Copies) {
                     let reopened=decoder.reopen_copying(current).is_ok();
                     if reopened {
-                        attach(&mut decoder,current,&shared,&ctx,keep);
+                        attach(&mut decoder,current,&shared,&ctx,&gate,keep);
                     } else if current==Codec::Hevc {
                         given_up=true;
                         if let Ok(idle)=Backend::new(Preference::Software,Codec::H264) {decoder=idle;}
@@ -705,7 +722,7 @@ impl Worker {
                     // Frames arriving meanwhile wait, as at the start.
                     lock.lock().unwrap().warming=true;
                     match Backend::new(preference,codec) {
-                        Ok(fresh)=>{decoder=fresh;current=codec;attach(&mut decoder,codec,&shared,&ctx,keep);},
+                        Ok(fresh)=>{decoder=fresh;current=codec;attach(&mut decoder,codec,&shared,&ctx,&gate,keep);},
                         Err(_) if codec==Codec::Hevc=>{
                             given_up=true;
                             let mut state=lock.lock().unwrap();
@@ -737,7 +754,7 @@ impl Worker {
                         faults::Step::AskKey=>{lock.lock().unwrap().request_key=true;ctx.request_repaint();}
                         faults::Step::Switch=>match Backend::new(preference,Codec::H264) {
                             Ok(fresh) if fresh.is_hardware()=>{
-                                decoder=fresh;attach(&mut decoder,current,&shared,&ctx,keep);
+                                decoder=fresh;attach(&mut decoder,current,&shared,&ctx,&gate,keep);
                                 eprintln!("video_decoder back on the graphics card");
                                 secpar_client::connlog::note("video","decoder","back on the graphics card",0);
                                 decoded_at_open=lock.lock().unwrap().decoded;
@@ -776,9 +793,18 @@ impl Worker {
                 // Not shown while a refresh heals the loss, so nothing is wrong. Otherwise a key frame.
                 let healing=conceal && matches!(decoded,Err(DecodeError::Missing));
                 if healing {decoded=Ok(None);} else if matches!(decoded,Err(DecodeError::Missing)) {decoded=Err(DecodeError::Invalid);}
-                let empty=!cfg!(target_os="linux") && decoder.is_hardware() && matches!(decoded,Ok(None));
+                let empty=!decoder.overlapping() && decoder.is_hardware() && matches!(decoded,Ok(None));
                 if faults::gone_quiet(&mut missing_output,empty,healing) {decoded=Err(DecodeError::Invalid);}
                 if matches!(decoded,Ok(Some(_))) {started=true;bad_run=0;}
+                if !colour_slow && started && decoder.on_processor() {
+                    let mut state=lock.lock().unwrap();
+                    // Full colour doubles the height, which an old media engine may refuse. Once a
+                    // stream: turned on again, it stays.
+                    if state.full_colour {
+                        colour_slow=true;state.colour_failed=true;
+                        secpar_client::connlog::note("video","decoder","full colour is decoded on the processor, turned off",0);
+                    }
+                }
                 let image = match decoded {
                     Ok(Some(image)) => Some(image),
                     Ok(None) => None,
@@ -825,7 +851,7 @@ impl Worker {
                                     let state=lock.lock().unwrap();
                                     ready.wait_timeout_while(state,wait,|s|!s.stopped).unwrap().0.stopped
                                 });
-                                if reopened {attach(&mut decoder,current,&shared,&ctx,keep);}
+                                if reopened {attach(&mut decoder,current,&shared,&ctx,&gate,keep);}
                                 let mut state=lock.lock().unwrap();
                                 state.opened();
                                 if reopened {
@@ -913,7 +939,7 @@ fn hold_from_key(held:&mut VecDeque<VideoFrame>,frame:Option<VideoFrame>) {
 }
 /// Linux decodes on its pipeline's own threads: pictures go to the window from there.
 /// `keep`: how many wait there at most.
-fn attach(decoder:&mut Backend,codec:Codec,shared:&Arc<(Mutex<State>,Condvar)>,ctx:&Context,keep:usize) {
+fn attach(decoder:&mut Backend,codec:Codec,shared:&Arc<(Mutex<State>,Condvar)>,ctx:&Context,gate:&Option<Arc<pace::Gate>>,keep:usize) {
     #[cfg(target_os="linux")]
     {
         let (label,gpu_label)=(decoder.label(codec),decoder.gpu_label(codec));
@@ -937,7 +963,27 @@ fn attach(decoder:&mut Backend,codec:Codec,shared:&Arc<(Mutex<State>,Condvar)>,c
             });
         }
     }
-    #[cfg(not(target_os="linux"))]
+    #[cfg(target_os="macos")]
+    {
+        // The decoder's name is known already: a picture decoded by itself always comes first.
+        let _=codec;
+        if let Backend::Hardware(hardware)=decoder {
+            let (output,wake,gate)=(shared.clone(),ctx.clone(),gate.clone());
+            hardware.show_with(move |job,mut image| {
+                let mut state=output.0.lock().unwrap();
+                if state.stopped || state.generation!=job.generation {return;}
+                state.finish(job.capture_us,&mut image);
+                state.images.push_back(image);
+                if state.images.len()>keep {state.images.pop_front();state.skipped+=1;}
+                state.decoded+=1;
+                secpar_stream::timing::mark(secpar_stream::timing::Stage::Decoded);
+                drop(state);
+                if !gate.as_ref().is_some_and(|gate|!gate.arrived(pace::nanos(Instant::now()))) {crate::present::draw_once(&wake);}
+            });
+        }
+    }
+    let _=gate;
+    #[cfg(not(any(target_os="linux",target_os="macos")))]
     let _=(decoder,codec,shared,ctx,keep);
 }
 impl Drop for Worker {

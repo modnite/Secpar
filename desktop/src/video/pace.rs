@@ -21,7 +21,8 @@ mod trial;
 #[cfg(test)]
 mod order;
 pub use gate::nanos;
-use gate::{Gate, Turn};
+pub use gate::Gate;
+use gate::Turn;
 pub use meter::swapped;
 
 /// A held picture this long (in refreshes) means the stream runs a frame behind: skip one.
