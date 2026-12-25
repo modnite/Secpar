@@ -1652,3 +1652,20 @@ Linux
 
 Checked with unit tests, a simulated Intel runtime and pretend VA encoders. CI compiles
 the Windows host but does not run its own tests. Nothing here has run on a real Intel GPU.
+
+## 2026-12-25: Android streaming list (PR 186)
+
+- Heat lowers the quality in steps before the device throttles; 90 and 120 Hz are held where the
+  screen stays slower; Frame pacing has a Fastest choice.
+- A change of networks keeps the stream. Hosts that list `roam` wait 12 s for a silent device, send no
+  picture after 5 s and let go of held keys. The device sends its new public address and relay.
+- A stream that a lock or a call ended comes back within 5 minutes.
+- Sound: mute when headphones go, match Bluetooth sound (off by default), pause other sound (off by default).
+- Input: taps in dp, smooth and sideways scrolling, both rumble motors, and a stylus that hovers, clicks
+  right with its button and, on hosts that list `pen`, draws with pressure and tilt. Windows needs 10 1809
+  or later. Linux needs write access to /dev/uinput and a single screen; elsewhere the pen is the mouse.
+- Desktop: a graphics decoder that worked and then failed is tried again after 1, 2 and 4 minutes. On
+  Windows the app starts itself again after a graphics reset and opens the same computer.
+
+Checked with unit tests on Android, desktop and both host crates, and a Windows type check. Not run on a
+phone, with Bluetooth, a stylus, or through a real graphics reset.

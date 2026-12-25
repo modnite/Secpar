@@ -108,19 +108,25 @@ impl Mixer {
 #[derive(Default)]
 pub(crate) struct Framer {
     rate: u32,
-    /// Weights of the samples around a point, for [PHASES] + 1 places between two samples.
-    kernel: Vec<f32>,
-    taps: usize,
+    kernel: Kernel,
     /// Samples still needed, and where in them the next one out lies.
     held: Vec<f32>,
     at: f64,
     frame: Vec<f32>,
 }
 const PHASES: usize = 128;
-impl Framer {
-    fn set_rate(&mut self, rate: u32) {
-        let half = (16. * (rate as f64 / 48_000.).max(1.)).ceil();
-        let cut = (48_000. / rate as f64).min(1.) * 0.95;
+/// Turns samples at one rate into another; the sound output (audio.rs) uses it too.
+#[derive(Default)]
+pub(crate) struct Kernel {
+    /// Weights of the samples around a point, for [PHASES] + 1 places between two samples.
+    weights: Vec<f32>,
+    /// Samples around a point: half before it, half after.
+    pub(crate) taps: usize,
+}
+impl Kernel {
+    pub(crate) fn new(from: u32, to: u32) -> Kernel {
+        let half = (16. * (from as f64 / to as f64).max(1.)).ceil();
+        let cut = (to as f64 / from as f64).min(1.) * 0.95;
         let taps = half as usize * 2;
         let mut kernel = Vec::with_capacity((PHASES + 1) * taps);
         for phase in 0..=PHASES {
@@ -136,8 +142,20 @@ impl Framer {
             let sum: f64 = row.iter().sum();
             kernel.extend(row.iter().map(|w| (w / sum) as f32));
         }
-        (self.rate, self.kernel, self.taps) = (rate, kernel, taps);
-        (self.held, self.at) = (vec![0.; half as usize - 1], 0.);
+        Kernel { weights: kernel, taps }
+    }
+    /// The weights `t` (0 to 1) after the middle sample: two rows, and how far to go from the first
+    /// to the second.
+    pub(crate) fn around(&self, t: f64) -> (&[f32], &[f32], f32) {
+        let place = t * PHASES as f64;
+        let phase = (place as usize).min(PHASES - 1);
+        (&self.weights[phase * self.taps..][..self.taps], &self.weights[(phase + 1) * self.taps..][..self.taps], (place - phase as f64) as f32)
+    }
+}
+impl Framer {
+    fn set_rate(&mut self, rate: u32) {
+        (self.rate, self.kernel) = (rate, Kernel::new(rate, 48_000));
+        (self.held, self.at) = (vec![0.; self.kernel.taps / 2 - 1], 0.);
     }
 
     fn give(&mut self, sample: f32, out: &mut impl FnMut(&[f32])) {
@@ -160,11 +178,10 @@ impl Framer {
         }
         self.held.extend_from_slice(samples);
         let step = rate as f64 / 48_000.0;
-        while self.at as usize + self.taps <= self.held.len() {
-            let (from, place) = (self.at as usize, self.at.fract() * PHASES as f64);
-            let (phase, t) = (place as usize, place.fract() as f32);
-            let near = &self.held[from..from + self.taps];
-            let (a, b) = (&self.kernel[phase * self.taps..][..self.taps], &self.kernel[(phase + 1) * self.taps..][..self.taps]);
+        while self.at as usize + self.kernel.taps <= self.held.len() {
+            let from = self.at as usize;
+            let near = &self.held[from..from + self.kernel.taps];
+            let (a, b, t) = self.kernel.around(self.at.fract());
             let sample = near.iter().zip(a.iter().zip(b)).map(|(s, (a, b))| s * (a + (b - a) * t)).sum();
             self.give(sample, &mut out);
             self.at += step;
@@ -191,7 +208,13 @@ impl Capture {
         let (halt, tell, to) = (stop.clone(), problem.clone(), moved.clone());
         let started = std::thread::Builder::new().name("secpar-mic".into()).spawn(move || {
             let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-            let sent = Out::new(feed, cleaning, to).and_then(|out| keep_sending(out, &source, &halt));
+            let sent = Out::new(feed, cleaning, to).and_then(|out| {
+                #[cfg(target_os = "macos")]
+                if !crate::allowed::ask(crate::allowed::Device::Microphone, || halt.load(Ordering::Relaxed) || out.feed.is_closed())? {
+                    return Ok(());
+                }
+                keep_sending(out, &source, &halt)
+            });
             LEVEL.store(0, Ordering::Relaxed);
             if let Err(error) = sent {
                 secpar_client::connlog::note("mic", "client", &error, 0);
@@ -335,8 +358,13 @@ impl SystemDefault {
         let to = Arc::downgrade(&name);
         let _ = std::thread::Builder::new().name("secpar-mic-default".into()).spawn(move || {
             let mut before = None;
+            #[cfg(target_os = "macos")]
+            let mut known = None;
             while to.strong_count() > 0 {
+                #[cfg(not(target_os = "macos"))]
                 let now = default_name();
+                #[cfg(target_os = "macos")]
+                let now = named(&mut known, cpal::default_host().default_input_device().and_then(|d| d.id().ok()), default_name);
                 // Twice the same: a headset that is plugged in comes and goes for a moment.
                 if let Some(to) = to.upgrade().filter(|_| now.is_some() && now == before) {
                     *to.lock().unwrap() = now.clone();
@@ -350,6 +378,20 @@ impl SystemDefault {
     fn is_other(&self, name: &str) -> bool {
         self.name.lock().unwrap().as_ref().is_some_and(|n| n != name)
     }
+}
+
+/// The name of the default microphone `id`, looked up again only when it is another one: on macOS a
+/// name costs opening several audio units.
+#[cfg(any(target_os = "macos", test))]
+fn named<Id: PartialEq>(known: &mut Option<(Id, String)>, id: Option<Id>, look: impl FnOnce() -> Option<String>) -> Option<String> {
+    if let (Some((before, name)), Some(id)) = (&*known, &id) {
+        if before == id {
+            return Some(name.clone());
+        }
+    }
+    let name = look();
+    *known = id.zip(name.clone());
+    name
 }
 
 /// The name [open_input] would give the default microphone.
@@ -570,6 +612,22 @@ mod tests {
             let n = frames(rate, 2.0);
             assert!((99..=100).contains(&n), "{rate} Hz gave {n} frames in 2 s");
         }
+    }
+
+    #[test]
+    fn a_default_microphone_is_named_once() {
+        let (mut known, mut looked) = (None, 0);
+        for (id, name) in [(Some(1), "a"), (Some(1), "a"), (Some(2), "b"), (Some(2), "b"), (None, "c"), (Some(1), "a")] {
+            let found = super::named(&mut known, id, || {
+                looked += 1;
+                Some(name.into())
+            });
+            assert_eq!(found.as_deref(), Some(name));
+        }
+        assert_eq!(looked, 4);
+        // A microphone without a name is asked again.
+        assert_eq!(super::named(&mut known, Some(3), || None), None);
+        assert_eq!(super::named(&mut known, Some(3), || Some("d".into())).as_deref(), Some("d"));
     }
 
     #[test]

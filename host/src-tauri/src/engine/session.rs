@@ -26,7 +26,10 @@ pub fn quality_limit(profile: &str, w:u32, h:u32, fps:u32)->(u32,u32,u32) {
     (if w==0 {mw}else{w.min(mw)},if h==0 {mh}else{h.min(mh)},fps.min(mfps))
 }
 
-pub const TIMEOUT: Duration = Duration::from_secs(5);
+/// Long enough for a device that changes networks to connect again and say where it is now.
+pub const TIMEOUT: Duration = Duration::from_secs(12);
+/// Silence after which the picture and sound wait for the device instead of filling the line.
+const QUIET: Duration = Duration::from_secs(5);
 /// Key frame and refresh-sweep requests are each honoured at most this often (separately: a
 /// sweep request must not swallow a key frame request that follows it).
 const IDR_EVERY: Duration = Duration::from_millis(250);
@@ -131,6 +134,8 @@ pub struct Shared {
     times: Mutex<secpar_stream::delay::HostTimes>,
     /// The client isn't playing the sound, by its last report.
     muted: AtomicBool,
+    /// Nothing heard for [`QUIET`]: only probes go out.
+    quiet: AtomicBool,
     /// The client lost packets lately and wants its sound twice, by its last report.
     twice: AtomicBool,
     /// How long this viewer's packets are spread over.
@@ -174,6 +179,7 @@ impl Shared {
             host_delay: Mutex::default(),
             times: Mutex::default(),
             muted: AtomicBool::new(false),
+            quiet: AtomicBool::new(false),
             twice: AtomicBool::new(false),
             spread: Default::default(),
             turn: Default::default(),
@@ -205,6 +211,9 @@ impl Shared {
 
     /// Seals and sends to the phone's learned address; false before the first PROBE.
     pub fn send(&self, h: Header, plain: &[u8]) -> bool {
+        if matches!(h.typ, Type::Video | Type::Fec | Type::Audio) && self.quiet.load(Ordering::Relaxed) {
+            return false;
+        }
         self.peer().is_some_and(|to| self.send_to(to, h, plain))
     }
 
@@ -412,6 +421,29 @@ fn probe(echo: u64) -> [u8; 16] {
     p
 }
 
+/// Keys and buttons a device holds down, let go while nothing is heard from it.
+#[derive(Default)]
+struct Held(Vec<ClientMsg>);
+
+impl Held {
+    fn see(&mut self, ev: &ClientMsg) {
+        let (up, down) = match ev {
+            ClientMsg::Key { vk, down } => (ClientMsg::Key { vk: *vk, down: false }, *down),
+            ClientMsg::MouseButton { b, down } => (ClientMsg::MouseButton { b: b.clone(), down: false }, *down),
+            ClientMsg::Pen(pen) => (ClientMsg::Pen(Default::default()), pen.on),
+            _ => return,
+        };
+        self.0.retain(|held| *held != up);
+        if down {
+            self.0.push(up);
+        }
+    }
+
+    fn release(&mut self) -> Vec<ClientMsg> {
+        std::mem::take(&mut self.0)
+    }
+}
+
 /// The receive loop: runs until BYE, `timeout` of silence (new candidates and relay setup extend
 /// it), or `stop`.
 pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, timeout: Duration) {
@@ -421,6 +453,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
     let mut last_sweep = None::<Instant>;
     let mut rtt_ms = 0u16;
     let mut dedup = Dedup::default();
+    let mut held = Held::default();
     let (mut input_pkts, mut input_log) = (0u64, Instant::now());
     let (mut resent, mut resent_log) = (0u64, Instant::now());
     let mut buf = [0u8; 2048];
@@ -429,6 +462,10 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
         let punching = sh.punching();
         if sh.stopped() || (last_rx.elapsed() >= timeout && !punching && !sh.link.searching()) {
             break;
+        }
+        if last_rx.elapsed() >= QUIET && !sh.quiet.swap(true, Ordering::Relaxed) {
+            crate::log::line("stream: nothing from the device for 5 s, waiting for it");
+            held.release().into_iter().for_each(&mut *input);
         }
         if let Some((max, at_least)) = sh.limit.lock().unwrap().take() {
             br.set_max(max);
@@ -468,6 +505,9 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
             crate::log::line(&format!("turn: phone {from} reached us through the relay"));
         }
         last_rx = Instant::now();
+        if sh.quiet.swap(false, Ordering::Relaxed) {
+            sh.idr.store(true, Ordering::Relaxed);
+        }
         up.on_packet(h.seq, h.flags & secpar_stream::header::PATH_TEST != 0);
         match h.typ {
             Type::Probe if p.len() >= 16 && h.flags & secpar_stream::header::PATH_TEST != 0 => {
@@ -502,7 +542,10 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                     input_log = Instant::now();
                 }
                 input_pkts += 1;
-                evs.into_iter().for_each(&mut *input)
+                for ev in evs {
+                    held.see(&ev);
+                    input(ev);
+                }
             }
             Type::Report => {
                 sh.muted.store(secpar_host_core::sound::report_muted(&p), Ordering::Relaxed);
@@ -1396,12 +1439,12 @@ impl Video {
             let current = !source_clock || unsent_fresh || source_in_slot(cap_us, now_us(), now, encode_due);
             // This pass's converted pictures (4:2:0, full colour), shared by the lanes that encode them.
             let mut nv12: [Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>; 2] = [None, None];
-            if pending && watched && now >= encode_due && current && lanes.iter().any(|l| l.pending && l.prepared.is_empty()) {
+            if pending && watched && now >= encode_due && current && lanes.iter().any(|l| l.pending && l.prepared.is_empty() && !l.asleep()) {
                 if let (Some(src), Some(size)) = (img.as_ref(), self.cap.size()) {
                     let work = Instant::now();
                     let begun = now_us();
                     let mut jobs = Vec::with_capacity(lanes.len());
-                    for (lane, l) in lanes.iter().enumerate().filter(|(_, l)| l.pending && l.prepared.is_empty()) {
+                    for (lane, l) in lanes.iter().enumerate().filter(|(_, l)| l.pending && l.prepared.is_empty() && !l.asleep()) {
                         if let Some(tex) = self.picture(&mut nv12, &mut conv, l.packed, src, size, &mut st) {
                             jobs.push(Job { lane, tex, stamp: cap_us, begun, repeat: false });
                         }
@@ -1451,7 +1494,7 @@ impl Video {
             }
             // Lanes with nothing ready encode now: a new picture that just missed its slot, or a repeat.
             let mut jobs = Vec::new();
-            for (lane, l) in lanes.iter().enumerate().filter(|(_, l)| l.prepared.is_empty()) {
+            for (lane, l) in lanes.iter().enumerate().filter(|(_, l)| l.prepared.is_empty() && !l.asleep()) {
                 // A sweep needs a run of frames: repeats keep coming at the full rate while one
                 // runs, so a loss on a still screen heals without a key frame (each was a visible flash).
                 if !l.pending && !l.held && l.settle_left == 0 && l.sweep_remaining == 0 && !idle_repeat_due(l.last_send.elapsed(), l.key_all || l.members.iter().any(|m| {
@@ -1734,6 +1777,11 @@ impl Lane {
         Some(m)
     }
 
+    /// Everybody it encodes for went silent: nothing is encoded until one is back.
+    fn asleep(&self) -> bool {
+        !self.members.is_empty() && self.members.iter().all(|m| m.sh.quiet.load(Ordering::Relaxed))
+    }
+
     fn settings(&self, host: &super::encode::Settings) -> super::encode::Settings {
         super::encode::Settings { through_ffmpeg: self.through_ffmpeg, ..host.clone() }
     }
@@ -1849,7 +1897,9 @@ impl Member {
     }
 
     fn deliver(&mut self, packets: &Arc<Vec<(Header, Vec<u8>)>>, due: Instant, made: (u64, u64), id: u32, key: bool) {
-        if self.sh.peer().is_none() || !(self.started || key) {
+        // One that went silent takes no turn in the sending order; it comes back with a key frame.
+        self.started &= !self.sh.quiet.load(Ordering::Relaxed);
+        if self.sh.peer().is_none() || self.sh.quiet.load(Ordering::Relaxed) || !(self.started || key) {
             return;
         }
         self.started = true;
@@ -1862,8 +1912,11 @@ impl Member {
 /// What the shared encoder runs at: the lowest bitrate and size any viewer's link takes, and the
 /// most FEC any asks for.
 fn combined(members: &[Member]) -> Target {
-    let mut t = *members[0].sh.target.lock().unwrap();
-    for m in &members[1..] {
+    // One that went silent holds nobody down.
+    let awake = |m: &&Member| !m.sh.quiet.load(Ordering::Relaxed);
+    let first = members.iter().find(awake).unwrap_or(&members[0]);
+    let mut t = *first.sh.target.lock().unwrap();
+    for m in members.iter().filter(awake) {
         let o = *m.sh.target.lock().unwrap();
         t.kbps = t.kbps.min(o.kbps);
         t.notch = t.notch.max(o.notch);

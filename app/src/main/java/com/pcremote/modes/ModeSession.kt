@@ -74,10 +74,10 @@ private fun rememberGuestSession(route: String): AgentSession? {
 
 /** Keeps the phone screen on while a mode is open. */
 @Composable
-fun KeepScreenOn() {
+fun KeepScreenOn(on: Boolean = true) {
     val window = (LocalContext.current as? android.app.Activity)?.window ?: return
-    DisposableEffect(window) {
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    DisposableEffect(window, on) {
+        if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 }

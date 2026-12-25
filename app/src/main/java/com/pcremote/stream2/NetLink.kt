@@ -22,6 +22,12 @@ object NetLink {
         caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     }.getOrDefault(false)
 
+    /** On mobile data, a VPN over it included; null while there is no network. */
+    fun mobile(ctx: Context): Boolean? = runCatching {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+    }.getOrNull()
+
     /** Calls [f] when this device moves to another network or a VPN goes on or off. Returns how to stop. */
     fun onChange(ctx: Context, f: () -> Unit): () -> Unit {
         val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return {}

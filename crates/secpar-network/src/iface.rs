@@ -1,8 +1,8 @@
 //! One line about the network link a stream uses, for the logs: which kind of link (Wi-Fi,
 //! Ethernet, other), its speed and, on Wi-Fi, signal, rates and band. Logged when a stream
 //! starts and every 30 s, by clients and hosts, so a stutter in a log can be matched with a
-//! weak signal, a slow rate or a 100 Mbps cable. Best effort and std only: it asks the system's
-//! own tools (Linux sysfs and `iw`, macOS `ifconfig` and `airport`, Windows PowerShell) and
+//! weak signal, a slow rate or a 100 Mbps cable. Best effort, no crates: it asks the system's
+//! own tools (Linux sysfs and `iw`, macOS `ifconfig`, CoreWLAN and `airport`, Windows PowerShell) and
 //! says less when they are missing. Call it off the stream's own threads: a tool can take a
 //! second to answer.
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -104,7 +104,10 @@ fn describe(local: IpAddr) -> Option<String> {
     let media = text.lines().find_map(|l| l.trim().strip_prefix("media:").map(|v| v.trim().to_string())).unwrap_or_default();
     // Every cable's media has "base" in it (1000baseT, 10Gbase-T); Wi-Fi's never does.
     let cable = media.to_ascii_lowercase().contains("base");
-    // Wi-Fi: `airport -I` (on macOS up to 14) has signal, noise, rate and channel.
+    if let Some(line) = (!cable).then(|| crate::mac_wifi::read(&name)).flatten().and_then(|r| r.line(&name)) {
+        return Some(clean(&line));
+    }
+    // Older Macs: `airport -I` (gone in macOS 14.4) has signal, noise, rate and channel.
     const AIRPORT: &str = "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport";
     if let Some(out) = (!cable).then(|| std::process::Command::new(AIRPORT).arg("-I").output().ok()).flatten() {
         let text = String::from_utf8_lossy(&out.stdout);

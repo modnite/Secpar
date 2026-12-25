@@ -5,6 +5,7 @@ use crate::portal::Portal;
 use crate::uinput::{Desk, DESK_RANGE};
 use ashpd::desktop::remote_desktop::{Axis, KeyState};
 use crate::pointer::{absolute, to_stream, CursorMode, Space, Tracker};
+use secpar_host_core::pen::{AsMouse, Pen};
 use secpar_host_core::proto::ClientMsg;
 use std::{
     collections::BTreeSet,
@@ -34,6 +35,10 @@ pub struct Input {
     desk_failed: bool,
     desk_keys: BTreeSet<u16>,
     desk_buttons: BTreeSet<u16>,
+    /// The stylus, once one came: the tablet it draws on, and the mouse until the desktop has seen that.
+    tablet: Option<(Desk, std::time::Instant)>,
+    tablet_failed: bool,
+    pen_mouse: AsMouse,
 }
 /// A picture size shared between the video thread and the input task.
 pub fn pack_size(w: u32, h: u32) -> u64 {
@@ -54,18 +59,37 @@ impl Input {
             desk_failed: false,
             desk_keys: BTreeSet::new(),
             desk_buttons: BTreeSet::new(),
+            tablet: None,
+            tablet_failed: false,
+            pen_mouse: AsMouse::default(),
         }
     }
     /// The virtual devices, made on first use. None when /dev/uinput cannot be used: input then
     /// goes to the portal as before.
-    fn desk(&mut self) -> Option<&(Desk, Desk)> {
+    fn desk(&mut self) -> Option<&mut (Desk, Desk)> {
         if self.desk.is_none() && !self.desk_failed {
             match Desk::keyboard().and_then(|k| Ok((k, Desk::pointer()?))) {
                 Ok(devices) => self.desk = Some(devices),
                 Err(_) => self.desk_failed = true,
             }
         }
-        self.desk.as_ref()
+        self.desk.as_mut()
+    }
+    /// Whether the tablet took the pen. It covers the whole desktop, so only with one screen, the
+    /// streamed one.
+    fn pen(&mut self, pen: &Pen) -> bool {
+        if self.tablet.is_none() && !self.tablet_failed {
+            let size = (self.portal.width, self.portal.height);
+            match crate::uinput::one_screen(size).then(|| Desk::tablet(size)) {
+                Some(Ok(tablet)) => self.tablet = Some((tablet, std::time::Instant::now())),
+                _ => self.tablet_failed = true,
+            }
+        }
+        // The desktop takes a moment to find a new device, and doesn't see what came before.
+        match &self.tablet {
+            Some((tablet, made)) if made.elapsed() >= std::time::Duration::from_millis(700) => tablet.pen(pen).is_ok(),
+            _ => false,
+        }
     }
     /// Releases what is held on the virtual devices.
     fn release_desk(&mut self) {
@@ -185,6 +209,20 @@ impl Input {
         Some(to_stream(pos, &space))
     }
     pub async fn apply(&mut self, message: ClientMsg) -> Result<(), String> {
+        let ClientMsg::Pen(pen) = message else { return self.apply_one(message).await };
+        let pen = pen.sanitize();
+        let locked = self.owner && crate::lock::locked();
+        let events = if !locked && self.pen(&pen) {
+            self.pen_mouse.release().into_iter().collect()
+        } else {
+            self.pen_mouse.events(&pen)
+        };
+        for message in events {
+            self.apply_one(message).await?;
+        }
+        Ok(())
+    }
+    async fn apply_one(&mut self, message: ClientMsg) -> Result<(), String> {
         if self.portal.is_closed() {
             return Err("Desktop sharing was closed.".into());
         }
@@ -251,18 +289,21 @@ impl Input {
                     .await
             }
             ClientMsg::MouseScroll { dx, dy } => {
-                if dy != 0 {
-                    p.remote
-                        .notify_pointer_axis_discrete(s, Axis::Vertical, -dy, Default::default())
-                        .await
-                        .map_err(|_| "Could not send scroll input.")?;
-                }
-                if dx != 0 {
-                    p.remote
-                        .notify_pointer_axis_discrete(s, Axis::Horizontal, dx, Default::default())
-                        .await
-                } else {
-                    Ok(())
+                match portal_scroll(steps_are_pixels(), dx, dy) {
+                    Scroll::Steps(x, y) => {
+                        if y != 0 {
+                            p.remote
+                                .notify_pointer_axis_discrete(s, Axis::Vertical, y, Default::default())
+                                .await
+                                .map_err(|_| "Could not send scroll input.")?;
+                        }
+                        if x != 0 {
+                            p.remote.notify_pointer_axis_discrete(s, Axis::Horizontal, x, Default::default()).await
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Scroll::Smooth(x, y) => p.remote.notify_pointer_axis(s, x, y, Default::default()).await,
                 }
             }
             ClientMsg::Key { vk, down } => {
@@ -301,6 +342,10 @@ impl Input {
     }
     /// Release only this session's held input before disconnect/revocation.
     pub async fn release_all(&mut self) {
+        if let Some((tablet, _)) = &self.tablet {
+            let _ = tablet.pen(&Pen::default());
+        }
+        self.pen_mouse = AsMouse::default();
         self.release_desk();
         self.release_portal().await;
     }
@@ -330,6 +375,35 @@ impl Input {
                 .await;
         }
     }
+}
+/// One scroll as the portal takes it: right and down are positive.
+#[derive(Debug, PartialEq)]
+enum Scroll {
+    /// Wheel notches.
+    Steps(i32, i32),
+    /// Pixels, as from a touchpad.
+    Smooth(f64, f64),
+}
+/// A scroll message (120 a notch, up positive) for the portal. The portal counts whole notches as
+/// steps; anything finer goes as smooth scrolling, 10 pixels a notch as GNOME counts them.
+/// KDE Plasma up to 6.8 scrolls one pixel a step and turns vertical smooth scrolling round, so there
+/// the message's units go as steps: 120 pixels a notch.
+fn portal_scroll(steps_are_pixels: bool, dx: i32, dy: i32) -> Scroll {
+    if steps_are_pixels {
+        Scroll::Steps(dx, -dy)
+    } else if dx % 120 == 0 && dy % 120 == 0 {
+        Scroll::Steps(dx / 120, -dy / 120)
+    } else {
+        Scroll::Smooth(dx as f64 / 12., -dy as f64 / 12.)
+    }
+}
+/// Whether this desktop's portal treats a wheel step as a pixel (KDE Plasma).
+fn steps_are_pixels() -> bool {
+    static KDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KDE.get_or_init(|| is_kde(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()))
+}
+fn is_kde(desktop: &str) -> bool {
+    desktop.split(':').any(|name| name.eq_ignore_ascii_case("kde"))
 }
 /// A compositor position on the virtual pointer's range.
 fn desk_pos(pos: (f64, f64), logical: (u32, u32)) -> (i32, i32) {
@@ -484,6 +558,18 @@ pub fn virtual_key(code:u32)->Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_wheel_notch_is_one_portal_step() {
+        assert_eq!(portal_scroll(false, 0, 120), Scroll::Steps(0, -1));
+        assert_eq!(portal_scroll(false, -240, 0), Scroll::Steps(-2, 0));
+        assert_eq!(portal_scroll(false, 6, 60), Scroll::Smooth(0.5, -5.));
+        assert_eq!(portal_scroll(true, 3, 120), Scroll::Steps(3, -120), "Plasma scrolls a pixel a step");
+    }
+    #[test]
+    fn kde_is_known_by_name() {
+        assert!(is_kde("KDE") && is_kde("cachyos:KDE"));
+        assert!(!is_kde("GNOME") && !is_kde("ubuntu:GNOME") && !is_kde(""));
+    }
     #[test]
     fn typed_characters_become_us_keys_for_the_lock_screen() {
         assert_eq!(char_key('a'), Some((30, false)));

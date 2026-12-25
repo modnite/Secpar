@@ -92,7 +92,10 @@ impl Viewer {
     }
 
     fn deliver(&mut self, packets: &Packets, made: (u64, u64), key: bool) {
-        if !self.peer() || !(self.started || key) {
+        // One that went silent takes no turn in the sending order; it comes back with a key frame.
+        let quiet = self.shared.quiet.load(Ordering::Relaxed);
+        self.started &= !quiet;
+        if !self.peer() || quiet || !(self.started || key) {
             return;
         }
         self.started = true;
@@ -410,7 +413,9 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                 }
                 for l in &mut lanes {
                     // The lowest bitrate this lane's viewers' links take.
-                    let wanted = l.viewers.iter().map(|v| v.shared.kbps.load(Ordering::Relaxed)).min().unwrap_or(l.kbps);
+                    // One that went silent holds nobody down.
+                    let awake = l.viewers.iter().filter(|v| !v.shared.quiet.load(Ordering::Relaxed));
+                    let wanted = awake.map(|v| v.shared.kbps.load(Ordering::Relaxed)).min().unwrap_or(l.kbps);
                     if due(l.kbps, wanted, l.rated.map(|t| t.elapsed()), capture.bitrate_costs_a_key()) {
                         (l.kbps, l.rated) = (wanted, Some(Instant::now()));
                         capture.set_lane_bitrate(l.id, wanted);

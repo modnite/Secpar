@@ -191,8 +191,8 @@ async fn connect_tcp(url: &url::Url, port: u16, limit: Duration) -> Result<TcpSt
         let addr = addrs[i];
         async move {
             match tokio::time::timeout(limit, TcpStream::connect(addr)).await {
-                Ok(Ok(s)) => Attempt::Done(s),
-                Ok(Err(_)) => Attempt::Retry("Could not establish a secure connection".into()),
+                Ok(Ok(s)) => { secpar_network::lan_access::worked(addr); Attempt::Done(s) }
+                Ok(Err(e)) => { secpar_network::lan_access::sent::<()>(addr, Err(e)); Attempt::Retry("Could not establish a secure connection".into()) }
                 Err(_) => Attempt::Retry("Connection timed out".into()),
             }
         }

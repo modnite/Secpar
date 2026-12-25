@@ -71,7 +71,8 @@ private fun ColumnScope.RemoteBody(send: (Msg) -> Unit) {
     val settings = remember { SettingsModel.get(ctx) }
     val haptics = rememberHaptics()
     val scope = rememberCoroutineScope()
-    val model = remember { TrackpadModel(settings.pointerSpeed, settings.naturalScroll) }
+    val slop = with(androidx.compose.ui.platform.LocalDensity.current) { FingerScroll.SLOP_DP * density }
+    val model = remember { TrackpadModel(settings.pointerSpeed, settings.naturalScroll, slop, settings.smoothScroll) }
     val bar = remember { KeyboardBarModel() }
     var barTick by remember { mutableIntStateOf(0) }
     var keyboard by remember { mutableStateOf(false) }

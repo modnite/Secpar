@@ -117,6 +117,12 @@ internal class VideoOutputQueue(@Volatile var fps: Int) {
         return pictures.pollFirst()
     }
     @Synchronized fun clear(): List<Picture> = pictures.toList().also { pictures.clear(); behind = 0 }
+    /** The newest picture, and those before it to give back unshown. */
+    @Synchronized fun newest(): Pair<Picture, List<Picture>>? {
+        val all = pictures.toList().ifEmpty { return null }
+        pictures.clear(); behind = 0
+        return all.last() to all.dropLast(1)
+    }
     @Synchronized fun isEmpty() = pictures.isEmpty()
     private companion object { const val BEHIND_LIMIT = 6 }
 }

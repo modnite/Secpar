@@ -103,6 +103,9 @@ pub enum ClientMsg {
     Net,
     #[serde(rename = "mouse.pos")]
     MousePos { x: f64, y: f64 },
+    /// Only for hosts that list `pen`.
+    #[serde(rename = "pen")]
+    Pen(crate::pen::Pen),
     #[serde(rename = "stream.start")]
     StreamStart {
         #[serde(default, deserialize_with = "null_as_default")]
@@ -224,6 +227,7 @@ impl ClientMsg {
                 x: unit(x),
                 y: unit(y),
             },
+            ClientMsg::Pen(pen) => ClientMsg::Pen(pen.sanitize()),
             m => m,
         }
     }
@@ -257,6 +261,7 @@ impl ClientMsg {
             ClientMsg::ThumbSub { .. } => "thumb.sub",
             ClientMsg::Net => "net",
             ClientMsg::MousePos { .. } => "mouse.pos",
+            ClientMsg::Pen(_) => "pen",
             ClientMsg::StreamStart { .. } => "stream.start",
             ClientMsg::StreamDisplay { .. } => "stream.display",
             ClientMsg::StreamSize { .. } => "stream.size",
