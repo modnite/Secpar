@@ -103,6 +103,24 @@ class FrameAssemblerTest {
         assertEquals(2, idrs); assertEquals(2, a.dropped)
     }
 
+    @Test fun anUnansweredAskBringsTheSweepEarlyAndALongWaitAKeyFrame() {
+        val asked = ArrayList<String>()
+        fun fresh() = FrameAssembler({}, { asked += "key" }, { _, _ -> }, onRecover = { asked += "sweep" }).apply { rttUs = 100_000 }
+        fun FrameAssembler.whole(id: Int) = packetize(id, id == 1, ByteArray(100), refresh = true).forEach { (h, d) -> onShard(h, d, 0) }
+        var b = fresh()
+        b.whole(1); b.whole(3) // 2 is gone
+        b.tick(5_000); b.tick(120_000)
+        assertTrue(asked.isEmpty())
+        b.tick(151_000)
+        assertEquals(listOf("sweep"), asked)
+        b.tick(200_000) // given up, and the sweep is on its way
+        assertEquals(listOf("sweep"), asked)
+        asked.clear(); b = fresh()
+        b.whole(1); for (id in 3..12) b.whole(id)
+        b.tick(200_000)
+        assertEquals(listOf("key"), asked)
+    }
+
     @Test fun framesBrokenByALossStayHiddenUntilTheSweepHeals() {
         // A P-slice, or with sweep a recovery point SEI of 3 frames (ue(3) = 00100).
         fun body(sweep: Boolean) = (if (sweep) byteArrayOf(0, 0, 1, 6, 6, 1, 0b0010_0000, 0x80.toByte()) else ByteArray(0)) + byteArrayOf(0, 0, 1, 0x41, 9, 9)

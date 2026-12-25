@@ -53,6 +53,7 @@ const TEST_AGAIN: Duration = Duration::from_secs(30);
 /// A link found full counts as that until loss is down to this, and for this long at most.
 const FULL_UNTIL_PERMILLE: u32 = 50;
 const FULL_MOST: Duration = Duration::from_secs(10);
+const FOUND_FOR: Duration = Duration::from_secs(60);
 /// The most parity on a full link once the bitrate is close to the floor. From 20 % up every frame
 /// carries several parity packets ([`secpar_stream::frame::packetize`]); on the four packets of a
 /// frame at 2 Mbps that was more than the picture itself, and filled a 4 Mbps link.
@@ -283,6 +284,8 @@ pub struct Bitrate {
     full: Option<(Duration, u32)>,
     /// Parity stays at [`FULL_FEC`] until then.
     little_fec: Duration,
+    /// When a test last found the link full.
+    found_full: Option<Duration>,
 }
 
 /// A cut made to see whether loss comes from a full link.
@@ -358,6 +361,7 @@ impl Bitrate {
             test_after: Duration::ZERO,
             full: None,
             little_fec: Duration::ZERO,
+            found_full: None,
         }
     }
 
@@ -484,7 +488,7 @@ impl Bitrate {
         self.nacked.clear();
         self.queues.clear();
         (self.queue_bias, self.series) = (0, None);
-        (self.heavy_since, self.test, self.test_after, self.full, self.queued_at) = (None, None, now, None, None);
+        (self.heavy_since, self.test, self.test_after, self.full, self.queued_at, self.found_full) = (None, None, now, None, None, None);
     }
 
     /// The queueing figure without what no cut changes. The client measures delay against the
@@ -851,7 +855,8 @@ impl Bitrate {
         }
         let repair = self.repair(now);
         self.t.fec = self.t.fec.max(self.fec_floor()).max(repair);
-        if congested && self.t.kbps <= self.floor() / 2 * 3 {
+        let found = self.found_full.is_some_and(|t| now.saturating_sub(t) < FOUND_FOR);
+        if congested && self.t.kbps <= self.floor() / 2 * 3 && (found || (judged && loss > FULL_UNTIL_PERMILLE)) {
             self.little_fec = now + TIGHT_FOR;
         }
         if now < self.little_fec {
@@ -900,6 +905,7 @@ impl Bitrate {
                 let random = before as f64 * sent as f64 / t.sent as f64;
                 if sent * 10 <= t.sent * 9 && after as f64 >= (before as f64 + random) / 2.0 {
                     self.full = Some((now, t.kbps));
+                    self.found_full = Some(now);
                     return true;
                 }
                 self.t.kbps = self.t.kbps.max(t.kbps);

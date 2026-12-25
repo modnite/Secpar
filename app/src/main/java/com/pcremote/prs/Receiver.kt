@@ -493,6 +493,7 @@ class Receiver(
             periodStartSeq = maxSeq; periodReceived = 0
         }
         val queueMs = queue.takeMs()
+        assembler.full = queueMs >= FrameAssembler.FULL_MS
         send(Header(Prs.REPORT), reportBytes(lastFrameId, lossPermille, (jitterUs / 1000).toInt(), decodeMs, (rttUs / 1000).toInt(), queueMs, expected, !soundOn, wired,
             twice = lostAtUs?.let { lastReportUs - it < PairedSound.TWICE_FOR_US } == true))
         transport.onArrivals(0, 0)

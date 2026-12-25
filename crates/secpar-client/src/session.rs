@@ -1104,13 +1104,13 @@ pub async fn run_with(
                             // A still picture needs little now and more the moment it moves.
                             kbps:((mbps*1000.) as u32).max(2_000),
                             loss_permille:(loss.min(1000) as u16).max(up_loss.permille().unwrap_or(0)),
-                            queue_ms:queue_ms.max(rtt.saturating_sub(rtt_least)),full_ms:20,
+                            queue_ms:{r.assembler.full=queue_ms>=crate::receiver::FULL_MS;queue_ms.max(rtt.saturating_sub(rtt_least))},full_ms:20,
                         });
                         body[14..16].copy_from_slice(&(expected.min(u16::MAX as u32) as u16).to_be_bytes());emit(r,&peer,Type::Report,&body)?;report_base=high_seq.unwrap_or(0);received=0;}
                     if (r.assembler.needs_keyframe() || r.assembler.recover || events.needs_keyframe()) && idr_at.elapsed()>Duration::from_millis(250){idr_at=Instant::now();log_keys+=1;
                         // Only a lost frame on a refreshing stream: [1], a refresh sweep heals it. Anything else needs a key frame.
-                        let sweep=!(r.assembler.needs_keyframe()||events.needs_keyframe());
-                        r.assembler.recover=false;
+                        let sweep=!(r.assembler.needs_keyframe()||events.needs_keyframe()||r.assembler.recover_whole);
+                        (r.assembler.recover,r.assembler.recover_whole)=(false,false);
                         emit(r,&peer,Type::Idr,if sweep {&[1]} else {&[]})?;}
                 }
                 if let (Some(r),Some((addr,via)))=(receiver.as_mut(),peer.confirmed) {
