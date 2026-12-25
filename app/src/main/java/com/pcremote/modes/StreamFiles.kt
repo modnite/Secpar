@@ -49,6 +49,8 @@ private fun Sheet(pcId: String, canEdit: Boolean, close: () -> Unit) {
     BackHandler { close() }
     val list by hub.transfers.collectAsState()
     val moving = list.firstOrNull { !it.finished }
+    // The newest one, when it failed: its line stays until another transfer starts.
+    val failed = if (moving == null) list.firstOrNull()?.takeIf { it.status == Transfer.Status.FAILED } else null
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
         // A tap on the stream beside the sheet still reaches the computer: the sheet takes only its own area.
         val width = (maxWidth * 0.46f).coerceIn(320.dp, 440.dp).coerceAtMost(maxWidth - 24.dp)
@@ -72,11 +74,23 @@ private fun Sheet(pcId: String, canEdit: Boolean, close: () -> Unit) {
                         Spacer(Modifier.height(5.dp))
                         LinearProgressIndicator(progress = { moving.progress }, Modifier.fillMaxWidth().height(5.dp).clip(MidnightShapes.pill),
                             color = c.accent, trackColor = c.surfaceHigh, gapSize = 0.dp, drawStopIndicator = {})
-                    }
+                    } else if (failed != null) FailedTransfer(failed) { hub.resume(failed.id) }
                 }
                 PrimaryButton(androidx.compose.ui.res.stringResource(com.pcremote.R.string.pcr_files_upload), { files.launch(arrayOf("*/*")) },
                     compact = true, icon = com.pcremote.R.drawable.lucide_upload)
             }
         }
+    }
+}
+
+/** A transfer that stopped: its name, "Failed", and Retry where trying again can work. */
+@Composable
+internal fun FailedTransfer(t: Transfer, retry: () -> Unit) {
+    val c = LocalMidnight.current
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(t.name.substringAfterLast('/'), color = c.text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false))
+        Text("Failed", color = c.bad, fontSize = 12.sp, maxLines = 1, softWrap = false, modifier = Modifier.padding(horizontal = 8.dp))
+        if (t.outgoing && t.resumable) com.pcremote.ui.components.GhostButton(androidx.compose.ui.res.stringResource(com.pcremote.R.string.pcr_retry), retry, compact = true)
     }
 }
