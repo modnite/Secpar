@@ -26,6 +26,8 @@ pub struct Settings {
     pub command_as_control:bool,
     /// On a Mac: 60 pictures a second on a 120 Hz display stay up two refreshes each.
     pub even_motion:bool,
+    /// Copies a password manager marked as secret go to the other computer too.
+    pub copied_passwords:bool,
     /// On a Mac: AirDrop's radio stays off during a stream over Wi-Fi.
     pub pause_airdrop:bool,
     /// The person was told that AirDrop interrupts the Wi-Fi.
@@ -64,7 +66,7 @@ pub struct Settings {
     #[serde(skip)] note:String,
 }
 impl Default for Settings {
-    fn default()->Self {Self{command_as_control:true,pause_airdrop:false,even_motion:false,airdrop_told:false,width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),cam_height:720,mic_cleaning:crate::mic::Cleaning::default(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,stats_pinned:false,mac_keys_allowed:false,active_decoder:None,note:String::new()}}
+    fn default()->Self {Self{command_as_control:true,pause_airdrop:false,copied_passwords:false,even_motion:false,airdrop_told:false,width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),cam_height:720,mic_cleaning:crate::mic::Cleaning::default(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,stats_pinned:false,mac_keys_allowed:false,active_decoder:None,note:String::new()}}
 }
 /// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
 pub(crate) const CONTROLLERS:[(&str,&str);3]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense")];
@@ -183,6 +185,8 @@ impl Settings {
         design::group(ui,"Sound and clipboard",|ui| {
             design::tip(ui,"Plays the other computer's sound on this one.",|ui|design::switch_row(ui,&mut self.audio,"Play sound here"));
             design::tip(ui,"Copy on one computer, paste on the other.",|ui|design::switch_row(ui,&mut self.clipboard,"Share clipboard"));
+            #[cfg(not(target_os="linux"))]
+            if self.clipboard {design::tip(ui,"Password managers mark what they copy. Off, it stays on this computer.",|ui|design::switch_row(ui,&mut self.copied_passwords,"Share copied passwords"));}
         });
         design::group(ui,"Microphone and camera",|ui| {
             // What the stream bar's microphone and camera send. The bar can change them too.

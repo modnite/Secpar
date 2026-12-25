@@ -1441,6 +1441,7 @@ impl App {
         if self.command.is_some(){self.ensure_video_decoder(ctx);}
         self.follow_codec_check();
         if let Some(bridge)=&self.clipboard {
+            bridge.share_secrets(self.client.copied_passwords);
             match bridge.poll() {
                 Some(secpar_clipboard::Event::Text(text))=>self.send(Command::Clipboard(text)),
                 Some(secpar_clipboard::Event::Unavailable)=>self.notice=Some("Local clipboard is unavailable".into()),
