@@ -36,6 +36,21 @@ pub fn merge_pair(lanes: &[u32]) -> Option<(usize, usize)> {
     best.map(|(_, i, j)| (i, j))
 }
 
+/// As [`merge_pair`], but two lanes with the same picture (`alike`: size and frame rate) go first:
+/// folding those changes nothing for either viewer but the bitrate.
+pub fn merge_alike<K: PartialEq>(lanes: &[u32], alike: &[K]) -> Option<(usize, usize)> {
+    let twins = (0..lanes.len()).flat_map(|i| (i + 1..lanes.len()).map(move |j| (i, j))).filter(|&(i, j)| alike[i] == alike[j]);
+    twins.min_by(|a, b| distance(lanes[a.0], lanes[a.1]).total_cmp(&distance(lanes[b.0], lanes[b.1]))).or_else(|| merge_pair(lanes))
+}
+
+/// The frame rate of a lane whose viewers asked for `asked`, on a capture that runs at `grid`, and
+/// every how many of its frames the lane takes one. Evenly spaced or motion would judder, so it is
+/// the lowest even part of the grid that is not below what was asked for: 50 on 60 gets them all.
+pub fn even_rate(grid: u32, asked: u32) -> (u32, u32) {
+    let every = (grid / asked.max(1)).max(1);
+    ((grid + every / 2) / every, every)
+}
+
 /// The viewer to give its own encoder when there is room for one more: (lane, place in it), by the
 /// bitrates of each lane's viewers. The one its lane's others hold back most, or that holds them
 /// back most; None when nobody shares.
@@ -112,6 +127,21 @@ pub fn later_id(into: u32, from: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lane_takes_an_even_part_of_the_frames() {
+        for (grid, asked, fps, every) in [(60, 60, 60, 1), (60, 30, 30, 2), (120, 60, 60, 2), (120, 30, 30, 4), (60, 50, 60, 1), (120, 90, 120, 1), (60, 24, 30, 2), (30, 60, 30, 1), (60, 0, 1, 60), (75, 30, 38, 2)] {
+            assert_eq!(even_rate(grid, asked), (fps, every), "{asked} on {grid}");
+        }
+    }
+
+    #[test]
+    fn lanes_with_the_same_picture_fold_first() {
+        assert_eq!(merge_alike(&[40_000, 18_000, 20_000], &['a', 'b', 'a']), Some((0, 2)));
+        assert_eq!(merge_alike(&[40_000, 18_000, 20_000], &['a', 'b', 'c']), Some((1, 2)));
+        assert_eq!(merge_alike(&[40_000, 18_000, 20_000], &['a', 'a', 'a']), Some((1, 2)));
+        assert_eq!(merge_alike(&[1], &['a']), None);
+    }
 
     #[test]
     fn a_viewer_without_its_own_lane_joins_the_nearest_bitrate() {

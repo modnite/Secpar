@@ -230,11 +230,16 @@ impl Colour {
     }
 }
 
-/// Whether one more encoder like the `running` ones, which take `each` per picture together, still
-/// fits in a frame. Unknown (zero): it is tried.
-pub fn room_for_another(each: Duration, running: usize, fps: u32) -> bool {
-    let all = each / running.max(1) as u32 * (running as u32 + 1);
-    !crate::lanes::overloaded(all, frame(fps))
+/// Whether an encoder for `one` more pixels a picture still fits in a frame beside those for
+/// `running`, which take `each` per picture together. Unknown (zero): it is tried.
+pub fn room_for_another(each: Duration, running: &[u64], one: u64, fps: u32) -> bool {
+    let all: u64 = running.iter().sum();
+    if all == 0 {
+        return true;
+    }
+    // A small picture takes less time, but not in proportion.
+    let one = one.max(all / running.len().max(1) as u64 / 3);
+    !crate::lanes::overloaded(each.mul_f64((all + one) as f64 / all as f64), frame(fps))
 }
 
 #[cfg(test)]
@@ -383,9 +388,11 @@ mod tests {
 
     #[test]
     fn a_second_encoder_only_where_it_fits() {
-        assert!(room_for_another(Duration::ZERO, 1, 60));
-        assert!(room_for_another(5 * MS, 1, 60));
-        assert!(!room_for_another(9 * MS, 1, 60));
-        assert!(!room_for_another(9 * MS, 2, 60));
+        assert!(room_for_another(Duration::ZERO, &[9], 9, 60));
+        assert!(room_for_another(5 * MS, &[9], 9, 60));
+        assert!(!room_for_another(9 * MS, &[9], 9, 60));
+        assert!(!room_for_another(9 * MS, &[9, 9], 9, 60));
+        // A phone's small picture beside a big one, and the other way round.
+        assert!(room_for_another(8 * MS, &[90], 10, 60) && !room_for_another(5 * MS, &[10], 90, 60));
     }
 }
