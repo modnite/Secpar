@@ -330,7 +330,7 @@ impl Shared {
         if self.link.crosses_relay(&to) {
             // The gate that resends and sound go through too: together they stay under the limit.
             // The packets start as early as a direct viewer's, not at the deadline.
-            let first = frame_due.checked_sub(Duration::from_millis(3)).unwrap_or(frame_due);
+            let first = frame_due.checked_sub(Duration::from_millis(3) + secpar_host_core::spread::head_start(pkts.len())).unwrap_or(frame_due);
             if let Some(wait)=first.checked_duration_since(Instant::now()) {std::thread::sleep(wait);}
             for (h, p) in pkts {
                 self.link.throttle(&to);
@@ -339,8 +339,12 @@ impl Shared {
             return;
         }
         let every = Duration::from_micros(self.every.load(Ordering::Relaxed) as u64);
-        let frame_due = self.turn.next(frame_due, pkts.len(), every, !secpar_host_core::uplink::is_local(to.ip()));
-        let (width, lead) = video_packet_schedule(pkts, self.spread.ms());
+        let away = !secpar_host_core::uplink::is_local(to.ip());
+        let frame_due = self.turn.next(frame_due, pkts.len(), every, away);
+        let (width, mut lead) = video_packet_schedule(pkts, self.spread.ms());
+        if away {
+            lead += secpar_host_core::spread::head_start(pkts.len());
+        }
         // Finish systematic data at the frame deadline, not several ms after it.
         // A late encoder still retains packet spacing rather than bursting.
         let first=frame_due.checked_sub(lead).unwrap_or(frame_due).max(Instant::now());
@@ -1489,8 +1493,11 @@ impl Video {
                     }
                 }
             }
-            let first_due = lanes.iter().filter_map(|l| l.prepared_packets.as_deref()).map(|packets| {
-                let (_,lead)=video_packet_schedule(packets,spread);
+            let first_due = lanes.iter().filter_map(|l| l.prepared_packets.as_deref().map(|p| (l, p))).map(|(l, packets)| {
+                let (_,mut lead)=video_packet_schedule(packets,spread);
+                if l.members.iter().any(|m| m.sh.peer().is_some_and(|p| !secpar_host_core::uplink::is_local(p.ip()))) {
+                    lead += secpar_host_core::spread::head_start(packets.len());
+                }
                 next_due.checked_sub(lead).unwrap_or(next_due)
             }).min().unwrap_or(next_due);
             let now = Instant::now();

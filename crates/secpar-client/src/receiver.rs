@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 const MAX_SHARDS: usize = 4096;
 /// Incomplete frames waiting for their missing packets: as many as the host keeps for resending.
 const MAX_PENDING: usize = secpar_stream::nack::HISTORY_FRAMES;
-/// With this many the oldest waits [`MANY_WAIT`] at most, a third of a second at any frame rate. That
+/// With this many the oldest waits [`MANY_WAIT`] at most, a third of a second at any frame rate, or until
+/// a resend can be there. That
 /// many broken frames in a row are a full link, where waiting longer only makes the picture later.
 const MANY_PENDING: usize = 20;
 const MANY_WAIT: Duration = Duration::from_millis(320);
@@ -36,9 +37,10 @@ const FAR: Duration = Duration::from_millis(100);
 const SECOND_ASK: Duration = Duration::from_millis(40);
 /// An ask without an answer for this long, or a round trip where that is longer, brings a sweep early.
 const EARLY_SWEEP: Duration = Duration::from_millis(60);
+const SWEEP_BY: Duration = Duration::from_millis(200);
 /// Frames that waited behind a lost one when the picture has stood still for long: a key frame ends
 /// that a tenth of a second sooner than a sweep.
-const STOOD_STILL: usize = 8;
+const STOOD_STILL: usize = 3;
 const TWICE_FOR: Duration = Duration::from_secs(120);
 /// Queueing (ms) from which the link counts as full: more resends would only add to it.
 pub const FULL_MS: u16 = 30;
@@ -299,7 +301,9 @@ impl Assembler {
         };
         // A full round trip and more, and nothing came.
         let ignored = |at: Instant| now.saturating_duration_since(at) >= (rtt * 5 / 4 + Duration::from_millis(20)).max(EARLY_SWEEP);
-        let mut unanswered = false;
+        // On far paths too the sweep isn't asked for later than a frame used to be given up.
+        let due_by = |at: Instant| ignored(at) || now.saturating_duration_since(at) >= SWEEP_BY;
+        let (mut unanswered, mut sweep) = (false, false);
         let mut out = vec![];
         for (id, f) in self.pending.iter_mut() {
             let age = now.saturating_duration_since(f.first);
@@ -309,6 +313,7 @@ impl Assembler {
                 Some(at) => again(f.first, at, f.nacks),
             };
             unanswered |= f.nacks == 1 && !f.answered && f.nacked_at.is_some_and(ignored);
+            sweep |= f.nacks == 1 && !f.answered && f.nacked_at.is_some_and(due_by);
             if !due {
                 continue;
             }
@@ -337,6 +342,7 @@ impl Assembler {
                         Some(at) => again(g.0, at, g.2),
                     };
                     unanswered |= g.2 == 1 && g.1.is_some_and(ignored);
+                    sweep |= g.2 == 1 && g.1.is_some_and(due_by);
                     if due {
                         g.1 = Some(now);
                         g.2 += 1;
@@ -348,6 +354,8 @@ impl Assembler {
         }
         if unanswered {
             self.unanswered = Some(now);
+        }
+        if sweep {
             // Likely lost for good. A sweep asked for now is done sooner than one asked for when the
             // frame is given up, and does no harm when the next resend does arrive.
             if let Some(newest) = self.newest.filter(|_| self.refreshing && self.unhealed.is_none()) {
@@ -443,8 +451,8 @@ impl Assembler {
         }
         if !self.pending.contains_key(&h.frame_id) && self.pending.len() >= MANY_PENDING {
             let oldest = self.pending.iter().min_by(|a, b| oldest_first(a.0, b.0)).map(|(id, f)| (*id, f.first));
-            let many = self.pending.len() >= MAX_PENDING;
-            if let Some((id, _)) = oldest.filter(|(_, first)| many || now.saturating_duration_since(*first) >= MANY_WAIT) {
+            let (many, resend) = (self.pending.len() >= MAX_PENDING, self.resend());
+            if let Some((id, _)) = oldest.filter(|(_, first)| many || now.saturating_duration_since(*first) >= MANY_WAIT.max(resend)) {
                 self.pending.remove(&id);
                 self.drop_frame(id, now);
                 self.release(now);

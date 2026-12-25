@@ -9,7 +9,7 @@ pub const NOTCHES: [u32; 4] = [1080, 900, 720, 540];
 const CUT_EVERY: Duration = Duration::from_millis(300);
 /// A cut shows in the reports a round trip later: judging again before that cut a far path two or
 /// three times for one full queue.
-const CUT_SETTLES: Duration = Duration::from_millis(150);
+const CUT_SETTLES: Duration = Duration::from_millis(100);
 const CUT_EVERY_MOST: Duration = Duration::from_millis(1_000);
 /// The smallest round trip is the smallest of the last 30-60 s: a path can change under a stream.
 const RTT_BUCKET: Duration = Duration::from_secs(30);
@@ -40,6 +40,11 @@ const COUNTED_MIN_PACKETS: u32 = 200;
 /// With counts, loss alone (no queueing) only cuts above this; below it is radio loss that FEC
 /// and resends answer, and a lower rate wouldn't make it go away.
 pub const RANDOM_LOSS_CUT_PERMILLE: u32 = 100;
+/// The same over the last second only. A burst passes 100 now and then at 3% loss on average, and the
+/// bitrate went down for nothing. Clients no longer count a resent packet as one that arrived, so
+/// this and [`CLIMB_BELOW_PERMILLE`] are higher than the 100 and 20 they were with that.
+const SHORT_LOSS_CUT_PERMILLE: u32 = 140;
+const CLIMB_BELOW_PERMILLE: u32 = 25;
 /// Loss above this for so long is put to the test ([`Bitrate::full_unseen`]) with a cut to
 /// [`TEST_CUT`]; one that turned out random isn't tested again for [`TEST_AGAIN`]. On a link too thin
 /// for 6 Mbps parity climbs with the loss until a third or more is lost, while a bad radio link
@@ -806,7 +811,7 @@ impl Bitrate {
             self.cut(now, 0.75);
             self.window.clear();
             self.t.fec = self.t.fec.max(fec_for(loss));
-        } else if judged && loss > RANDOM_LOSS_CUT_PERMILLE && self.t.kbps > LOSS_CUT_ABOVE && can_cut {
+        } else if judged && loss > SHORT_LOSS_CUT_PERMILLE && self.t.kbps > LOSS_CUT_ABOVE && can_cut {
             // Heavy loss without queueing: a gentler step, never below the loss-insensitive rate.
             self.cut(now, 0.85);
             self.t.kbps = self.t.kbps.max(LOSS_CUT_ABOVE.min(self.max));
@@ -818,10 +823,10 @@ impl Bitrate {
             if judged && loss > 5 {
                 self.t.fec = self.t.fec.max(fec_for(loss));
             }
-            // Like WebRTC's loss controller: climb below 2%, hold from 2% to the cut line.
+            // Like WebRTC's loss controller: climb below [`CLIMB_BELOW_PERMILLE`], hold from there to the cut line.
             if self.empty > EMPTY_REPORTS || self.test.is_some() {
                 self.good_since = None;
-            } else if (!judged || loss < 20) && !congested && queue_ms < QUEUE_LINE_MS {
+            } else if (!judged || loss < CLIMB_BELOW_PERMILLE) && !congested && queue_ms < QUEUE_LINE_MS {
                 let since = *self.good_since.get_or_insert(now);
                 if now.saturating_sub(since) >= RAISE_AFTER {
                     self.t.kbps = ((self.t.kbps as f64 * 1.10) as u32).min(self.max);

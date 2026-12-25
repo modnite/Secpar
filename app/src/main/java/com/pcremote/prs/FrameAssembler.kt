@@ -163,7 +163,8 @@ class FrameAssembler(
 
     /** How often a sweep is asked for: on a far path not before the first one can be here, asking again starts it over. */
     private fun healRetryUs() = (rttUs + 200_000).coerceIn(HEAL_RETRY_US, HEAL_MAX_US)
-    private fun healLimitUs() = (rttUs + 500_000).coerceIn(HEAL_LIMIT_US, HEAL_MAX_US)
+    /** Two round trips: the first request for a sweep may be lost too. */
+    private fun healLimitUs() = maxOf((rttUs + 500_000).coerceIn(HEAL_LIMIT_US, HEAL_MAX_US), (rttUs * 2 + 400_000).coerceAtMost(1_000_000))
 
     fun onShard(h: Header, data: ByteArray, nowUs: Long) {
         if (h.typ != Prs.VIDEO && h.typ != Prs.FEC || data.size != Prs.SHARD) return
@@ -173,7 +174,7 @@ class FrameAssembler(
             val n = Prs.layout(h.k, h.flags).sumOf { it.first + it.second }
             if (h.k == 0 || h.count != n || n > 4096) return
             val oldest = if (pending.size >= MANY_PENDING) pending.keys.minWithOrNull { a, b -> a - b } else null
-            if (oldest != null && (pending.size >= MAX_PENDING || nowUs - pending.getValue(oldest).firstUs >= MANY_WAIT_US)) {
+            if (oldest != null && (pending.size >= MAX_PENDING || nowUs - pending.getValue(oldest).firstUs >= maxOf(MANY_WAIT_US, resendUs()))) {
                 pending.remove(oldest); giveUp(oldest, nowUs)
                 release(nowUs)
                 if (started && h.frameId - lastDone <= 0) return
@@ -229,14 +230,17 @@ class FrameAssembler(
     }
     /** A full round trip and more, and nothing came. */
     private fun ignored(nowUs: Long, askedUs: Long) = nowUs - askedUs >= maxOf(rttUs * 5 / 4 + 20_000, EARLY_SWEEP_US)
+    /** Time to ask for a sweep: on far paths that isn't later than a frame used to be given up. */
+    private fun sweepDue(nowUs: Long, askedUs: Long) = ignored(nowUs, askedUs) || nowUs - askedUs >= SWEEP_BY_US
 
     private fun nack(nowUs: Long) {
-        var unanswered = false
+        var unanswered = false; var sweep = false
         for ((id, f) in pending) {
             val age = nowUs - f.firstUs
             val gap = newest - id > 0 || age > 20_000
             val due = if (f.nacks == 0) gap && age >= NACK_WAIT_US else f.nacks < MAX_NACKS && again(nowUs, f.firstUs, f.nackedUs, f.nacks)
             if (f.nacks == 1 && !f.answered && ignored(nowUs, f.nackedUs)) unanswered = true
+            if (f.nacks == 1 && !f.answered && sweepDue(nowUs, f.nackedUs)) sweep = true
             if (!due) continue
             val missing = f.missing()
             if (missing.isEmpty()) continue
@@ -255,14 +259,15 @@ class FrameAssembler(
                     val g = gaps.getOrPut(id) { longArrayOf(nowUs, Long.MIN_VALUE, 0) }
                     val due = if (g[2] == 0L) nowUs - g[0] >= NACK_WAIT_US else g[2] < MAX_NACKS && again(nowUs, g[0], g[1], g[2].toInt())
                     if (g[2] == 1L && ignored(nowUs, g[1])) unanswered = true
+                    if (g[2] == 1L && sweepDue(nowUs, g[1])) sweep = true
                     if (due) { g[1] = nowUs; g[2]++; onNack(id, IntArray(0)) }
                 }
                 id++
             }
         }
         gaps.keys.removeAll { it - lastDone <= 0 || it in pending }
-        if (!unanswered) return
-        unansweredUs = nowUs
+        if (unanswered) unansweredUs = nowUs
+        if (!sweep) return
         // Likely lost for good. A sweep asked for now is done sooner than one asked for when the frame
         // is given up, and does no harm when the next resend does arrive.
         if (refreshing && unhealedId == null && sweptUs.let { it == null || nowUs - it >= healRetryUs() } && nowUs - lastIdrUs >= idrGapUs) {
@@ -349,7 +354,8 @@ class FrameAssembler(
         /** As many as a host keeps for resending. */
         const val MAX_PENDING = HISTORY_FRAMES
         /**
-         * With this many the oldest waits [MANY_WAIT_US] at most, a third of a second at any frame rate. That
+         * With this many the oldest waits [MANY_WAIT_US] at most, a third of a second at any frame rate, or until a
+         * resend can be there. That
          * many broken frames in a row are a full link, where waiting longer only makes the picture later.
          */
         const val MANY_PENDING = 20
@@ -375,7 +381,8 @@ class FrameAssembler(
         const val SECOND_ASK_US = 40_000L
         const val TWICE_FOR_US = 120_000_000L
         const val EARLY_SWEEP_US = 60_000L
-        const val STOOD_STILL = 8
+        const val SWEEP_BY_US = 200_000L
+        const val STOOD_STILL = 3
         /** Queueing (ms) from which the link counts as full. */
         const val FULL_MS = 30
         const val HEAL_MAX_US = 1_500_000L

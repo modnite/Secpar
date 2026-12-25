@@ -210,8 +210,8 @@ class FrameAssemblerTest {
         b.whole(3, false, 1_000, refresh = true)
         while (now < 2_000_000) { now += 1_000; b.tick(now) }
         assertEquals("round trip and 200 ms", 600_000L, at[1] - at[0])
-        b.whole(4, false, hidden + 890_000, refresh = true); assertTrue(frames.last().conceal)
-        b.whole(5, false, hidden + 910_000, refresh = true); assertFalse(frames.last().conceal)
+        b.whole(4, false, hidden + 990_000, refresh = true); assertTrue(frames.last().conceal)
+        b.whole(5, false, hidden + 1_010_000, refresh = true); assertFalse(frames.last().conceal)
     }
 
     @Test fun aLongGapIsAskedForWholeAndAHopelessOneNotAtAll() {
