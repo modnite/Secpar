@@ -661,6 +661,8 @@ pub fn row_with<R>(ui: &mut egui::Ui, label: &str, extra: f32, contents: impl Fn
 fn focus_ring(ui: &egui::Ui, response: &egui::Response, rect: egui::Rect, round: f32) {
     if response.has_focus() { ui.painter().rect_stroke(rect, round, Stroke::new(2_f32, c().text), egui::StrokeKind::Outside); }
 }
+/// The edge of an off switch: plain to see on every card, quieter than its knob.
+fn off_edge(p: &Palette) -> Color32 { p.track.lerp_to_gamma(p.muted, 0.7) }
 /// An on and off switch. Returns true when it was flipped.
 pub fn switch(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
     let (rect, mut response) = ui.allocate_exact_size(egui::vec2(44., 28.), egui::Sense::click());
@@ -672,6 +674,8 @@ pub fn switch(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), on, label));
     let track = egui::Rect::from_center_size(rect.center(), egui::vec2(42., 24.));
     ui.painter().rect_filled(track, 12, if on { c().accent } else { c().track });
+    // The fill alone hardly shows against a card, so an off switch has an edge as well.
+    if !on { ui.painter().rect_stroke(track, 12, egui::Stroke::new(1., off_edge(&c())), egui::StrokeKind::Inside); }
     let x = if on { track.right() - 12. } else { track.left() + 12. };
     ui.painter().circle_filled(egui::pos2(x, track.center().y), 9., if on { c().on_accent } else { c().muted });
     focus_ring(ui, &response, track, 12.);
@@ -1122,6 +1126,14 @@ pub fn pill(text: &str, primary: bool) -> egui::Button<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::{base, contrast, off_edge, Theme};
+    #[test]
+    fn an_off_switch_shows_on_every_theme() {
+        for theme in [Theme::Light, Theme::Dark, Theme::Oled] {
+            let p = base(theme);
+            for card in [p.bg, p.surface] { assert!(contrast(off_edge(&p), card) >= 3., "{theme:?}: {:.2}", contrast(off_edge(&p), card)); }
+        }
+    }
     #[test]
     fn avatar_tints_follow_the_name_as_on_android() {
         // FriendsModelTest checks the same names on Android.

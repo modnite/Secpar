@@ -205,11 +205,6 @@ pub fn shown(text: &str) -> Cow<'_, str> {
     Cow::Owned(bidi.reorder_line(line, line.range.clone()).into_owned())
 }
 
-/// True when the name reads from the right, so that its end is at the left.
-pub fn from_right(text: &str) -> bool {
-    !text.is_ascii() && text.chars().any(|c| matches!(c as u32, 0x0590..=0x08FF)) && matches!(unicode_bidi::get_base_direction(text), unicode_bidi::Direction::Rtl)
-}
-
 /// The Arabic letters: each one's code, its first joined form in Unicode's list, and whether it
 /// joins the letter after it. Forms follow in the order alone, end, start, middle.
 const LETTERS: &[(u32, u32, bool)] = &[
@@ -276,7 +271,6 @@ mod tests {
         // A number or a Latin word inside keeps its own order.
         assert_eq!(shown("מחשב 12"), "12 בשחמ");
         assert_eq!(shown("PC שלום"), "PC םולש");
-        assert!(from_right("שלום PC") && !from_right("PC שלום"));
     }
 
     #[test]

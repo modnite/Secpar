@@ -237,7 +237,7 @@ impl Settings {
                 });
             }
             // Text, hand and resize cursors from the host: its picture of them, or this computer's own.
-            if let Some(i)=design::tip(ui,"Text, hand and resize pointers as the other computer draws them, or as this one does.",|ui|design::pills_row(ui,"Cursor",&["Host's arrow","My arrow"],self.device_cursors as usize)) {self.device_cursors=i==1;}
+            if let Some(i)=design::tip(ui,"Text, hand and resize pointers as the other computer draws them, or as this one does.",|ui|design::pills_row(ui,"Cursor",&["Host's","Mine"],self.device_cursors as usize)) {self.device_cursors=i==1;}
         });
         design::group(ui,"Controllers",|ui| {
             let width=design::value_width(ui);

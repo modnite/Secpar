@@ -222,18 +222,8 @@ pub fn connect_permissions(computer: &FriendComputer) -> Vec<String> {
     if computer.cam { list.push("cam".into()); }
     list
 }
-pub const PERMISSION_LABELS: [&str; 5] = ["View", "Audio", "Keyboard and mouse", "Controller", "Clipboard"];
-pub const PERMISSION_DEFAULTS: [bool; 5] = [true, true, true, false, false];
 /// Every permission the account service knows. One missing here refuses the whole request.
 const PERMISSIONS: [&str; 10] = ["view", "audio", "gamepad", "keyboard", "mouse", "clipboard", "files", "browse", "mic", "cam"];
-/// The permission names for the five checkboxes: View, Audio, Keyboard and mouse, Controller, Clipboard.
-pub fn guest_permissions(flags: [bool; 5]) -> Vec<String> {
-    let mut list = Vec::new();
-    for (on, names) in flags.iter().zip([&["view"][..], &["audio"], &["keyboard", "mouse"], &["gamepad"], &["clipboard"]]) {
-        if *on { list.extend(names.iter().map(|n| n.to_string())); }
-    }
-    list
-}
 /// A username, or `name@server` for someone on another Secpar server.
 fn valid_handle(handle: &str) -> bool {
     let (user, server) = match handle.split_once('@') {
@@ -3115,11 +3105,7 @@ mod tests {
         server.join().unwrap();
     }
     #[test]
-    fn the_five_checkboxes_become_permission_names() {
-        assert_eq!(guest_permissions(PERMISSION_DEFAULTS), ["view", "audio", "keyboard", "mouse"]);
-        assert_eq!(guest_permissions([true, false, false, true, true]), ["view", "gamepad", "clipboard"]);
-        assert!(guest_permissions([false; 5]).is_empty());
-        assert!(guest_permissions([true; 5]).iter().all(|p| PERMISSIONS.contains(&p.as_str())));
+    fn a_request_asks_for_what_the_friend_allows() {
         // A friend who allows the microphone, the camera and browsing: the request must still go out.
         let friend: FriendComputer = serde_json::from_value(json!({"id": "x", "name": "Den", "owner_handle": "mia", "mic": true, "cam": true, "browse": true})).unwrap();
         let asked = connect_permissions(&friend);
@@ -3159,7 +3145,7 @@ mod tests {
             let api = api_for(base);
             let list = api.friend_computers().await.unwrap();
             assert_eq!((list[0].name.as_str(), list[0].owner_handle.as_str()), ("Den PC", "sam"));
-            let (request, state, expires_in, kept) = api.request_access(pc, &guest_permissions([true, true, false, false, false])).await.unwrap();
+            let (request, state, expires_in, kept) = api.request_access(pc, &["view".to_string(), "audio".to_string()]).await.unwrap();
             assert_eq!((request.as_str(), state.as_str(), expires_in, kept.len()), (id, "pending", 300, 2));
             let (state, approved) = api.request_state(&request).await.unwrap();
             assert_eq!((state.as_str(), approved.unwrap()), ("approved", vec!["view".to_string()]));
