@@ -33,7 +33,7 @@ object Midnight {
     val light = Palette(
         bg = 0xFFF3F5FA, surface = 0xFFFFFFFF, surfaceHigh = 0xFFE9EDF5, border = 0x1A05070C,
         accent = 0xFF006B4F, accent2 = 0xFFA94000, onAccent = 0xFFFFFFFF,
-        ok = 0xFF0F8A5F, warn = 0xFFA16207, bad = 0xFFC2334A,
+        ok = 0xFF0B6E4B, warn = 0xFFA16207, bad = 0xFFC2334A,
         text = 0xFF0B0F1A, textDim = 0xFF566077, controlBorder = 0x3305070C,
     )
     /** True black for OLED screens, the desktop's OLED look. */

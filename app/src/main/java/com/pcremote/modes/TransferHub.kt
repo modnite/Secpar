@@ -14,6 +14,7 @@ import com.pcremote.agent.AgentState
 import com.pcremote.agent.FsEntry
 import com.pcremote.agent.Msg
 import com.pcremote.agent.PcStore
+import com.pcremote.guest.GuestSessions
 import com.pcremote.settings.prefsKv
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -30,6 +31,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -50,6 +52,8 @@ data class Transfer(
     val speed: Double = 0.0,
     /** Why it failed, when the PC said. */
     val note: String = "",
+    /** False once the computer or this device refused it for good: Resume would do nothing. */
+    val resumable: Boolean = true,
 ) {
     enum class Status { QUEUED, ACTIVE, PAUSED, DONE, FAILED }
     val progress get() = if (size <= 0) (if (status == Status.DONE) 1f else 0f) else (done.toFloat() / size).coerceIn(0f, 1f)
@@ -88,11 +92,24 @@ interface FsSource {
     suspend fun list(path: String): List<FsEntry>?
     suspend fun edit(m: Msg): String?
     fun download(path: String): Any
+    /** Counts downloads the computer refused. */
+    val refusals: kotlinx.coroutines.flow.StateFlow<Int> get() = NO_REFUSALS
 }
 
-class TransferHub private constructor(private val ctx: Context, val pcId: String) : FsSource {
+private val NO_REFUSALS: kotlinx.coroutines.flow.StateFlow<Int> = MutableStateFlow(0)
+
+/** What a row of Transfers can do. The layout review fixture fakes it. */
+interface TransferActs {
+    fun pause(id: String)
+    fun resume(id: String)
+    fun cancel(id: String)
+    fun clearFinished()
+}
+
+class TransferHub private constructor(private val ctx: Context, val pcId: String) : FsSource, TransferActs {
     // A task that fails must never take the app down with it.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CoroutineExceptionHandler { _, e -> Log.w("TransferHub", "transfer task failed", e) })
+    override val refusals = MutableStateFlow(0)
     private val _transfers = MutableStateFlow<List<Transfer>>(emptyList())
     val transfers: StateFlow<List<Transfer>> = _transfers
     private val pending = PendingUploads(prefsKv(ctx), pcId)
@@ -102,6 +119,11 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
     private val replies = ConcurrentHashMap<String, CompletableDeferred<Msg>>()
     private val offers = ConcurrentHashMap.newKeySet<String>()
     private var listing: CompletableDeferred<Msg.FsList>? = null
+    /** The folder [listing] waits for: a late answer for another one is not it. */
+    @Volatile private var listed = ""
+    /** One edit at a time: the computer's answers do not say which one they are for. */
+    private val oneEdit = kotlinx.coroutines.sync.Mutex()
+    private var uploading = false
     /** What the PC said when it refused the last [list], for the Files screen. */
     @Volatile override var listProblem: String? = null
     @Volatile private var editing: CompletableDeferred<String?>? = null
@@ -118,8 +140,10 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
     @Synchronized
     private fun connection(): AgentConnection {
         conn?.let { return it }
-        val pc = PcStore.get(ctx).all().first { it.id == pcId }
-        val c = AgentConnection.forPc(pc, scope)
+        // A friend's computer is joined already, by the screen that opened it.
+        val guest = GuestSessions.isGuest(pcId)
+        val pc = if (guest) null else PcStore.get(ctx).all().first { it.id == pcId }
+        val c = if (pc == null) (GuestSessions.find(pcId) ?: error("no guest session")).conn else AgentConnection.forPc(pc, scope)
         conn = c
         c.binaryListener = { b -> FileFraming.parse(b)?.let { onChunk(it) } }
         scope.launch { c.incoming.collect(::onMsg) }
@@ -127,10 +151,15 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
             c.state.collect { st ->
                 if (st is AgentState.Online) pending.all().filter { it.id !in paused }.forEach(::enqueue)
                 else receivers.keys.toList().forEach { id -> receivers.remove(id)?.let { runCatching { it.out.close() }; it.discard() }; set(id) { t -> t.copy(status = Transfer.Status.FAILED) } }
+                // A friend's connection works once: what it did not finish never will.
+                if (guest && st is AgentState.Closed) _transfers.value.filter { !it.finished }.forEach { t ->
+                    pending.remove(t.id); set(t.id) { it.copy(status = Transfer.Status.FAILED, speed = 0.0, resumable = false) }
+                }
             }
         }
-        scope.launch { for (u in queue) { runUpload(u); queued.remove(u.id) } }
-        scope.launch { c.hello(pc.token, Build.MODEL) }
+        // One worker for good: a second one after [idleClose] sent two files at once and Pause missed one.
+        if (!uploading) { uploading = true; scope.launch { for (u in queue) { runCatching { runUpload(u) }; queued.remove(u.id) } } }
+        if (pc != null) scope.launch { c.hello(pc.token, Build.MODEL) }
         TransferService.watch(ctx, this)
         return c
     }
@@ -139,7 +168,8 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
     @Synchronized
     fun idleClose() {
         if (busy()) return
-        conn?.close(); conn = null
+        if (!GuestSessions.isGuest(pcId)) conn?.close() // the friend's screen closes its own
+        conn = null
     }
 
     fun busy() = _transfers.value.any { it.status == Transfer.Status.ACTIVE || it.status == Transfer.Status.QUEUED }
@@ -181,7 +211,7 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
 
     private fun queueUpload(uri: String, name: String, size: Long, dir: String? = null) {
         val id = UUID.randomUUID().toString()
-        if (size < 0) { add(Transfer(id, name, true, 0, status = Transfer.Status.FAILED)); return }
+        if (size < 0) { add(Transfer(id, name, true, 0, status = Transfer.Status.FAILED, resumable = false)); return }
         val p = PendingUpload(id, uri, name, size, dir)
         pending.add(p)
         add(Transfer(id, name, true, size))
@@ -197,6 +227,7 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
         if (p.id in paused) return
         val c = connection()
         c.state.first { it is AgentState.Online }
+        if (p.id in paused) return // cancelled while the computer was away
         set(p.id) { it.copy(status = Transfer.Status.ACTIVE) }
         val ready = CompletableDeferred<Msg>().also { replies[p.id + ":ready"] = it }
         val done = CompletableDeferred<Msg>().also { replies[p.id + ":done"] = it }
@@ -227,7 +258,7 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
                 // A refusal won't change by retrying (the PC has file transfer off); anything else resumes on reconnect.
                 if (refused) {
                     pending.remove(p.id)
-                    set(p.id) { it.copy(status = Transfer.Status.FAILED, speed = 0.0, note = ctx.getString(com.pcremote.R.string.pcr_files_refused)) }
+                    set(p.id) { it.copy(status = Transfer.Status.FAILED, speed = 0.0, note = ctx.getString(com.pcremote.R.string.pcr_files_refused), resumable = false) }
                 } else set(p.id) { it.copy(status = Transfer.Status.FAILED, speed = 0.0) }
                 return
             }
@@ -237,7 +268,7 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
                 set(p.id) { it.copy(done = it.size, status = Transfer.Status.DONE, speed = 0.0) }
             } else {
                 if (r is Msg.FileError) pending.remove(p.id) // refused; resuming won't help
-                set(p.id) { it.copy(status = Transfer.Status.FAILED, speed = 0.0) }
+                set(p.id) { it.copy(status = Transfer.Status.FAILED, speed = 0.0, resumable = r !is Msg.FileError) }
             }
         } catch (e: Exception) {
             set(p.id) { it.copy(status = Transfer.Status.FAILED, speed = 0.0) } // stays pending: resumes on reconnect
@@ -248,13 +279,13 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
     }
 
     /** Stops an upload; the PC keeps what it has, so [resume] continues from there. */
-    fun pause(id: String) {
+    override fun pause(id: String) {
         paused += id
         if (current?.first == id) current?.second?.cancel()
         set(id) { it.copy(status = Transfer.Status.PAUSED, speed = 0.0) }
     }
 
-    fun resume(id: String) {
+    override fun resume(id: String) {
         paused -= id
         val p = pending.all().firstOrNull { it.id == id } ?: return
         set(id) { it.copy(status = Transfer.Status.QUEUED) }
@@ -262,7 +293,7 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
     }
 
     /** Stops a transfer for good and drops its partial file on both sides. */
-    fun cancel(id: String) {
+    override fun cancel(id: String) {
         paused += id
         if (current?.first == id) current?.second?.cancel()
         pending.remove(id)
@@ -271,7 +302,11 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
         _transfers.update { l -> l.filterNot { it.id == id } }
     }
 
-    fun clearFinished() = _transfers.update { l -> l.filterNot { it.finished } }
+    /** A failed upload goes for good too, or it came back at the next connection. */
+    override fun clearFinished() {
+        _transfers.value.filter { it.status == Transfer.Status.FAILED }.forEach { cancel(it.id) }
+        _transfers.update { l -> l.filterNot { it.finished } }
+    }
 
     // ---- downloads ----
 
@@ -281,7 +316,10 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
         scope.launch {
             val c = connection()
             c.state.first { it is AgentState.Online }
-            val target = withContext(Dispatchers.IO) { openDownload(m.name) } ?: run { c.send(Msg.FileReject(m.id)); return@launch }
+            val target = withContext(Dispatchers.IO) { openDownload(m.name) } ?: run {
+                add(Transfer(m.id, m.name, outgoing = false, size = m.size, status = Transfer.Status.FAILED))
+                c.send(Msg.FileReject(m.id)); return@launch
+            }
             val (out, publish, discard) = target
             receivers[m.id] = Incoming(FileReceiver(UUID.fromString(m.id), m.size, out), out, publish, discard, Rate())
             add(Transfer(m.id, m.name, outgoing = false, size = m.size, status = Transfer.Status.ACTIVE))
@@ -315,12 +353,13 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
                 if (ok) inc.publish() else inc.discard()
                 set(m.id) { it.copy(done = if (ok) it.size else it.done, status = if (ok) Transfer.Status.DONE else Transfer.Status.FAILED, speed = 0.0) }
             }
-            is Msg.FsList -> listing?.complete(m)
+            is Msg.FsList -> if (m.path == listed) listing?.complete(m)
             is Msg.FsDone -> editing?.complete(null)
             is Msg.Error -> if (m.of == "fs.list") {
                 listProblem = m.msg.ifBlank { m.code }
                 listing?.complete(Msg.FsList("", emptyList()))
-            } else if (m.of in EDITS) editing?.complete(editProblem(m.of!!, m.code))
+            } else if (m.of == "fs.get") refusals.update { it + 1 }
+            else if (m.of in EDITS) editing?.complete(editProblem(m.of!!, m.code))
             else -> {}
         }
     }
@@ -329,10 +368,10 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
 
     /** A folder on the PC ("" = its folders and drives); null if unreachable. */
     override suspend fun list(path: String): List<FsEntry>? {
-        val c = connection()
+        val c = runCatching { connection() }.getOrNull() ?: return null
         withTimeoutOrNull(10_000) { c.state.first { it is AgentState.Online } } ?: return null
         val d = CompletableDeferred<Msg.FsList>()
-        listing = d
+        listed = path; listing = d
         listProblem = null
         c.send(Msg.FsList(path))
         val reply = withTimeoutOrNull(10_000) { d.await() } ?: return null
@@ -343,13 +382,13 @@ class TransferHub private constructor(private val ctx: Context, val pcId: String
      * Makes, renames, moves or deletes on the computer (cap `fsedit`), as the desktop's Files does.
      * Null when it worked; otherwise what to tell the person.
      */
-    override suspend fun edit(m: Msg): String? {
-        val c = connection()
-        withTimeoutOrNull(10_000) { c.state.first { it is AgentState.Online } } ?: return ctx.getString(com.pcremote.R.string.pcr_files_offline)
+    override suspend fun edit(m: Msg): String? = oneEdit.withLock {
+        val c = runCatching { connection() }.getOrNull() ?: return@withLock ctx.getString(com.pcremote.R.string.pcr_files_offline)
+        withTimeoutOrNull(10_000) { c.state.first { it is AgentState.Online } } ?: return@withLock ctx.getString(com.pcremote.R.string.pcr_files_offline)
         val d = CompletableDeferred<String?>()
         editing = d
         c.send(m)
-        return withTimeoutOrNull(30_000) { d.await() } ?: ctx.getString(com.pcremote.R.string.pcr_files_offline)
+        withTimeoutOrNull(30_000) { d.await() } ?: ctx.getString(com.pcremote.R.string.pcr_files_offline)
     }
 
     /** Downloads a file or a whole folder from the PC. */

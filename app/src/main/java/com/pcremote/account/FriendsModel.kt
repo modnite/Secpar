@@ -77,6 +77,23 @@ object FriendsModel {
         else -> "Sent you a request"
     }
 
+    /**
+     * The people to show for the typed text. Someone on another server is in no directory here:
+     * name@server is offered as typed, as on the desktop.
+     */
+    fun people(query: String, found: List<DirectoryEntry>, friends: List<Friend>, ownId: String): List<DirectoryEntry> {
+        val typed = query.trim().removePrefix("@").lowercase()
+        if ('@' !in typed) return found
+        if (AccountText.cleanUsername(typed) == null) return emptyList()
+        val friend = friends.firstOrNull { it.handle.equals(typed, ignoreCase = true) }
+        val relation = if (friend == null) "none" else when (label(friend, ownId)) {
+            FriendLabel.FRIEND -> "friend"
+            FriendLabel.REQUEST_SENT -> "requested"
+            FriendLabel.ACCEPT -> "asked"
+        }
+        return listOf(DirectoryEntry(typed, "", relation))
+    }
+
     /** Requests this account has to answer as the owner of the computer. */
     fun waiting(requests: List<ConnectionRequest>, ownId: String) = requests.filter { it.owner == ownId && it.state == "pending" }
 

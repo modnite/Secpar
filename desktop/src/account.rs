@@ -35,7 +35,7 @@ pub struct User {
     pub avatar: Option<String>,
 }
 /// One registered user who chose to appear in search.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct Person {
     pub handle: String,
     pub cursor: String,
@@ -131,6 +131,12 @@ fn forget_known() {
     if let Some(path) = known_path() { let _ = std::fs::remove_file(path); }
 }
 pub(crate) const UNREACHABLE: &str = "Can't reach the account service";
+/// What a call that got no answer says.
+const NO_ANSWER: &str = "Can't reach Secpar";
+/// The checks at startup get this long, so the computers last heard of show before the form would.
+const RESTORE_LIMIT: Duration = Duration::from_secs(9);
+/// A note about something still going on. It stays until that changes; the others clear themselves.
+fn standing(note: &str) -> bool { note == UNREACHABLE || note == NO_ANSWER || note.starts_with("Pairing with ") }
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct OwnedComputer {
@@ -218,7 +224,8 @@ pub fn connect_permissions(computer: &FriendComputer) -> Vec<String> {
 }
 pub const PERMISSION_LABELS: [&str; 5] = ["View", "Audio", "Keyboard and mouse", "Controller", "Clipboard"];
 pub const PERMISSION_DEFAULTS: [bool; 5] = [true, true, true, false, false];
-const PERMISSIONS: [&str; 7] = ["view", "audio", "gamepad", "keyboard", "mouse", "clipboard", "files"];
+/// Every permission the account service knows. One missing here refuses the whole request.
+const PERMISSIONS: [&str; 10] = ["view", "audio", "gamepad", "keyboard", "mouse", "clipboard", "files", "browse", "mic", "cam"];
 /// The permission names for the five checkboxes: View, Audio, Keyboard and mouse, Controller, Clipboard.
 pub fn guest_permissions(flags: [bool; 5]) -> Vec<String> {
     let mut list = Vec::new();
@@ -242,7 +249,7 @@ fn permission_list(value: &Value) -> Option<Vec<String>> {
         Value::Array(_) => serde_json::from_value(value.clone()).ok()?,
         _ => return None,
     };
-    (list.len() <= 7 && list.iter().all(|p| PERMISSIONS.contains(&p.as_str()))).then_some(list)
+    (list.len() <= PERMISSIONS.len() && list.iter().all(|p| PERMISSIONS.contains(&p.as_str()))).then_some(list)
 }
 /// Plain words for a request that ended without a session.
 fn guest_refusal(state: &str, owner: &str, was_approved: bool) -> String {
@@ -440,7 +447,6 @@ pub struct Panel {
     /// The account id of this computer from the last answer of the local host. A later failed
     /// answer does not clear it, so this computer stays out of its own list.
     local_computer: Option<String>,
-    pub storage_note: Option<String>,
     pub user: Option<User>,
     pub computers: Vec<OwnedComputer>,
     pub owned_connection: Option<OwnedConnection>,
@@ -478,6 +484,8 @@ pub struct Panel {
     asked: Option<String>,
     query_at: Option<Instant>,
     people: Vec<Person>,
+    /// Searches the account service has not answered yet.
+    searching: usize,
     requests: Vec<Incoming>,
     friend_computers: Vec<FriendComputer>,
     /// The computer shown large beside the list, by id.
@@ -504,6 +512,7 @@ pub struct Panel {
     tx: mpsc::Sender<Command>,
     events: mpsc::Receiver<Event>,
 }
+const TIP_THIS_PC: &str = "Puts this PC in the Computers list of your other devices.";
 impl Panel {
     pub fn new(ctx: eframe::egui::Context) -> Self {
         #[allow(unused_variables)]
@@ -516,7 +525,7 @@ impl Panel {
                 let sample =
                     std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.ends_with("-sample"));
                 let own = "00000000-0000-4000-8000-000000000001".to_string();
-                return Self {
+                let mut sample_panel = Self {
                     host: Some(Ok(
                         if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p=="host-sample" || p.contains("owned")) {
                             local_host::State {
@@ -554,7 +563,6 @@ impl Panel {
                     previews: review_pings(),
                     textures: review_textures(&ctx),
                     local_computer: None,
-                    storage_note: None,
                     user: sample.then(|| User {
                         id: own.clone(),
                         handle: "Player".into(),
@@ -616,6 +624,7 @@ impl Panel {
                     asked: None,
                     query_at: None,
                     people: vec![],
+                    searching: 0,
                     requests: vec![],
                     busy: false,
                     friend_computers: if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p| p.contains("owned")) {
@@ -642,6 +651,8 @@ impl Panel {
                     tx,
                     events: rx,
                 };
+                sample_panel.stress();
+                return sample_panel;
             }
             start(ctx)
         };
@@ -661,7 +672,6 @@ impl Panel {
             restore_until: Instant::now() + Duration::from_secs(10),
             previews: previews::Previews::new(preview_ctx),
             textures: Default::default(),
-            storage_note: None,
             user: None,
             friends: vec![],
             blocked: vec![],
@@ -672,6 +682,7 @@ impl Panel {
             asked: None,
             query_at: None,
             people: vec![],
+            searching: 0,
             requests: vec![],
             friend_computers: Vec::new(),
                         selected: None, show_computers: false, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
@@ -685,6 +696,68 @@ impl Panel {
             tx,
             events,
         }
+    }
+    /// Layout review: SECPAR_REVIEW_STRESS=long,many,... pushes a sample page to its limits. The
+    /// longest names the servers take (30 for a person, 80 for a computer, person@server for a
+    /// friend elsewhere), long lists, and the states a sample never shows.
+    #[cfg(feature = "ui-review")]
+    fn stress(&mut self) {
+        let Ok(kinds) = std::env::var("SECPAR_REVIEW_STRESS") else { return };
+        let on = |kind: &str| kinds.split(',').any(|k| k == kind);
+        let id = |n: usize| format!("00000000-0000-4000-8000-{n:012}");
+        if on("many") {
+            for i in 0..14 {
+                self.computers.push(OwnedComputer { id: id(500 + i), name: format!("Rack node {}", i + 1), platform: if i % 2 == 0 { "linux" } else { "windows" }.into(),
+                    certificate_fp: Some("ab".repeat(32)), linked: 1, online: u8::from(i % 3 != 0), viewers: vec![] });
+            }
+            let own = id(1);
+            for i in 0..24 {
+                self.friends.push(Friend { id: id(600 + i), handle: format!("player_{:02}", i + 1), state: if i % 8 == 7 { "pending" } else { "accepted" }.into(),
+                    requester: if i % 16 == 7 { own.clone() } else { id(600 + i) }, input: "full".into(), connect: "ask".into(), keyboard: None, mouse: None, browse: None, mic: None, cam: None, avatar: None });
+            }
+        }
+        if on("long") {
+            const NAME: &str = "Upstairs spare bedroom gaming and video editing workstation with two screens 02";
+            for (i, c) in self.computers.iter_mut().enumerate() { if i % 2 == 0 { c.name = NAME.into(); } }
+            for (i, c) in self.friend_computers.iter_mut().enumerate() { c.name = NAME.into(); c.owner_handle = if i == 0 { "the_longest_handle_anyone_has_1@secpar.home-server.example.org" } else { "the_longest_handle_anyone_has_1" }.into(); }
+            for (i, f) in self.friends.iter_mut().enumerate() { f.handle = if i % 2 == 0 { "the_longest_handle_anyone_has_1@secpar.home-server.example.org" } else { "the_longest_handle_anyone_has_1" }.into(); }
+            if let Some(user) = &mut self.user { user.handle = "the_longest_handle_anyone_has_1".into(); }
+        }
+        if on("nobody") { self.friends.clear(); self.friend_computers.clear(); }
+        if on("busy") { self.busy = true; }
+        // The add field with something typed: people found, no one found, someone on another server.
+        if let Some(query) = std::env::var("SECPAR_REVIEW_FRIEND_QUERY").ok().filter(|_| on("search")) {
+            if on("found") {
+                self.people = [("jamie", "friend"), ("jamie_2", "none"), ("the_longest_handle_anyone_has_1", "none"), ("jam_session", "requested"), ("jammer", "asked")].iter()
+                    .map(|(handle, relation)| Person { handle: (*handle).into(), relation: (*relation).into(), ..Default::default() }).collect();
+            }
+            self.asked = Some(query.clone());
+            self.query = query;
+        }
+        if on("asks") {
+            for (i, name) in ["GAMER-PC", "Upstairs spare bedroom gaming and video editing workstation with two screens 02"].iter().enumerate() {
+                self.requests.push(serde_json::from_value(serde_json::json!({"id": id(700 + i), "owner": id(1), "state": "pending", "guest_handle": "the_longest_handle_anyone_has_1", "computer_name": name})).expect("a request row"));
+            }
+        }
+        if on("blocked") { for i in 0..3 { self.blocked.push(User { id: id(720 + i), handle: format!("blocked_{i}"), visible: true, avatar: None }); } }
+        if on("watching") {
+            let viewers = self.friends.iter().map(|f| f.handle.clone()).collect();
+            self.computers.push(OwnedComputer { id: id(730), name: "Upstairs spare bedroom gaming workstation with two screens".into(), platform: "windows".into(), certificate_fp: None, linked: 1, online: 1, viewers });
+        }
+        if on("restoring") { self.user = None; self.restoring = true; self.restore_until = Instant::now() + Duration::from_secs(600); }
+        if on("signedout") { self.user = None; self.computers.clear(); self.friends.clear(); self.friend_computers.clear(); }
+        if on("note") { self.note = std::env::var("SECPAR_REVIEW_ACCOUNT_NOTE").unwrap_or_else(|_| "Secpar's account server isn't answering".into()); }
+        if on("waiting") { self.guest_waiting = self.friend_computers.first().map(|c| c.owner_handle.clone()); }
+        if on("longest") { if let Some(c) = self.computers.get_mut(1) { c.name = "Upstairs spare bedroom gaming and video editing workstation with two screens 02".into(); } }
+        if on("confirm") { self.power_pick = self.computers.get(1).map(|c| (c.id.clone(), c.name.clone(), "shutdown")); }
+        if on("filter") { self.computer_filter = "zzz".into(); }
+        if on("reason") { self.user = None; self.form.reset(); self.form.info = "Signed out. Sign in again".into(); }
+        for (kind, step) in [("signup", crate::signin::Step::SignUp), ("code", crate::signin::Step::Code { reset: false }), ("reset", crate::signin::Step::Code { reset: true }),
+            ("forgot", crate::signin::Step::Forgot), ("twostep", crate::signin::Step::TwoStep), ("server", crate::signin::Step::Server), ("ownserver", crate::signin::Step::SignIn)] {
+            if on(kind) { self.user = None; self.form.review(step); }
+        }
+        if on("choice") { self.guest_choice = self.friend_computers.first().map(|c| (c.clone(), [true, true, false, true, false])); }
+        if on("storage") { self.note = ("Couldn't save your sign-in on this computer".into()); }
     }
     /// Settings, Account: who is signed in, whether others can find them, and Sign out.
     pub fn account_ui(&mut self, ui: &mut eframe::egui::Ui) {
@@ -712,7 +785,9 @@ impl Panel {
                         ui.add_space(4.);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.;
-                            ui.label(egui::RichText::new(format!("@{}", user.handle)).font(design::display(20.)));
+                            // Room for Sign out: a username can be 30 letters.
+                            ui.set_max_width((ui.available_width() - 104.).max(60.));
+                            ui.add(egui::Label::new(egui::RichText::new(format!("@{}", user.handle)).font(design::display(20.))).truncate());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 12.;
                                 let enabled = !self.busy && !picking;
@@ -728,13 +803,15 @@ impl Panel {
                         });
                     });
                     if pick && !self.busy && !picking { self.photo_note = false; self.pick_photo(ui.ctx().clone()); }
-                    if self.photo_note && !self.note.is_empty() {
+                    // Without the row below there is nowhere else to say it.
+                    let here = self.photo_note || !cfg!(any(windows, target_os = "linux"));
+                    if here && !self.note.is_empty() {
                         ui.label(egui::RichText::new(&self.note).size(12.5).color(design::c().muted));
                     }
                     ui.add_space(6.);
                     let mut visible = user.visible;
-                    let changed = ui.add_enabled_ui(!self.busy, |ui| design::switch_row(ui, &mut visible, "Show me in search")).inner;
-                    if changed { self.send(Command::SetVisible(visible)); }
+                    let changed = ui.add_enabled_ui(!self.busy, |ui| design::tip(ui, "People can find your username when they add a friend.", |ui| design::switch_row(ui, &mut visible, "Show me in search"))).inner;
+                    if changed { self.photo_note = false; self.send(Command::SetVisible(visible)); }
                     // This PC's link to the account, where this app can host.
                     if cfg!(any(windows, target_os = "linux")) { self.host_rows(ui); }
                 });
@@ -761,13 +838,17 @@ impl Panel {
     }
     pub fn refresh(&mut self) { if self.user.is_some() { self.send(Command::Refresh); } }
     pub fn sign_out(&mut self) { self.send(Command::SignOut); }
-    fn send(&mut self, command: Command) {
-        if self.tx.try_send(command).is_ok() {
+    /// Hands a command to the worker. False when it has too much waiting already.
+    fn offer(&mut self, command: Command) -> bool {
+        let sent = self.tx.try_send(command).is_ok();
+        if sent {
             self.busy = true;
         } else {
             self.note = "Still working…".into();
         }
+        sent
     }
+    fn send(&mut self, command: Command) { self.offer(command); }
     /// Asks the account worker for a connection to an owned computer, then sends it a power action.
     fn start_power(&mut self, ctx: &eframe::egui::Context, id: String, name: String, action: &'static str) {
         self.note.clear();
@@ -775,7 +856,7 @@ impl Panel {
         self.power_wanted = Some((action, name, ctx.clone()));
         self.send(Command::ConnectOwned(id));
     }
-    pub fn connect_owned(&mut self, id: String) { self.owned_unwanted = false; self.files_wanted = false; self.power_wanted = None; self.send(Command::ConnectOwned(id)); }
+    pub fn connect_owned(&mut self, id: String) { self.cancel_guest(); self.note.clear(); self.owned_unwanted = false; self.files_wanted = false; self.power_wanted = None; self.send(Command::ConnectOwned(id)); }
     /// The connection asked for is not wanted any more: its credential is dropped when it comes.
     pub fn drop_owned_connection(&mut self) { self.owned_unwanted = true; self.owned_connection = None; }
     /// Same as `connect_owned`, but the credential goes to the Files page instead of a stream.
@@ -903,6 +984,16 @@ impl Panel {
         }
         if self.user.is_some() {
             let mut connect = None;
+            // What the last action did or why it failed, on the same banner as on Friends. It sat under
+            // the computers before, out of sight.
+            if !self.note.is_empty() {
+                let note = self.note.clone();
+                let expired = !standing(&note) && design::notice_expired(ui, &note);
+                design::banner(ui, crate::icons::Icon::Display, egui::RichText::new(note).size(13.), |ui| {
+                    if ui.add(design::pill("OK", false)).clicked() || expired { self.note.clear(); }
+                });
+                ui.add_space(8.);
+            }
             let waiting = self.guest_flow_ui(ui);
             let shown = remote_computers(&self.computers,self.local_id());
             // Your computers first, then friends' computers you are paired with,
@@ -964,6 +1055,7 @@ impl Panel {
                         }
                         let filter = self.computer_filter.trim().to_lowercase();
                         let both = tiles.iter().any(|t| t.friend.is_some());
+                        if tiles.len() >= 5 && !tiles.iter().any(|t| t.name.to_lowercase().contains(&filter)) { ui.weak("None found"); }
                         let mut heading: Option<String> = None;
                         for (index, tile) in tiles.iter().enumerate() {
                             if tiles.len() >= 5 && !filter.is_empty() && !tile.name.to_lowercase().contains(&filter) { continue; }
@@ -1055,9 +1147,12 @@ impl Panel {
                 Some(pick) => self.power_pick = Some(pick),
                 None => {}
             }
+            // The question goes when its computer did, or when what it asks no longer applies.
+            if self.power_pick.as_ref().is_some_and(|(id, _, action)| !self.computers.iter().any(|c| c.id == *id && (c.online == 1) != (*action == REMOVE))) { self.power_pick = None; }
             if let Some((id, name, action)) = self.power_pick.clone() {
                 let label = if action == REMOVE { "Remove" } else { power_label(action) };
-                egui::Modal::new(egui::Id::new("power-confirm")).show(ui.ctx(), |ui| {
+                let modal = egui::Modal::new(egui::Id::new("power-confirm")).show(ui.ctx(), |ui| {
+                    ui.set_max_width(320.);
                     ui.heading(format!("{label} {name}?"));
                     ui.add_space(8.);
                     ui.horizontal(|ui| {
@@ -1075,6 +1170,7 @@ impl Panel {
                         }
                     });
                 });
+                if modal.should_close() { self.power_pick = None; }
             }
             if let Some(done) = self.power_done.as_ref().and_then(|rx| rx.try_recv().ok()) {
                 self.power_done = None;
@@ -1084,14 +1180,12 @@ impl Panel {
             ui.spacing_mut().item_spacing.y=8.;
             if none_of_ours && self.friend_computers.is_empty() {
                 ui.label(egui::RichText::new(if self.computers.is_empty() {NO_COMPUTERS} else {NO_OTHER_COMPUTERS}).font(design::display(17.)));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(INSTALL_NEXT).color(design::c().muted));
                     if ui.add(design::pill("Download", false)).clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab(DOWNLOAD_URL)); }
                 });
             }
             if let Some(id)=connect { self.connect_owned(id); }
-            if !self.note.is_empty() { ui.label(&self.note); }
-            ui.add_space(6.);
         }
         files
     }
@@ -1119,12 +1213,25 @@ impl Panel {
                     self.guest_refused = None;
                     self.guest_grant = None;
                     self.people.clear();
+                    self.searching = 0;
+                    self.query.clear();
+                    self.query_at = None;
+                    self.friend_selected = None;
                     self.asked = None;
                     self.blocked.clear();
+                    // Nothing typed, picked or half asked carries over to the next account.
+                    self.power_pick = None;
+                    self.power_wanted = None;
+                    self.files_wanted = false;
+                    self.computer_filter.clear();
+                    self.query.clear();
+                    self.query_at = None;
                     self.form.reset();
                     self.security.reset();
                     crate::avatars::clear();
-                    self.note = note;
+                    // Why, on the form: the sign-in page shows nothing else.
+                    self.form.info = note;
+                    self.note.clear();
                 }
                 Event::Auth { route, result } => {
                     self.busy = false;
@@ -1148,8 +1255,8 @@ impl Panel {
                     self.note = note;
                     self.asked = None;
                 }
-                Event::Directory(Ok(people)) => self.people = people,
-                Event::Directory(Err(note)) => { self.people.clear(); self.note = note; }
+                Event::Directory(Ok(people)) => { self.searching = self.searching.saturating_sub(1); self.people = people; }
+                Event::Directory(Err(note)) => { self.searching = self.searching.saturating_sub(1); self.people.clear(); self.note = note; }
                 Event::Live { friends, requests } => { self.friends = friends; self.requests = requests; }
                 Event::FriendComputers(list) => self.friend_computers = list,
                 Event::FriendPreview { id, image } => self.friend_frames.push((id, image)),
@@ -1161,12 +1268,18 @@ impl Panel {
                     self.note.clear();
                     self.guest_grant = Some(grant);
                 },
-                Event::Message(note) => self.note = note,
+                Event::Message(note) => if self.user.is_some() { self.note = note; } else { self.form.info = note; },
                 Event::Security(answer) => self.security.answer(answer),
                 Event::Busy(busy) => self.busy = busy,
-                Event::StorageNote(note) => self.storage_note = Some(note),
-                Event::Owned(computers) => self.computers = computers,
+                Event::StorageNote(note) => self.note = note,
+                Event::Owned(computers) => {
+                    self.computers = computers;
+                    // A list means the service answers again.
+                    if self.note == UNREACHABLE || self.note == NO_ANSWER { self.note.clear(); }
+                }
                 Event::OwnedConnection(connection) => {
+                    // The pairing it named is over.
+                    if standing(&self.note) { self.note.clear(); }
                     if let Some((action, name, ctx)) = self.power_wanted.take() { self.power_done = Some(run_power(connection, action, name, ctx)); }
                     else if std::mem::take(&mut self.files_wanted) { self.files_connection = Some(connection); }
                     else if !std::mem::take(&mut self.owned_unwanted) { self.owned_connection = Some(connection); }
@@ -1192,17 +1305,32 @@ impl Panel {
             Some(Err(_)) => ("Hosting unavailable", None),
             None => ("Checking…", None),
         };
-        design::row(ui, "This PC in Computers", |ui| {
+        let name = "This PC in Computers";
+        let download = action.is_none() && state == "Hosting unavailable" && cfg!(windows);
+        let count = usize::from(action.is_some() || download) + usize::from(cfg!(windows));
+        let text = |ui: &egui::Ui, t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.into(), egui::FontId::proportional(14.), design::c().text).size().x);
+        let value = text(ui, state) + count as f32 * (size.x + 8.);
+        // A narrow window has no room for all of it on one line: then the buttons go under it.
+        let one_line = text(ui, name) + 16. + value <= ui.available_width();
+        let mut buttons = |ui: &mut egui::Ui| {
             if let Some((label, command)) = action {
-                if ui.add_enabled(!self.busy, design::pill(label, false).min_size(size)).clicked() { self.send(command); }
-            } else if state == "Hosting unavailable" && cfg!(windows) {
+                if ui.add_enabled(!self.busy, design::pill(label, false).min_size(size)).clicked() { self.photo_note = false; self.send(command); }
+            } else if download {
                 if ui.add(design::pill("Download", false).min_size(size)).clicked() { let _ = open::that(DOWNLOAD_URL); }
             }
-            if cfg!(windows) && ui.add_enabled(!self.busy, design::pill("Refresh", false).min_size(size)).clicked() { self.send(Command::HostRefresh); }
-            ui.label(egui::RichText::new(state).color(design::c().muted));
-        });
+            if cfg!(windows) && ui.add_enabled(!self.busy, design::pill("Refresh", false).min_size(size)).clicked() { self.photo_note = false; self.send(Command::HostRefresh); }
+        };
+        let extra = if one_line { value } else { text(ui, state) } - design::value_width(ui);
+        let state_label = |ui: &mut egui::Ui| ui.label(egui::RichText::new(state).color(design::c().muted));
+        if one_line {
+            design::tip(ui, TIP_THIS_PC, |ui| design::row_with(ui, name, extra, |ui| { buttons(ui); state_label(ui); }));
+        } else {
+            design::tip(ui, TIP_THIS_PC, |ui| design::row_with(ui, name, extra, |ui| { state_label(ui); }));
+            if count > 0 { ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), size.y + 4.), egui::Layout::right_to_left(egui::Align::Center), |ui| buttons(ui)); }
+        }
         if let Some(Ok(state)) = &self.host { if !state.note.is_empty() { ui.label(egui::RichText::new(&state.note).size(12.).color(design::c().muted)); } }
-        if !self.note.is_empty() { ui.label(egui::RichText::new(&self.note).size(12.).color(design::c().muted)); }
+        // A photo's note is under the photo already.
+        if !self.note.is_empty() && !self.photo_note { ui.label(egui::RichText::new(&self.note).size(12.).color(design::c().muted)); }
     }
     pub fn take_show_computers(&mut self) -> bool { std::mem::take(&mut self.show_computers) }
     /// Requests waiting for an answer: the Friends tab shows this count.
@@ -1231,32 +1359,52 @@ impl Panel {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 8.;
                 let mut edit = None;
+                // The field takes a line of its own where the name beside it would leave it no room.
+                let narrow = ui.available_width() < 440.;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.;
                     ui.label(egui::RichText::new("Add a friend").font(design::display(15.)));
-                    let you = this.user.as_ref().map(|u| format!("You are @{}", u.handle)).unwrap_or_default();
+                    let you = this.user.as_ref().map(|u| you_are(&u.handle)).unwrap_or_default();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(you).size(11.).color(design::c().muted));
+                        ui.add(egui::Label::new(egui::RichText::new(you).size(11.).color(design::c().muted)).truncate());
+                        if narrow { return; }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             edit = Some(design::search_with(ui, &mut this.query, "Username", crate::icons::Icon::UserPlus));
                         });
                     });
                 });
-                let edit = edit.expect("the add row always draws its field");
+                let edit = edit.unwrap_or_else(|| design::search_with(ui, &mut this.query, "Username", crate::icons::Icon::UserPlus));
                 if edit.changed() { this.query_at = Some(Instant::now()); }
                 let wanted = this.query.trim().to_string();
                 if this.asked.as_deref() != Some(&wanted) {
-                    if this.query_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(300)) {
+                    if wanted.is_empty() {
+                        // Nothing to look for, and nothing of the last search under the next one.
+                        this.asked = Some(String::new());
+                        this.query_at = None;
+                        this.people.clear();
+                    } else if this.query_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(300)) && this.tx.try_send(Command::Search(wanted.clone())).is_ok() {
                         this.asked = Some(wanted.clone());
                         this.query_at = None;
-                        let _ = this.tx.try_send(Command::Search(wanted.clone()));
+                        this.searching += 1;
                     } else {
                         ui.ctx().request_repaint_after(Duration::from_millis(300));
                     }
                 }
                 if !wanted.is_empty() {
-                    if this.people.is_empty() { ui.weak("No one found"); }
-                    for person in this.people.clone() {
+                    let mut people = this.people.clone();
+                    // Someone on another server is in no directory here: name@server is added as typed.
+                    let typed = wanted.trim_start_matches('@').to_ascii_lowercase();
+                    if typed.contains('@') {
+                        let relation = match this.friends.iter().find(|f| f.handle.eq_ignore_ascii_case(&typed)) {
+                            Some(f) if f.state == "accepted" => "friend",
+                            Some(f) if f.requester == own => "requested",
+                            Some(_) => "asked",
+                            None => "none",
+                        };
+                        people = if clean_username(&typed).is_ok() { vec![Person { handle: typed, relation: relation.into(), ..Default::default() }] } else { vec![] };
+                    }
+                    if people.is_empty() { ui.weak(if this.searching > 0 || this.asked.as_deref() != Some(&wanted) { "Searching…" } else { "No one found" }); }
+                    for person in people {
                         ui.horizontal(|ui| {
                             ui.set_min_height(34.);
                             design::avatar(ui, &person.handle, 28., egui::Sense::hover());
@@ -1269,7 +1417,9 @@ impl Panel {
                                     "requested" => { ui.label(egui::RichText::new("Sent").size(12.).color(design::c().muted)); }
                                     _ => { ui.label(egui::RichText::new("Asked you").size(12.).color(design::c().muted)); }
                                 }
-                                ui.add(egui::Label::new(format!("@{}", person.handle)).truncate());
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(format!("@{}", person.handle)).truncate());
+                                });
                             });
                         });
                     }
@@ -1380,7 +1530,7 @@ impl Panel {
         let mut main = |this: &mut Self, ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing.y = 10.;
             if accepted.is_empty() {
-                ui.label(egui::RichText::new("Add a friend by username").color(design::c().muted));
+                ui.label(egui::RichText::new("No friends yet").color(design::c().muted));
             }
             for friend in &accepted {
                 let theirs: Vec<FriendComputer> = this.friend_computers.iter().filter(|c| c.owner_handle == friend.handle).cloned().collect();
@@ -1395,30 +1545,29 @@ impl Panel {
                     ui.horizontal(|ui| {
                         design::avatar(ui, &friend.handle, 40., egui::Sense::hover());
                         ui.add_space(4.);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.;
-                            ui.label(egui::RichText::new(&friend.handle).font(design::display(17.)));
-                            if theirs.is_empty() {
-                                ui.label(egui::RichText::new("Offline").size(12.).color(design::c().muted));
-                            } else {
-                                let state = if theirs.len() == 1 { "1 computer ›".to_string() } else { format!("{} computers ›", theirs.len()) };
-                                if ui.add(egui::Label::new(egui::RichText::new(state).size(12.).color(design::c().accent)).sense(egui::Sense::click()))
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                    this.selected = Some(theirs[0].id.clone());
-                                    this.show_computers = true;
-                                }
-                            }
-                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if this.friend_actions_ui(ui, friend, is_open) { pick = Some(if is_open { None } else { Some(friend.id.clone()) }); }
                             if let Some(name) = &watching {
                                 let text = format!("On your {name}");
-                                let g = ui.fonts_mut(|f| f.layout_no_wrap(text, egui::FontId::proportional(11.), design::c().accent));
+                                // At most half of what is left, so a long computer name leaves the friend's in view.
+                                let mut job = egui::text::LayoutJob::simple_singleline(text, egui::FontId::proportional(11.), design::c().accent);
+                                job.wrap = egui::text::TextWrapping { max_width: (ui.available_width() / 2. - 26.).max(40.), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                                let g = ui.fonts_mut(|f| f.layout_job(job));
                                 let (rect, _) = ui.allocate_exact_size(g.size() + egui::vec2(26., 10.), egui::Sense::hover());
                                 ui.painter().rect_filled(rect, 12, design::c().surface.lerp_to_gamma(design::c().accent, 0.16));
                                 ui.painter().circle_filled(egui::pos2(rect.left() + 11., rect.center().y), 3., design::c().accent);
                                 ui.painter().galley(egui::pos2(rect.left() + 19., rect.center().y - g.size().y / 2.), g, design::c().accent);
                             }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.;
+                                ui.add(egui::Label::new(egui::RichText::new(&friend.handle).font(design::display(17.))).truncate());
+                                let state = if theirs.len() == 1 { "1 computer ›".to_string() } else { format!("{} computers ›", theirs.len()) };
+                                if ui.add(egui::Label::new(egui::RichText::new(state).size(12.).color(design::c().accent)).truncate().sense(egui::Sense::click()))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    this.selected = Some(theirs[0].id.clone());
+                                    this.show_computers = true;
+                                }
+                            }));
                         });
                     });
                     if is_open {
@@ -1428,8 +1577,10 @@ impl Panel {
                 });
             }
         };
+        // The page's own width: without a scroll bar to take its gutter, the cards ran to the window's edge.
+        let page = ui.available_width();
         design::to_window_edge(ui, |ui| design::scroll(ui, egui::ScrollArea::vertical().id_salt("friends-page").auto_shrink([false, false]), |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width(ui.available_width().min(page));
             ui.spacing_mut().item_spacing.y = 10.;
             heading(self, ui);
             // What the last action did ("Friend request sent", "Blocked", an error), on the same
@@ -1499,7 +1650,7 @@ impl Panel {
     }
     /// Answers a request at once: it leaves the lists now rather than at the next refresh.
     fn answer(&mut self, answer: Answer, id: String) {
-        self.send(Command::Answer(answer, id.clone()));
+        if !self.offer(Command::Answer(answer, id.clone())) { return; }
         self.requests.retain(|r| r.id != id);
         if matches!(answer, Answer::DeclineFriend) { self.friends.retain(|f| f.id != id); }
     }
@@ -1510,12 +1661,16 @@ impl Panel {
         {
             if let Some(owner) = self.guest_waiting.clone() {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(format!("Waiting for @{owner}")).truncate());
-                    ui.spinner();
+                    // Cancel first, from the right: a long name gives way to it.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Cancel").clicked() {
                             self.cancel_guest();
                         }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let room = ui.available_width() - ui.spacing().interact_size.y - ui.spacing().item_spacing.x;
+                            ui.scope(|ui| { ui.set_max_width(room); ui.add(egui::Label::new(format!("Waiting for @{owner}")).truncate()); });
+                            ui.spinner();
+                        });
                     });
                 });
                 return true;
@@ -1595,7 +1750,7 @@ impl Api {
         let result = request.send().await.map_err(|_| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Can't reach Secpar".into(),
+                NO_ANSWER.into(),
             )
         })?;
         let status = result.status();
@@ -2330,7 +2485,11 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                 // The profile and the computer list are independent: one round trip, not two.
                 let started = Instant::now();
                 // Friends' computers come in the same round trip, so they show with the owner's own.
-                let (snapshot, computers, shared) = tokio::join!(api.snapshot(), api.computers(), api.friend_computers());
+                let checks = async { tokio::join!(api.snapshot(), api.computers(), api.friend_computers()) };
+                let (snapshot, computers, shared) = tokio::time::timeout(RESTORE_LIMIT, checks).await.unwrap_or_else(|_| {
+                    let late = || (StatusCode::SERVICE_UNAVAILABLE, NO_ANSWER.to_string());
+                    (Err(late()), Err(late()), Err(late()))
+                });
                 connlog::note("account", "account_fetch", "startup", ms(started));
                 match snapshot {
                     Ok((user,friends,blocked))=>{
@@ -2463,6 +2622,8 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                 if let Some(command)=command {
                     let _=events.send(Event::Busy(true)).await;
                     let skip_refresh=matches!(&command,Command::HostRefresh|Command::LinkHost|Command::UnlinkHost|Command::ConnectOwned(_)|Command::RememberOwned{..}|Command::Security(_));
+                    // An answer that failed leaves its request waiting: the lists were cleared of it at once.
+                    let answering=matches!(&command,Command::Answer(..));
                     let result: Result<String,(StatusCode,String)>= match command {
                         Command::Changed=>Ok(String::new()),
                         Command::HostRefresh=>{let _=events.send(Event::Host(local_host::state().await)).await;let _=events.send(Event::Message(String::new())).await;Ok(String::new())},
@@ -2566,7 +2727,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                             Ok(String::new())
                         }
                         Command::RemoveComputer(id)=>{
-                            match path_id(&id) {
+                            let removed=match path_id(&id) {
                                 Err(note)=>Err((StatusCode::BAD_REQUEST,note)),
                                 Ok(_)=>api.call(Method::DELETE,&format!("/v1/computers/{id}"),None).await.map(|_| {
                                     if let Some(owner)=signed_owner.as_deref() { if let Ok(key)=owned_key(owner,&id) { let _=vault::forget(&key); } }
@@ -2574,9 +2735,14 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                                     next_friend_computers=Instant::now();
                                     String::new()
                                 }),
-                            }
+                            };
+                            // Still on the account: it goes back into the list it left at the click.
+                            if removed.is_err() { let _=events.send(Event::Owned(known.clone())).await; }
+                            removed
                         }
                         Command::ConnectOwned(id)=>{
+                            // The last one asked for wins: an earlier one still being paired opens nothing.
+                            want_after_auto=None;
                             // Withdrawing an old request is not on the way to the new connection.
                             if let Some(old)=pending_pair.take() { let api=api.clone(); tokio::spawn(async move { let _=api.call(Method::DELETE,&format!("/v1/owner-pairings/{}",old.id),None).await; }); }
                             match signed_owner.clone().filter(|_| api.token.is_some()) {
@@ -2623,7 +2789,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                     match result {
                         Err((status,note))=>{
                             if status==StatusCode::UNAUTHORIZED {api.token=None;let _=vault::forget(CREDENTIAL);let _=events.send(Event::SignedOut(note)).await;}
-                            else {let _=events.send(Event::Message(note)).await;}
+                            else {let _=events.send(Event::Message(note)).await;if answering {next_alerts=Instant::now();}}
                         }
                         Ok(note) if api.token.is_some()&&!skip_refresh=>match api.snapshot().await {
                             Ok((user,friends,blocked))=>{signed_owner=Some(user.id.clone());next_owned=Instant::now();me=Some(user.clone());let _=events.send(Event::SignedIn{user,friends,blocked,note}).await;}
@@ -2958,6 +3124,12 @@ mod tests {
         assert_eq!(guest_permissions([true, false, false, true, true]), ["view", "gamepad", "clipboard"]);
         assert!(guest_permissions([false; 5]).is_empty());
         assert!(guest_permissions([true; 5]).iter().all(|p| PERMISSIONS.contains(&p.as_str())));
+        // A friend who allows the microphone, the camera and browsing: the request must still go out.
+        let friend: FriendComputer = serde_json::from_value(json!({"id": "x", "name": "Den", "owner_handle": "mia", "mic": true, "cam": true, "browse": true})).unwrap();
+        let asked = connect_permissions(&friend);
+        assert!(asked.contains(&"mic".to_string()) && asked.contains(&"cam".to_string()));
+        assert!(asked.iter().chain(&["files".to_string(), "browse".to_string()]).all(|p| PERMISSIONS.contains(&p.as_str())));
+        assert_eq!(permission_list(&json!(asked)).unwrap(), asked);
     }
     #[test]
     fn host_refusals_have_plain_words() {

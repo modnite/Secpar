@@ -85,7 +85,8 @@ fun ColumnScope.SecurityGroup(acts: SecurityActions) {
     var code by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { acts.status { r -> r.onSuccess { status = it }.onFailure { error = it.message.orEmpty() } } }
+    fun load() { error = ""; acts.status { r -> r.onSuccess { status = it }.onFailure { error = it.message.orEmpty() } } }
+    LaunchedEffect(Unit) { load() }
     fun <T> call(start: ((Result<T>) -> Unit) -> Unit, then: (T) -> Unit) {
         busy = true; error = ""
         start { r -> busy = false; r.onSuccess(then).onFailure { error = it.message.orEmpty() } }
@@ -94,13 +95,15 @@ fun ColumnScope.SecurityGroup(acts: SecurityActions) {
     fun muted(text: String) = @Composable {
         Text(text, color = c.textDim, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(end = 8.dp, bottom = 6.dp))
     }
-    fun codeField(hint: String, keyboard: KeyboardType) = @Composable {
-        FlatField(code, { code = it; error = "" }, hint, Modifier.fillMaxWidth().padding(end = 8.dp), mono = true, keyboardType = keyboard)
+    fun codeField(hint: String, keyboard: KeyboardType, go: () -> Unit) = @Composable {
+        FlatField(code, { code = it; error = "" }, hint, Modifier.fillMaxWidth().padding(end = 8.dp), mono = true, keyboardType = keyboard,
+            onGo = { if (!busy) go() })
     }
 
     val on = status?.twoStep == true
     SettingRow("Two-step sign-in") {
         when {
+            status == null && error.isNotEmpty() -> GhostButton("Try again", { load() }, compact = true)
             status == null -> Text("Checking…", color = c.textDim, style = MaterialTheme.typography.bodyMedium)
             // While a step below is open, its own buttons act; the row only says where things are.
             flow != SecurityFlow.Idle -> Text(if (on) "On" else "Off", color = if (on) c.ok else c.textDim, style = MaterialTheme.typography.bodyMedium)
@@ -124,16 +127,17 @@ fun ColumnScope.SecurityGroup(acts: SecurityActions) {
                     .onFailure { error = "No authenticator app" }
             }, compact = true)
             Spacer(Modifier.height(8.dp))
-            codeField("Six digit code", KeyboardType.NumberPassword)()
+            val submit: () -> Unit = {
+                val ok = SecurityRules.code(code, authenticatorOnly = true)
+                if (ok == null) error = SecurityRules.problem(true)
+                else call<List<String>>({ acts.enable(ok, it) }) { codes ->
+                    status = SecurityStatus(true, codes.size); open(SecurityFlow.Codes(codes))
+                }
+            }
+            codeField("Six digit code", KeyboardType.NumberPassword, submit)()
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PrimaryButton("Turn on", {
-                    val ok = SecurityRules.code(code, authenticatorOnly = true)
-                    if (ok == null) error = SecurityRules.problem(true)
-                    else call<List<String>>({ acts.enable(ok, it) }) { codes ->
-                        status = SecurityStatus(true, codes.size); open(SecurityFlow.Codes(codes))
-                    }
-                }, compact = true, enabled = !busy)
+                PrimaryButton("Turn on", submit, compact = true, enabled = !busy)
                 GhostButton("Cancel", { open(SecurityFlow.Idle) }, compact = true, enabled = !busy)
             }
         }
@@ -152,19 +156,19 @@ fun ColumnScope.SecurityGroup(acts: SecurityActions) {
         }
         SecurityFlow.TurnOff, SecurityFlow.NewCodes -> {
             val off = f == SecurityFlow.TurnOff
-            codeField("Authenticator or backup code", KeyboardType.Ascii)()
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val submit: () -> Unit = {
-                    val ok = SecurityRules.code(code, authenticatorOnly = false)
-                    when {
-                        ok == null -> error = SecurityRules.problem(false)
-                        off -> call<Unit>({ acts.disable(ok, it) }) { status = SecurityStatus(false, 0); open(SecurityFlow.Idle) }
-                        else -> call<List<String>>({ acts.newCodes(ok, it) }) { codes ->
-                            status = SecurityStatus(true, codes.size); open(SecurityFlow.Codes(codes))
-                        }
+            val submit: () -> Unit = {
+                val ok = SecurityRules.code(code, authenticatorOnly = false)
+                when {
+                    ok == null -> error = SecurityRules.problem(false)
+                    off -> call<Unit>({ acts.disable(ok, it) }) { status = SecurityStatus(false, 0); open(SecurityFlow.Idle) }
+                    else -> call<List<String>>({ acts.newCodes(ok, it) }) { codes ->
+                        status = SecurityStatus(true, codes.size); open(SecurityFlow.Codes(codes))
                     }
                 }
+            }
+            codeField("Authenticator or backup code", KeyboardType.Ascii, submit)()
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (off) GhostButton("Turn off", submit, tint = c.bad, compact = true, enabled = !busy)
                 else PrimaryButton("Make new codes", submit, compact = true, enabled = !busy)
                 GhostButton("Cancel", { open(SecurityFlow.Idle) }, compact = true, enabled = !busy)
@@ -248,10 +252,11 @@ fun ColumnScope.LinkedDevicesGroup(acts: SecurityActions) {
         Row(Modifier.fillMaxWidth().padding(end = 8.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(end = 8.dp)) {
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    Text(name, color = c.text, style = MaterialTheme.typography.bodyMedium)
+                    Text(name, color = c.text, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                     LinkedText.platform(d.platform).takeIf { it.isNotEmpty() }?.let {
-                        Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 8.dp)) }
-                    if (d.current) Text("This device", color = c.ok, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 8.dp))
+                        Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall, maxLines = 1, modifier = Modifier.padding(start = 8.dp)) }
+                    if (d.current) Text("This device", color = c.ok, style = MaterialTheme.typography.bodySmall, maxLines = 1, modifier = Modifier.padding(start = 8.dp))
                 }
                 Text(LinkedText.detail(d, now), color = c.textDim, style = MaterialTheme.typography.bodySmall)
             }

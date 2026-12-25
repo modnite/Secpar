@@ -89,6 +89,7 @@ suspend fun nearbyPair(scope: CoroutineScope, lan: LanPc, device: String, factor
 /** Computers on this network, from the sign-in screen: streaming here needs no account. */
 @Composable
 fun NearbyPage(onBack: () -> Unit, open: (String) -> Unit) {
+    androidx.activity.compose.BackHandler(onBack = onBack)
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val found = remember { mutableStateListOf<LanPc>() }

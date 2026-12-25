@@ -147,6 +147,7 @@
     <string name="pcr_files_this_pc">This computer</string>
     <string name="pcr_files_browse_failed">Can\'t open this folder</string>
     <string name="pcr_files_empty">This folder is empty.</string>
+    <string name="pcr_files_get_failed">That could not be downloaded.</string>
     <string name="pcr_files_refused">Refused by the computer</string>
     <string name="pcr_files_download">Download</string>
     <string name="pcr_files_offline">Computer didn\'t answer</string>

@@ -146,9 +146,14 @@ pub fn store(handle: &str, version: &str, bytes: &[u8]) -> Result<(), String> {
 
 /// Turns a picture file into the photo the service takes: its centre square, 256 px, JPEG.
 pub fn prepare(path: &Path) -> Result<Vec<u8>, String> {
+    use image::ImageDecoder;
     let bad = || "Can't open that picture".to_string();
     if std::fs::metadata(path).map_err(|_| bad())?.len() > MAX_SOURCE { return Err("That picture is too large".into()); }
-    let image = image::ImageReader::open(path).map_err(|_| bad())?.with_guessed_format().map_err(|_| bad())?.decode().map_err(|_| bad())?;
+    let mut decoder = image::ImageReader::open(path).map_err(|_| bad())?.with_guessed_format().map_err(|_| bad())?.into_decoder().map_err(|_| bad())?;
+    // Phones save a picture lying on its side and note which way is up.
+    let up = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder).map_err(|_| bad())?;
+    image.apply_orientation(up);
     encode(image)
 }
 pub fn encode(image: image::DynamicImage) -> Result<Vec<u8>, String> {
@@ -192,6 +197,21 @@ mod tests {
         assert!(valid_version("0123456789ab"));
         assert!(!valid_version("0123456789AB"));
         assert!(!valid_version("0123"));
+    }
+    #[test]
+    fn a_photo_taken_sideways_comes_out_upright() {
+        // Red on the left, blue on the right, marked "turn a quarter right" (EXIF 6): red ends on top.
+        let wide = image::RgbImage::from_fn(64, 64, |x, _| if x < 32 { image::Rgb([220, 20, 20]) } else { image::Rgb([20, 20, 220]) });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95).encode_image(&wide).unwrap();
+        let exif = b"\xff\xe1\x00\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        jpeg.splice(2..2, exif.iter().copied());
+        let path = std::env::temp_dir().join(format!("secpar-turned-{}.jpg", std::process::id()));
+        std::fs::write(&path, &jpeg).unwrap();
+        let photo = image::load_from_memory(&prepare(&path).unwrap()).unwrap().to_rgb8();
+        let _ = std::fs::remove_file(&path);
+        assert!(photo.get_pixel(20, 20)[0] > 150 && photo.get_pixel(230, 20)[0] > 150, "red on top");
+        assert!(photo.get_pixel(20, 230)[2] > 150, "blue below");
     }
     #[test]
     fn uploads_are_square_small_jpegs() {

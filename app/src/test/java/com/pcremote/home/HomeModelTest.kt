@@ -110,4 +110,13 @@ class HomeModelTest {
         assertFalse("cam" in ComputerList.connectPermissions(pc))
         assertTrue("cam" in ComputerList.connectPermissions(pc.copy(cam = true)))
     }
+
+    @Test fun `the chosen computer stays chosen when its row changes from this phone's to the account's`() {
+        val card = PcCardUi("p", "Studio", true, false, emptyList(), PrimaryAction.OPEN, fingerprint = "f")
+        val other = PcCardUi("o", "Office", true, false, emptyList(), PrimaryAction.OPEN, fingerprint = "g")
+        val owned = com.pcremote.account.OwnedComputer("a", "Studio", "windows", "f", true, true)
+        val asleep = ComputerList.rows(listOf(other, card.copy(online = false)), listOf(owned))
+        assertEquals("account:a", ComputerList.chosen(asleep, "saved:p", "Studio")?.key)
+        assertEquals(null, ComputerList.chosen(asleep, null, null))
+    }
 }

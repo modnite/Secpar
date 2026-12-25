@@ -127,7 +127,7 @@ const fn base(theme: Theme) -> Palette {
             dark: false, accent: a, on_accent: on, stream_accent: a, stream_on_accent: on,
             bg: Color32::from_rgb(243, 245, 250), surface: Color32::from_rgb(255, 255, 255), raised: Color32::from_rgb(233, 237, 245),
             muted: Color32::from_rgb(86, 96, 119), text: Color32::from_rgb(11, 15, 26), line: Color32::from_rgb(220, 225, 234),
-            bad: Color32::from_rgb(194, 51, 74), ok: Color32::from_rgb(15, 138, 95), warn: Color32::from_rgb(161, 98, 7),
+            bad: Color32::from_rgb(194, 51, 74), ok: Color32::from_rgb(11, 110, 75), warn: Color32::from_rgb(161, 98, 7),
             track: Color32::from_rgb(205, 211, 222), disabled: Color32::from_rgb(210, 215, 225),
             screen: Color32::from_rgb(226, 231, 240), band: Color32::from_rgb(255, 255, 255), field: Color32::from_rgb(243, 245, 250),
             faint: Color32::from_rgb(236, 239, 245), button: Color32::from_rgb(233, 237, 245), button_line: Color32::from_rgb(205, 211, 222),
@@ -171,12 +171,22 @@ impl Palette {
         p.on_accent = on;
         p
     }
+    /// Behind the chosen row of a dropdown, whose text is the accent: as much of the accent as
+    /// still leaves that text readable (4.5:1).
+    fn selected(&self) -> Color32 {
+        let most = if self.dark { 32 } else { 25 };
+        (0..=most).rev().map(|t| self.surface.lerp_to_gamma(self.accent, t as f32 / 100.)).find(|fill| contrast(self.accent, *fill) >= 4.5).unwrap_or(self.surface)
+    }
 }
 
 static PALETTE: std::sync::RwLock<Palette> = std::sync::RwLock::new(base(Theme::Dark));
+thread_local! {
+    /// The dark colours while something over the stream is drawn in the light theme.
+    static OVER_STREAM: std::cell::Cell<Option<Palette>> = const { std::cell::Cell::new(None) };
+}
 /// The colours in use now.
 #[inline]
-pub fn c() -> Palette { *PALETTE.read().unwrap_or_else(|e| e.into_inner()) }
+pub fn c() -> Palette { if let Some(p) = OVER_STREAM.get() { return p; } *PALETTE.read().unwrap_or_else(|e| e.into_inner()) }
 
 /// The chosen look, with System followed as the OS says (dark when it doesn't say).
 #[derive(Clone, Copy, PartialEq)]
@@ -225,46 +235,64 @@ pub fn configure(ctx: &egui::Context) {
     style(ctx);
 }
 
+/// The widgets' colours for `p`.
+fn visuals(p: &Palette) -> egui::Visuals {
+    let mut visuals = if p.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    visuals.panel_fill = p.bg;
+    visuals.window_fill = p.surface;
+    visuals.window_stroke = Stroke::new(1_f32, p.line);
+    visuals.extreme_bg_color = p.field;
+    visuals.text_edit_bg_color = Some(p.field);
+    visuals.faint_bg_color = p.faint;
+    visuals.hyperlink_color = p.accent;
+    visuals.warn_fg_color = p.warn;
+    visuals.error_fg_color = p.bad;
+    visuals.selection.bg_fill = p.selected();
+    visuals.selection.stroke = Stroke::new(1_f32, p.accent);
+    visuals.widgets.noninteractive.bg_fill = p.surface;
+    visuals.widgets.noninteractive.weak_bg_fill = p.surface;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, p.line);
+    visuals.widgets.noninteractive.fg_stroke.color = p.text;
+    visuals.widgets.inactive.weak_bg_fill = p.raised;
+    visuals.widgets.inactive.bg_fill = p.button;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1_f32, p.button_line);
+    visuals.widgets.inactive.fg_stroke.color = p.text;
+    visuals.widgets.hovered.weak_bg_fill = p.hovered;
+    visuals.widgets.hovered.bg_fill = p.hovered;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1_f32, p.hovered_line);
+    visuals.widgets.hovered.fg_stroke.color = p.text;
+    let active = p.surface.lerp_to_gamma(p.accent, if p.dark { 0.22 } else { 0.18 });
+    visuals.widgets.active.bg_fill = active;
+    visuals.widgets.active.weak_bg_fill = active;
+    visuals.widgets.active.bg_stroke = Stroke::new(1_f32, p.accent);
+    visuals.widgets.active.fg_stroke.color = p.text;
+    visuals.widgets.open.weak_bg_fill = p.hovered;
+    visuals.widgets.open.bg_fill = p.hovered;
+    visuals.widgets.open.bg_stroke = Stroke::new(1_f32, p.hovered_line);
+    visuals.widgets.open.fg_stroke.color = p.text;
+    visuals.widgets.inactive.corner_radius = 16.into();
+    visuals.widgets.hovered.corner_radius = 16.into();
+    visuals.widgets.active.corner_radius = 16.into();
+    visuals
+}
+/// Draws what lies over a stream: dark in every theme, as the bar is, with the accent's dark shade.
+pub fn over_stream<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let now = c();
+    if now.dark { return add(ui); }
+    let p = Palette { accent: now.stream_accent, on_accent: now.stream_on_accent, stream_accent: now.stream_accent, stream_on_accent: now.stream_on_accent, ..base(Theme::Dark) };
+    let saved = std::mem::replace(ui.visuals_mut(), visuals(&p));
+    let before = OVER_STREAM.replace(Some(p));
+    let out = add(ui);
+    OVER_STREAM.set(before);
+    *ui.visuals_mut() = saved;
+    out
+}
+
 /// The widgets' colours for the palette in use, the rest of the style as always.
 fn style(ctx: &egui::Context) {
     let p = c();
     let mut style = (*ctx.style()).clone();
-    style.visuals = if p.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    style.visuals.panel_fill = p.bg;
-    style.visuals.window_fill = p.surface;
-    style.visuals.window_stroke = Stroke::new(1_f32, p.line);
-    style.visuals.extreme_bg_color = p.field;
-    style.visuals.text_edit_bg_color = Some(p.field);
-    style.visuals.faint_bg_color = p.faint;
-    style.visuals.hyperlink_color = p.accent;
-    style.visuals.warn_fg_color = p.warn;
-    style.visuals.error_fg_color = p.bad;
-    style.visuals.selection.bg_fill = p.surface.lerp_to_gamma(p.accent, if p.dark { 0.32 } else { 0.25 });
-    style.visuals.selection.stroke = Stroke::new(1_f32, p.accent);
-    style.visuals.widgets.noninteractive.bg_fill = p.surface;
-    style.visuals.widgets.noninteractive.weak_bg_fill = p.surface;
-    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, p.line);
-    style.visuals.widgets.noninteractive.fg_stroke.color = p.text;
-    style.visuals.widgets.inactive.weak_bg_fill = p.raised;
-    style.visuals.widgets.inactive.bg_fill = p.button;
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1_f32, p.button_line);
-    style.visuals.widgets.inactive.fg_stroke.color = p.text;
-    style.visuals.widgets.hovered.weak_bg_fill = p.hovered;
-    style.visuals.widgets.hovered.bg_fill = p.hovered;
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1_f32, p.hovered_line);
-    style.visuals.widgets.hovered.fg_stroke.color = p.text;
-    let active = p.surface.lerp_to_gamma(p.accent, if p.dark { 0.22 } else { 0.18 });
-    style.visuals.widgets.active.bg_fill = active;
-    style.visuals.widgets.active.weak_bg_fill = active;
-    style.visuals.widgets.active.bg_stroke = Stroke::new(1_f32, p.accent);
-    style.visuals.widgets.active.fg_stroke.color = p.text;
-    style.visuals.widgets.open.weak_bg_fill = p.hovered;
-    style.visuals.widgets.open.bg_fill = p.hovered;
-    style.visuals.widgets.open.bg_stroke = Stroke::new(1_f32, p.hovered_line);
-    style.visuals.widgets.open.fg_stroke.color = p.text;
-    style.visuals.widgets.inactive.corner_radius = 16.into();
-    style.visuals.widgets.hovered.corner_radius = 16.into();
-    style.visuals.widgets.active.corner_radius = 16.into();
+    style.visuals = visuals(&p);
     style.spacing.item_spacing = egui::vec2(8., 8.);
     style.spacing.button_padding = egui::vec2(12., 7.);
     style.spacing.interact_size.y = CONTROL;
@@ -399,10 +427,12 @@ pub fn badge(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
 
 /// The header's update pill, shaped like the hosting badge: a glyph (or a spinner while busy) and
 /// a short state. `tint` colours the glyph, the text and, for an update, the outline.
-pub fn status_pill(ui: &mut egui::Ui, icon: crate::icons::Icon, busy: bool, text: &str, tint: Color32, outlined: bool) -> egui::Response {
+/// `glyph_only`: the narrowest windows have no room for the words, which then show on hover.
+pub fn status_pill(ui: &mut egui::Ui, icon: crate::icons::Icon, busy: bool, text: &str, tint: Color32, outlined: bool, glyph_only: bool) -> egui::Response {
     let font = egui::FontId::proportional(13.);
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.into(), font, tint));
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 34., 32.), egui::Sense::click());
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(if glyph_only { 30. } else { galley.size().x + 34. }, 32.), egui::Sense::click());
+    if glyph_only { response = response.on_hover_text(text); }
     let fill = if response.hovered() { c().surface } else { c().bg };
     ui.painter().rect(rect, 16, fill, Stroke::new(1_f32, if outlined { tint } else { c().line }), egui::StrokeKind::Inside);
     let glyph = egui::Rect::from_center_size(egui::pos2(rect.left() + 15., rect.center().y), egui::vec2(15., 15.));
@@ -411,7 +441,7 @@ pub fn status_pill(ui: &mut egui::Ui, icon: crate::icons::Icon, busy: bool, text
     } else {
         crate::icons::paint(ui, icon, glyph, tint);
     }
-    ui.painter().galley(egui::pos2(rect.left() + 27., rect.center().y - galley.size().y / 2.), galley, tint);
+    if !glyph_only { ui.painter().galley(egui::pos2(rect.left() + 27., rect.center().y - galley.size().y / 2.), galley, tint); }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -430,14 +460,17 @@ pub fn tabs_counted(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], cou
     let mut picked = None;
     ui.spacing_mut().item_spacing.x = 2.;
     let full: f32 = items.iter().map(|(_, l)| ui.fonts_mut(|f| f.layout_no_wrap((*l).into(), bold(13.), c().text)).size().x + 52.).sum();
-    let narrow = full > ui.available_width() - reserve;
+    let room = ui.available_width() - reserve;
+    let narrow = full > room;
+    // The smallest window: the glyphs move together so the last tab stays clear of what is at the right.
+    let glyph_w = if tabs_tight(ui, items, counts, chosen, reserve) { 35. } else { 40. };
     for (index, (icon, label)) in items.iter().enumerate() {
         let on = index == chosen;
         let galley = ui.fonts_mut(|f| f.layout_no_wrap((*label).into(), font.clone(), c().text));
         let glyph_only = narrow && !on;
         let count = counts.get(index).copied().filter(|n| *n > 0).map(|n| ui.fonts_mut(|f| f.layout_no_wrap(n.to_string(), bold(12.), c().accent)));
         let extra = count.as_ref().map_or(0., |g| g.size().x + 6.);
-        let (rect, mut response) = ui.allocate_exact_size(egui::vec2(if glyph_only { 40. + extra } else { galley.size().x + 50. + extra }, 32.), egui::Sense::click());
+        let (rect, mut response) = ui.allocate_exact_size(egui::vec2(if glyph_only { glyph_w + extra } else { galley.size().x + 50. + extra }, 32.), egui::Sense::click());
         if let Some(g) = count {
             let ink = if on { c().on_accent } else { c().accent };
             ui.painter().galley(egui::pos2(rect.right() - 14. - g.size().x, rect.center().y - g.size().y / 2.), g, ink);
@@ -446,7 +479,7 @@ pub fn tabs_counted(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], cou
             response = response.on_hover_text(*label);
             let colour = if response.hovered() { c().text } else { c().muted };
             if response.hovered() { ui.painter().rect_filled(rect, 16, c().surface); }
-            crate::icons::paint(ui, *icon, egui::Rect::from_center_size(egui::pos2(rect.left() + 20., rect.center().y), egui::vec2(15., 15.)), colour);
+            crate::icons::paint(ui, *icon, egui::Rect::from_center_size(egui::pos2(rect.left() + glyph_w / 2., rect.center().y), egui::vec2(15., 15.)), colour);
             response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
             if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { picked = Some(index); }
             continue;
@@ -465,6 +498,15 @@ pub fn tabs_counted(ui: &mut egui::Ui, items: &[(crate::icons::Icon, &str)], cou
     }
     picked
 }
+/// Whether even glyph-only tabs run into the `reserve` at the header's right.
+pub fn tabs_tight(ui: &egui::Ui, items: &[(crate::icons::Icon, &str)], counts: &[usize], chosen: usize, reserve: f32) -> bool {
+    let width = |text: String| ui.fonts_mut(|f| f.layout_no_wrap(text, bold(13.), c().text)).size().x;
+    let tabs: f32 = items.iter().enumerate().map(|(i, (_, label))| {
+        let count = counts.get(i).filter(|n| **n > 0).map_or(0., |n| width(n.to_string()) + 6.);
+        count + 2. + if i == chosen { width((*label).into()) + 50. } else { 40. }
+    }).sum();
+    tabs > ui.available_width() - reserve
+}
 /// A square button showing one Lucide glyph, named on hover and to screen readers.
 pub fn icon_button(ui: &mut egui::Ui, icon: crate::icons::Icon, label: &str) -> egui::Response {
     let response = ui.add(egui::Button::new("").min_size(egui::vec2(CONTROL, CONTROL))).on_hover_text(label);
@@ -476,7 +518,10 @@ pub fn icon_button(ui: &mut egui::Ui, icon: crate::icons::Icon, label: &str) -> 
 /// Named `hover` on hover and to screen readers.
 pub fn close_chip(ui: &mut egui::Ui, text: &str, hover: &str, enabled: bool) -> egui::Response {
     let font = egui::FontId::proportional(13.);
-    let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, c().text));
+    // Never wider than its row, however long the name.
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, c().text);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((ui.max_rect().width() - 52.).max(40.));
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
     let size = egui::vec2(galley.size().x + 10. + 6. + 12. + 8., 26.);
     let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(size, sense);
@@ -546,6 +591,19 @@ pub fn fit(ui: &egui::Ui, width: f32, text: &str) -> f32 {
     (text_w + 44.).clamp(110., width)
 }
 
+/// `text` cut with … to what a dropdown `width` wide can show: egui lets a long name (a monitor, a
+/// microphone) push the whole row off the page.
+pub fn short(ui: &egui::Ui, width: f32, text: &str) -> String {
+    let wide = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), egui::FontId::proportional(14.), c().text)).size().x;
+    if wide(text) + 44. <= width { return text.into(); }
+    let mut cut: String = text.into();
+    while cut.pop().is_some() {
+        let shown = format!("{}…", cut.trim_end());
+        if wide(&shown) + 44. <= width { return shown; }
+    }
+    "…".into()
+}
+
 /// The dropdown's chevron, the Lucide one, instead of egui's filled triangle.
 pub fn chevron(ui: &egui::Ui, rect: egui::Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
     crate::icons::paint(ui, crate::icons::Icon::ChevronDown, egui::Rect::from_center_size(rect.center(), egui::vec2(14., 14.)), visuals.fg_stroke.color);
@@ -598,6 +656,10 @@ pub fn row_with<R>(ui: &mut egui::Ui, label: &str, extra: f32, contents: impl Fn
     .inner
 }
 
+/// Around a control drawn here once Tab reaches it. egui's own buttons already change then.
+fn focus_ring(ui: &egui::Ui, response: &egui::Response, rect: egui::Rect, round: f32) {
+    if response.has_focus() { ui.painter().rect_stroke(rect, round, Stroke::new(2_f32, c().text), egui::StrokeKind::Outside); }
+}
 /// An on and off switch. Returns true when it was flipped.
 pub fn switch(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
     let (rect, mut response) = ui.allocate_exact_size(egui::vec2(44., 28.), egui::Sense::click());
@@ -611,12 +673,15 @@ pub fn switch(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
     ui.painter().rect_filled(track, 12, if on { c().accent } else { c().track });
     let x = if on { track.right() - 12. } else { track.left() + 12. };
     ui.painter().circle_filled(egui::pos2(x, track.center().y), 9., if on { c().on_accent } else { c().muted });
+    focus_ring(ui, &response, track, 12.);
     response.changed()
 }
 
 /// A row whose value is a switch.
 pub fn switch_row(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
-    row(ui, label, |ui| switch(ui, value, label))
+    // The name gets all the room the switch leaves, or narrow windows cut it for nothing.
+    let spare = 48. - value_width(ui);
+    row_with(ui, label, spare, |ui| switch(ui, value, label))
 }
 
 /// A segmented control: one bordered strip, equal parts, the chosen one filled.
@@ -641,6 +706,7 @@ pub fn segmented(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<u
         let size = if ui.fonts_mut(|f| f.layout_no_wrap((*name).into(), egui::FontId::proportional(13.), c().text).size().x) > part - 8. { 12. } else { 13. };
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *name, if on { bold(size) } else { egui::FontId::proportional(size) }, if on { c().on_accent } else { c().text });
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *name));
+        focus_ring(ui, &response, rect, (round - 3) as f32);
         if response.clicked() && !on {
             picked = Some(index);
         }
@@ -668,6 +734,7 @@ pub fn pills(ui: &mut egui::Ui, options: &[&str], chosen: usize) -> Option<usize
         let f = if on { bold(12.) } else { font.clone() };
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *name, f, if on { c().on_accent } else { c().text });
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *name));
+        focus_ring(ui, &response, rect, 14.);
         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on { picked = Some(index); }
     }
     picked
@@ -702,6 +769,7 @@ pub fn swatches(ui: &mut egui::Ui, colours: &[(Color32, &str)], chosen: usize) -
         } else {
             ui.painter().circle_filled(centre, SWATCH / 2. - if response.hovered() { 2. } else { 4. }, *colour);
         }
+        focus_ring(ui, &response, rect, SWATCH / 2.);
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *name));
         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on { picked = Some(index); }
     }
@@ -778,8 +846,9 @@ pub fn choice_row(ui: &mut egui::Ui, id: &str, label: &str, options: &[&str], ch
     let width = value_width(ui);
     let shown = options.get(chosen).copied().unwrap_or("");
     let mut picked = None;
-    row(ui, label, |ui| {
-        egui::ComboBox::from_id_salt(id).icon(chevron).width(fit(ui, width, shown)).selected_text(shown).show_ui(ui, |ui| {
+    let wide = fit(ui, width, shown);
+    row_with(ui, label, wide - width, |ui| {
+        egui::ComboBox::from_id_salt(id).icon(chevron).width(wide).selected_text(shown).show_ui(ui, |ui| {
             for (i, o) in options.iter().enumerate() {
                 if ui.selectable_label(i == chosen, *o).clicked() && i != chosen { picked = Some(i); }
             }
@@ -795,20 +864,25 @@ pub fn steps_row(ui: &mut egui::Ui, label: &str, steps: &[&str], chosen: usize) 
             let text = steps.get(chosen).copied().unwrap_or("");
             let (value, _) = ui.allocate_exact_size(egui::vec2(76., CONTROL), egui::Sense::hover());
             ui.painter().text(value.left_center(), egui::Align2::LEFT_CENTER, text, display(15.), c().accent);
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(170., CONTROL), egui::Sense::click_and_drag());
+            let (rect, response) = ui.allocate_exact_size(egui::vec2((ui.available_width() - 4.).clamp(60., 170.), CONTROL), egui::Sense::click_and_drag());
             let track = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width() - 16., 6.));
             let n = steps.len().max(2) - 1;
             let at = |i: usize| track.left() + track.width() * i as f32 / n as f32;
             ui.painter().rect_filled(track, 3, c().track);
             ui.painter().rect_filled(egui::Rect::from_min_max(track.min, egui::pos2(at(chosen), track.max.y)), 3, c().accent);
             ui.painter().circle_filled(egui::pos2(at(chosen), track.center().y), 8., c().accent);
+            focus_ring(ui, &response, egui::Rect::from_center_size(egui::pos2(at(chosen), track.center().y), egui::vec2(16., 16.)), 8.);
             response.widget_info(|| egui::WidgetInfo::slider(true, chosen as f64, label));
             let mut picked = None;
             if let Some(pos) = response.interact_pointer_pos().filter(|_| response.clicked() || response.dragged()) {
                 let i = (((pos.x - track.left()) / track.width()) * n as f32).round().clamp(0., n as f32) as usize;
                 if i != chosen { picked = Some(i); }
             }
-            if response.hovered() {
+            if response.has_focus() {
+                // The arrows move the knob instead of the focus.
+                ui.memory_mut(|m| m.set_focus_lock_filter(response.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+            }
+            if response.hovered() || response.has_focus() {
                 let delta = ui.input(|i| (i.key_pressed(egui::Key::ArrowRight) as i32) - (i.key_pressed(egui::Key::ArrowLeft) as i32));
                 let i = (chosen as i32 + delta).clamp(0, n as i32) as usize;
                 if i != chosen { picked = Some(i); }
@@ -864,7 +938,8 @@ pub fn list_heading_for(ui: &mut egui::Ui, text: &str, person: Option<&str>) {
             avatar(ui, person, 16., egui::Sense::hover());
             ui.add_space(2.);
         }
-        ui.label(RichText::new(text.to_uppercase()).size(11.).strong().color(c().muted).extra_letter_spacing(0.6));
+        // Cut to the list: a name at another server is wider than it and pushed the page apart.
+        ui.add(egui::Label::new(RichText::new(text.to_uppercase()).size(11.).strong().color(c().muted).extra_letter_spacing(0.6)).truncate());
     });
     ui.add_space(2.);
 }
@@ -908,7 +983,7 @@ pub const NOTICE_SECS: f64 = 8.0;
 /// The last part of a notice's time, over which it fades out.
 pub const NOTICE_FADE_SECS: f64 = 0.6;
 /// True once the notice `text` has been on screen for [NOTICE_SECS]: the caller then clears it as
-/// its c().ok would. Until then it asks for the frame that ends it.
+/// its OK would. Until then it asks for the frame that ends it.
 pub fn notice_expired(ui: &egui::Ui, text: &str) -> bool {
     notice_left(ui, text) <= 0.0
 }
@@ -918,10 +993,17 @@ pub fn notice_expired(ui: &egui::Ui, text: &str) -> bool {
 pub fn notice_left(ui: &egui::Ui, text: &str) -> f64 {
     let id = egui::Id::new(("notice-shown", text));
     let now = ui.ctx().input(|i| i.time);
-    let since = ui.ctx().data_mut(|d| *d.get_temp_mut_or(id, now));
+    // When it came up and when it was last drawn. One dismissed with OK leaves its time behind, so
+    // the same words much later are a new notice, not one that already ran out.
+    let since = ui.ctx().data_mut(|d| {
+        let (since, drawn) = d.get_temp::<(f64, f64)>(id).unwrap_or((now, now));
+        let since = if now - drawn > NOTICE_SECS { now } else { since };
+        d.insert_temp(id, (since, now));
+        since
+    });
     let left = NOTICE_SECS - (now - since);
     if left <= 0.0 {
-        ui.ctx().data_mut(|d| d.remove::<f64>(id));
+        ui.ctx().data_mut(|d| d.remove::<(f64, f64)>(id));
     } else if left <= NOTICE_FADE_SECS {
         ui.ctx().request_repaint();
     } else {
@@ -1045,6 +1127,10 @@ mod tests {
                 assert!(contrast(p.accent, p.bg) >= 4.5, "{theme:?} {accent:?} {custom:?} on page");
                 assert!(contrast(p.accent, p.surface) >= 4.5, "{theme:?} {accent:?} {custom:?} on cards");
                 assert!(contrast(p.text, p.surface) >= 4.5, "{theme:?} text");
+                assert!(contrast(p.accent, p.selected()) >= 4.5, "{theme:?} {accent:?} {custom:?} on the chosen row");
+                for ink in [p.muted, p.ok, p.bad, p.warn, p.danger] {
+                    assert!(contrast(ink, p.surface) >= 4.5 && contrast(ink, p.bg) >= 4.5, "{theme:?} {ink:?}");
+                }
                 // The stream bar is dark in every theme.
                 assert_eq!(p.stream_accent, accent.dark(custom).0);
                 assert!(contrast(p.stream_on_accent, p.stream_accent) >= 4.5);
@@ -1053,6 +1139,40 @@ mod tests {
         assert_eq!(Palette::new(Theme::Oled, Accent::Mint, super::CUSTOM_DEFAULT).bg, eframe::egui::Color32::BLACK);
         // A colour that already reads is kept as picked.
         assert_eq!(super::readable([10, 255, 182], true).0, eframe::egui::Color32::from_rgb(10, 255, 182));
+    }
+    #[test]
+    fn a_dismissed_notice_shows_again_when_it_happens_again() {
+        let ctx = eframe::egui::Context::default();
+        let left = |at: f64| {
+            let mut left = 0.;
+            let _ = ctx.run(eframe::egui::RawInput { time: Some(at), ..Default::default() }, |ctx| {
+                eframe::egui::CentralPanel::default().show(ctx, |ui| left = super::notice_left(ui, "Disconnected by Studio"));
+            });
+            left
+        };
+        assert_eq!(left(10.), super::NOTICE_SECS);
+        assert!(left(17.5) < 1., "one notice runs out");
+        assert_eq!(left(600.), super::NOTICE_SECS, "a new one with the same words does not start expired");
+    }
+    #[test]
+    fn the_keyboard_reaches_a_slider_and_a_long_name_is_cut() {
+        use eframe::egui::{self, Event, Key};
+        let ctx = egui::Context::default();
+        super::configure(&ctx);
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let mut step = 2;
+        for press in [None, Some(Key::Tab), None, Some(Key::ArrowRight), None, Some(Key::ArrowRight), None] {
+            let input = egui::RawInput { events: press.map(key).into_iter().collect(), focused: true, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(i) = super::steps_row(ui, "Bitrate", &["a", "b", "c", "d", "e", "f"], step) { step = i; }
+                    assert_eq!(super::short(ui, 200., "System default"), "System default");
+                    let cut = super::short(ui, 200., "Headset Microphone (Arctis Nova 7 Wireless)");
+                    assert!(cut.starts_with("Headset") && cut.ends_with('…'));
+                });
+            });
+        }
+        assert_eq!(step, 4);
     }
     #[test]
     fn the_dark_look_stays_when_the_system_is_in_light_mode() {

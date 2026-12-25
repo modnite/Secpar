@@ -20,6 +20,10 @@ pub struct Chord {
     physical: Option<Key>,
 }
 impl Chord {
+    /// A key that acts by itself, without a shortcut's other keys.
+    pub fn one(key: Key) -> Self {
+        Self { key, physical: None }
+    }
     pub fn is(&self, key: Key, physical: Option<Key>) -> bool {
         if self.physical.is_some() && physical.is_some() { self.physical == physical } else { self.key == key }
     }
