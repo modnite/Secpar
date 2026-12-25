@@ -34,6 +34,34 @@ pub struct Input {
     desk_failed: bool,
     desk_keys: BTreeSet<u16>,
     desk_buttons: BTreeSet<u16>,
+    wheel: Wheel,
+    desk_wheel: Wheel,
+}
+/// Turns the protocol's wheel units, 120 a notch and less for fine scrolling, into what this desktop
+/// takes, keeping the remainder for the next one. A portal step is a whole notch. Plasma up to 6.8
+/// passes the number on as a distance instead, and one of its notches is 15 long.
+struct Wheel {
+    per_notch: i32,
+    rest: (i32, i32),
+}
+impl Wheel {
+    fn new(desktop: &str) -> Self {
+        let kde = desktop.split(':').any(|d| d.eq_ignore_ascii_case("kde"));
+        Self { per_notch: if kde { 15 } else { 1 }, rest: (0, 0) }
+    }
+    fn steps(&mut self, dx: i32, dy: i32) -> (i32, i32) {
+        let per_notch = self.per_notch;
+        let step = |rest: &mut i32, d: i32| {
+            // A turn the other way starts at once.
+            if (*rest > 0) != (d > 0) {
+                *rest = 0;
+            }
+            let sum = *rest + d.clamp(-12_000, 12_000) * per_notch;
+            *rest = sum % 120;
+            sum / 120
+        };
+        (if dx == 0 { 0 } else { step(&mut self.rest.0, dx) }, if dy == 0 { 0 } else { step(&mut self.rest.1, dy) })
+    }
 }
 /// A picture size shared between the video thread and the input task.
 pub fn pack_size(w: u32, h: u32) -> u64 {
@@ -54,6 +82,8 @@ impl Input {
             desk_failed: false,
             desk_keys: BTreeSet::new(),
             desk_buttons: BTreeSet::new(),
+            desk_wheel: Wheel::new(""),
+            wheel: Wheel::new(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()),
         }
     }
     /// The virtual devices, made on first use. None when /dev/uinput cannot be used: input then
@@ -113,8 +143,9 @@ impl Input {
                 }
             }
             ClientMsg::MouseScroll { dx, dy } => {
+                let notches = self.desk_wheel.steps(dx, dy);
                 if let Some((_, pointer)) = self.desk() {
-                    let _ = pointer.wheel(dx, dy);
+                    let _ = pointer.wheel((dx, dy), notches);
                 }
             }
             ClientMsg::Key { vk, down } => {
@@ -251,6 +282,7 @@ impl Input {
                     .await
             }
             ClientMsg::MouseScroll { dx, dy } => {
+                let (dx, dy) = self.wheel.steps(dx, dy);
                 if dy != 0 {
                     p.remote
                         .notify_pointer_axis_discrete(s, Axis::Vertical, -dy, Default::default())
@@ -484,6 +516,21 @@ pub fn virtual_key(code:u32)->Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_wheel_notch_is_one_step_of_the_desktop() {
+        let mut gnome = Wheel::new("ubuntu:GNOME");
+        assert_eq!(gnome.steps(0, 120), (0, 1));
+        assert_eq!(gnome.steps(-240, 0), (-2, 0));
+        // Fine scrolling adds up to a notch.
+        assert_eq!((0..8).map(|_| gnome.steps(0, 15).1).sum::<i32>(), 1);
+        // The other way doesn't pay back what was left.
+        assert_eq!(gnome.steps(0, 60), (0, 0));
+        assert_eq!(gnome.steps(0, -120), (0, -1));
+        let mut kde = Wheel::new("KDE");
+        assert_eq!(kde.steps(0, -120), (0, -15));
+        assert_eq!(kde.steps(8, 0), (1, 0));
+    }
+
     #[test]
     fn typed_characters_become_us_keys_for_the_lock_screen() {
         assert_eq!(char_key('a'), Some((30, false)));

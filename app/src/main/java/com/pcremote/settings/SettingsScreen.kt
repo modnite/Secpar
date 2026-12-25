@@ -89,6 +89,9 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     val hevc = remember { runCatching { "hevc" in com.pcremote.prs.CodecPicker.supported() }.getOrDefault(true) }
     var padKind by remember { mutableStateOf(model.padKind) }
     var escapeKeys by remember { mutableStateOf(model.escapeKeys) }
+    var fastest by remember { mutableStateOf(model.fastestFrames) }
+    var smoothScroll by remember { mutableStateOf(model.smoothScroll) }
+    var pauseOthers by remember { mutableStateOf(model.pauseOtherSound) }
     var audio by remember { mutableStateOf(model.playHostAudio) }
     var clipboard by remember { mutableStateOf(model.shareClipboard) }
     var micSource by remember { mutableStateOf(model.micSource) }
@@ -137,10 +140,18 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                                 codec = codecs[i].first; model.codec = codec
                             }
                         }
+                        Hint("Fastest shows each frame at once. Even spaces them out.") {
+                            PillsRow("Frame pacing", listOf("Even", "Fastest"), if (fastest) 1 else 0) { i ->
+                                fastest = i == 1; model.fastestFrames = fastest
+                            }
+                        }
                     }
                     GroupText("Sound and clipboard") {
                         Hint("Plays the computer's sound on this device.") {
                             SwitchRow("Play sound here", audio) { audio = it; model.playHostAudio = it }
+                        }
+                        Hint("Music on this device pauses while the computer plays sound.") {
+                            SwitchRow("Pause other sound", pauseOthers) { pauseOthers = it; model.pauseOtherSound = it }
                         }
                         Hint("Copy on one device, paste on the other.") {
                             SwitchRow("Share clipboard", clipboard) { clipboard = it; model.shareClipboard = it }
@@ -173,6 +184,9 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         }
                         Hint("Two-finger scrolling moves the page the way your fingers go.") {
                             SwitchRow(stringResource(R.string.pcr_natural_scroll), natural) { natural = it; model.naturalScroll = it }
+                        }
+                        Hint("Two-finger scrolling in small steps. Off sends whole wheel steps.") {
+                            SwitchRow("Smooth scrolling", smoothScroll) { smoothScroll = it; model.smoothScroll = it }
                         }
                         Hint("How far the pointer moves for each swipe on the trackpad.") {
                             SliderRow(R.string.pcr_pointer_speed, pointer, 0.5f..3f) { pointer = it; model.pointerSpeed = it }

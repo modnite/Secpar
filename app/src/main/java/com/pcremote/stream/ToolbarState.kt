@@ -39,6 +39,9 @@ class ToolbarState {
     var audioOn by mutableStateOf(true)
     /** Stream audio muted on this device only; the host keeps playing. */
     var muted by mutableStateOf(false)
+    /** The sound goes to a Bluetooth device, and how long the picture waits for it (SettingsModel.matchSoundMs). */
+    var bluetoothSound by mutableStateOf(false)
+    var matchSoundMs by mutableStateOf(0)
     var resizeNotice by mutableStateOf(false)
     /** Full colour (4:4:4) asked for: the setting, switched from the stream bar. */
     var fullColour by mutableStateOf(false)
@@ -127,5 +130,7 @@ interface ToolbarActions {
     /** Frame rate and bitrate (Mb/s, 0 = Automatic) for the running stream. */
     fun setRate(fps: Int, bitrateMbps: Int) {}
     fun setVolume(v: Float) {}
+    /** How long the picture waits for Bluetooth sound: 0 is off (SettingsModel.matchSoundMs). */
+    fun setMatchSound(ms: Int) {}
     fun setStatsPinned(on: Boolean) {}
 }

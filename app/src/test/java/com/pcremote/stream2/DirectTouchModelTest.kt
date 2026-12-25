@@ -14,7 +14,7 @@ class DirectTouchModelTest {
 
     @Test fun dragHoldsLeftButton() {
         m.down(0.1f, 0.1f, 0f, 0f, 0)
-        assertEquals(listOf(Msg.MousePos(0.2f, 0.1f), Msg.MouseButton("left", true)), m.move(0.2f, 0.1f, 40f, 0f, 0f))
+        assertEquals(listOf(Msg.MouseButton("left", true), Msg.MousePos(0.2f, 0.1f)), m.move(0.2f, 0.1f, 40f, 0f, 0f))
         assertEquals(listOf<Msg>(Msg.MousePos(0.3f, 0.1f)), m.move(0.3f, 0.1f, 80f, 0f, 0f))
         assertEquals(listOf<Msg>(Msg.MouseButton("left", false)), m.up(500))
     }

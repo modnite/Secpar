@@ -148,7 +148,7 @@ class ScreensRenderTest {
     }
 
     private fun overlay(menu: Boolean, perf: Boolean, open: com.pcremote.stream.MenuPage? = null, x: Int = 0, colour: String? = null,
-                        screens: Int = 0, others: List<com.pcremote.stream.OtherComputer> = emptyList(), switching: String? = null, note: String? = null, oldHost: Boolean = false, pinned: Boolean = false): @Composable () -> Unit = {
+                        screens: Int = 0, others: List<com.pcremote.stream.OtherComputer> = emptyList(), switching: String? = null, note: String? = null, oldHost: Boolean = false, pinned: Boolean = false, bluetooth: Boolean = false): @Composable () -> Unit = {
         val state = ToolbarState().apply {
             connected = true; pcName = "Studio computer"; showPerf = perf; statsPinned = pinned
             perfText = "6 ms · 1280 × 720 · 60 fps · 18.4 Mb/s"
@@ -157,6 +157,7 @@ class ScreensRenderTest {
             rttHistory = listOf(6, 7, 6, 5, 9, 6, 6, 8, 6, 6, 7, 6)
             micOffered = true; camOffered = true; filesOffered = true; canPip = true
             colourNotice = colour
+            bluetoothSound = bluetooth; if (bluetooth) matchSoundMs = com.pcremote.settings.SettingsModel.SOUND_AUTO
             displays = (1..screens).map { com.pcremote.agent.DisplayInfo("$it", "Display $it") }; display = "1"
             computers = others; this.switching = switching; notice = note
         }
@@ -294,6 +295,7 @@ class ScreensRenderTest {
         "stream-pinned-quality" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.RESOLUTION, x = 90, pinned = true),
         "stream-pinned-page" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.STATS, x = 400, pinned = true),
         "stream-sound" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.AUDIO, x = 200),
+        "stream-sound-bluetooth" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.AUDIO, x = 200, bluetooth = true),
         "dropdown-mic-settings" to devicesOpen("Microphone"),
         // No dropdown open: the page with both tests as they look then.
         "device-test-on" to deviceTest("on"),

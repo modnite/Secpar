@@ -53,6 +53,8 @@ class PrsPipeline(
     cam264: Boolean = false,
     /** For performance hints; without it the stream runs without them. */
     private val context: android.content.Context? = null,
+    /** Pictures go to the screen as soon as they are decoded. */
+    private val fastest: Boolean = false,
     /** Whose stream this is: file transfers with the same computer make way for it. */
     pcId: String = "",
 ) : Pipeline {
@@ -160,8 +162,9 @@ class PrsPipeline(
         return VideoDecoder(direct ?: surface, r.codec, r.w, if (renderer != null) r.h * 2 else r.h, r.fps,
             // A picture twice as tall can be too much for a decoder that handles the format itself.
             { if (renderer != null) onFullColourFailed() else onDecoderFailed() }, receiver::requestIdr, appVsyncOffsetNs,
-            if (renderer != null && direct == null) renderer::frame else null, context, surface)
+            if (renderer != null && direct == null) renderer::frame else null, context, surface, fastest)
             .also { d ->
+                d.holdMs = holdMs
                 d.onRendered = { receiver.decodeMs = d.decodeMs }
                 if (renderer != null) {
                     var slow = 0
@@ -206,6 +209,36 @@ class PrsPipeline(
     /** Where the delay comes from, part by part. */
     fun delayParts(s: Stats) = com.pcremote.prs.Delay.parts(s.arrival, decoder.decodeOnlyMs, decoder.displayMs)
     val fullColour get() = packed != null
+
+    /** How long the picture waits, to meet late sound. */
+    @Volatile private var holdMs = 0
+    /** Holds the picture back by [ms] (SettingsModel.matchSoundMs), only while the sound goes to Bluetooth. */
+    fun matchSound(ms: Int) {
+        val want = when {
+            ms == 0 || !audio.bluetooth -> 0
+            ms != com.pcremote.settings.SettingsModel.SOUND_AUTO -> ms
+            // Sound and picture arrive together; the picture then takes its own time to decode.
+            else -> ((audio.heardAfterMs ?: USUAL_BLUETOOTH_MS) - decoder.decodeMs).coerceIn(0, 400)
+        }
+        // Each change is a short stop or jump in the picture, so a wavering measurement makes none.
+        if (want == holdMs || (want > 0 && ms < 0 && kotlin.math.abs(want - holdMs) < 30)) return
+        Log.i(TAG, "picture held for sound: $want ms")
+        holdMs = want; decoder.holdMs = want
+    }
+    val bluetoothSound get() = audio.bluetooth
+    val sounding get() = audio.sounding
+
+    /** Gives the video decoder up for another stream; the last picture stays on the view. */
+    @Volatile private var resting = false
+    fun rest() { if (!resting) { resting = true; Log.i(TAG, "decoder given to another stream"); decoder.release() } }
+    /** Decodes again after [rest]. */
+    fun wake() {
+        if (!resting || closed) return
+        resting = false
+        decodedBefore = true
+        decoder = newDecoder(shown)
+        receiver.requestIdr()
+    }
 
     private var rateDecoder: VideoDecoder? = null
     private var rateAtNs = 0L
@@ -257,7 +290,7 @@ class PrsPipeline(
     override fun reconfigure(ready: Msg.StreamReady) {
         // Only the rate changed: the decoder goes on.
         val same = shown.codec == ready.codec && shown.w == ready.w && shown.h == ready.h && shown.chroma == ready.chroma
-        if (same) { shown = ready; return decoder.rate(ready.fps) }
+        if (same || resting) { shown = ready; return decoder.rate(ready.fps) }
         decodedBefore = played && shown.codec == ready.codec
         decoder.release() // frees the surface before the new decoder configures on the next keyframe
         shown = ready
@@ -279,7 +312,11 @@ class PrsPipeline(
         thread(name = "pcr-rx-stop") { receiver.stop() }
     }
 
-    private companion object { const val TAG = "PcrPipeline" }
+    private companion object {
+        const val TAG = "PcrPipeline"
+        /** Bluetooth's delay with the usual codecs, when the device doesn't tell it. */
+        const val USUAL_BLUETOOTH_MS = 180
+    }
 }
 
 /** Whether a frame marked [codec] (docs/stream-protocol.md: 1 H.264, 2 HEVC, 3 AV1) is of the format called [name]. */

@@ -394,6 +394,9 @@ fn rumble_loop(fd: Arc<OwnedFd>, stop: Arc<AtomicBool>, rumble: Rumble) {
 const EV_REL: u16 = 2;
 const REL_HWHEEL: u16 = 0x06;
 const REL_WHEEL: u16 = 0x08;
+/// The same wheels in 120ths of a notch.
+const REL_WHEEL_HI_RES: u16 = 0x0b;
+const REL_HWHEEL_HI_RES: u16 = 0x0c;
 const UI_SET_RELBIT: u64 = ioc(W, 102, 4);
 /// The virtual pointer's absolute range on each axis; the compositor spreads it over its screens.
 pub const DESK_RANGE: i32 = 65535;
@@ -445,7 +448,7 @@ impl Desk {
             for button in 0x110..=0x114 {
                 ioctl_int(fd, UI_SET_KEYBIT, button)?;
             }
-            for rel in [REL_WHEEL, REL_HWHEEL] {
+            for rel in [REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES] {
                 ioctl_int(fd, UI_SET_RELBIT, rel)?;
             }
             for code in [ABS_X, ABS_Y] {
@@ -478,14 +481,17 @@ impl Desk {
     pub fn to(&self, x: i32, y: i32) -> io::Result<()> {
         self.send(&[(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y)])
     }
-    pub fn wheel(&self, dx: i32, dy: i32) -> io::Result<()> {
-        let mut events = Vec::new();
-        if dy != 0 {
-            events.push((EV_REL, REL_WHEEL, dy));
-        }
-        if dx != 0 {
-            events.push((EV_REL, REL_HWHEEL, dx));
-        }
+    /// In 120ths of a notch, with the whole `notches` they add up to for programs that only read those.
+    pub fn wheel(&self, (dx, dy): (i32, i32), notches: (i32, i32)) -> io::Result<()> {
+        let events: Vec<_> = [
+            (EV_REL, REL_WHEEL_HI_RES, dy),
+            (EV_REL, REL_WHEEL, notches.1),
+            (EV_REL, REL_HWHEEL_HI_RES, dx),
+            (EV_REL, REL_HWHEEL, notches.0),
+        ]
+        .into_iter()
+        .filter(|e| e.2 != 0)
+        .collect();
         if events.is_empty() { Ok(()) } else { self.send(&events) }
     }
 }

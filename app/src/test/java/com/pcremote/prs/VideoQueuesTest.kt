@@ -191,4 +191,13 @@ class VideoQueuesTest {
         second.free()
         assertTrue(SurfaceHold.takeKey(view).await(0))
     }
+
+    @Test fun `the fastest pacing takes the newest picture and gives the others back`() {
+        val q = VideoOutputQueue(60)
+        org.junit.Assert.assertNull(q.newest())
+        q.offer(VideoOutputQueue.Picture(1, 1)); q.offer(VideoOutputQueue.Picture(2, 2))
+        val (shown, older) = q.newest()!!
+        org.junit.Assert.assertEquals(2, shown.index); org.junit.Assert.assertEquals(listOf(1), older.map { it.index })
+        org.junit.Assert.assertTrue(q.isEmpty())
+    }
 }
