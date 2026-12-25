@@ -623,6 +623,10 @@ impl Capture {
         if !self.lanes.is_empty() {
             return None;
         }
+        if fit(self.native, wanted) == self.size {
+            (self.options.width, self.options.height) = wanted; // another way to ask for what is on
+            return None;
+        }
         // A packed stream's two caps (Y444 and the relabelled frame) change together with a new chain.
         if is_va(self.encoder_name) {
             if VA_CHAINS.load(Ordering::Relaxed) >= MAX_VA_CHAINS {

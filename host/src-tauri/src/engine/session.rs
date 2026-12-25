@@ -145,6 +145,9 @@ pub struct Shared {
     twice: AtomicBool,
     /// How long this viewer's packets are spread over.
     spread: secpar_host_core::spread::Spread,
+    /// Its frames' turns on the upload link, and the time between two frames, µs.
+    turn: secpar_host_core::turns::Turn,
+    every: AtomicU32,
     /// Where MIC packets go, and the friend's gate that may take the microphone away.
     mic: Option<(crate::mic::Slot, Option<secpar_host_core::guest_policy::Gate>)>,
     /// Where CAM packets go, and the friend's gate that may take the camera away.
@@ -184,6 +187,8 @@ impl Shared {
             quiet: AtomicBool::new(false),
             twice: AtomicBool::new(false),
             spread: Default::default(),
+            turn: Default::default(),
+            every: AtomicU32::new(16_667),
             mic: None,
             cam: None,
             asking: OnceLock::new(),
@@ -227,14 +232,15 @@ impl Shared {
     }
 
     /// Sends the packets a client lost again, as they were sealed the first time.
-    fn resend(&self, frame_id: u32, frags: &[u16]) -> usize {
+    fn resend(&self, frame_id: u32, frags: &[u16], may: impl FnOnce(usize) -> bool) -> usize {
         let Some(to) = self.peer() else { return 0 };
         let pkts = self.history.lock().unwrap().take(frame_id, frags);
-        for pkt in &pkts {
-            self.link.throttle(&to);
-            self.link.transmit(&self.sock, to, pkt);
+        let n = pkts.len();
+        if n == 0 || !may(pkts.iter().map(Vec::len).sum()) {
+            return 0;
         }
-        pkts.len()
+        self.link.resend(&self.sock, to, pkts);
+        n
     }
 
     /// Punching PROBE to one candidate: direct, and through our relay when we have one.
@@ -317,15 +323,21 @@ impl Shared {
     fn send_paced_at(&self, pkts: &[(Header, Vec<u8>)], frame_due: Instant) {
         // Several viewers (a phone and a Mac at once, owner 2026-12-11) capture the same refresh, so
         // their frames used to leave in the same few milliseconds and stack into one burst on the
-        // home uplink, which dropped packets on both. Each frame now takes the next free window.
-        let frame_due = uplink_window(frame_due, pkts.len());
-        if self.peer().is_some_and(|p| self.link.crosses_relay(&p)) {
-            if let Some(wait)=frame_due.checked_duration_since(Instant::now()) {std::thread::sleep(wait);}
-            link::send_relay_paced(pkts, |(h, p)| {
+        // home uplink, which dropped packets on both. Frames of remote viewers take turns there.
+        let Some(to) = self.peer() else { return };
+        if self.link.crosses_relay(&to) {
+            // The gate that resends and sound go through too: together they stay under the limit.
+            // The packets start as early as a direct viewer's, not at the deadline.
+            let first = frame_due.checked_sub(Duration::from_millis(3)).unwrap_or(frame_due);
+            if let Some(wait)=first.checked_duration_since(Instant::now()) {std::thread::sleep(wait);}
+            for (h, p) in pkts {
+                self.link.throttle(&to);
                 self.send(*h, p);
-            });
+            }
             return;
         }
+        let every = Duration::from_micros(self.every.load(Ordering::Relaxed) as u64);
+        let frame_due = self.turn.next(frame_due, pkts.len(), every, !secpar_host_core::uplink::is_local(to.ip()));
         let (width, lead) = video_packet_schedule(pkts, self.spread.ms());
         // Finish systematic data at the frame deadline, not several ms after it.
         // A late encoder still retains packet spacing rather than bursting.
@@ -339,21 +351,6 @@ impl Shared {
             }
         }
     }
-}
-
-/// When the uplink is free for a frame that wants to finish by `due`: after any other viewer's
-/// frame still being sent. One viewer is never delayed: its last window has always passed.
-static UPLINK_BUSY: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-fn uplink_window(due: Instant, packets: usize) -> Instant {
-    // A frame's packets leave from 3 ms before its deadline to about 1 ms after
-    // (video_packet_schedule), so the next frame's deadline must be 3 ms past that.
-    next_window(&mut UPLINK_BUSY.lock().unwrap(), due, packets)
-}
-fn next_window(busy: &mut Option<Instant>, due: Instant, packets: usize) -> Instant {
-    const BEFORE: Duration = Duration::from_millis(3);
-    let start = match *busy { Some(b) if b + BEFORE > due => b + BEFORE, _ => due };
-    *busy = Some(start + Duration::from_millis(if packets <= 8 { 0 } else { 1 }));
-    start
 }
 
 /// Without loss, the last systematic shard completes the frame. Keep its batch
@@ -597,8 +594,15 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 if let Some((frame_id, frags)) = secpar_stream::nack::decode(&p) {
                     br.on_nack(start.elapsed(), frame_id);
                     sh.spread.on_nack();
-                    let sent = sh.resend(frame_id, &frags);
+                    let sent = sh.resend(frame_id, &frags, |bytes| br.may_resend(start.elapsed(), bytes));
                     resent += sent as u64;
+                    // Not here: never sent, because this viewer's sending was behind, or too long ago. Or
+                    // the link is full of resends as it is.
+                    // A sweep at once spares the client the wait for a resend that can't come.
+                    if sent == 0 && sh.peer().is_some() && last_sweep.is_none_or(|t: Instant| t.elapsed() >= secpar_host_core::bitrate::key_spacing(rtt_ms)) {
+                        last_sweep = Some(Instant::now());
+                        sh.sweep.store(true, Ordering::Relaxed);
+                    }
                     if resent_log.elapsed() >= Duration::from_secs(10) && resent > 0 {
                         crate::log::line(&format!("stream: resent {resent} lost packets in the last 10 s"));
                         (resent, resent_log) = (0, Instant::now());
@@ -1089,6 +1093,8 @@ impl Video {
         let mut lanes = vec![Lane::new(opened, first)];
         // The encoder gave up for good: the viewers are told.
         let mut failed = false;
+        // How many encoders ran in a frame's time, once more of them turned out not to.
+        let mut most_lanes = secpar_host_core::lanes::MAX_LANES;
         let mut notch_applied = lanes[0].applied.notch;
         if self.known_slow {
             slow_colour.dropped();
@@ -1112,9 +1118,12 @@ impl Video {
                 let watching: usize = lanes.iter().map(|l| l.members.len()).sum();
                 crate::log::line(&format!("stream: a viewer joined the {} stream ({} watching)", self.shown.id, watching));
             }
+            let watched_by = |lanes: &[Lane]| lanes.iter().map(|l| l.members.len()).sum::<usize>();
+            let viewers = watched_by(&lanes);
             for l in &mut lanes {
                 l.members.retain(Member::keep);
             }
+            let left = watched_by(&lanes) < viewers;
             let before = lanes.len();
             lanes.retain(|l| !l.members.is_empty());
             if lanes.is_empty() {
@@ -1165,6 +1174,13 @@ impl Video {
             if lanes.len() < before {
                 crate::log::line(&format!("stream: {} encoders after a viewer left", lanes.len()));
             }
+            // Viewers that share an encoder because there were too many: with one less, there is
+            // room again. They stayed at the worse link's bitrate for the rest of the stream.
+            if left && lanes.len() < most_lanes {
+                if let Some(m) = Lane::one_too_many(&mut lanes) {
+                    self.seat(&mut lanes, m, &settings);
+                }
+            }
             for l in &mut lanes {
                 for m in &mut l.members {
                     // A viewer starts on a key frame of its lane: the first one after its address is known.
@@ -1181,6 +1197,11 @@ impl Video {
                     let d = m.sh.switch.lock().unwrap().take().filter(|id| *id != self.shown.id);
                     let s = m.sh.resize.lock().unwrap().take().filter(|s| *s != want);
                     (d, s, m.p.clone())
+                };
+                // Another way to ask for the size that is on: nothing to open again.
+                let new_size = match new_size {
+                    Some(s) if new_display.is_none() && self.cap.size().is_some_and(|c| fit(c, s) == self.base) => { want = s; None }
+                    s => s,
                 };
                 if new_display.is_some() || new_size.is_some() {
                     want = new_size.unwrap_or(want);
@@ -1336,6 +1357,7 @@ impl Video {
                     if let Some((into, from)) = secpar_host_core::lanes::merge_pair(&rates) {
                         let gone = lanes.remove(from);
                         lanes[into].absorb(gone);
+                        most_lanes = lanes.len();
                         crate::log::line(&format!("stream: {} encoders take {:.0} ms a frame, too slow for {} fps; {} and {} kbps viewers now share one",
                             lanes.len() + 1, avg.as_secs_f64() * 1000., self.fps, rates[into], rates[from]));
                     }
@@ -1540,12 +1562,12 @@ impl Video {
             let current = !source_clock || unsent_fresh || source_in_slot(cap_us, now_us(), now, encode_due);
             // This pass's converted pictures (4:2:0, full colour), shared by the lanes that encode them.
             let mut nv12: [Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>; 2] = [None, None];
-            if pending && watched && now >= encode_due && current && lanes.iter().any(|l| l.pending && l.prepared.is_empty()) {
+            if pending && watched && now >= encode_due && current && lanes.iter().any(|l| l.pending && l.prepared.is_empty() && !l.asleep()) {
                 if let (Some(src), Some(size)) = (img.as_ref(), self.cap.size()) {
                     let work = Instant::now();
                     let begun = now_us();
                     let mut jobs = Vec::with_capacity(lanes.len());
-                    for (lane, l) in lanes.iter().enumerate().filter(|(_, l)| l.pending && l.prepared.is_empty()) {
+                    for (lane, l) in lanes.iter().enumerate().filter(|(_, l)| l.pending && l.prepared.is_empty() && !l.asleep()) {
                         if let Some(tex) = self.picture(&mut nv12, &mut conv, l.packed, src, size, &mut st) {
                             jobs.push(Job { lane, tex, stamp: cap_us, begun, repeat: false });
                         }
@@ -1595,7 +1617,7 @@ impl Video {
             }
             // Lanes with nothing ready encode now: a new picture that just missed its slot, or a repeat.
             let mut jobs = Vec::new();
-            for (lane, l) in lanes.iter().enumerate().filter(|(_, l)| l.prepared.is_empty()) {
+            for (lane, l) in lanes.iter().enumerate().filter(|(_, l)| l.prepared.is_empty() && !l.asleep()) {
                 // A sweep needs a run of frames: repeats keep coming at the full rate while one
                 // runs, so a loss on a still screen heals without a key frame (each was a visible flash).
                 if !l.pending && !l.held && l.settle_left == 0 && l.sweep_remaining == 0 && !idle_repeat_due(l.last_send.elapsed(), l.key_all || l.members.iter().any(|m| {
@@ -1640,6 +1662,7 @@ impl Video {
                 let timing=secpar_stream::timing::begin();
                 for m in &mut l.members {
                     m.deliver(&packets, frame_due, made, l.frame_id, e.key);
+                    m.sh.every.store(interval.as_micros() as u32, Ordering::Relaxed);
                 }
                 let repeat = std::mem::take(&mut l.repeat);
                 sent = true;
@@ -1913,6 +1936,20 @@ impl Lane {
         self.reset();
     }
 
+    /// Takes a viewer out of an encoder it shares, for one of its own.
+    fn one_too_many(lanes: &mut [Lane]) -> Option<Member> {
+        let shares: Vec<Vec<u32>> = lanes.iter().map(|l| l.members.iter().map(|m| m.sh.target.lock().unwrap().kbps).collect()).collect();
+        let (lane, member) = secpar_host_core::lanes::split(&shares)?;
+        let mut m = lanes[lane].members.remove(member);
+        (m.started, m.key_asked, m.announced) = (false, false, None);
+        Some(m)
+    }
+
+    /// Everybody it encodes for went silent: nothing is encoded until one is back.
+    fn asleep(&self) -> bool {
+        !self.members.is_empty() && self.members.iter().all(|m| m.sh.quiet.load(Ordering::Relaxed))
+    }
+
     fn settings(&self, host: &super::encode::Settings) -> super::encode::Settings {
         super::encode::Settings { through_ffmpeg: self.through_ffmpeg, ..host.clone() }
     }
@@ -2028,7 +2065,9 @@ impl Member {
     }
 
     fn deliver(&mut self, packets: &Arc<Vec<(Header, Vec<u8>)>>, due: Instant, made: (u64, u64), id: u32, key: bool) {
-        if self.sh.peer().is_none() || !(self.started || key) {
+        // One that went silent takes no turn in the sending order; it comes back with a key frame.
+        self.started &= !self.sh.quiet.load(Ordering::Relaxed);
+        if self.sh.peer().is_none() || self.sh.quiet.load(Ordering::Relaxed) || !(self.started || key) {
             return;
         }
         self.started = true;
@@ -2041,8 +2080,11 @@ impl Member {
 /// What the shared encoder runs at: the lowest bitrate and size any viewer's link takes, and the
 /// most FEC any asks for.
 fn combined(members: &[Member]) -> Target {
-    let mut t = *members[0].sh.target.lock().unwrap();
-    for m in &members[1..] {
+    // One that went silent holds nobody down.
+    let awake = |m: &&Member| !m.sh.quiet.load(Ordering::Relaxed);
+    let first = members.iter().find(awake).unwrap_or(&members[0]);
+    let mut t = *first.sh.target.lock().unwrap();
+    for m in members.iter().filter(awake) {
         let o = *m.sh.target.lock().unwrap();
         t.kbps = t.kbps.min(o.kbps);
         t.notch = t.notch.max(o.notch);
@@ -2467,7 +2509,14 @@ impl StreamSession {
         crate::log::line(&format!("stream: ready {:?} {w}x{h}{colour} on {port}{shared}, host cands {:?}, phone cands {:?}", info.codec, ready.cands, p.cands));
         // Its own thread paces this viewer's packets out, so a slow one never holds up the others.
         let (out, out_rx) = std::sync::mpsc::sync_channel::<Outgoing>(3);
-        let member = Member { sh: sh.clone(), p: p.clone(), notify: notify.clone(), ready: ready.clone(), out, announced: Some((info.codec, info.picture, packed, info.fps)), started: false, key_asked: false, cursor: None, fps_asked: None, asked: false, next_id: None };
+        // A viewer that joins gets the size and frame rate already running. Its own wait here until it
+        // has the picture alone: it kept the first viewer's for good after that one had left.
+        let mut fps_asked = None;
+        if join.is_some() {
+            fps_asked = Some(p.fps.clamp(1, 120));
+            sh.resize.lock().unwrap().get_or_insert((p.w, p.h));
+        }
+        let member = Member { sh: sh.clone(), p: p.clone(), notify: notify.clone(), ready: ready.clone(), out, announced: Some((info.codec, info.picture, packed, info.fps)), started: false, key_asked: false, cursor: None, fps_asked, asked: false, next_id: None };
         match join {
             Some((g, _)) => {
                 if let Err(m) = g.add(member) {

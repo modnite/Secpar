@@ -18,7 +18,7 @@ pub fn closest(lanes: &[u32], kbps: u32) -> Option<usize> {
 
 fn distance(a: u32, b: u32) -> f64 {
     let (a, b) = (a.max(1) as f64, b.max(1) as f64);
-    (a / b).ln().abs()
+    (a.max(b) / a.min(b)).ln()
 }
 
 /// The two lanes to fold together when encoding all of them takes too long: (into, from), the
@@ -34,6 +34,23 @@ pub fn merge_pair(lanes: &[u32]) -> Option<(usize, usize)> {
         }
     }
     best.map(|(_, i, j)| (i, j))
+}
+
+/// The viewer to give its own encoder when there is room for one more: (lane, place in it), by the
+/// bitrates of each lane's viewers. The one its lane's others hold back most, or that holds them
+/// back most; None when nobody shares.
+pub fn split(lanes: &[Vec<u32>]) -> Option<(usize, usize)> {
+    let mut best: Option<(f64, usize, usize)> = None;
+    for (i, viewers) in lanes.iter().enumerate().filter(|(_, v)| v.len() > 1) {
+        for (n, &kbps) in viewers.iter().enumerate() {
+            let near = viewers.iter().enumerate().filter(|(o, _)| *o != n).map(|(_, &o)| distance(o, kbps)).fold(f64::MAX, f64::min);
+            // The later one on a tie: the older stays put.
+            if best.is_none_or(|(b, ..)| near >= b) {
+                best = Some((near, i, n));
+            }
+        }
+    }
+    best.map(|(_, i, n)| (i, n))
 }
 
 /// Encoding every lane for one frame takes too much of the frame's time: more than 70% leaves too
@@ -65,6 +82,15 @@ mod tests {
         assert_eq!(merge_pair(&[50_000, 6_000, 4_000]), Some((1, 2)));
         assert_eq!(merge_pair(&[50_000, 45_000, 4_000]), Some((0, 1)));
         assert_eq!(merge_pair(&[50_000]), None);
+    }
+
+    #[test]
+    fn room_for_an_encoder_goes_to_the_viewer_farthest_from_the_others() {
+        assert_eq!(split(&[vec![50_000], vec![6_000, 6_000]]), Some((1, 1)));
+        assert_eq!(split(&[vec![50_000], vec![6_000, 4_000]]), Some((1, 1)));
+        assert_eq!(split(&[vec![4_000, 50_000, 45_000]]), Some((0, 0)));
+        assert_eq!(split(&[vec![50_000], vec![4_000]]), None);
+        assert_eq!(split(&[]), None);
     }
 
     #[test]
