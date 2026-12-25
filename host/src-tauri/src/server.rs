@@ -41,6 +41,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let dir = crate::data_dir();
     std::fs::create_dir_all(&dir)?;
     secpar_host_core::start_rate::load(dir.join("rates.json"));
+    secpar_host_core::known::load(dir.join("encoders.json"));
     secpar_network::marks::load(dir.join("marks"));
     let identity = tls::Identity::load_or_create(&dir)?;
     let store = Arc::new(Mutex::new(Store::open(&dir)?));

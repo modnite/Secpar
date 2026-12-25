@@ -64,7 +64,7 @@ const KEY: [u8; 32] = [7; 32];
 #[ignore = "Requires an unlocked Windows desktop and hardware encoders; run explicitly"]
 fn concurrent_hardware_streams_deliver_independent_video() {
     fn start(codecs: Vec<String>) -> (StreamSession, Arc<AtomicBool>, std::thread::JoinHandle<u32>) {
-        let params=Params{w:640,h:360,fps:30,codecs,max_kbps:3000,audio:false,cands:vec![],public:None,display:String::new(),gate:None,encoder:Default::default(),rect:Default::default(),chroma444:false,mic:Default::default(),cam:Default::default(),device:String::new(), late_cands: false};
+        let params=Params{w:640,h:360,fps:30,codecs,max_kbps:3000,audio:false,cands:vec![],public:None,display:String::new(),gate:None,encoder:Default::default(),rect:Default::default(),chroma444:false,mic:Default::default(),cam:Default::default(),device:String::new(), late_cands: false, smooth: false};
         let (ready,session)=StreamSession::start(params,IpAddr::from([127,0,0,1]),Arc::new(|_|{}),Box::new(|_|{})).expect("Concurrent hardware stream must start");
         let ServerMsg::StreamReady{port,session:sid,key,codec,..}=ready else {panic!("Missing stream readiness")};
         eprintln!("Concurrent hardware stream opened: {codec}");
@@ -85,7 +85,7 @@ fn concurrent_hardware_streams_deliver_independent_video() {
     let (second,stop_second,read_second)=start(vec!["h264".into()]);
     let (third,stop_third,read_third)=start(vec!["h264".into()]);
     assert_eq!(SharedCapture::active_source_count(),1,"All viewers share one monitor capture");
-    let overflow=Params{w:640,h:360,fps:30,codecs:vec!["h264".into()],max_kbps:3000,audio:false,cands:vec![],public:None,display:String::new(),gate:None,encoder:Default::default(),rect:Default::default(),chroma444:false,mic:Default::default(),cam:Default::default(),device:String::new(), late_cands: false};
+    let overflow=Params{w:640,h:360,fps:30,codecs:vec!["h264".into()],max_kbps:3000,audio:false,cands:vec![],public:None,display:String::new(),gate:None,encoder:Default::default(),rect:Default::default(),chroma444:false,mic:Default::default(),cam:Default::default(),device:String::new(), late_cands: false, smooth: false};
     assert!(matches!(StreamSession::start(overflow,IpAddr::from([127,0,0,1]),Arc::new(|_|{}),Box::new(|_|{})),Err(ServerMsg::StreamError{code,..}) if code=="connection_limit"));
     std::thread::sleep(Duration::from_secs(1));
     stop_first.store(true,Ordering::Relaxed); let first_packets=read_first.join().unwrap(); drop(first);
@@ -320,7 +320,7 @@ fn loopback(chroma444: bool) {
     } else {
         (1280, 720, 10_000)
     };
-    let p = Params { w, h, fps: 60, codecs: vec!["h264".into()], max_kbps, audio: true, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444, mic: Default::default(), cam: Default::default(), device: String::new(), late_cands: false };
+    let p = Params { w, h, fps: 60, codecs: vec!["h264".into()], max_kbps, audio: true, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444, mic: Default::default(), cam: Default::default(), device: String::new(), late_cands: false, smooth: false };
     let notify: Notify = Arc::new(|_| {});
     let (ready, session) = match StreamSession::start(p, IpAddr::from([127, 0, 0, 1]), notify, Box::new(|_| {})) {
         Ok(r) => r,
@@ -530,7 +530,7 @@ fn resize_mid_stream_announces_the_new_size() {
             log.lock().unwrap().push((w, h));
         }
     });
-    let p = Params { w: 1280, h: 720, fps: 60, codecs: vec!["h264".into()], max_kbps: 10000, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444: false, mic: Default::default(), cam: Default::default(), device: String::new(), late_cands: false };
+    let p = Params { w: 1280, h: 720, fps: 60, codecs: vec!["h264".into()], max_kbps: 10000, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444: false, mic: Default::default(), cam: Default::default(), device: String::new(), late_cands: false, smooth: false };
     let (ready, session) = match StreamSession::start(p, IpAddr::from([127, 0, 0, 1]), notify, Box::new(|_| {})) {
         Ok(r) => r,
         Err(e) => return eprintln!("no stream on this PC: {e:?}"),
@@ -642,7 +642,7 @@ fn a_shorter_spread_takes_its_time_off_the_send_slot() {
 }
 #[test]
 fn full_colour_waits_longer_after_each_drop() {
-    let secs: Vec<u64> = (1..=6).map(|d| colour_back_after(d).as_secs()).collect();
+    let secs: Vec<u64> = (1..=6).map(|d| secpar_host_core::speed::colour_back_after(d).as_secs()).collect();
     assert_eq!(secs, [60, 120, 240, 480, 480, 480]);
 }
 
@@ -676,7 +676,7 @@ struct Watched {
 impl Watched {
     /// None without a desktop or an encoder.
     fn start(fps: u32, max_kbps: u32, chroma444: bool) -> Option<Watched> {
-        let p = Params { w: 1280, h: 720, fps, codecs: vec!["h264".into()], max_kbps, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444, mic: Default::default(), cam: Default::default(), device: String::new(), late_cands: false };
+        let p = Params { w: 1280, h: 720, fps, codecs: vec!["h264".into()], max_kbps, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444, mic: Default::default(), cam: Default::default(), device: String::new(), late_cands: false, smooth: false };
         let ready = Arc::new(Mutex::new(Vec::new()));
         let log = ready.clone();
         let notify: Notify = Arc::new(move |m| {
@@ -752,7 +752,7 @@ fn rates_and_colour_change_without_a_new_session() {
     for (fps, max_kbps, chroma444) in [(30, 20_000, false), (60, 40_000, false), (60, 40_000, true), (60, 40_000, false)] {
         let (before, keys) = (w.frames(), w.keys());
         let t0 = Instant::now();
-        w.session.set_rate(Rate { fps, max_kbps, chroma444 });
+        w.session.set_rate(Rate { fps, max_kbps, chroma444, smooth: false });
         assert_eq!(w.wait(fps, chroma444), (fps, chroma444, session));
         let took = t0.elapsed();
         std::thread::sleep(Duration::from_secs(1));
@@ -788,7 +788,7 @@ fn viewers_with_and_without_full_colour_watch_together() {
 fn a_viewer_whose_sending_is_behind_waits_for_one_key_frame() {
     let sh = Arc::new(Shared::new(UdpSocket::bind("127.0.0.1:0").unwrap(), &[7; 32], 1, Bitrate::new(3000, 0).target()));
     *sh.peer.lock().unwrap() = Some("127.0.0.1:9".parse().unwrap());
-    let p = Params { w: 640, h: 360, fps: 30, codecs: vec!["h264".into()], max_kbps: 3000, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444: false, mic: Default::default(), cam: Default::default(), device: Default::default(), late_cands: false };
+    let p = Params { w: 640, h: 360, fps: 30, codecs: vec!["h264".into()], max_kbps: 3000, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444: false, mic: Default::default(), cam: Default::default(), device: Default::default(), late_cands: false, smooth: false };
     let ready = ReadyInfo { codec: Codec::H264, fps: 30, port: 0, session: 1, key: String::new(), cands: vec![] };
     let (out, queue) = std::sync::mpsc::sync_channel::<Outgoing>(3);
     let mut m = Member { sh: sh.clone(), p, notify: Arc::new(|_| {}), ready, out, announced: None, started: false, key_asked: false, cursor: None, fps_asked: None, asked: false, next_id: None, behind: false };
