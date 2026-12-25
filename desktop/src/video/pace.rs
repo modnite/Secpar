@@ -32,6 +32,17 @@ pub use meter::swapped;
 /// so often that one was thrown away every second or two on a laptop on Wi-Fi, 2026-12-19.)
 pub const BEHIND_LIMIT: u32 = 6;
 
+/// Drawing the window at half size (mac_half.rs): whether the stream allows it, and whether it pays.
+static MAY_SHRINK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SMALLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+pub fn smaller(possible: bool) -> bool {
+    MAY_SHRINK.store(possible, std::sync::atomic::Ordering::Relaxed);
+    possible && SMALLER.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(target_os = "macos")]
+pub use mac::translated;
+
 /// Each picture stays up equally long where the display refreshes twice as often as pictures come.
 static EVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn even_motion(on: bool) { EVEN.store(on, std::sync::atomic::Ordering::Relaxed); }

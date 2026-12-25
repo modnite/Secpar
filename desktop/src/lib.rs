@@ -88,6 +88,8 @@ mod mac_notify;
 mod mac_mic;
 #[cfg(target_os = "macos")]
 mod mac_cursor;
+#[cfg(any(target_os = "macos", test))]
+mod mac_half;
 #[cfg(target_os = "macos")]
 mod mac_menu;
 mod updates;
@@ -525,6 +527,8 @@ struct App {
     #[cfg(target_os="macos")]
     mac_menu: mac_menu::Menu,
     #[cfg(target_os="macos")]
+    half: mac_half::Half,
+    #[cfg(target_os="macos")]
     airdrop: mac_airdrop::AirDrop,
     /// This stream runs over Wi-Fi with AirDrop's radio up.
     #[cfg(target_os="macos")]
@@ -746,6 +750,8 @@ impl App {
             mac_keys: Default::default(),
             #[cfg(target_os="macos")]
             mac_menu: Default::default(),
+            #[cfg(target_os="macos")]
+            half: Default::default(),
             #[cfg(target_os="macos")]
             airdrop: Default::default(),
             #[cfg(target_os="macos")]
@@ -1336,6 +1342,7 @@ impl App {
         if !self.stream_active() {self.shared_radio=false;}
         self.airdrop.update(self.shared_radio && self.client.pause_airdrop,secpar_client::connlog::state_dir,mac_airdrop::ask);
         video::even_motion(self.client.even_motion);
+        self.half.update(self.stream_active().then_some(self.dimensions));
         for message in self.input.command_as_control(self.client.command_as_control) {self.send(Command::Input(message));}
         let before=self.client.mac_keys_allowed;
         let (active,events,notice)=self.mac_keys.update(wanted,self.client.escape,self.client.command_as_control,&mut self.client.mac_keys_allowed,ctx);

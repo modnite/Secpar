@@ -40,6 +40,8 @@ mod nal;
 mod overlap;
 mod pace;
 pub use pace::even_motion;
+#[cfg(target_os="macos")]
+pub use pace::{smaller,translated};
 /// The window's frame was drawn and its swap returned.
 pub fn frame_swapped() { pace::swapped(Instant::now()); }
 use secpar_stream::frame::Codec;

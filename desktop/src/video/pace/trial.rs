@@ -44,9 +44,50 @@ impl Trial {
     pub fn restart(&mut self) { *self = Self::default(); }
 }
 
+/// Drawing a Retina window at half its size, for graphics that need half a refresh or more to draw it
+/// whole. Kept only if it makes drawing at least a quarter faster.
+const SLOW: u32 = 8_000;
+#[derive(Default)]
+pub struct Smaller { stage: Stage, drawing: Vec<u32> }
+impl Smaller {
+    /// `possible`: the stream has no more detail than the smaller size shows.
+    pub fn picture(&mut self, drawing: Option<u32>, possible: bool) -> bool {
+        if !possible {
+            if matches!(self.stage, Stage::On { .. }) { self.stage = Stage::Off; }
+            self.drawing.clear();
+            return false;
+        }
+        self.drawing.extend(drawing);
+        if self.drawing.len() >= 300 {
+            self.drawing.sort_unstable();
+            let slow = self.drawing[self.drawing.len() * 9 / 10];
+            self.stage = match self.stage {
+                Stage::Off if slow >= SLOW => Stage::On { before: slow },
+                Stage::On { before } if slow * 4 > before * 3 => Stage::Refused,
+                stage => stage,
+            };
+            self.drawing.clear();
+        }
+        matches!(self.stage, Stage::On { .. })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_smaller_window_only_for_slow_graphics_and_small_streams() {
+        let after = |s: &mut Smaller, drawing, possible| (0..300).map(|_| s.picture(Some(drawing), possible)).last().unwrap();
+        let mut s = Smaller::default();
+        assert!(!after(&mut s, 3_000, true));
+        assert!(!after(&mut s, 12_000, false), "a 4K stream");
+        assert!(after(&mut s, 12_000, true));
+        assert!(after(&mut s, 4_000, true));
+        assert!(!after(&mut s, 4_000, false), "a larger stream came");
+        assert!(after(&mut s, 12_000, true));
+        assert!(!after(&mut s, 11_000, true), "no faster");
+        assert!(!after(&mut s, 12_000, true), "so not again");
+    }
     fn after(trial: &mut Trial, lost_in_ten: u32, drawing: u32) -> bool {
         (0..WINDOW).map(|i| trial.picture(i % 10 < lost_in_ten, Some(drawing))).last().unwrap()
     }
