@@ -91,6 +91,8 @@ pub enum Event {
     Rumble([(u8,u8);4]),
     /// Whether the host can create virtual controllers. Sent once, only when the host listed its abilities.
     PadSupport(bool),
+    /// A Mac on Wi-Fi whose AirDrop radio is up. `gaps`: the stream stops at an even pace because of it.
+    AirDrop { gaps: bool },
     /// A refusal that leaves the session open, such as a message the grant does not allow.
     Notice(String),
     /// What the host allows this connection to do, from a friend's `welcome`.
@@ -958,6 +960,7 @@ pub async fn run_with(
     let mut link_at=Instant::now()-Duration::from_secs(25);
     // On a Mac's Wi-Fi while its AirDrop radio is up.
     let shared_radio=Arc::new(AtomicBool::new(false));
+    let (mut radio_told,mut even_gaps)=(false,0u32);
     let mut wired=secpar_network::iface::Wired::default();
     let mut log_hidden=0u64;
     // The control connection may drop under a running stream (a relay or Wi-Fi blip). The video
@@ -1299,7 +1302,11 @@ pub async fn run_with(
                     (log_at,log_bytes,log_frames,log_dropped,log_keys,log_resends,log_hidden)=(Instant::now(),0,0,dropped,0,0,hidden);
                     crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"queue",&peer.packets.line(),start.elapsed().as_millis() as u64);
                     let even=peer.gaps.lock().unwrap().take();
-                    if let Some(line)=even.filter(|_|shared_radio.load(Ordering::Relaxed)) {crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"gaps",&format!("{line}, awdl0 up"),start.elapsed().as_millis() as u64);}
+                    let shared=shared_radio.load(Ordering::Relaxed);
+                    if shared && !std::mem::replace(&mut radio_told,true) {events.emit(Event::AirDrop{gaps:false})?;}
+                    // Once can be chance.
+                    if shared && even.is_some() {even_gaps+=1;if even_gaps==3 {events.emit(Event::AirDrop{gaps:true})?;}}
+                    if let Some(line)=even.filter(|_|shared) {crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"gaps",&format!("{line}, awdl0 up"),start.elapsed().as_millis() as u64);}
                     // This device can change networks while the host's address stays the same.
                     if let Some((addr,via))=peer.confirmed {peer.on_route(addr,via);}
                     if link_at.elapsed()>=Duration::from_secs(30) {

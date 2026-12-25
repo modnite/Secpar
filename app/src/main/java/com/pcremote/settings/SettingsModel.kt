@@ -25,6 +25,11 @@ class SettingsModel(private val kv: KeyValue) {
         get() = kv.get(K_ACCENT_CUSTOM)?.removePrefix("#")?.takeIf { it.length == 6 }?.toLongOrNull(16)?.let { it or 0xFF000000 } ?: 0xFF0AFFB6
         set(v) = kv.put(K_ACCENT_CUSTOM, "#%06x".format(v and 0xFFFFFF))
 
+    /** Send copies that a password manager marked as sensitive too; default off. */
+    var shareCopiedPasswords: Boolean
+        get() = bool(K_SHARE_COPIED_PASSWORDS, false)
+        set(v) = kv.put(K_SHARE_COPIED_PASSWORDS, v.toString())
+
     /** Share the text clipboard with the computer. Menu row "Share clipboard"; default on. */
     var shareClipboard: Boolean
         get() = bool(K_SHARE_CLIPBOARD, true)
@@ -178,6 +183,7 @@ class SettingsModel(private val kv: KeyValue) {
         const val K_THEME = "pcremote_theme"
         const val K_ACCENT = "pcremote_accent"
         const val K_ACCENT_CUSTOM = "pcremote_accent_custom"
+        const val K_SHARE_COPIED_PASSWORDS = "pcremote_share_copied_passwords"
         const val K_SHARE_CLIPBOARD = "pcremote_share_clipboard"
         const val K_PLAY_AUDIO = "pcremote_play_audio"
         const val K_RESOLUTION = "pcremote_resolution"

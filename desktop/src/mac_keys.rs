@@ -9,6 +9,7 @@
 //!
 //! The tap runs on a thread of its own with its own run loop, so a busy window cannot stall typing
 //! on the whole Mac: keys pass through whenever the window has not checked in for two seconds.
+use crate::command_key::Command;
 use crate::keys::{EscapeKeys, Filter, Output};
 use crate::mac_rules::{Boards, modifier_down, position, vk, Access};
 use std::ffi::c_void;
@@ -75,6 +76,8 @@ struct Shared {
     beat: Option<Instant>,
     escape: EscapeKeys,
     filter: Option<Filter>,
+    /// Command as Control.
+    command: Command,
     out: Vec<Output>,
     boards: Boards,
     wake: Option<Box<dyn Fn() + Send>>,
@@ -83,7 +86,8 @@ impl Shared {
     /// Lifts everything the host holds: the tap may miss the releases from here on.
     fn let_go(&mut self) {
         if let Some(mut filter) = self.filter.take() {
-            self.out.extend(filter.release_all().into_iter().map(|(vk, down)| Output::Key(vk, down)));
+            let keys = self.command.lift(filter.release_all());
+            self.out.extend(keys.into_iter().map(|(vk, down)| Output::Key(vk, down)));
         }
     }
 }
@@ -125,7 +129,10 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, info: *mut c_void) -> Ref 
         let filter = s.filter.get_or_insert_with(|| Filter::new(escape, true, []));
         let verdict = filter.key(vk, down);
         swallow |= verdict.swallow;
-        let mut out: Vec<Output> = verdict.send.into_iter().map(|(vk, down)| Output::Key(vk, down)).collect();
+        let keys = if verdict.escape.is_some() { s.command.lift(verdict.send) } else {
+            verdict.send.into_iter().flat_map(|(vk, down)| s.command.key(vk, down)).collect()
+        };
+        let mut out: Vec<Output> = keys.into_iter().map(|(vk, down)| Output::Key(vk, down)).collect();
         if let Some(action) = verdict.escape { out.push(Output::Escape(action)); }
         s.out.extend(out);
     }
@@ -189,9 +196,18 @@ impl Keyboard {
         ok
     }
 
+    /// A mouse button or the wheel is about to go out: what the keyboard sends before it.
+    pub fn mouse(&mut self) -> Vec<Output> {
+        let Some(shared) = &self.shared else { return vec![] };
+        let mut s = shared.lock().unwrap();
+        let mut out = std::mem::take(&mut s.out);
+        out.extend(s.command.mouse().into_iter().map(|(vk, down)| Output::Key(vk, down)));
+        out
+    }
+
     /// (keys go through the tap now, what to send, a notice to show once). `allowed` remembers in the
     /// settings that Secpar once had the permission.
-    pub fn update(&mut self, wanted: bool, escape: EscapeKeys, allowed: &mut bool, ctx: &eframe::egui::Context) -> (bool, Vec<Output>, Option<&'static str>) {
+    pub fn update(&mut self, wanted: bool, escape: EscapeKeys, command: bool, allowed: &mut bool, ctx: &eframe::egui::Context) -> (bool, Vec<Output>, Option<&'static str>) {
         let mut notice = None;
         if wanted && self.shared.is_none() && self.access.due(Instant::now()) {
             // SAFETY: plain query.
@@ -211,13 +227,12 @@ impl Keyboard {
         // Looked up here and not in the tap: these calls belong on the window's thread.
         // SAFETY: plain lookups.
         s.boards.learn(|| unsafe { LMGetKbdType() } as i16, |board| unsafe { KBGetLayoutType(board) } == ISO);
-        let mut out = std::mem::take(&mut s.out);
-        if s.escape != escape || (!wanted && s.active) {
-            if let Some(mut filter) = s.filter.take() {
-                out.extend(filter.release_all().into_iter().map(|(vk, down)| Output::Key(vk, down)));
-            }
+        if s.escape != escape || s.command.on != command || (!wanted && s.active) {
+            s.let_go();
             s.escape = escape;
+            s.command.set(command);
         }
+        let out = std::mem::take(&mut s.out);
         if wanted && !s.active {
             s.filter = Some(Filter::new(escape, true, []));
         }

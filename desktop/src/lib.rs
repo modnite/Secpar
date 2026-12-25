@@ -44,6 +44,9 @@ mod input;
 mod host_cursor;
 mod letterbox;
 mod keys;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod command_key;
+mod layout;
 #[cfg(target_os="linux")]
 mod wayland_keys;
 #[cfg(target_os = "linux")]
@@ -75,6 +78,20 @@ mod tray;
 mod tray;
 #[cfg(any(target_os = "macos", test))]
 mod mac_update;
+#[cfg(any(target_os = "macos", test))]
+mod mac_mouse;
+#[cfg(any(target_os = "macos", test))]
+mod mac_airdrop;
+#[cfg(any(target_os = "macos", test))]
+mod mac_notify;
+#[cfg(any(target_os = "macos", test))]
+mod mac_mic;
+#[cfg(target_os = "macos")]
+mod mac_cursor;
+#[cfg(any(target_os = "macos", test))]
+mod mac_half;
+#[cfg(target_os = "macos")]
+mod mac_menu;
 mod updates;
 mod logs;
 mod sources;
@@ -516,6 +533,15 @@ struct App {
     #[cfg(target_os="macos")]
     mac_keys: mac_keys::Keyboard,
     #[cfg(target_os="macos")]
+    mac_menu: mac_menu::Menu,
+    #[cfg(target_os="macos")]
+    half: mac_half::Half,
+    #[cfg(target_os="macos")]
+    airdrop: mac_airdrop::AirDrop,
+    /// This stream runs over Wi-Fi with AirDrop's radio up.
+    #[cfg(target_os="macos")]
+    shared_radio: bool,
+    #[cfg(target_os="macos")]
     mac_hooked: bool,
     pads: gamepad::Runner,
     pad_unsupported: bool,
@@ -734,6 +760,14 @@ impl App {
             wayland_hooked: false,
             #[cfg(target_os="macos")]
             mac_keys: Default::default(),
+            #[cfg(target_os="macos")]
+            mac_menu: Default::default(),
+            #[cfg(target_os="macos")]
+            half: Default::default(),
+            #[cfg(target_os="macos")]
+            airdrop: Default::default(),
+            #[cfg(target_os="macos")]
+            shared_radio: false,
             #[cfg(target_os="macos")]
             mac_hooked: false,
             pads: Default::default(),
@@ -1307,10 +1341,29 @@ impl App {
         }
         for event in events {
             match event {
-                wayland_keys::Output::Key(vk,down)=>self.send(Command::Input(serde_json::json!({"t":"key","vk":vk,"down":down}))),
+                wayland_keys::Output::Key(vk,down)=>self.send(Command::Input(layout::key(vk,down))),
                 wayland_keys::Output::Escape(action)=>self.escape(ctx,action),
             }
         }
+    }
+    /// Movement may skip the window until its next frame (mac_mouse.rs), except where the window has
+    /// a use for it: at the picture's edge beside a black bar, and over its own controls.
+    #[cfg(target_os="macos")]
+    fn direct_mouse(&mut self,ctx:&egui::Context) {
+        let (Some(picture),Some(area))=(self.video_rect,self.video_area) else {return};
+        if !self.stream_active() || self.stream_menu_open || self.escaped {return;}
+        let way=if self.relative {
+            let host=(self.cursor.0 as i32,self.cursor.1 as i32);
+            if !self.input.captured || letterbox::beside_a_bar(host,self.dimensions,picture,area) {return;}
+            mac_mouse::Way::Locked
+        } else {
+            if !self.pointer_in_video {return;}
+            let button=self.stream_menu_button_bounds.unwrap_or_else(||egui::Rect::from_min_size(egui::pos2(12.,12.),egui::vec2(40.,40.)));
+            let not=[Some(button),self.strip_send_bounds,self.stats_pin_bounds,self.files_panel_bounds].into_iter().flatten().collect();
+            mac_mouse::Way::Over{picture,not}
+        };
+        mac_mouse::install(ctx);
+        mac_mouse::set(way,self.command.as_ref(),self.video_layer);
     }
     /// The macOS event tap: system shortcuts go to the host while the stream has the keyboard.
     #[cfg(target_os="macos")]
@@ -1320,22 +1373,34 @@ impl App {
             keyboard_allowed:self.keyboard_allowed()}.yes();
         #[cfg(feature="ui-review")]
         let wanted=wanted && std::env::var_os("SECPAR_REVIEW_HOOK").is_some();
+        if self.stream_active() && self.focused {layout::look_now_and_then();}
+        self.mac_menu.update(wanted);
+        if !self.stream_active() {self.shared_radio=false;}
+        self.airdrop.update(self.shared_radio && self.client.pause_airdrop,secpar_client::connlog::state_dir,mac_airdrop::ask);
+        video::even_motion(self.client.even_motion);
+        self.half.update(self.stream_active().then_some(self.dimensions));
+        for message in self.input.command_as_control(self.client.command_as_control) {self.send(Command::Input(message));}
         let before=self.client.mac_keys_allowed;
-        let (active,events,notice)=self.mac_keys.update(wanted,self.client.escape,&mut self.client.mac_keys_allowed,ctx);
+        let (active,events,notice)=self.mac_keys.update(wanted,self.client.escape,self.client.command_as_control,&mut self.client.mac_keys_allowed,ctx);
         if self.client.mac_keys_allowed!=before {self.client.save();}
         if let Some(notice)=notice {self.notice=Some(notice.into());}
         if active!=self.mac_hooked {
             self.mac_hooked=active;
             for message in self.input.keys_to_hook(active){self.send(Command::Input(message));}
         }
+        self.mac_keys_out(ctx,events);
+        // The tap passes keys through when the window stops checking in.
+        if wanted {ctx.request_repaint_after(Duration::from_millis(250));}
+    }
+    /// What the tap took, in order.
+    #[cfg(target_os="macos")]
+    fn mac_keys_out(&mut self,ctx:&egui::Context,events:Vec<keys::Output>) {
         for event in events {
             match event {
-                keys::Output::Key(vk,down)=>self.send(Command::Input(serde_json::json!({"t":"key","vk":vk,"down":down}))),
+                keys::Output::Key(vk,down)=>self.send(Command::Input(layout::key(vk,down))),
                 keys::Output::Escape(action)=>self.escape(ctx,action),
             }
         }
-        // The tap passes keys through when the window stops checking in.
-        if wanted {ctx.request_repaint_after(Duration::from_millis(250));}
     }
     /// Keeps the Windows keyboard hook up exactly while the host should get every key.
     #[cfg(windows)]
@@ -1421,6 +1486,7 @@ impl App {
         if self.command.is_some(){self.ensure_video_decoder(ctx);}
         self.follow_codec_check();
         if let Some(bridge)=&self.clipboard {
+            bridge.share_secrets(self.client.copied_passwords);
             match bridge.poll() {
                 Some(secpar_clipboard::Event::Text(text))=>self.send(Command::Clipboard(text)),
                 Some(secpar_clipboard::Event::Unavailable)=>self.notice=Some("Local clipboard is unavailable".into()),
@@ -1492,6 +1558,16 @@ impl App {
                 },
                 Event::Managed(on) => { self.managed_stream=on; }
                 Event::Notice(text) => self.say(icons::Icon::Display,text),
+                #[cfg(target_os="macos")]
+                Event::AirDrop{gaps} => {
+                    self.shared_radio=true;
+                    if gaps && !self.client.pause_airdrop && !std::mem::replace(&mut self.client.airdrop_told,true) {
+                        self.client.save();
+                        self.say(icons::Icon::Display,"AirDrop is interrupting the Wi-Fi. A cable helps, or \u{201c}Pause AirDrop\u{201d} in Settings.".into());
+                    }
+                }
+                #[cfg(not(target_os="macos"))]
+                Event::AirDrop{..} => {}
                 Event::Audio{sound,received_at} => {
                     // A covered window may resume with a few old events queued.
                     // Skip stale compressed audio instead of replaying it late.
@@ -1721,6 +1797,8 @@ impl App {
 }
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(target_os="macos")]
+        mac_mouse::set(mac_mouse::Way::Window,None,None);
         // A commit with nothing being composed is plain typing (KDE's virtual keyboard sends every key
         // this way). egui inserts a commit only where the last composition started, so after the
         // first character it dropped the rest; as typed text it goes in at the cursor.
@@ -1845,6 +1923,11 @@ impl eframe::App for App {
         if self.remote_keyboard && !self.input.enabled { self.input.free(); }
         let mut local = Vec::new();
         for event in std::mem::take(&mut raw.events) {
+            #[cfg(target_os="macos")]
+            if self.mac_hooked && matches!(event,UiEvent::PointerButton{pressed:true,..}|UiEvent::MouseWheel{..}) {
+                let keys=self.mac_keys.mouse();
+                self.mac_keys_out(ctx,keys);
+            }
             let hit = |pos:egui::Pos2| self.video_rect.is_some_and(|r| r.contains(pos)) &&
                 ctx.layer_id_at(pos)==self.video_layer;
             match &event {
@@ -1916,6 +1999,8 @@ impl eframe::App for App {
         }
         if self.remote_keyboard {for m in self.input.modifiers(raw.modifiers){self.send(Command::Input(m));}}
         raw.events=local;
+        #[cfg(target_os="macos")]
+        self.direct_mouse(ctx);
     }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.update_inner(ctx);

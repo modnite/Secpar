@@ -488,7 +488,7 @@ mod tests {
         matches!(verdict(&m, g), Verdict::Allow)
     }
     fn key() -> ClientMsg {
-        ClientMsg::Key { vk: 65, down: true }
+        ClientMsg::Key { vk: 65, down: true, pos: None }
     }
     fn power() -> ClientMsg {
         ClientMsg::Power { a: "sleep".into() }
@@ -547,7 +547,7 @@ mod tests {
         let g = gate(&["view", "keyboard", "mouse"], "full");
         g.strip_input();
         assert!(matches!(verdict(&key(), &g), Verdict::Drop));
-        assert!(allowed(ClientMsg::Key { vk: 65, down: false }, &g));
+        assert!(allowed(ClientMsg::Key { vk: 65, down: false, pos: None }, &g));
         assert!(allowed(ClientMsg::MouseButton { b: "left".into(), down: false }, &g));
         assert!(matches!(verdict(&ClientMsg::MouseButton { b: "left".into(), down: true }, &g), Verdict::Drop));
     }

@@ -1,5 +1,5 @@
 //! Secrets live in the Windows Credential Manager, or on Linux in a file only the user can read;
-//! never in the UI settings or logs. Linux doesn't use KWallet or GNOME Keyring: a locked wallet
+//! never in the UI settings or logs. A Mac keeps them all in one Keychain entry. Linux doesn't use KWallet or GNOME Keyring: a locked wallet
 //! prompts, and a waiting prompt holds up every other program that uses it, browsers included.
 #[cfg(not(target_os = "linux"))]
 const SERVICE: &str = "com.secpar.desktop";
@@ -47,9 +47,16 @@ pub fn load(name: &str) -> Result<Option<String>, String> {
 }
 #[cfg(target_os = "linux")]
 use file::{delete, read, write};
+#[cfg(target_os = "macos")]
+use together::{delete, read, write};
+#[cfg(windows)]
+use each::{delete, read, write};
 
+/// One entry of the system's store for each secret.
 #[cfg(not(target_os = "linux"))]
-fn read(name: &str) -> Result<Option<String>, String> {
+mod each {
+use super::{unavailable, SERVICE};
+pub(super) fn read(name: &str) -> Result<Option<String>, String> {
     let entry = keyring::Entry::new(SERVICE, name).map_err(|_| unavailable())?;
     match entry.get_password() {
         Ok(value) => Ok(Some(value)),
@@ -57,17 +64,152 @@ fn read(name: &str) -> Result<Option<String>, String> {
         Err(_) => Err(unavailable()),
     }
 }
-#[cfg(not(target_os = "linux"))]
-fn write(name: &str, value: &str) -> Result<(), String> {
+pub(super) fn write(name: &str, value: &str) -> Result<(), String> {
     keyring::Entry::new(SERVICE, name)
         .and_then(|entry| entry.set_password(value))
         .map_err(|_| unavailable())
 }
-#[cfg(not(target_os = "linux"))]
-fn delete(name: &str) -> Result<(), String> {
+pub(super) fn delete(name: &str) -> Result<(), String> {
     match keyring::Entry::new(SERVICE, name).and_then(|entry| entry.delete_credential()) {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(_) => Err(unavailable()),
+    }
+}
+}
+
+/// All of a Mac's secrets in one Keychain entry. macOS may ask for the password once for each entry
+/// after an update, and there was one for the sign-in, for alerts and for every saved computer.
+#[cfg(any(target_os = "macos", test))]
+mod together {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    /// The entry with everything, as a JSON object.
+    const ALL: &str = "everything";
+    pub(super) trait Store {
+        fn read(&self, name: &str) -> Result<Option<String>, String>;
+        fn write(&self, name: &str, value: &str) -> Result<(), String>;
+        fn delete(&self, name: &str) -> Result<(), String>;
+    }
+    /// None: not read yet, or the person refused.
+    #[derive(Default)]
+    pub(super) struct Together(Option<BTreeMap<String, String>>);
+    impl Together {
+        fn all(&mut self, store: &impl Store) -> Result<&mut BTreeMap<String, String>, String> {
+            if self.0.is_none() {
+                // One that can't be read as JSON is replaced: nothing in it is of use any more.
+                self.0 = Some(store.read(ALL)?.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default());
+            }
+            Ok(self.0.as_mut().unwrap())
+        }
+        pub(super) fn read(&mut self, store: &impl Store, name: &str) -> Result<Option<String>, String> {
+            if let Some(value) = self.all(store)?.get(name) { return Ok(Some(value.clone())); }
+            // From a version with an entry for each: moved over the first time it is looked for.
+            let Some(value) = store.read(name)? else { return Ok(None) };
+            if self.write(store, name, &value).is_ok() { let _ = store.delete(name); }
+            Ok(Some(value))
+        }
+        // Changes start from what is stored now: a second display's window is a program of its own.
+        pub(super) fn write(&mut self, store: &impl Store, name: &str, value: &str) -> Result<(), String> {
+            let mut next = Self::default().all(store)?.clone();
+            if next.insert(name.into(), value.into()).as_deref() == Some(value) { return Ok(()); }
+            self.keep(store, next)
+        }
+        pub(super) fn delete(&mut self, store: &impl Store, name: &str) -> Result<(), String> {
+            let mut next = Self::default().all(store)?.clone();
+            if next.remove(name).is_some() { self.keep(store, next)?; }
+            store.delete(name)
+        }
+        fn keep(&mut self, store: &impl Store, next: BTreeMap<String, String>) -> Result<(), String> {
+            store.write(ALL, &serde_json::to_string(&next).map_err(|e| e.to_string())?)?;
+            self.0 = Some(next);
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    struct Keychain;
+    #[cfg(target_os = "macos")]
+    impl Store for Keychain {
+        fn read(&self, name: &str) -> Result<Option<String>, String> { super::each::read(name) }
+        fn write(&self, name: &str, value: &str) -> Result<(), String> { super::each::write(name, value) }
+        fn delete(&self, name: &str) -> Result<(), String> { super::each::delete(name) }
+    }
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    static HELD: Mutex<Together> = Mutex::new(Together(None));
+    #[cfg(target_os = "macos")]
+    fn held() -> std::sync::MutexGuard<'static, Together> { HELD.lock().unwrap_or_else(|e| e.into_inner()) }
+    #[cfg(target_os = "macos")]
+    pub(super) fn read(name: &str) -> Result<Option<String>, String> { held().read(&Keychain, name) }
+    #[cfg(target_os = "macos")]
+    pub(super) fn write(name: &str, value: &str) -> Result<(), String> { held().write(&Keychain, name, value) }
+    #[cfg(target_os = "macos")]
+    pub(super) fn delete(name: &str) -> Result<(), String> { held().delete(&Keychain, name) }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::{Cell, RefCell};
+        #[derive(Default)]
+        struct Pretend { items: RefCell<BTreeMap<String, String>>, refuses: Cell<bool>, writes: Cell<u32> }
+        impl Store for Pretend {
+            fn read(&self, name: &str) -> Result<Option<String>, String> {
+                if self.refuses.get() { return Err("no".into()); }
+                Ok(self.items.borrow().get(name).cloned())
+            }
+            fn write(&self, name: &str, value: &str) -> Result<(), String> {
+                if self.refuses.get() { return Err("no".into()); }
+                self.writes.set(self.writes.get() + 1);
+                self.items.borrow_mut().insert(name.into(), value.into());
+                Ok(())
+            }
+            fn delete(&self, name: &str) -> Result<(), String> { self.items.borrow_mut().remove(name); Ok(()) }
+        }
+        #[test]
+        fn old_entries_move_into_the_one() {
+            let store = Pretend::default();
+            store.write("account-session", "a").unwrap();
+            store.write("computer-1", "b").unwrap();
+            let mut held = Together::default();
+            assert_eq!(held.read(&store, "account-session").unwrap().as_deref(), Some("a"));
+            assert_eq!(held.read(&store, "computer-1").unwrap().as_deref(), Some("b"));
+            assert_eq!(held.read(&store, "computer-2").unwrap(), None);
+            assert_eq!(store.items.borrow().keys().collect::<Vec<_>>(), [ALL]);
+            // The next run finds both there.
+            let mut held = Together::default();
+            assert_eq!(held.read(&store, "computer-1").unwrap().as_deref(), Some("b"));
+            held.delete(&store, "computer-1").unwrap();
+            assert_eq!(Together::default().read(&store, "computer-1").unwrap(), None);
+            assert_eq!(Together::default().read(&store, "account-session").unwrap().as_deref(), Some("a"));
+        }
+        #[test]
+        fn a_refusal_loses_nothing() {
+            let store = Pretend::default();
+            store.write("account-session", "a").unwrap();
+            store.refuses.set(true);
+            let mut held = Together::default();
+            assert!(held.read(&store, "account-session").is_err());
+            assert!(held.write(&store, "x", "y").is_err());
+            store.refuses.set(false);
+            assert_eq!(held.read(&store, "account-session").unwrap().as_deref(), Some("a"));
+        }
+        #[test]
+        fn two_windows_keep_each_others_changes() {
+            let store = Pretend::default();
+            let (mut one, mut two) = (Together::default(), Together::default());
+            one.write(&store, "a", "1").unwrap();
+            assert_eq!(two.read(&store, "a").unwrap().as_deref(), Some("1"));
+            one.write(&store, "b", "2").unwrap();
+            two.write(&store, "c", "3").unwrap();
+            assert_eq!(Together::default().all(&store).unwrap().len(), 3);
+        }
+        #[test]
+        fn saving_the_same_again_writes_nothing() {
+            let store = Pretend::default();
+            let mut held = Together::default();
+            for _ in 0..3 { held.write(&store, "x", "y").unwrap(); }
+            assert_eq!(store.writes.get(), 1);
+        }
     }
 }
 pub fn save(name: &str, value: &str) -> Result<(), String> {

@@ -33,6 +33,11 @@ pub struct Gate {
     /// One moment at which the compositor takes the window's picture, and the time between two.
     latch: AtomicU64,
     period: AtomicU64,
+    /// Refreshes each picture stays up: two for 60 pictures a second on a 120 Hz display, when the person
+    /// wants even motion. Otherwise one, and 0 counts as one.
+    every: AtomicU64,
+    /// A refresh is counted just after the compositor took its picture (trial.rs).
+    pub at_latch: AtomicBool,
     /// For the log.
     pub display: AtomicU32,
     pub measured: AtomicU64,
@@ -56,12 +61,19 @@ impl Gate {
     pub fn tick(&self, now: u64) -> bool {
         self.ticked_at.store(now, SeqCst);
         step();
-        self.ticks.fetch_add(1, SeqCst);
+        let tick = self.ticks.fetch_add(1, SeqCst) + 1;
+        step();
+        // Not this one's turn yet: the wake stays for the next refresh.
+        if self.every.load(SeqCst) > 1 && !self.due(tick, self.shown.load(SeqCst)) { return false; }
         step();
         let draw = self.wake.swap(false, SeqCst);
         if draw { self.woken_at.store(now, SeqCst); }
         draw
     }
+
+    /// The picture taken out at refresh `shown` has been up long enough at refresh `tick`.
+    fn due(&self, tick: u64, shown: u64) -> bool { tick.wrapping_sub(shown) >= self.every.load(SeqCst).max(1) }
+    pub fn every(&self, refreshes: u64) { self.every.store(refreshes, SeqCst); }
 
     /// A picture was queued. Returns whether to draw the window now; if not, the next refresh does.
     pub fn arrived(&self, now: u64) -> bool {
@@ -69,13 +81,13 @@ impl Gate {
         step();
         let shown = self.shown.load(SeqCst);
         step();
-        if self.ticks.load(SeqCst) != shown { return true; }
+        if self.due(self.ticks.load(SeqCst), shown) { return true; }
         step();
         self.wake.store(true, SeqCst);
         // A refresh between the check and the line above saw nothing to draw. Whichever of the
         // two takes the wake back asks for the frame, so it is asked for once.
         step();
-        self.ticks.load(SeqCst) != shown && { step(); self.wake.swap(false, SeqCst) }
+        self.due(self.ticks.load(SeqCst), shown) && { step(); self.wake.swap(false, SeqCst) }
     }
 
     /// The window has a picture to show. The caller holds the queue's lock, as [`Gate::arrived`]'s
@@ -85,11 +97,11 @@ impl Gate {
         // Only the window writes `shown`, so it can't change here.
         let shown = self.shown.load(SeqCst);
         step();
-        if self.ticks.load(SeqCst) != shown { return Turn::Open; }
+        if self.due(self.ticks.load(SeqCst), shown) { return Turn::Open; }
         step();
         self.wake.store(true, SeqCst);
         step();
-        if self.ticks.load(SeqCst) != shown { Turn::Open } else { Turn::Held }
+        if self.due(self.ticks.load(SeqCst), shown) { Turn::Open } else { Turn::Held }
     }
 
     /// A picture was taken out. `more`: another waits for the next refresh. Returns when a refresh
