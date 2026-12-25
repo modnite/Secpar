@@ -1631,24 +1631,6 @@ Not yet verified on real hardware: the frozen picture fix on a real Intel host a
 Windows host, a phone's H.264 camera, a USB webcam on a phone, echo removal in a room, two cameras on
 a Linux host and a laptop camera behind libcamera.
 
-<<<<<<< HEAD
-## 2026-12-25: 4.4.3
-
-PRs 175, 177, 178 and 183. The full lists are in those pull requests.
-
-- Long distances: hosts keep sent frames long enough to answer a far client's resend request, resends
-  stay within a fifth of the bitrate, and desktop clients decode a repaired run of frames instead of
-  asking for a key frame. Path changes start the bitrate figures afresh.
-- Several viewers: remote viewers take turns on the upload, and each has its own control queue.
-- Android: a stalled decoder is opened again, a silent connection is found again, Bluetooth sound,
-  touchpads and controllers.
-- Intel hosts: bitrate changes without a key frame, recovery after a graphics driver restart, and
-  low-power encoders on Linux.
-
-Known: with 12% random loss the longest simulated freeze is 750 ms instead of 452, and a 3 Mbps link
-gets no picture. Checked with unit tests and simulations only. Not run on a phone, a real Intel GPU or
-a real long-distance connection.
-
 ## 2026-12-24: Intel hosts, second round
 
 Windows
@@ -1670,4 +1652,20 @@ Linux
 
 Checked with unit tests, a simulated Intel runtime and pretend VA encoders. CI compiles
 the Windows host but does not run its own tests. Nothing here has run on a real Intel GPU.
->>>>>>> origin/main
+
+## 2026-12-25: 4.4.3
+
+PRs 175, 177, 178 and 183. The full lists are in those pull requests.
+
+- Long distances: hosts keep sent frames long enough to answer a far client's resend request, resends
+  stay within a fifth of the bitrate, and desktop clients decode a repaired run of frames instead of
+  asking for a key frame. Path changes start the bitrate figures afresh.
+- Several viewers: remote viewers take turns on the upload, and each has its own control queue.
+- Android: a stalled decoder is opened again, a silent connection is found again, Bluetooth sound,
+  touchpads and controllers.
+- Intel hosts: bitrate changes without a key frame, recovery after a graphics driver restart, and
+  low-power encoders on Linux.
+
+Known: with 12% random loss the longest simulated freeze is 750 ms instead of 452, and a 3 Mbps link
+gets no picture. Checked with unit tests and simulations only. Not run on a phone, a real Intel GPU or
+a real long-distance connection.
