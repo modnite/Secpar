@@ -1713,4 +1713,9 @@ phone, with Bluetooth, a stylus, or through a real graphics reset.
   processor encodes.
 - Formats that were too slow or failed are remembered for a week, as on Windows.
 
+Linux hosts keep VA encoders that stopped, as closing one ends the app on Intel's driver. A later stream
+with the same source, size and encoder now takes one over instead of opening another, so the limit of
+eight a session is no longer used up by reconnecting or by going back to an earlier size. One that does
+not start again within a second is left alone, and new ones are opened from then on.
+
 Checked with unit tests and the software encoder. Not run on a real slow graphics chip.
