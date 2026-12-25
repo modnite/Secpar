@@ -128,9 +128,9 @@ struct Stream {
     void* enc;
     uint64_t stamp = 0;
     std::vector<Frame> out;
-    explicit Stream(unsigned codec = 1) {
+    explicit Stream(unsigned codec = 1, unsigned kbps = 8000) {
         int status = 0;
-        enc = secpar_qsv_open(&device, codec, 1920, 1080, 60, 8000, 1, true, &status);
+        enc = secpar_qsv_open(&device, codec, 1920, 1080, 60, kbps, 1, true, &status);
         CHECK(enc && status >= 0);
     }
     ~Stream() { secpar_qsv_close(enc); }
@@ -233,6 +233,18 @@ static void the_bitrate_follows_the_link() {
     CHECK(enc && secpar_qsv_bitrate(enc, 150000) == 0 && rt.kbps > 149990 && secpar_qsv_bitrate(enc, 13000) == 0 && rt.kbps > 12990);
     secpar_qsv_close(enc);
 }
+static void a_low_bitrate_makes_room_at_the_first_raise() {
+    rt = {};
+    Stream s(1, 3000); s.frames(5);
+    CHECK(secpar_qsv_bitrate(s.enc, 1500) == 0 && secpar_qsv_bitrate(s.enc, 3000) == 0);
+    CHECK(secpar_qsv_bitrate(s.enc, 3300) < 0 && secpar_qsv_renew(s.enc, 3300) == 0);
+    s.frames(5);
+    CHECK(s.out[5].key && rt.kbps == 3300);
+    CHECK(secpar_qsv_bitrate(s.enc, 6600) == 0);
+    s.frames(5);
+    for (size_t i = 6; i < s.out.size(); i++) CHECK(!s.out[i].key);
+    CHECK(s.out.size() == 15 && rt.kbps == 6600);
+}
 static void a_runtime_that_never_changes_the_bitrate_still_streams() {
     for (unsigned codec : {1u, 2u}) {
         rt = {}; rt.refuse_rates = true;
@@ -281,6 +293,7 @@ int main() {
     a_new_bitrate_during_a_sweep_leaves_the_band_whole();
     a_loss_during_a_sweep_gets_a_whole_sweep();
     the_bitrate_follows_the_link();
+    a_low_bitrate_makes_room_at_the_first_raise();
     a_runtime_that_never_changes_the_bitrate_still_streams();
     a_busy_gpu_is_waited_for();
     a_frame_that_never_comes_out_does_not_hold_the_stream();

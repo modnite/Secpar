@@ -167,17 +167,21 @@ struct Encoder {
     /// The highest bitrate this encoder takes. The runtime refuses a reset that changes the buffer's
     /// size or the delay, so both are set once, for this rate, and stay as they are under every other.
     unsigned most_kbps = 0;
+    /// The buffer is for the opening bitrate alone. H.264 with few bits for its size starts that way:
+    /// room for a raise costs it a little picture in the first second. The first raise makes the room.
+    bool tight = false;
+    void room_for(unsigned kbps) { most_kbps = control == Rate::Fixed || tight ? kbps : kbps * 2; }
 
     /// Bitrates above 65535 kbps need the multiplier (the fields are 16 bits).
     void rate(unsigned kbps) {
-        const bool fixed = control == Rate::Fixed; // opened for this very rate, with room for no other
+        const bool exact = control == Rate::Fixed || tight;
         // Two frames, and the least HEVC takes.
-        const unsigned buffer_kb = fixed ? std::max(most_kbps * 2 / fps / 8, 3u) : (most_kbps / fps / 8 + 1) * 2 + 1;
+        const unsigned buffer_kb = exact ? std::max(most_kbps * 2 / fps / 8, 3u) : (most_kbps / fps / 8 + 1) * 2 + 1;
         const unsigned multiplier = std::max(most_kbps, buffer_kb) / 65536 + 1;
         par.mfx.BRCParamMultiplier = static_cast<mfxU16>(multiplier);
         par.mfx.TargetKbps = par.mfx.MaxKbps = static_cast<mfxU16>(kbps / multiplier);
         par.mfx.BufferSizeInKB = static_cast<mfxU16>(buffer_kb / multiplier);
-        par.mfx.InitialDelayInKB = static_cast<mfxU16>(buffer_kb / multiplier / (fixed ? 1 : 2));
+        par.mfx.InitialDelayInKB = static_cast<mfxU16>(buffer_kb / multiplier / (exact ? 1 : 2));
     }
 
     void params(unsigned kbps, unsigned target_usage, bool with_refresh) {
@@ -271,7 +275,9 @@ struct Encoder {
                    unsigned preset, bool want_refresh, bool fallback, Rate with) {
         if (kind < 1 || kind > 3 || !width || !height || !rate_fps || !kbps) return MFX_ERR_INVALID_VIDEO_PARAM;
         codec = kind; w = width; h = height; fps = rate_fps; kbps_now = kbps;
-        control = with; most_kbps = with == Rate::Fixed ? kbps : kbps * 2;
+        control = with;
+        tight = kind == 1 && kbps * 1000.0 < 0.04 * width * height * rate_fps; // 5 Mbps at 1080p60
+        room_for(kbps);
         // P1 (fastest) to P7 (best quality); oneVPL counts the other way, 7 fastest.
         target_usage = 8 - std::min(std::max(preset, 1u), 7u);
         // Without low power, two frames in flight let the GPU start the next while it finishes
@@ -352,7 +358,8 @@ struct Encoder {
             if (status < MFX_ERR_NONE) return status;
             for (const unsigned index : queued) if ((status = wait(outputs[index])) != MFX_ERR_NONE) return status;
             MFXVideoENCODE_Close(session);
-            most_kbps = control == Rate::Fixed ? kbps : kbps * 2;
+            tight = false;
+            room_for(kbps);
             if ((status = start(kbps)) < MFX_ERR_NONE) return status;
         }
         kbps_now = kbps;
