@@ -503,6 +503,42 @@ class ReceiverTest {
         assertEquals(4, tested.size)
     }
 
+    @Test fun aRelayedStreamMovesToTheShorterRelayedWay() {
+        val own = java.net.InetSocketAddress("192.0.2.1", 47800)
+        val theirs = Way(java.net.InetSocketAddress("198.51.100.7", 5000), 0)
+        var last: Way? = null
+        val moved = mutableListOf<Way>()
+        var asked = 0
+        val pt = object : Transport {
+            override fun send(b: ByteArray) {}
+            override fun receive(buf: ByteArray, timeoutMs: Int) = -1
+            override fun close() {}
+            override fun directPaths() = listOf(own)
+            override fun relayedWays() = if (moved.isEmpty()) listOf(theirs) else emptyList()
+            override fun lastWay() = last
+            override fun switchWay(way: Way) { moved += way }
+            override fun considerRelay(currentMs: Int) { asked = currentMs }
+        }
+        val rx = Receiver(pt, Crypt(key, 99), object : ReceiverListener { override fun onFrame(f: Frame) {} }, clock = { 0 })
+        rx.pathTest = true
+        var seq = 0
+        fun reply(flags: Int, way: Way, ms: Int, now: Long) {
+            last = way
+            val pkt = host.seal(Crypt.HOST_TO_PHONE, Header(Prs.PROBE, flags = flags, seq = seq++), ByteBuffer.allocate(16).putLong(1).putLong(now - ms * 1_000).array())
+            rx.onPacket(pkt, pkt.size, now)
+        }
+        var now = 11_000_000L
+        for (i in 0 until 7) {
+            rx.step(now)
+            assertEquals("five answered rounds first", i >= 5, moved.isNotEmpty())
+            reply(0, Way(own, 1), 80, now)
+            if (moved.isEmpty()) reply(Prs.PATH_TEST, theirs, 60, now)
+            now += 1_000_000
+        }
+        assertEquals(listOf(theirs), moved)
+        assertEquals(80, asked)
+    }
+
     @Test fun punchingGapsBeforeVideoAreNotLoss() {
         r.step(0)
         // the host punched to other addresses: seqs 0..49 went elsewhere, one PROBE reached us

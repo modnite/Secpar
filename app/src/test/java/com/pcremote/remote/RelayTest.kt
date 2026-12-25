@@ -75,6 +75,34 @@ class RelayTest {
         assertNotEquals(null, s.turn)
     }
 
+    @Test fun aRelayOnAShorterWayOpensBesideOursAndTakesOver() {
+        val hosts = socket()
+        val far = InetSocketAddress("198.51.100.1", 4000)
+        val s = PeerSocket().also { open += AutoCloseable(it::close) }
+        val (first, second) = Relay(1007) to Relay(1008)
+        s.setTargets(listOf(far)); s.addHostRelay(InetSocketAddress(local, hosts.localPort)); s.relayPaths = true
+        packet().let { hosts.send(DatagramPacket(it, it.size, InetSocketAddress(local, s.localPort))) }
+        s.receive(ByteArray(2048), 2_000); s.confirm()
+        assertEquals(1007, s.openRelay(first.server)?.port)
+        assertEquals(listOf(com.pcremote.prs.Way(far, 1)), s.relayedWays())
+        s.near = listOf(second.server to 10); s.hostTimes = mapOf("127.0.0.1:${second.server.port}" to 20)
+        s.considerRelay(40)
+        assertEquals("not clearly shorter", 0, second.types.size)
+        s.considerRelay(50)
+        val way = com.pcremote.prs.Way(far, 2)
+        val until = System.nanoTime() + 5_000_000_000
+        while (way !in s.relayedWays() && System.nanoTime() < until) Thread.sleep(10)
+        while (second.count(StunMsg.CHANNEL_BIND) == 0 && System.nanoTime() < until) Thread.sleep(10)
+        var told: Int? = null
+        s.beforeRelay = { told = s.relayAddress?.port }
+        s.switchWay(way)
+        assertEquals(1008, told); assertTrue(s.viaRelay); assertEquals("Relay", s.route.value)
+        Thread.sleep(50)
+        s.send(packet())
+        while (second.data.get() == 0 && System.nanoTime() < until) Thread.sleep(10)
+        assertEquals(1, second.data.get()); assertEquals(0, first.data.get())
+    }
+
     @Test fun aRefreshThatFailedIsTriedAgainSoon() {
         val relay = Relay(1003) { type, n -> type == StunMsg.REFRESH && n == 2 }
         val s = PeerSocket().also { open += AutoCloseable(it::close) }
@@ -100,7 +128,9 @@ class RelayTest {
     @Test fun aPickedCommunityRelayKeepsSecparsBehindIt() {
         val secpar = TurnServer("127.0.0.1", 9, "u", "p", "127.0.0.1", 443)
         val near = Relay(1006).server
-        assertEquals(near.copy(fallback = secpar), RelayPick.pick(secpar, listOf(near)))
+        val picked = RelayPick.pick(secpar, listOf(near))
+        assertEquals(near.copy(fallback = secpar), picked.copy(near = emptyList()))
+        assertEquals(listOf(near), picked.near.map { it.first })
     }
 
     @Test fun aChannelIsUsedOnlyOnceTheRelayConfirmedIt() {

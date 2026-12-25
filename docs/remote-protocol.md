@@ -81,6 +81,15 @@ The phone stores it with the paired PC.
   - Client: `{"t":"stream.cand","c":"ip:port","public":true}`. The host punches to it and permits it on its relay. It does not open a relay for it, which a `stream.cand` without `public` does.
   - Host: `{"t":"stream.cand","c":"ip:port","public":true,"session":N}`. It can arrive before the `stream.ready` it belongs to, so the client keeps it by `session`. A stream that runs through a relay tries the address at once.
   - Without both, each side waits for its public address as before, 2 s at most.
+- **IPv6, when IPv4 finds no direct way:** the host lists `ipv6`. A client reached from outside its
+  network that has no direct path 0.4 s after `stream.ready` (nothing answers, or a relay does) opens an
+  IPv6 socket and sends `{"t":"stream.cand","c":"[ip]:port","public":true}`. The host opens one too,
+  answers with its own address in the same message (without `session`), and sends five PROBEs in a
+  second, which lets the client's in through its router. From there it is a direct path like any other:
+  it is tested beside the relay and used when it is as good. Streams with a direct IPv4 path never do
+  this. Only a public address is sent, the one the system uses for outgoing connections (the temporary
+  one where it has one), and never one made from the network card's number. Relays stay on IPv4. The logs
+  of both ends say whether they had an address (`asks_ipv6`, `no_ipv6_here`, `host_ipv6`).
 - **Host punching:** until the first authenticated PROBE arrives, the host sends a PROBE to every phone candidate every 100 ms for 10 s. A new `stream.cand` restarts that window.
 - **Phone:**
   - sends PROBE to every host candidate, and to the agent's host address with the `port` from `stream.ready`, every 100 ms;
@@ -104,6 +113,21 @@ The phone stores it with the paired PC.
 Carrier NATs can give the same PC (or phone) a different public IP for different destinations. A TURN permission is per exact IP, so the relay must talk relay-to-relay. Cloudflare routes that internally.
 - **Phone:** without an authenticated packet for as long as above, the phone allocates (below) and sends `stream.cand` with its relayed address. If a direct path was found meanwhile, the allocation stays open unannounced, to time the relay. Reached through the Worker, the phone fetches its credentials before it asks for the stream, and keeps them for an hour per computer.
 - **Back to direct:** while the stream is relayed (through either side's relay) and the host lists `pathprobe`, the phone sends a path-test PROBE to each of the host's own candidates every second, every 5 s once ten rounds went unanswered. An address that answers three rounds in a row, with a median at most 30 % or 15 ms over the relay's, takes over.
+- **The shorter relayed way:** each end picks its relay by its own half of the way, and the first path to
+  answer gets the stream. On hosts that list `relaypaths` (they answer a path test the way it came), a
+  relayed client also tests the other relayed ways, every second at first and then every five: the
+  host's relay straight, and the host's own addresses through its own relay. One that is 15 ms or more
+  shorter by the middle of five round trips takes over. With its relay's `stream.cand` the host sends
+  `relays`: `[ip:port, ms]` for the community relays near it. When a community relay promises a whole
+  way 15 ms shorter than the stream has, the client opens it beside its own, tests it for 20 s, and moves
+  if it holds. A community relay may be at most 5 ms slower than Secpar's to be picked at the start (25
+  before 4.4.4).
+- **Leaving a direct path that loses packets:** while a direct path outside the local network loses 1% or
+  more, the client sends the same path-test PROBE over it and over its relay five times a second. After a
+  minute with at least 2% loss, pictures that resends could not save, and a relay that is clearly cleaner
+  and not much slower, the stream moves to the relay (streams above 20 Mbps stay: a relay carries less).
+  It returns once the direct path has been clean for a minute, and stays on the relay twice as long after
+  each return, up to 16 minutes. No change on the host. `Lossy` in the client crate and in the Android app.
 - **Host:** on the first `stream.cand` while it has no relay, the host fetches credentials (`/v1/turn?role=host`) and allocates on its stream socket. It then:
   1. permits every phone candidate;
   2. sends `{"t":"stream.cand","c":"<host relayed ip:port>"}` to the phone over the agent;

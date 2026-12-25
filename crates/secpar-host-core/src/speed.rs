@@ -130,6 +130,61 @@ impl Speed {
     }
 }
 
+/// How one encoder's full colour follows its bitrate. It needs about twice the bits: on a link that
+/// stays too thin for it the stream goes on in 4:2:0, instead of a soupy picture.
+#[derive(Debug, Default)]
+pub struct Thin {
+    /// Since when the bitrate has been too low for full colour.
+    since: Option<Instant>,
+    /// That turned full colour off, and since when the bitrate has had room for it again.
+    off: bool,
+    wide_since: Option<Instant>,
+    /// How often a thin link has taken full colour away; each time it waits longer to come back.
+    drops: u32,
+}
+
+impl Thin {
+    /// Whether full colour should go (false) or come back (true) at `kbps`. The same answer comes
+    /// again until [`Thin::changed`]. `full`: it is on. `allowed`: its viewers want it and nothing
+    /// else keeps it off.
+    ///
+    /// A dip (a Wi-Fi hiccup) shouldn't cost full colour for the rest of the stream: it comes back
+    /// once the bitrate has 10% to spare. Each switch restarts the encoder with a key frame, so a
+    /// link that keeps dipping (weak Wi-Fi) waits 60 s the first time, then 2, 4 and at most 8 minutes.
+    pub fn review(&mut self, full: bool, allowed: bool, kbps: u32, size: (u32, u32), fps: u32, now: Instant) -> Option<bool> {
+        let least = crate::bitrate::full_colour_kbps(size, fps);
+        let long = |since: &mut Option<Instant>, most| now.saturating_duration_since(*since.get_or_insert(now)) >= most;
+        if full {
+            if kbps >= least {
+                self.since = None;
+                return None;
+            }
+            return long(&mut self.since, Duration::from_secs(5)).then_some(false);
+        }
+        if !self.off || !allowed || (kbps as u64) * 100 < least as u64 * 110 {
+            self.wide_since = None;
+            return None;
+        }
+        long(&mut self.wide_since, colour_back_after(self.drops)).then_some(true)
+    }
+
+    /// The switch [`Thin::review`] asked for was made. One to full colour that failed counts as
+    /// another drop (`changed(false)`), so it is tried less often.
+    pub fn changed(&mut self, full: bool) {
+        *self = Thin { off: !full, drops: self.drops + !full as u32, ..Thin::default() };
+    }
+
+    /// Full colour was chosen or taken away for another reason.
+    pub fn restart(&mut self) {
+        *self = Thin { drops: self.drops, ..Thin::default() };
+    }
+
+    /// A thin link keeps full colour off.
+    pub fn off(&self) -> bool {
+        self.off
+    }
+}
+
 /// How long there must be room before full colour comes back after its `drops`-th loss.
 pub fn colour_back_after(drops: u32) -> Duration {
     Duration::from_secs(60u64 << drops.saturating_sub(1).min(3))
@@ -175,11 +230,16 @@ impl Colour {
     }
 }
 
-/// Whether one more encoder like the `running` ones, which take `each` per picture together, still
-/// fits in a frame. Unknown (zero): it is tried.
-pub fn room_for_another(each: Duration, running: usize, fps: u32) -> bool {
-    let all = each / running.max(1) as u32 * (running as u32 + 1);
-    !crate::lanes::overloaded(all, frame(fps))
+/// Whether an encoder for `one` more pixels a picture still fits in a frame beside those for
+/// `running`, which take `each` per picture together. Unknown (zero): it is tried.
+pub fn room_for_another(each: Duration, running: &[u64], one: u64, fps: u32) -> bool {
+    let all: u64 = running.iter().sum();
+    if all == 0 {
+        return true;
+    }
+    // A small picture takes less time, but not in proportion.
+    let one = one.max(all / running.len().max(1) as u64 / 3);
+    !crate::lanes::overloaded(each.mul_f64((all + one) as f64 / all as f64), frame(fps))
 }
 
 #[cfg(test)]
@@ -195,6 +255,41 @@ mod tests {
     }
     fn sharp(fps: u32) -> Now {
         Now { asked: 60, fps, notch: 0, notches: 3, smooth: false }
+    }
+
+    #[test]
+    fn full_colour_leaves_a_thin_link_and_comes_back() {
+        let (mut thin, t0, size) = (Thin::default(), Instant::now(), (1920, 1080));
+        let least = crate::bitrate::full_colour_kbps(size, 60);
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // A dip of four seconds costs nothing.
+        assert_eq!(thin.review(true, true, least - 1, size, 60, at(0)), None);
+        assert_eq!(thin.review(true, true, least - 1, size, 60, at(4)), None);
+        assert_eq!(thin.review(true, true, least, size, 60, at(5)), None);
+        assert_eq!(thin.review(true, true, least - 1, size, 60, at(6)), None);
+        for _ in 0..2 {
+            assert_eq!(thin.review(true, true, least - 1, size, 60, at(11)), Some(false), "until it is done");
+        }
+        thin.changed(false);
+        assert!(thin.off());
+        // It comes back after a minute with a tenth to spare, and only if it may.
+        assert_eq!(thin.review(false, true, least, size, 60, at(100)), None);
+        assert_eq!(thin.review(false, true, least * 2, size, 60, at(200)), None);
+        assert_eq!(thin.review(false, false, least * 2, size, 60, at(230)), None);
+        assert_eq!(thin.review(false, true, least * 2, size, 60, at(240)), None);
+        assert_eq!(thin.review(false, true, least * 2, size, 60, at(299)), None);
+        assert_eq!(thin.review(false, true, least * 2, size, 60, at(300)), Some(true));
+        thin.changed(true);
+        // The next time it waits twice as long.
+        thin.review(true, true, 1, size, 60, at(400));
+        assert_eq!(thin.review(true, true, 1, size, 60, at(405)), Some(false));
+        thin.changed(false);
+        thin.review(false, true, least * 2, size, 60, at(500));
+        assert_eq!(thin.review(false, true, least * 2, size, 60, at(619)), None);
+        assert_eq!(thin.review(false, true, least * 2, size, 60, at(620)), Some(true));
+        // Off for another reason: not this one's to bring back.
+        thin.restart();
+        assert_eq!(thin.review(false, true, least * 2, size, 60, at(2000)), None);
     }
 
     #[test]
@@ -293,9 +388,11 @@ mod tests {
 
     #[test]
     fn a_second_encoder_only_where_it_fits() {
-        assert!(room_for_another(Duration::ZERO, 1, 60));
-        assert!(room_for_another(5 * MS, 1, 60));
-        assert!(!room_for_another(9 * MS, 1, 60));
-        assert!(!room_for_another(9 * MS, 2, 60));
+        assert!(room_for_another(Duration::ZERO, &[9], 9, 60));
+        assert!(room_for_another(5 * MS, &[9], 9, 60));
+        assert!(!room_for_another(9 * MS, &[9], 9, 60));
+        assert!(!room_for_another(9 * MS, &[9, 9], 9, 60));
+        // A phone's small picture beside a big one, and the other way round.
+        assert!(room_for_another(8 * MS, &[90], 10, 60) && !room_for_another(5 * MS, &[10], 90, 60));
     }
 }

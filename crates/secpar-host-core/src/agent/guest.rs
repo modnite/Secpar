@@ -115,6 +115,15 @@ pub enum Recheck {
 pub(crate) struct GuestState {
     pub owner_streams: AtomicUsize,
     sessions: Mutex<Vec<(String, Gate)>>,
+    /// Friends whose control connection dropped while they were streaming.
+    kept: Mutex<Vec<Kept>>,
+}
+
+/// A friend's session between two control connections. The lease watcher in `link` goes on.
+pub(crate) struct Kept {
+    pub admission: Arc<GuestAdmission>,
+    pub pass: Pass,
+    pub link: Link,
 }
 
 impl GuestState {
@@ -143,12 +152,12 @@ impl GuestState {
             gate.close_because(reason);
         }
     }
-    /// Ends preview sessions to make room: all of this friend's own, or one of anybody's when `guest` is None.
-    /// True when one was ended.
-    pub fn evict_preview(&self, guest: Option<&str>) -> bool {
+    /// Ends previews and streams kept for a friend who is away to make room: all of this friend's own, or one of anybody's when `guest` is None.
+    /// Only a real connection takes the place of a kept stream (`kept_too`). True when one was ended.
+    pub fn evict_idle(&self, guest: Option<&str>, kept_too: bool) -> bool {
         let mut any = false;
         for (g, gate) in self.sessions.lock().unwrap().iter() {
-            if gate.is_preview() && gate.is_open() && guest.is_none_or(|w| w == g) {
+            if (gate.is_preview() || kept_too && gate.away()) && gate.is_open() && guest.is_none_or(|w| w == g) {
                 gate.close_because("replaced");
                 any = true;
                 if guest.is_none() {
@@ -165,6 +174,60 @@ impl GuestState {
             }
         }
     }
+}
+
+/// Keeps a friend's stream for a while after its control connection dropped.
+pub(crate) fn keep(ctx: &Arc<Ctx>, kept: Kept) {
+    let (gate, guest) = (kept.pass.gate.clone(), kept.pass.guest.clone());
+    ctx.guest.kept.lock().unwrap().push(kept);
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = gate.closed() => {}
+            _ = tokio::time::sleep(crate::parking::PARK_FRIEND) => {}
+        }
+        // Not there any more: the friend is back.
+        if let Some(kept) = take(&ctx, &gate) {
+            ctx.handlers.guest_gone(&guest);
+            drop(kept);
+        }
+    });
+}
+
+fn take(ctx: &Ctx, gate: &Gate) -> Option<Kept> {
+    let mut kept = ctx.guest.kept.lock().unwrap();
+    let at = kept.iter().position(|k| k.pass.gate.same(gate))?;
+    Some(kept.remove(at))
+}
+
+/// The session a friend's app comes back to. The account is asked again whether they still may.
+pub(crate) async fn returning(ctx: &Arc<Ctx>, word: &str) -> Option<Kept> {
+    let gate = ctx.guest.sessions.lock().unwrap().iter().map(|(_, g)| g).find(|g| g.return_word() == Some(word)).cloned()?;
+    let mut kept = None;
+    for _ in 0..80 {
+        kept = take(ctx, &gate);
+        if kept.is_some() || !gate.is_open() {
+            break;
+        }
+        // The old connection may look alive from here: it ends now, and the stream waits.
+        gate.leave();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let kept = kept?;
+    let refused = if ctx.handlers.guest_locked() {
+        Some("locked")
+    } else {
+        matches!(kept.admission.recheck(&kept.pass).await, Recheck::Revoked).then_some("revoked")
+    };
+    if let Some(why) = refused {
+        gate.close_because(why);
+    }
+    if !gate.is_open() {
+        ctx.handlers.guest_gone(&kept.pass.guest);
+        return None;
+    }
+    gate.set_away(false);
+    Some(kept)
 }
 
 /// Registration of one running friend session. Dropping it ends everything it started.
@@ -197,6 +260,7 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         self.gate.close_because("ended");
+        self.gate.set_away(false);
         self.watcher.abort();
         self.ctx.guest.sessions.lock().unwrap().retain(|(_, g)| !g.same(&self.gate));
         if self.gate.was_announced() {
@@ -321,7 +385,9 @@ pub(crate) fn caps(all: &[String], gate: &Gate) -> Vec<String> {
             c if c.starts_with("pad.") => gate.has("gamepad"),
             "thumb" => gate.view(),
             // Path-test probes: part of streaming, so with view.
-            "pathprobe" | "liverate" | "latecand" => gate.view(),
+            "pathprobe" | "relaypaths" | "ipv6" | "liverate" | "latecand" => gate.view(),
+            // A change of networks needs a control connection that can come back.
+            "roam" => gate.view() && gate.return_word().is_some(),
             "pen" => gate.mouse(),
             _ => false,
         })

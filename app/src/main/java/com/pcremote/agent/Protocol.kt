@@ -32,11 +32,16 @@ sealed interface Msg {
     /** That request was answered or ran out. */
     @Serializable @SerialName("nearby.done") data class NearbyDone(val id: String) : Msg
     @Serializable @SerialName("nearby.answer") data class NearbyAnswer(val id: String, val allow: Boolean) : Msg
-    /** First frame of a friend's socket: the one-time grant from the account service. */
-    @Serializable @SerialName("guest") data class Guest(val grant: String, val device: String? = null) : Msg {
+    /**
+     * First frame of a friend's socket: the one-time grant from the account service. [keep]: this app can
+     * come back to a stream whose connection dropped. [back]: it does, with the word from its `welcome`.
+     */
+    @Serializable @SerialName("guest") data class Guest(val grant: String, val device: String? = null, val keep: Boolean? = null, val back: String? = null) : Msg {
         override fun toString() = "Guest(redacted)"
     }
-    @Serializable @SerialName("welcome") data class Welcome(val v: Int = 1, val pc: PcInfo, val caps: List<String>, val locked: Boolean = false) : Msg
+    @Serializable @SerialName("welcome") data class Welcome(val v: Int = 1, val pc: PcInfo, val caps: List<String>, val locked: Boolean = false, val back: String? = null) : Msg {
+        override fun toString() = "Welcome($pc, $caps, locked=$locked)"
+    }
     @Serializable @SerialName("error") data class Error(val code: String, val msg: String = "", val of: String? = null) : Msg
     @Serializable @SerialName("ok") data class Ok(val of: String? = null) : Msg
 
@@ -144,6 +149,8 @@ sealed interface Msg {
         val public: Boolean = false,
         /** The stream it belongs to, from the computer: it may arrive before that stream's [StreamReady]. */
         val session: Long? = null,
+        /** With the computer's relay: `[ip:port, ms]` for the community relays near it. */
+        val relays: List<kotlinx.serialization.json.JsonArray> = emptyList(),
     ) : Msg
     @Serializable @SerialName("remote") data class Remote(val url: String, val dev: String, val ticket: String) : Msg
     @Serializable @SerialName("stream.stop") data object StreamStop : Msg

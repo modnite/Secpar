@@ -214,6 +214,8 @@ fun StreamScreen(
                 } },
                 guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
                 pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true,
+                relayPaths = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("relaypaths") == true,
+                ipv6 = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("ipv6") == true,
                 camSpare = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("camspare") == true,
                 roams = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("roam") == true,
                 cam264 = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("cam264") == true,
@@ -320,8 +322,10 @@ fun StreamScreen(
             if (m is Msg.Access) AccessNotice.of(m)?.let { toolbar.notice = it }
             if (m is Msg.StreamCand) {
                 val of = m.session
-                if (!m.public) pipe?.addCandidate(m.c)
-                else if (of != null) {
+                if (!m.public) pipe?.addCandidate(m.c, m.relays)
+                // Its IPv6 address, in answer to ours: only the running stream asked for it.
+                else if (of == null) pipe?.addPublic(m.c)
+                else {
                     if (hostPublic.size >= 16) hostPublic.removeAt(0)
                     hostPublic.add(of to m.c)
                     pipe?.takeIf { it.session == of }?.addPublic(m.c)

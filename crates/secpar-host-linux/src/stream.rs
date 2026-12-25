@@ -157,7 +157,7 @@ impl Shared {
         true
     }
     /// A path-test PROBE's answer, to where it came from and marked the same way.
-    fn probe_reply_to(&self, to: SocketAddr, echo: &[u8]) {
+    fn probe_reply_to(&self, to: SocketAddr, echo: &[u8], relayed: bool) {
         let mut h = header(Type::Probe, 0);
         h.flags = secpar_stream::header::PATH_TEST;
         h.seq = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -165,7 +165,7 @@ impl Shared {
         reply[..8].copy_from_slice(&now_us().to_be_bytes());
         reply[8..].copy_from_slice(echo);
         let pkt = self.crypt.seal(Dir::HostToPhone, &h, &reply);
-        self.link.transmit(&self.socket, to, &pkt);
+        self.link.answer(&self.socket, to, &pkt, relayed);
     }
     fn probe_to(&self, peer: SocketAddr) {
         let mut h = header(Type::Probe, 0);
@@ -368,7 +368,7 @@ async fn open_capture(portal: &Arc<Portal>, options: &Options, codecs: Vec<Strin
         "hevc" => Codec::Hevc,
         _ => return Err("Unsupported negotiated codec".into()),
     };
-    let info = group::Info { codec, codec_name, size: capture.size(), fps: capture.fps(), packed: capture.packed(), no_colour: chroma444 && !capture.packed(), known_slow, software: busy::software(capture.encoder_name()) };
+    let info = group::Info { codec, codec_name, size: capture.size(), native: capture.native(), fps: capture.fps(), packed: capture.packed(), no_colour: chroma444 && !capture.packed(), known_slow, software: busy::software(capture.encoder_name()) };
     Ok((capture, info))
 }
 impl Stream {
@@ -413,8 +413,11 @@ impl Stream {
         let (capture, info) = match &join {
             // Its own encoder carries its own colour; the video thread says so if it turns out otherwise.
             Some((_, info)) => {
+                let mut info = info.clone();
+                info.packed = false;
+                group::own_picture(&mut info, (options.width, options.height), options.fps);
                 let (packed, _) = secpar_host_core::bitrate::full_colour_for(options.chroma444, options.kbps, info.size, info.fps, info.no_colour);
-                (None, group::Info { packed, ..info.clone() })
+                (None, group::Info { packed, ..info })
             }
             None => {
                 secpar_host_core::known::on(&busy::gpus(&options.encoder));
@@ -463,7 +466,7 @@ impl Stream {
             move |a: SocketAddr| {
                 if shared.upgrade().is_some_and(|s| !s.stop.load(Ordering::Relaxed)) {
                     eprintln!("secpar: stream: public address {a} after {} ms", gather_started.elapsed().as_millis());
-                    out.send(ServerMsg::StreamCand { c: a.to_string(), public: true, session: Some(session) });
+                    out.send(ServerMsg::StreamCand { c: a.to_string(), public: true, session: Some(session), relays: vec![] });
                 }
             }
         };
@@ -510,7 +513,7 @@ impl Stream {
                     break;
                 }
                 // Keys and buttons don't stay down for a device that went silent.
-                let quiet = input_shared.quiet.load(Ordering::Relaxed);
+                let quiet = input_shared.quiet.load(Ordering::Relaxed) || input_gate.as_ref().is_some_and(|g| g.away());
                 if quiet && !let_go {
                     target.release_all().await;
                 }
@@ -593,9 +596,6 @@ impl Stream {
                 let Some((h, p)) = rx_shared.crypt.open(Dir::PhoneToHost, pkt) else {
                     continue;
                 };
-                if relayed.is_some() {
-                    rx_shared.link.mark_relayed(from);
-                }
                 if h.typ != Type::Probe && *rx_shared.peer.lock().unwrap() != Some(from) {
                     continue;
                 }
@@ -607,12 +607,13 @@ impl Stream {
                 match h.typ {
                     Type::Probe if p.len() >= 16 && h.flags & secpar_stream::header::PATH_TEST != 0 => {
                         // A client timing another path: answer there, the stream stays put.
-                        rx_shared.probe_reply_to(from, &p[..8]);
+                        rx_shared.probe_reply_to(from, &p[..8], relayed.is_some());
                     }
                     // One that a slower path held up would move the stream back to it.
                     Type::Probe if p.len() >= 16 && probe_seq.is_none_or(|s| h.seq > s) => {
                         probe_seq = Some(h.seq);
-                        if rx_shared.peer.lock().unwrap().replace(from) != Some(from) {
+                        let other_way = rx_shared.link.arrived(from, relayed.is_some());
+                        if rx_shared.peer.lock().unwrap().replace(from) != Some(from) || other_way {
                             eprintln!("secpar: stream: device answered from {from} ({})", if relayed.is_some() { "relay" } else { "direct" });
                             rx_shared.link.on_path(&rx_shared.socket, from);
                         }
@@ -663,6 +664,11 @@ impl Stream {
                             if let Some(t) = bitrate.on_report_counted(begun.elapsed(), loss, rtt, queue, host, packets) {
                                 rx_shared.kbps.store(t.kbps, Ordering::Relaxed);
                                 rx_shared.fec.store(t.fec, Ordering::Relaxed);
+                            }
+                            let has = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+                            let unseen = rx_shared.history.lock().unwrap().unseen(has, Duration::from_millis(rtt as u64), rx_shared.kbps.load(Ordering::Relaxed));
+                            if let Some(id) = unseen {
+                                rx_shared.resend(id, &[], |bytes| bitrate.may_resend(begun.elapsed(), bytes));
                             }
                         }
                     }
@@ -726,9 +732,7 @@ impl Stream {
                 reflexive,
             ),
         };
-        // A viewer that joins gets the size and frame rate already running. Its own wait here until it
-        // has the picture alone: it kept the first viewer's for good after that one had left.
-        let resize = Arc::new(Mutex::new(join.as_ref().map(|_| (options.width, options.height))));
+        let resize = Arc::new(Mutex::new(None));
         let rate = Arc::new(Mutex::new(None::<Rate>));
         // Its own thread paces this viewer's packets out, so a slow one never holds up the others.
         let (send, packets_rx) = std::sync::mpsc::sync_channel::<group::Outgoing>(3);
@@ -755,7 +759,8 @@ impl Stream {
             max_kbps: options.kbps,
             chroma444: options.chroma444,
             smooth: options.smooth,
-            fps_asked: join.is_some().then_some(options.fps),
+            fps_asked: None,
+            wants: ((options.width, options.height), options.fps),
             send,
             announced: ((width, height), info.packed, fps),
             started: false,
@@ -866,11 +871,36 @@ impl Stream {
     pub fn alive(&self) -> bool {
         !self.shared.stop.load(Ordering::Relaxed)
     }
+    /// The device found no direct way over IPv4 and offers its IPv6 address: both ends send at the
+    /// same moment, which opens each router's way in.
+    fn meet_over_six(&self, peer: SocketAddr) {
+        let stopped = Arc::downgrade(&self.shared);
+        let Some(ours) = self.shared.link.open_six(&self.shared.socket, move || stopped.upgrade().is_none_or(|s| s.stop.load(Ordering::Relaxed))) else {
+            eprintln!("secpar: stream: the device offers IPv6, this computer has none");
+            return;
+        };
+        eprintln!("secpar: stream: IPv6 {ours}, the device's {peer}");
+        self.shared.link.punch([peer], PUNCH_FOR);
+        self.out.send(ServerMsg::StreamCand { c: ours.to_string(), public: true, session: None, relays: vec![] });
+        let shared = Arc::downgrade(&self.shared);
+        std::thread::spawn(move || {
+            // The first ones can arrive before the device's router has let anything out.
+            for _ in 0..5 {
+                let Some(shared) = shared.upgrade() else { return };
+                shared.probe_to(peer);
+                drop(shared);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+    }
     /// A phone candidate from `stream.cand`: punch to it (restarting the window) and permit it on
     /// our relay. When we have no relay yet, get one too so both ends talk relay-to-relay
     /// (carrier NATs), and tell the phone our relayed address.
     /// A `public` one is only an address to punch to.
     pub fn add_candidate(&self, peer: SocketAddr, public: bool) {
+        if peer.is_ipv6() {
+            return self.meet_over_six(peer);
+        }
         if public {
             self.shared.link.punch([peer], PUNCH_FOR);
             self.shared.probe_to(peer);
@@ -895,7 +925,7 @@ impl Stream {
                 tell: Arc::new(move |relayed| {
                     if let Some(shared) = told.upgrade() {
                         shared.link.punch([], PUNCH_FOR);
-                        out.send(ServerMsg::StreamCand { c: relayed.to_string(), public: false, session: None });
+                        out.send(ServerMsg::StreamCand { c: relayed.to_string(), public: false, session: None, relays: secpar_host_core::relay::times() });
                     }
                 }),
                 note: |m| eprintln!("secpar: {m}"),
@@ -1189,7 +1219,7 @@ mod tests {
 
         // the phone's first PROBE arrived as relayed data: replies go back the same way
         *shared.peer.lock().unwrap() = Some(phone);
-        assert!(shared.link.mark_relayed(phone));
+        assert!(shared.link.arrived(phone, true));
         shared.send(header(Type::Video, 1), b"video through the relay");
         let deadline = Instant::now() + Duration::from_secs(1);
         while server.relayed().is_empty() && Instant::now() < deadline {

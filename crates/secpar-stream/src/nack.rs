@@ -7,6 +7,7 @@
 //! again unchanged: a packet opens the same way twice, and the assembler ignores pieces it has.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 /// Fragment indices one NACK may carry (fits one packet's plaintext).
 pub const MAX_FRAGS: usize = 400;
@@ -41,11 +42,16 @@ pub fn decode(b: &[u8]) -> Option<(u32, Vec<u16>)> {
 pub struct History {
     frames: VecDeque<(u32, Vec<Option<Vec<u8>>>)>,
     bytes: usize,
+    /// When the last packet of the newest frame went out.
+    last: Option<Instant>,
+    /// The newest frame that [`History::unseen`] named.
+    repaired: Option<u32>,
 }
 
 impl History {
     /// Records one sent video or parity packet (`count` packets in its frame).
     pub fn record(&mut self, frame_id: u32, frag: u16, count: u16, sealed: &[u8]) {
+        self.last = Some(Instant::now());
         let i = match self.frames.iter().rposition(|(id, _)| *id == frame_id) {
             Some(i) => i,
             None => {
@@ -61,6 +67,20 @@ impl History {
             self.bytes += sealed.len();
             self.bytes -= slot.replace(sealed.to_vec()).map_or(0, |old| old.len());
         }
+    }
+
+    /// A client notices a missing frame when the next one arrives, and before a still screen there is
+    /// no next one. Its report names the newest frame it `has`: the newest one sent, when that is
+    /// another and has had the time to arrive and be reported. Each frame once.
+    pub fn unseen(&mut self, has: u32, rtt: Duration, kbps: u32) -> Option<u32> {
+        let (id, packets) = self.frames.back()?;
+        let bits = packets.iter().flatten().map(|p| p.len() as u64 * 8).sum::<u64>();
+        let wait = rtt + Duration::from_millis(30 + bits / kbps.max(1) as u64);
+        if rtt.is_zero() || (id.wrapping_sub(has) as i32) <= 0 || self.repaired == Some(*id) || self.last?.elapsed() < wait {
+            return None;
+        }
+        self.repaired = Some(*id);
+        self.repaired
     }
 
     /// The packets to send again; unknown frames and fragments are skipped. No fragments: the
@@ -98,6 +118,23 @@ mod tests {
         }
         assert!(h.take(1, &[0]).is_empty(), "frame 1 aged out");
         assert_eq!(h.take(2 + HISTORY_FRAMES as u32 - 1, &[0]), vec![b"x".to_vec()]);
+    }
+
+    #[test]
+    fn a_lost_last_frame_is_named_once_after_a_round_trip() {
+        let mut h = History::default();
+        let rtt = Duration::from_millis(20);
+        assert_eq!(h.unseen(0, rtt, 10_000), None);
+        h.record(6, 0, 1, b"x");
+        h.record(7, 0, 1, b"x");
+        assert_eq!(h.unseen(6, rtt, 10_000), None, "still on its way");
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(h.unseen(7, rtt, 10_000), None, "it has it");
+        assert_eq!(h.unseen(6, Duration::from_millis(300), 10_000), None, "a far one gets longer");
+        assert_eq!(h.unseen(6, rtt, 10_000), Some(7));
+        assert_eq!(h.unseen(6, rtt, 10_000), None, "once");
+        h.record(8, 0, 1, b"x");
+        assert_eq!(h.unseen(6, rtt, 10_000), None);
     }
 
     #[test]

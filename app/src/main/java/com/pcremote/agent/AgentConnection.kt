@@ -155,8 +155,12 @@ class AgentConnection(
     private var checkJob: Job? = null
     /** Ends the wait before the next try to reconnect. */
     private val again = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
-    /** A friend's connection: the grant works once, so a dropped socket ends it instead of reconnecting. */
+    /** A friend's connection: the grant works once, so it can't say hello again. */
     @Volatile private var guestMode = false
+    /** What the friend's computer wants to hear when this comes back to the stream it kept. Null: it keeps none. */
+    @Volatile private var guestBack: String? = null
+    /** Coming back to a friend's computer: tries that fail aren't the end yet. */
+    @Volatile private var returning = false
     /**
      * Set when the host ended a running session on purpose (`disconnected` or `revoked`): the
      * drop that follows must not reconnect by itself, or the phone pops straight back onto the
@@ -190,7 +194,7 @@ class AgentConnection(
         val tries = ArrayList<Try>()
         val waiting = ArrayList<Try>()
         fun abandon(except: Try?) = tries.forEach { if (it !== except) { it.result.cancel(); it.ws.close() } }
-        fun failed(reason: FailReason): Ws? { nextSession(); abandon(null); _state.value = AgentState.Failed(reason); return null }
+        fun failed(reason: FailReason): Ws? { nextSession(); abandon(null); if (!returning) _state.value = AgentState.Failed(reason); return null }
         fun win(t: Try): Ws { abandon(t); session = t.id; ws = t.ws; connectedHost = t.host; return t.ws }
 
         /** Waits up to [limit] ms for a connection to open. Null: none did (all answered, or time ran out). */
@@ -255,6 +259,7 @@ class AgentConnection(
             if (m is Msg.Remote) _remote.value = m
             if (m is Msg.Lock) _locked.value = m.locked
             if (m is Msg.Error && handshake == null && m.code in HOST_ENDED) endedByHost = m.code
+            if (m is Msg.Error && handshake == null && m.code == "guest_ended") guestBack = null
             // A probe's answer: the round trip for the ping bars.
             if (m is Msg.Pong) probeAt.getAndSet(0L).takeIf { it != 0L }?.let { at ->
                 _rtt.value = (_rtt.value + ((System.nanoTime() - at) / 1_000_000L).toInt().coerceAtLeast(1)).takeLast(com.pcremote.ui.components.PING_HISTORY)
@@ -284,7 +289,15 @@ class AgentConnection(
         if (id != session || closed) return
         pingJob?.cancel()
         ws = null
-        if (guestMode) { _state.value = AgentState.Closed; return }
+        if (guestMode) {
+            val back = guestBack
+            // The relay answered and the computer isn't there yet: the next try doesn't wait for an answer.
+            if (returning) { handshake?.complete(Msg.Ok()); return }
+            if (back == null || _state.value !is AgentState.Online) { _state.value = AgentState.Closed; return }
+            _state.value = AgentState.Connecting
+            guestReturn(back)
+            return
+        }
         endedByHost?.let { code ->
             reconnectJob?.cancel()
             if (code == "disconnected") endKey?.let { key -> lastOnline?.let { hostEnded[key] = it } }
@@ -294,6 +307,27 @@ class AgentConnection(
         val wasOnline = _state.value is AgentState.Online
         _state.value = AgentState.Connecting
         if (wasOnline && token != null) startReconnect()
+    }
+
+    /** Back to the stream a friend's computer keeps for ten seconds after the connection dropped. */
+    private fun guestReturn(back: String) {
+        returning = true
+        reconnectJob = scope.launch {
+            val done = withTimeoutOrNull(GUEST_RETURN_MS) {
+                while (isActive && !closed) {
+                    val s = connectAny()
+                    if (s != null) when (val r = exchange(s, Msg.Guest("", device.takeIf { it.isNotBlank() }, keep = true, back = back))) {
+                        is Msg.Welcome -> { returning = false; _locked.value = r.locked; online(r.pc, r.caps.toSet()); return@withTimeoutOrNull true }
+                        is Msg.Error -> return@withTimeoutOrNull false
+                        else -> { nextSession(); s.close(); ws = null }
+                    }
+                    withTimeoutOrNull(BACKOFF_MS.first()) { again.receive() }
+                }
+                false
+            }
+            returning = false
+            if (done != true && !closed) { nextSession(); ws?.close(); ws = null; _state.value = AgentState.Closed }
+        }
     }
 
     @Synchronized
@@ -374,12 +408,12 @@ class AgentConnection(
 
     /**
      * The network changed or the stream went silent. A dead connection is noticed within [CHECK_MS]
-     * instead of over half a minute, and one that is down tries again now. A friend's grant works
-     * once, so theirs is left alone.
+     * instead of over half a minute, and one that is down tries again now. A friend's computer that
+     * keeps no stream is left alone: the grant works once.
      */
     @Synchronized
     fun check() {
-        if (closed || guestMode) return
+        if (closed || guestMode && guestBack == null) return
         if (_state.value !is AgentState.Online) { again.trySend(Unit); return }
         if (checkJob?.isActive == true) return
         val id = session
@@ -413,8 +447,9 @@ class AgentConnection(
         lastError = null
         _state.value = AgentState.Connecting
         val s = connectAny() ?: return
-        when (val r = exchange(s, Msg.Guest(grant, device.takeIf { it.isNotBlank() }))) {
-            is Msg.Welcome -> { _locked.value = r.locked; online(r.pc, r.caps.toSet()) }
+        this.device = device
+        when (val r = exchange(s, Msg.Guest(grant, device.takeIf { it.isNotBlank() }, keep = true))) {
+            is Msg.Welcome -> { guestBack = r.back?.takeIf { it.isNotEmpty() && it.length <= 100 }; _locked.value = r.locked; online(r.pc, r.caps.toSet()) }
             is Msg.Error -> fail(r.code, s, r.msg)
             else -> fail(null, s)
         }
@@ -506,6 +541,7 @@ class AgentConnection(
         /** Error codes with which the host ends a running session on purpose. */
         private val HOST_ENDED = setOf("disconnected", "revoked")
         private val BACKOFF_MS = longArrayOf(1_000, 2_000, 5_000, 10_000)
+        private const val GUEST_RETURN_MS = 12_000L
         private const val PING_MS = 10_000L
         private const val CHECK_MS = 4_000L
         private const val STAGGER_MS = 200L

@@ -5,8 +5,12 @@
 //! cuts for congestion while another remote stream's path is strained too, the total they were
 //! sending becomes a shared ceiling (one viewer on a thin line of its own says nothing about the
 //! upload, and held the others back): no stream climbs past it, and one above its fair share comes down to it so the
-//! other gets room. The ceiling rises 5% a second while nobody queues, and goes once no stream
+//! other gets room. The ceiling rises 5% a second (3.5% while one of them is quiet) while nobody queues, and goes once no stream
 //! is held by it. Streams on the local network never share it.
+//!
+//! What a stream doesn't use is the others' to take: someone looking at a still screen needs a
+//! tenth of what their stream may send. A quarter of their share stays free for them, and the
+//! others give the rest back at their next report once it is used.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -16,6 +20,9 @@ use crate::bitrate::FLOOR_KBPS;
 
 /// How fast an unchallenged ceiling opens up again, per second.
 const OPEN_PER_SECOND: f64 = 1.05;
+/// The same while a stream uses little of its share: the ceiling then has no unused bitrate in it,
+/// and at the full speed the busy stream ran into the end of the link more often.
+const OPEN_WHILE_QUIET: f64 = 1.035;
 /// A stream that hasn't reported for this long has ended.
 const GONE: Duration = Duration::from_secs(5);
 /// A full upload link shows on every stream that leaves through it within this long.
@@ -38,8 +45,20 @@ struct Entry {
     kbps: u32,
     remote: bool,
     seen: Instant,
+    /// The most it sent within a report's time, in this second and the one before. None: the client doesn't count.
+    used: Option<[u32; 2]>,
+    used_since: Instant,
     /// When its path last showed queueing or heavy loss.
     strained: Option<Instant>,
+}
+
+impl Entry {
+    /// What it takes of the link, with a quarter of `share` kept free for it.
+    fn takes(&self, share: f64) -> f64 {
+        let kbps = self.kbps as f64;
+        // A little more than it used: the next picture can be bigger.
+        self.used.map_or(kbps, |[a, b]| (a.max(b) as f64 * 1.25).max(share / 4.0).min(kbps))
+    }
 }
 
 impl Uplink {
@@ -55,12 +74,22 @@ impl Uplink {
     }
 
     /// One stream's report: its wanted kbps, whether it leaves the local network, and whether it
-    /// just cut for congestion; `strained`: its path shows queueing or heavy loss. Returns the kbps
-    /// it may send.
-    fn report(&self, id: u64, kbps: u32, remote: bool, congested: bool, strained: bool, now: Instant) -> u32 {
+    /// just cut for congestion; `strained`: its path shows queueing or heavy loss; `used`: the kbps
+    /// it sent since its last report. Returns the kbps it may send.
+    #[allow(clippy::too_many_arguments)]
+    fn report(&self, id: u64, kbps: u32, remote: bool, congested: bool, strained: bool, used: Option<u32>, now: Instant) -> u32 {
         let mut s = self.state.lock().unwrap();
-        let strained = if strained { Some(now) } else { s.streams.get(&id).and_then(|e| e.strained) };
-        s.streams.insert(id, Entry { kbps, remote, seen: now, strained });
+        let was = s.streams.remove(&id);
+        let strained = if strained { Some(now) } else { was.as_ref().and_then(|e| e.strained) };
+        let (before, since) = was.map_or((None, now), |e| (e.used, e.used_since));
+        let next = now.saturating_duration_since(since) >= Duration::from_secs(1);
+        let used = used.map(|u| match before {
+            Some([a, _]) if next => [u, a],
+            Some([a, b]) => [a.max(u), b],
+            // Nothing is known yet: not quiet.
+            None => [u, u32::MAX],
+        });
+        s.streams.insert(id, Entry { kbps, remote, seen: now, used, used_since: if next { now } else { since }, strained });
         s.streams.retain(|_, e| now.saturating_duration_since(e.seen) < GONE);
         let remotes: Vec<(u64, u32)> = s.streams.iter().filter(|(_, e)| e.remote).map(|(&i, e)| (i, e.kbps)).collect();
         if !remote || remotes.len() < 2 {
@@ -73,11 +102,14 @@ impl Uplink {
         let others_too = s.streams.iter().any(|(&i, e)| i != id && e.remote && e.strained.is_some_and(|t| now.saturating_duration_since(t) < TOGETHER));
         if congested && others_too {
             // The total after this stream's cut is what the link carries for now.
+            let total = kbps as f64 + s.streams.iter().filter(|(&i, e)| i != id && e.remote).map(|(_, e)| e.takes(e.kbps as f64)).sum::<f64>();
             let c = s.ceiling.map_or(total, |(c, _)| c.min(total));
             s.ceiling = Some((c, now));
         }
         let Some((c, at)) = s.ceiling else { return kbps };
-        let c = c * OPEN_PER_SECOND.powf(now.saturating_duration_since(at).as_secs_f64());
+        let half = c / 2.0;
+        let quiet = s.streams.values().any(|e| e.remote && e.takes(half) < e.kbps as f64 * 0.7);
+        let c = c * if quiet { OPEN_WHILE_QUIET } else { OPEN_PER_SECOND }.powf(now.saturating_duration_since(at).as_secs_f64());
         s.ceiling = Some((c, now));
         if total <= c {
             // Nobody is held: once there is clear room above everyone, the ceiling goes.
@@ -86,8 +118,8 @@ impl Uplink {
             }
             return kbps;
         }
-        let others = total - kbps as f64;
         let fair = c / remotes.len() as f64;
+        let others = s.streams.iter().filter(|(&i, e)| i != id && e.remote).map(|(_, e)| e.takes(fair)).sum::<f64>();
         let allowed = fair.max(c - others).max(FLOOR_KBPS as f64) as u32;
         let allowed = allowed.min(kbps);
         if let Some(e) = s.streams.get_mut(&id) {
@@ -112,12 +144,12 @@ pub struct Share {
 }
 
 impl Share {
-    pub fn report(&self, kbps: u32, remote: bool, congested: bool, strained: bool) -> u32 {
-        self.uplink.report(self.id, kbps, remote, congested, strained, Instant::now())
+    pub fn report(&self, kbps: u32, remote: bool, congested: bool, strained: bool, used: Option<u32>) -> u32 {
+        self.uplink.report(self.id, kbps, remote, congested, strained, used, Instant::now())
     }
     #[cfg(test)]
     fn report_at(&self, kbps: u32, remote: bool, congested: bool, now: Instant) -> u32 {
-        self.uplink.report(self.id, kbps, remote, congested, congested, now)
+        self.uplink.report(self.id, kbps, remote, congested, congested, None, now)
     }
 }
 
@@ -152,7 +184,7 @@ mod tests {
         let u = uplink();
         let (a, b) = (u.join(), u.join());
         let t = Instant::now();
-        a.uplink.report(a.id, 14_000, true, false, true, t); // a's packets queue as well
+        a.uplink.report(a.id, 14_000, true, false, true, None, t); // a's packets queue as well
         b.report_at(4_000, true, false, t);
         // b queues and cuts to 3000: 17 Mbps is what the link carries
         assert_eq!(b.report_at(3_000, true, true, t), 3_000);
@@ -172,9 +204,33 @@ mod tests {
         let u = uplink();
         let (a, b) = (u.join(), u.join());
         let t = Instant::now();
-        a.uplink.report(a.id, 4_000, true, false, true, t);
+        a.uplink.report(a.id, 4_000, true, false, true, None, t);
         b.report_at(8_000, true, true, t); // ceiling 12 Mbps
         assert_eq!(a.report_at(10_000, true, false, t), 6_000, "fair share: half of 12");
+    }
+
+    #[test]
+    fn what_a_quiet_viewer_leaves_goes_to_the_busy_one_and_comes_back_at_once() {
+        let u = uplink();
+        let (busy, quiet) = (u.join(), u.join());
+        let mut now = Instant::now();
+        let mut both = |kbps: (u32, u32), used: u32, cut: bool| {
+            now += Duration::from_millis(100);
+            let q = quiet.uplink.report(quiet.id, kbps.1, true, false, cut, Some(used), now);
+            (busy.uplink.report(busy.id, kbps.0, true, cut, cut, Some(kbps.0), now), q)
+        };
+        for _ in 0..30 {
+            both((20_000, 10_000), 400, false);
+        }
+        both((18_000, 10_000), 400, true); // 18 and the quarter kept for the other: 20.5 Mbps
+        assert!(both((18_000, 10_000), 400, false).0 > 17_900, "it keeps what it had");
+        let mut kept = 0;
+        for _ in 0..20 {
+            kept = both((18_000, 10_000), 400, false).0;
+        }
+        assert_eq!(kept, 18_000);
+        // The quiet screen starts to move.
+        assert!(both((18_000, 10_000), 9_000, false).0 < 13_000, "the next report gives it back");
     }
 
     #[test]
@@ -190,7 +246,7 @@ mod tests {
         }
         // The good one's packets queue too: now it is the upload.
         let now = t + Duration::from_secs(10);
-        good.uplink.report(good.id, 30_000, true, false, true, now);
+        good.uplink.report(good.id, 30_000, true, false, true, None, now);
         thin.report_at(4_000, true, true, now);
         assert_eq!(good.report_at(36_000, true, false, now), 30_000);
     }

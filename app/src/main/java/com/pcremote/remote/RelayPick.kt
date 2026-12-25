@@ -13,7 +13,7 @@ import java.net.SocketTimeoutException
  */
 object RelayPick {
     /** How much slower than Secpar's a community relay may be and still be picked. */
-    const val SLACK_MS = 25L
+    const val SLACK_MS = 5L
 
     /** Index to use, from each candidate's kind (community?) and round trip in ms (null: no answer). */
     fun choose(c: List<Pair<Boolean, Long?>>): Int? {
@@ -67,7 +67,13 @@ object RelayPick {
         val all = listOf(secpar to false) + community.map { it to true }
         val addrs = all.map { (t, _) -> runCatching { InetSocketAddress(InetAddress.getByName(t.host), t.port) }.getOrElse { InetSocketAddress.createUnresolved(t.host, t.port) } }
         val rtts = runCatching { ping(addrs) }.getOrElse { List(addrs.size) { null } }
+        val near = community.zip(rtts.drop(1)).mapNotNull { (t, ms) -> ms?.let { t to it.toInt() } }
         val i = choose(all.map { it.second }.zip(rtts)) ?: return secpar
-        return if (i == 0) secpar else all[i].first.copy(fallback = secpar)
+        return if (i == 0) secpar.copy(near = near) else all[i].first.copy(fallback = secpar, near = near)
     }
+
+    /** The community relay with the shortest whole way, from our times and the computer's, when that is clearly shorter than [currentMs]. */
+    fun nearer(near: List<Pair<TurnServer, Int>>, host: Map<String, Int>, currentMs: Int): TurnServer? =
+        near.mapNotNull { (t, ms) -> host["${t.host}:${t.port}"]?.let { t to ms + it } }
+            .minByOrNull { it.second }?.takeIf { it.second + com.pcremote.prs.WayTimes.SHORTER_MS <= currentMs }?.first
 }

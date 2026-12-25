@@ -23,7 +23,7 @@ turning on **Relay for others** under Settings › Host on Windows or Linux.
 2. When a relay is needed, the account server lists up to six working relays, those in the asker's
    country first, each with credentials that expire in eight hours.
 3. The device pings them and Secpar's relay, and uses the closest community relay if it is within
-   25 ms of Secpar's. Otherwise, or if none answers, it uses Secpar's. A relay that is paused, full
+   5 ms of Secpar's. Otherwise, or if none answers, it uses Secpar's. A relay that is paused, full
    or out of its monthly budget doesn't answer. If the chosen one still refuses, Secpar's is next.
 4. A relay lost during a stream is replaced: the device or computer opens another and tells the
    other end its address.

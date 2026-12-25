@@ -13,6 +13,8 @@ import com.pcremote.agent.WsListener
 import com.pcremote.modes.PadButton
 import com.pcremote.modes.PadState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -90,7 +92,7 @@ class GuestConnectorTest {
         val relay = FakeRelay { listOf(welcome) }
         val route = GuestConnector.open(backgroundScope, grant, "Studio PC", "bob_1", setOf("view", "gamepad"), "r1") { url -> relay.url = url; relay }
         assertEquals("wss://relay.example.com/v1/guest?pc=pc_1", relay.url)
-        assertEquals("""{"t":"guest","grant":"aaa.bbb.ccc"}""", relay.sent.first())
+        assertEquals("""{"t":"guest","grant":"aaa.bbb.ccc","keep":true}""", relay.sent.first())
         assertEquals(1, relay.sent.size)
         assertEquals("guest:r1", route)
         val link = GuestSessions.find(route)!!
@@ -128,7 +130,46 @@ class GuestConnectorTest {
         assertFalse(opened)
     }
 
-    @Test fun `a dropped friend socket ends the connection instead of reconnecting`() = runTest {
+    @Test fun `a dropped friend socket comes back to the stream the host keeps`() = runTest {
+        var answers = 0
+        val relay = FakeRelay { m -> if (m !is Msg.Guest) emptyList() else if (++answers == 2) emptyList() else listOf(welcome.copy(back = "word")) }
+        val route = GuestConnector.open(backgroundScope, grant, "n", "o", setOf("view"), "r5") { relay }
+        val conn = GuestSessions.find(route)!!.conn
+        relay.listener.onFailure(java.io.EOFException("gone"), false)
+        assertEquals(AgentState.Connecting, conn.state.value)
+        runCurrent()
+        // The relay is there and the computer isn't yet: tried again a second later.
+        relay.listener.onClosed()
+        advanceTimeBy(1_100); runCurrent()
+        assertTrue(conn.state.value is AgentState.Online)
+        assertEquals("""{"t":"guest","grant":"","keep":true,"back":"word"}""", relay.sent.last { "guest" in it })
+        conn.close(); GuestSessions.remove(route)
+    }
+
+    @Test fun `a host that keeps no stream any more ends it`() = runTest {
+        var first = true
+        val relay = FakeRelay { listOf(if (first) welcome.copy(back = "word").also { first = false } else Msg.Error("guest_refused")) }
+        val route = GuestConnector.open(backgroundScope, grant, "n", "o", setOf("view"), "r6") { relay }
+        val conn = GuestSessions.find(route)!!.conn
+        relay.listener.onFailure(java.io.EOFException("gone"), false)
+        runCurrent()
+        assertEquals(AgentState.Closed, conn.state.value)
+        conn.close(); GuestSessions.remove(route)
+    }
+
+    @Test fun `a friend whose session the owner ended does not come back`() = runTest {
+        val relay = FakeRelay { listOf(welcome.copy(back = "word")) }
+        val route = GuestConnector.open(backgroundScope, grant, "n", "o", setOf("view"), "r7") { relay }
+        val conn = GuestSessions.find(route)!!.conn
+        relay.listener.onText(Wire.encode(Msg.Error("guest_ended", "The owner ended this session.")))
+        relay.listener.onClosed()
+        runCurrent()
+        assertEquals(AgentState.Closed, conn.state.value)
+        assertEquals(1, relay.sent.size)
+        conn.close(); GuestSessions.remove(route)
+    }
+
+    @Test fun `a dropped friend socket ends the connection when the host keeps nothing`() = runTest {
         val relay = FakeRelay { listOf(welcome) }
         val route = GuestConnector.open(backgroundScope, grant, "n", "o", setOf("view"), "r4") { relay }
         val conn = GuestSessions.find(route)!!.conn

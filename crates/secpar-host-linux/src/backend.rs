@@ -484,7 +484,7 @@ impl Handlers for Backend {
         Box::pin(async move { pc })
     }
     fn caps(&self) -> Vec<String> {
-        let mut caps: Vec<String> = ["stream", "input", "clip", "media", "files", "fsbrowse", "fsbatch", "power", "pathprobe", "liverate", "latecand", "camspare", "roam"].map(String::from).to_vec();
+        let mut caps: Vec<String> = ["stream", "input", "clip", "media", "files", "fsbrowse", "fsbatch", "power", "pathprobe", "relaypaths", "ipv6", "liverate", "latecand", "camspare", "roam"].map(String::from).to_vec();
         if crate::uinput::pen_fits() {
             caps.push("pen".into());
         }
@@ -525,7 +525,18 @@ impl Handlers for Backend {
         crate::lock::locked_or_unknown()
     }
     fn guest_session(&self, gate: &Gate, guest: &str, out: Outbox) -> Option<Box<dyn Session>> {
-        Some(self.build(&format!("guest:{guest}"), out, Some(gate.clone())))
+        Some(self.build(&friend_device(guest), out, Some(gate.clone())))
+    }
+
+    fn guest_kept(&self, guest: &str) -> bool {
+        PARKED.has(&friend_device(guest))
+    }
+
+    fn guest_gone(&self, guest: &str) {
+        if let Some(p) = PARKED.take(&friend_device(guest)) {
+            eprintln!("secpar: stream: the friend did not come back; stream ended");
+            std::thread::spawn(move || p.end());
+        }
     }
 }
 impl Backend {
@@ -553,7 +564,7 @@ impl Backend {
         let incoming = crate::files::incoming(crate::files::files_dir(&self.store.lock().unwrap().config().files_dir));
         // The same device back within a few seconds of its control connection dropping picks up
         // the stream it left running (secpar_host_core::parking).
-        let parked = if gate.is_none() { PARKED.take(device) } else { None };
+        let parked = PARKED.take(device);
         let (pads, state, mic, cam, notify, cancel) = match parked {
             Some(p) => {
                 eprintln!("secpar: stream: the device is back; its stream carries on");
@@ -590,6 +601,10 @@ impl Backend {
             device: device.to_string(),
         })
     }
+}
+/// The name a friend's streams and controllers go by.
+fn friend_device(guest: &str) -> String {
+    format!("guest:{guest}")
 }
 #[derive(Default)]
 struct State {
@@ -688,9 +703,13 @@ fn screen_list(store: &Store) -> Vec<secpar_host_core::Display> {
 /// has noticed, so a full house is looked at again for up to `most`.
 async fn free_slot(slots: &Arc<secpar_host_core::limits::StreamSlots>, most: Duration) -> Option<secpar_host_core::limits::StreamPermit> {
     let until = tokio::time::Instant::now() + most;
+    let mut asked = false;
     loop {
         if let Some(permit) = slots.try_acquire() {
             return Some(permit);
+        }
+        if !asked {
+            asked = secpar_host_core::guest_policy::give_up_a_kept_stream();
         }
         if tokio::time::Instant::now() >= until {
             return None;
@@ -815,7 +834,7 @@ impl Session for OwnerSession {
         }
         // The old connection may only have been noticed dead after this one opened: its stream
         // is parked by now, and this session takes it on its first message.
-        if self.gate.is_none() && self.state.lock().unwrap().stream.is_none() {
+        if self.state.lock().unwrap().stream.is_none() {
             if let Some(p) = PARKED.take(&self.device) {
                 eprintln!("secpar: stream: the device is back; its stream carries on");
                 *p.notify.lock().unwrap() = self.out.clone();
@@ -1061,7 +1080,7 @@ impl Session for OwnerSession {
             ClientMsg::StreamCand { c, public } => {
                 // A stream started again on another screen is told of it from the beginning.
                 if let Some(ClientMsg::StreamStart { cands, .. }) = self.last_start.as_mut().filter(|_| public) {
-                    if cands.len() < 16 && !cands.contains(&c) {
+                    if cands.len() < 16 && !cands.contains(&c) && !c.starts_with('[') {
                         cands.push(c.clone());
                     }
                 }
@@ -1228,9 +1247,16 @@ impl Drop for OwnerSession {
             task.abort();
         }
         // A running stream outlives its control connection for a while (a relay or Wi-Fi blip).
-        // Friends' streams end with their connection.
-        if self.gate.is_none() && self.state.lock().unwrap().stream.as_ref().is_some_and(Stream::alive) {
-            eprintln!("secpar: stream: control connection dropped; keeping the stream for {} s", secpar_host_core::parking::PARK.as_secs());
+        // A friend's is kept too when their app can come back, for a shorter time and without input.
+        let wait = match &self.gate {
+            None => Some(secpar_host_core::parking::PARK),
+            Some(g) => g.away().then_some(secpar_host_core::parking::PARK_FRIEND),
+        };
+        if let Some(wait) = wait.filter(|_| self.state.lock().unwrap().stream.as_ref().is_some_and(Stream::alive)) {
+            eprintln!("secpar: stream: control connection dropped; keeping the stream for {} s", wait.as_secs());
+            if let Some(p) = self.pads.lock().unwrap().as_mut().filter(|_| self.gate.is_some()) {
+                p.rest();
+            }
             let (cancel, _) = watch::channel(false);
             let parked = Parked {
                 pads: self.pads.clone(),
@@ -1240,7 +1266,7 @@ impl Drop for OwnerSession {
                 notify: self.notify.clone(),
                 cancel: std::mem::replace(&mut self.cancel, cancel),
             };
-            PARKED.park(&self.device, parked, secpar_host_core::parking::PARK, |p: Parked| {
+            PARKED.park(&self.device, parked, wait, |p: Parked| {
                 eprintln!("secpar: stream: the device did not come back; stream ended");
                 p.end();
             });
