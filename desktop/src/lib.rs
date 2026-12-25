@@ -82,6 +82,8 @@ mod mac_update;
 mod mac_mouse;
 #[cfg(any(target_os = "macos", test))]
 mod mac_airdrop;
+#[cfg(any(target_os = "macos", test))]
+mod mac_notify;
 #[cfg(target_os = "macos")]
 mod mac_menu;
 mod updates;
