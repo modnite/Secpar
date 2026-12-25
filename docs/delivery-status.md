@@ -1613,28 +1613,6 @@ pointer kept moving and the host kept taking input.
 Checked with unit tests and a simulated oneVPL runtime that keeps 0 to 3 frames. Not yet run on a
 real Intel GPU or phone.
 
-## 2026-12-24: Intel hosts, second round
-
-Windows
-- Bitrate changes reach a running Quick Sync encoder. The driver refused nearly all of them by the
-  rules in Intel's published source, and the host recorded them as done.
-- A second loss or a bitrate change during a refresh sweep no longer leaves part of the picture broken.
-- A graphics driver restart reopens the screen and the encoders instead of leaving the last picture up.
-- Encoders slower than 30 pictures a second are noticed, so full colour goes back to normal colour.
-- An encoder that fails after every frame no longer restarts forever. FFmpeg's is tried first.
-- A saved encoder that belongs to the laptop's other GPU no longer stops a stream.
-
-Linux
-- Intel GPUs with only the low-power encoder (Arc, Core Ultra) use it instead of the processor.
-- Key frame requests work before GStreamer 1.26. The encoder's buffer is half a second and follows the
-  bitrate; bitrate rises are grouped because each one costs a key frame.
-- The preset reaches Intel's encoder. The default is now its fastest setting, as on Windows.
-- A failing encoder is opened again once, then replaced. HEVC slower than the frame rate becomes H.264.
-- Full colour that the GPU refuses goes to normal colour instead of the processor.
-
-Checked with unit tests, a simulated Intel runtime and pretend VA encoders. The Windows host was
-type-checked only. Nothing here has run on a real Intel GPU.
-
 ## 2026-12-24: 4.4.2
 
 Windows, Linux and Android first, Mac files the same evening. It has the entry
@@ -1666,10 +1644,10 @@ Windows
 
 Linux
 - Intel GPUs with only the low-power encoder (Arc, Core Ultra) use it instead of the processor.
-- Key frame requests work before GStreamer 1.26. The encoder's buffer is half a second and follows the
+- Key frame requests work before GStreamer 1.26. The encoder's buffer stays two seconds and follows the
   bitrate; bitrate rises are grouped because each one costs a key frame.
-- The preset reaches Intel's encoder. The default is now its fastest setting, as on Windows.
-- A failing encoder is opened again once, then replaced. HEVC slower than the frame rate becomes H.264.
+- The Balanced and Quality presets reach Intel's encoder. The default stays the encoder's own setting.
+- A failing encoder is opened again once, then replaced. HEVC that leaves frames out becomes H.264.
 - Full colour that the GPU refuses goes to normal colour instead of the processor.
 
 Checked with unit tests, a simulated Intel runtime and pretend VA encoders. CI compiles
