@@ -27,7 +27,7 @@ async fn pair(caps: &[&str]) -> (Host, Connected) {
     );
     let computer = Computer { id: "test".into(), name: "test".into(), hosts: vec![], port: 1, fingerprint: [0; 32], token: String::new(), relay: None };
     let caps = caps.iter().map(|c| c.to_string()).collect();
-    (host, Connected { socket: client, computer, direct_host: None, caps, route_log: vec![], relay_learned: false })
+    (host, Connected { socket: client, computer, direct_host: None, caps, route_log: vec![], relay_learned: false, back: None })
 }
 
 async fn next(host: &mut Host, t: &str) -> Value {

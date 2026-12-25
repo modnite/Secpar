@@ -115,7 +115,7 @@ pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn random_id() -> [u8; 16] {
+pub(crate) fn random_id() -> [u8; 16] {
     let mut b = [0u8; 16];
     SystemRandom::new().fill(&mut b).expect("system RNG");
     b

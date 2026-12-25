@@ -129,6 +129,12 @@ struct GateState {
     handle: std::sync::Mutex<String>,
     /// The name of the device the friend connects from, as it said in `guest`.
     device: std::sync::Mutex<String>,
+    /// What the friend's app says to come back to its stream after a dropped connection.
+    back: std::sync::OnceLock<String>,
+    /// The control connection dropped and the stream is kept for a moment: no input until it is back.
+    away: AtomicBool,
+    /// The friend's app came back before this side noticed that the old connection was gone.
+    left: tokio::sync::Notify,
     closed: tokio::sync::Notify,
     reason: std::sync::Mutex<&'static str>,
 }
@@ -140,10 +146,11 @@ impl PartialEq for Gate {
 impl Eq for Gate {}
 impl Gate {
     fn new(permissions: BTreeSet<String>) -> Self {
-        Self(Arc::new(GateState { permissions, open: AtomicBool::new(true), keyboard_off: AtomicBool::new(false), mouse_off: AtomicBool::new(false), keyboard_on: AtomicBool::new(false), mouse_on: AtomicBool::new(false), mic_off: AtomicBool::new(false), cam_off: AtomicBool::new(false), streaming: AtomicBool::new(false), announced: AtomicBool::new(false), checked: AtomicBool::new(false), handle: std::sync::Mutex::new(String::new()), device: std::sync::Mutex::new(String::new()), closed: tokio::sync::Notify::new(), reason: std::sync::Mutex::new("ended") }))
+        Self(Arc::new(GateState { permissions, open: AtomicBool::new(true), keyboard_off: AtomicBool::new(false), mouse_off: AtomicBool::new(false), keyboard_on: AtomicBool::new(false), mouse_on: AtomicBool::new(false), mic_off: AtomicBool::new(false), cam_off: AtomicBool::new(false), streaming: AtomicBool::new(false), announced: AtomicBool::new(false), checked: AtomicBool::new(false), handle: std::sync::Mutex::new(String::new()), device: std::sync::Mutex::new(String::new()), back: std::sync::OnceLock::new(), away: AtomicBool::new(false), left: tokio::sync::Notify::new(), closed: tokio::sync::Notify::new(), reason: std::sync::Mutex::new("ended") }))
     }
     pub fn has(&self, permission: &str) -> bool {
         self.0.open.load(Ordering::SeqCst)
+            && !(self.away() && matches!(permission, "keyboard" | "mouse" | "gamepad"))
             && (self.0.permissions.contains(permission)
                 || (permission == "keyboard" && self.0.keyboard_on.load(Ordering::SeqCst))
                 || (permission == "mouse" && self.0.mouse_on.load(Ordering::SeqCst)))
@@ -193,6 +200,34 @@ impl Gate {
     }
     pub fn permissions(&self) -> &BTreeSet<String> {
         &self.0.permissions
+    }
+    /// The friend's app can come back to its stream, saying `word`.
+    pub fn may_return(&self, word: String) {
+        let _ = self.0.back.set(word);
+    }
+    pub fn return_word(&self) -> Option<&str> {
+        self.0.back.get().map(String::as_str)
+    }
+    /// The control connection dropped (`true`) or is back. While away the friend sees the picture
+    /// and nothing they press gets through.
+    pub fn set_away(&self, away: bool) {
+        self.0.away.store(away, Ordering::SeqCst);
+        let mut list = AWAY.lock().unwrap();
+        list.retain(|g| !g.same(self));
+        if away {
+            list.push(self.clone());
+        }
+    }
+    pub fn away(&self) -> bool {
+        self.0.away.load(Ordering::SeqCst)
+    }
+    /// Ends the old control connection of a friend whose app already came back. Only one that is
+    /// listening hears it, so this must not end the next one.
+    pub fn leave(&self) {
+        self.0.left.notify_waiters();
+    }
+    pub async fn left(&self) {
+        self.0.left.notified().await
     }
     /// Ends every permission at once. Never reopens.
     pub fn close(&self) {
@@ -265,6 +300,14 @@ impl Gate {
     pub fn set_cam(&self, on: bool) {
         self.0.cam_off.store(!on, Ordering::SeqCst);
     }
+}
+/// Friends whose control connection dropped and whose stream is kept, the longest away first.
+static AWAY: std::sync::Mutex<Vec<Gate>> = std::sync::Mutex::new(Vec::new());
+/// Another device needs a place: ends the stream kept longest for a friend who is away. False when
+/// there is none.
+pub fn give_up_a_kept_stream() -> bool {
+    let first = AWAY.lock().unwrap().iter().find(|g| g.is_open()).cloned();
+    first.inspect(|g| g.close_because("ended")).is_some()
 }
 /// `signed` is the permission set of the verified grant.
 pub fn admit(

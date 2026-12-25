@@ -478,6 +478,10 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
             crate::log::line("stream: nothing from the device for 5 s, waiting for it");
             held.release().into_iter().for_each(&mut *input);
         }
+        // A friend whose control connection dropped: nothing stays pressed until it is back.
+        if sh.mic.as_ref().and_then(|(_, gate)| gate.as_ref()).is_some_and(|g| g.away()) {
+            held.release().into_iter().for_each(&mut *input);
+        }
         if let Some((max, at_least)) = sh.limit.lock().unwrap().take() {
             br.set_max(max);
             if at_least > 0 {
@@ -2265,11 +2269,14 @@ static ACTIVE: OnceLock<Arc<secpar_host_core::limits::StreamSlots>> = OnceLock::
 /// A streaming slot. The stream this device just ended gives its slot back once its video thread
 /// has noticed, so a full house is looked at again for up to `most`.
 fn free_slot(slots: &Arc<secpar_host_core::limits::StreamSlots>, most: Duration) -> Option<secpar_host_core::limits::StreamPermit> {
-    let begun = Instant::now();
+    let (begun, mut asked) = (Instant::now(), false);
     loop {
         let permit = slots.try_acquire();
         if permit.is_some() || begun.elapsed() >= most {
             return permit;
+        }
+        if !asked {
+            asked = secpar_host_core::guest_policy::give_up_a_kept_stream();
         }
         std::thread::sleep(Duration::from_millis(20));
     }

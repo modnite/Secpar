@@ -178,6 +178,12 @@ pub trait Handlers: Send + Sync + 'static {
     fn guest_session(&self, _gate: &crate::guest_policy::Gate, _guest: &str, _out: Outbox) -> Option<Box<dyn Session>> {
         None
     }
+    /// Whether the platform kept the stream of this friend, whose connection just dropped.
+    fn guest_kept(&self, _guest: &str) -> bool {
+        false
+    }
+    /// A friend whose stream was kept didn't come back, or may not: ends the stream.
+    fn guest_gone(&self, _guest: &str) {}
 }
 
 #[derive(Debug, Clone, PartialEq)]

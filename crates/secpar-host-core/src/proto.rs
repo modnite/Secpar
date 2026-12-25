@@ -22,7 +22,9 @@ pub enum ClientMsg {
     /// A friend's first message: the signed grant from `POST /v1/requests/:id/claim`.
     #[serde(rename = "guest")]
     /// `device`: the name of the device the friend connects from (4.3.2 apps; older send none).
-    Guest { grant: String, #[serde(default)] device: String },
+    /// `keep`: the app can come back to a stream whose control connection dropped. `back`: it comes
+    /// back now, with the word its `welcome` gave it (the grant was used up by then).
+    Guest { grant: String, #[serde(default)] device: String, #[serde(default)] keep: bool, #[serde(default)] back: String },
     /// A device on the same network, with no account, asks to be trusted. The first one in the
     /// minutes after the host is set up is; after that the host or a trusted device says yes.
     #[serde(rename = "nearby")]
@@ -302,6 +304,9 @@ pub enum ServerMsg {
         pc: PcInfo,
         caps: Vec<String>,
         locked: bool,
+        /// A friend's app says this to come back after a dropped connection (see `guest`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        back: Option<String>,
     },
     #[serde(rename = "pong")]
     Pong,
@@ -666,7 +671,8 @@ mod tests {
                 v: 1,
                 pc,
                 caps: vec!["input".into()],
-                locked: false
+                locked: false,
+                back: None,
             })["caps"],
             json!(["input"])
         );

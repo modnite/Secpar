@@ -553,6 +553,16 @@ pub fn host_went_away(error: &str) -> bool {
     ["Host ended the stream", "Connection closed", "Stream packets stopped arriving"].iter().any(|e| error.starts_with(e))
 }
 
+/// How to get the control connection back under a running stream: the account's own computers know
+/// this device, and a friend's computer keeps the stream for one that has its word.
+fn way_back(conn: &Connected, options: &Options) -> Option<control::WayBack> {
+    match (&conn.back, &options.turn) {
+        (Some(back), _) => Some(control::WayBack::Friend(back.clone())),
+        (None, None) if !options.device.is_empty() => Some(control::WayBack::Own(Box::new(conn.computer.clone()), options.device.clone())),
+        _ => None,
+    }
+}
+
 /// The host ended the stream on purpose: its owner disconnected this device, or ended a friend's
 /// session. Nothing failed, so there is nothing to retry. Matches the host's own words
 /// (secpar-host-core agent/session.rs), which 4.3.0 hosts already send.
@@ -938,7 +948,7 @@ pub async fn run_with(
                 match back {
                     Ok(c)=>{
                         crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"control","back_under_stream",lost.as_millis() as u64);
-                        conn.socket=c.socket;conn.caps=c.caps;
+                        conn.socket=c.socket;conn.caps=c.caps;conn.back=c.back;
                         control_down=None;control_heard=Instant::now();
                         // The relay offer may have gone into the dead connection.
                         relay_offered&=peer.confirmed.is_some();
@@ -951,10 +961,10 @@ pub async fn run_with(
                         if let Some(kind)=pad_kind_message(&options.pad_kind,&conn.caps) {ctl(&mut conn.socket,false,kind).await?;}
                         events.emit(Event::Status(if peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)){"Relay"}else{"Direct"}.into()))?;
                     }
-                    Err(e) if lost>=RIDE_OUT || refused(&e)=>return Err("Connection closed".into()),
+                    Err(e) if lost>=RIDE_OUT || refused(&e) || conn.back.is_some() && e.starts_with("Access was removed")=>return Err("Connection closed".into()),
                     Err(_)=>{
-                        let (computer,device)=(conn.computer.clone(),options.device.clone());
-                        redial=Some(Box::pin(async move{tokio::time::sleep(Duration::from_secs(1)).await;Connected::reconnect(computer,&device).await}));
+                        let Some(back)=way_back(&conn,&options) else {return Err("Connection closed".into())};
+                        redial=Some(Box::pin(async move{tokio::time::sleep(Duration::from_secs(1)).await;back.go().await}));
                     }
                 }
             }
@@ -962,13 +972,13 @@ pub async fn run_with(
                 control_heard=Instant::now();
                 let v=match message {
                     Ok(v)=>v,
-                    Err(e) if session_id.is_some() && !options.device.is_empty() && options.turn.is_none()=>{
+                    Err(e) if session_id.is_some() && way_back(&conn,&options).is_some()=>{
                         crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"control","dropped_under_stream",start.elapsed().as_millis() as u64);
                         events.emit(Event::Status("Reconnecting…".into()))?;
                         let _=e;
                         control_down=Some(Instant::now());
-                        let (computer,device)=(conn.computer.clone(),options.device.clone());
-                        redial=Some(Box::pin(async move{Connected::reconnect(computer,&device).await}));
+                        let Some(back)=way_back(&conn,&options) else {return Err("Connection closed".into())};
+                        redial=Some(Box::pin(async move{back.go().await}));
                         continue;
                     }
                     Err(e)=>return Err(e),
@@ -1261,12 +1271,12 @@ pub async fn run_with(
                 if ping_at.elapsed()>Duration::from_secs(10){ping_at=Instant::now();ctl(&mut conn.socket,control_down.is_some(),json!({"t":"ping"})).await?;}
                 // The host answers pings. A connection that died without a word (another network, a router's
                 // restart) stays open here for minutes, and the host ends the healthy stream after 30-60 s.
-                if control_down.is_none() && (control_heard.elapsed()>CONTROL_SILENT || moved.control_gone(Instant::now(),control_heard)) && session_id.is_some() && !options.device.is_empty() && options.turn.is_none() {
+                if control_down.is_none() && (control_heard.elapsed()>CONTROL_SILENT || moved.control_gone(Instant::now(),control_heard)) && session_id.is_some() && way_back(&conn,&options).is_some() {
                     crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"control","silent_under_stream",start.elapsed().as_millis() as u64);
                     events.emit(Event::Status("Reconnecting…".into()))?;
                     control_down=Some(Instant::now());
-                    let (computer,device)=(conn.computer.clone(),options.device.clone());
-                    redial=Some(Box::pin(async move{Connected::reconnect(computer,&device).await}));
+                    let Some(back)=way_back(&conn,&options) else {return Err("Connection closed".into())};
+                    redial=Some(Box::pin(async move{back.go().await}));
                 }
                 let test_relay=path_test && peer.confirmed.is_some_and(|c|!c.1) && start.elapsed()>Duration::from_secs(8);
                 let waited=if remote {ready_at.is_some_and(|t|t.elapsed()>relay::REMOTE_WAIT)} else {start.elapsed()>relay::LOCAL_WAIT};

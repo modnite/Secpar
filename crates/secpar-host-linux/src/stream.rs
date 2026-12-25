@@ -499,7 +499,7 @@ impl Stream {
                     break;
                 }
                 // Keys and buttons don't stay down for a device that went silent.
-                let quiet = input_shared.quiet.load(Ordering::Relaxed);
+                let quiet = input_shared.quiet.load(Ordering::Relaxed) || input_gate.as_ref().is_some_and(|g| g.away());
                 if quiet && !let_go {
                     target.release_all().await;
                 }

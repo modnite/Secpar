@@ -266,6 +266,16 @@ impl Pads {
         }
     }
 
+    /// Lets go of every stick and button. The controllers stay plugged in and carry on when they are
+    /// used again.
+    pub fn rest(&mut self) {
+        self.with_pads(false, |pads, generation| {
+            if generation == pads.generation && pads.parked_until.is_none() {
+                for target in pads.targets.iter_mut().flatten() { target.update(&PadState::default()); }
+            }
+        });
+    }
+
     /// Keeps disconnected controllers neutral and plugged while other players are still present.
     /// After the last player leaves, `d` is the minimum reconnect grace period.
     pub fn linger(&mut self, d: Duration) {
