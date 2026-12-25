@@ -117,6 +117,15 @@ fn videotoolbox_pictures_are_drawn_where_they_were_decoded() {
     let pictures: Vec<Picture> = stream(8).iter()
         .filter_map(|packet| decoder.decode(secpar_stream::frame::Codec::H264, packet).ok().flatten()).collect();
     assert!(pictures.len() >= 6, "{} pictures", pictures.len());
+    if gpu::metal::available() {
+        // The same picture through Metal, compared with its copy through OpenGL.
+        let copy = pictures[0].gpu.as_ref().unwrap().copy().unwrap();
+        let mut shared = Shared { pending: Some(copy), ..Default::default() };
+        // SAFETY: the test's context is current.
+        let expected = unsafe { offscreen(&gl, || gpu::draw(&mut shared, &gl)) }.unwrap();
+        let drawn = gpu::metal::offscreen(&pictures[0], CHECK.map(|side| side as usize));
+        assert_eq!(compare(&expected, &drawn), Match::Same, "Metal draws another picture");
+    } else { eprintln!("no Metal here"); }
     draw_all(gl, pictures);
 }
 
