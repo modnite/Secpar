@@ -415,12 +415,35 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
-/// `2026-11-09` for Unix seconds. Empty for 0, which hosts use for "unknown".
+/// How many seconds this computer's clock was ahead of UTC at `secs`, daylight saving included.
+#[cfg(unix)]
+fn utc_offset(secs: u64) -> i64 {
+    let time = secs as libc::time_t;
+    // SAFETY: both point to values that live through the call, and `tm` is plain numbers.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&time, &mut tm).is_null() { 0 } else { tm.tm_gmtoff as i64 }
+    }
+}
+#[cfg(windows)]
+fn utc_offset(secs: u64) -> i64 {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = |f: FILETIME| (i64::from(f.dwHighDateTime) << 32 | i64::from(f.dwLowDateTime)) / 10_000_000;
+    let at = (secs + 11_644_473_600) * 10_000_000;
+    let at = FILETIME { dwLowDateTime: at as u32, dwHighDateTime: (at >> 32) as u32 };
+    let (mut utc, mut local, mut back) = (SYSTEMTIME::default(), SYSTEMTIME::default(), FILETIME::default());
+    // SAFETY: every pointer is to a value above.
+    let ok = unsafe { FileTimeToSystemTime(&at, &mut utc).and_then(|()| SystemTimeToTzSpecificLocalTime(None, &utc, &mut local)).and_then(|()| SystemTimeToFileTime(&local, &mut back)) };
+    if ok.is_ok() { ticks(back) - ticks(at) } else { 0 }
+}
+
+/// `2026-11-09` for Unix seconds, the day here. Empty for 0, which hosts use for "unknown".
 pub fn date(secs: u64) -> String {
     if secs == 0 {
         return String::new();
     }
-    let z = (secs / 86_400) as i64 + 719_468;
+    let z = (secs as i64 + utc_offset(secs)).div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -461,7 +484,9 @@ pub struct Panel {
     ctx: egui::Context,
     save_dir: PathBuf,
     save_changed: Option<String>,
-    /// Back to Computers was pressed.
+    /// The computer last opened, and what to send it once it is open again.
+    last: Option<String>,
+    again: Option<(String, Vec<Request>)>,
     /// Each running transfer's speed: bytes then, when, and a smoothed bytes per second.
     rates: std::collections::HashMap<String, (u64, Instant, f64)>,
     chosen: Option<String>,
@@ -504,6 +529,8 @@ impl Panel {
             asked_at: None,
             stale: None,
             renewed: None,
+            last: None,
+            again: None,
             name: String::new(),
             session: None,
             view: View::default(),
@@ -555,7 +582,7 @@ impl Panel {
                     file("notes.txt", 812, 1_794_500_000),
                     file("scan 0042.pdf", 2_411_724, 1_790_500_000),
                 ];
-                let t = |id: &str, name: &str, up: bool, size: u64, done: u64, phase: Phase, path: &str, error: &str| Transfer { id: id.into(), name: name.into(), upload: up, size, done, phase, path: path.into(), error: error.into() };
+                let t = |id: &str, name: &str, up: bool, size: u64, done: u64, phase: Phase, path: &str, error: &str| Transfer { id: id.into(), name: name.into(), upload: up, size, done, phase, path: path.into(), error: error.into(), again: None };
                 v.transfers = vec![
                     t("a", "holiday-video-final-cut.mp4", false, 734_003_200, 441_450_496, Phase::Active, "", ""),
                     t("b", "notes.txt", true, 812, 812, Phase::Done, "/home/player/Secpar/notes.txt", ""),
@@ -635,6 +662,9 @@ impl Panel {
     pub fn open(&mut self, id: &str, name: &str, owner: Option<String>, source: Source) {
         self.close();
         self.auto = false;
+        // Another computer's stopped transfers can't go on here.
+        if self.last.as_deref().is_some_and(|last| last != id) { for t in &mut self.view.transfers { t.again = None; } self.again = None; }
+        self.last = Some(id.to_string());
         self.name = name.to_string();
         self.chosen = Some(id.to_string());
         self.pending = None;
@@ -755,6 +785,8 @@ impl Panel {
             self.chosen = None;
             self.name.clear();
             self.message.clear();
+            self.last = None;
+            self.again = None;
         }
     }
     /// Reports a failure to get a credential from the account worker.
@@ -820,6 +852,10 @@ impl Panel {
         }
         for request in follow {
             self.send(request);
+        }
+        if self.view.conn == Conn::Online && self.again.is_some() {
+            let same = self.again.as_ref().is_some_and(|(id, _)| self.session.as_ref().is_some_and(|s| s.id == *id));
+            if let Some((_, requests)) = self.again.take().filter(|_| same) { for request in requests { self.send(request); } }
         }
         if ended {
             self.session = None;
@@ -929,6 +965,7 @@ impl Panel {
                 ui.add_space(8.);
                 // A row, so the label sits in the middle of the button.
                 ui.horizontal(|ui| if ui.add(design::primary("Open files")).clicked() { out = StreamPanel::Reopen; });
+                if self.stopped(ui, true) { out = StreamPanel::Reopen; }
             }
         }
         out
@@ -1002,6 +1039,7 @@ impl Panel {
             connect = ui.add_enabled(chosen.as_ref().is_some_and(|p| p.ready), design::primary(if failed { "Retry" } else { "Open" })).clicked();
         });
         self.chosen = chosen.as_ref().map(|p| p.id.clone());
+        if self.last.is_some() && self.chosen == self.last { connect |= self.stopped(ui, chosen.as_ref().is_some_and(|p| p.ready)); }
         let pick = chosen?;
         if !connect {
             return None;
@@ -1361,11 +1399,7 @@ impl Panel {
                         many => format!("Delete {} items?", many.len()),
                     };
                     ui.add(egui::Label::new(RichText::new(title).heading()).truncate());
-                    let folders = entries.iter().filter(|e| e.dir).count();
-                    let mut text = "They are deleted for good on this computer, not put in its Recycle Bin or Trash.".to_string();
-                    if entries.len() == 1 { text = text.replace("They are", "It is"); }
-                    if folders > 0 { text += if folders == 1 { " Everything inside the folder goes too." } else { " Everything inside the folders goes too." }; }
-                    ui.label(RichText::new(text).color(design::c().muted));
+                    ui.label(RichText::new("This can't be undone").color(design::c().muted));
                     let (go, cancel) = buttons(ui, "Delete", true, true);
                     close = cancel;
                     if go { done = Some(Request::Delete(entries.iter().map(|e| e.path.clone()).collect())); }
@@ -1423,20 +1457,48 @@ impl Panel {
             }
         }
         let (rows, more) = self.view.visible(max);
+        let mut retried = None;
         design::surface().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.;
             for t in rows {
                 let rate = self.rates.get(&t.id).map(|r| r.2).filter(|r| *r > 0.);
-                if transfer_row(ui, t, rate) {
-                    requests.push(Request::Cancel(t.id.clone()));
+                match transfer_row(ui, t, rate) {
+                    Clicked::Cancel => requests.push(Request::Cancel(t.id.clone())),
+                    Clicked::Retry => { requests.extend(t.again.clone()); retried = Some(t.id.clone()); }
+                    Clicked::Nothing => {}
                 }
             }
             if more > 0 {
                 ui.label(RichText::new(format!("and {more} more")).size(SMALL).color(design::c().muted));
             }
         });
+        // The new try has a row of its own.
+        if let Some(id) = retried { self.view.transfers.retain(|t| t.id != id); }
         ui.add_space(6.);
+    }
+
+    /// The transfers a lost connection stopped, under the way back to that computer. True when one's
+    /// Retry was clicked: it goes once the computer is open again.
+    fn stopped(&mut self, ui: &mut egui::Ui, ready: bool) -> bool {
+        const MOST: usize = 4;
+        let stopped: Vec<Transfer> = self.view.transfers.iter().filter(|t| can_retry(t)).cloned().collect();
+        if stopped.is_empty() { return false; }
+        ui.add_space(10.);
+        let mut retried = None;
+        design::surface().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.;
+            for t in stopped.iter().take(MOST) {
+                if ui.add_enabled_ui(ready, |ui| transfer_row(ui, t, None)).inner == Clicked::Retry { retried = Some(t.clone()); }
+            }
+            if stopped.len() > MOST { ui.label(RichText::new(format!("and {} more", stopped.len() - MOST)).size(SMALL).color(design::c().muted)); }
+        });
+        let (Some(t), Some(id)) = (retried, self.last.clone()) else { return false };
+        self.view.transfers.retain(|have| have.id != t.id);
+        if self.again.as_ref().is_none_or(|(to, _)| *to != id) { self.again = Some((id, Vec::new())); }
+        if let Some((_, list)) = &mut self.again { list.extend(t.again); }
+        true
     }
 
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
@@ -1577,12 +1639,13 @@ fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry, selected: bool, edit: bool) ->
     let check = egui::Rect::from_center_size(egui::pos2(rect.left() + PAD + 7., y), egui::vec2(14., 14.));
     let check_hit = ui.interact(check.expand(6.), ui.id().with(("pick", &e.path)), egui::Sense::click());
     check_hit.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, selected, format!("Pick {}", e.name)));
-    let shown = selected || response.hovered() || check_hit.hovered();
     if selected {
         ui.painter().rect_filled(check, 3, design::c().accent);
         icons::paint(ui, Icon::Check, check.shrink(1.), design::c().on_accent);
-    } else if shown {
-        ui.painter().rect_stroke(check, 3, egui::Stroke::new(1.5_f32, design::c().muted), egui::StrokeKind::Inside);
+    } else {
+        // Always there, so picking can be found; plain once the pointer is on the row.
+        let near = response.hovered() || check_hit.hovered();
+        ui.painter().rect_stroke(check, 3, egui::Stroke::new(1.5_f32, if near { design::c().muted } else { design::c().button_line }), egui::StrokeKind::Inside);
     }
     let (shift, command) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
     if check_hit.clicked() {
@@ -1611,7 +1674,7 @@ fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry, selected: bool, edit: bool) ->
     response.on_hover_text(&e.name);
     let name_left = rect.left() + PAD + CHECK + 18.;
     let max = (rect.left() + c.name_right() - name_left).max(40.);
-    let mut job = egui::text::LayoutJob::simple_singleline(e.name.clone(), egui::FontId::proportional(14.), design::c().text);
+    let mut job = egui::text::LayoutJob::simple_singleline(crate::scripts::shown(&e.name).into_owned(), egui::FontId::proportional(14.), design::c().text);
     job.wrap = egui::text::TextWrapping { max_width: max, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     let p = ui.painter();
@@ -1647,7 +1710,6 @@ fn row(ui: &mut egui::Ui, c: &Columns, e: &Entry, selected: bool, edit: bool) ->
     action
 }
 
-/// One transfer. Returns true when Cancel was clicked.
 /// Time left at this speed, in plain words.
 pub fn time_left(bytes: u64, rate: f64) -> String {
     let seconds = (bytes as f64 / rate.max(1.)).ceil() as u64;
@@ -1658,12 +1720,19 @@ pub fn time_left(bytes: u64, rate: f64) -> String {
     }
 }
 
-fn transfer_row(ui: &mut egui::Ui, t: &Transfer, rate: Option<f64>) -> bool {
-    let mut cancel = false;
+/// What was clicked on a transfer's row.
+#[derive(Clone, Copy, PartialEq)]
+enum Clicked { Nothing, Cancel, Retry }
+fn can_retry(t: &Transfer) -> bool { t.phase == Phase::Failed && t.again.is_some() && t.error != "Cancelled" }
+
+/// One transfer.
+fn transfer_row(ui: &mut egui::Ui, t: &Transfer, rate: Option<f64>) -> Clicked {
+    let mut clicked = Clicked::Nothing;
     ui.horizontal(|ui| {
         icons::status(ui, if t.upload { Icon::Upload } else { Icon::Download }, if t.upload { "Upload" } else { "Download" }, true);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !t.finished() { cancel = icons::button(ui, Icon::Close, "Cancel this transfer", true); }
+            if !t.finished() && icons::button(ui, Icon::Close, "Cancel this transfer", true) { clicked = Clicked::Cancel; }
+            if can_retry(t) && ui.add(design::pill("Retry", false).min_size(egui::vec2(0., 28.))).clicked() { clicked = Clicked::Retry; }
             // How far along, in mint in the display face, as the ping is on the bar.
             if t.phase == Phase::Active && t.size > 0 {
                 ui.label(RichText::new(format!("{:.0}%", t.done as f64 * 100. / t.size as f64)).font(design::display(15.)).color(design::c().accent));
@@ -1674,7 +1743,7 @@ fn transfer_row(ui: &mut egui::Ui, t: &Transfer, rate: Option<f64>) -> bool {
                 let _ = open::that_detached(path.parent().unwrap_or(path));
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(&t.name).truncate()).on_hover_text(&t.name);
+                ui.add(egui::Label::new(crate::scripts::shown(&t.name)).truncate()).on_hover_text(&t.name);
             });
         });
     });
@@ -1700,7 +1769,7 @@ fn transfer_row(ui: &mut egui::Ui, t: &Transfer, rate: Option<f64>) -> bool {
         }
         _ => {}
     }
-    cancel
+    clicked
 }
 
 #[cfg(test)]
@@ -1711,7 +1780,7 @@ mod tests {
         Entry { name: name.into(), path: format!("/x/{name}"), dir, size: 1, mtime: 0 }
     }
     fn transfer(id: &str, phase: Phase) -> Transfer {
-        Transfer { id: id.into(), name: id.into(), upload: false, size: 10, done: 0, phase, path: String::new(), error: String::new() }
+        Transfer { id: id.into(), name: id.into(), upload: false, size: 10, done: 0, phase, path: String::new(), error: String::new(), again: None }
     }
 
     #[test]
@@ -1952,7 +2021,7 @@ mod tests {
         assert!(matches!(v.apply(Notice::Changed { path: "/home/a".into() }), Some(Request::List(p)) if p == "/home/a"));
         assert!(v.apply(Notice::Changed { path: "/elsewhere".into() }).is_none());
         // the last upload into the open folder reloads it, once
-        let up = |id: &str, phase: Phase| Transfer { id: id.into(), name: "x".into(), upload: true, size: 1, done: 0, phase, path: format!("/home/a/{id}"), error: String::new() };
+        let up = |id: &str, phase: Phase| Transfer { id: id.into(), name: "x".into(), upload: true, size: 1, done: 0, phase, path: format!("/home/a/{id}"), error: String::new(), again: None };
         v.apply(Notice::Transfer(up("1", Phase::Active)));
         v.apply(Notice::Transfer(up("2", Phase::Active)));
         assert!(v.apply(Notice::Transfer(up("1", Phase::Done))).is_none(), "another upload is still going");

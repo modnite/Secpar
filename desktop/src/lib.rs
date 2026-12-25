@@ -35,6 +35,8 @@ mod cam;
 mod device_test;
 mod mic;
 mod design;
+mod scripts;
+mod wake;
 mod dialogs;
 mod files;
 pub mod gamepad;
@@ -2577,7 +2579,7 @@ impl App {
                             let options = &mut self.options;
                             let mut quality = |ui: &mut egui::Ui| {
                                 // One chip with the size and frame rate; it opens the same list as Settings › Client.
-                                let label = client_settings::quality_label(client.width, client.height, client.fps);
+                                let label = if ui.available_width() < 170. { client_settings::resolution_label(client.width, client.height).into() } else { client_settings::quality_label(client.width, client.height, client.fps) };
                                 // Room on the right for a chevron, so the chip reads as a list and not a label.
                                 let chip = ui.add(design::pill(&format!("{label}     "), false).min_size(egui::vec2(0., 30.))).on_hover_text("Stream quality");
                                 icons::paint(ui, icons::Icon::ChevronDown, egui::Rect::from_center_size(egui::pos2(chip.rect.right() - 16., chip.rect.center().y), egui::vec2(12., 12.)), design::c().muted);

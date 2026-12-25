@@ -231,6 +231,7 @@ pub fn configure(ctx: &egui::Context) {
     let mut display = vec![DISPLAY.to_string()];
     display.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
     fonts.families.insert(egui::FontFamily::Name(DISPLAY.into()), display);
+    crate::scripts::install(ctx, fonts.clone());
     ctx.set_fonts(fonts);
     style(ctx);
 }
@@ -340,9 +341,9 @@ pub fn primary(text: &str) -> egui::Button<'_> {
         .min_size(egui::vec2(144., CONTROL))
 }
 /// The big Connect: mint pill, display type, a play glyph.
-pub fn connect_button(ui: &mut egui::Ui, enabled: bool, height: f32) -> egui::Response {
+pub fn connect_button(ui: &mut egui::Ui, label: &str, enabled: bool, height: f32) -> egui::Response {
     let font = display((height * 0.36).round());
-    let galley = ui.fonts_mut(|f| f.layout_no_wrap("Connect".into(), font, c().on_accent));
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), font, c().on_accent));
     let icon = (height * 0.32).round();
     let width = galley.size().x + icon + height * 0.9 + 8.;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
@@ -351,7 +352,7 @@ pub fn connect_button(ui: &mut egui::Ui, enabled: bool, height: f32) -> egui::Re
     let left = rect.center().x - (icon + 8. + galley.size().x) / 2.;
     crate::icons::paint(ui, crate::icons::Icon::Play, egui::Rect::from_min_size(egui::pos2(left, rect.center().y - icon / 2.), egui::vec2(icon, icon)), c().on_accent);
     ui.painter().galley(egui::pos2(left + icon + 8., rect.center().y - galley.size().y / 2.), galley, c().on_accent);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Connect"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
 }
 
@@ -1023,11 +1024,26 @@ pub fn banner<R>(ui: &mut egui::Ui, icon: crate::icons::Icon, text: impl Into<eg
             let text = text.into();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let out = buttons(ui);
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(text).truncate()));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| banner_text(ui, text));
                 out
             }).inner
         }).inner
     }).inner
+}
+
+/// A banner's words, over two lines where one is too short. Both fit the height of the button
+/// beside them, so the banner keeps its size and nothing below it moves.
+fn banner_text(ui: &mut egui::Ui, text: egui::WidgetText) {
+    let width = ui.available_width().max(10.);
+    let mut job = (*text.into_layout_job(ui.style(), egui::FontSelection::Default, egui::Align::Center)).clone();
+    job.wrap = egui::text::TextWrapping { max_width: width, max_rows: 2, break_anywhere: false, ..Default::default() };
+    job.halign = egui::Align::LEFT;
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let height = galley.size().y.min(30.);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x, height), egui::Sense::hover());
+    ui.painter().galley(egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.), galley.clone(), c().text);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, galley.text()));
+    if galley.elided { response.on_hover_text(galley.text()); }
 }
 
 /// Shows `area` with a mint handle, the colour of the primary buttons. egui paints the handle in
