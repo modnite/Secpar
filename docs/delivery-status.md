@@ -1684,6 +1684,8 @@ All clients and hosts
 - Viewers outside the local network take turns sending. One on a thin line doesn't hold back the others.
 - When a path gets longer or shorter mid-stream, the bitrate recovers in about a second.
 - A relay that goes away is noticed and replaced. A community relay that doesn't answer leaves Secpar's own.
+- Windows, Linux and Mac clients keep the stream when the computer changes networks, like Android: they send
+  the new public address, open a new relay and call the host again.
 
 Linux host
 - A failing encoder ends only its own viewer's stream, and a slow viewer holds nobody up.

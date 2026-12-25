@@ -132,7 +132,7 @@ pub type Slot = Arc<Mutex<Option<Arc<Turn>>>>;
 
 /// Opens the relay over UDP and, 300 ms behind, over TLS on 443 for networks that block UDP. The
 /// first to allocate goes in `slot`. `deliver` takes relayed packets that arrive over TLS. When the
-/// relay is lost later on, `slot` is emptied and `lost` runs.
+/// relay is lost later on, `slot` is emptied and `lost` runs, unless `slot` was emptied before.
 pub async fn open(
     creds: TurnCreds,
     socket: Arc<UdpSocket>,
@@ -182,9 +182,11 @@ pub async fn open(
         let permitted = tokio::task::spawn_blocking(move || t.permit(&s, &peers)).await.unwrap_or(false);
         if keep(&turn, &socket, &live, permitted).await {
             let mut now = slot.lock().unwrap();
-            if now.as_ref().is_some_and(|t| Arc::ptr_eq(t, &turn)) {
-                *now = None;
+            // Another one, or none: the stream let go of this one itself.
+            if !now.as_ref().is_some_and(|t| Arc::ptr_eq(t, &turn)) {
+                return;
             }
+            *now = None;
             drop(now);
             lost();
         }

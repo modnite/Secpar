@@ -808,7 +808,7 @@ mod tests {
             }
             frame::packetize(id, &FrameHeader { refresh: true, len: data.len() as u32, capture_us: 42, keyframe: key, codec: frame::Codec::H264 }, &data, 30)
         };
-        let mut shown = |a: &mut Assembler, id, sweep, at| {
+        let shown = |a: &mut Assembler, id, sweep, at| {
             let out: Vec<_> = refreshing(id, id == 1, sweep).into_iter().filter_map(|(h, b)| a.push(h, b, at)).collect();
             a.tick(at + GAP_WAIT + Duration::from_millis(1));
             out.into_iter().chain(std::iter::from_fn(|| a.pop())).map(|f| (f.id, !f.conceal)).collect::<Vec<_>>()

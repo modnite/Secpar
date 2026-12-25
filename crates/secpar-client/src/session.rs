@@ -240,6 +240,12 @@ struct Peer {
     marks: Marks,
     /// Even gaps in what arrives. Only a Mac looks for them.
     gaps: Arc<Mutex<crate::gaps::Gaps>>,
+    /// The question for the public address, when the host takes it later.
+    asked: Option<Arc<Mutex<Arc<stun::Query>>>>,
+}
+fn ask_public(socket: &Arc<UdpSocket>) -> Arc<stun::Query> {
+    let weak = Arc::downgrade(socket);
+    stun::Query::start(move |b, server| weak.upgrade().is_some_and(|s| { let _ = s.send_to(b, server); true }))
 }
 impl Peer {
     /// `public`: ask for this socket's public address and send it there when it arrives.
@@ -256,10 +262,8 @@ impl Peer {
         let queue = packets.clone();
         let gaps = Arc::new(Mutex::new(crate::gaps::Gaps::default()));
         let seen = gaps.clone();
-        let asked = public.map(|tell| {
-            let weak = Arc::downgrade(&socket);
-            (stun::Query::start(move |b, server| weak.upgrade().is_some_and(|s| { let _ = s.send_to(b, server); true })), tell)
-        });
+        let asked = public.map(|tell| (Arc::new(Mutex::new(ask_public(&socket))), tell));
+        let question = asked.as_ref().map(|(q, _)| q.clone());
         let reader = std::thread::spawn(move || {
             crate::priority::raise();
             let _ = s.set_read_timeout(Some(Duration::from_millis(30)));
@@ -270,6 +274,7 @@ impl Peer {
                 };
                 // Before the relay's packets: both services can share one address.
                 if let Some((query, tell)) = asked.as_ref().filter(|_| stun::is_stun(&b[..n])) {
+                    let query = query.lock().unwrap().clone();
                     if let Some(a) = query.on_packet(&b[..n]) {
                         let _ = tell.try_send(a);
                         continue;
@@ -310,9 +315,18 @@ impl Peer {
                 packets,
                 marks: Marks::new(marks::Class::Live),
                 gaps,
+                asked: question,
             },
             rx,
         )
+    }
+    /// This computer is on another network: its public address is another one, and the relay knew it by
+    /// the old one.
+    fn moved(&self) {
+        if let Some(q) = &self.asked {
+            *q.lock().unwrap() = ask_public(&self.socket);
+        }
+        self.turn.lock().unwrap().take();
     }
     /// The route the stream uses from now on.
     fn on_route(&mut self, addr: SocketAddr, via: bool) {
@@ -782,6 +796,8 @@ pub async fn run_with(
     // Path-test answers that left a hole in the packet numbers, or will: not packets lost on the way here.
     let mut test_holes=0u32;
     let mut turn_started = false;
+    // Whether this computer changed networks, and its public address there.
+    let (mut moved, mut moved_to) = (crate::moved::Moved::new(), None::<String>);
     // After a relay was lost: when to open another, and how many more tries.
     let (mut turn_after, mut turn_tries) = (None::<Instant>, 0u8);
     // Timing the other path (direct or relay) against the current one; hosts listing `pathprobe`
@@ -926,6 +942,9 @@ pub async fn run_with(
                         control_down=None;control_heard=Instant::now();
                         // The relay offer may have gone into the dead connection.
                         relay_offered&=peer.confirmed.is_some();
+                        if let Some(c)=moved_to.as_ref().filter(|_|moved.fresh(Instant::now())) {
+                            ctl(&mut conn.socket,false,json!({"t":"stream.cand","c":c,"public":true})).await?;
+                        }
                         // Another format was wanted while the control connection was away.
                         ask_again|=new_format;
                         if clipboard_enabled {ctl(&mut conn.socket,false,json!({"t":"clip.sub","on":true})).await?;}
@@ -1117,6 +1136,7 @@ pub async fn run_with(
             Some(public)=public_rx.recv()=>{
                 crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream","public_address",start.elapsed().as_millis() as u64);
                 cands.push(public.to_string());
+                moved_to=Some(public.to_string());
                 ctl(&mut conn.socket,control_down.is_some(),json!({"t":"stream.cand","c":public.to_string(),"public":true})).await?;
             },
             _=tick.tick()=>{
@@ -1168,7 +1188,15 @@ pub async fn run_with(
                 if start.elapsed()>Duration::from_secs(20) && last_packet.elapsed()>Duration::from_secs(15){
                     return Err(if received_authenticated{"Stream packets stopped arriving for 15 seconds"}else{"Host control connected, but no authenticated stream packets arrived"}.into());
                 }
-                if peer.confirmed.is_some() && last_packet.elapsed()>Duration::from_secs(2) {
+                if moved.check(Instant::now()) {
+                    crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream","network_changed",start.elapsed().as_millis() as u64);
+                    peer.moved();moved_to=None;
+                    if peer.confirmed.is_some_and(|c|c.1) {peer.confirmed=None;probe_at=Instant::now()-Duration::from_secs(1);}
+                    if own_relay.take().is_some() {turn_started=false;turn_after=None;relay_offered=false;}
+                    turn_tries=3;
+                    ping_at=Instant::now()-Duration::from_secs(20);
+                }
+                if peer.confirmed.is_some() && last_packet.elapsed()>moved.path_lost_after(Instant::now()) {
                     peer.confirmed=None;probe_at=Instant::now()-Duration::from_secs(1);
                     events.emit(Event::Status("Reconnecting stream route".into()))?;
                 }
@@ -1233,7 +1261,7 @@ pub async fn run_with(
                 if ping_at.elapsed()>Duration::from_secs(10){ping_at=Instant::now();ctl(&mut conn.socket,control_down.is_some(),json!({"t":"ping"})).await?;}
                 // The host answers pings. A connection that died without a word (another network, a router's
                 // restart) stays open here for minutes, and the host ends the healthy stream after 30-60 s.
-                if control_down.is_none() && control_heard.elapsed()>CONTROL_SILENT && session_id.is_some() && !options.device.is_empty() && options.turn.is_none() {
+                if control_down.is_none() && (control_heard.elapsed()>CONTROL_SILENT || moved.control_gone(Instant::now(),control_heard)) && session_id.is_some() && !options.device.is_empty() && options.turn.is_none() {
                     crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"control","silent_under_stream",start.elapsed().as_millis() as u64);
                     events.emit(Event::Status("Reconnecting…".into()))?;
                     control_down=Some(Instant::now());
