@@ -1,5 +1,6 @@
 //! Viewers of one screen share its capture and encoder, as on Windows hosts: a laptop's GPU runs
 //! one 60 fps encode easily and three side by side poorly.
+use super::busy::Give;
 use super::*;
 use secpar_host_core::bitrate::full_colour_for;
 use secpar_host_core::guest_policy::Gate;
@@ -20,6 +21,10 @@ pub(super) struct Info {
     pub packed: bool,
     /// Full colour was refused or too slow here: not tried again for other viewers.
     pub no_colour: bool,
+    /// It was left out because an earlier stream showed it to be too slow.
+    pub known_slow: bool,
+    /// The processor encodes.
+    pub software: bool,
 }
 
 /// One viewer of a pipeline: its own socket, keys and messages, fed by the shared encoder.
@@ -34,6 +39,8 @@ pub(super) struct Viewer {
     pub rate: Arc<Mutex<Option<super::Rate>>>,
     pub max_kbps: u32,
     pub chroma444: bool,
+    /// Rather a smaller picture than fewer frames.
+    pub smooth: bool,
     /// The frame rate it asked for with `stream.rate`, until it has the picture alone.
     pub fps_asked: Option<u32>,
     /// To its sending thread, which paces the packets out.
@@ -81,6 +88,17 @@ impl Viewer {
         }
     }
 
+    /// What holds the picture back, for its `stream.ready`. True when that is new.
+    fn limited(&mut self, limit: Option<&str>) -> bool {
+        match &mut self.ready {
+            ServerMsg::StreamReady { encoder, .. } if encoder.as_deref() != limit => {
+                *encoder = limit.map(Into::into);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// A `stream.ready` when the picture differs from the last one this viewer got (or `always`: the
     /// answer to `stream.rate`). `off`: why full colour is off, for a viewer who asked for it.
     fn announce(&mut self, size: (u32, u32), packed: bool, fps: u32, off: Option<&str>, always: bool) {
@@ -90,8 +108,8 @@ impl Viewer {
         }
         self.announced = (size, packed, fps);
         self.picture.store(pack_size(size.0, size.1), Ordering::Relaxed);
-        if let ServerMsg::StreamReady { codec, port, session, key, cands, .. } = &self.ready {
-            self.out.send(ServerMsg::StreamReady { chroma: packed.then(|| "444".into()), colour: off.filter(|_| !packed && self.chroma444).map(Into::into), codec: codec.clone(), w: size.0, h: size.1, fps, port: *port, session: *session, key: key.clone(), cands: cands.clone() });
+        if let ServerMsg::StreamReady { codec, encoder, port, session, key, cands, .. } = &self.ready {
+            self.out.send(ServerMsg::StreamReady { chroma: packed.then(|| "444".into()), colour: off.filter(|_| !packed && self.chroma444).map(Into::into), encoder: encoder.clone(), codec: codec.clone(), w: size.0, h: size.1, fps, port: *port, session: *session, key: key.clone(), cands: cands.clone() });
         }
     }
 
@@ -154,18 +172,18 @@ pub(super) fn pace(shared: &Shared, packets: &[(Header, Vec<u8>)]) {
 }
 
 /// One encoder and the viewers it feeds.
-struct Lane {
+pub(super) struct Lane {
     /// The capture's lane id (0: the chain's own encoder).
     id: u32,
-    viewers: Vec<Viewer>,
+    pub viewers: Vec<Viewer>,
     kbps: u32,
     /// When that was set.
     rated: Option<Instant>,
     /// Its frames carry 4:4:4 packed; if not, why, for viewers who asked for it.
-    packed: bool,
+    pub packed: bool,
     off: Option<&'static str>,
     /// Its next frame must be a key frame.
-    key: bool,
+    pub key: bool,
     /// Frame ids are per lane: each viewer sees one lane's frames, in order.
     frame: u32,
     /// Whether the encoder answers those requests.
@@ -284,29 +302,6 @@ fn due(now: u32, wanted: u32, since: Option<Duration>, costly: bool) -> bool {
     !costly || wanted < now || since >= Duration::from_secs(10) || (since >= Duration::from_secs(2) && wanted as u64 * 5 >= now as u64 * 6)
 }
 
-/// Encoding that takes longer than the frames are apart, two stretches of 3 s in a row. One can be a
-/// game loading.
-#[derive(Default)]
-struct Slow {
-    since: Option<Instant>,
-    frames: u32,
-    spent_us: u64,
-    late: u32,
-}
-impl Slow {
-    fn frame(&mut self, took_us: u64, fps: u32, now: Instant) -> bool {
-        let since = *self.since.get_or_insert(now);
-        (self.frames, self.spent_us) = (self.frames + 1, self.spent_us + took_us);
-        if now.duration_since(since) < Duration::from_secs(3) {
-            return false;
-        }
-        // Few frames are a still screen, whose GPU runs at its lowest clock.
-        let slow = self.frames >= 30 && self.spent_us / self.frames as u64 > 1_000_000 / fps.max(1) as u64;
-        *self = Slow { since: Some(now), late: if slow { self.late + 1 } else { 0 }, ..Default::default() };
-        self.late >= 2
-    }
-}
-
 fn codec_of(name: &str) -> Codec {
     if name == "hevc" { Codec::Hevc } else { Codec::H264 }
 }
@@ -346,7 +341,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
         let mut load = Load::default();
         // Encoders this computer runs at once: fewer after too many were too slow, or one failed.
         let mut most_lanes = secpar_host_core::lanes::MAX_LANES;
-        let mut slow = Slow::default();
+        let mut busy = super::busy::Busy::new(info.known_slow);
         // A panic in here must end these streams and say why. It would otherwise end only this
         // thread and leave the sessions open with a picture that never moves.
         let mut stats = Stats::default();
@@ -428,6 +423,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                 if lanes.len() == 1 && lanes[0].viewers.len() == 1 {
                     let wanted = lanes[0].viewers[0].resize.lock().unwrap().take();
                     if let Some(wanted) = wanted {
+                        busy.resized();
                         // the encoder renegotiates on the new size and opens with a keyframe
                         if let Some((w, h)) = capture.set_size(wanted) {
                             eprintln!("secpar: stream is now {w}x{h} (asked for {}x{})", wanted.0, wanted.1);
@@ -436,7 +432,27 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                         }
                     }
                 }
-                rates(&mut capture, &mut lanes, &mut no_colour);
+                if rates(&mut capture, &mut lanes, &mut no_colour) {
+                    busy.colour_by_hand();
+                }
+                if lanes.len() == 1 && !lanes[0].viewers.is_empty() {
+                    match busy.review(&mut capture, &mut lanes[0], Instant::now()) {
+                        Some(Give::Codec) => {
+                            eprintln!("secpar: this GPU encodes HEVC slower than {} fps; going on in H.264", capture.fps());
+                            changed_encoder(&mut capture, &mut lanes);
+                        }
+                        Some(Give::Colour) => {
+                            eprintln!("secpar: full colour is too slow for {} fps here; 4:2:0", capture.fps());
+                            no_colour = true;
+                            all_plain(&mut capture, &mut lanes);
+                        }
+                        Some(Give::ColourBack) => colour_back(&mut capture, &mut lanes, &mut no_colour),
+                        None => {}
+                    }
+                } else {
+                    busy.restart();
+                }
+                let limit = busy.limit(capture.encoder_name());
                 let ids: Vec<u32> = lanes.iter().filter(|l| !l.viewers.is_empty()).map(|l| l.id).collect();
                 if ids.len() > 1 {
                     let mixed = lanes.iter().any(|l| l.packed) && lanes.iter().any(|l| !l.packed && !l.viewers.is_empty());
@@ -460,7 +476,8 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                 }
                 for l in &mut lanes {
                     for v in &mut l.viewers {
-                        v.announce(capture.size(), l.packed, capture.fps(), l.off, false);
+                        let news = v.limited(limit);
+                        v.announce(capture.size(), l.packed, capture.fps(), l.off, news);
                     }
                 }
                 {
@@ -513,7 +530,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                                     return Some(error);
                                 }
                                 changed_encoder(&mut capture, &mut lanes);
-                                slow = Slow::default();
+                                busy.restart();
                                 continue 'stream;
                             }
                         };
@@ -533,15 +550,12 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                             capture.ignores_requests();
                         }
                         if i == 0 {
+                            if frame.encode_us > frame.capture_us {
+                                busy.frame(frame.encoded_us.saturating_sub(frame.encode_us));
+                            }
                             stats.add(&frame.data, frame.key, frame.capture_us, fec);
                             if let Some(line) = stats.line() {
                                 eprintln!("secpar: video {line}");
-                            }
-                            if lanes.len() == 1 && frame.encode_us > frame.capture_us && slow.frame(frame.encoded_us.saturating_sub(frame.encode_us), capture.fps(), Instant::now()) && capture.leave_slow_hevc() {
-                                eprintln!("secpar: this GPU encodes HEVC slower than {} fps; going on in H.264", capture.fps());
-                                changed_encoder(&mut capture, &mut lanes);
-                                slow = Slow::default();
-                                continue 'stream;
                             }
                         }
                     }
@@ -704,8 +718,10 @@ fn locate(lanes: &[Lane], who: &Arc<Shared>) -> Option<(usize, usize)> {
 }
 
 /// Applies what viewers asked for with `stream.rate`, without a restart. The frame rate is one for
-/// everybody, so it changes once its viewer has the picture alone, as the size does.
-fn rates(capture: &mut Capture, lanes: &mut Vec<Lane>, no_colour: &mut bool) {
+/// everybody, so it changes once its viewer has the picture alone, as the size does. True when full
+/// colour or the frame rate was changed by hand.
+fn rates(capture: &mut Capture, lanes: &mut Vec<Lane>, no_colour: &mut bool) -> bool {
+    let mut by_hand = false;
     let everyone: Vec<Arc<Shared>> = lanes.iter().flat_map(|l| l.viewers.iter()).map(|v| v.shared.clone()).collect();
     for who in &everyone {
         let Some((i, n)) = locate(lanes, who) else { continue };
@@ -718,13 +734,15 @@ fn rates(capture: &mut Capture, lanes: &mut Vec<Lane>, no_colour: &mut bool) {
             if colour && r.chroma444 {
                 *no_colour = false; // asked for by hand: try again
             }
-            (v.max_kbps, v.chroma444, v.fps_asked) = (r.max_kbps, r.chroma444, Some(r.fps));
+            by_hand |= colour;
+            (v.max_kbps, v.chroma444, v.smooth, v.fps_asked) = (r.max_kbps, r.chroma444, r.smooth, Some(r.fps));
         }
         let fps = if everyone.len() == 1 && lanes.len() == 1 { lanes[i].viewers[n].fps_asked.take() } else { None };
         if asked.is_none() && fps.is_none() {
             continue;
         }
         if let Some(fps) = fps.filter(|&fps| fps != capture.fps()) {
+            by_hand = true;
             match capture.set_fps(fps) {
                 Some(fps) => eprintln!("secpar: stream is now {fps} fps"),
                 None => eprintln!("secpar: the stream could not change to {fps} fps"),
@@ -748,6 +766,22 @@ fn rates(capture: &mut Capture, lanes: &mut Vec<Lane>, no_colour: &mut bool) {
         *who.limit.lock().unwrap() = Some((max, if packed { least } else { 0 }));
         lanes[i].viewers[n].announce(capture.size(), packed, capture.fps(), off, true);
     }
+    by_hand
+}
+
+/// Full colour again after a slow encoder took it away, for a viewer who has the picture alone.
+fn colour_back(capture: &mut Capture, lanes: &mut Vec<Lane>, no_colour: &mut bool) {
+    let [l] = lanes.as_slice() else { return };
+    let [v] = l.viewers.as_slice() else { return };
+    let least = secpar_host_core::bitrate::full_colour_kbps(capture.size(), capture.fps());
+    let (want, off) = full_colour_for(v.chroma444, v.max_kbps, capture.size(), capture.fps(), false);
+    if !want || l.packed || l.kbps < least {
+        return;
+    }
+    let (who, kbps) = (v.shared.clone(), l.kbps);
+    *no_colour = false;
+    eprintln!("secpar: encoding has room for full colour again; switching back");
+    recolour(capture, lanes, &who, true, off, kbps, no_colour);
 }
 
 /// Gives one viewer the other colour. Alone, the chain itself changes; with others watching, the
@@ -942,7 +976,7 @@ mod tests {
     use secpar_host_core::limits::StreamSlots;
 
     fn ready() -> ServerMsg {
-        ServerMsg::StreamReady { chroma: None, colour: None, codec: "h264".into(), w: 320, h: 180, fps: 30, port: 1, session: 7, key: String::new(), cands: vec![] }
+        ServerMsg::StreamReady { chroma: None, colour: None, encoder: None, codec: "h264".into(), w: 320, h: 180, fps: 30, port: 1, session: 7, key: String::new(), cands: vec![] }
     }
 
     struct Seen {
@@ -959,7 +993,7 @@ mod tests {
         *shared.peer.lock().unwrap() = Some("127.0.0.1:9".parse().unwrap());
         let rate = Arc::new(Mutex::new(None));
         let v = Viewer {
-            shared: shared.clone(), out, ready: ready(), gate: None, picture: Arc::default(), resize: Arc::default(), rate: rate.clone(), max_kbps, chroma444,
+            shared: shared.clone(), out, ready: ready(), gate: None, picture: Arc::default(), resize: Arc::default(), rate: rate.clone(), max_kbps, chroma444, smooth: false,
             fps_asked: None, send, announced: ((320, 180), chroma444, 30), started: false, key_asked: false, behind: false, pointer: None, _permit: Arc::new(StreamSlots::default()).try_acquire().unwrap(),
         };
         (v, Seen { packets, out: rx, shared, rate })
@@ -1062,7 +1096,7 @@ mod tests {
         turn(&mut capture, &mut lanes, &mut no_colour, 15);
         assert!(a.frames(&mut last).0 > 0);
         for (fps, max_kbps, chroma444) in [(60, 20_000, false), (60, 8_000, false), (60, 20_000, true), (30, 20_000, true), (30, 20_000, false)] {
-            *a.rate.lock().unwrap() = Some(crate::stream::Rate { fps, max_kbps, chroma444 });
+            *a.rate.lock().unwrap() = Some(crate::stream::Rate { fps, max_kbps, chroma444, smooth: false });
             turn(&mut capture, &mut lanes, &mut no_colour, 40);
             assert_eq!(a.ready(), Some((chroma444, None, fps)), "{fps} fps, {max_kbps} kbps, full colour {chroma444}");
             assert!(a.frames(&mut last).0 > 5, "video goes on after {fps} fps, full colour {chroma444}");
@@ -1070,9 +1104,44 @@ mod tests {
             assert_eq!((limit.0, limit.1 > 0), (max_kbps, chroma444));
         }
         // Too little for full colour: 4:2:0, and the client hears why.
-        *a.rate.lock().unwrap() = Some(crate::stream::Rate { fps: 60, max_kbps: 400, chroma444: true });
+        *a.rate.lock().unwrap() = Some(crate::stream::Rate { fps: 60, max_kbps: 400, chroma444: true, smooth: false });
         turn(&mut capture, &mut lanes, &mut no_colour, 5);
         assert_eq!(a.ready(), Some((false, Some("bitrate".into()), 60)));
+    }
+
+    #[test]
+    fn full_colour_too_slow_goes_and_comes_back_with_room() {
+        let (mut capture, mut lanes, mut a) = start(20_000, true);
+        let mut no_colour = false;
+        turn(&mut capture, &mut lanes, &mut no_colour, 10);
+        lanes[0].kbps = 20_000;
+        let mut busy = crate::stream::busy::Busy::new(false);
+        let mut t = Instant::now();
+        let mut stretch = |capture: &mut Capture, lanes: &mut Vec<Lane>, frames: u32, each_us: u64, busy_screen: bool| {
+            let first = busy.review(capture, &mut lanes[0], t);
+            assert_eq!(first, None);
+            if busy_screen {
+                std::thread::sleep(Duration::from_millis(1700)); // 90 frames of a 60 Hz screen
+            }
+            (0..frames).for_each(|_| busy.frame(each_us));
+            t += Duration::from_secs(3);
+            busy.review(capture, &mut lanes[0], t)
+        };
+        // Half the frames make it: once can be anything, twice is the encoder.
+        assert_eq!(stretch(&mut capture, &mut lanes, 45, 60_000, true), None);
+        assert_eq!(stretch(&mut capture, &mut lanes, 45, 60_000, true), Some(Give::Colour));
+        no_colour = true;
+        all_plain(&mut capture, &mut lanes);
+        turn(&mut capture, &mut lanes, &mut no_colour, 20);
+        assert_eq!(a.ready(), Some((false, Some("encoder".into()), 30)));
+        // A minute with plenty of room, and a still screen.
+        let back = (0..30).position(|_| stretch(&mut capture, &mut lanes, 12, 2_000, false) == Some(Give::ColourBack));
+        assert!(back.is_some_and(|n| n >= 19), "{back:?}");
+        colour_back(&mut capture, &mut lanes, &mut no_colour);
+        turn(&mut capture, &mut lanes, &mut no_colour, 40);
+        assert!(!no_colour && lanes[0].packed);
+        assert_eq!(a.ready(), Some((true, None, 30)));
+        assert!(a.frames(&mut None).0 > 5);
     }
 
     #[test]
@@ -1094,7 +1163,7 @@ mod tests {
         assert_eq!((capture.packed(), lanes.len()), (false, 2), "no conversion nobody watches");
         assert!(b.frames(&mut last_b).0 > 5 && c.frames(&mut last_c).0 > 5);
         // One of them asks for full colour, which the other never sees.
-        *b.rate.lock().unwrap() = Some(crate::stream::Rate { fps: 30, max_kbps: 20_000, chroma444: true });
+        *b.rate.lock().unwrap() = Some(crate::stream::Rate { fps: 30, max_kbps: 20_000, chroma444: true, smooth: false });
         turn(&mut capture, &mut lanes, &mut no_colour, 40);
         assert_eq!(b.ready(), Some((true, None, 30)));
         assert_eq!(c.ready(), None);
@@ -1132,15 +1201,15 @@ mod tests {
                 seat(&mut capture, &mut lanes, b, &mut no_colour);
                 assert_eq!(lanes.len(), 2);
             }
-            let (mut slow, begun) = (Slow::default(), Instant::now());
+            let (mut busy, begun) = (crate::stream::busy::Busy::new(false), Instant::now());
             let mut told = 0;
             while capture.codec() == "hevc" {
                 assert!(begun.elapsed() < Duration::from_secs(20));
                 match capture.lane_frame(0, Duration::from_millis(100)) {
                     Ok(Some(f)) if !fails => {
                         assert!(f.encode_us > f.capture_us);
-                        if slow.frame(f.encoded_us - f.encode_us, 30, Instant::now()) {
-                            assert!(capture.leave_slow_hevc());
+                        busy.frame(f.encoded_us - f.encode_us);
+                        if busy.review(&mut capture, &mut lanes[0], Instant::now()) == Some(Give::Codec) {
                             changed_encoder(&mut capture, &mut lanes);
                         }
                     }
@@ -1165,18 +1234,6 @@ mod tests {
             }
             assert_eq!(secpar_host_core::broken::usable(&options().codecs), ["h264"]);
         }
-    }
-
-    #[test]
-    fn slow_encoding_is_told_from_one_bad_stretch() {
-        let (t0, mut slow) = (Instant::now(), Slow::default());
-        let mut stretch = |n: u64, frames: u64, took_us: u64| (0..=frames).map(|i| slow.frame(took_us, 60, t0 + Duration::from_millis(n * 3000 + i * 3000 / frames))).fold(false, |a, b| a | b);
-        assert!(!stretch(0, 180, 9_000));
-        assert!(!stretch(1, 100, 25_000), "once can be a game loading");
-        assert!(!stretch(2, 180, 9_000));
-        assert!(!stretch(3, 10, 40_000) && !stretch(4, 10, 40_000), "a still screen");
-        assert!(!stretch(5, 100, 25_000));
-        assert!(stretch(6, 100, 25_000));
     }
 
     #[test]
@@ -1294,7 +1351,7 @@ mod tests {
     fn a_viewer_that_ends_up_leading_says_what_its_own_capture_streams() {
         let (mut v, _seen) = viewer(20_000, true);
         (v.fps_asked, *v.resize.lock().unwrap()) = (Some(60), Some((1280, 720)));
-        v.starts_over(&Info { codec: Codec::H264, codec_name: "h264".into(), size: (1280, 720), fps: 60, packed: false, no_colour: true });
+        v.starts_over(&Info { codec: Codec::H264, codec_name: "h264".into(), size: (1280, 720), fps: 60, packed: false, no_colour: true, known_slow: false, software: false });
         assert!(matches!(&v.ready, ServerMsg::StreamReady { chroma: None, colour: Some(why), w: 1280, h: 720, fps: 60, session: 7, .. } if why == "encoder"));
         assert!(v.fps_asked.is_none() && v.resize.lock().unwrap().is_none(), "it runs at its own rates already");
         assert_eq!(v.announced, ((1280, 720), false, 60));

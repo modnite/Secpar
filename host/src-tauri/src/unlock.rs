@@ -15,7 +15,7 @@ pub fn keys_for(secret: &str) -> Vec<Ev> {
     for ch in secret.chars() {
         if ch.is_ascii_digit() {
             let vk = ch as u16; // '0'..'9' are VK 0x30..0x39
-            evs.extend([Ev::Key { vk, down: true }, Ev::Key { vk, down: false }]);
+            evs.extend([Ev::Key { vk, down: true, pos: None }, Ev::Key { vk, down: false, pos: None }]);
         } else {
             for unit in ch.encode_utf16(&mut [0; 2]) {
                 evs.extend([Ev::Unicode { unit: *unit, down: true }, Ev::Unicode { unit: *unit, down: false }]);
@@ -34,7 +34,7 @@ pub fn unlock(secret: &str) -> bool {
     crate::win::desk::wake_display();
     std::thread::sleep(Duration::from_millis(400));
     // Ctrl lifts the curtain without typing anything into the PIN box
-    e.emit(&[Ev::Key { vk: VK_CONTROL, down: true }, Ev::Key { vk: VK_CONTROL, down: false }]);
+    e.emit(&[Ev::Key { vk: VK_CONTROL, down: true, pos: None }, Ev::Key { vk: VK_CONTROL, down: false, pos: None }]);
     std::thread::sleep(Duration::from_millis(900));
     // With a fingerprint reader the sign-in screen asks for a finger: switch it to the PIN box
     if !logon::show_box() {
@@ -47,7 +47,7 @@ pub fn unlock(secret: &str) -> bool {
     // a Windows Hello PIN signs in by itself; a password needs Enter
     std::thread::sleep(Duration::from_millis(700));
     if crate::win::desk::is_locked() {
-        e.emit(&[Ev::Key { vk: VK_RETURN, down: true }, Ev::Key { vk: VK_RETURN, down: false }]);
+        e.emit(&[Ev::Key { vk: VK_RETURN, down: true, pos: None }, Ev::Key { vk: VK_RETURN, down: false, pos: None }]);
     }
     for _ in 0..30 {
         std::thread::sleep(Duration::from_millis(200));
@@ -122,7 +122,7 @@ mod logon {
                             let _ = el.SetFocus();
                             let mut e = crate::input::SendInputEmitter;
                             use crate::input::Emitter;
-                            e.emit(&[crate::input::Ev::Key { vk: 0x20, down: true }, crate::input::Ev::Key { vk: 0x20, down: false }]);
+                            e.emit(&[crate::input::Ev::Key { vk: 0x20, down: true, pos: None }, crate::input::Ev::Key { vk: 0x20, down: false, pos: None }]);
                         }
                     }
                     None => {}
@@ -168,8 +168,8 @@ mod tests {
         assert_eq!(
             evs,
             vec![
-                Ev::Key { vk: 0x31, down: true },
-                Ev::Key { vk: 0x31, down: false },
+                Ev::Key { vk: 0x31, down: true, pos: None },
+                Ev::Key { vk: 0x31, down: false, pos: None },
                 Ev::Unicode { unit: 'a' as u16, down: true },
                 Ev::Unicode { unit: 'a' as u16, down: false },
             ]

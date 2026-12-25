@@ -13,7 +13,7 @@ fn pacer(gate: Option<Arc<Gate>>) -> Pacer {
         #[cfg(windows)]
         clock: None,
         last_tick: 0, released_at: None, behind: 0,
-        faster: false, came: 0, counted: None, left: 0,
+        faster: false, came: 0, counted: None, left: 0, even: false,
     }
 }
 /// A pacer on a clock the test turns, already running at 59.94 Hz.
@@ -230,9 +230,11 @@ fn no_picture_is_forgotten_with_all_three_threads_in_any_order() {
 /// jitter, a frame takes 0.3 ms to start and `draw` to swap, and the compositor takes the newest
 /// swap 1.5 ms before the middle of the callback's refresh (Chromium's figures).
 #[derive(Debug, Default)]
-struct Seen { shown: f64, lost: f64, frames: f64, delay: f64, delay_95: f64 }
+struct Seen { uneven: f64, shown: f64, lost: f64, frames: f64, delay: f64, delay_95: f64 }
 
-fn simulate(fps: f64, hz: f64, draw: f64, at_latch: bool) -> Seen {
+fn simulate(fps: f64, hz: f64, draw: f64, at_latch: bool) -> Seen { simulated(fps, hz, draw, at_latch, false) }
+
+fn simulated(fps: f64, hz: f64, draw: f64, at_latch: bool, even: bool) -> Seen {
     const SECONDS: f64 = 40.;
     let mut total = Seen::default();
     for run in 0..8u64 {
@@ -252,6 +254,7 @@ fn simulate(fps: f64, hz: f64, draw: f64, at_latch: bool) -> Seen {
         let gate = Arc::new(Gate::default());
         gate.timing(0, (refresh * 1e9) as u64);
         let mut pace = pacer(Some(gate.clone()));
+        pace.even = even;
         let zero = Instant::now();
         let at = |t: f64| zero + Duration::from_secs_f64(t);
         let (mut queue, mut swaps, mut frames) = (std::collections::VecDeque::new(), Vec::new(), 0u32);
@@ -268,14 +271,16 @@ fn simulate(fps: f64, hz: f64, draw: f64, at_latch: bool) -> Seen {
             }
         }
         // What was on screen at each refresh.
+        let (mut last, mut uneven) = (0, 0u32);
         let (mut shown, mut lost, mut delays, mut swaps) = (0u32, 0u32, Vec::new(), swaps.into_iter().peekable());
         for k in 0..(SECONDS * hz) as usize {
             let taken = k as f64 * refresh + latch;
             let mut newest = None;
             while let Some((_, i)) = swaps.next_if(|s| s.0 <= taken) { lost += u32::from(newest.is_some()); newest = Some(i); }
-            if let Some(i) = newest { shown += 1; delays.push((taken + refresh - arrived[i]) * 1e3); }
+            if let Some(i) = newest { uneven += u32::from((k - last) as f64 != (hz / fps).round()); last = k; shown += 1; delays.push((taken + refresh - arrived[i]) * 1e3); }
         }
         delays.sort_by(f64::total_cmp);
+        total.uneven += uneven as f64 / shown as f64 / 8.;
         total.shown += shown as f64 / SECONDS / 8.;
         total.lost += lost as f64 / SECONDS / 8.;
         total.frames += frames as f64 / SECONDS / 8.;
@@ -296,6 +301,20 @@ fn a_made_up_display_gets_its_pictures() {
                 assert!(s.frames <= f64::min(fps, hz) * 1.02, "{fps} on {hz}: {s:?}");
             }
         }
+    }
+}
+
+#[test]
+fn even_motion_keeps_each_picture_up_equally_long() {
+    for (fps, hz) in [(60., 120.), (60., 119.88), (30., 60.)] {
+        let (fast, even) = (simulated(fps, hz, 0.0015, false, false), simulated(fps, hz, 0.0015, false, true));
+        println!("{fps} on {hz}: {fast:?} {even:?}");
+        assert!(even.uneven < fast.uneven / 2., "{fps} on {hz}: {fast:?} {even:?}");
+        assert!(even.shown > fps * 0.99 && even.delay < fast.delay + 1500. / hz, "{fast:?} {even:?}");
+    }
+    // Nothing to even out.
+    for (fps, hz) in [(60., 60.), (60., 144.), (120., 60.)] {
+        assert_eq!(simulated(fps, hz, 0.0015, false, true).delay, simulate(fps, hz, 0.0015, false).delay, "{fps} on {hz}");
     }
 }
 

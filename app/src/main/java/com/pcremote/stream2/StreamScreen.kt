@@ -115,7 +115,7 @@ fun StreamScreen(
             pcName = session.pc.name; connecting = session.pc.name
             sizeW = settings.resolution.first; sizeH = settings.resolution.second
             this.shareClipboard = settings.shareClipboard; audioOn = settings.playHostAudio
-            fullColour = settings.fullColour; statsPinned = settings.statsPinned
+            fullColour = settings.fullColour; smooth = settings.smooth; statsPinned = settings.statsPinned
             decoder = settings.decoder; codec = settings.codec
             hevcDecoder = runCatching { "hevc" in CodecPicker.supported() }.getOrDefault(true)
             fps = settings.frameRate; bitrateMbps = settings.bitrateMbps; matchSoundMs = settings.matchSoundMs
@@ -344,6 +344,7 @@ fun StreamScreen(
     val stats by remember(pipe) { pipe?.stats ?: MutableStateFlow(com.pcremote.prs.Stats()) }.collectAsState()
     val streaming = ui as? StreamUi.Streaming
     toolbar.connected = streaming != null
+    toolbar.hostSlow = streaming?.hostEncoder == "slow"
     toolbar.connecting = if (streaming == null && ui is StreamUi.Connecting) session.pc.name else null
     toolbar.link = if (stats.lossPct > 5f || stats.rttMs > 80) LinkState.POOR else LinkState.GOOD
     val route by remember(pipe) { pipe?.route ?: MutableStateFlow("Connecting") }.collectAsState()
@@ -391,7 +392,7 @@ fun StreamScreen(
         val (decoded, drawn) = pipe?.frameRates() ?: (-1f to -1f)
         StripStats(it.w, it.h, it.fps, route, 0, stats.kbps, stats.fps, pipe?.decoderName.orEmpty(),
             decoded, drawn, pipe?.fullColour == true,
-            if (stats.kbps > 0 || stats.fps > 0) stats.downLossPct else -1f, stats.upLossPct)
+            if (stats.kbps > 0 || stats.fps > 0) stats.downLossPct else -1f, stats.upLossPct, it.hostEncoder)
     }
     // Until the first stats sample the bar says it is waiting, as the desktop does.
     toolbar.perfText = strip?.takeIf { stats.kbps > 0 || stats.fps > 0 }?.let(::compactText).orEmpty()
@@ -635,6 +636,11 @@ fun StreamScreen(
                 settings.fullColour = on; if (on) settings.fullColourRetry()
                 moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
                 currentController.setFullColour(on)
+            }
+            override fun setSmooth(on: Boolean) {
+                settings.smooth = on
+                moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
+                currentController.setSmooth(on)
             }
             override fun setDecoder(preference: String) {
                 settings.decoder = preference
@@ -997,7 +1003,7 @@ private fun request(ctx: Context, settings: SettingsModel): StreamRequest {
     val (rw, rh) = settings.resolution
     val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
     val cellular = cm?.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) == true
-    return StreamRequest(rw, rh, settings.frameRate, SettingsModel.requestKbps(settings.bitrateMbps, cellular, rw, rh, settings.frameRate), settings.playHostAudio, fullColour = settings.fullColour)
+    return StreamRequest(rw, rh, settings.frameRate, SettingsModel.requestKbps(settings.bitrateMbps, cellular, rw, rh, settings.frameRate), settings.playHostAudio, fullColour = settings.fullColour, smooth = settings.smooth)
 }
 
 @Composable

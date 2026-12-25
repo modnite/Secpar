@@ -1,4 +1,6 @@
 use eframe::egui::{Event, Key, Modifiers, MouseWheelUnit, PointerButton};
+use crate::command_key::Command;
+use crate::layout;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -60,6 +62,8 @@ pub struct Input {
     ignore_alt: bool,
     ignore_shift: bool,
     ignore_cmd: bool,
+    /// Command as Control, for the keys that come through the window.
+    command: Command,
     fractional: [f32; 2],
     scrolled: [f32; 2],
 }
@@ -117,20 +121,26 @@ impl Input {
         self.captured = false;
         self.enabled = false;
         self.fractional = [0.; 2];
-        let mut out: Vec<_> = std::mem::take(&mut self.held)
-            .into_iter()
-            .map(|vk| json!({"t":"key","vk":vk,"down":false}))
-            .collect();
+        let mut out = self.lift();
         out.extend(self.release_buttons());
         out
     }
+    /// Lets go of every key the host holds through the window.
+    fn lift(&mut self) -> Vec<Value> {
+        let held = std::mem::take(&mut self.held).into_iter().map(|vk| (vk as u16, false)).collect();
+        messages(self.command.lift(held))
+    }
+    /// Command works as Control on the host.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn command_as_control(&mut self, on: bool) -> Vec<Value> { messages(self.command.set(on)) }
+    fn key(&mut self, vk: u32, down: bool) -> Vec<Value> { messages(self.command.key(vk as u16, down)) }
     /// Hands the keyboard to the hook (true) or back to the window (false). Keys the window
     /// path holds are lifted first. Keys already down when the window path resumes stay
     /// unsent until released, so nothing sticks on the host.
     pub fn keys_to_hook(&mut self, hook: bool) -> Vec<Value> {
         self.hooked = hook;
         if hook {
-            std::mem::take(&mut self.held).into_iter().map(|vk| json!({"t":"key","vk":vk,"down":false})).collect()
+            self.lift()
         } else {
             self.ignore_ctrl = true;
             self.ignore_alt = true;
@@ -159,7 +169,7 @@ impl Input {
             (0x5B, m.mac_cmd && !self.ignore_cmd),
         ] {
             if down && self.held.insert(vk) || !down && self.held.remove(&vk) {
-                out.push(json!({"t":"key","vk":vk,"down":down}));
+                out.extend(self.key(vk, down));
             }
         }
         out
@@ -189,14 +199,14 @@ impl Input {
                 }
                 // A held key repeats on the host as it does here (Windows hosts do not repeat injected keys).
                 if *repeat {
-                    return if *pressed && self.held.contains(&vk) { vec![json!({"t":"key","vk":vk,"down":true})] } else { vec![] };
+                    return if *pressed && self.held.contains(&vk) { self.key(vk, true) } else { vec![] };
                 }
                 if *pressed {
                     self.held.insert(vk);
                 } else {
                     self.held.remove(&vk);
                 }
-                vec![json!({"t":"key","vk":vk,"down":pressed})]
+                self.key(vk, *pressed)
             }
             Event::MouseMoved(d) => {
                 if !self.captured { return vec![]; }
@@ -231,11 +241,16 @@ impl Input {
                 } else {
                     self.buttons.remove(b);
                 }
-                vec![json!({"t":"mouse.button","b":b,"down":pressed})]
+                let mut out = if *pressed { messages(self.command.mouse()) } else { vec![] };
+                out.push(json!({"t":"mouse.button","b":b,"down":pressed}));
+                out
             }
             Event::MouseWheel { unit, delta, .. } => {
                 let (dx, dy) = wheel(*unit, *delta, cfg!(target_os = "macos"), &mut self.scrolled);
-                if dx == 0 && dy == 0 { vec![] } else { vec![json!({"t":"mouse.scroll","dx":dx,"dy":dy})] }
+                if dx == 0 && dy == 0 { return vec![]; }
+                let mut out = messages(self.command.mouse());
+                out.push(json!({"t":"mouse.scroll","dx":dx,"dy":dy}));
+                out
             }
             _ => vec![],
         }
@@ -243,19 +258,25 @@ impl Input {
     /// Copy, cut or paste on the host. A Mac's Cmd is held as the Windows key there and would make it
     /// another shortcut: it is lifted for good. Ctrl goes down first, or Windows would open Start.
     fn clipboard_chord(&mut self,vk:u32)->Vec<Value> {
+        if self.command.on && self.held.contains(&0x5B) {
+            let mut out=self.key(vk,true);
+            out.extend(self.key(vk,false));
+            return out;
+        }
         let held=self.held.contains(&0x11);
         let mut out=vec![];
-        if !held {out.push(json!({"t":"key","vk":0x11,"down":true}));}
+        if !held {out.push(layout::key(0x11 as u16,true));}
         if self.held.remove(&0x5B) {
             self.ignore_cmd=true;
-            out.push(json!({"t":"key","vk":0x5B,"down":false}));
+            out.push(layout::key(0x5B as u16,false));
         }
-        out.push(json!({"t":"key","vk":vk,"down":true}));
-        out.push(json!({"t":"key","vk":vk,"down":false}));
-        if !held {out.push(json!({"t":"key","vk":0x11,"down":false}));}
+        out.push(layout::key(vk as u16,true));
+        out.push(layout::key(vk as u16,false));
+        if !held {out.push(layout::key(0x11 as u16,false));}
         out
     }
 }
+fn messages(keys: Vec<(u16, bool)>) -> Vec<Value> { keys.into_iter().map(|(vk, down)| layout::key(vk, down)).collect() }
 fn vk(key: Key) -> Option<u32> {
     let name = format!("{key:?}");
     if name.len() == 1 && name.as_bytes()[0].is_ascii_uppercase() {
@@ -307,6 +328,18 @@ fn vk(key: Key) -> Option<u32> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn command_is_control_for_keys_that_come_through_the_window() {
+        use super::{messages, Event, Modifiers};
+        let mut input = super::Input { enabled: true, ..Default::default() };
+        input.command_as_control(true);
+        let cmd = Modifiers { mac_cmd: true, command: true, ..Default::default() };
+        assert!(input.modifiers(cmd).is_empty());
+        assert_eq!(input.event(&Event::Copy), messages(vec![(0xA2, true), (0x43, true), (0x43, false)]));
+        assert_eq!(input.modifiers(Modifiers::NONE), messages(vec![(0xA2, false)]));
+        input.modifiers(cmd);
+        assert!(input.release().is_empty(), "nothing opens when the window loses the keyboard");
+    }
     #[test]
     fn toolkit_clipboard_events_forward_remote_shortcuts_without_releasing_held_control() {
         let mut input=super::Input::default();input.free();

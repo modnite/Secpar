@@ -141,7 +141,7 @@ impl Input {
                     let _ = pointer.wheel(dx, dy);
                 }
             }
-            ClientMsg::Key { vk, down } => {
+            ClientMsg::Key { vk, down, .. } => {
                 let Some(code) = evdev_key(vk) else { return };
                 let code = code as u16;
                 if down {
@@ -306,7 +306,7 @@ impl Input {
                     Scroll::Smooth(x, y) => p.remote.notify_pointer_axis(s, x, y, Default::default()).await,
                 }
             }
-            ClientMsg::Key { vk, down } => {
+            ClientMsg::Key { vk, down, .. } => {
                 let Some(code) = evdev_key(vk) else {
                     return Ok(());
                 };

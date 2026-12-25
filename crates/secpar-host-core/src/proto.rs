@@ -44,7 +44,14 @@ pub enum ClientMsg {
         dx: i32,
     },
     #[serde(rename = "key")]
-    Key { vk: u32, down: bool },
+    /// `vk`: the key by name. `pos`: where it sits (set 1 scan code), sent when the client's layout
+    /// isn't the US one, so that a Windows host reads it through its own layout.
+    Key {
+        vk: u32,
+        down: bool,
+        #[serde(default)]
+        pos: Option<u8>,
+    },
     #[serde(rename = "text")]
     Text { s: String },
     #[serde(rename = "pad")]
@@ -132,6 +139,9 @@ pub enum ClientMsg {
         /// none.
         #[serde(rename = "lateCands", default, deserialize_with = "null_as_default")]
         late_cands: bool,
+        /// Rather a smaller picture than fewer frames, when the host's encoder is too slow for both.
+        #[serde(default, deserialize_with = "null_as_default")]
+        smooth: bool,
     },
     /// Switch the running stream to another display (an id from `stream.displays`).
     #[serde(rename = "stream.display")]
@@ -149,6 +159,8 @@ pub enum ClientMsg {
         /// As in `stream.start`.
         #[serde(default, deserialize_with = "null_as_default")]
         chroma: String,
+        #[serde(default, deserialize_with = "null_as_default")]
+        smooth: bool,
     },
     #[serde(rename = "stream.stop")]
     StreamStop,
@@ -361,6 +373,10 @@ pub enum ServerMsg {
         /// Why full colour is off when the client asked for it: "bitrate", "encoder" or "size".
         #[serde(default, skip_serializing_if = "Option::is_none")]
         colour: Option<String>,
+        /// What holds the picture back: "slow" (the encoder can't keep up with the frame rate asked
+        /// for) or "software" (no graphics chip encodes; the processor does).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoder: Option<String>,
         codec: String,
         w: u32,
         h: u32,
@@ -536,7 +552,7 @@ mod tests {
         );
         assert_eq!(
             c(r#"{"t":"key","vk":91,"down":true}"#),
-            ClientMsg::Key { vk: 91, down: true }
+            ClientMsg::Key { vk: 91, down: true, pos: None }
         );
         assert_eq!(
             c(r#"{"t":"text","s":"héllo"}"#),
@@ -773,7 +789,8 @@ mod tests {
             c(r#"{"t":"key","vk":13,"down":false,"rep":3}"#),
             ClientMsg::Key {
                 vk: 13,
-                down: false
+                down: false,
+                pos: None,
             }
         );
     }
@@ -813,7 +830,8 @@ mod tests {
                 cands: vec![],
                 display: String::new(),
                 chroma: String::new(),
-                late_cands: false
+                late_cands: false,
+                smooth: false,
             }
         );
         assert_eq!(
@@ -830,7 +848,8 @@ mod tests {
                 cands: vec!["192.168.0.5:40000".into(), "198.51.100.2:6000".into()],
                 display: String::new(),
                 chroma: String::new(),
-                late_cands: false
+                late_cands: false,
+                smooth: false,
             }
         );
         assert_eq!(
@@ -852,9 +871,10 @@ mod tests {
         assert_eq!(c(r#"{"t":"stream.size","w":1280,"h":720}"#), ClientMsg::StreamSize { w: 1280, h: 720 });
         assert_eq!(
             c(r#"{"t":"stream.rate","fps":120,"maxKbps":30000,"chroma":"444"}"#),
-            ClientMsg::StreamRate { fps: 120, max_kbps: 30000, chroma: "444".into() }
+            ClientMsg::StreamRate { fps: 120, max_kbps: 30000, chroma: "444".into(), smooth: false }
         );
-        assert_eq!(c(r#"{"t":"stream.rate","fps":60,"maxKbps":8000}"#), ClientMsg::StreamRate { fps: 60, max_kbps: 8000, chroma: "".into() });
+        assert!(matches!(c(r#"{"t":"stream.rate","fps":60,"maxKbps":8000,"smooth":true}"#), ClientMsg::StreamRate { smooth: true, .. }));
+        assert_eq!(c(r#"{"t":"stream.rate","fps":60,"maxKbps":8000}"#), ClientMsg::StreamRate { fps: 60, max_kbps: 8000, chroma: "".into(), smooth: false });
         assert_eq!(
             c(r#"{"t":"stream.display","id":"\\\\.\\DISPLAY2"}"#),
             ClientMsg::StreamDisplay {
@@ -883,6 +903,7 @@ mod tests {
         );
         assert_eq!(
             s(&ServerMsg::StreamReady {
+                encoder: None,
                 chroma: None,
                 colour: None,
                 codec: "hevc".into(),

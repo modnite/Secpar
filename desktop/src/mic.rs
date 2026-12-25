@@ -335,7 +335,17 @@ fn open(source: &str, only: bool) -> Option<cpal::Device> {
         secpar_client::connlog::note("mic", "client", &format!("{source} is not here; using the default microphone"), 0);
     }
     // Secpar's own microphone can be the default on a computer that also hosts.
-    host.default_input_device().filter(|d| label(d).is_some()).or_else(|| host.input_devices().ok()?.find(|d| label(d).is_some()))
+    default_input(&host).filter(|d| label(d).is_some()).or_else(|| host.input_devices().ok()?.find(|d| label(d).is_some()))
+}
+
+/// The system's default microphone, or on a Mac the built-in one while that would be the Bluetooth
+/// headphones' own.
+fn default_input(host: &cpal::Host) -> Option<cpal::Device> {
+    #[cfg(target_os = "macos")]
+    if let Some(uid) = crate::mac_mic::instead_of_headphones() {
+        if let Some(device) = host.input_devices().ok()?.find(|d| d.id().is_ok_and(|id| id.1 == uid)) { return Some(device); }
+    }
+    host.default_input_device()
 }
 
 /// One open microphone. It closes with `lost`, which owns it.
@@ -364,7 +374,7 @@ impl SystemDefault {
                 #[cfg(not(target_os = "macos"))]
                 let now = default_name();
                 #[cfg(target_os = "macos")]
-                let now = named(&mut known, cpal::default_host().default_input_device().and_then(|d| d.id().ok()), default_name);
+                let now = named(&mut known, default_input(&cpal::default_host()).and_then(|d| d.id().ok()), default_name);
                 // Twice the same: a headset that is plugged in comes and goes for a moment.
                 if let Some(to) = to.upgrade().filter(|_| now.is_some() && now == before) {
                     *to.lock().unwrap() = now.clone();

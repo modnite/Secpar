@@ -29,6 +29,9 @@ pub fn vk(code: u16) -> Option<u16> {
     })
 }
 
+/// The key code of a Windows virtual key, the main keyboard's before the number pad's.
+pub fn code(name: u16) -> Option<u16> { (0..0x80).find(|code| vk(*code) == Some(name)) }
+
 /// The key codes of the key left of 1 and the one beside left Shift are the other way round on ISO
 /// keyboards (UK, German, French, Nordic).
 pub fn position(code: u16, iso: bool) -> u16 {

@@ -79,6 +79,14 @@ impl Escape {
     }
 }
 
+/// The host's pointer is at an edge of the picture with a black bar beyond it, where a push lets go.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn beside_a_bar(host: (i32, i32), size: [usize; 2], picture: Rect, window: Rect) -> bool {
+    let (w, h) = (size[0] as i32, size[1] as i32);
+    (host.0 <= 1 && picture.min.x - window.min.x >= MIN_BAR) || (host.0 >= w - 2 && window.max.x - picture.max.x >= MIN_BAR)
+        || (host.1 <= 1 && picture.min.y - window.min.y >= MIN_BAR) || (host.1 >= h - 2 && window.max.y - picture.max.y >= MIN_BAR)
+}
+
 /// The host's pointer is off the streamed screen (on another of its monitors): not a game hiding it.
 pub fn off_screen(host: (i32, i32), size: [usize; 2]) -> bool {
     size[0] > 0 && size[1] > 0 && (host.0 < 0 || host.1 < 0 || host.0 >= size[0] as i32 || host.1 >= size[1] as i32)

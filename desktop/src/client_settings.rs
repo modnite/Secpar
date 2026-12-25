@@ -18,10 +18,22 @@ pub struct Settings {
     pub hevc_failed:String,
     /// Ask for 4:4:4 colour: sharper coloured text, about twice the video to send.
     pub full_colour:bool,
+    /// Rather a smaller picture than fewer frames, on a host whose encoder is too slow for both.
+    pub smooth:bool,
     /// Where Files downloads go. Empty means Downloads/Secpar.
     pub files_dir:String,
     /// While streaming, Win, Alt+Tab, Alt+F4 and the like go to the host (Windows keyboard hook).
     pub system_keys:bool,
+    /// On a Mac: Cmd+C goes out as Ctrl+C. Off, Command is the Windows key.
+    pub command_as_control:bool,
+    /// On a Mac: 60 pictures a second on a 120 Hz display stay up two refreshes each.
+    pub even_motion:bool,
+    /// Copies a password manager marked as secret go to the other computer too.
+    pub copied_passwords:bool,
+    /// On a Mac: AirDrop's radio stays off during a stream over Wi-Fi.
+    pub pause_airdrop:bool,
+    /// The person was told that AirDrop interrupts the Wi-Fi.
+    pub airdrop_told:bool,
     /// Modifiers of the client's own hotkeys during a stream. The last key picks the action.
     pub escape:keys::EscapeKeys,
     /// What controllers appear as on the host: `x360`, `ds4`, `dualsense` or `ns2pro`.
@@ -56,7 +68,7 @@ pub struct Settings {
     #[serde(skip)] note:String,
 }
 impl Default for Settings {
-    fn default()->Self {Self{width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),cam_height:720,mic_cleaning:crate::mic::Cleaning::default(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,stats_pinned:false,mac_keys_allowed:false,active_decoder:None,note:String::new()}}
+    fn default()->Self {Self{command_as_control:true,pause_airdrop:false,copied_passwords:false,even_motion:false,airdrop_told:false,width:1280,height:720,fps:60,kbps:0,audio:true,clipboard:true,shortcut:CaptureShortcut::default(),decoder:video::Preference::default(),codec:video::CodecChoice::default(),hevc_failed:String::new(),full_colour:false,smooth:false,files_dir:String::new(),system_keys:true,escape:keys::EscapeKeys::default(),controller:"x360".into(),last_computer:String::new(),device_cursors:false,mic_source:String::new(),cam_source:String::new(),cam_height:720,mic_cleaning:crate::mic::Cleaning::default(),send_session_logs:false,server:String::new(),theme:design::Theme::default(),accent:design::Accent::default(),accent_custom:design::CUSTOM_DEFAULT,stats_pinned:false,mac_keys_allowed:false,active_decoder:None,note:String::new()}}
 }
 /// Controller kinds a host may offer, with their names here. The host falls back to Xbox 360.
 pub(crate) const CONTROLLERS:[(&str,&str);3]=[("x360","Xbox 360"),("ds4","DualShock 4"),("dualsense","DualSense")];
@@ -179,10 +191,16 @@ impl Settings {
                 }));
                 if let Some(active)=&self.active_decoder {ui.label(egui::RichText::new(active).size(12.).color(design::c().muted));}
             });
+            #[cfg(target_os="macos")]
+            if let Some(i)=design::tip(ui,"For streams with fewer frames than the display. Even is smoother for video, about 8 ms later.",|ui|design::choice_row(ui,"client-motion","Motion",&["Fastest","Even"],usize::from(self.even_motion))) {self.even_motion=i==1;}
+            #[cfg(target_os="macos")]
+            design::tip(ui,"On Wi-Fi, looking for AirDrop devices interrupts the stream about once a second. macOS asks for your password.",|ui|design::switch_row(ui,&mut self.pause_airdrop,"Pause AirDrop"));
         });
         design::group(ui,"Sound and clipboard",|ui| {
             design::tip(ui,"Plays the other computer's sound on this one.",|ui|design::switch_row(ui,&mut self.audio,"Play sound here"));
             design::tip(ui,"Copy on one computer, paste on the other.",|ui|design::switch_row(ui,&mut self.clipboard,"Share clipboard"));
+            #[cfg(not(target_os="linux"))]
+            if self.clipboard {design::tip(ui,"Password managers mark what they copy. Off, it stays on this computer.",|ui|design::switch_row(ui,&mut self.copied_passwords,"Share copied passwords"));}
         });
         design::group(ui,"Microphone and camera",|ui| {
             // What the stream bar's microphone and camera send. The bar can change them too.
@@ -216,6 +234,10 @@ impl Settings {
         });
         design::group(ui,"Keyboard and mouse",|ui| {
             design::tip(ui,if cfg!(target_os="macos") {"Cmd+Tab, Cmd+Space and the like go to the other computer while you stream."} else {"Win, Alt+Tab, Alt+F4 and the like go to the other computer while you stream."},|ui|design::switch_row(ui,&mut self.system_keys,"Send system shortcuts"));
+            #[cfg(target_os="macos")]
+            if let Some(i)=design::tip(ui,"Control makes Cmd+C, Cmd+V and Cmd+Z work as on a Mac. The right Command key is always the Windows key.",|ui|design::choice_row(ui,"client-command","Command key",&["Control","Windows key"],usize::from(!self.command_as_control))) {
+                self.command_as_control=i==0;
+            }
             let width=design::value_width(ui);
             design::tip(ui,"Hold these to get your keyboard and mouse back during a stream.",|ui|design::row(ui,"Release keys",|ui| {
                 egui::ComboBox::from_id_salt("client-escape").icon(design::chevron).width(design::fit(ui,width,&(self.escape.label()).to_string())).selected_text(self.escape.label()).show_ui(ui,|ui| {

@@ -1613,28 +1613,6 @@ pointer kept moving and the host kept taking input.
 Checked with unit tests and a simulated oneVPL runtime that keeps 0 to 3 frames. Not yet run on a
 real Intel GPU or phone.
 
-## 2026-12-24: Intel hosts, second round
-
-Windows
-- Bitrate changes reach a running Quick Sync encoder. The driver refused nearly all of them by the
-  rules in Intel's published source, and the host recorded them as done.
-- A second loss or a bitrate change during a refresh sweep no longer leaves part of the picture broken.
-- A graphics driver restart reopens the screen and the encoders instead of leaving the last picture up.
-- Encoders slower than 30 pictures a second are noticed, so full colour goes back to normal colour.
-- An encoder that fails after every frame no longer restarts forever. FFmpeg's is tried first.
-- A saved encoder that belongs to the laptop's other GPU no longer stops a stream.
-
-Linux
-- Intel GPUs with only the low-power encoder (Arc, Core Ultra) use it instead of the processor.
-- Key frame requests work before GStreamer 1.26. The encoder's buffer is half a second and follows the
-  bitrate; bitrate rises are grouped because each one costs a key frame.
-- The preset reaches Intel's encoder. The default is now its fastest setting, as on Windows.
-- A failing encoder is opened again once, then replaced. HEVC slower than the frame rate becomes H.264.
-- Full colour that the GPU refuses goes to normal colour instead of the processor.
-
-Checked with unit tests, a simulated Intel runtime and pretend VA encoders. The Windows host was
-type-checked only. Nothing here has run on a real Intel GPU.
-
 ## 2026-12-24: 4.4.2
 
 Windows, Linux and Android first, Mac files the same evening. It has the entry
@@ -1666,14 +1644,29 @@ Windows
 
 Linux
 - Intel GPUs with only the low-power encoder (Arc, Core Ultra) use it instead of the processor.
-- Key frame requests work before GStreamer 1.26. The encoder's buffer is half a second and follows the
+- Key frame requests work before GStreamer 1.26. The encoder's buffer stays two seconds and follows the
   bitrate; bitrate rises are grouped because each one costs a key frame.
-- The preset reaches Intel's encoder. The default is now its fastest setting, as on Windows.
-- A failing encoder is opened again once, then replaced. HEVC slower than the frame rate becomes H.264.
+- The Balanced and Quality presets reach Intel's encoder. The default stays the encoder's own setting.
+- A failing encoder is opened again once, then replaced. HEVC that leaves frames out becomes H.264.
 - Full colour that the GPU refuses goes to normal colour instead of the processor.
 
 Checked with unit tests, a simulated Intel runtime and pretend VA encoders. CI compiles
 the Windows host but does not run its own tests. Nothing here has run on a real Intel GPU.
+
+## 2026-12-25: Slow, missing and second encoders
+
+- The frame rate follows what the encoder manages, instead of frames that come late and uneven.
+- "Prefer smooth motion" in the stream menu trades picture size for frame rate. It shows only when
+  the host says its encoder can't keep up, and is off by default. Desktop and Android.
+- Full colour turned off by a slow encoder comes back when there is room.
+- Encoder timings and failures are remembered per graphics chip and driver for a week.
+- Viewers share an encoder from the start when there is no time for a second one.
+- The processor encodes at 720p and 30 frames a second when no graphics chip can.
+- Stats for nerds says when the host's encoder is the limit.
+- Linux hosts with two graphics chips list both under Encoder.
+
+Checked with unit tests and a type check of the Windows host. Not run on a real slow or missing encoder,
+or on a computer with two graphics chips.
 
 ## 2026-12-25: several viewers and far links
 
@@ -1712,3 +1705,17 @@ a real far link or with real viewers side by side. A 3 Mbps link still gets no p
 
 Checked with unit tests on Android, desktop and both host crates, and a Windows type check. Not run on a
 phone, with Bluetooth, a stylus, or through a real graphics reset.
+
+## 2026-12-25: Slow encoders on Linux hosts
+
+- Full colour goes when the encoder leaves frames out, and comes back when there is room.
+- "Prefer smooth motion" works with Linux hosts, and stats say when the encoder is the limit or the
+  processor encodes.
+- Formats that were too slow or failed are remembered for a week, as on Windows.
+
+Linux hosts keep VA encoders that stopped, as closing one ends the app on Intel's driver. A later stream
+with the same source, size and encoder now takes one over instead of opening another, so the limit of
+eight a session is no longer used up by reconnecting or by going back to an earlier size. One that does
+not start again within a second is left alone, and new ones are opened from then on.
+
+Checked with unit tests and the software encoder. Not run on a real slow graphics chip.
