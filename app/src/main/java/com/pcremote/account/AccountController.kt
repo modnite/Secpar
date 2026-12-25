@@ -13,6 +13,8 @@ data class AccountUi(
     val ready: Boolean = false,
     val user: AccountUser? = null,
     val busy: Boolean = false,
+    /** Signed in, and the service has not answered with the lists yet: empty ones say nothing. */
+    val loading: Boolean = false,
     val computers: List<OwnedComputer> = emptyList(),
     val connecting: String? = null,
     val error: String? = null,
@@ -24,6 +26,8 @@ data class AccountUi(
     val working: Boolean = false,
     /** Registered users who chose to appear in search, for the current search text. */
     val people: List<DirectoryEntry> = emptyList(),
+    /** The search text [people] answers. Null: no answer yet. */
+    val peopleFor: String? = null,
     /** Connection requests for this account's computers and for this account's own attempts. */
     val requests: List<ConnectionRequest> = emptyList(),
     /** Computers of accepted friends that are online and let friends connect. */
@@ -37,6 +41,7 @@ const val NOTICE_MS = 8_000L
 
 /** Wording shared with the desktop client. */
 object AccountText {
+    const val SIGN_OUT_FAILED = "Couldn't sign out"
     const val SIGNED_OUT_OFFLINE = "Signed out here only"
     const val UNREACHABLE = "Can't reach the account service"
     const val REQUEST_SENT = "Friend request sent"
@@ -100,7 +105,25 @@ class AccountController(
     private var pairGeneration = 0L
     private var expiryJob: Job? = null
     private var guestJob: Job? = null
+    private var searchJob: Job? = null
     private var guestGeneration = 0L
+
+    /** Does again what the shown error says failed. */
+    private var again: (() -> Unit)? = null
+    /** The shown error came from [refresh], so the next refresh that works clears it. Others stay until dismissed. */
+    private var refreshFailed = false
+
+    private fun fail(text: String, retry: (() -> Unit)? = null) {
+        again = retry; refreshFailed = false
+        mutable.value = state.value.copy(error = text)
+    }
+
+    /** The error banner's Retry: the failed action once more, or the lists. */
+    fun retry() {
+        val action = again
+        dismissError()
+        if (action != null) action() else refresh()
+    }
 
     init {
         scope.launch {
@@ -112,7 +135,7 @@ class AccountController(
             val known = saved?.let { s -> withContext(io) { store.owned(s) }.map {
                 OwnedComputer(it.computerId, it.pc.name, "", it.pc.fingerprint, linked = true, online = true)
             } } ?: emptyList()
-            mutable.value = AccountUi(ready = true, user = saved?.user, computers = known)
+            mutable.value = AccountUi(ready = true, user = saved?.user, loading = saved != null, computers = known)
             changes.value++
             saved?.let { scheduleExpiry(it) }
             refresh()
@@ -152,7 +175,7 @@ class AccountController(
                             if (epoch != generation) withContext(io) { store.clearSession(saved) }
                             else {
                                 session = saved; api = service; adopted = true
-                                mutable.value = AccountUi(ready = true, user = user)
+                                mutable.value = AccountUi(ready = true, user = user, loading = true)
                                 changes.value++
                                 scheduleExpiry(saved)
                             }
@@ -241,6 +264,9 @@ class AccountController(
 
     fun signOut() = endSession(null, revoke = true)
 
+    /** The service or the clock ended the session: signs out here and says why. */
+    private fun expired(revoke: Boolean = false) = endSession(AccountException(AccountError.SIGN_IN_REQUIRED).message, revoke)
+
     /** Signs out here. [note] shows in the banner afterwards; [revoke] also ends the session at the service. */
     private fun endSession(note: String?, revoke: Boolean) {
         if (!state.value.ready) return
@@ -249,7 +275,7 @@ class AccountController(
         loginJob?.cancel(); refreshJob?.cancel(); pairJob?.cancel(); expiryJob?.cancel()
         guestGeneration++; guestJob?.cancel()
         stopPreviews()
-        session = null; api = null
+        session = null; api = null; again = null; refreshFailed = false; refreshAgain = false
         Avatars.clear()
         mutable.value = AccountUi(ready = true, busy = true)
         changes.value++
@@ -259,11 +285,11 @@ class AccountController(
             }.isSuccess
             changes.value++ // Readers must also invalidate after durable credential removal.
             if (epoch == generation) mutable.value = AccountUi(ready = true,
-                error = if (cleared) note else "Couldn't sign out. Retry")
+                error = if (cleared) note else AccountText.SIGN_OUT_FAILED)
             // This API is detached from any future login. Local sign-out does not depend on network.
             if (service != null) {
                 val revoked = runCatching { service.logout() }.isSuccess
-                if (!revoked && epoch == generation) mutable.value = state.value.copy(
+                if (!revoked && note == null && epoch == generation) mutable.value = state.value.copy(
                     error = AccountText.SIGNED_OUT_OFFLINE)
             }
         }
@@ -301,23 +327,28 @@ class AccountController(
                     } }.onEach { store.forgetOwned(saved, it.computerId) }.isNotEmpty()
                 }
                 if (epoch != generation) return@launch
-                mutable.value = state.value.copy(computers = computers, error = null,
+                mutable.value = state.value.copy(computers = computers, loading = false,
+                    error = state.value.error.takeUnless { refreshFailed },
                     user = me?.takeIf { it.id == state.value.user?.id } ?: state.value.user,
                     friends = friends ?: state.value.friends, blocked = blocked ?: state.value.blocked,
                     requests = requests ?: state.value.requests, friendComputers = shared ?: state.value.friendComputers)
                 if (removed) changes.value++
                 if (shared != null) syncPreviews(service, shared)
                 Avatars.fetchMissing(scope, service)
-                if (refreshAgain) { refreshAgain = false; scope.launch { refresh() } }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch == generation) {
-                    if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
-                    // Known computers stay listed and connect with their saved keys.
-                    else mutable.value = state.value.copy(error = if (state.value.computers.isNotEmpty()) AccountText.UNREACHABLE else message(e))
+                    if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) expired()
+                    // Known computers stay listed and connect with their saved keys. What an action said stays too.
+                    else if (state.value.error == null || refreshFailed) {
+                        fail(if (state.value.computers.isNotEmpty()) AccountText.UNREACHABLE else message(e))
+                        refreshFailed = true
+                    }
                 }
             }
         }
+        // Only once this one is over: started from inside it, the next would see it running and stop.
+        refreshJob?.invokeOnCompletion { if (epoch == generation && refreshAgain) { refreshAgain = false; refresh() } }
     }
 
     fun connect(computer: OwnedComputer, onReady: (String) -> Unit) {
@@ -362,10 +393,10 @@ class AccountController(
                     throw AccountException(AccountError.UNAVAILABLE)
                 }
             } catch (e: TimeoutCancellationException) {
-                if (epoch == generation && attempt == pairGeneration) mutable.value = state.value.copy(error = "Computer didn't respond")
+                if (epoch == generation && attempt == pairGeneration) fail("Computer didn't respond") { connect(computer, onReady) }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                if (epoch == generation && attempt == pairGeneration) mutable.value = state.value.copy(error = message(e))
+                if (epoch == generation && attempt == pairGeneration) fail(message(e)) { connect(computer, onReady) }
             } finally {
                 if (epoch == generation && attempt == pairGeneration) mutable.value = state.value.copy(connecting = null)
                 requestId?.let { id -> withContext(NonCancellable) { runCatching { service.cancelOwnerPair(id) } } }
@@ -410,9 +441,12 @@ class AccountController(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 failure = if (e is AccountException && e.kind == AccountError.INPUT_NOT_ALLOWED) FriendsConnect.viewOnly(computer.ownerHandle) else message(e)
-                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED && current()) signOut()
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED && current()) { failure = null; expired() }
             } finally {
-                if (current()) mutable.value = state.value.copy(guest = null, error = failure ?: state.value.error)
+                if (current()) {
+                    mutable.value = state.value.copy(guest = null)
+                    failure?.let { fail(it) { connectFriend(computer, permissions, onReady) } }
+                }
                 // A request nobody answered, or one we could not use, would stay open for the owner to allow later.
                 requestId?.takeIf { cancelable }?.let { id -> withContext(NonCancellable) { runCatching { service.cancelAccess(id) } } }
             }
@@ -483,9 +517,9 @@ class AccountController(
         mutable.value = state.value.copy(guest = null)
     }
 
-    fun dismissError() { mutable.value = state.value.copy(error = null) }
+    fun dismissError() { again = null; mutable.value = state.value.copy(error = null) }
 
-    fun showError(text: String) { mutable.value = state.value.copy(error = text) }
+    fun showError(text: String, retry: (() -> Unit)? = null) = fail(text, retry)
 
     fun showNote(text: String) { mutable.value = state.value.copy(note = text); fadeNote() }
 
@@ -503,7 +537,7 @@ class AccountController(
         val service = api ?: return
         if (session == null || state.value.working) return
         val id = if (action == FriendAction.INVITE) AccountText.cleanUsername(rawId) else rawId.trim().lowercase().takeIf { AccountText.UUID_ID.matches(it) }
-        if (id == null) { mutable.value = state.value.copy(error = AccountException(AccountError.BAD_NAME).message); return }
+        if (id == null) { fail(AccountException(AccountError.BAD_NAME).message.orEmpty()); return }
         val epoch = generation
         mutable.value = state.value.copy(working = true, error = null, note = null)
         scope.launch {
@@ -518,8 +552,8 @@ class AccountController(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch
-                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
-                else mutable.value = state.value.copy(working = false, error = message(e))
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) expired()
+                else { mutable.value = state.value.copy(working = false); fail(message(e)) { friendAction(action, rawId) } }
             }
         }
     }
@@ -543,8 +577,8 @@ class AccountController(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch
-                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
-                else { mutable.value = state.value.copy(working = false, error = message(e)); refresh() }
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) expired()
+                else { mutable.value = state.value.copy(working = false); fail(message(e)) { removeComputer(computer) }; refresh() }
             }
         }
     }
@@ -554,32 +588,35 @@ class AccountController(
         val service = api ?: return
         if (session == null) return
         val epoch = generation
-        scope.launch {
+        // A slow answer to an earlier text must not replace the newest one.
+        searchJob?.cancel()
+        searchJob = scope.launch {
             try {
                 val people = service.directory(query)
-                if (epoch == generation) { mutable.value = state.value.copy(people = people); Avatars.fetchMissing(scope, service) }
+                if (epoch == generation) { mutable.value = state.value.copy(people = people, peopleFor = query); Avatars.fetchMissing(scope, service) }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch
-                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
-                else mutable.value = state.value.copy(people = emptyList(), error = message(e))
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) expired()
+                else { mutable.value = state.value.copy(people = emptyList(), peopleFor = null); fail(message(e)) { search(query) } }
             }
         }
     }
 
-    fun setVisible(visible: Boolean) {
+    /** [done] gets null, or the words to show beside the switch. */
+    fun setVisible(visible: Boolean, done: (String?) -> Unit = {}) {
         val service = api ?: return
         val user = state.value.user ?: return
         if (session == null) return
         val epoch = generation
         mutable.value = state.value.copy(user = user.copy(visible = visible), error = null)
         scope.launch {
-            try { service.setVisible(visible) }
+            try { service.setVisible(visible); if (epoch == generation) done(null) }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch
-                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
-                else mutable.value = state.value.copy(user = state.value.user?.copy(visible = !visible), error = message(e))
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) expired()
+                else { mutable.value = state.value.copy(user = state.value.user?.copy(visible = !visible)); done(message(e)) }
             }
         }
     }
@@ -603,7 +640,7 @@ class AccountController(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch
-                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) expired()
                 else { mutable.value = state.value.copy(working = false); done(message(e)) }
             }
         }
@@ -623,8 +660,8 @@ class AccountController(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch
-                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
-                else mutable.value = state.value.copy(working = false, error = message(e))
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) expired()
+                else { mutable.value = state.value.copy(working = false); fail(message(e)) { friendInput(id, keyboard, mouse) } }
             }
         }
     }
@@ -642,8 +679,8 @@ class AccountController(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch
-                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
-                else mutable.value = state.value.copy(working = false, error = message(e))
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) expired()
+                else { mutable.value = state.value.copy(working = false); fail(message(e)) { friendBrowse(id, browse) } }
             }
         }
     }
@@ -661,8 +698,8 @@ class AccountController(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch
-                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
-                else mutable.value = state.value.copy(working = false, error = message(e))
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) expired()
+                else { mutable.value = state.value.copy(working = false); fail(message(e)) { friendMic(id, mic) } }
             }
         }
     }
@@ -681,8 +718,8 @@ class AccountController(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch
-                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
-                else mutable.value = state.value.copy(working = false, error = message(e))
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) expired()
+                else { mutable.value = state.value.copy(working = false); fail(message(e)) { friendCam(id, cam) } }
             }
         }
     }
@@ -701,8 +738,8 @@ class AccountController(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (epoch != generation) return@launch
-                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
-                else mutable.value = state.value.copy(working = false, error = message(e))
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) expired()
+                else { mutable.value = state.value.copy(working = false); fail(message(e)) { friendSetting(id, input, connect) } }
             }
         }
     }
@@ -732,8 +769,8 @@ class AccountController(
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             if (epoch == generation) {
-                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
-                else mutable.value = state.value.copy(error = message(e))
+                if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) expired()
+                else fail(message(e)) { answerRequest(answer, id) }
             }
             false
         }
@@ -751,7 +788,7 @@ class AccountController(
             friends to requests
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
-            if (epoch == generation && e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) signOut()
+            if (epoch == generation && e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED) expired()
             null
         }
     }
@@ -766,7 +803,7 @@ class AccountController(
         expiryJob?.cancel()
         expiryJob = scope.launch {
             delay((saved.expiresAt - now()).coerceAtLeast(0) * 1000)
-            if (session?.token == saved.token) signOut()
+            if (session?.token == saved.token) expired(revoke = true)
         }
     }
 

@@ -35,7 +35,8 @@ import kotlinx.coroutines.launch
 fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Modifier, alertsOn: Boolean = false) {
     val c = LocalMidnight.current
     var query by remember { mutableStateOf("") }
-    LaunchedEffect(query, state.user?.id) {
+    // Asked again when the friends change, so a person just added stops offering Add.
+    LaunchedEffect(query, state.user?.id, state.friends) {
         if (query.isNotBlank() && state.user != null) { kotlinx.coroutines.delay(300); acts.search(query) }
     }
     val user = state.user
@@ -52,14 +53,15 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
         Row(verticalAlignment = Alignment.Bottom) {
             Text("Friends", color = c.text, style = com.pcremote.ui.theme.displayStyle(28))
             Spacer(Modifier.width(10.dp))
-            Text("$online online · ${state.friendComputers.size} ${if (state.friendComputers.size == 1) "computer" else "computers"}",
+            if (!state.loading) Text("$online online · ${state.friendComputers.size} ${if (state.friendComputers.size == 1) "computer" else "computers"}",
                 color = c.textDim, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 5.dp))
         }
         FriendSection {
             FlatField(query, { query = it }, FriendsModel.ADD_FRIEND, Modifier.fillMaxWidth())
             if (query.isNotBlank()) {
-                if (state.people.isEmpty()) Text(FriendsModel.NO_ONE, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
-                state.people.forEach { person ->
+                val people = FriendsModel.people(query, state.people, state.friends, user.id)
+                if (people.isEmpty() && state.peopleFor == query) Text(FriendsModel.NO_ONE, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
+                people.forEach { person ->
                     Row(Modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("@${person.handle}", color = c.text, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
                             overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
@@ -85,11 +87,12 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
                     { acts.answer(Answer.DENY_CONNECTION, request.id) }, { acts.answer(Answer.ALLOW_CONNECTION, request.id) })
             }
         }
-        if (accepted.isEmpty() && sent.isEmpty()) Text(FriendsModel.EMPTY, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
+        if (accepted.isEmpty() && sent.isEmpty() && !state.loading) Text(FriendsModel.EMPTY, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
+        // Keyed, so an open menu goes with its person instead of passing to the next one in the list.
         accepted.forEach { friend ->
-            FriendSection { FriendRow(friend, user.id, state.working, acts, computersOf(friend)) }
+            key(friend.id) { FriendSection { FriendRow(friend, user.id, state.working, acts, computersOf(friend)) } }
         }
-        sent.forEach { friend -> FriendSection { FriendRow(friend, user.id, state.working, acts) } }
+        sent.forEach { friend -> key(friend.id) { FriendSection { FriendRow(friend, user.id, state.working, acts) } } }
         if (state.blocked.isNotEmpty()) FriendSection { BlockedList(state.blocked, state.working, acts) }
         // The sent request already reads "Request sent" on its own row, so that note isn't repeated below.
         state.note?.takeIf { !(it == AccountText.REQUEST_SENT && sent.isNotEmpty()) }
@@ -102,9 +105,10 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
 @Composable
 private fun RequestRow(handle: String, what: String, working: Boolean, decline: () -> Unit, accept: () -> Unit) {
     val c = LocalMidnight.current
-    // On a narrow phone the buttons drop under the name so the request text never wraps or cuts off.
+    // On a phone the buttons drop under the name so the request text never wraps or cuts off.
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val narrow = maxWidth < 300.dp
+        val maxWidthNow = maxWidth
+        val narrow = maxWidth < 360.dp
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Avatar(handle, 32)
@@ -117,7 +121,7 @@ private fun RequestRow(handle: String, what: String, working: Boolean, decline: 
                     PrimaryButton(FriendsModel.ALLOW, accept, compact = true, enabled = !working)
                 }
             }
-            if (narrow) Row(Modifier.fillMaxWidth().padding(start = 42.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (narrow) Row(Modifier.fillMaxWidth().padding(start = if (maxWidthNow < 260.dp) 0.dp else 42.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 GhostButton(FriendsModel.DENY, decline, Modifier.weight(1f), compact = true, enabled = !working)
                 PrimaryButton(FriendsModel.ALLOW, accept, Modifier.weight(1f), compact = true, enabled = !working)
             }
@@ -179,7 +183,9 @@ fun AccountGroup(state: AccountUi, acts: AccountActions, alertsOn: Boolean, sign
             GhostButton("Sign out", { if (!state.busy) acts.signOut() }, compact = true, enabled = !state.busy)
         }
         photoNote?.let { Text(it, color = c.textDim, style = MaterialTheme.typography.bodySmall) }
-        SwitchRow(FriendsModel.SHOW_ME, user.visible) { acts.setVisible(it) }
+        var visibleNote by remember { mutableStateOf<String?>(null) }
+        SwitchRow(FriendsModel.SHOW_ME, user.visible) { on -> visibleNote = null; acts.setVisible(on) { visibleNote = it } }
+        visibleNote?.let { Text(it, color = c.bad, style = MaterialTheme.typography.bodySmall) }
         SwitchRow(FriendsModel.NOTIFY, alertsOn) { on ->
             if (!on) acts.setAlerts(false)
             else if (android.os.Build.VERSION.SDK_INT >= 33 &&
@@ -229,6 +235,9 @@ private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: Acc
     val label = FriendsModel.label(friend, ownId)
     var settingsOpen by remember(friend.id) { mutableStateOf(com.pcremote.ui.components.ReviewHint.friend == friend.handle) }
     var confirmRemove by remember(friend.id) { mutableStateOf(false) }
+    val menuOpen = remember(friend.id) { mutableStateOf(false) }
+    // Closing the menu takes back a first tap on Remove.
+    LaunchedEffect(menuOpen.value) { if (!menuOpen.value) confirmRemove = false }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Avatar(friend.handle)
@@ -258,7 +267,7 @@ private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: Acc
                     destructive = friend.accepted, keepOpen = friend.accepted && !confirmRemove) {
                     if (!friend.accepted || confirmRemove) acts.friend(FriendAction.REMOVE, friend.id) else confirmRemove = true
                 },
-            ))
+            ), state = menuOpen)
         }
         // What this friend may do on your computers, behind the gear as on the desktop.
         if (friend.accepted && settingsOpen) Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(c.bg).padding(12.dp),

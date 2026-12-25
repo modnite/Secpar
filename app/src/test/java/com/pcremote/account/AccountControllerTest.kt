@@ -326,4 +326,36 @@ class AccountControllerTest {
         assertNull(store.session())
         assertEquals(AccountText.SIGNED_OUT_EVERYWHERE, c.state.value.error)
     }
+
+    @Test fun `a refresh leaves what an action said and retry does the action again`() = runTest {
+        val fake = Fake().apply { actionFails = AccountError.FRIEND_UNAVAILABLE }
+        val c = controller(store(), { fake })
+        login(c)
+        c.friendAction(FriendAction.INVITE, "river"); runCurrent()
+        c.refresh(); runCurrent()
+        assertEquals("No one with that username can be added.", c.state.value.error)
+        fake.actionFails = null
+        c.retry(); runCurrent()
+        assertNull(c.state.value.error)
+        assertEquals(listOf(FriendAction.INVITE to "river"), fake.actions)
+    }
+
+    @Test fun `an ended session says so and is not called a sign out here only`() = runTest {
+        val fake = Fake().apply { logoutFails = true }
+        val c = controller(store(), { fake })
+        login(c)
+        fake.actionFails = AccountError.SIGN_IN_REQUIRED
+        c.friendAction(FriendAction.INVITE, "river"); runCurrent()
+        assertNull(c.state.value.user)
+        assertEquals("Your session expired. Sign in again.", c.state.value.error)
+    }
+
+    @Test fun `empty lists count only after the service answered`() = runTest {
+        val fake = Fake()
+        val c = controller(store(), { fake })
+        runCurrent(); c.signIn("me@example.com", "correct horse"); runCurrent()
+        assertFalse(c.state.value.loading)
+        c.signOut(); runCurrent()
+        assertFalse(c.state.value.loading)
+    }
 }

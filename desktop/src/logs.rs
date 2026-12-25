@@ -301,6 +301,7 @@ impl Panel {
             design::tip(ui, "Sends this computer's recent logs to the developer.", |ui| design::row(ui, "Send logs to Secpar", |ui| {
                 if ui.add_enabled(!busy, design::pill("Send", false).min_size(egui::vec2(104., design::CONTROL))).clicked() {
                     self.busy.store(true, std::sync::atomic::Ordering::Relaxed);
+                    *self.note.lock().unwrap() = None;
                     let (note, busy, ctx) = (self.note.clone(), self.busy.clone(), ui.ctx().clone());
                     std::thread::spawn(move || {
                         let text = send().unwrap_or_else(|e| e);
@@ -312,7 +313,7 @@ impl Panel {
             }));
             // Opt-in, off until turned on. Crash reports go either way.
             let label = "Auto-send logs";
-            let flipped = design::tip(ui, "Sends the logs by themselves after each session ends.", |ui| design::row(ui, label, |ui| design::switch(ui, after_session, label)));
+            let flipped = design::tip(ui, "Sends the logs by themselves after each session ends.", |ui| design::switch_row(ui, after_session, label));
             if flipped {
                 set_after_session(*after_session);
                 changed = true;
