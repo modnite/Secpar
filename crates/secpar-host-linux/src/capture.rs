@@ -66,6 +66,8 @@ fn restart_group(encoder: &gst::Element) -> bool {
 /// Encoders that opened here and then kept failing while streaming: tried after all others until
 /// the host restarts.
 static FAILED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+/// Low power encoders that did not start here ([`Capture::go_low_power`]).
+static NO_LOW_POWER: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 /// An encoder that fails again within this time is replaced instead of opened again.
 const FAILS_AGAIN_WITHIN: Duration = Duration::from_secs(60);
 /// Frames between key frames for `factory` (the VA plugins take at most 1024).
@@ -992,6 +994,23 @@ impl Capture {
             secpar_host_core::broken::mark("hevc");
         }
         changed
+    }
+    /// The low power encoder this GPU has beside the running one, unless it would not start here before.
+    pub fn low_power(&self) -> Option<&'static str> {
+        crate::gpus::low_power(self.encoder_name).filter(|f| !NO_LOW_POWER.lock().is_ok_and(|l| l.contains(f)))
+    }
+    /// Goes on with the low power encoder: same format, colour and size. The chain is as after
+    /// [`Capture::go_on`]. It is only for a chip that can't keep up, as it draws a little worse for the
+    /// same bitrate.
+    pub fn go_low_power(&mut self) -> bool {
+        let Some(factory) = self.low_power() else { return false };
+        if self.new_chain_with(self.options.clone(), Some(factory), true).is_none() {
+            if let Ok(mut l) = NO_LOW_POWER.lock() {
+                l.push(factory);
+            }
+            return false;
+        }
+        true
     }
     /// A bitrate change makes this encoder start over with a key frame.
     pub fn bitrate_costs_a_key(&self) -> bool {
