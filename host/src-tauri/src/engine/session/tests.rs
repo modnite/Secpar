@@ -788,7 +788,7 @@ fn viewers_with_and_without_full_colour_watch_together() {
 fn a_viewer_whose_sending_is_behind_waits_for_one_key_frame() {
     let sh = Arc::new(Shared::new(UdpSocket::bind("127.0.0.1:0").unwrap(), &[7; 32], 1, Bitrate::new(3000, 0).target()));
     *sh.peer.lock().unwrap() = Some("127.0.0.1:9".parse().unwrap());
-    let p = Params { w: 640, h: 360, fps: 30, codecs: vec!["h264".into()], max_kbps: 3000, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444: false, mic: Default::default(), cam: Default::default(), device: Default::default(), late_cands: false };
+    let p = Params { w: 640, h: 360, fps: 30, codecs: vec!["h264".into()], max_kbps: 3000, audio: false, cands: vec![], public: None, display: String::new(), gate: None, encoder: Default::default(), rect: Default::default(), chroma444: false, mic: Default::default(), cam: Default::default(), device: Default::default(), late_cands: false, smooth: false };
     let ready = ReadyInfo { codec: Codec::H264, fps: 30, port: 0, session: 1, key: String::new(), cands: vec![] };
     let (out, queue) = std::sync::mpsc::sync_channel::<Outgoing>(3);
     let mut m = Member { sh: sh.clone(), p, notify: Arc::new(|_| {}), ready, out, announced: None, started: false, key_asked: false, cursor: None, fps_asked: None, asked: false, next_id: None, behind: false };
