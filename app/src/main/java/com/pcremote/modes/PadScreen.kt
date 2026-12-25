@@ -53,6 +53,7 @@ import kotlin.math.atan2
 import kotlin.math.hypot
 
 private fun layoutKey(id: String) = "pcremote_pad_$id"
+private const val LAST_LAYOUT = "pcremote_pad_last"
 
 @Composable
 fun PadScreen(pcId: String, onBack: () -> Unit) {
@@ -78,7 +79,7 @@ fun PadScreen(pcId: String, onBack: () -> Unit) {
     val layouts = remember {
         PadLayouts.available(hasGyro, hasTilt).map { l -> kv.get(layoutKey(l.id))?.let(PadLayouts::fromJson) ?: l }.toMutableStateList()
     }
-    var current by remember { mutableStateOf(layouts.first()) }
+    var current by remember { mutableStateOf(kv.get(LAST_LAYOUT).let { last -> layouts.firstOrNull { it.id == last } } ?: layouts.first()) }
     var editing by remember { mutableStateOf(false) }
     var pad by remember { mutableStateOf(PadState()) }
     val sender = remember { PadSender(8) }
@@ -129,12 +130,26 @@ fun PadScreen(pcId: String, onBack: () -> Unit) {
                 }
             } }
         }
-        // Top bar: back, layouts, edit
-        Row(Modifier.align(Alignment.TopCenter).padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        // Top bar: back, layout, edit, and the state. It stays between LB and RB.
+        Row(Modifier.align(Alignment.TopCenter).padding(top = 4.dp).fillMaxWidth(0.44f).wrapContentWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Chip(icon = true, onClick = onBack) { Icon(painterResource(R.drawable.lucide_arrow_left), null, tint = c.text, modifier = Modifier.size(18.dp)) }
-            layouts.forEach { l ->
-                Chip(selected = l.id == current.id, onClick = { if (l.id != current.id) { if (editing) save(); current = l } }) {
-                    Text(stringResource(layoutName(l.id)), color = if (l.id == current.id) c.onAccent else c.text, style = MaterialTheme.typography.labelMedium)
+            Box {
+                var open by remember { mutableStateOf(com.pcremote.ui.components.ReviewHint.open == "pad-layouts") }
+                Chip(onClick = { open = true }) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(stringResource(layoutName(current.id)), color = c.text, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        Icon(painterResource(R.drawable.lucide_chevron_down), null, tint = c.textDim, modifier = Modifier.size(16.dp))
+                    }
+                }
+                if (open) com.pcremote.ui.components.MenuPanel({ open = false }) {
+                    layouts.forEach { l ->
+                        com.pcremote.stream.StreamMenuRow(R.drawable.lucide_gamepad_2, stringResource(layoutName(l.id)), checked = l.id == current.id) {
+                            open = false
+                            if (l.id != current.id) { if (editing) save(); current = l; kv.put(LAST_LAYOUT, l.id) }
+                        }
+                    }
+                    if (!hasGyro) Text(stringResource(R.string.pcr_pad_no_gyro), color = c.textDim, style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                 }
             }
             Chip(icon = true, selected = editing, onClick = {
@@ -144,10 +159,9 @@ fun PadScreen(pcId: String, onBack: () -> Unit) {
             when {
                 state is AgentState.Failed -> Chip(onClick = { session?.let { s -> scope.launch { s.conn.hello(s.pc.token, Build.MODEL) } } }) {
                     Text(stringResource(if ((state as AgentState.Failed).reason == com.pcremote.agent.FailReason.REVOKED) R.string.pcr_conn_revoked else R.string.pcr_pad_retry),
-                        color = c.bad, style = MaterialTheme.typography.labelMedium)
+                        color = c.bad, style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                 }
-                !online -> Text(stringResource(R.string.pcr_conn_connecting), color = c.warn, style = MaterialTheme.typography.labelMedium)
-                !hasGyro -> Text(stringResource(R.string.pcr_pad_no_gyro), color = c.textDim, style = MaterialTheme.typography.labelSmall)
+                !online -> Text(stringResource(R.string.pcr_pad_connecting), color = c.warn, style = MaterialTheme.typography.labelMedium, maxLines = 1)
             }
         }
     }

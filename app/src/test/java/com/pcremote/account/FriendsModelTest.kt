@@ -87,6 +87,11 @@ class FriendsModelTest {
         assertEquals(listOf(DirectoryEntry("robin@secpar.example", "", "none")),
             FriendsModel.people(" @Robin@secpar.example", found, emptyList(), "me"))
         assertEquals(emptyList<DirectoryEntry>(), FriendsModel.people("robin@", found, emptyList(), "me"))
+        // Hidden from search: offered by its whole name, but only once the search has answered.
+        assertEquals(emptyList<DirectoryEntry>(), FriendsModel.people("robin", emptyList(), emptyList(), "me"))
+        assertEquals("robin", FriendsModel.people("@Robin", emptyList(), emptyList(), "me", true, "mine").single().handle)
+        assertEquals(emptyList<DirectoryEntry>(), FriendsModel.people("mine", emptyList(), emptyList(), "me", true, "mine"))
+        assertEquals(emptyList<DirectoryEntry>(), FriendsModel.people("no spaces", emptyList(), emptyList(), "me", true, "mine"))
         val sent = Friend("1", "robin@secpar.example", "pending", "me")
         assertEquals("requested", FriendsModel.people("robin@secpar.example", found, listOf(sent), "me").single().relation)
     }

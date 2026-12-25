@@ -32,6 +32,9 @@ class SecurityActions(
     val devices: ((Result<LinkedDevices>) -> Unit) -> Unit = { },
     val removeDevice: (String, (Result<Unit>) -> Unit) -> Unit = { _, _ -> },
 ) {
+    /** The service gave no answer to [status]: one message and one Try again for the whole Security page. */
+    internal var statusDown by mutableStateOf(false)
+    internal var again by androidx.compose.runtime.mutableIntStateOf(0)
     companion object {
         fun of(account: AccountController) = SecurityActions(
             status = { done -> account.security({ it.security() }, done) },
@@ -85,7 +88,7 @@ fun ColumnScope.SecurityGroup(acts: SecurityActions) {
     var code by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    fun load() { error = ""; acts.status { r -> r.onSuccess { status = it }.onFailure { error = it.message.orEmpty() } } }
+    fun load() { error = ""; acts.status { r -> acts.statusDown = r.isFailure; r.onSuccess { status = it }.onFailure { error = it.message.orEmpty() } } }
     LaunchedEffect(Unit) { load() }
     fun <T> call(start: ((Result<T>) -> Unit) -> Unit, then: (T) -> Unit) {
         busy = true; error = ""
@@ -103,7 +106,7 @@ fun ColumnScope.SecurityGroup(acts: SecurityActions) {
     val on = status?.twoStep == true
     SettingRow("Two-step sign-in") {
         when {
-            status == null && error.isNotEmpty() -> GhostButton("Try again", { load() }, compact = true)
+            status == null && error.isNotEmpty() -> GhostButton("Try again", { load(); acts.again++ }, compact = true)
             status == null -> Text("Checking…", color = c.textDim, style = MaterialTheme.typography.bodyMedium)
             // While a step below is open, its own buttons act; the row only says where things are.
             flow != SecurityFlow.Idle -> Text(if (on) "On" else "Off", color = if (on) c.ok else c.textDim, style = MaterialTheme.typography.bodyMedium)
@@ -241,9 +244,12 @@ fun ColumnScope.LinkedDevicesGroup(acts: SecurityActions) {
     var removing by remember { mutableStateOf<String?>(null) }
     var history by remember { mutableStateOf(false) }
     fun load() { busy = true; error = ""; acts.devices { r -> busy = false; r.onSuccess { list = it; removing = null }.onFailure { error = it.message.orEmpty() } } }
-    LaunchedEffect(Unit) { load() }
+    LaunchedEffect(acts.again) { if (list == null) load() }
     val now = System.currentTimeMillis() / 1000
     val l = list
+    // With the service out of reach, Two-step sign-in above says so, and its Try again covers both.
+    if (l == null && error.isNotEmpty() && acts.statusDown) return
+    Text("Linked devices", color = c.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp))
     if (l == null) {
         if (error.isEmpty()) Text("Checking…", color = c.textDim, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 6.dp))
         else GhostButton("Try again", { load() }, compact = true, enabled = !busy)

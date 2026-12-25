@@ -35,7 +35,7 @@ import com.pcremote.ui.theme.MenuTokens
 class MenuItem(val icon: Int, val label: String, val destructive: Boolean = false, val keepOpen: Boolean = false, val onClick: () -> Unit)
 
 /** Drops the popup under the anchor, right edges aligned, kept inside the window. */
-private class BelowEnd : PopupPositionProvider {
+internal class BelowEnd : PopupPositionProvider {
     override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset {
         val x = (anchorBounds.right - popupContentSize.width).coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0))
         val y = anchorBounds.bottom.coerceAtMost((windowSize.height - popupContentSize.height).coerceAtLeast(0))
@@ -58,19 +58,25 @@ fun AnchoredMenu(label: String, items: List<MenuItem>, modifier: Modifier = Modi
         IconButton({ open = true }, Modifier.size(48.dp).focusRing(androidx.compose.foundation.shape.CircleShape)) {
             Icon(painterResource(R.drawable.lucide_ellipsis), label, tint = c.textDim, modifier = Modifier.size(20.dp))
         }
-        if (open) Popup(BelowEnd(), { open = false }, PopupProperties(focusable = true)) {
-            Column(Modifier.width(MenuTokens.PANEL_WIDTH.dp).clip(RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
-                .background(MenuColors.fill)
-                .border(1.dp, androidx.compose.ui.graphics.Color(MenuTokens.LINE), RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
-                .padding(MenuTokens.PANEL_PADDING.dp)) {
-                items.forEach { item ->
-                    StreamMenuRow(item.icon, item.label, destructive = item.destructive) {
-                        if (!item.keepOpen) open = false
-                        item.onClick()
-                    }
+        if (open) MenuPanel({ open = false }) {
+            items.forEach { item ->
+                StreamMenuRow(item.icon, item.label, destructive = item.destructive) {
+                    if (!item.keepOpen) open = false
+                    item.onClick()
                 }
             }
         }
+    }
+}
+
+/** The panel of a row's menu, under what opened it. */
+@Composable
+fun MenuPanel(close: () -> Unit, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    Popup(BelowEnd(), close, PopupProperties(focusable = true)) {
+        Column(Modifier.width(MenuTokens.PANEL_WIDTH.dp).clip(RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
+            .background(MenuColors.fill)
+            .border(1.dp, androidx.compose.ui.graphics.Color(MenuTokens.LINE), RoundedCornerShape(MenuTokens.PANEL_RADIUS.dp))
+            .padding(MenuTokens.PANEL_PADDING.dp), content = content)
     }
 }
 

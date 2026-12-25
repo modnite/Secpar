@@ -215,7 +215,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         }
                         // Text, hand and resize cursors from the computer: its picture of them, or this device's own.
                         Hint("Text, hand and resize pointers as the computer draws them, or as this device does.") {
-                            PillsRow("Cursor", listOf("Host's arrow", "My arrow"), if (deviceCursors) 1 else 0) { i ->
+                            PillsRow("Cursor", listOf("Host's", "Mine"), if (deviceCursors) 1 else 0) { i ->
                                 deviceCursors = i == 1; model.deviceCursors = deviceCursors
                             }
                         }
@@ -249,8 +249,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                     }
                     if (security != null || linked != null) GroupText("Security") {
                         security?.invoke(this)
-                        linked?.let { Text("Linked devices", color = c.text, style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.padding(top = 6.dp)); it() }
+                        linked?.invoke(this)
                     }
                     GroupText("About") {
                         // As on the desktop: the logo, the version, where updates stand, and one button.

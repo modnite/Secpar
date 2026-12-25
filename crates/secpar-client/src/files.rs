@@ -58,16 +58,19 @@ pub struct Transfer {
     pub path: String,
     /// Why a transfer failed, in plain words.
     pub error: String,
+    /// What starts it again. None for one file out of a folder download.
+    pub again: Option<Request>,
 }
 impl Transfer {
     fn new(id: &str, name: &str, upload: bool, size: u64) -> Self {
-        Self { id: id.into(), name: name.into(), upload, size, done: 0, phase: Phase::Queued, path: String::new(), error: String::new() }
+        Self { id: id.into(), name: name.into(), upload, size, done: 0, phase: Phase::Queued, path: String::new(), error: String::new(), again: None }
     }
     pub fn finished(&self) -> bool {
         matches!(self.phase, Phase::Done | Phase::Failed)
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     List(String),
     Get(String),
@@ -293,6 +296,8 @@ pub struct Engine {
     batch: u64,
     batch_supported: bool,
     downloads_cancelled: bool,
+    /// The paths asked for so far, to start one again. The host names only the file.
+    asked: Vec<String>,
     offers: VecDeque<Offer>,
     seen: std::collections::HashSet<String>,
     download: Option<Download>,
@@ -301,7 +306,12 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(save_dir: PathBuf) -> Self {
-        Self { save_dir, batch: 0, batch_supported: true, downloads_cancelled: false, offers: VecDeque::new(), seen: Default::default(), download: None, uploads: VecDeque::new() }
+        Self { save_dir, batch: 0, batch_supported: true, downloads_cancelled: false, asked: Vec::new(), offers: VecDeque::new(), seen: Default::default(), download: None, uploads: VecDeque::new() }
+    }
+
+    /// The request that brings the offered file `name` again.
+    fn asked_for(&self, name: &str) -> Option<Request> {
+        self.asked.iter().rev().find(|path| path.rsplit(['/', '\\']).next() == Some(name)).cloned().map(Request::Get)
     }
 
     fn note(t: &Transfer) -> Out {
@@ -324,6 +334,7 @@ impl Engine {
                 if self.downloads_cancelled && !self.batch_supported {
                     return vec![Out::Note(Notice::Problem("Reconnect to this computer to start another download. Update Secpar there to cancel folder downloads without reconnecting.".into()))];
                 }
+                if !self.asked.contains(&path) { self.asked.push(path.clone()); }
                 vec![Out::Text(json!({"t":"fs.get","path":path,"batch":self.batch}))]
             },
             Request::SaveTo(dir) => {
@@ -364,6 +375,10 @@ impl Engine {
 
     fn queue_upload(&mut self, path: PathBuf, name: String, dir: Option<String>) -> Vec<Out> {
         let (key, id) = new_id();
+        let again = match &dir {
+            Some(dir) => Request::SendInto(path.clone(), name.clone(), dir.clone()),
+            None => Request::SendAs(path.clone(), name.clone()),
+        };
         let opened = std::fs::metadata(&path).and_then(|m| {
             if m.is_dir() {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "folder"));
@@ -374,12 +389,13 @@ impl Engine {
             Ok(v) => v,
             Err(e) => {
                 let mut t = Transfer::new(&id, &name, true, 0);
+                t.again = Some(again);
                 t.phase = Phase::Failed;
                 t.error = if e.kind() == std::io::ErrorKind::InvalidInput { "Folders cannot be uploaded. Pick files.".into() } else { "That file could not be read.".into() };
                 return vec![Self::note(&t)];
             }
         };
-        let t = Transfer::new(&id, &name, true, size);
+        let t = Transfer { again: Some(again), ..Transfer::new(&id, &name, true, size) };
         let mut out = vec![Self::note(&t)];
         self.uploads.push_back(Upload { key, dir, file, sent: 0, hash: Context::new(&SHA256), step: Step::Queued, t });
         out.extend(self.start_upload());
@@ -450,8 +466,8 @@ impl Engine {
             t.error = why.into();
             out.push(Self::note(&t));
         }
-        for o in self.offers.drain(..) {
-            let mut t = Transfer::new(&o.id, &o.name, false, o.size);
+        for o in std::mem::take(&mut self.offers) {
+            let mut t = Transfer { again: self.asked_for(&o.name), ..Transfer::new(&o.id, &o.name, false, o.size) };
             t.phase = Phase::Failed;
             t.error = why.into();
             out.push(Self::note(&t));
@@ -524,7 +540,7 @@ impl Engine {
         }
         if let Some(i) = self.offers.iter().position(|o| o.id == id) {
             let o = self.offers.remove(i).unwrap();
-            let mut t = Transfer::new(&o.id, &o.name, false, o.size);
+            let mut t = Transfer { again: self.asked_for(&o.name), ..Transfer::new(&o.id, &o.name, false, o.size) };
             t.phase = Phase::Failed;
             t.error = why.into();
             return vec![Self::note(&t)];
@@ -553,7 +569,7 @@ impl Engine {
             let key = parse_uuid(&o.id).unwrap_or_default();
             let part = dir.join(format!("{name}.{}.part", &hex(&key)[..12]));
             let shown = rel.to_string_lossy().replace('\\', "/");
-            let mut t = Transfer::new(&o.id, &shown, false, o.size);
+            let mut t = Transfer { again: self.asked_for(&o.name), ..Transfer::new(&o.id, &shown, false, o.size) };
             let opened = std::fs::create_dir_all(&dir).and_then(|_| OpenOptions::new().create(true).truncate(true).write(true).open(&part));
             match opened {
                 Ok(file) => {

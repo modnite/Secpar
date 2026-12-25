@@ -31,7 +31,7 @@ data class StripStats(
 
 fun stripText(s: StripStats): String {
     val parts = mutableListOf("${s.w} × ${s.h}", "${s.fps} fps", s.status)
-    parts += String.format(Locale.ROOT, "%.1f Mbps", s.kbps / 1000f)
+    parts += String.format(Locale.ROOT, "%.1f Mb/s", s.kbps / 1000f)
     parts += String.format(Locale.ROOT, "%.1f received fps", s.receivedFps.toFloat())
     if (s.decoder.isNotEmpty()) {
         // As the desktop strip: decoded against drawn shows frames the screen never got.

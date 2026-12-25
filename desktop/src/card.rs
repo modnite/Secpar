@@ -1,6 +1,6 @@
 //! One computer card. Names wrap instead of being cut, and the preview sits beside the text so
 //! a card with a picture is only as tall as the picture.
-use crate::{design, previews};
+use crate::{design, previews, scripts};
 use eframe::egui::{self, Color32, RichText};
 
 /// Width of the Connect button.
@@ -22,10 +22,16 @@ pub struct Card<'a> {
     pub preview: Option<&'a previews::Pic>,
     /// `Some(enabled)` shows the Connect button.
     pub connect: Option<bool>,
+    /// The computer sleeps and can be woken: the button says Wake.
+    pub wake: bool,
     /// Show the Files action for owned and manually paired computers.
     pub files: Option<bool>,
     /// A trailing "..." menu, drawn by the caller.
     pub menu: Option<&'a mut dyn FnMut(&mut egui::Ui)>,
+}
+
+impl Card<'_> {
+    fn verb(&self) -> &'static str { if self.wake { "Wake" } else { "Connect" } }
 }
 
 #[derive(Default)]
@@ -63,7 +69,7 @@ pub fn show(ui: &mut egui::Ui, card: Card) -> Action {
                 ui.set_width(text_w);
                 ui.spacing_mut().item_spacing.y = 2.;
                 ui.add_space((row_h - text_h) / 2.);
-                ui.add(egui::Label::new(RichText::new(card.name).strong()).wrap());
+                ui.add(egui::Label::new(RichText::new(scripts::shown(card.name)).strong()).wrap());
                 if let Some((status, _)) = card.status {
                     ui.label(RichText::new(status).size(SMALL).color(design::c().muted));
                 }
@@ -101,11 +107,14 @@ pub fn columns(width: f32) -> (usize, f32) {
 }
 
 /// One computer as a tile: its screen on top, then its name and state. The
-/// screen is the button: clicking it connects. Files sits beside the name.
+/// screen is a button too: clicking it connects. Connect sits beside the name, Files in the menu.
 pub fn tile(ui: &mut egui::Ui, mut card: Card, width: f32) -> Action {
     let mut clicked = Action::default();
     let can_connect = card.connect == Some(true);
-    let inner = width - 2.;
+    // The frame's own line and margin, on both sides.
+    let inner = width - 4.;
+    // A narrow tile keeps its name readable: Connect goes under it instead of beside it.
+    let stacked = width < 280.;
     let screen_h = (inner * 9. / 16.).round();
     let colour = card.status.map_or(design::c().accent, |(_, c)| c);
     egui::Frame::new().fill(design::c().surface).stroke(egui::Stroke::new(1., design::c().line)).corner_radius(10).inner_margin(1).show(ui, |ui| {
@@ -127,41 +136,49 @@ pub fn tile(ui: &mut egui::Ui, mut card: Card, width: f32) -> Action {
             }
         }
         if can_connect && response.hovered() {
-            ui.painter().rect_filled(rect, top, Color32::from_black_alpha(120));
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Connect", egui::FontId::proportional(15.), design::c().accent);
+            ui.painter().rect_filled(rect, top, Color32::from_black_alpha(60));
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         clicked.connect = can_connect && response.clicked();
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, can_connect, format!("Connect to {}", card.name)));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, can_connect, format!("{} {}", if card.wake { "Wake" } else { "Connect to" }, card.name)));
 
         egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 6, top: 8, bottom: 8 }).show(ui, |ui| {
             ui.set_width(inner - 16.);
             ui.horizontal(|ui| {
                 ui.set_min_height(design::CONTROL);
                 design::dot(ui, colour);
-                let files_w = if card.files.is_some() { 60. + 8. } else { 0. } + if card.menu.is_some() { MENU } else { 0. };
+                let label = card.verb();
+                let button_w = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), design::bold(13.), design::c().text)).size().x + 24.;
+                let files_w = if card.connect.is_some() && !stacked { button_w + 8. } else { 0. } + if card.menu.is_some() { MENU } else { 0. };
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width() - files_w, design::CONTROL), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 1.;
-                    ui.add(egui::Label::new(RichText::new(card.name).size(NAME).strong()).truncate());
+                    ui.add(egui::Label::new(RichText::new(scripts::shown(card.name)).size(NAME).strong()).truncate());
                     let second = match (card.status, card.platform.is_empty()) {
                         (Some((status, _)), false) if !status.is_empty() => format!("{status} · {}", card.platform),
-        (Some(_), false) => card.platform.to_string(),
+                        (Some(_), false) => card.platform.to_string(),
                         (Some((status, _)), true) => status.to_string(),
                         (None, _) => card.platform.to_string(),
                     };
                     ui.add(egui::Label::new(RichText::new(second).size(SMALL).color(design::c().muted)).truncate());
                 });
-                if card.files.is_some() || card.menu.is_some() {
+                if card.connect.is_some() || card.menu.is_some() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(enabled) = card.files {
-                            clicked.files = ui.add_enabled(enabled, design::pill("Files", false).min_size(egui::vec2(0., 30.))).clicked();
-                        }
                         if let Some(menu) = card.menu.as_mut() {
                             menu(ui);
+                        }
+                        if let Some(enabled) = card.connect.filter(|_| !stacked) {
+                            clicked.connect |= ui.add_enabled(enabled, design::pill(label, true).min_size(egui::vec2(button_w, 30.))).clicked();
                         }
                     });
                 }
             });
+            if let Some(enabled) = card.connect.filter(|_| stacked) {
+                ui.add_space(6.);
+                let wide = design::pill(card.verb(), true).min_size(egui::vec2(ui.available_width() - 4., 30.));
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width() - 4., 32.), egui::Layout::top_down(egui::Align::Center), |ui| {
+                    clicked.connect |= ui.add_enabled(enabled, wide).clicked();
+                });
+            }
         });
         });
     });
@@ -170,9 +187,7 @@ pub fn tile(ui: &mut egui::Ui, mut card: Card, width: f32) -> Action {
 
 /// One line of text cut to `width` with an ellipsis.
 fn one_line(ui: &egui::Ui, text: &str, size: f32, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), egui::FontId::proportional(size), color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(10.));
-    ui.fonts_mut(|f| f.layout_job(job))
+    one_line_font(ui, text, egui::FontId::proportional(size), color, width)
 }
 
 /// Height of one row in the computer list.
@@ -313,10 +328,10 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     let pad = if compact { 12. } else { 20. };
     let mut connect_w = 0.;
     if let Some(enabled) = card.connect {
-        let probe = ui.fonts_mut(|f| f.layout_no_wrap("Connect".into(), design::display((connect_h * 0.36).round()), design::c().on_accent)).size().x;
+        let probe = ui.fonts_mut(|f| f.layout_no_wrap(card.verb().into(), design::display((connect_h * 0.36).round()), design::c().on_accent)).size().x;
         connect_w = probe + (connect_h * 0.32).round() + connect_h * 0.9 + 8.;
         let at = egui::Rect::from_min_size(egui::pos2(band.right() - pad - connect_w, band.bottom() - pad - connect_h), egui::vec2(connect_w, connect_h));
-        let r = ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| design::connect_button(ui, enabled, connect_h)).inner;
+        let r = ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| design::connect_button(ui, card.verb(), enabled, connect_h)).inner;
         clicked.connect |= r.clicked();
         connect_w += 20.;
     }
@@ -327,7 +342,7 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     let fit_name = |ui: &egui::Ui, name_w: f32| {
         let mut size: f32 = if compact { 26. } else { 44. };
         loop {
-            let g = ui.fonts_mut(|f| f.layout_no_wrap(card.name.to_string(), design::display(size), design::c().text));
+            let g = ui.fonts_mut(|f| f.layout_no_wrap(scripts::shown(card.name).into_owned(), design::display(size), design::c().text));
             if g.size().x <= name_w || size <= 22. { break if g.size().x <= name_w { g } else { one_line_font(ui, card.name, design::display(size), design::c().text, name_w) }; }
             size -= 2.;
         }
@@ -351,9 +366,9 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     ping_readout(ui, egui::pos2(band.left() + 22., band.bottom() - if compact { 14. } else { 22. }), pings, if compact { 18. } else { 24. }, &second, text_w);
     ui.painter().rect_stroke(rect, R, egui::Stroke::new(if can_connect { 2_f32 } else { 1_f32 }, if can_connect { design::c().accent } else { design::c().line }), egui::StrokeKind::Inside);
     // Quality over the top-left corner, Files and the menu over the top-right one.
-    if rect.width() > 380. {
+    {
         // The picker draws its own dark track, as in the mock.
-        let q = egui::Rect::from_min_size(rect.min + egui::vec2(16., 14.), egui::vec2((rect.width() - 150.).max(120.), design::CONTROL + 6.));
+        let q = egui::Rect::from_min_size(rect.min + egui::vec2(16., 11.), egui::vec2((rect.width() - 146.).max(100.), design::CONTROL + 6.));
         ui.scope_builder(egui::UiBuilder::new().max_rect(q).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| quality(ui));
     }
     let tools = egui::Rect::from_min_max(egui::pos2(rect.right() - 120., rect.top() + 14.), egui::pos2(rect.right() - 16., rect.top() + 14. + design::CONTROL));
@@ -365,11 +380,11 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     });
     if can_connect && response.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     clicked.connect |= can_connect && response.double_clicked();
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, can_connect, format!("Connect to {}", card.name)));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, can_connect, format!("{} {}", if card.wake { "Wake" } else { "Connect to" }, card.name)));
     clicked
 }
 fn one_line_font(ui: &egui::Ui, text: &str, font: egui::FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
+    let mut job = egui::text::LayoutJob::simple_singleline(scripts::shown(text).into_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(10.));
     ui.fonts_mut(|f| f.layout_job(job))
 }
@@ -387,7 +402,7 @@ fn vertical(ui:&mut egui::Ui,mut card:Card)->Action {
             let width=(ui.available_width()-right).max(MIN_TEXT);
             ui.allocate_ui_with_layout(egui::vec2(width,36.),egui::Layout::top_down(egui::Align::Min),|ui| {
                 ui.set_width(width);
-                ui.add(egui::Label::new(RichText::new(card.name).size(NAME).strong()).wrap());
+                ui.add(egui::Label::new(RichText::new(scripts::shown(card.name)).size(NAME).strong()).wrap());
                 if let Some((status,_))=card.status {ui.add(egui::Label::new(RichText::new(status).size(SMALL).color(design::c().muted)).wrap());}
             });
             if !card.platform.is_empty(){ui.label(RichText::new(card.platform).size(SMALL).color(design::c().muted));}
@@ -424,7 +439,7 @@ mod tests {
         for _ in 0..2 {
             let _ = ctx.run(input.clone(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let card = Card { name, status: Some(("Online", design::c().ok)), platform: "Linux", preview: preview.then_some(&texture), connect: Some(true), files: Some(true), menu: None };
+                    let card = Card { name, status: Some(("Online", design::c().ok)), platform: "Linux", preview: preview.then_some(&texture), connect: Some(true), wake: false, files: Some(true), menu: None };
                     let top = ui.cursor().top();
                     show(ui, card);
                     out = ui.cursor().top() - top - ui.spacing().item_spacing.y;
@@ -450,7 +465,7 @@ mod tests {
                     let mut action=Action::default();
                     let output=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,400.))),events,..Default::default()},|ctx| {
                         egui::CentralPanel::default().show(ctx,|ui| {
-                            action=show(ui,Card{name:"Computer",status:None,platform:"",preview:None,connect:Some(true),files:Some(true),menu:None});
+                            action=show(ui,Card{name:"Computer",status:None,platform:"",preview:None,connect:Some(true),wake:false,files:Some(true),menu:None});
                         });
                     });
                     for shape in output.shapes {

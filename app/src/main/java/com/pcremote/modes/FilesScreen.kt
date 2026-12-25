@@ -349,7 +349,7 @@ internal fun Browser(hub: FsSource, canEdit: Boolean, start: String = "", upload
                 run(com.pcremote.agent.Msg.FsDelete(ed.entries.map { it.path })); picked.clear(); editing = null
             }, tint = c.bad, compact = true)
         }) {
-            Text(deleteNote(ed.entries.size, ed.entries.count { it.dir }), color = c.textDim, style = MaterialTheme.typography.bodyMedium)
+            Text(DELETE_NOTE, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
         }
         null -> {}
     }
@@ -366,14 +366,9 @@ internal fun pickedText(count: Int, folders: Int, bytes: Long): String {
     return text
 }
 
-/** The desktop's modified column: the UTC day as 2026-10-26. */
-internal fun isoDate(secs: Long): String =
-    java.time.Instant.ofEpochSecond(secs).atZone(java.time.ZoneOffset.UTC).toLocalDate().toString()
+/** The desktop's modified column: the day here, as 2026-10-26. */
+internal fun isoDate(secs: Long, zone: java.time.ZoneId = java.time.ZoneId.systemDefault()): String =
+    java.time.Instant.ofEpochSecond(secs).atZone(zone).toLocalDate().toString()
 
 /** The desktop's delete warning, word for word. */
-internal fun deleteNote(count: Int, folders: Int): String {
-    var text = if (count == 1) "It is deleted for good on this computer, not put in its Recycle Bin or Trash."
-        else "They are deleted for good on this computer, not put in its Recycle Bin or Trash."
-    if (folders > 0) text += if (folders == 1) " Everything inside the folder goes too." else " Everything inside the folders goes too."
-    return text
-}
+internal const val DELETE_NOTE = "This can't be undone"
