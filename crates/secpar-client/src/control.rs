@@ -56,6 +56,8 @@ pub struct Connected {
     pub relay_learned: bool,
     /// How to come back to a friend's computer that keeps the stream after a dropped connection.
     pub back: Option<FriendBack>,
+    /// The host's network cards, for waking it later. Empty for a friend's computer.
+    pub macs: Vec<String>,
 }
 
 /// What a friend's app needs to come back to its stream without asking the owner again.
@@ -596,6 +598,7 @@ struct Paired {
     name: String,
     token: String,
     remote: Option<Relay>,
+    macs: Vec<String>,
 }
 
 impl Connected {
@@ -695,7 +698,7 @@ impl Connected {
                 }
                 let name = v["pc"]["name"].as_str().unwrap_or(&name).to_string();
                 probe.step("route_try", "connected", started);
-                Attempt::Done(Paired { ws, id, name, token, remote })
+                Attempt::Done(Paired { ws, id, name, token, remote, macs: macs(&v) })
             }
         })
         .await;
@@ -712,7 +715,7 @@ impl Connected {
             token: paired.token,
             relay: paired.remote,
         };
-        Ok(Self { socket: paired.ws, computer, direct_host, caps: vec![], route_log: trace, relay_learned: false, back: None })
+        Ok(Self { socket: paired.ws, computer, direct_host, caps: vec![], route_log: trace, relay_learned: false, back: None, macs: paired.macs })
     }
     pub async fn reconnect(computer: Computer, device: &str) -> Result<Self, String> {
         Self::reconnect_with(computer, device, &Timing::default()).await
@@ -792,11 +795,11 @@ impl Connected {
                 } else {
                     None
                 };
-                Attempt::Done((ws, caps, relay))
+                Attempt::Done((ws, caps, relay, macs(&v)))
             }
         })
         .await;
-        let (i, (socket, caps, relay)) = match won {
+        let (i, (socket, caps, relay, macs)) = match won {
             Ok(w) => w,
             Err(e) => {
                 log.note("welcome", "failed", log.began().elapsed().as_millis() as u64);
@@ -811,8 +814,13 @@ impl Connected {
             log.note("relay", "learned", log.began().elapsed().as_millis() as u64);
             computer.relay = relay;
         }
-        Ok(Self { socket, computer, direct_host, caps, route_log: trace, relay_learned, back: None })
+        Ok(Self { socket, computer, direct_host, caps, route_log: trace, relay_learned, back: None, macs })
     }
+}
+
+/// The network cards named in `paired` or `welcome`.
+fn macs(answer: &Value) -> Vec<String> {
+    answer["pc"]["macs"].as_array().map(|a| a.iter().filter_map(Value::as_str).filter(|m| m.len() == 17).take(8).map(String::from).collect()).unwrap_or_default()
 }
 
 /// The relay origin a friend's computer is reached through. It must be a plain https origin.
@@ -965,6 +973,7 @@ impl Connected {
                 name: fallback_name.into(),
                 device: device.into(),
             }),
+            macs: Vec::new(),
         })
     }
 }

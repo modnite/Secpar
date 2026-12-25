@@ -13,6 +13,10 @@ pub type Handle = Arc<Mutex<Shared>>;
 
 #[cfg(windows)]
 mod d3d;
+#[cfg(target_os = "macos")]
+pub mod metal;
+#[cfg(any(target_os = "macos", test))]
+mod presented;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod surfaces;
 #[cfg(windows)]
@@ -51,6 +55,8 @@ pub struct Shared {
     pending: Option<Picture>,
     gl: Option<Resources>,
     failed: bool,
+    #[cfg(target_os = "macos")]
+    metal: Option<metal::Painter>,
     #[cfg(windows)]
     format: Option<eframe::wgpu::TextureFormat>,
     #[cfg(windows)]
@@ -125,6 +131,10 @@ pub fn clear_stream(handle: &Handle) {
     {
         shared.d3d = None;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(metal) = &mut shared.metal {
+        metal.hide();
+    }
     // The decoder's last pictures; the card's memory goes back with them.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(surfaces) = shared.gl.as_mut().and_then(|gl| gl.surfaces.as_mut()) {
@@ -150,11 +160,17 @@ pub fn callback(handle: Handle, rect: egui::Rect) -> egui::PaintCallback {
     }
     egui::PaintCallback {
         rect,
-        callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+        callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
             let mut shared = handle.lock().unwrap();
             if shared.failed {
                 return;
             }
+            #[cfg(target_os = "macos")]
+            if metal::draw(&mut shared, painter.gl(), &info) {
+                return;
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = info;
             if let Err(error) = draw(&mut shared, painter.gl()) {
                 // Logged once: the picture is then converted on the CPU, which costs far more.
                 eprintln!("secpar: video shader failed, using the CPU instead: {error}");

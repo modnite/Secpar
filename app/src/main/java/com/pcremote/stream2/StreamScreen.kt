@@ -133,7 +133,6 @@ fun StreamScreen(
         }
     }
     toolbar.computers = if (front) switch?.others.orEmpty() else emptyList()
-    toolbar.switching = switch?.connecting?.takeIf { front }
     LaunchedEffect(front, switch?.failed) {
         if (front) switch?.failed?.let { toolbar.notice = it; switch.failedShown() }
     }
@@ -267,6 +266,11 @@ fun StreamScreen(
     var rideOver by remember { mutableStateOf(false) }
     LaunchedEffect(reconnecting, attempt) { rideOver = false; if (reconnecting) { delay(RIDE_OUT_MS); rideOver = true } }
     val riding = reconnecting && !rideOver && pipe != null
+    // The picture may stand still while the connection is made again: say so, but not for a blink.
+    var reconnectShown by remember { mutableStateOf(false) }
+    LaunchedEffect(riding) { reconnectShown = false; if (riding) { delay(1000); reconnectShown = true } }
+    val reconnectText = stringResource(R.string.pcr_conn_reconnecting)
+    toolbar.switching = when { !front -> null; reconnectShown && riding -> reconnectText; else -> switch?.connecting }
     var wasOnline by remember { mutableStateOf(false) }
     LaunchedEffect(agent) { if (agent is AgentState.Online) wasOnline = true }
     lost = if (front) connectionFailure(agent, wasOnline, rideOver)?.let { StreamUi.Failed(it, "") } else null
@@ -887,21 +891,21 @@ fun StreamScreen(
         }
         if (!inPip) com.pcremote.modes.NearbyAskBanner(session.conn, Modifier.align(Alignment.TopCenter).padding(top = 56.dp, start = 12.dp, end = 12.dp))
         if (!inPip && toolbar.keyboardOpen && streaming != null) {
-            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(c.surface.copy(alpha = 0.9f))) {
-                TypingField(send, toolbar.bar) { toolbar.barTick++ }
+            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
+                TypingField(send, toolbar.bar, overStream = true) { toolbar.barTick++ }
             }
         }
         val failure = (ui as? StreamUi.Failed) ?: lost
         LaunchedEffect(failure != null, front) { if (front) onFailure(failure != null) }
         failure?.let { f ->
             if (!front) { LaunchedEffect(f) { onBack() }; return@let }
-            Failure(f, retry = {
+            com.pcremote.ui.theme.MidnightTheme(dark = true, accent = LocalMidnight.current.accentChoice, customAccent = LocalMidnight.current.customAccent) { Failure(f, retry = {
                 attempt++
                 if (agent !is AgentState.Online) {
                     rideOver = false; wasOnline = false
                     scope.launch { session.conn.hello(session.pc.token, android.os.Build.MODEL) }
                 }
-            }, back = onBack)
+            }, back = onBack) }
         }
     }
 }

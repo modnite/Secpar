@@ -17,13 +17,13 @@ class StreamStripTest {
 
     @Test fun `strip joins the parts with spaced dots`() {
         val s = StripStats(1920, 1080, 60, "Direct", 12, 24_500, 59, "c2.qti.hevc.decoder")
-        assertEquals("1920 × 1080   ·   60 fps   ·   Direct   ·   24.5 Mbps   ·   59.0 received fps   ·   c2.qti.hevc.decoder",
+        assertEquals("1920 × 1080   ·   60 fps   ·   Direct   ·   24.5 Mb/s   ·   59.0 received fps   ·   c2.qti.hevc.decoder",
             stripText(s))
     }
 
     @Test fun `strip shows decoded and drawn fps and full colour as the desktop does`() {
         val s = StripStats(1920, 1080, 60, "Direct", 12, 24_500, 59, "c2.amlogic.hevc.decoder", 59.4f, 41.2f, fullColour = true)
-        assertEquals("1920 × 1080   ·   60 fps   ·   Direct   ·   24.5 Mbps   ·   59.0 received fps   ·   " +
+        assertEquals("1920 × 1080   ·   60 fps   ·   Direct   ·   24.5 Mb/s   ·   59.0 received fps   ·   " +
             "59 decoded · 41 drawn fps   ·   c2.amlogic.hevc.decoder · 4:4:4", stripText(s))
     }
 
@@ -33,7 +33,7 @@ class StreamStripTest {
     }
 
     @Test fun `strip leaves out what is unknown`() {
-        assertEquals("1280 × 720   ·   30 fps   ·   Connecting   ·   0.0 Mbps   ·   0.0 received fps",
+        assertEquals("1280 × 720   ·   30 fps   ·   Connecting   ·   0.0 Mb/s   ·   0.0 received fps",
             stripText(StripStats(1280, 720, 30, "Connecting", 0, 0, 0, "")))
     }
 

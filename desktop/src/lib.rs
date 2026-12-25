@@ -35,6 +35,8 @@ mod cam;
 mod device_test;
 mod mic;
 mod design;
+mod scripts;
+mod wake;
 mod dialogs;
 mod files;
 pub mod gamepad;
@@ -184,9 +186,24 @@ fn device_text(device: &str, why: String) -> String {
     if why.to_lowercase().contains(&device.to_lowercase()) { why } else { format!("{device}: {why}") }
 }
 
+/// The first of these troubles that was not told yet.
+fn new_trouble(now: [&Option<String>; 2], told: &[String]) -> Option<String> {
+    now.into_iter().flatten().find(|why| !told.contains(why)).cloned()
+}
+
 #[cfg(test)]
 mod text_tests {
     use super::*;
+    #[test]
+    fn each_sound_trouble_is_told_once() {
+        let (host, own) = (Some("Host audio: no output".to_string()), Some("Audio output stopped".to_string()));
+        assert_eq!(new_trouble([&None, &None], &[]), None);
+        let mut told = vec![new_trouble([&host, &own], &[]).unwrap()];
+        assert_eq!(told, ["Host audio: no output"]);
+        told.extend(new_trouble([&host, &own], &told));
+        assert_eq!(told.len(), 2);
+        assert_eq!(new_trouble([&host, &own], &told), None);
+    }
     #[test]
     fn a_kick_names_the_computer() {
         assert_eq!(kick_text(Some("Studio")), "Disconnected by Studio");
@@ -456,7 +473,11 @@ struct App {
     /// The quality the running session was started with.
     asked: switch::Asked,
     /// The host went away and the session is connecting to it again.
-    host_restarted: bool,
+    /// Since when the host is gone and being connected to again.
+    host_restarted: Option<std::time::Instant>,
+    /// Why the host sends no sound, and the sound troubles already told during this stream.
+    host_sound_error: Option<String>,
+    sound_told: Vec<String>,
     /// Send logs: sending now, then the answer, when it came and whether they were sent.
     strip_logs: std::sync::Arc<std::sync::Mutex<(bool, Option<(String, std::time::Instant, bool)>)>>,
     /// Full colour turned off or back on by the host: a short line that fades, like "Logs sent".
@@ -704,7 +725,9 @@ impl App {
             show_stream_stats: false,
             strip_logs: Default::default(),
             asked: Default::default(),
-            host_restarted: false,
+            host_restarted: None,
+            host_sound_error: None,
+            sound_told: Vec::new(),
             colour_note: None,
             codec_recheck: None,
             held_events: vec![],
@@ -854,6 +877,7 @@ impl App {
             if page.contains("eight") {
                 app.displays=(1..=8).map(|i|(i.to_string(),format!("Display {i}{}",if i==3 {" (LG ULTRAGEAR 27GP850-B on the left of the desk, 2560×1440)"} else {""}))).collect();
             }
+            if page.contains("away") {app.host_restarted=Some(Instant::now()-Duration::from_secs(2));}
             // A host too old to say what it offers.
             if page.contains("no-caps") {app.host_caps.clear();app.displays.truncate(1);}
             if page.contains("ask-nearby") {app.nearby_asks=vec![("1".into(),if page.contains("long") {"A tablet with a name that goes on for as long as the system lets it be, eighty".into()} else {"Tablet".into()})];}
@@ -1020,7 +1044,8 @@ impl App {
             clipboard,
             ..self.options.clone()
         };
-        self.asked=switch::Asked::of(&options,options.chroma444);self.host_restarted=false;
+        self.asked=switch::Asked::of(&options,options.chroma444);self.host_restarted=None;
+        self.host_sound_error=None;self.sound_told.clear();self.menu_button_hidden=false;
         self.stream_note=None;self.switch_failed=None;self.colour_note=None;self.resize_wait=None;self.full_colour=false;
         self.held_events.clear();
         self.status = match &guest { Some(g) => format!("Connecting to @{}", g.owner_handle), None => "Connecting".into() };
@@ -1056,6 +1081,14 @@ impl App {
             self.mic_asked=true;
             self.send(Command::Mic(true));
         }
+    }
+    /// Sound that fails says so under the bar, once per stream for each reason: the output is tried
+    /// again every few seconds.
+    fn tell_sound_trouble(&mut self) {
+        if self.texture.is_none() || audio::MUTED.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        let Some(why) = new_trouble([&self.host_sound_error, &self.audio_error], &self.sound_told) else { return };
+        self.sound_told.push(why.clone());
+        self.stream_note = Some((icons::Icon::Audio, why, Instant::now()));
     }
     /// Something about the stream to tell: a line under the bar for a moment, and in the menu.
     fn say(&mut self, icon: icons::Icon, text: String) {
@@ -1378,6 +1411,7 @@ impl App {
         if !self.stream_active() {self.shared_radio=false;}
         self.airdrop.update(self.shared_radio && self.client.pause_airdrop,secpar_client::connlog::state_dir,mac_airdrop::ask);
         video::even_motion(self.client.even_motion);
+        gpu::metal::want(self.client.metal);
         self.half.update(self.stream_active().then_some(self.dimensions));
         for message in self.input.command_as_control(self.client.command_as_control) {self.send(Command::Input(message));}
         let before=self.client.mac_keys_allowed;
@@ -1494,6 +1528,7 @@ impl App {
             }
         }
         self.audio_error=self.audio.as_ref().and_then(|audio|audio.problem());
+        self.tell_sound_trouble();
         if let Some(problem)=self.mic.as_ref().and_then(|m|m.problem()) {
             self.mic=None;self.mic_asked=false;self.send(Command::Mic(false));self.say(icons::Icon::Mic,device_text("Microphone",problem));
         }
@@ -1534,7 +1569,7 @@ impl App {
                     }
                 }
                 Event::Status(s) => {
-                    if s==RESTARTED {self.host_restarted=true;}
+                    if s==RESTARTED {self.host_restarted.get_or_insert_with(std::time::Instant::now);}
                     self.status=s;
                 }
                 Event::Caps(caps) => self.host_caps=caps,
@@ -1575,7 +1610,7 @@ impl App {
                         if let Some(audio)=self.audio.as_mut(){audio.packet(&sound);}
                     }
                 }
-                Event::AudioUnavailable(error)=>self.notice=Some(format!("Host audio: {error}")),
+                Event::AudioUnavailable(error)=>{let line=format!("Host audio: {error}");self.notice=Some(line.clone());self.host_sound_error=Some(line);},
                 Event::ClipboardUnavailable(error)=>{self.clipboard=None;self.notice=Some(error);},
                 Event::Clipboard(text)=>{if let Some(bridge)=&self.clipboard {bridge.set(text);}},
                 Event::FullColour(on)=>self.full_colour=on,
@@ -1585,7 +1620,7 @@ impl App {
                     let first = self.before_stream.is_none();
                     self.dimensions=[width as usize,height as usize];self.stream_size=self.dimensions;self.stream_fps=fps;self.resize_wait=None;
                     // Back on a restarted host, which knows nothing of what was picked since the start.
-                    if std::mem::take(&mut self.host_restarted) {
+                    if self.host_restarted.take().is_some() {
                         self.ask_quality_again();
                         self.mic=None;if self.mic_asked {self.send(Command::Mic(true));}
                         self.cam=None;if self.cam_asked {self.send(Command::Cam(Some(self.client.cam_height)));}
@@ -2667,7 +2702,7 @@ impl App {
                             let options = &mut self.options;
                             let mut quality = |ui: &mut egui::Ui| {
                                 // One chip with the size and frame rate; it opens the same list as Settings › Client.
-                                let label = client_settings::quality_label(client.width, client.height, client.fps);
+                                let label = if ui.available_width() < 170. { client_settings::resolution_label(client.width, client.height).into() } else { client_settings::quality_label(client.width, client.height, client.fps) };
                                 // Room on the right for a chevron, so the chip reads as a list and not a label.
                                 let chip = ui.add(design::pill(&format!("{label}     "), false).min_size(egui::vec2(0., 30.))).on_hover_text("Stream quality");
                                 icons::paint(ui, icons::Icon::ChevronDown, egui::Rect::from_center_size(egui::pos2(chip.rect.right() - 16., chip.rect.center().y), egui::vec2(12., 12.)), design::c().muted);

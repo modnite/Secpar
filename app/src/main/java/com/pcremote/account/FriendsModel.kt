@@ -79,11 +79,13 @@ object FriendsModel {
 
     /**
      * The people to show for the typed text. Someone on another server is in no directory here:
-     * name@server is offered as typed, as on the desktop.
+     * name@server is offered as typed, as on the desktop. So is a whole username the directory
+     * does not list once it has [answered]: people can hide from search and still be added by name.
      */
-    fun people(query: String, found: List<DirectoryEntry>, friends: List<Friend>, ownId: String): List<DirectoryEntry> {
+    fun people(query: String, found: List<DirectoryEntry>, friends: List<Friend>, ownId: String,
+        answered: Boolean = false, ownHandle: String = ""): List<DirectoryEntry> {
         val typed = query.trim().removePrefix("@").lowercase()
-        if ('@' !in typed) return found
+        if ('@' !in typed && (found.isNotEmpty() || !answered || typed == ownHandle.lowercase())) return found
         if (AccountText.cleanUsername(typed) == null) return emptyList()
         val friend = friends.firstOrNull { it.handle.equals(typed, ignoreCase = true) }
         val relation = if (friend == null) "none" else when (label(friend, ownId)) {

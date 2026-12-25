@@ -41,6 +41,9 @@ pub(crate) const FOOTER_LEFT:f32=9.;
 pub(crate) const AUDIO_OFF:&str="Host audio is off in settings";
 const WAITING:&str="Waiting for stats";
 
+/// How long the host may be away before the stream says that it reconnects.
+const RECONNECT_SHOW:std::time::Duration=std::time::Duration::from_secs(1);
+
 /// Which part of the resize notice window an age falls in: hidden before 2.5 s, shown until 8.5 s, then cleared.
 pub(crate) fn resize_notice_state(age:std::time::Duration)->(bool,bool) {
     (age>RESIZE_NOTICE_SHOW,age>RESIZE_NOTICE_HIDE)
@@ -50,7 +53,7 @@ pub(crate) fn resize_notice_state(age:std::time::Duration)->(bool,bool) {
 pub(crate) fn strip_text(size:[usize;2],fps:u32,status:&str,stats:Option<(Option<u16>,f32,f32)>,decoder:Option<&str>)->String {
     let Some((_,mbps,received))=stats else {return WAITING.into()};
     let mut parts=vec![format!("{} × {}",size[0],size[1]),format!("{fps} fps"),status.to_string()];
-    parts.push(format!("{mbps:.1} Mbps"));
+    parts.push(format!("{mbps:.1} Mb/s"));
     parts.push(format!("{received:.1} received fps"));
     if let Some(decoder)=decoder {parts.push(decoder.to_string());}
     parts.join("   ·   ")
@@ -463,6 +466,12 @@ impl App {
     /// what went wrong with the microphone or camera.
     fn switch_line(&mut self,ctx:&egui::Context,at:Pos2) {
         if self.switch_failed.as_ref().is_some_and(|(_,since)|since.elapsed()>=switch::NOTE_SHOW) {self.switch_failed=None;}
+        // The host went away and is being connected to again. A blink shorter than a second says nothing.
+        let mut away=false;
+        if let Some(since)=self.host_restarted.filter(|_|self.texture.is_some()) {
+            away=since.elapsed()>=RECONNECT_SHOW;
+            if !away {ctx.request_repaint_after(RECONNECT_SHOW-since.elapsed().min(RECONNECT_SHOW));}
+        }
         // An open menu says it itself, on the computer's row.
         if self.stream_menu_open && self.switching.is_some() {return;}
         let show=if cfg!(feature="ui-review") {f32::MAX} else {switch::NOTE_SECS};
@@ -470,6 +479,7 @@ impl App {
         // (text, icon and how clearly it shows; none while it still connects)
         let (text,note)=match (&self.switching,&self.switch_failed,&self.stream_note) {
             (Some(next),..)=>(next.line(),None),
+            _ if away=>("Reconnecting…".into(),None),
             (None,Some((text,since)),_)=>(text.clone(),Some((Icon::Display,1.-(since.elapsed().as_secs_f32()-1.)/2.))),
             (None,None,Some((which,text,since)))=>(text.clone(),Some((*which,if cfg!(feature="ui-review") {1.} else {switch::NOTE_SECS-since.elapsed().as_secs_f32()}))),
             _=>return,
@@ -608,6 +618,13 @@ impl App {
             let names=if page==6 {crate::sources::cameras(Some(ctx))} else {crate::sources::microphones(Some(ctx))};
             let longest=names.into_iter().map(|n|ctx.fonts_mut(|f|f.layout_no_wrap(n,FontId::proportional(14.),TEXT).size().x)).fold(0.,f32::max);
             w=(longest+100.).clamp(260.,(ctx.content_rect().width()-40.).max(260.));
+        }
+        if page==2 {
+            // As wide as the longest name with its ping or owner, up to a point; past that names truncate.
+            let wide=|text:&str,size:f32|ctx.fonts_mut(|f|f.layout_no_wrap(text.into(),FontId::proportional(size),TEXT).size().x);
+            let names=self.displays.iter().map(|(_,name)|wide(name,14.)).chain(others.iter().map(|o|wide(&crate::scripts::shown(&o.name),14.)
+                +o.friend.as_ref().map_or(56.,|f|wide(f,12.)+24.)));
+            w=(names.fold(0.,f32::max)+100.).clamp(240.,(ctx.content_rect().width()-40.).clamp(240.,420.));
         }
         let at=egui::pos2(at.x.min(ctx.content_rect().width()-w-28.).max(12.),at.y);
         let panel=egui::Area::new(egui::Id::new("stream-menu-panel")).order(egui::Order::Foreground)
@@ -751,7 +768,7 @@ impl App {
                                     let value=if self.switching.as_ref().is_some_and(|s|s.id==other.id) {"Cancel".into()}
                                         else if let Some(friend)=&other.friend {format!("@{friend}")}
                                         else {other.ping.map(|ms|format!("{ms} ms")).unwrap_or_default()};
-                                    if row(ui,Icon::Display,&other.name,&value,false,false,false).clicked(){switch_to=Some(other.clone());}
+                                    if row(ui,Icon::Display,&crate::scripts::shown(&other.name),&value,false,false,false).clicked(){switch_to=Some(other.clone());}
                                 }
                             }
                         });
@@ -901,13 +918,13 @@ mod tests {
     #[test]
     fn strip_joins_parts() {
         let t=strip_text([1280,720],60,"Connected",Some((Some(2),18.44,59.96)),Some("H.264 · software"));
-        assert_eq!(t,"1280 × 720   ·   60 fps   ·   Connected   ·   18.4 Mbps   ·   60.0 received fps   ·   H.264 · software");
+        assert_eq!(t,"1280 × 720   ·   60 fps   ·   Connected   ·   18.4 Mb/s   ·   60.0 received fps   ·   H.264 · software");
         let t=strip_text([1280,720],60,"Connected",Some((None,1.,2.)),None);
         assert!(!t.contains("RTT") && t.ends_with("2.0 received fps"));
     }
     #[test]
     fn a_short_window_packs_the_numbers() {
-        assert_eq!(pack("1280 × 720   ·   60 fps   ·   Direct   ·   18.4 Mbps",28),"1280 × 720 · 60 fps · Direct\n18.4 Mbps");
+        assert_eq!(pack("1280 × 720   ·   60 fps   ·   Direct   ·   18.4 Mb/s",28),"1280 × 720 · 60 fps · Direct\n18.4 Mb/s");
         assert_eq!(pack("",36),"");
     }
     #[test]

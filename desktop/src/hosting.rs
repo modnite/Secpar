@@ -783,7 +783,7 @@ impl Panel {
                 self.cap_games_ui(ui, &config);
             });
             design::group(ui, "What devices can do", |ui| {
-                self.setting_toggle(ui,&config,"allow_files","Receive files",TIP_FILES);
+                self.setting_toggle(ui,&config,"allow_files","Receive and browse files",TIP_FILES);
                 if config["allow_files"].as_bool() == Some(true) && config.get("allow_file_edits").is_some() {
                     self.setting_toggle(ui,&config,"allow_file_edits","Change files",TIP_FILE_EDITS);
                 }
@@ -845,7 +845,7 @@ impl Panel {
         if config["relay_for_others"].as_bool() != Some(true) { return; }
         let upload = [5u64, 10, 25, 50];
         let chosen = upload.iter().position(|v| Some(*v) == config["relay_upload_mbps"].as_u64()).unwrap_or(usize::MAX);
-        if let Some(i) = design::tip(ui, "The most upload speed other people's streams may use.", |ui| design::choice_row(ui, "relay-upload", "Upload limit", &["5 Mbps", "10 Mbps", "25 Mbps", "50 Mbps"], chosen)) {
+        if let Some(i) = design::tip(ui, "The most upload speed other people's streams may use.", |ui| design::choice_row(ui, "relay-upload", "Upload limit", &["5 Mb/s", "10 Mb/s", "25 Mb/s", "50 Mb/s"], chosen)) {
             self.send(Command::Patch(json!({"relay_upload_mbps": upload[i]})));
         }
         let monthly = [50u64, 100, 250, 0];

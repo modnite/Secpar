@@ -45,6 +45,7 @@
     <string name="pcr_power">Power</string>
     <string name="pcr_conn_connecting">Connecting to your computer…</string>
     <string name="pcr_conn_disconnected">Disconnected on that computer.</string>
+    <string name="pcr_conn_reconnecting">Reconnecting…</string>
     <string name="pcr_conn_revoked">This device was removed on that computer.</string>
     <string name="pcr_conn_unreachable">Can\'t reach your computer</string>
     <string name="pcr_conn_unknown_pc">This computer is no longer paired.</string>
@@ -81,7 +82,8 @@
     <string name="pcr_pw_sent">Sent to %1$s</string>
     <string name="pcr_pw_unsupported">%1$s needs a newer Secpar for power actions.</string>
     <string name="pcr_pw_no_answer">%1$s did not answer. Please try again.</string>
-    <string name="pcr_pad_retry">Could not reach your computer. Tap to retry</string>
+    <string name="pcr_pad_retry">Offline. Tap to retry</string>
+    <string name="pcr_pad_connecting">Connecting…</string>
     <string name="pcr_pad_no_gyro">No gyroscope: aiming layouts are hidden</string>
     <string name="pcr_click_left">Left click</string>
     <string name="pcr_click_right">Right click</string>

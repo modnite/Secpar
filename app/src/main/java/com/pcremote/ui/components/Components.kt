@@ -399,8 +399,16 @@ object ReviewHint { var open = ""; var friend = "" }
 
 /** One settings row, as on the desktop: the label at the left, its control at the right. */
 @Composable
-fun SettingRow(label: String, content: @Composable RowScope.() -> Unit) {
+fun SettingRow(label: String, stacks: Boolean = true, content: @Composable RowScope.() -> Unit) {
     val c = LocalMidnight.current
+    // With the phone's largest text a button beside its label leaves the label a few letters: it goes under it.
+    if (stacks && androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.5f) {
+        Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 6.dp, end = 8.dp)) {
+            HintLabel(label, c.text, MaterialTheme.typography.bodyMedium)
+            Row(Modifier.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically, content = content)
+        }
+        return
+    }
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         HintLabel(label, c.text, MaterialTheme.typography.bodyMedium, Modifier.weight(1f).padding(end = 8.dp))
         content()
@@ -410,7 +418,7 @@ fun SettingRow(label: String, content: @Composable RowScope.() -> Unit) {
 /** A settings row whose value is a switch. */
 @Composable
 fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    SettingRow(label) { FlatSwitch(checked, label, onChange) }
+    SettingRow(label, stacks = false) { FlatSwitch(checked, label, onChange) }
 }
 
 /** A settings row whose value is a drop-down. */

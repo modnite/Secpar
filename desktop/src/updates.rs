@@ -18,6 +18,7 @@ struct Release {
     /// From this version to that one, when the release has it.
     patch: Option<Asset>,
 }
+const INSTALLING: &str = "Installing…";
 /// How far a download is: bytes there, and bytes in all (0 when nothing is downloading).
 #[derive(Default)]
 struct Progress { done: AtomicU64, total: AtomicU64 }
@@ -485,7 +486,7 @@ impl Panel {
                 _ => {
                     panel.release = Some(Release { tag: "v4.2.18".into(), file: Asset { url: String::new(), sha256: String::new(), size: 100 }, patch: None });
                     if state == "downloading" { panel.busy = true; panel.progress.set(6_600_000, 10_628_543); }
-                    if state == "installing" { panel.busy = true; panel.message = "Installing…".into(); }
+                    if state == "installing" { panel.busy = true; panel.message = INSTALLING.into(); }
                     if state == "undone" { panel.notice = Some("4.2.18 didn't install".into()); }
                 }
             }
@@ -539,7 +540,7 @@ impl Panel {
         self.busy = true;
         self.failed = false;
         self.notice = None;
-        self.message = "Installing…".into();
+        self.message = INSTALLING.into();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let progress = self.progress.clone();
@@ -732,7 +733,7 @@ impl Panel {
         self.install_when_ready = true;
         self.failed = false;
         self.notice = None;
-        self.message = "Installing…".into();
+        self.message = INSTALLING.into();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let progress = self.progress.clone();
@@ -795,7 +796,9 @@ impl Panel {
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), design::CONTROL), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.release.is_some() {
                     install = ui.add_enabled(!self.busy && !streaming, design::pill("Install and restart", true).min_size(egui::vec2(150., design::CONTROL))).clicked();
-                    close = ui.add(design::pill("Later", false).min_size(egui::vec2(88., design::CONTROL))).clicked();
+                    // An install on its way restarts Secpar whether this window is open or not.
+                    let installing = self.busy && self.message == INSTALLING;
+                    close = ui.add_enabled(!installing, design::pill("Later", false).min_size(egui::vec2(88., design::CONTROL))).clicked();
                 } else {
                     close = ui.add(design::pill("Close", false).min_size(egui::vec2(88., design::CONTROL))).clicked();
                     if ui.add_enabled(!self.busy, design::pill(if self.checked.is_none() && !self.failed { "Check now" } else { "Check again" }, false).min_size(egui::vec2(110., design::CONTROL))).clicked() { check = true; }

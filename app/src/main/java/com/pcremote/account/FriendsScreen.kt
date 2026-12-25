@@ -59,7 +59,7 @@ fun FriendsPage(state: AccountUi, acts: AccountActions, modifier: Modifier = Mod
         FriendSection {
             FlatField(query, { query = it }, FriendsModel.ADD_FRIEND, Modifier.fillMaxWidth())
             if (query.isNotBlank()) {
-                val people = FriendsModel.people(query, state.people, state.friends, user.id)
+                val people = FriendsModel.people(query, state.people, state.friends, user.id, state.peopleFor == query, user.handle)
                 if (people.isEmpty() && state.peopleFor == query) Text(FriendsModel.NO_ONE, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
                 people.forEach { person ->
                     Row(Modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -235,9 +235,11 @@ private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: Acc
     val label = FriendsModel.label(friend, ownId)
     var settingsOpen by remember(friend.id) { mutableStateOf(com.pcremote.ui.components.ReviewHint.friend == friend.handle) }
     var confirmRemove by remember(friend.id) { mutableStateOf(false) }
+    var confirmBlock by remember(friend.id) { mutableStateOf(false) }
     val menuOpen = remember(friend.id) { mutableStateOf(false) }
-    // Closing the menu takes back a first tap on Remove.
-    LaunchedEffect(menuOpen.value) { if (!menuOpen.value) confirmRemove = false }
+    // Closing the menu takes back a first tap on Block or Remove.
+    LaunchedEffect(menuOpen.value) { if (!menuOpen.value) { confirmRemove = false; confirmBlock = false } }
+    val tapAgain = androidx.compose.ui.res.stringResource(R.string.pcr_pw_tap_again)
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Avatar(friend.handle)
@@ -260,12 +262,14 @@ private fun FriendRow(friend: Friend, ownId: String, working: Boolean, acts: Acc
                 Icon(painterResource(R.drawable.lucide_settings), null, tint = if (settingsOpen) c.accent else c.textDim, modifier = Modifier.size(18.dp))
             }
             AnchoredMenu(friend.handle, listOf(
-                MenuItem(R.drawable.lucide_ban, FriendsModel.BLOCK) { acts.friend(FriendAction.BLOCK, friend.id) },
-                // Removing a friend can't be undone from here (they would have to accept a new
-                // request), so it asks once more, as Forget does: the row turns into "Tap again".
-                MenuItem(R.drawable.lucide_user_minus, if (confirmRemove) androidx.compose.ui.res.stringResource(R.string.pcr_pw_tap_again) else FriendsModel.removeText(friend),
+                // Neither can be undone from here (they would have to accept a new request), so
+                // both ask once more, as Forget does: the row turns into "Tap again".
+                MenuItem(R.drawable.lucide_ban, if (confirmBlock) tapAgain else FriendsModel.BLOCK, keepOpen = !confirmBlock) {
+                    if (confirmBlock) acts.friend(FriendAction.BLOCK, friend.id) else { confirmBlock = true; confirmRemove = false }
+                },
+                MenuItem(R.drawable.lucide_user_minus, if (confirmRemove) tapAgain else FriendsModel.removeText(friend),
                     destructive = friend.accepted, keepOpen = friend.accepted && !confirmRemove) {
-                    if (!friend.accepted || confirmRemove) acts.friend(FriendAction.REMOVE, friend.id) else confirmRemove = true
+                    if (!friend.accepted || confirmRemove) acts.friend(FriendAction.REMOVE, friend.id) else { confirmRemove = true; confirmBlock = false }
                 },
             ), state = menuOpen)
         }
