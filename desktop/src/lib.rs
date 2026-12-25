@@ -840,6 +840,7 @@ impl App {
             if page.contains("eight") {
                 app.displays=(1..=8).map(|i|(i.to_string(),format!("Display {i}{}",if i==3 {" (LG ULTRAGEAR 27GP850-B on the left of the desk, 2560×1440)"} else {""}))).collect();
             }
+            if page.contains("away") {app.host_restarted=Some(Instant::now()-Duration::from_secs(2));}
             // A host too old to say what it offers.
             if page.contains("no-caps") {app.host_caps.clear();app.displays.truncate(1);}
             if page.contains("ask-nearby") {app.nearby_asks=vec![("1".into(),if page.contains("long") {"A tablet with a name that goes on for as long as the system lets it be, eighty".into()} else {"Tablet".into()})];}

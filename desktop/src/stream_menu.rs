@@ -463,7 +463,7 @@ impl App {
         if self.switch_failed.as_ref().is_some_and(|(_,since)|since.elapsed()>=switch::NOTE_SHOW) {self.switch_failed=None;}
         // The host went away and is being connected to again. A blink shorter than a second says nothing.
         let mut away=false;
-        if let Some(since)=self.host_restarted {
+        if let Some(since)=self.host_restarted.filter(|_|self.texture.is_some()) {
             away=since.elapsed()>=RECONNECT_SHOW;
             if !away {ctx.request_repaint_after(RECONNECT_SHOW-since.elapsed().min(RECONNECT_SHOW));}
         }

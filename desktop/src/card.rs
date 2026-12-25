@@ -111,7 +111,10 @@ pub fn columns(width: f32) -> (usize, f32) {
 pub fn tile(ui: &mut egui::Ui, mut card: Card, width: f32) -> Action {
     let mut clicked = Action::default();
     let can_connect = card.connect == Some(true);
-    let inner = width - 2.;
+    // The frame's own line and margin, on both sides.
+    let inner = width - 4.;
+    // A narrow tile keeps its name readable: Connect goes under it instead of beside it.
+    let stacked = width < 280.;
     let screen_h = (inner * 9. / 16.).round();
     let colour = card.status.map_or(design::c().accent, |(_, c)| c);
     egui::Frame::new().fill(design::c().surface).stroke(egui::Stroke::new(1., design::c().line)).corner_radius(10).inner_margin(1).show(ui, |ui| {
@@ -146,13 +149,13 @@ pub fn tile(ui: &mut egui::Ui, mut card: Card, width: f32) -> Action {
                 design::dot(ui, colour);
                 let label = card.verb();
                 let button_w = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), design::bold(13.), design::c().text)).size().x + 24.;
-                let files_w = if card.connect.is_some() { button_w + 8. } else { 0. } + if card.menu.is_some() { MENU } else { 0. };
+                let files_w = if card.connect.is_some() && !stacked { button_w + 8. } else { 0. } + if card.menu.is_some() { MENU } else { 0. };
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width() - files_w, design::CONTROL), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 1.;
                     ui.add(egui::Label::new(RichText::new(scripts::shown(card.name)).size(NAME).strong()).truncate());
                     let second = match (card.status, card.platform.is_empty()) {
                         (Some((status, _)), false) if !status.is_empty() => format!("{status} · {}", card.platform),
-        (Some(_), false) => card.platform.to_string(),
+                        (Some(_), false) => card.platform.to_string(),
                         (Some((status, _)), true) => status.to_string(),
                         (None, _) => card.platform.to_string(),
                     };
@@ -163,12 +166,19 @@ pub fn tile(ui: &mut egui::Ui, mut card: Card, width: f32) -> Action {
                         if let Some(menu) = card.menu.as_mut() {
                             menu(ui);
                         }
-                        if let Some(enabled) = card.connect {
+                        if let Some(enabled) = card.connect.filter(|_| !stacked) {
                             clicked.connect |= ui.add_enabled(enabled, design::pill(label, true).min_size(egui::vec2(button_w, 30.))).clicked();
                         }
                     });
                 }
             });
+            if let Some(enabled) = card.connect.filter(|_| stacked) {
+                ui.add_space(6.);
+                let wide = design::pill(card.verb(), true).min_size(egui::vec2(ui.available_width() - 4., 30.));
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width() - 4., 32.), egui::Layout::top_down(egui::Align::Center), |ui| {
+                    clicked.connect |= ui.add_enabled(enabled, wide).clicked();
+                });
+            }
         });
         });
     });
@@ -358,7 +368,7 @@ pub fn pane(ui: &mut egui::Ui, mut card: Card, last: bool, pings: &[Option<u16>]
     // Quality over the top-left corner, Files and the menu over the top-right one.
     {
         // The picker draws its own dark track, as in the mock.
-        let q = egui::Rect::from_min_size(rect.min + egui::vec2(16., 14.), egui::vec2((rect.width() - 146.).max(100.), design::CONTROL + 6.));
+        let q = egui::Rect::from_min_size(rect.min + egui::vec2(16., 11.), egui::vec2((rect.width() - 146.).max(100.), design::CONTROL + 6.));
         ui.scope_builder(egui::UiBuilder::new().max_rect(q).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| quality(ui));
     }
     let tools = egui::Rect::from_min_max(egui::pos2(rect.right() - 120., rect.top() + 14.), egui::pos2(rect.right() - 16., rect.top() + 14. + design::CONTROL));
