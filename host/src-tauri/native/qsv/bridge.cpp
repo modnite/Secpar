@@ -55,9 +55,9 @@ mfxU16 align(unsigned v, unsigned a) { return static_cast<mfxU16>((v + a - 1) / 
 /// process recover with key frames from the start instead of failing on every loss.
 std::atomic<bool> sweeps_refused{false};
 
-/// How the bitrate is controlled. Older runtimes refuse to change it on a running CBR encoder in
-/// HEVC; they do change it in VBR, which with the peak at the target comes out the same.
-enum class Rate { Cbr, Vbr, Fixed /* CBR that can't change while it runs */ };
+/// Whether a running encoder changes its bitrate. Older runtimes refuse to in HEVC, except with a key
+/// frame. (They do change it in VBR, but that starts well below the rate it is given.)
+enum class Rate { Untried, Live, Fixed };
 /// What worked for each codec with and without low power, so only the first stream tries them out.
 std::atomic<Rate> rate_that_works[3][2]{};
 
@@ -163,14 +163,14 @@ struct Encoder {
         return MFXVideoCORE_SetFrameAllocator(session, &allocator);
     }
 
-    Rate control = Rate::Cbr;
+    Rate control = Rate::Untried;
     /// The highest bitrate this encoder takes. The runtime refuses a reset that changes the buffer's
     /// size or the delay, so both are set once, for this rate, and stay as they are under every other.
     unsigned most_kbps = 0;
 
     /// Bitrates above 65535 kbps need the multiplier (the fields are 16 bits).
     void rate(unsigned kbps) {
-        const unsigned buffer_kb = most_kbps * 2 / fps / 8 + 2; // two frames
+        const unsigned buffer_kb = (most_kbps / fps / 8 + 1) * 2 + 1; // two frames, and the least HEVC takes
         const unsigned multiplier = std::max(most_kbps, buffer_kb) / 65536 + 1;
         par.mfx.BRCParamMultiplier = static_cast<mfxU16>(multiplier);
         par.mfx.TargetKbps = par.mfx.MaxKbps = static_cast<mfxU16>(kbps / multiplier);
@@ -186,7 +186,7 @@ struct Encoder {
         par.mfx.CodecProfile = codec == 1 ? MFX_PROFILE_AVC_HIGH : codec == 2 ? MFX_PROFILE_HEVC_MAIN : MFX_PROFILE_AV1_MAIN;
         par.mfx.TargetUsage = static_cast<mfxU16>(target_usage);
         par.mfx.LowPower = low_power ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
-        par.mfx.RateControlMethod = control == Rate::Vbr ? MFX_RATECONTROL_VBR : MFX_RATECONTROL_CBR;
+        par.mfx.RateControlMethod = MFX_RATECONTROL_CBR;
         par.mfx.GopPicSize = 0xFFFF; par.mfx.GopRefDist = 1; par.mfx.IdrInterval = 0;
         par.mfx.GopOptFlag = MFX_GOP_CLOSED; par.mfx.NumRefFrame = 1; par.mfx.NumSlice = 1;
         rate(kbps);
@@ -298,7 +298,7 @@ struct Encoder {
             if (status != MFX_ERR_NONE) return status;
         }
         // Whether this runtime changes the bitrate of a running encoder shows only when asked.
-        if (control != Rate::Fixed && (reset(kbps * 3 / 4) < MFX_ERR_NONE || reset(kbps) < MFX_ERR_NONE)) {
+        if (control == Rate::Untried && (reset(kbps * 3 / 4) < MFX_ERR_NONE || reset(kbps) < MFX_ERR_NONE)) {
             rate_refused = true;
             return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
         }
@@ -318,17 +318,28 @@ struct Encoder {
         return MFX_ERR_NONE;
     }
 
-    /// Reapplies the parameters without a new sequence (bitrate, start or end of a sweep).
-    mfxStatus reset(unsigned kbps) {
+    /// Reapplies the parameters: without a new sequence (bitrate, start or end of a sweep), or with
+    /// one, which starts with a key frame.
+    mfxStatus reset(unsigned kbps, bool sequence = false) {
         const mfxStatus out = flush();
         if (out < MFX_ERR_NONE) return out;
         params(kbps, target_usage, marked);
-        // Init already validated these; Reset keeps the same session, so the picture stays.
+        // Init already validated these; Reset keeps the same session, so the picture stays without a new sequence.
         mfxExtEncoderResetOption keep{}; keep.Header.BufferId = MFX_EXTBUFF_ENCODER_RESET_OPTION; keep.Header.BufferSz = sizeof(keep);
-        keep.StartNewSequence = MFX_CODINGOPTION_OFF;
+        keep.StartNewSequence = sequence ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
         ext[par.NumExtParam] = &keep.Header; par.NumExtParam++;
         const mfxStatus status = MFXVideoENCODE_Reset(session, &par);
         par.NumExtParam--;
+        return status;
+    }
+
+    /// A new bitrate with a key frame, for a runtime that doesn't change it otherwise. Much quicker
+    /// than another encoder.
+    mfxStatus renew(unsigned kbps) {
+        if (control != Rate::Fixed || !kbps || kbps > most_kbps || kbps < most_kbps / 16) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
+        sweep_left = 0; // the key frame heals what it was for
+        const mfxStatus status = reset(kbps, true);
+        if (status >= MFX_ERR_NONE) kbps_now = kbps;
         return status;
     }
 
@@ -477,10 +488,15 @@ void* secpar_qsv_open(ID3D11Device* dev, unsigned codec, unsigned w, unsigned h,
             for (Rate control = works;;) {
                 auto encoder = std::make_unique<Encoder>();
                 *status = encoder->open(dev, codec, w, h, fps, kbps, preset, allow_refresh, fallback, control);
-                if (*status >= MFX_ERR_NONE) { works = control; return encoder.release(); }
+                if (*status >= MFX_ERR_NONE) {
+                    if (control != Rate::Untried) return encoder.release();
+                    // Trying it out leaves the rate control below the target for a while: start afresh.
+                    works = control = Rate::Live;
+                    continue;
+                }
                 if (*status == MFX_ERR_UNSUPPORTED && !encoder->session) return nullptr; // not an Intel GPU
-                if (!encoder->rate_refused && control != Rate::Vbr) break;
-                control = control == Rate::Cbr && codec == 2 ? Rate::Vbr : Rate::Fixed;
+                if (!encoder->rate_refused) break;
+                works = control = Rate::Fixed;
             }
         }
         return nullptr;
@@ -502,6 +518,9 @@ int secpar_qsv_collect(void* ptr, const unsigned char** data, unsigned* size, ui
 }
 int secpar_qsv_bitrate(void* ptr, unsigned kbps) noexcept {
     try { return static_cast<Encoder*>(ptr)->bitrate(kbps); } catch (...) { return MFX_ERR_MEMORY_ALLOC; }
+}
+int secpar_qsv_renew(void* ptr, unsigned kbps) noexcept {
+    try { return static_cast<Encoder*>(ptr)->renew(kbps); } catch (...) { return MFX_ERR_MEMORY_ALLOC; }
 }
 bool secpar_qsv_refresh(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->refresh; }
 bool secpar_qsv_low_power(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->low_power; }

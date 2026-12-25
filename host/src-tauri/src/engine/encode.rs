@@ -127,6 +127,12 @@ impl Encoder {
         true
     }
     pub fn set_bitrate(&self,kbps:u32)->windows::core::Result<()> {match &self.backend {Backend::Nvenc(e)=>e.set_bitrate(kbps),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.set_bitrate(kbps),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>e.set_bitrate(kbps)}}
+    /// A new bitrate with a key frame, much quicker than another encoder. False when this one can't.
+    pub fn renew(&self,kbps:u32)->bool {
+        #[cfg(feature="ffmpeg")] if let Backend::Qsv(e)=&self.backend {return e.renew(kbps);}
+        let _=kbps;
+        false
+    }
     pub fn bitrate(&self)->Option<u32> {match &self.backend {Backend::Nvenc(e)=>Some(e.bitrate()),#[cfg(not(feature="ffmpeg"))] Backend::MediaFoundation(e)=>e.bitrate(),#[cfg(feature="ffmpeg")] Backend::Ffmpeg(e)=>Some(e.bitrate()),#[cfg(feature="ffmpeg")] Backend::Qsv(e)=>Some(e.bitrate()),#[cfg(feature="ffmpeg")] Backend::Amf(e)=>Some(e.bitrate())}}
     /// A new frame rate for the running encoder, without a key frame. False when this encoder has to
     /// open again for one.
