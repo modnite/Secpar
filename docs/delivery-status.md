@@ -1703,8 +1703,8 @@ comparing with 4.4.1 and 4.4.2.
 - Mac: decoding on older Intel Macs, sound outputs, Cmd shortcuts, sleep, updating.
 - Every screen: long names, long lists, errors, offline and signed-out states.
 
-Checked with unit tests, renders and simulations only. Not run on a phone, a Mac, a real Intel GPU or a
-real long-distance connection.
+First checked with unit tests, renders and simulations only. Long distances are still only simulated, and
+Linux hosts and AMD graphics weren't measured. Mac stays on 4.4.2 until both versions are compared on one.
 
 Measured on a phone afterwards, 1080p at 60 fps: 99 to 122 pictures skipped in 90 seconds, against 19 to 27
 with 4.4.2, for 10 ms less delay. The cause that fits is the rule that skipped a picture whenever one kept
