@@ -604,6 +604,13 @@ impl App {
             let longest=names.into_iter().map(|n|ctx.fonts_mut(|f|f.layout_no_wrap(n,FontId::proportional(14.),TEXT).size().x)).fold(0.,f32::max);
             w=(longest+100.).clamp(260.,(ctx.content_rect().width()-40.).max(260.));
         }
+        if page==2 {
+            // As wide as the longest name with its ping or owner, up to a point; past that names truncate.
+            let wide=|text:&str,size:f32|ctx.fonts_mut(|f|f.layout_no_wrap(text.into(),FontId::proportional(size),TEXT).size().x);
+            let names=self.displays.iter().map(|(_,name)|wide(name,14.)).chain(others.iter().map(|o|wide(&crate::scripts::shown(&o.name),14.)
+                +o.friend.as_ref().map_or(56.,|f|wide(f,12.)+24.)));
+            w=(names.fold(0.,f32::max)+100.).clamp(240.,(ctx.content_rect().width()-40.).clamp(240.,420.));
+        }
         let at=egui::pos2(at.x.min(ctx.content_rect().width()-w-28.).max(12.),at.y);
         let panel=egui::Area::new(egui::Id::new("stream-menu-panel")).order(egui::Order::Foreground)
             .fixed_pos(at).show(ctx,|ui|{
@@ -744,7 +751,7 @@ impl App {
                                     let value=if self.switching.as_ref().is_some_and(|s|s.id==other.id) {"Cancel".into()}
                                         else if let Some(friend)=&other.friend {format!("@{friend}")}
                                         else {other.ping.map(|ms|format!("{ms} ms")).unwrap_or_default()};
-                                    if row(ui,Icon::Display,&other.name,&value,false,false,false).clicked(){switch_to=Some(other.clone());}
+                                    if row(ui,Icon::Display,&crate::scripts::shown(&other.name),&value,false,false,false).clicked(){switch_to=Some(other.clone());}
                                 }
                             }
                         });

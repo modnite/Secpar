@@ -1914,6 +1914,14 @@ mod tests {
         assert_eq!(v.transfers[0].id, "t50");
     }
     #[test]
+    fn only_a_stopped_transfer_that_can_start_again_offers_retry() {
+        let again = Some(Request::Get("/a".into()));
+        let failed = |error: &str, again: Option<Request>| Transfer { error: error.into(), again, ..transfer("a", Phase::Failed) };
+        assert!(can_retry(&failed("The connection to the computer was lost.", again.clone())));
+        assert!(!can_retry(&failed("Cancelled", again.clone())) && !can_retry(&failed("Lost", None)));
+        assert!(!can_retry(&Transfer { again, ..transfer("a", Phase::Done) }));
+    }
+    #[test]
     fn closing_keeps_the_reason_and_hides_a_plain_disconnect() {
         let mut v = View::default();
         v.apply(Notice::Closed("Connection closed".into()));

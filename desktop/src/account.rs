@@ -3447,6 +3447,18 @@ mod status_tests {
         assert!(remote_computers(&[], Some("b")).is_empty());
     }
     #[test]
+    fn two_running_computers_with_one_name_both_show() {
+        let named = |id: &str, online: u8, fp: Option<&str>| OwnedComputer { name: "Desktop".into(), online: online.into(), certificate_fp: fp.map(Into::into), ..computer(id) };
+        let ids = |all: &[OwnedComputer], local| remote_computers(all, local).iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&[named("a", 1, Some("1")), named("b", 1, Some("2"))], None), ["a", "b"]);
+        // An old record of the same installation still gives way to the running one.
+        assert_eq!(ids(&[named("a", 0, Some("1")), named("b", 1, Some("2"))], None), ["b"]);
+        assert_eq!(ids(&[named("a", 1, None), named("b", 1, Some("2"))], None), ["a"]);
+        // Nor does this computer's name hide another one that runs beside it.
+        assert_eq!(ids(&[named("a", 1, Some("1")), named("b", 1, Some("2"))], Some("a")), ["b"]);
+        assert!(ids(&[named("a", 1, Some("1")), named("b", 0, Some("2"))], Some("a")).is_empty());
+    }
+    #[test]
     fn strings() {
         assert_eq!(pairing_with("Office"), "Pairing with Office…");
         assert_eq!(NO_COMPUTERS, "No computers yet");
