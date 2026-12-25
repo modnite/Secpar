@@ -1709,4 +1709,5 @@ real long-distance connection.
 Measured on a phone afterwards, 1080p at 60 fps: 99 to 122 pictures skipped in 90 seconds, against 19 to 27
 with 4.4.2, for 10 ms less delay. The cause that fits is the rule that skipped a picture whenever one kept
 waiting behind the shown one; a simulation with uneven arrival on a 60 Hz display gives the same figures. The
-rule is gone from the Android app (version code 675). The new build still has to be measured on the phone.
+rule is gone from the Android app (version code 675). Measured again on the same phone, five runs: 11 to 29
+pictures skipped, and the delay is back to 4.4.2's. Good home Wi-Fi only, a 60 Hz screen while streaming.
