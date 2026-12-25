@@ -675,6 +675,20 @@ fn screen_list(store: &Store) -> Vec<secpar_host_core::Display> {
     list.push(screen("new", "Another screen (choose it on this computer)", false));
     list
 }
+/// A streaming slot. The stream this device just ended gives its slot back once its video thread
+/// has noticed, so a full house is looked at again for up to `most`.
+async fn free_slot(slots: &Arc<secpar_host_core::limits::StreamSlots>, most: Duration) -> Option<secpar_host_core::limits::StreamPermit> {
+    let until = tokio::time::Instant::now() + most;
+    loop {
+        if let Some(permit) = slots.try_acquire() {
+            return Some(permit);
+        }
+        if tokio::time::Instant::now() >= until {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
 impl OwnerSession {
     fn stop(&self) {
         self.cancel.send_replace(true);
@@ -698,13 +712,7 @@ impl OwnerSession {
         if RUNNING.end(&self.device) {
             eprintln!("secpar: stream: this device started a new stream; its earlier one ended");
         }
-        let Some(guard) = self.active.try_acquire() else {
-            self.out.send(ServerMsg::StreamError {
-                code: "connection_limit".into(),
-                msg: secpar_host_core::limits::LIMIT_MESSAGE.into(),
-            });
-            return;
-        };
+        let active = self.active.clone();
         let state = self.state.clone();
         let out = Outbox::forwarding(self.notify.clone());
         let store = self.store.clone();
@@ -719,6 +727,17 @@ impl OwnerSession {
             s.generation
         };
         tokio::spawn(async move {
+            let Some(guard) = free_slot(&active, Duration::from_secs(1)).await else {
+                let mut s = state.lock().unwrap();
+                if s.generation == generation {
+                    s.starting = false;
+                    out.send(ServerMsg::StreamError {
+                        code: "connection_limit".into(),
+                        msg: secpar_host_core::limits::LIMIT_MESSAGE.into(),
+                    });
+                }
+                return;
+            };
             // The preview holds its own screen-sharing session. Close it so the stream has the screen.
             thumbs.release().await;
             let display = if options.display.is_empty() { "portal".to_string() } else { options.display.clone() };
@@ -1522,4 +1541,17 @@ mod tests {
         // Power actions run for real, so only an unknown one is sent here: it is refused.
         assert!(matches!(r.session.on_msg(ClientMsg::Power { a: "launch".into() }), Some(ServerMsg::Error { code, .. }) if code == "bad_request"), "an unknown power action is refused");
     }
+}
+#[cfg(test)]
+#[tokio::test]
+async fn a_stream_starting_again_waits_for_its_old_slot() {
+    let slots = Arc::new(secpar_host_core::limits::StreamSlots::default());
+    let mut held: Vec<_> = (0..3).map(|_| slots.try_acquire().unwrap()).collect();
+    assert!(free_slot(&slots, Duration::from_millis(50)).await.is_none(), "three others are streaming");
+    let old = held.pop();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(old);
+    });
+    assert!(free_slot(&slots, Duration::from_secs(2)).await.is_some());
 }

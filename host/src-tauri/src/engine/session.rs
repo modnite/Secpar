@@ -143,6 +143,11 @@ pub struct Shared {
     /// Its frames' turns on the upload link, and the time between two frames, µs.
     turn: secpar_host_core::turns::Turn,
     every: AtomicU32,
+    /// Its last key frame request that was let through, and its round trip, which spaces them.
+    last_key: Mutex<Option<Instant>>,
+    rtt_ms: AtomicU32,
+    /// Frames its sending thread has yet to finish.
+    waiting: AtomicU32,
     /// Where MIC packets go, and the friend's gate that may take the microphone away.
     mic: Option<(crate::mic::Slot, Option<secpar_host_core::guest_policy::Gate>)>,
     /// Where CAM packets go, and the friend's gate that may take the camera away.
@@ -157,6 +162,17 @@ fn hdr(typ: Type, frame_id: u32) -> Header {
 }
 
 impl Shared {
+    /// Whether this viewer may have another key frame now; if so it counts as asked for.
+    fn key_due(&self) -> bool {
+        let mut last = self.last_key.lock().unwrap();
+        let spacing = secpar_host_core::bitrate::key_spacing(self.rtt_ms.load(Ordering::Relaxed) as u16);
+        let due = last.is_none_or(|t| t.elapsed() >= spacing);
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
+    }
+
     pub fn new(sock: UdpSocket, key: &[u8; 32], session: u32, target: Target) -> Shared {
         Shared {
             _stream_slot: None,
@@ -184,6 +200,9 @@ impl Shared {
             spread: Default::default(),
             turn: Default::default(),
             every: AtomicU32::new(16_667),
+            last_key: Mutex::new(None),
+            rtt_ms: AtomicU32::new(0),
+            waiting: AtomicU32::new(0),
             mic: None,
             cam: None,
             asking: OnceLock::new(),
@@ -248,21 +267,9 @@ impl Shared {
         }
     }
 
-    /// Allocates our own relay (blocking, ~100 ms), permits the phone's candidates and keeps the
-    /// allocation alive until the stream stops. Returns the relayed address to tell the phone.
-    pub fn start_turn(self: &Arc<Self>, server: SocketAddr, user: String, pass: String) -> Option<std::net::SocketAddrV4> {
-        let weak = Arc::downgrade(self);
-        let relayed = self.link.start_turn(&self.sock, move || weak.upgrade().is_none_or(|sh| sh.stopped()), server, user, pass, Some(crate::log::line))?;
-        self.punch(std::iter::empty());
-        Some(relayed)
-    }
-
-    /// [`Shared::start_turn`] over TLS, for networks that block UDP to the relay.
-    pub fn start_turn_tls(self: &Arc<Self>, host: String, port: u16, user: String, pass: String) -> Option<std::net::SocketAddrV4> {
-        let weak = Arc::downgrade(self);
-        let relayed = self.link.start_turn_tls(&self.sock, move || weak.upgrade().is_none_or(|sh| sh.stopped()), host, port, user, pass, Some(crate::log::line))?;
-        self.punch(std::iter::empty());
-        Some(relayed)
+    /// Gets our own relay, and another when it is lost, until the stream stops. Blocking.
+    pub fn open_relay(&self, needs: secpar_host_core::relay::Needs) {
+        secpar_host_core::relay::open(&self.link, &self.sock, needs);
     }
 
     /// A new phone candidate: punch to it, and permit it on our relay if we have one.
@@ -449,7 +456,7 @@ impl Held {
 pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, timeout: Duration) {
     let start = Instant::now();
     let (mut wait, mut next_punch) = (Duration::ZERO, start);
-    let (mut last_rx, mut last_idr, mut probe_seq) = (Instant::now(), None::<Instant>, None::<u32>);
+    let (mut last_rx, mut probe_seq) = (Instant::now(), None::<u32>);
     let mut last_sweep = None::<Instant>;
     let mut rtt_ms = 0u16;
     let mut dedup = Dedup::default();
@@ -552,6 +559,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 sh.twice.store(secpar_host_core::sound::report_twice(&p), Ordering::Relaxed);
                 if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
                     rtt_ms = rtt;
+                    sh.rtt_ms.store(rtt as u32, Ordering::Relaxed);
                     let host = sh.host_delay.lock().unwrap().take_ms();
                     let seen = secpar_host_core::spread::Seen {
                         from, relayed: sh.link.crosses_relay(&from), wired: secpar_host_core::spread::report_wired(&p),
@@ -585,8 +593,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 last_sweep = Some(Instant::now());
                 sh.sweep.store(true, Ordering::Relaxed);
             }
-            Type::Idr if p.first() != Some(&1) && last_idr.is_none_or(|t| t.elapsed() >= secpar_host_core::bitrate::key_spacing(rtt_ms)) => {
-                last_idr = Some(Instant::now());
+            Type::Idr if p.first() != Some(&1) && sh.key_due() => {
                 sh.idr.store(true, Ordering::Relaxed);
                 if secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_request");}
             }
@@ -1097,6 +1104,9 @@ impl Video {
             }
             for l in &mut lanes {
                 for m in &mut l.members {
+                    if m.catches_up() {
+                        m.sh.idr.store(true, Ordering::Relaxed);
+                    }
                     // A viewer starts on a key frame of its lane: the first one after its address is known.
                     if !m.started && !m.key_asked && m.sh.peer().is_some() {
                         m.key_asked = true;
@@ -1345,6 +1355,12 @@ impl Video {
                 let c = ((at.x - l) * pw as i32 / (r - l).max(1), (at.y - t) * ph as i32 / (b - t).max(1), inside && pointer_visible);
                 for m in lanes.iter_mut().flat_map(|l| l.members.iter_mut()) {
                     m.pointer(c);
+                }
+            } else {
+                for m in lanes.iter_mut().flat_map(|l| l.members.iter_mut()) {
+                    if let Some((c, _)) = m.cursor {
+                        m.pointer(c);
+                    }
                 }
             }
             if let Some(f) = self.cap.next(Duration::ZERO) {
@@ -1849,6 +1865,12 @@ impl Lane {
 /// (host clock, µs).
 type Outgoing = (Arc<Vec<(Header, Vec<u8>)>>, Instant, (u64, u64));
 
+/// A pointer that moved is sent at once. One at rest goes out again every half second: a lost last
+/// packet left it in the wrong place, or shown after a program hid it, until it moved again.
+fn pointer_due(last: Option<((i32, i32, bool), Instant)>, c: (i32, i32, bool), now: Instant) -> bool {
+    last.is_none_or(|(was, at)| was != c || now.saturating_duration_since(at) >= Duration::from_millis(500))
+}
+
 /// One viewer of a pipeline: its own socket, keys, address and messages, fed by the shared encoder.
 struct Member {
     sh: Arc<Shared>,
@@ -1862,7 +1884,8 @@ struct Member {
     /// Frames go out from the first key frame on: a viewer that joins mid-stream can't decode before it.
     started: bool,
     key_asked: bool,
-    cursor: Option<(i32, i32, bool)>,
+    /// The pointer it was last sent, and when.
+    cursor: Option<((i32, i32, bool), Instant)>,
     /// The frame rate it asked for with `stream.rate`, until it has the picture alone.
     fps_asked: Option<u32>,
     /// It asked for new rates and its bitrate cap hasn't been passed on yet.
@@ -1870,9 +1893,16 @@ struct Member {
     /// The frame id after the last one it was sent. Clients drop older ids, so a pipeline or lane
     /// it moves to goes on from here.
     next_id: Option<u32>,
+    /// A frame found no room in its queue: what follows can't be shown before a key frame.
+    behind: bool,
 }
 
 impl Member {
+    /// Whether to ask for the key frame it waits for: once there is room to send one.
+    fn catches_up(&self) -> bool {
+        self.behind && self.sh.waiting.load(Ordering::Relaxed) <= 1 && self.sh.key_due()
+    }
+
     /// Still watching. Checked before every frame: a friend never follows the owner onto the lock screen.
     fn keep(&self) -> bool {
         if self.sh.stopped() {
@@ -1891,8 +1921,9 @@ impl Member {
     }
 
     fn pointer(&mut self, c: (i32, i32, bool)) {
-        if self.cursor != Some(c) && self.sh.send(hdr(Type::Cursor, 0), &cursor::packet(c.0, c.1, c.2)) {
-            self.cursor = Some(c);
+        let now = Instant::now();
+        if pointer_due(self.cursor, c, now) && self.sh.send(hdr(Type::Cursor, 0), &cursor::packet(c.0, c.1, c.2)) {
+            self.cursor = Some((c, now));
         }
     }
 
@@ -1902,10 +1933,17 @@ impl Member {
         if self.sh.peer().is_none() || self.sh.quiet.load(Ordering::Relaxed) || !(self.started || key) {
             return;
         }
+        if self.behind && !key {
+            return;
+        }
         self.started = true;
         self.next_id = Some(id.wrapping_add(1));
-        // Full only when its sending is a few frames behind; the client asks for what it missed.
-        let _ = self.out.try_send((packets.clone(), due, made));
+        self.sh.waiting.fetch_add(1, Ordering::Relaxed);
+        let sent = self.out.try_send((packets.clone(), due, made));
+        if sent.is_err() {
+            self.sh.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.behind = matches!(sent, Err(std::sync::mpsc::TrySendError::Full(_)));
     }
 }
 
@@ -2217,6 +2255,19 @@ fn host_cands(lan: &[String], port: u16, public: Option<IpAddr>, reflexive: Opti
 
 static ACTIVE: OnceLock<Arc<secpar_host_core::limits::StreamSlots>> = OnceLock::new();
 
+/// A streaming slot. The stream this device just ended gives its slot back once its video thread
+/// has noticed, so a full house is looked at again for up to `most`.
+fn free_slot(slots: &Arc<secpar_host_core::limits::StreamSlots>, most: Duration) -> Option<secpar_host_core::limits::StreamPermit> {
+    let begun = Instant::now();
+    loop {
+        let permit = slots.try_acquire();
+        if permit.is_some() || begun.elapsed() >= most {
+            return permit;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub struct StreamSession {
     sh: Arc<Shared>,
     threads: Vec<std::thread::JoinHandle<()>>,
@@ -2247,7 +2298,7 @@ impl StreamSession {
     #[allow(clippy::result_large_err)] // once per stream start
     pub fn start(p: Params, bind: IpAddr, notify: Notify, mut input: InputSink) -> Result<(ServerMsg, StreamSession), ServerMsg> {
         let err = |code: &str, msg: &str| ServerMsg::StreamError { code: code.into(), msg: msg.into() };
-        let permit = ACTIVE.get_or_init(Default::default).try_acquire()
+        let permit = free_slot(ACTIVE.get_or_init(Default::default), Duration::from_secs(1))
             .ok_or_else(|| err("connection_limit", secpar_host_core::limits::LIMIT_MESSAGE))?;
         // The fixed port only matters when UPnP mapped it (access from anywhere). Otherwise a fresh
         // port per stream: a relay keeps a killed run's allocation for its address pair (437).
@@ -2255,6 +2306,7 @@ impl StreamSession {
         let sock = UdpSocket::bind((bind, fixed))
             .or_else(|_| UdpSocket::bind((bind, 0)))
             .map_err(|e| err("capture_failed", &e.to_string()))?;
+        secpar_network::big_receive_buffer(&sock);
         let port = sock.local_addr().map_err(|e| err("capture_failed", &e.to_string()))?.port();
         let key: [u8; 32] = crate::store::random();
         let session = u32::from_be_bytes(crate::store::random());
@@ -2346,7 +2398,7 @@ impl StreamSession {
             fps_asked = Some(p.fps.clamp(1, 120));
             sh.resize.lock().unwrap().get_or_insert((p.w, p.h));
         }
-        let member = Member { sh: sh.clone(), p: p.clone(), notify: notify.clone(), ready: ready.clone(), out, announced: Some((info.codec, info.picture, packed, info.fps)), started: false, key_asked: false, cursor: None, fps_asked, asked: false, next_id: None };
+        let member = Member { sh: sh.clone(), p: p.clone(), notify: notify.clone(), ready: ready.clone(), out, announced: Some((info.codec, info.picture, packed, info.fps)), started: false, key_asked: false, cursor: None, fps_asked, asked: false, next_id: None, behind: false };
         match join {
             Some((g, _)) => {
                 if let Err(m) = g.add(member) {
@@ -2375,6 +2427,7 @@ impl StreamSession {
             let _prio = Realtime::enter();
             while let Ok((packets, due, (encode, encoded))) = out_rx.recv() {
                 ssh.send_paced_at(&packets, due);
+                ssh.waiting.fetch_sub(1, Ordering::Relaxed);
                 if let Some(fh) = packets.first().filter(|(h, _)| h.typ == Type::Video && h.frag == 0).and_then(|(_, p)| FrameHeader::decode(p)) {
                     let sent = now_us();
                     ssh.host_delay.lock().unwrap().add(fh.capture_us, sent);

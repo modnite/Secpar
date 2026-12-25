@@ -1,7 +1,9 @@
 //! The host's TURN credentials from the rendezvous Worker (`POST /v1/turn?role=host`,
 //! docs/remote-protocol.md), the same for every desktop host.
 
-use std::net::{SocketAddr, ToSocketAddrs};
+use secpar_network::link::Link;
+use std::net::{SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A UDP TURN server with the long-term credentials to use on it.
@@ -12,6 +14,8 @@ pub struct TurnServer {
     pub pass: String,
     /// The same relay over TLS (host name and port), for networks that block UDP to it.
     pub tls: Option<(String, u16)>,
+    /// The relay to use when this one gives no allocation: Secpar's, behind a community relay.
+    pub fallback: Option<Box<TurnServer>>,
 }
 
 impl std::fmt::Debug for TurnServer {
@@ -69,7 +73,7 @@ pub fn parse_turn_reply(body: &serde_json::Value) -> Option<TurnServer> {
             let hp = if hp.contains(':') { hp.to_string() } else { format!("{hp}:3478") };
             if let Some(addr) = hp.to_socket_addrs().ok()?.find(|a| a.is_ipv4()) {
                 let tls = tls.or_else(|| (name.parse::<std::net::IpAddr>().is_err() && !name.is_empty()).then(|| (name.to_string(), 443)));
-                return Some(TurnServer { addr, user: user.to_string(), pass: pass.to_string(), tls });
+                return Some(TurnServer { addr, user: user.to_string(), pass: pass.to_string(), tls, fallback: None });
             }
         }
     }
@@ -115,12 +119,13 @@ pub fn parse_community(body: &serde_json::Value) -> Vec<TurnServer> {
         .filter_map(|r| {
             let addr: SocketAddr = r["server"].as_str()?.parse().ok()?;
             let text = |k: &str| r[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
-            addr.is_ipv4().then(|| Some(TurnServer { addr, user: text("username")?, pass: text("credential")?, tls: None }))?
+            addr.is_ipv4().then(|| Some(TurnServer { addr, user: text("username")?, pass: text("credential")?, tls: None, fallback: None }))?
         })
         .collect()
 }
 
-/// Pings Secpar's relay and the community ones and keeps the one [`secpar_network::relay_pick`] picks.
+/// Pings Secpar's relay and the community ones and keeps the one [`secpar_network::relay_pick`]
+/// picks. A community relay keeps Secpar's behind it: it can fill up or stop at any moment.
 pub fn nearest(secpar: Result<TurnServer, String>, community: Vec<TurnServer>) -> Result<TurnServer, String> {
     if community.is_empty() {
         return secpar;
@@ -131,9 +136,79 @@ pub fn nearest(secpar: Result<TurnServer, String>, community: Vec<TurnServer>) -
     }
     let candidates: Vec<(SocketAddr, bool)> = all.iter().map(|(t, c)| (t.addr, *c)).collect();
     match secpar_network::relay_pick::pick(&candidates, Duration::from_millis(600)) {
-        Some(i) => Ok(all.swap_remove(i).0),
+        Some(i) => {
+            let (mut t, community) = all.swap_remove(i);
+            t.fallback = secpar.ok().filter(|_| community).map(Box::new);
+            Ok(t)
+        }
         None => secpar,
     }
+}
+
+/// What a stream needs to get itself a relay.
+#[derive(Clone)]
+pub struct Needs {
+    /// The stream ended.
+    pub stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Credentials, fresh each time.
+    pub server: Arc<dyn Fn() -> Option<TurnServer> + Send + Sync>,
+    /// Tells the device the relayed address.
+    pub tell: Arc<dyn Fn(SocketAddrV4) + Send + Sync>,
+    pub note: fn(&str),
+}
+
+/// Waits before each try to replace a relay that was lost.
+const REPLACE: [Duration; 5] = [Duration::ZERO, Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60)];
+
+/// Gets the stream on `sock` a relay unless it has one, and another whenever that one is lost.
+/// Blocks for as long as the first takes. `needs` must not keep the stream alive.
+pub fn open(link: &Arc<Link>, sock: &UdpSocket, needs: Needs) {
+    if let Ok(own) = sock.try_clone() {
+        let (weak, needs) = (Arc::downgrade(link), needs.clone());
+        link.on_lost(move || {
+            for wait in REPLACE {
+                for _ in 0..wait.as_secs() {
+                    std::thread::sleep(Duration::from_secs(1));
+                    if (needs.stopped)() {
+                        return;
+                    }
+                }
+                let Some(link) = weak.upgrade().filter(|l| l.turn().is_none() && !(needs.stopped)()) else { return };
+                if open_once(&link, &own, &needs) {
+                    return;
+                }
+            }
+        });
+    }
+    open_once(link, sock, &needs);
+}
+
+/// True unless no relay took us.
+fn open_once(link: &Arc<Link>, sock: &UdpSocket, needs: &Needs) -> bool {
+    let Some(_opening) = link.opening() else { return true };
+    // Each step is logged: a network can stop the relay at any of them.
+    let mut next = (needs.server)().map(Box::new);
+    if next.is_none() {
+        (needs.note)("turn: no relay credentials for this computer");
+    }
+    while let Some(t) = next {
+        let stopped = needs.stopped.clone();
+        let mut relayed = link.start_turn(sock, move || stopped(), t.addr, t.user.clone(), t.pass.clone(), Some(needs.note));
+        if let (None, Some((host, port))) = (relayed, t.tls) {
+            // Offices often block UDP to the relay but leave TLS on 443 open.
+            (needs.note)(&format!("turn: no allocation from {} over UDP; trying TLS", t.addr));
+            let stopped = needs.stopped.clone();
+            relayed = link.start_turn_tls(sock, move || stopped(), host, port, t.user, t.pass, Some(needs.note));
+        }
+        if let Some(r) = relayed {
+            (needs.note)(&format!("turn: relayed at {r}, sent to the device"));
+            (needs.tell)(r);
+            return true;
+        }
+        next = t.fallback;
+        (needs.note)(if next.is_some() { "turn: no allocation from the community relay; trying Secpar's" } else { "turn: no allocation" });
+    }
+    false
 }
 
 #[cfg(test)]
@@ -193,8 +268,57 @@ mod tests {
 
     #[test]
     fn without_community_relays_secpar_s_is_used_unchanged() {
-        let s = TurnServer { addr: "192.0.2.1:3478".parse().unwrap(), user: "u".into(), pass: "p".into(), tls: None };
+        let s = TurnServer { addr: "192.0.2.1:3478".parse().unwrap(), user: "u".into(), pass: "p".into(), tls: None, fallback: None };
         assert_eq!(nearest(Ok(s.clone()), vec![]), Ok(s));
         assert!(nearest(Err("down".into()), vec![]).is_err());
+    }
+
+    fn relay(secret: &[u8]) -> (secpar_network::relay_server::Relay, TurnServer) {
+        use secpar_network::relay_server::{password, Config, Relay};
+        let mut cfg = Config::new([203, 0, 113, 50].into(), secret.to_vec());
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.ports = (0, 0);
+        let r = Relay::start(cfg).unwrap();
+        let user = "4000000000:secpar".to_string();
+        let t = TurnServer { addr: r.addr, pass: password(secret, &user), user, tls: None, fallback: None };
+        (r, t)
+    }
+
+    #[test]
+    fn a_community_relay_that_fails_leaves_secpar_s() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (secpar, s) = relay(b"secpar");
+        let (community, c) = relay(b"community");
+        let picked = nearest(Ok(s.clone()), vec![c.clone()]).unwrap();
+        assert_eq!((picked.addr, picked.fallback.clone()), (c.addr, Some(Box::new(s.clone()))));
+        community.set_paused(true);
+        assert_eq!(nearest(Ok(s.clone()), vec![c]).unwrap(), s, "a relay that takes no one isn't picked");
+
+        // It filled up after the pick.
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let (link, stop) = (Arc::new(Link::new()), Arc::new(AtomicBool::new(false)));
+        let (l, rx, ended) = (link.clone(), sock.try_clone().unwrap(), stop.clone());
+        let reader = std::thread::spawn(move || {
+            let mut b = [0; 2048];
+            while !ended.load(Ordering::Relaxed) {
+                if let Ok((n, from)) = rx.recv_from(&mut b) {
+                    l.unwrap(from, &b[..n]);
+                }
+            }
+        });
+        let (told, ended) = (Arc::new(std::sync::Mutex::new(vec![])), stop.clone());
+        let tell = told.clone();
+        open(&link, &sock, Needs {
+            stopped: Arc::new(move || ended.load(Ordering::Relaxed)),
+            server: Arc::new(move || Some(picked.clone())),
+            tell: Arc::new(move |a| tell.lock().unwrap().push(a)),
+            note: |_| {},
+        });
+        assert_eq!((community.allocations(), secpar.allocations()), (0, 1));
+        assert_eq!(told.lock().unwrap().len(), 1);
+        assert_eq!(link.turn().unwrap().server, s.addr);
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
     }
 }

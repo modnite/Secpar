@@ -170,6 +170,81 @@ async fn paused_ui(direct:bool) {
     }).await.expect("Paused-UI stream must recover promptly");
 }
 
+/// The path in use goes silent while the other one still answers its tests: the client must look for
+/// a route again instead of staying where nothing arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answered_path_tests_do_not_hide_a_dead_path() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pin: [u8; 32] = ring::digest::digest(&ring::digest::SHA256, cert.der()).as_ref().try_into().unwrap();
+        let cfg = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert.der().clone()], PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into()).unwrap();
+        let accept = TlsAcceptor::from(Arc::new(cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (direct, relay) = (UdpSocket::bind("127.0.0.1:0").await.unwrap(), UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (direct_at, relay_at) = (direct.local_addr().unwrap(), relay.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(accept.accept(tcp).await.unwrap()).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([17; 32]);
+            ws.send(Message::text(json!({"t":"paired","pc":{"id":"pc1","name":"Fixture"},"token":token}).to_string())).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            ws.send(Message::text(json!({"t":"stream.ready","codec":"h264","w":320,"h":240,"fps":60,"port":direct_at.port(),"session":42,"key":base64::engine::general_purpose::STANDARD.encode([251;32]),"cands":[direct_at.to_string()]}).to_string())).await.unwrap();
+            ws.send(Message::text(json!({"t":"stream.cand","c":relay_at.to_string()}).to_string())).await.unwrap();
+            let crypt = Crypt::new(&[251; 32], 42);
+            let (mut seq, mut tests, mut on_relay) = (1, 0, None::<std::time::Instant>);
+            let (mut a, mut b) = ([0u8; 2048], [0u8; 2048]);
+            loop {
+                let (n, from, relayed) = tokio::select! {
+                    r = direct.recv_from(&mut a) => { let (n, from) = r.unwrap(); (n, from, false) }
+                    r = relay.recv_from(&mut b) => { let (n, from) = r.unwrap(); (n, from, true) }
+                };
+                let Some((h, p)) = crypt.open(Dir::PhoneToHost, if relayed { &b[..n] } else { &a[..n] }) else { continue };
+                if h.typ != Type::Probe {
+                    continue;
+                }
+                let test = h.flags & secpar_stream::header::PATH_TEST != 0;
+                // The relay path is up for two seconds after its first packet.
+                let dead = on_relay.is_some_and(|t| t.elapsed() > Duration::from_secs(2));
+                if relayed && !dead {
+                    on_relay.get_or_insert_with(std::time::Instant::now);
+                } else if test {
+                    // Slow enough that the client doesn't move here by itself.
+                    tests += 1;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                } else if !relayed && dead {
+                    break;
+                } else {
+                    continue;
+                }
+                let mut echo = 100u64.to_be_bytes().to_vec();
+                echo.extend_from_slice(&p[..8]);
+                let reply = crypt.seal(Dir::HostToPhone, &Header { typ: Type::Probe, flags: h.flags, k: 0, seq, frame_id: 0, frag: 0, count: 0 }, &echo);
+                seq += 1;
+                if relayed { &relay } else { &direct }.send_to(&reply, from).await.unwrap();
+            }
+            assert!(tests >= 2, "only {tests} path tests came");
+            // Kept open: the client is stopped first.
+            ws
+        });
+        let p = Pairing { name: "Fixture".into(), hosts: vec!["127.0.0.1".into()], port, fingerprint: pin, otp: "once".into(), relay_url: None, pc_id: Some("pc1".into()) };
+        let mut c = Connected::pair(p, "Secpar test").await.unwrap();
+        c.caps = vec!["pathprobe".into()];
+        let (tx, rx) = mpsc::channel(8);
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
+        let client = tokio::spawn(session::run(c, Options { discover_public: false, ..Default::default() }, rx, ev_tx));
+        let ws = tokio::time::timeout(Duration::from_secs(8), server).await.expect("the client stayed on the dead path").unwrap();
+        tx.send(Command::Stop).await.unwrap();
+        drop(ws);
+        let _ = client.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 /// The microphone: `dev.start` over the control connection, MIC packets over the encrypted UDP
 /// path once the host says `dev.ready`, and a host that stops it ends only the microphone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

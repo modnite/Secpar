@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 const MAX_SHARDS: usize = 4096;
-/// Incomplete frames waiting for their missing packets: about a third of a second at 60 fps, so
-/// a frame can wait out [`WINDOW_FLOOR`] (the host keeps ~400 ms for resending).
-const MAX_PENDING: usize = 20;
+/// Incomplete frames waiting for their missing packets: as many as the host keeps for resending,
+/// so at 120 fps too a frame can wait the 900 ms that a resend may take on a far path.
+const MAX_PENDING: usize = secpar_stream::nack::HISTORY_FRAMES;
 /// Waiting for a frame's packets before asking for them again: reordering on Wi-Fi.
 const NACK_WAIT: Duration = Duration::from_millis(3);
 /// Asks per frame: the first NACK, then again with the wait doubling each time (from 1.5 round
@@ -57,6 +57,8 @@ struct Pending {
     nacked_at: Option<Instant>,
     /// A packet came since the first ask.
     answered: bool,
+    /// It sent nothing until it was asked for whole.
+    resent: bool,
 }
 
 impl Pending {
@@ -92,8 +94,10 @@ pub struct Assembler {
     pending: HashMap<u32, Pending>,
     /// Complete frames waiting for an older incomplete one, with their first packet's arrival.
     held: Vec<(VideoFrame, Instant)>,
-    /// (capture time on the host, µs; first packet's arrival) of each frame handed out, for the
-    /// client's queueing-delay measurement. Drained by the session.
+    /// (capture time on the host, µs; first packet's arrival) of each complete frame, for the
+    /// client's queueing-delay measurement. Taken when the frame is complete, not when it is handed
+    /// out, and not for a frame that needed a resend: a loss on a far path read as a full queue.
+    /// Drained by the session.
     pub arrivals: Vec<(u64, Instant)>,
     /// Frames ready to hand out, oldest first.
     ready: std::collections::VecDeque<VideoFrame>,
@@ -110,7 +114,7 @@ pub struct Assembler {
     pub recover: bool,
     /// With [`Assembler::recover`]: a key frame, not a sweep.
     pub recover_whole: bool,
-    /// (the newest frame lost, when) while frames after a loss on a refreshing stream are still
+    /// (the newest frame lost, when the first was) while frames after a loss on a refreshing stream are still
     /// broken; frames are concealed until a sweep that began after it has run its course.
     healing: Option<(u32, Instant)>,
     /// The frame from which the picture is whole again (the sweep's recovery point).
@@ -250,11 +254,12 @@ impl Assembler {
     fn lost(&mut self, id: u32, now: Instant) {
         self.need_key |= !self.refreshing;
         if self.refreshing {
+            // From the first loss, not the newest: a loss every half second hid the picture for good.
             // The sweep asked for early covers this frame too: asking again would start it over.
             let early = self.swept.filter(|(at, newest)| !newer(id, *newest) && now.saturating_duration_since(*at) < self.heal_retry());
             self.recover |= early.is_none();
             self.recover_whole |= early.is_none() && self.held.len() >= STOOD_STILL;
-            self.healing = Some((id, now));
+            self.healing = Some((id, self.healing.map_or(now, |(_, since)| since)));
             self.unhealed = Some((id, early.map_or(now, |(at, _)| at)));
             self.heal_until = None;
         }
@@ -313,14 +318,15 @@ impl Assembler {
         }
         // Frames between the last one handed out and the newest seen that sent nothing: a small
         // frame is one or two packets, so a short Wi-Fi burst loses it whole. An empty list asks
-        // for all of it.
+        // for all of it. The whole gap is asked for: 25 ms is a frame or three, but a 200 ms burst
+        // at 120 fps is 24, and one of them missing holds up the rest. A gap longer than what the
+        // host keeps can't be filled, so nothing is asked.
         if let (Some(last), Some(newest)) = (self.last, self.newest) {
             let mut id = last.wrapping_add(1);
-            for _ in 0..8 {
-                if !newer(newest, id) {
-                    break;
-                }
-                if !self.pending.contains_key(&id) && !self.held.iter().any(|(f, _)| f.id == id) {
+            let fillable = newest.wrapping_sub(id) as usize <= secpar_stream::nack::HISTORY_FRAMES;
+            while fillable && newer(newest, id) {
+                // `held` is in order: release() sorts it after every push.
+                if !self.pending.contains_key(&id) && self.held.binary_search_by(|(f, _)| oldest_first(&f.id, &id)).is_err() {
                     let g = self.gaps.entry(id).or_insert((now, None, 0));
                     let due = match g.1 {
                         None => now.saturating_duration_since(g.0) >= NACK_WAIT,
@@ -376,9 +382,6 @@ impl Assembler {
             let waited = now.saturating_duration_since(arrived);
             if waited > HELD_LINE {
                 self.held_wait(waited);
-            }
-            if self.arrivals.len() < 1024 {
-                self.arrivals.push((f.header.capture_us, arrived));
             }
             if self.last.is_some_and(|last| !newer(f.id, last)) {
                 continue; // an older drop already moved past it
@@ -445,6 +448,7 @@ impl Assembler {
                 return self.pop();
             }
         }
+        let resent = self.gaps.get(&h.frame_id).is_some_and(|g| g.2 > 0);
         let f = self.pending.entry(h.frame_id).or_insert_with(|| Pending {
             k,
             p,
@@ -453,6 +457,7 @@ impl Assembler {
             nacks: 0,
             nacked_at: None,
             answered: false,
+            resent,
         });
         if f.k != k || f.p != p || f.shards[h.frag as usize].is_some() {
             return self.pop();
@@ -471,6 +476,9 @@ impl Assembler {
             Some((header, data)) => {
                 if header.keyframe {
                     self.skip_to_key(h.frame_id);
+                }
+                if f.nacks == 0 && !f.resent && self.arrivals.len() < 1024 {
+                    self.arrivals.push((header.capture_us, f.first));
                 }
                 self.held.push((VideoFrame { id: h.frame_id, header, data, conceal: false }, f.first));
             }
@@ -572,6 +580,9 @@ mod queue_tests {
 }
 
 /// Replay window is advanced only after packet authentication. Sessions must rekey before sequence exhaustion.
+/// As many packets as the host's history can hold: 4096 was half a second at 80 Mbps, and a resend
+/// or a late packet on a far path came after that.
+const REPLAY: u32 = 16_384;
 struct Replay {
     max: Option<u32>,
     seen: Vec<Option<u32>>,
@@ -580,13 +591,13 @@ impl Default for Replay {
     fn default() -> Self {
         Self {
             max: None,
-            seen: vec![None; 4096],
+            seen: vec![None; REPLAY as usize],
         }
     }
 }
 impl Replay {
     fn accept(&mut self, seq: u32) -> bool {
-        if self.max.is_some_and(|max| seq < max && max - seq >= 4096) {
+        if self.max.is_some_and(|max| seq < max && max - seq >= REPLAY) {
             return false;
         }
         let index = seq as usize % self.seen.len();
@@ -834,7 +845,7 @@ mod tests {
     fn timeout_requires_keyframe_and_bounds_pending_memory() {
         let mut a = Assembler::default();
         let now = Instant::now();
-        for id in 0..20 {
+        for id in 0..300 {
             let (h, b) = packets(id, false).remove(0);
             a.push(h, b, now);
             assert!(a.pending.len() <= MAX_PENDING);
@@ -842,11 +853,11 @@ mod tests {
         a.tick(now + Duration::from_millis(301));
         assert!(a.pending.is_empty());
         assert!(a.needs_keyframe());
-        for (h, b) in packets(21, false) {
+        for (h, b) in packets(301, false) {
             assert!(a.push(h, b, now).is_none());
         }
         let mut got = false;
-        for (h, b) in packets(22, true) {
+        for (h, b) in packets(302, true) {
             got |= a.push(h, b, now).is_some();
         }
         assert!(got);
@@ -931,6 +942,96 @@ mod tests {
         }
         assert_eq!(got, vec![1, 2]);
         assert_eq!(a.dropped, 0);
+    }
+    fn whole(a: &mut Assembler, id: u32, key: bool, at: Instant) -> Vec<u32> {
+        let mut got: Vec<_> = packets(id, key).into_iter().filter_map(|(h, b)| a.push(h, b, at)).map(|f| f.id).collect();
+        got.extend(std::iter::from_fn(|| a.pop()).map(|f| f.id));
+        got
+    }
+    #[test]
+    fn a_long_gap_is_asked_for_whole_and_a_hopeless_one_not_at_all() {
+        let mut a = Assembler::default();
+        a.rtt = Duration::from_millis(80);
+        let now = Instant::now();
+        assert_eq!(whole(&mut a, 1, true, now), [1]);
+        // 200 ms without a packet at 120 fps: frames 2-25 sent nothing.
+        assert!(whole(&mut a, 26, false, now).is_empty());
+        a.nacks(now);
+        let asked = a.nacks(now + NACK_WAIT);
+        assert_eq!(asked, (2..26).map(|id| (id, vec![])).collect::<Vec<_>>());
+        assert!(a.nacks(now + NACK_WAIT * 2).is_empty(), "one ask for each");
+        let mut got = vec![];
+        for id in 2..26 {
+            got.extend(whole(&mut a, id, false, now + Duration::from_millis(85)));
+        }
+        assert_eq!(got, (2..27).collect::<Vec<_>>());
+        assert!(!a.needs_keyframe());
+        // Longer than the host keeps.
+        assert!(whole(&mut a, 200, false, now + Duration::from_millis(100)).is_empty());
+        a.nacks(now + Duration::from_millis(100));
+        assert!(a.nacks(now + Duration::from_millis(110)).is_empty());
+    }
+    #[test]
+    fn at_120_fps_a_frame_waits_out_a_far_resend() {
+        let mut a = Assembler::default();
+        a.rtt = Duration::from_millis(400);
+        let now = Instant::now();
+        assert_eq!(whole(&mut a, 1, true, now), [1]);
+        // Frame 2 lost too much; every later frame also misses a packet, and none is given up.
+        let first = packets(2, false);
+        a.push(first[0].0, first[0].1.clone(), now);
+        for id in 3..60u32 {
+            let (h, b) = packets(id, false).remove(0);
+            a.push(h, b, now + Duration::from_micros(u64::from(id) * 8_333));
+        }
+        assert_eq!((a.pending.len(), a.dropped), (58, 0));
+        let mut got = vec![];
+        for id in 2..60 {
+            got.extend(whole(&mut a, id, false, now + Duration::from_millis(500)));
+        }
+        assert_eq!(got, (2..60).collect::<Vec<_>>());
+    }
+    #[test]
+    fn a_resend_does_not_read_as_a_queue() {
+        let mut a = Assembler::default();
+        a.rtt = Duration::from_millis(300);
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        whole(&mut a, 1, true, now);
+        let two = packets(2, false);
+        a.push(two[0].0, two[0].1.clone(), at(16));
+        // 3 sends nothing at all, 4 arrives whole and waits for both.
+        assert!(whole(&mut a, 4, false, at(48)).is_empty());
+        assert_eq!(a.nacks(at(50)).len() + a.nacks(at(60)).len(), 2);
+        assert!(whole(&mut a, 2, false, at(360)) == [2]);
+        assert_eq!(whole(&mut a, 3, false, at(361)), [3, 4]);
+        assert_eq!(a.arrivals.iter().map(|x| x.1).collect::<Vec<_>>(), [now, at(48)]);
+    }
+    #[test]
+    fn repeated_losses_do_not_hide_the_picture_for_good() {
+        let mut a = Assembler::default();
+        let now = Instant::now();
+        let refreshing = |id: u32| {
+            let data = vec![0, 0, 1, 0x41, 9, 9];
+            frame::packetize(id, &FrameHeader { refresh: true, len: data.len() as u32, capture_us: 42, keyframe: id == 1, codec: frame::Codec::H264 }, &data, 30)
+        };
+        // Every tenth frame is lost for good, no sweep ever comes: 3 s at 60 fps.
+        let mut shown = vec![];
+        for id in 1..180u32 {
+            let at = now + Duration::from_micros(u64::from(id) * 16_667);
+            a.tick(at);
+            if id % 10 != 5 {
+                for (h, b) in refreshing(id) {
+                    shown.extend(a.push(h, b, at));
+                }
+            }
+            shown.extend(std::iter::from_fn(|| a.pop()));
+            if shown.last().is_some_and(|f| !f.conceal) {
+                shown.retain(|f| !f.conceal);
+            }
+            let hidden = shown.iter().rev().take_while(|f| f.conceal).count();
+            assert!(hidden <= 60, "hidden for {hidden} frames");
+        }
     }
     #[test]
     fn an_unanswered_ask_brings_the_sweep_early_and_a_long_wait_a_key_frame() {
@@ -1035,9 +1136,11 @@ mod replay_tests {
         assert!(replay.accept(4000));
         assert!(replay.accept(1));
         assert!(!replay.accept(1));
-        assert!(replay.accept(9000));
+        assert!(replay.accept(5000 + REPLAY));
         assert!(!replay.accept(4000));
-        assert!(replay.accept(8999));
-        assert!(!replay.accept(8999));
+        assert!(!replay.accept(5000), "just outside");
+        assert!(replay.accept(5001));
+        assert!(replay.accept(4999 + REPLAY));
+        assert!(!replay.accept(4999 + REPLAY));
     }
 }

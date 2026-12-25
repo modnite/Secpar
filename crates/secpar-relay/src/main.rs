@@ -56,11 +56,11 @@ fn main() {
     cfg.rate = var("SECPAR_RELAY_MBPS").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 125_000;
     let relay = Relay::start(cfg).unwrap_or_else(|e| fail(&format!("port {port}: {e}")));
     println!("secpar-relay: {ip}:{port}, relayed ports {}-{}", ports.0, ports.1);
-    let mut last = 0;
+    let (mut last, mut last_dropped) = (0, 0);
     loop {
         std::thread::sleep(Duration::from_secs(300));
-        let sent = relay.bytes_sent();
-        println!("secpar-relay: {} relaying, {:.1} MB sent in the last 5 minutes", relay.allocations(), (sent - last) as f64 / 1e6);
-        last = sent;
+        let (sent, dropped) = (relay.bytes_sent(), relay.packets_dropped());
+        println!("secpar-relay: {} relaying, {:.1} MB sent and {} packets over the upload limit in the last 5 minutes", relay.allocations(), (sent - last) as f64 / 1e6, dropped - last_dropped);
+        (last, last_dropped) = (sent, dropped);
     }
 }

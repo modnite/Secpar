@@ -162,7 +162,7 @@ pub async fn run(account: Arc<Account>, dir: PathBuf, limits: impl Fn() -> Limit
         if minutes % 60 == 0 {
             r.reachable = tokio::task::spawn_blocking(open_ports).await.unwrap_or(false);
         }
-        let active = r.reachable && !streaming && left > 0;
+        let active = r.reachable && r.relay.takes_new();
         match account.relay_call(Method::POST, "/v1/host/relay/beat", Some(json!({"active": active}))).await {
             // A new public address: start again on it.
             Ok(v) if v["ip"].as_str().and_then(|s| s.parse::<Ipv4Addr>().ok()).is_some_and(|ip| ip != r.ip) => {

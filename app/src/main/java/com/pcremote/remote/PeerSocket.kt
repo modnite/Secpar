@@ -43,6 +43,14 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     private val marks = com.pcremote.prs.Marks { sock.trafficClass = it }
     /** TURN over TLS, when UDP to the relay is blocked. Its address stands for the relay in [rawSend]. */
     @Volatile private var tls: TlsLink? = null
+    /** Our address on the relay, once it is open. */
+    @Volatile var relayAddress: InetSocketAddress? = null; private set
+    /** Counts relays dropped, so one that opens late over the old network is not used. */
+    private var relayRound = 0
+    /** The relay's TLS connection ended under us: [openRelay] can open another. */
+    @Volatile var relayLost: () -> Unit = {}
+    /** Called before a direct stream moves to our relay. */
+    @Volatile var beforeRelay: () -> Unit = {}
 
     private val _route = kotlinx.coroutines.flow.MutableStateFlow("Connecting")
     val route: kotlinx.coroutines.flow.StateFlow<String> = _route
@@ -111,12 +119,6 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     /** The public address on the network this device is on now. Blocks up to 1.5 s. */
     fun publicNow(server: InetSocketAddress): String? = askPublic(server)?.also { public = it }
 
-    /** Lets go of the relay that was opened from another network, so [openRelay] opens a new one. */
-    fun dropRelay() {
-        val (old, link) = synchronized(this) { (turn to tls).also { turn = null; tls = null } }
-        old?.close(); link?.close()
-    }
-
     /** Asks for the public address in the background and hands it to [tell]. */
     fun findPublic(server: () -> InetSocketAddress?, tell: (String) -> Unit) {
         thread(name = "pcr-stun") {
@@ -148,17 +150,17 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
 
     /** Opens TURN over TLS (RFC 8656 over TCP framing) and returns the address that stands for it. */
     private fun openTls(host: String, port: Int): InetSocketAddress? {
-        val link = runCatching { TlsLink(host, port) { b, n, from -> dispatch(b, n, from) } }.onFailure { Log.w(TAG, "TURN over TLS: ${it.message}") }.getOrNull() ?: return null
+        val link = runCatching { TlsLink(host, port, ::dispatch, ::linkDied) }.onFailure { Log.w(TAG, "TURN over TLS: ${it.message}") }.getOrNull() ?: return null
         tls = link
         return link.addr
     }
 
     /** Relays through TURN unless another way got there first: allocate, permit the host candidates, return the relayed address. */
-    private fun useTurn(server: InetSocketAddress, user: String, pass: String): InetSocketAddress? {
+    private fun useTurn(server: InetSocketAddress, user: String, pass: String, round: Int): InetSocketAddress? {
         val t = TurnClient(this, server, user, pass)
         val relayed = t.allocate() ?: return null
         // before permitting, so the first relayed packets are recognised
-        val won = synchronized(this) { (turn == null && !closed).also { if (it) turn = t } }
+        val won = synchronized(this) { (turn == null && !closed && round == relayRound).also { if (it) { turn = t; relayAddress = relayed } } }
         if (!won) { t.close(); return null }
         Thread({ t.permit(targets) }, "pcr-turn-permit").start()
         return relayed
@@ -166,23 +168,41 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
 
     /**
      * Opens the relay over UDP and, 300 ms behind, over TLS on 443 for networks that block UDP.
-     * The first to allocate is used. Blocks until one did or both failed.
+     * The first to allocate is used. Blocks until one did or both failed. A community relay that
+     * doesn't take us leaves Secpar's own.
      */
-    fun openRelay(t: TurnServer): InetSocketAddress? {
+    fun openRelay(t: TurnServer): InetSocketAddress? =
+        openOne(t) ?: t.fallback?.takeIf { !closed }?.let { Log.i(TAG, "the community relay didn't take us: Secpar's"); openRelay(it) }
+
+    private fun linkDied(link: TlsLink) {
+        if (tls !== link || turn?.server != link.addr) return // still opening: the allocation fails by itself
+        dropRelay()
+        relayLost()
+    }
+
+    private fun openOne(t: TurnServer): InetSocketAddress? {
         val won = CompletableFuture<InetSocketAddress?>()
+        val round = synchronized(this) { relayRound }
         val udp = Thread({
             val server = runCatching { InetSocketAddress(t.host, t.port) }.getOrNull()?.takeIf { !it.isUnresolved }
-            server?.let { useTurn(it, t.user, t.pass) }?.let(won::complete)
+            server?.let { useTurn(it, t.user, t.pass, round) }?.let(won::complete)
         }, "pcr-turn-udp").apply { start() }
         val tls = Thread({
             udp.join(300)
             if (!won.isDone && !closed && t.tlsHost != null) openTls(t.tlsHost, t.tlsPort)?.let { addr ->
-                val relayed = if (won.isDone) null else useTurn(addr, t.user, t.pass)
+                val relayed = if (won.isDone) null else useTurn(addr, t.user, t.pass, round)
                 if (relayed != null) won.complete(relayed) else { tls?.close(); tls = null }
             }
         }, "pcr-turn-tls-start").apply { start() }
         Thread({ udp.join(); tls.join(); won.complete(null) }, "pcr-turn-wait").start()
         return won.get()
+    }
+
+    /** The relay knew this device by its old network's address: [openRelay] has to open another. */
+    fun dropRelay() {
+        val old = synchronized(this) { relayRound++; relayAddress = null; turn.also { turn = null } }
+        old?.drop()
+        tls?.close(); tls = null
     }
 
     private fun rawSend(b: ByteArray, to: InetSocketAddress) {
@@ -247,7 +267,9 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     override fun sendOther(b: ByteArray) { turn?.send(b, peer ?: return) }
 
     override fun switchPath() {
-        moveTo(peer ?: return, relay = true)
+        val to = peer ?: return
+        beforeRelay()
+        moveTo(to, relay = true)
         Log.i(TAG, "switched to the relay: it answered faster")
     }
 
