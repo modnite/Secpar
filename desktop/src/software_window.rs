@@ -157,7 +157,7 @@ impl Painter {
             let state = painter.render_state().ok_or_else(|| {
                 eframe::Error::AppCreation("Direct3D 12 render state unavailable".into())
             })?;
-            let handle = gpu::new_hardware_renderer(&state);
+            let handle = gpu::new_hardware_renderer(None, &state);
             #[cfg(feature = "ui-review")]
             eprintln!("secpar review: hardware renderer ready");
             Ok((Self::Hardware { painter, surface }, handle))

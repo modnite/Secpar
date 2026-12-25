@@ -28,6 +28,10 @@ internal interface PcmOut {
     fun behind(): Boolean = false
     /** The sound now goes to another device than the one this output was opened for. */
     fun moved(nowUs: Long): Boolean = false
+    /** How long after its write a sound is heard, µs, when [written] frames have gone in; null when the device doesn't say. */
+    fun heardAfterUs(written: Long): Long? = null
+    /** It plays on Bluetooth, which adds a delay of its own. */
+    fun bluetooth(): Boolean = false
     /** Whether the player trims its queue by dropping packets (outputs read at the exact rate). */
     val trims: Boolean get() = false
 }
@@ -119,6 +123,13 @@ internal class TrackOut(rate: Int, bufferBytes: Int, startFrames: Int) : PcmOut 
     override fun reset() { track.pause(); track.flush(); head = PlaybackHead() }
     override fun playedFrames() = head.frames(track.playbackHeadPosition)
     override fun underruns() = track.underrunCount
+    private val stamp = android.media.AudioTimestamp()
+    override fun heardAfterUs(written: Long): Long? {
+        if (!runCatching { track.getTimestamp(stamp) }.getOrDefault(false) || stamp.framePosition <= 0) return null
+        val rate = track.sampleRate
+        return written * 1_000_000 / rate - (stamp.framePosition * 1_000_000 / rate + (System.nanoTime() - stamp.nanoTime) / 1000)
+    }
+    override fun bluetooth() = runCatching { track.routedDevice?.type }.getOrNull() in BLUETOOTH
     override fun capacityFrames() = track.bufferSizeInFrames
     override fun describe(): String {
         val device = runCatching { track.routedDevice?.let { d -> d.productName?.toString().orEmpty().ifBlank { "device ${d.type}" } } }.getOrNull()
@@ -127,6 +138,9 @@ internal class TrackOut(rate: Int, bufferBytes: Int, startFrames: Int) : PcmOut 
     override fun release() { runCatching { track.stop() }; track.release() }
 
     companion object {
+        /** AudioDeviceInfo's Bluetooth types: SCO, A2DP, hearing aid, and the LE Audio ones. */
+        private val BLUETOOTH = setOf(7, 8, 23, 26, 27, 30)
+
         /** Before Android 12 a track is silent until its buffer is full. Bluetooth asks for 150 ms and
          *  more, which the player never queues, so only as much as it does queue is used. */
         internal fun usedFrames(allocated: Int) = minOf(allocated, (AudioPlayer.RATE * AudioPlayout.MAX_LATENCY_US / 1_000_000).toInt())

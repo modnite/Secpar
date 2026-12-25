@@ -256,7 +256,8 @@ pub fn verdict(m: &ClientMsg, gate: &Gate) -> Verdict {
         Ping => Allow,
         // Releases always pass, so lowering input never leaves a key or button held.
         Key { down: false, .. } | MouseButton { down: false, .. } => Allow,
-        MouseMove { .. } | MouseButton { .. } | MouseScroll { .. } | MousePos { .. } => quiet(gate.mouse()),
+        Pen(pen) if !pen.on => Allow,
+        MouseMove { .. } | MouseButton { .. } | MouseScroll { .. } | MousePos { .. } | Pen(_) => quiet(gate.mouse()),
         Key { .. } | Text { .. } => quiet(gate.keyboard()),
         Pad { .. } | PadOff { .. } | PadKind { .. } => quiet(gate.has("gamepad")),
         ClipSub { .. } | Clip { .. } => need("clipboard"),
@@ -321,6 +322,7 @@ pub(crate) fn caps(all: &[String], gate: &Gate) -> Vec<String> {
             "thumb" => gate.view(),
             // Path-test probes: part of streaming, so with view.
             "pathprobe" | "liverate" | "latecand" => gate.view(),
+            "pen" => gate.mouse(),
             _ => false,
         })
         .cloned()

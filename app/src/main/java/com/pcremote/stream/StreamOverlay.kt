@@ -434,6 +434,22 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
                                 activeTrackColor = LocalMidnight.current.accent, inactiveTrackColor = Color(0xFF2A3340)))
                         Text("${(state.volume * 100).toInt()}%", color = MenuColors.muted, fontSize = 12.sp, modifier = Modifier.width(36.dp))
                     }
+                    if (state.bluetoothSound) {
+                        // Bluetooth plays late: the picture can wait for it, which also makes control slower.
+                        val auto = com.pcremote.settings.SettingsModel.SOUND_AUTO
+                        fun match(ms: Int) { state.matchSoundMs = ms; a.setMatchSound(ms) }
+                        StreamMenuRow(R.drawable.lucide_timer, "Match Bluetooth sound", checked = state.matchSoundMs != 0) { match(if (state.matchSoundMs != 0) 0 else auto) }
+                        if (state.matchSoundMs != 0) Row(Modifier.fillMaxWidth().height(MenuTokens.ROW_HEIGHT.dp).padding(start = MenuTokens.ICON_X.dp, end = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text("Delay", color = MenuColors.muted, fontSize = 12.sp)
+                            // All the way left measures it.
+                            androidx.compose.material3.Slider(state.matchSoundMs.coerceAtLeast(0).toFloat(), { v -> match((v / 10).toInt() * 10).let { if (state.matchSoundMs == 0) match(auto) } },
+                                Modifier.weight(1f).padding(horizontal = 8.dp).semantics { contentDescription = "Sound delay" }, valueRange = 0f..400f,
+                                colors = androidx.compose.material3.SliderDefaults.colors(thumbColor = LocalMidnight.current.accent,
+                                    activeTrackColor = LocalMidnight.current.accent, inactiveTrackColor = Color(0xFF2A3340)))
+                            Text(if (state.matchSoundMs == auto) "Auto" else "${state.matchSoundMs} ms", color = MenuColors.muted, fontSize = 12.sp, modifier = Modifier.width(48.dp))
+                        }
+                    }
                     MenuDivider()
                     StreamMenuRow(R.drawable.lucide_volume_2, StreamMenuModel.AUDIO_REOPEN) { a.reopenAudio(); close() }
                 }

@@ -81,6 +81,59 @@ impl Overrun {
     }
 }
 
+/// The way back from software to a graphics decoder that worked before it failed: another is tried
+/// out beside the software one a minute later, then after 2 and 4 more.
+#[derive(Default)]
+pub struct ComeBack {
+    due: Option<Instant>,
+    tries: u32,
+    probe: Option<std::sync::mpsc::Receiver<bool>>,
+    /// One opened: the switch waits for the next key frame.
+    ready: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Step {
+    Wait,
+    /// Try one out, away from the decoding.
+    Probe,
+    /// It works: ask for a key frame.
+    AskKey,
+    Switch,
+}
+
+impl ComeBack {
+    const TRIES: u32 = 3;
+
+    /// Software took over. `worth`: the graphics decoder had worked, and wasn't too slow.
+    pub fn fell(&mut self, now: Instant, worth: bool) {
+        (self.probe, self.ready) = (None, false);
+        self.due = (worth && self.tries < Self::TRIES).then(|| now + Duration::from_secs(60 << self.tries));
+        self.tries += 1;
+    }
+
+    pub fn probing(&mut self, answer: std::sync::mpsc::Receiver<bool>) { self.probe = Some(answer); }
+
+    /// Asked before each picture that software decodes.
+    pub fn step(&mut self, now: Instant, key: bool) -> Step {
+        if self.ready {
+            if !key { return Step::Wait; }
+            self.ready = false;
+            return Step::Switch;
+        }
+        if let Some(probe) = &self.probe {
+            match probe.try_recv() {
+                Ok(true) => { (self.probe, self.ready) = (None, true); return Step::AskKey; }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                _ => self.fell(now, true),
+            }
+            return Step::Wait;
+        }
+        if self.due.is_some_and(|due| now >= due) { self.due = None; return Step::Probe; }
+        Step::Wait
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +199,40 @@ mod tests {
         // One hang of three seconds, and a slow key frame after every burst.
         assert!(!runs(60, |n| if n == 200 { 3000 } else { 5 }, &bursts, 1000));
         assert!(!runs(60, |n| if n % 8 == 0 { 60 } else { 5 }, &bursts, 1000));
+    }
+
+    #[test]
+    fn a_decoder_that_worked_gets_another_go() {
+        let (start, mut back) = (Instant::now(), ComeBack::default());
+        let after = |s| start + Duration::from_secs(s);
+        back.fell(start, true);
+        assert_eq!(back.step(after(59), true), Step::Wait);
+        assert_eq!(back.step(after(60), false), Step::Probe);
+        let (tell, answer) = std::sync::mpsc::channel();
+        back.probing(answer);
+        assert_eq!(back.step(after(61), true), Step::Wait);
+        tell.send(true).unwrap();
+        assert_eq!(back.step(after(62), true), Step::AskKey);
+        assert_eq!(back.step(after(62), false), Step::Wait);
+        assert_eq!(back.step(after(63), true), Step::Switch);
+        assert_eq!(back.step(after(999), true), Step::Wait);
+    }
+
+    #[test]
+    fn three_goes_at_most_and_none_for_a_slow_one() {
+        let (start, mut back) = (Instant::now(), ComeBack::default());
+        let after = |s| start + Duration::from_secs(s);
+        back.fell(start, false);
+        assert_eq!(back.step(after(999), true), Step::Wait);
+        back = ComeBack::default();
+        let mut now = 0;
+        for wait in [60, 120, 240] {
+            back.fell(after(now), true);
+            assert_eq!(back.step(after(now + wait - 1), true), Step::Wait);
+            now += wait;
+            assert_eq!(back.step(after(now), true), Step::Probe);
+        }
+        back.fell(after(now), true);
+        assert_eq!(back.step(after(now + 9999), true), Step::Wait);
     }
 }

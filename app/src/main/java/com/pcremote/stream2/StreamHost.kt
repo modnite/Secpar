@@ -96,12 +96,16 @@ fun StreamHost(pcId: String, pings: Map<String, List<Int>>, onBack: () -> Unit) 
     var failed by remember { mutableStateOf<String?>(null) }
     val bars = remember { mutableMapOf<String, ToolbarState>() }
     var before by remember { mutableStateOf<ToolbarState?>(null) }
+    // A device with a single decoder: the stream on screen lends its own to the next one.
+    var lending by remember { mutableStateOf(false) }
     fun giveUp(why: String? = null) {
         failed = why ?: wanted?.let { ComputerSwitch.failed(it.name) }
-        wanted = null; next = null
+        wanted = null; next = null; lending = false
     }
     Immersive()
-    com.pcremote.modes.KeepScreenOn()
+    // The failure page lets the screen sleep: a forgotten phone must not stay lit.
+    var failure by remember { mutableStateOf(false) }
+    com.pcremote.modes.KeepScreenOn(!failure)
     com.pcremote.modes.LowLatencyWifi()
     // The list was last read on Computers, maybe a while ago.
     LaunchedEffect(current) { account.refresh() }
@@ -141,7 +145,7 @@ fun StreamHost(pcId: String, pings: Map<String, List<Int>>, onBack: () -> Unit) 
     val line = wanted?.let { ComputerSwitch.line(it.name, it.friend, answered = next != null || state.guest?.phase == GuestPhase.OPENING) }
     val switch = StreamSwitch(all, line, failed, { failed = null }, { id ->
         val again = wanted?.id == id
-        failed = null; next = null
+        failed = null; next = null; lending = false
         wanted = if (again) null else state.computers.firstOrNull { it.id == id }?.let { Wanted(id, it.name, it, null) }
             ?: state.friendComputers.firstOrNull { it.id == id }?.let { Wanted(id, it.name, null, it) }
     }, before)
@@ -154,10 +158,12 @@ fun StreamHost(pcId: String, pings: Map<String, List<Int>>, onBack: () -> Unit) 
                     if (id == next) {
                         android.util.Log.i("PcrSwitch", "switched")
                         before = bars[current]
-                        current = id; next = null; wanted = null
+                        current = id; next = null; wanted = null; lending = false
                         bars.keys.retainAll(setOf(id))
                     }
-                }, onBack = { if (id == current) leave() else if (id == next) giveUp() })
+                }, onBack = { if (id == current) leave() else if (id == next) giveUp() },
+                    onFailure = { if (id == current) failure = it }, lend = front && lending,
+                    borrow = { if (id == next && !lending) { lending = true; true } else false })
             }
         }
     }

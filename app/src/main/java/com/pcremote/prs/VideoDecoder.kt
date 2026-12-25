@@ -31,6 +31,8 @@ class VideoDecoder(
     private val context: android.content.Context? = null,
     /** The view the pictures end up on, when [surface] is only a texture on the way there. */
     private val view: Surface? = surface,
+    /** Each picture goes to the screen as soon as it is decoded, instead of at the next refresh signal. */
+    private val fastest: Boolean = false,
 ) {
     private val hold = if (images == null) surface?.let(SurfaceHold::take) else null
     private val thread = HandlerThread("pcr-video", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
@@ -109,7 +111,22 @@ class VideoDecoder(
     /** Called on each rendered frame with the frame's arrival time (our clock, µs). */
     @Volatile var onRendered: ((receivedUs: Long) -> Unit)? = null
 
+    /** How long frames wait before they are decoded, so the picture meets late (Bluetooth) sound. */
+    @Volatile var holdMs = 0
+    private var heldUntilMs = 0L
+
+    /** From the network thread only. */
     fun submit(f: Frame) {
+        if (dead) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (holdMs == 0 && heldUntilMs <= now) return take(f)
+        // Never before one that came earlier: a shorter wait takes effect once those are through.
+        heldUntilMs = maxOf(heldUntilMs, now + holdMs)
+        // Its time starts anew: the host would otherwise take the wait for a slow decoder.
+        handler.postAtTime({ take(Frame(f.id, f.header, f.data, System.nanoTime() / 1000).also { it.conceal = f.conceal }) }, heldUntilMs)
+    }
+
+    private fun take(f: Frame) {
         if (dead) return
         if (!hintsAsked) {
             hintsAsked = true
@@ -241,7 +258,7 @@ class VideoDecoder(
             configuring = null
             name = info.name
             displayHandler.post {
-                if (!dead && choreographer == null) {
+                if (!dead && choreographer == null && !fastest) {
                     choreographer = Choreographer.getInstance()
                     choreographer?.postFrameCallback(renderFrame)
                 }
@@ -316,7 +333,7 @@ class VideoDecoder(
                 outputDrops.incrementAndGet()
                 runCatching { codec.releaseOutputBuffer(it.index, false) }
             }
-            if (resting) displayHandler.post(wake)
+            if (fastest) displayHandler.post(newest) else if (resting) displayHandler.post(wake)
         }
 
         override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
@@ -329,45 +346,23 @@ class VideoDecoder(
         override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
     }
 
+    /** For [fastest]: the picture that just came out, or a newer one. */
+    private val newest = Runnable {
+        if (dead) return@Runnable
+        val (picture, older) = pictures.newest() ?: return@Runnable
+        older.forEach { outputDrops.incrementAndGet(); runCatching { mc?.releaseOutputBuffer(it.index, false) } }
+        // With the time now, not none: the system then drops one that a newer picture has overtaken.
+        present(picture, System.nanoTime())
+    }
+
     private val renderFrame = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             if (dead) return
             val presentTimeNs = frameTimeNanos - appVsyncOffsetNs
             pictures.trim()?.let { old -> outputDrops.incrementAndGet(); runCatching { mc?.releaseOutputBuffer(old.index, false) } }
-            val c = mc
             pictures.poll(presentTimeNs)?.let { picture ->
                 emptyRefreshes = 0
-                try {
-                    val began = System.nanoTime()
-                    val sink = images
-                    if (showing.size >= 32) showing.clear() // the system reports only some of them
-                    showing[picture.receivedUs] = picture.decodedUs
-                    if (sink != null) {
-                        mc?.let { c -> c.getOutputImage(picture.index)?.let(sink); c.releaseOutputBuffer(picture.index, false) }
-                        shown(picture.receivedUs, System.nanoTime() / 1000)
-                    } else mc?.releaseOutputBuffer(picture.index, presentTimeNs)
-                    drawNs = System.nanoTime() - began
-                    drew = true
-                    presented++
-                    if (picture.receivedUs > 0) {
-                        val took = (System.nanoTime() / 1000 - picture.receivedUs).coerceIn(0, 1_000_000)
-                        decodeAvgUs += (took - decodeAvgUs) / 16
-                        decodeMs = (decodeAvgUs / 1000).toInt()
-                        onRendered?.invoke(picture.receivedUs)
-                    }
-                    val now = System.nanoTime()
-                    if (now - statsAtNs >= 5_000_000_000L) {
-                        val shownFps = presented * 1_000_000_000.0 / (now - statsAtNs)
-                        val resyncs = synchronized(lock) { frames.resyncs }
-                        Log.i(TAG, "pacing shownFps=${shownFps.toInt()} queueDrops=${outputDrops.getAndSet(0)} inputResyncs=$resyncs decodeMs=$decodeMs frameWork ${synchronized(workTimes) { workTimes.take() } ?: "none"} hints=${if (hints != null) "on" else "off"}")
-                        val arrivedFps = arrived.getAndSet(0) * 1_000_000_000.0 / (now - statsAtNs)
-                        onPace?.invoke(shownFps.toInt(), arrivedFps.toInt())
-                        statsAtNs = now
-                        presented = 0
-                    }
-                } catch (error: IllegalStateException) {
-                    if (c != null) handler.post { reopen(c, "decoder render: ${error.message}") }
-                }
+                present(picture, presentTimeNs)
             }
             // Stay subscribed during empty slots. A frame arriving
             // just after a callback must not have to restart vsync registration.
@@ -379,6 +374,42 @@ class VideoDecoder(
                 resting = false
             }
             choreographer?.postFrameCallback(this)
+        }
+    }
+
+    /** Hands a picture to the screen for [atNs]. Display thread only. */
+    private fun present(picture: VideoOutputQueue.Picture, atNs: Long) {
+        val c = mc
+        try {
+            val began = System.nanoTime()
+            val sink = images
+            if (showing.size >= 32) showing.clear() // the system reports only some of them
+            showing[picture.receivedUs] = picture.decodedUs
+            if (sink != null) {
+                mc?.let { c -> c.getOutputImage(picture.index)?.let(sink); c.releaseOutputBuffer(picture.index, false) }
+                shown(picture.receivedUs, System.nanoTime() / 1000)
+            } else mc?.releaseOutputBuffer(picture.index, atNs)
+            drawNs = System.nanoTime() - began
+            drew = true
+            presented++
+            if (picture.receivedUs > 0) {
+                val took = (System.nanoTime() / 1000 - picture.receivedUs).coerceIn(0, 1_000_000)
+                decodeAvgUs += (took - decodeAvgUs) / 16
+                decodeMs = (decodeAvgUs / 1000).toInt()
+                onRendered?.invoke(picture.receivedUs)
+            }
+            val now = System.nanoTime()
+            if (now - statsAtNs >= 5_000_000_000L) {
+                val shownFps = presented * 1_000_000_000.0 / (now - statsAtNs)
+                val resyncs = synchronized(lock) { frames.resyncs }
+                Log.i(TAG, "pacing shownFps=${shownFps.toInt()} queueDrops=${outputDrops.getAndSet(0)} inputResyncs=$resyncs decodeMs=$decodeMs frameWork ${synchronized(workTimes) { workTimes.take() } ?: "none"} hints=${if (hints != null) "on" else "off"}")
+                val arrivedFps = arrived.getAndSet(0) * 1_000_000_000.0 / (now - statsAtNs)
+                onPace?.invoke(shownFps.toInt(), arrivedFps.toInt())
+                statsAtNs = now
+                presented = 0
+            }
+        } catch (error: IllegalStateException) {
+            if (c != null) handler.post { reopen(c, "decoder render: ${error.message}") }
         }
     }
 
