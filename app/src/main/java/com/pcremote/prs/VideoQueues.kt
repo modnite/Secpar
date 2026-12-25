@@ -79,15 +79,17 @@ internal class VideoInputQueue(@Volatile var fps: Int) {
     }
 }
 
-/** Decoded pictures have no dependency on displayed pictures. Keep at most one extra for jitter. */
+/**
+ * Decoded pictures have no dependency on displayed pictures. Keep at most one extra for jitter. That
+ * extra one is not skipped to save its time: on a 60 Hz phone it was back within a second, and four
+ * times as many pictures were lost for 10 ms.
+ */
 internal class VideoOutputQueue(@Volatile var fps: Int) {
     data class Picture(val index: Int, val receivedUs: Long, val decodedUs: Long = 0)
     private val pictures = ArrayDeque<Picture>()
     private val minSpacingNs get() = 800_000_000L / fps.coerceAtLeast(1)
     /** The earliest refresh for the next picture. */
     private var dueNs: Long? = null
-    /** Pictures shown in a row with another one still waiting behind. */
-    private var behind = 0
     @Synchronized fun offer(picture: Picture): Picture? {
         val dropped = if (pictures.size == 2) pictures.removeFirst() else null
         pictures.addLast(picture)
@@ -102,29 +104,17 @@ internal class VideoOutputQueue(@Volatile var fps: Int) {
         // refresh itself, a rate the display is no multiple of lost pictures: 60 fps on 90 Hz showed 45.
         dueNs = maxOf(dueNs ?: vsyncNs, vsyncNs - spacing) + spacing
         shownNs = vsyncNs
-        behind = if (pictures.isEmpty()) 0 else behind + 1
         return picture
     }
     private var shownNs = 0L
-    /**
-     * A picture to give back unshown, when one has been waiting behind each shown picture for
-     * [BEHIND_LIMIT] in a row. On a display at the stream's own rate a single pair would otherwise
-     * keep the stream a frame late for good. The desktop client does the same (pace.rs).
-     */
-    @Synchronized fun trim(): Picture? {
-        if (behind < BEHIND_LIMIT || pictures.size < 2) return null
-        behind = 0
-        return pictures.pollFirst()
-    }
-    @Synchronized fun clear(): List<Picture> = pictures.toList().also { pictures.clear(); behind = 0 }
+    @Synchronized fun clear(): List<Picture> = pictures.toList().also { pictures.clear() }
     /** The newest picture, and those before it to give back unshown. */
     @Synchronized fun newest(): Pair<Picture, List<Picture>>? {
         val all = pictures.toList().ifEmpty { return null }
-        pictures.clear(); behind = 0
+        pictures.clear()
         return all.last() to all.dropLast(1)
     }
     @Synchronized fun isEmpty() = pictures.isEmpty()
-    private companion object { const val BEHIND_LIMIT = 6 }
 }
 
 /**
