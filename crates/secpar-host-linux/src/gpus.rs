@@ -83,6 +83,17 @@ pub fn intel(factory: &str) -> bool {
     list().iter().any(|g| g.name == "Intel" && g.encoders.iter().any(|(_, f)| *f == factory))
 }
 
+/// The low power encoder beside `factory` on the same chip. Intel chips from Skylake to Tiger Lake have both;
+/// it runs on a fixed part of the chip, apart from what games use.
+pub fn low_power(factory: &str) -> Option<&'static str> {
+    let beside = |encoders: &[(&'static str, &'static str)]| {
+        let plain = encoders.iter().find(|(_, f)| *f == factory)?.0;
+        let low = format!("{}lpenc", plain.strip_suffix("enc").filter(|p| !p.ends_with("lp"))?);
+        encoders.iter().find(|(p, _)| *p == low).map(|(_, f)| *f)
+    };
+    list().iter().find_map(|g| beside(&g.encoders))
+}
+
 /// The chip picked in the settings calls this encoder by another name.
 pub fn on(choice: &str, plain: &str) -> Option<&'static str> {
     if !choice.starts_with("vaapi:") {

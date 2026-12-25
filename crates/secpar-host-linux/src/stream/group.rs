@@ -530,6 +530,10 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                             eprintln!("secpar: this GPU encodes HEVC slower than {} fps; going on in H.264", capture.fps());
                             changed_encoder(&mut capture, &mut lanes);
                         }
+                        Some(Give::LowPower) => {
+                            eprintln!("secpar: the encoder is too slow for {} fps; going on with {}", capture.fps(), capture.encoder_name());
+                            changed_encoder(&mut capture, &mut lanes);
+                        }
                         Some(Give::Colour) => {
                             eprintln!("secpar: full colour is too slow for {} fps here; 4:2:0", capture.fps());
                             no_colour = true;
@@ -1750,6 +1754,41 @@ mod tests {
                 assert!(n > 5 && key, "the other viewer: {n} {key}");
             }
             assert_eq!(secpar_host_core::broken::usable(&options().codecs), ["h264"]);
+        }
+    }
+
+    #[test]
+    fn a_slow_encoder_makes_way_for_the_low_power_one() {
+        crate::fake_va::alone("stream::group::tests::to_low_power");
+    }
+
+    #[test]
+    #[ignore = "run by a_slow_encoder_makes_way_for_the_low_power_one"]
+    fn to_low_power() {
+        crate::fake_va::register(false);
+        crate::fake_va::register_plain();
+        for slow in [false, true] {
+            crate::fake_va::PLAIN_MS.store(if slow { 60 } else { 0 }, Ordering::Relaxed);
+            let mut capture = Capture::synthetic(VideoOptions { width: 0, height: 0, fps: 30, kbps: 4000, codecs: vec!["h264".into()], encoder: "auto".into(), preset: "fast".into(), chroma444: false });
+            assert_eq!((capture.encoder_name(), capture.low_power()), ("vah264enc", Some("vah264lpenc")));
+            let (a, mut seen) = viewer(20_000, false);
+            let mut lanes = vec![Lane::new(0, vec![a], 4000, Look::default(), None)];
+            let (mut busy, begun) = (crate::stream::busy::Busy::new(false), Instant::now());
+            let mut gave = None;
+            while gave.is_none() && begun.elapsed() < Duration::from_secs(if slow { 20 } else { 8 }) {
+                if let Some(f) = capture.lane_frame(0, Duration::from_millis(100)).unwrap() {
+                    busy.frame(f.encoded_us - f.encode_us);
+                    gave = busy.review(&mut capture, &mut lanes[0], Instant::now());
+                }
+            }
+            assert_eq!(gave, slow.then_some(Give::LowPower));
+            if slow {
+                changed_encoder(&mut capture, &mut lanes);
+                assert_eq!((capture.encoder_name(), capture.size(), capture.low_power()), ("vah264lpenc", (320, 180), None));
+                turn(&mut capture, &mut lanes, &mut false, 30);
+                let (n, key) = seen.frames(&mut None);
+                assert!(n > 5 && key, "{n} frames, first a key frame: {key}");
+            }
         }
     }
 

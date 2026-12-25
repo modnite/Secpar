@@ -1718,6 +1718,10 @@ with the same source, size and encoder now takes one over instead of opening ano
 eight a session is no longer used up by reconnecting or by going back to an earlier size. One that does
 not start again within a second is left alone, and new ones are opened from then on.
 
+A Linux host whose VA encoder can't keep up goes on with the chip's low power encoder first, where there is
+one beside it (Intel, Skylake to Tiger Lake). Format, colour and size stay. The normal encoder still
+comes first, as it draws better for the same bitrate. Tested with pretend encoders, not on a real chip.
+
 Checked with unit tests and the software encoder. Not run on a real slow graphics chip.
 
 ## Several viewers and long distances (December 25)

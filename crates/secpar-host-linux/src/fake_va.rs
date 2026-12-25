@@ -9,6 +9,8 @@ pub static FAIL_AFTER: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 /// How long a `vah265…` frame takes.
 pub static HEVC_MS: AtomicU32 = AtomicU32::new(0);
 
+/// How long a frame takes in the encoders that aren't low power ones.
+pub static PLAIN_MS: AtomicU32 = AtomicU32::new(0);
 /// A picture with more lines is refused, 0 for no limit.
 pub static REFUSE_LINES: AtomicU32 = AtomicU32::new(0);
 
@@ -112,6 +114,10 @@ mod $module {
                     gst::element_error!(bin, gst::StreamError::Encode, ("Failed to encode the frame"));
                     return gst::PadProbeReturn::Drop;
                 }
+                let plain = PLAIN_MS.load(Ordering::Relaxed);
+                if plain > 0 && $name.ends_with("Plain") {
+                    std::thread::sleep(std::time::Duration::from_millis(plain as u64));
+                }
                 if hevc {
                     std::thread::sleep(std::time::Duration::from_millis(HEVC_MS.load(Ordering::Relaxed) as u64));
                 }
@@ -133,6 +139,7 @@ mod $module {
 }
 fake!(h264, FakeH264, "SecparFakeVaH264", "x264enc", false);
 fake!(hevc, FakeHevc, "SecparFakeVaHevc", "x265enc", true);
+fake!(plain, FakePlain, "SecparFakeVaPlain", "x264enc", false);
 
 /// The low power elements only, as GStreamer registers them on an Intel Arc or Core Ultra. For the
 /// whole process: see [`alone`].
@@ -143,6 +150,11 @@ pub fn register(hevc: bool) {
     if hevc {
         gst::Element::register(None, "vah265lpenc", rank, FakeHevc::static_type()).unwrap();
     }
+}
+
+/// The older H.264 encoder beside the low power one, as on Skylake to Tiger Lake.
+pub fn register_plain() {
+    gst::Element::register(None, "vah264enc", gst::Rank::NONE, FakePlain::static_type()).unwrap();
 }
 
 /// Runs one ignored test in a process of its own, so its encoders stay out of the others.

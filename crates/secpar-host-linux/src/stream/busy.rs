@@ -31,6 +31,8 @@ pub(super) enum Give {
     /// Full colour goes.
     Colour,
     ColourBack,
+    /// The capture went to the low power encoder.
+    LowPower,
     /// The capture went from HEVC to H.264.
     Codec,
 }
@@ -124,12 +126,17 @@ impl Busy {
         let measured = self.frames >= 10;
         (self.since, self.frames, self.spent_us) = (Some(now), 0, 0);
         self.late = if s.behind { self.late + 1 } else { 0 };
-        if s.behind && self.notch == 0 {
+        if s.behind && self.notch == 0 && capture.low_power().is_none() {
             if let Some(f) = format(capture, lane.packed, capture.preset()) {
                 known::took(&f, s.each);
             }
         } else if s.busy && self.notch == 0 {
             self.slow = false;
+        }
+        // The one way out that costs neither colour nor size.
+        if self.late >= 2 && capture.can_change() && capture.go_low_power() {
+            self.restart();
+            return Some(Give::LowPower);
         }
         if self.late >= 2 && !lane.packed && capture.leave_slow_hevc() {
             self.restart();
