@@ -897,7 +897,10 @@ mod tests {
 
     #[test]
     fn a_device_over_ipv6_is_answered_there_and_counts_as_direct() {
-        let Ok(device) = UdpSocket::bind("[::1]:0") else { return }; // no IPv6 on this machine
+        let Ok(device) = UdpSocket::bind("[::1]:0") else {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "this runner has no IPv6, so nothing was tested");
+            return;
+        };
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         device.set_read_timeout(Some(Duration::from_secs(2))).unwrap();

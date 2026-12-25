@@ -318,7 +318,10 @@ async fn a_relayed_stream_moves_to_the_shorter_way() {
 /// No direct way over IPv4: both ends tell their IPv6 addresses, and the stream leaves the relay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relayed_stream_moves_to_a_direct_path_over_ipv6() {
-    let Ok(quick) = UdpSocket::bind("[::1]:0").await else { return }; // no IPv6 on this machine
+    let Ok(quick) = UdpSocket::bind("[::1]:0").await else {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "this runner has no IPv6, so nothing was tested");
+        return;
+    };
     tokio::time::timeout(Duration::from_secs(12), async {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
