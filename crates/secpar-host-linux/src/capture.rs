@@ -51,7 +51,7 @@ static BY_RESTART: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(V
 /// clients that wait for one never saw it.
 fn keys_by_restart(factory: &str) -> bool {
     let (major, minor, ..) = gst::version();
-    (factory.starts_with("vah26") && (major, minor) < (1, 26)) || BY_RESTART.lock().is_ok_and(|l| l.contains(&factory))
+    (crate::gpus::is_va(factory) && (major, minor) < (1, 26)) || BY_RESTART.lock().is_ok_and(|l| l.contains(&factory))
 }
 /// A VA encoder starts a new group of pictures, with a key frame, whenever its bitrate is set, to the
 /// same value too. False when the element has no bitrate.
@@ -160,7 +160,11 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
         _ => "software",
     };
     if options.encoder != "auto" {
-        result.sort_by_key(|e| family(e.factory) != options.encoder.as_str());
+        let kind = options.encoder.split(':').next().unwrap_or("");
+        result.sort_by_key(|e| family(e.factory) != kind);
+        // The other graphics chip's encoders under their own names, before the first chip's.
+        let others: Vec<Encoder> = result.iter().filter_map(|e| Some(Encoder { factory: crate::gpus::on(&options.encoder, e.factory)?, codec: e.codec, raw: e.raw, properties: e.properties.clone() })).collect();
+        result.splice(0..0, others);
     }
     if let Ok(failed) = FAILED.lock() {
         result.sort_by_key(|e| failed.contains(&e.factory));
@@ -171,10 +175,9 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
     }
     // The VA encoders' buffer and speed. The buffer is a fixed number of kilobits, two seconds' worth
     // unless told: after a cut from 8 to 2 Mbps it still held eight seconds of the new rate.
-    let intel = result.iter().any(|e| is_va(e.factory)) && intel_renders();
-    for e in result.iter_mut().filter(|e| e.factory.starts_with("vah26")) {
+    for e in result.iter_mut().filter(|e| crate::gpus::is_va(e.factory)) {
         e.properties.push_str(&format!(" cpb-size={}", cpb_kbits(kbps)));
-        if intel {
+        if crate::gpus::intel(e.factory) {
             e.properties.push_str(&format!(" target-usage={}", target_usage(&options.preset)));
         }
     }
@@ -194,22 +197,6 @@ fn cpb_kbits(kbps: u32) -> u32 {
 /// Intel's scale for the preset: 1 is the best quality, 7 the fastest, as Windows hosts map them.
 fn target_usage(preset: &str) -> u32 {
     match preset { "balanced" => 4, "quality" => 1, _ => 7 }
-}
-/// The GPU of the plain `va…` elements is Intel's. AMD's driver reads the same number as a set of flags.
-fn intel_renders() -> bool {
-    static INTEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *INTEL.get_or_init(|| {
-        if gst::init().is_err() {
-            return false;
-        }
-        let path = ["vah264enc", "vah264lpenc", "vah265enc", "vah265lpenc"].iter().find_map(|f| {
-            let element = gst::ElementFactory::make(f).build().ok()?;
-            element.find_property("device-path")?;
-            element.property::<Option<String>>("device-path")
-        });
-        let node = path.as_deref().and_then(|p| p.rsplit('/').next()).unwrap_or("renderD128").to_string();
-        std::fs::read_to_string(format!("/sys/class/drm/{node}/device/vendor")).is_ok_and(|v| v.trim() == "0x8086")
-    })
 }
 /// Makes the encoder see a live pipeline. The VA encoders ask upstream whether the source is live when their
 /// input caps arrive, and keep a four frame output delay when it says no. `pipewiresrc` only starts saying yes
@@ -664,7 +651,7 @@ impl Capture {
     /// The encoder made no key frame when asked: from now on it gets one every two seconds, as a
     /// lost picture would otherwise stay broken. True when this stream's chain was built again for it.
     pub fn ignores_requests(&mut self) -> bool {
-        if self.encoder_name.starts_with("vah26") && !keys_by_restart(self.encoder_name) {
+        if crate::gpus::is_va(self.encoder_name) && !keys_by_restart(self.encoder_name) {
             if let Ok(mut l) = BY_RESTART.lock() {
                 l.push(self.encoder_name);
             }
@@ -761,7 +748,7 @@ impl Capture {
     }
     /// A bitrate change makes this encoder start over with a key frame.
     pub fn bitrate_costs_a_key(&self) -> bool {
-        self.encoder_name.starts_with("vah26")
+        crate::gpus::is_va(self.encoder_name)
     }
     /// What the chain's own encoder was opened with or last told.
     pub fn kbps(&self) -> u32 {
@@ -1098,7 +1085,7 @@ fn set_encoder_bitrate(encoder: &gst::Element, factory: &str, kbps: u32) {
         _ => return,
     };
     // Before the bitrate, which is what makes the encoder take both.
-    if factory.starts_with("vah26") && encoder.find_property("cpb-size").is_some() {
+    if crate::gpus::is_va(factory) && encoder.find_property("cpb-size").is_some() {
         encoder.set_property("cpb-size", cpb_kbits(kbps));
     }
     encoder.set_property_from_value("bitrate", &value);

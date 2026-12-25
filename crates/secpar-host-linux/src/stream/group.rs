@@ -794,7 +794,7 @@ mod tests {
     use secpar_host_core::limits::StreamSlots;
 
     fn ready() -> ServerMsg {
-        ServerMsg::StreamReady { chroma: None, colour: None, codec: "h264".into(), w: 320, h: 180, fps: 30, port: 1, session: 7, key: String::new(), cands: vec![] }
+        ServerMsg::StreamReady { chroma: None, colour: None, encoder: None, codec: "h264".into(), w: 320, h: 180, fps: 30, port: 1, session: 7, key: String::new(), cands: vec![] }
     }
 
     struct Seen {

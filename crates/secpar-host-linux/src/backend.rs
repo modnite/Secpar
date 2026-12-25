@@ -374,11 +374,19 @@ impl Backend {
                 // The encoders this computer can use: VA-API needs a render node, NVENC the NVIDIA driver.
                 let vaapi = std::path::Path::new("/dev/dri/renderD128").exists();
                 let nvenc = std::path::Path::new("/dev/nvidia0").exists();
-                let encoders = json!([
+                let mut encoders = json!([
                     {"id":"vaapi","name":"VA-API (Intel, AMD)","available":vaapi,"reason":"No GPU render device found"},
                     {"id":"nvenc","name":"NVIDIA NVENC","available":nvenc,"reason":"No NVIDIA driver found"},
                     {"id":"software","name":"Software (x264)","available":true},
                 ]);
+                // Two graphics chips with an encoder: one entry each, instead of one for both.
+                if std::path::Path::new("/dev/dri/renderD129").exists() && crate::gpus::list().len() > 1 {
+                    let gpus = crate::gpus::list().iter().enumerate().map(|(i, g)| {
+                        let twin = crate::gpus::list().iter().filter(|o| o.name == g.name).count() > 1;
+                        json!({"id":g.id,"name":if twin { format!("{} {} (VA-API)", g.name, i + 1) } else { format!("{} (VA-API)", g.name) },"available":true})
+                    });
+                    encoders.as_array_mut().unwrap().splice(0..1, gpus);
+                }
                 // Without the udev rule (AppImage installs) the window offers to set controllers up.
                 let pad = match (pad.ok, crate::uhid::available()) {
                     (true, true) => json!({"ok":true,"text":pad.text}),
