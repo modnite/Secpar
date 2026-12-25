@@ -79,6 +79,8 @@ mod tray;
 #[cfg(any(target_os = "macos", test))]
 mod mac_update;
 #[cfg(any(target_os = "macos", test))]
+mod mac_mouse;
+#[cfg(any(target_os = "macos", test))]
 mod mac_airdrop;
 #[cfg(target_os = "macos")]
 mod mac_menu;
@@ -1296,6 +1298,25 @@ impl App {
             }
         }
     }
+    /// Movement may skip the window until its next frame (mac_mouse.rs), except where the window has
+    /// a use for it: at the picture's edge beside a black bar, and over its own controls.
+    #[cfg(target_os="macos")]
+    fn direct_mouse(&mut self,ctx:&egui::Context) {
+        let (Some(picture),Some(area))=(self.video_rect,self.video_area) else {return};
+        if !self.stream_active() || self.stream_menu_open || self.escaped {return;}
+        let way=if self.relative {
+            let host=(self.cursor.0 as i32,self.cursor.1 as i32);
+            if !self.input.captured || letterbox::beside_a_bar(host,self.dimensions,picture,area) {return;}
+            mac_mouse::Way::Locked
+        } else {
+            if !self.pointer_in_video {return;}
+            let button=self.stream_menu_button_bounds.unwrap_or_else(||egui::Rect::from_min_size(egui::pos2(12.,12.),egui::vec2(40.,40.)));
+            let not=[Some(button),self.strip_send_bounds,self.stats_pin_bounds,self.files_panel_bounds].into_iter().flatten().collect();
+            mac_mouse::Way::Over{picture,not}
+        };
+        mac_mouse::install(ctx);
+        mac_mouse::set(way,self.command.as_ref(),self.video_layer);
+    }
     /// The macOS event tap: system shortcuts go to the host while the stream has the keyboard.
     #[cfg(target_os="macos")]
     fn manage_mac_keys(&mut self,ctx:&egui::Context) {
@@ -1713,6 +1734,8 @@ impl App {
 }
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(target_os="macos")]
+        mac_mouse::set(mac_mouse::Way::Window,None,None);
         // A commit with nothing being composed is plain typing (KDE's virtual keyboard sends every key
         // this way). egui inserts a commit only where the last composition started, so after the
         // first character it dropped the rest; as typed text it goes in at the cursor.
@@ -1903,6 +1926,8 @@ impl eframe::App for App {
         }
         if self.remote_keyboard {for m in self.input.modifiers(raw.modifiers){self.send(Command::Input(m));}}
         raw.events=local;
+        #[cfg(target_os="macos")]
+        self.direct_mouse(ctx);
     }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.update_inner(ctx);
