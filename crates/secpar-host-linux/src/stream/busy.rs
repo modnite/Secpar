@@ -25,6 +25,16 @@ pub(super) struct Busy {
     notch: u8,
 }
 
+/// What the caller changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Give {
+    /// Full colour goes.
+    Colour,
+    ColourBack,
+    /// The capture went from HEVC to H.264.
+    Codec,
+}
+
 /// What a stretch showed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Stretch {
@@ -94,8 +104,8 @@ impl Busy {
         if software(encoder) { Some("software") } else { self.slow.then_some("slow") }
     }
 
-    /// Once per pass while there is one encoder. `Some(true)`: full colour goes, `Some(false)`: it comes back.
-    pub fn review(&mut self, capture: &mut Capture, lane: &mut Lane, now: Instant) -> Option<bool> {
+    /// Once per pass while there is one encoder. 
+    pub fn review(&mut self, capture: &mut Capture, lane: &mut Lane, now: Instant) -> Option<Give> {
         let smooth = lane.viewers.iter().all(|v| v.smooth);
         if let (false, Some(size)) = (smooth, self.asked) {
             resize(capture, lane, size);
@@ -121,6 +131,10 @@ impl Busy {
         } else if s.busy && self.notch == 0 {
             self.slow = false;
         }
+        if self.late >= 2 && !lane.packed && capture.leave_slow_hevc() {
+            self.restart();
+            return Some(Give::Codec);
+        }
         // Every change builds a new chain, and what a VA one holds is only freed when the host exits.
         if !capture.can_change() {
             self.slow |= self.late >= 2;
@@ -129,11 +143,11 @@ impl Busy {
         if self.late >= 2 && lane.packed {
             self.late = 0;
             self.colour.dropped();
-            return Some(true);
+            return Some(Give::Colour);
         }
         let each = if measured { s.each } else { Duration::ZERO };
         if !lane.packed && self.colour.back(Window { each, busy: s.busy, still: if s.busy { Duration::ZERO } else { took } }, fps, now) {
-            return Some(false);
+            return Some(Give::ColourBack);
         }
         self.slow |= self.late >= 2;
         let base = self.asked.unwrap_or(capture.size());

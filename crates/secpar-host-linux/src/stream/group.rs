@@ -1,5 +1,6 @@
 //! Viewers of one screen share its capture and encoder, as on Windows hosts: a laptop's GPU runs
 //! one 60 fps encode easily and three side by side poorly.
+use super::busy::Give;
 use super::*;
 use secpar_host_core::bitrate::full_colour_for;
 use secpar_host_core::guest_policy::Gate;
@@ -301,29 +302,6 @@ fn due(now: u32, wanted: u32, since: Option<Duration>, costly: bool) -> bool {
     !costly || wanted < now || since >= Duration::from_secs(10) || (since >= Duration::from_secs(2) && wanted as u64 * 5 >= now as u64 * 6)
 }
 
-/// Encoding that takes longer than the frames are apart, two stretches of 3 s in a row. One can be a
-/// game loading.
-#[derive(Default)]
-struct Slow {
-    since: Option<Instant>,
-    frames: u32,
-    spent_us: u64,
-    late: u32,
-}
-impl Slow {
-    fn frame(&mut self, took_us: u64, fps: u32, now: Instant) -> bool {
-        let since = *self.since.get_or_insert(now);
-        (self.frames, self.spent_us) = (self.frames + 1, self.spent_us + took_us);
-        if now.duration_since(since) < Duration::from_secs(3) {
-            return false;
-        }
-        // Few frames are a still screen, whose GPU runs at its lowest clock.
-        let slow = self.frames >= 30 && self.spent_us / self.frames as u64 > 1_000_000 / fps.max(1) as u64;
-        *self = Slow { since: Some(now), late: if slow { self.late + 1 } else { 0 }, ..Default::default() };
-        self.late >= 2
-    }
-}
-
 fn codec_of(name: &str) -> Codec {
     if name == "hevc" { Codec::Hevc } else { Codec::H264 }
 }
@@ -363,7 +341,6 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
         let mut load = Load::default();
         // Encoders this computer runs at once: fewer after too many were too slow, or one failed.
         let mut most_lanes = secpar_host_core::lanes::MAX_LANES;
-        let mut slow = Slow::default();
         let mut busy = super::busy::Busy::new(info.known_slow);
         // A panic in here must end these streams and say why. It would otherwise end only this
         // thread and leave the sessions open with a picture that never moves.
@@ -460,13 +437,16 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                 }
                 if lanes.len() == 1 && !lanes[0].viewers.is_empty() {
                     match busy.review(&mut capture, &mut lanes[0], Instant::now()) {
-                        Some(true) => {
+                        Some(Give::Codec) => {
+                            eprintln!("secpar: this GPU encodes HEVC slower than {} fps; going on in H.264", capture.fps());
+                            changed_encoder(&mut capture, &mut lanes);
+                        }
+                        Some(Give::Colour) => {
                             eprintln!("secpar: full colour is too slow for {} fps here; 4:2:0", capture.fps());
                             no_colour = true;
                             all_plain(&mut capture, &mut lanes);
-                            slow = Slow::default();
                         }
-                        Some(false) => colour_back(&mut capture, &mut lanes, &mut no_colour),
+                        Some(Give::ColourBack) => colour_back(&mut capture, &mut lanes, &mut no_colour),
                         None => {}
                     }
                 } else {
@@ -550,7 +530,6 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                                     return Some(error);
                                 }
                                 changed_encoder(&mut capture, &mut lanes);
-                                slow = Slow::default();
                                 busy.restart();
                                 continue 'stream;
                             }
@@ -577,13 +556,6 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                             stats.add(&frame.data, frame.key, frame.capture_us, fec);
                             if let Some(line) = stats.line() {
                                 eprintln!("secpar: video {line}");
-                            }
-                            if lanes.len() == 1 && frame.encode_us > frame.capture_us && slow.frame(frame.encoded_us.saturating_sub(frame.encode_us), capture.fps(), Instant::now()) && capture.leave_slow_hevc() {
-                                eprintln!("secpar: this GPU encodes HEVC slower than {} fps; going on in H.264", capture.fps());
-                                changed_encoder(&mut capture, &mut lanes);
-                                slow = Slow::default();
-                                busy.restart();
-                                continue 'stream;
                             }
                         }
                     }
@@ -1157,13 +1129,13 @@ mod tests {
         };
         // Half the frames make it: once can be anything, twice is the encoder.
         assert_eq!(stretch(&mut capture, &mut lanes, 45, 60_000, true), None);
-        assert_eq!(stretch(&mut capture, &mut lanes, 45, 60_000, true), Some(true));
+        assert_eq!(stretch(&mut capture, &mut lanes, 45, 60_000, true), Some(Give::Colour));
         no_colour = true;
         all_plain(&mut capture, &mut lanes);
         turn(&mut capture, &mut lanes, &mut no_colour, 20);
         assert_eq!(a.ready(), Some((false, Some("encoder".into()), 30)));
         // A minute with plenty of room, and a still screen.
-        let back = (0..30).position(|_| stretch(&mut capture, &mut lanes, 12, 2_000, false) == Some(false));
+        let back = (0..30).position(|_| stretch(&mut capture, &mut lanes, 12, 2_000, false) == Some(Give::ColourBack));
         assert!(back.is_some_and(|n| n >= 19), "{back:?}");
         colour_back(&mut capture, &mut lanes, &mut no_colour);
         turn(&mut capture, &mut lanes, &mut no_colour, 40);
@@ -1229,15 +1201,15 @@ mod tests {
                 seat(&mut capture, &mut lanes, b, &mut no_colour);
                 assert_eq!(lanes.len(), 2);
             }
-            let (mut slow, begun) = (Slow::default(), Instant::now());
+            let (mut busy, begun) = (crate::stream::busy::Busy::new(false), Instant::now());
             let mut told = 0;
             while capture.codec() == "hevc" {
                 assert!(begun.elapsed() < Duration::from_secs(20));
                 match capture.lane_frame(0, Duration::from_millis(100)) {
                     Ok(Some(f)) if !fails => {
                         assert!(f.encode_us > f.capture_us);
-                        if slow.frame(f.encoded_us - f.encode_us, 30, Instant::now()) {
-                            assert!(capture.leave_slow_hevc());
+                        busy.frame(f.encoded_us - f.encode_us);
+                        if busy.review(&mut capture, &mut lanes[0], Instant::now()) == Some(Give::Codec) {
                             changed_encoder(&mut capture, &mut lanes);
                         }
                     }
@@ -1262,18 +1234,6 @@ mod tests {
             }
             assert_eq!(secpar_host_core::broken::usable(&options().codecs), ["h264"]);
         }
-    }
-
-    #[test]
-    fn slow_encoding_is_told_from_one_bad_stretch() {
-        let (t0, mut slow) = (Instant::now(), Slow::default());
-        let mut stretch = |n: u64, frames: u64, took_us: u64| (0..=frames).map(|i| slow.frame(took_us, 60, t0 + Duration::from_millis(n * 3000 + i * 3000 / frames))).fold(false, |a, b| a | b);
-        assert!(!stretch(0, 180, 9_000));
-        assert!(!stretch(1, 100, 25_000), "once can be a game loading");
-        assert!(!stretch(2, 180, 9_000));
-        assert!(!stretch(3, 10, 40_000) && !stretch(4, 10, 40_000), "a still screen");
-        assert!(!stretch(5, 100, 25_000));
-        assert!(stretch(6, 100, 25_000));
     }
 
     #[test]
