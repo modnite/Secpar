@@ -63,6 +63,8 @@ object CodecPicker {
         return buildList {
             if (sdk >= 30) add(if (advertised) mapOf("low-latency" to 1) else vendor + mapOf("low-latency" to 1))
             add(vendor)
+            // Some Qualcomm decoders take the low-latency switch but not the picture order one.
+            if ("vendor.qti-ext-dec-picture-order.enable" in vendor) add(vendor - "vendor.qti-ext-dec-picture-order.enable")
             add(emptyMap())
         }.distinct()
     }
@@ -73,7 +75,7 @@ object CodecPicker {
         return when {
             n.startsWith("c2.qti") || n.startsWith("omx.qcom") ->
                 mapOf("vendor.qti-ext-dec-low-latency.enable" to 1, "vendor.qti-ext-dec-picture-order.enable" to 1)
-            n.startsWith("c2.mtk") || n.startsWith("omx.mtk") -> mapOf("vendor.mtk.vdec.lowlatency.mode" to 1)
+            n.startsWith("c2.mtk") || n.startsWith("omx.mtk") -> mapOf("vendor.mtk.vdec.lowlatency.mode" to 1, "vdec-lowlatency" to 1)
             n.startsWith("c2.exynos") || n.startsWith("omx.exynos") -> mapOf("vendor.rtc-ext-dec-low-latency.enable" to 1)
             n.startsWith("omx.hisi") || n.startsWith("c2.hisi") ->
                 mapOf("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req" to 1,

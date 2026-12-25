@@ -124,6 +124,7 @@ impl eframe::App for View {
             match event {
                 Event::Status(s) => self.status = s,
                 Event::StreamInfo { width, height, .. } => self.stream = [width as usize, height as usize],
+                Event::FullColour(on) => self.decoder.set_full_colour(on),
                 Event::Ended(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 _ => {}
             }
@@ -132,6 +133,7 @@ impl eframe::App for View {
         if output.request_key { let _ = self.commands.try_send(Command::Keyframe); }
         if let Some(wait) = output.again { ctx.request_repaint_after(wait); }
         if output.hevc_failed.is_some() { let _ = self.commands.try_send(Command::Codecs(vec!["h264".into()])); }
+        if output.colour_failed { let _ = self.commands.try_send(Command::FullColour(false)); }
         if let Some(error) = output.error { self.status = error; }
         if let Some(mut p) = output.image {
             present::picture_drawn();

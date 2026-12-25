@@ -17,3 +17,34 @@ internal object AudioPlayout {
         return Decision(stale || queuedUs > MAX_LATENCY_US, stale)
     }
 }
+
+/**
+ * Sound that only makes everything late, on an AudioTrack: after a burst, or with a host clock that
+ * runs faster, packets pile up in front of a full output and never drain. What was waiting even at
+ * the shortest moment of [WINDOW_US] was not needed.
+ */
+internal class SoundBacklog {
+    private var low = Long.MAX_VALUE
+    private var sinceUs = 0L
+    private var drop = 0
+
+    fun clear() { low = Long.MAX_VALUE; drop = 0 }
+
+    /** Whether to leave out the packet at hand; [frames] wait before it and [keep] should. */
+    fun skip(frames: Long, keep: Int, nowUs: Long): Boolean {
+        if (drop > 0) { drop--; return true }
+        if (low == Long.MAX_VALUE) sinceUs = nowUs
+        low = minOf(low, frames)
+        if (nowUs - sinceUs < WINDOW_US) return false
+        drop = ((low - keep) / PACKET).coerceIn(0, 12).toInt()
+        low = Long.MAX_VALUE
+        if (drop == 0) return false
+        drop--
+        return true
+    }
+
+    companion object {
+        const val WINDOW_US = 5_000_000L
+        private const val PACKET = AudioPlayer.RATE / 100
+    }
+}

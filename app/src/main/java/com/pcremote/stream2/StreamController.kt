@@ -14,6 +14,8 @@ import kotlinx.coroutines.launch
 /** A running receive → decode → render chain for one `stream.ready`. */
 interface Pipeline {
     val stats: StateFlow<Stats>
+    /** This stream's format has been decoded here: a failure now is a moment's trouble, not the format. */
+    val played: Boolean get() = false
     fun sendInput(m: Msg)
     /** Same session, new size (the host stepped resolution). */
     fun reconfigure(ready: Msg.StreamReady)
@@ -51,6 +53,12 @@ class StreamController(
     val ui: StateFlow<StreamUi> = _ui
     @Volatile var pipeline: Pipeline? = null; private set
     private var session: Long? = null
+    /** The running stream's format now: a host whose HEVC encoder breaks goes on in H.264 in the same session. */
+    private var codec = ""
+    /** A format asked for a second time after its decoder stopped mid-stream. */
+    private var triedAgain: String? = null
+    /** A `stream.start` went out since the last stop: a `stream.ready` before that is for the stream just stopped. */
+    private var asked = false
     private var request: StreamRequest? = null
     private var listen: Job? = null
     private var timeout: Job? = null
@@ -81,6 +89,8 @@ class StreamController(
 
     private fun ask() {
         val r = request ?: return
+        asked = false
+        if (listen == null) return // stopped: the next start asks
         if (codecs.isEmpty()) { _ui.value = StreamUi.Failed("no_decoder", ""); return }
         _ui.value = StreamUi.Connecting
         // the agent may still be (re)connecting: keep asking until it answers or we time out
@@ -89,6 +99,7 @@ class StreamController(
             val cands = prepare()
             repeat(maxOf(1, (timeoutMs / ASK_EVERY_MS).toInt())) {
                 val known = late()
+                asked = true
                 send(Msg.StreamStart(r.w, r.h, r.fps, codecs, r.maxKbps, r.audio, cands + known.orEmpty(), r.display, known != null, if (r.fullColour) "444" else ""))
                 delay(ASK_EVERY_MS)
                 if (session != null) return@launch
@@ -100,14 +111,15 @@ class StreamController(
     private fun onMsg(m: Msg) {
         when (m) {
             is Msg.StreamReady -> {
+                if (!asked) return
                 timeout?.cancel()
                 val p = pipeline
+                codec = m.codec
                 if (p != null && m.session == session) p.reconfigure(m)
                 else {
                     p?.close()
                     session = m.session
-                    val codec = m.codec
-                    pipeline = pipelines(m) { scope.launch { decoderFailed(codec) } }
+                    pipeline = pipelines(m) { scope.launch { decoderFailed(m.session) } }
                 }
                 _ui.value = StreamUi.Streaming(m.codec, m.w, m.h, m.fps)
                 if (request?.fullColour == true) {
@@ -124,11 +136,20 @@ class StreamController(
         }
     }
 
-    private fun decoderFailed(codec: String) {
+    private fun decoderFailed(of: Long) {
+        if (of != session) return // stopped or replaced since
+        val again = pipeline?.played == true && triedAgain != codec
         teardown()
         send(Msg.StreamStop)
-        codecs = CodecPicker.fallback(codecs, codec)
+        // It worked until now (another app took the decoder, say): once more before giving the format up.
+        if (again) triedAgain = codec else codecs = CodecPicker.fallback(codecs, codec)
         ask()
+    }
+
+    /** Not one packet of the stream arrived. */
+    fun unanswered() {
+        timeout?.cancel(); teardown(); send(Msg.StreamStop)
+        _ui.value = StreamUi.Failed("timeout", "")
     }
 
     fun sendInput(m: Msg) { pipeline?.sendInput(m) }
@@ -164,7 +185,7 @@ class StreamController(
     fun setCodecs(list: List<String>): Boolean {
         val shown = (_ui.value as? StreamUi.Streaming)?.codec
         val same = codecs == list || (list.size == 1 && list[0] == shown)
-        codecs = list
+        codecs = list; triedAgain = null
         return if (same) false else restart()
     }
 
@@ -192,6 +213,7 @@ class StreamController(
         timeout?.cancel(); listen?.cancel(); listen = null
         if (pipeline != null || session != null) send(Msg.StreamStop)
         teardown()
+        _ui.value = StreamUi.Connecting // nothing is streaming: the bar must not say so over the last picture
     }
 
     private companion object { const val ASK_EVERY_MS = 1_500L }
