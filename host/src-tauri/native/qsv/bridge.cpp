@@ -17,6 +17,7 @@
 #include <iterator>
 #include <memory>
 #include <new>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -95,6 +96,9 @@ struct Encoder {
     /// Frames the running sweep has left, of `sweep_length`. The length stays the same for the whole
     /// sweep: a reset with another one would move the band and leave part of the picture broken.
     unsigned sweep_left = 0, sweep_length = 0;
+
+    /// The GPU never finished a frame. Closing can then wait without end.
+    bool stuck = false;
 
     ~Encoder() {
         if (session) {
@@ -350,6 +354,7 @@ struct Encoder {
         mfxStatus status = MFX_WRN_IN_EXECUTION;
         for (int tries = 0; status == MFX_WRN_IN_EXECUTION && tries < 2; tries++) status = MFXVideoCORE_SyncOperation(session, slot.sync, 1000);
         slot.sync = nullptr;
+        stuck = status == MFX_WRN_IN_EXECUTION;
         if (timings) timings[2] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
         if (status != MFX_ERR_NONE) return status < MFX_ERR_NONE ? status : MFX_ERR_ABORTED;
         before = std::chrono::steady_clock::now();
@@ -501,5 +506,10 @@ int secpar_qsv_bitrate(void* ptr, unsigned kbps) noexcept {
 bool secpar_qsv_refresh(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->refresh; }
 bool secpar_qsv_low_power(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->low_power; }
 unsigned secpar_qsv_slots(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->count; }
-void secpar_qsv_close(void* ptr) noexcept { delete static_cast<Encoder*>(ptr); }
+void secpar_qsv_close(void* ptr) noexcept {
+    auto* enc = static_cast<Encoder*>(ptr);
+    if (!enc || !enc->stuck) { delete enc; return; }
+    // On its own thread, so the stream goes on with a new encoder. Without a thread it is left as it is.
+    try { std::thread([enc] { delete enc; }).detach(); } catch (...) {}
+}
 }

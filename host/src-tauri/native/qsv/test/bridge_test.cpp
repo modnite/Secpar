@@ -5,14 +5,17 @@
 #include "../bridge.cpp"
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <map>
 
 #define CHECK(x) do { if (!(x)) { std::printf("%s:%d: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
 
 struct Frame { uint64_t stamp; bool key; unsigned band, length, kbps; };
+std::promise<void> closing, let_go; // a close that waits for a frame that never comes
 struct Runtime {
     // What this runtime does.
     unsigned keeps = 0, busy = 0;
+    bool hangs = false;
     bool low_power = true, refuse_sweeps = false, refuse_rates = false, hevc_cbr_fixed = false;
     // What the bridge did.
     std::deque<Frame> held;
@@ -68,7 +71,10 @@ mfxStatus MFXVideoENCODE_Init(mfxSession, mfxVideoParam* p) {
     rt.method = p->mfx.RateControlMethod; rt.codec = p->mfx.CodecId; rt.opened++;
     return MFX_ERR_NONE;
 }
-mfxStatus MFXVideoENCODE_Close(mfxSession) { return MFX_ERR_NONE; }
+mfxStatus MFXVideoENCODE_Close(mfxSession) {
+    if (rt.hangs) { closing.set_value(); let_go.get_future().wait(); }
+    return MFX_ERR_NONE;
+}
 mfxStatus MFXVideoENCODE_GetVideoParam(mfxSession, mfxVideoParam* p) { p->mfx.BufferSizeInKB = 60; p->mfx.BRCParamMultiplier = 1; return MFX_ERR_NONE; }
 mfxStatus MFXVideoENCODE_Reset(mfxSession, mfxVideoParam* p) {
     rt.lost += rt.held.size(); rt.held.clear();
@@ -105,6 +111,7 @@ mfxStatus MFXVideoENCODE_EncodeFrameAsync(mfxSession, mfxEncodeCtrl* c, mfxFrame
     return MFX_ERR_NONE;
 }
 mfxStatus MFXVideoCORE_SyncOperation(mfxSession, mfxSyncPoint sync, mfxU32) {
+    if (rt.hangs) return MFX_WRN_IN_EXECUTION;
     return rt.running.erase(reinterpret_cast<mfxU64>(sync)) ? MFX_ERR_NONE : MFX_ERR_NULL_PTR;
 }
 }
@@ -228,6 +235,20 @@ static void a_busy_gpu_is_waited_for() {
     Stream s; s.frames(3);
     CHECK(s.out.size() == 3);
 }
+static void a_frame_that_never_comes_out_does_not_hold_the_stream() {
+    rt = {};
+    auto gone = closing.get_future();
+    {
+        Stream s; s.frames(3);
+        rt.hangs = true;
+        CHECK(s.frame(0) < 0);
+    } // closing it returns at once, though the runtime's close doesn't
+    CHECK(gone.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    rt.hangs = false;
+    Stream next; next.frames(3);
+    CHECK(next.out.size() == 3);
+    let_go.set_value();
+}
 static void refused_sweeps_become_key_frames() {
     rt = {}; rt.refuse_sweeps = true;
     Stream s; s.frames(5);
@@ -246,6 +267,7 @@ int main() {
     the_bitrate_follows_the_link();
     a_runtime_that_never_changes_the_bitrate_still_streams();
     a_busy_gpu_is_waited_for();
+    a_frame_that_never_comes_out_does_not_hold_the_stream();
     refused_sweeps_become_key_frames(); // last: it turns sweeps off for the process
     std::puts("Quick Sync bridge: ok");
 }
