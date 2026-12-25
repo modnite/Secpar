@@ -405,7 +405,7 @@ impl Backend {
                     login_entry(config.autostart).map_err(|_| "Could not change the sign-in setting")?;
                 }
                 crate::portal::POINTER_IN_PICTURE.store(config.cursor_in_video, std::sync::atomic::Ordering::Relaxed);
-                self.store.lock().unwrap().set_config(config).map_err(|_|"Remote hosting is not enabled on Linux yet")?;
+                self.store.lock().unwrap().set_config(config).map_err(|_|"Could not save the hosting settings")?;
                 Ok(Value::Null)
             }
             // The owner's Allow or Deny for a device nearby that asked to connect.

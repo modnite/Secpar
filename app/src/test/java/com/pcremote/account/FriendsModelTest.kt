@@ -80,4 +80,14 @@ class FriendsModelTest {
         assertEquals("Blocked people", FriendsModel.BLOCKED_HEADING)
         assertEquals("Signed out here only", AccountText.SIGNED_OUT_OFFLINE)
     }
+
+    @Test fun someoneOnAnotherServerIsOfferedAsTyped() {
+        val found = listOf(DirectoryEntry("robin", "", "none"))
+        assertEquals(found, FriendsModel.people("robin", found, emptyList(), "me"))
+        assertEquals(listOf(DirectoryEntry("robin@secpar.example", "", "none")),
+            FriendsModel.people(" @Robin@secpar.example", found, emptyList(), "me"))
+        assertEquals(emptyList<DirectoryEntry>(), FriendsModel.people("robin@", found, emptyList(), "me"))
+        val sent = Friend("1", "robin@secpar.example", "pending", "me")
+        assertEquals("requested", FriendsModel.people("robin@secpar.example", found, listOf(sent), "me").single().relation)
+    }
 }

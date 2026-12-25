@@ -104,15 +104,27 @@ impl Settings {
             if let Some((a,_))=design::Accent::ALL.iter().find(|(_,n)|n.to_lowercase()==pick("SECPAR_REVIEW_ACCENT")) {value.accent=*a;}
             // SECPAR_REVIEW_ACCENT=#rrggbb: the custom accent with that colour.
             if let Some(rgb)=parse_hex(&pick("SECPAR_REVIEW_ACCENT")) {value.accent=design::Accent::Custom;value.accent_custom=rgb;}
+            // SECPAR_REVIEW_STRESS=long: devices with the longest names.
+            if std::env::var("SECPAR_REVIEW_STRESS").is_ok_and(|s|s.contains("long")) {
+                value.mic_source="Headset Microphone (Arctis Nova 7 Wireless Gaming Headset)".into();
+                value.cam_source="Logi C920 HD Pro Webcam (Studio Controls Virtual Device)".into();
+            }
             return value
         }
-        let mut value=path().and_then(|p|std::fs::read(p).ok()).filter(|b|b.len()<=8192).and_then(|b|serde_json::from_slice::<Self>(&b).ok()).unwrap_or_default();
+        let mut value=path().and_then(|p|std::fs::read(p).ok()).filter(|b|b.len()<=8192).and_then(|b|Self::read(&b)).unwrap_or_default();
         if !SIZES.iter().any(|(_,s)|*s==(value.width,value.height)) {(value.width,value.height)=(1280,720);}
         if !RATES.contains(&value.fps) {value.fps=60;}
         if value.kbps!=0 {value.kbps=value.kbps.clamp(1000,150000);}
         if !CONTROLLERS.iter().any(|(k,_)|*k==value.controller) {value.controller="x360".into();}
         if value.cam_height!=1080 {value.cam_height=720;}
         value
+    }
+    /// The settings in a file. A value this version doesn't know, such as one from a newer version
+    /// that was undone, falls back alone; the rest stays as set.
+    fn read(bytes:&[u8])->Option<Self> {
+        let serde_json::Value::Object(mut all)=serde_json::from_slice(bytes).ok()? else {return None};
+        all.retain(|key,value|serde_json::from_value::<Self>(serde_json::json!({key.as_str():value})).is_ok());
+        serde_json::from_value(serde_json::Value::Object(all)).ok()
     }
     pub fn save(&mut self) {
         #[cfg(feature="ui-review")]
@@ -184,7 +196,7 @@ impl Settings {
                 let shown=crate::sources::label(chosen,default);
                 let tip=if id=="client-mic" {"The microphone sent when you turn it on in the stream bar."} else {"The camera sent when you turn it on in the stream bar."};
                 design::tip(ui,tip,|ui|design::row_with(ui,label,60.,|ui| {
-                    egui::ComboBox::from_id_salt(id).icon(design::chevron).width(design::fit(ui,width,&shown)).selected_text(shown.clone()).show_ui(ui,|ui| {
+                    egui::ComboBox::from_id_salt(id).icon(design::chevron).width(design::fit(ui,width,&shown)).selected_text(design::short(ui,width,&shown)).show_ui(ui,|ui| {
                         // Whole device names: the part after "Microphone" is what tells them apart.
                         ui.style_mut().wrap_mode=Some(egui::TextWrapMode::Extend);
                         if ui.selectable_label(chosen.is_empty(),default).clicked(){chosen.clear();}
@@ -214,14 +226,15 @@ impl Settings {
             }));
             // The release keys combine with a letter for the other stream shortcuts.
             let full=ui.available_width();
-            let value=design::value_width(ui);
             for (action,key) in [("Full screen","W"),("Disconnect","Q"),("Show or hide the Secpar button","S")] {
+                let keys=format!("{}+{key}",self.escape.label());
+                let value=ui.fonts_mut(|f|f.layout_no_wrap(keys.clone(),egui::FontId::proportional(12.),design::c().muted).size().x)+4.;
                 ui.allocate_ui_with_layout(egui::vec2(full,20.),egui::Layout::left_to_right(egui::Align::Center),|ui| {
                     ui.allocate_ui_with_layout(egui::vec2((full-value-8.).max(60.),20.),egui::Layout::left_to_right(egui::Align::Center),|ui| {
                         ui.add(egui::Label::new(egui::RichText::new(action).size(12.).color(design::c().muted)).truncate());
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                        ui.label(egui::RichText::new(format!("{}+{key}",self.escape.label())).size(12.).color(design::c().muted));
+                        ui.label(egui::RichText::new(keys).size(12.).color(design::c().muted));
                     });
                 });
             }
@@ -246,7 +259,7 @@ impl Settings {
 /// "#0affb6" or "0AFFB6" as a colour.
 pub(crate) fn parse_hex(text:&str)->Option<[u8;3]> {
     let h=text.trim().trim_start_matches('#');
-    if h.len()!=6 || !h.is_ascii() {return None}
+    if h.len()!=6 || !h.bytes().all(|b|b.is_ascii_hexdigit()) {return None}
     let v=|i:usize|u8::from_str_radix(&h[i..i+2],16).ok();
     Some([v(0)?,v(2)?,v(4)?])
 }
@@ -302,6 +315,17 @@ mod tests {
         assert!(loaded.shortcut==CaptureShortcut::CtrlAltZ);
         let empty:Settings=serde_json::from_slice(b"{}").unwrap();
         assert!(empty==Settings::default());
+    }
+    #[test]
+    fn one_unknown_value_costs_only_itself() {
+        let s=Settings::read(br#"{"fps":120,"theme":"Sepia","accent":"Blue","controller":7}"#).unwrap();
+        assert_eq!((s.fps,s.theme,s.accent,s.controller.as_str()),(120,design::Theme::Dark,design::Accent::Blue,"x360"));
+        assert!(Settings::read(b"[]").is_none() && Settings::read(b"{").is_none());
+    }
+    #[test]
+    fn a_colour_is_six_hex_digits() {
+        assert_eq!(parse_hex(" #0AffB6 "),Some([10,255,182]));
+        for bad in ["","#fff","+1+2+3","0affbg","#0affb6ff","\u{e9}\u{e9}\u{e9}"] {assert_eq!(parse_hex(bad),None,"{bad}");}
     }
     #[test]
     fn keyboard_settings_round_trip() {

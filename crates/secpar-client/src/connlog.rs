@@ -57,7 +57,7 @@ impl Log {
     pub fn path(&self) -> &Path {
         &self.path
     }
-    /// Appends one finished line. Failures are ignored: a log must never break a connection.
+    /// Appends finished lines. Failures are ignored: a log must never break a connection.
     pub fn write(&self, line: &str) {
         let Ok(_guard) = self.lock.lock() else { return };
         if let Some(dir) = self.path.parent() {
@@ -70,7 +70,7 @@ impl Log {
             let _ = fs::rename(&self.path, &old);
         }
         // A virus scanner on Windows can hold a new file for a moment, and the line would be lost.
-        for wait in [5, 20, 80, 0] {
+        for wait in [5, 20, 80, 200, 0] {
             if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&self.path) {
                 let _ = writeln!(file, "{line}");
                 return;
@@ -96,11 +96,31 @@ impl Sink {
             let log = Log::new(path, ROTATE_AT);
             // Ends when the log is switched off or replaced and the queue is empty.
             while let Ok(msg) = rx.recv() {
-                match msg {
-                    Msg::Line(line) => log.write(&line),
-                    Msg::Flush(done) => {
-                        let _ = done.send(());
+                // Lines that wait together are written together: one slow open on a busy computer
+                // would otherwise hold up each of them in turn.
+                let mut lines = String::new();
+                let mut next = Some(msg);
+                let mut flush = None;
+                while let Some(msg) = next {
+                    match msg {
+                        Msg::Line(line) => {
+                            if !lines.is_empty() {
+                                lines.push('\n');
+                            }
+                            lines.push_str(&line);
+                            next = rx.try_recv().ok();
+                        }
+                        Msg::Flush(done) => {
+                            flush = Some(done);
+                            break;
+                        }
                     }
+                }
+                if !lines.is_empty() {
+                    log.write(&lines);
+                }
+                if let Some(done) = flush {
+                    let _ = done.send(());
                 }
             }
         });

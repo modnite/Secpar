@@ -91,6 +91,20 @@ object ComputerList {
             shared.filter { s -> cards.none { it.id == s.id } && owned.none { it.id == s.id } }.map { ComputerRow.Friends(it) }
     }
 
+    /**
+     * The row of the chosen computer. One computer can change between this phone's row and the account's while
+     * it goes on or offline; its key changes then, so its name finds it again instead of another computer.
+     */
+    fun chosen(rows: List<ComputerRow>, key: String?, name: String?): ComputerRow? =
+        if (key == null) null else rows.firstOrNull { it.key == key }
+            ?: rows.firstOrNull { it !is ComputerRow.Friends && !key.startsWith("friend:") && rowName(it).equals(name, ignoreCase = true) }
+
+    fun rowName(row: ComputerRow) = when (row) {
+        is ComputerRow.Saved -> row.card.name
+        is ComputerRow.FromAccount -> row.computer.name
+        is ComputerRow.Friends -> row.computer.name
+    }
+
     /** Who is using a computer paired on this phone, from the account's record of the same computer. */
     fun viewers(card: PcCardUi, owned: List<OwnedComputer>): List<String> =
         (owned.firstOrNull { it.online && card.fingerprint.isNotEmpty() && it.certificateFp == card.fingerprint }

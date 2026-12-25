@@ -143,7 +143,8 @@ impl App {
         // The floating logo button opens into the bar and the bar folds back into it (owner, 2026-12-11).
         // t runs 0 (button) to 1 (bar); while it moves, the bar is revealed from the button's edge.
         let t=ctx.animate_bool_with_time(egui::Id::new("stream-bar-open"),strip,0.2);
-        let button=(!self.menu_button_hidden && t<=0.).then(||egui::Area::new(egui::Id::new("stream-menu-button")).order(egui::Order::Foreground)
+        // Before the first picture there is no bar to open.
+        let button=(!self.menu_button_hidden && t<=0. && self.texture.is_some()).then(||egui::Area::new(egui::Id::new("stream-menu-button")).order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(12.,12.)).show(ctx,|ui|{
                 ui.spacing_mut().button_padding=egui::vec2(8.,8.);
                 if ui.add_sized([40.,40.],egui::Button::image(egui::Image::new((self.mark.id(),egui::vec2(24.,24.))))
@@ -153,7 +154,7 @@ impl App {
         // hidden (escape keys + S): no button, and nothing on screen counts as hovering it
         self.stream_menu_button_bounds=Some(button.map_or(Rect::NOTHING,|b|b.response.rect));
         // Where the open dropdown hangs: under its own control, below the bar.
-        let mut menu_at=egui::pos2(60.,64.);
+        let mut menu_at:Option<Pos2>=None;
         // Where a fading line goes: under the bar (and its Send logs line) when it's open.
         let (mut below,mut middle)=(12.0_f32,ctx.content_rect().center().x);
         self.pinned_stats(ctx);
@@ -163,7 +164,7 @@ impl App {
             // the microphone, the camera, stream details, full colour, Send logs and fullscreen, and Disconnect.
             // What Send logs answered shows on a small line under the bar, fading out over three
             // seconds, beside the system banner (owner, 2026-12-10).
-            let (sending,answer)={let l=self.strip_logs.lock().unwrap();(l.0,l.1.clone().filter(|(_,at)|at.elapsed()<std::time::Duration::from_secs(3)))};
+            let (sending,answer)={let l=self.strip_logs.lock().unwrap();(l.0,l.1.clone().filter(|(_,at,_)|at.elapsed()<std::time::Duration::from_secs(3)))};
             if answer.is_some() {ctx.request_repaint();}
             let width=ctx.content_rect().width();
             let full=self.stats_text();
@@ -246,7 +247,7 @@ impl App {
                                     }
                                     icon(ui,if open {Icon::ChevronUp} else {Icon::ChevronDown},Rect::from_center_size(egui::pos2(rect.right()-15.,rect.center().y),egui::vec2(12.,12.)),MUTED);
                                     if hit.clicked() {picked=Some(*page);}
-                                    if open {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
+                                    if open {menu_at=Some(egui::pos2(rect.left(),rect.bottom()+14.));}
                                 }
                                 let (line,_)=ui.allocate_exact_size(Vec2::new(1.,20.),Sense::hover());
                                 ui.painter().rect_filled(line,0.,Color32::from_rgb(42,51,64));
@@ -254,7 +255,7 @@ impl App {
                                 let glyph=|ui:&mut egui::Ui,kind:Icon,tip:&str,enabled:bool,on:bool|{
                                     let (rect,hit)=ui.allocate_exact_size(Vec2::new(GLYPH,GLYPH),if enabled {Sense::click()} else {Sense::hover()});
                                     let hit=hit.on_hover_text(tip);
-                                    if on {ui.painter().circle_filled(rect.center(),16.,Color32::from_rgb(18,46,38));}
+                                    if on {ui.painter().circle_filled(rect.center(),16.,on_fill());}
                                     else if hit.hovered() {ui.painter().circle_filled(rect.center(),16.,Color32::from_rgb(22,29,39));}
                                     icon(ui,kind,Rect::from_center_size(rect.center(),egui::vec2(16.,16.)),if !enabled {MUTED} else if on||hit.hovered() {design::c().stream_accent} else {TEXT});
                                     (hit.clicked(),rect)
@@ -266,7 +267,7 @@ impl App {
                                     let toggle=ui.interact(Rect::from_min_size(rect.min,Vec2::new(GLYPH,GLYPH)),ui.id().with((tip,0)),Sense::click()).on_hover_text(tip);
                                     let chevron=ui.interact(Rect::from_min_max(egui::pos2(rect.left()+GLYPH-4.,rect.top()),rect.max),ui.id().with((tip,1)),Sense::click()).on_hover_text(sources);
                                     if on||open||toggle.hovered()||chevron.hovered() {
-                                        ui.painter().rect_filled(rect,16.,if on {Color32::from_rgb(18,46,38)} else {Color32::from_rgb(22,29,39)});
+                                        ui.painter().rect_filled(rect,16.,if on {on_fill()} else {Color32::from_rgb(22,29,39)});
                                     }
                                     if open {ui.painter().rect_stroke(rect,16.,Stroke::new(1.,design::c().stream_accent),egui::StrokeKind::Inside);}
                                     icon(ui,kind,Rect::from_center_size(egui::pos2(rect.left()+GLYPH/2.,rect.center().y),egui::vec2(16.,16.)),if on||toggle.hovered() {design::c().stream_accent} else {TEXT});
@@ -277,14 +278,14 @@ impl App {
                                     let (toggle,pick,rect)=split(ui,if muted {Icon::Mute} else {Icon::Audio},if muted {"Unmute audio"} else {"Mute audio"},"Audio",muted,open_page==Some(7));
                                     if toggle {mute_click=true;}
                                     if pick {picked=Some(7);}
-                                    if open_page==Some(7) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
+                                    if open_page==Some(7) {menu_at=Some(egui::pos2(rect.left(),rect.bottom()+14.));}
                                 }
                                 if mic_offered {
                                     let tip=if self.mic_asked && self.mic.is_none() {"Microphone: starting"} else if self.mic.is_some() {"Stop sending your microphone"} else {"Send your microphone"};
                                     let (toggle,pick,rect)=split(ui,Icon::Mic,tip,"Choose the microphone",self.mic.is_some(),open_page==Some(5));
                                     if toggle {mic_click=true;}
                                     if pick {picked=Some(5);}
-                                    if open_page==Some(5) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
+                                    if open_page==Some(5) {menu_at=Some(egui::pos2(rect.left(),rect.bottom()+14.));}
                                 }
                                 // A narrow window moves the camera into More.
                                 if cam_offered && !layout.tight {
@@ -292,14 +293,15 @@ impl App {
                                     let (toggle,pick,rect)=split(ui,Icon::Video,tip,"Choose the camera",self.cam.is_some(),open_page==Some(6));
                                     if toggle {cam_click=true;}
                                     if pick {picked=Some(6);}
-                                    if open_page==Some(6) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
+                                    if open_page==Some(6) {menu_at=Some(egui::pos2(rect.left(),rect.bottom()+14.));}
                                 }
                                 // Files: a panel over the right of the stream, on this computer. Mint while open.
                                 if files_offered && glyph(ui,Icon::Folder,if self.files_panel_open {"Close Files"} else {"Files on this computer"},true,self.files_panel_open).0 {files_click=true;}
                                 // Colour, Send logs, Stats for nerds and the special keys: one More menu.
-                                let (more,rect)=glyph(ui,Icon::More,"More",true,matches!(open_page,Some(3|8)));
+                                let under_more=matches!(open_page,Some(3|8)) || open_page==Some(6) && cam_offered && layout.tight;
+                                let (more,rect)=glyph(ui,Icon::More,"More",true,under_more);
                                 if more {picked=Some(8);}
-                                if matches!(open_page,Some(3|8)) {menu_at=egui::pos2(rect.left(),rect.bottom()+14.);}
+                                if under_more {menu_at=Some(egui::pos2(rect.left(),rect.bottom()+14.));}
                                 if layout.tight {ctx.data_mut(|d|d.insert_temp(egui::Id::new("stream-bar-tight"),true));}
                                 else {ctx.data_mut(|d|d.remove::<bool>(egui::Id::new("stream-bar-tight")));}
                                 if glyph(ui,if self.fs.on {Icon::Windowed} else {Icon::Window},&format!("{} ({})",if self.fs.on {"Window"} else {"Fullscreen"},self.client.escape.chord(keys::Escape::Fullscreen)),true,false).0 {clicks.2=true;}
@@ -327,6 +329,10 @@ impl App {
                 let same=open_page==Some(page) || (page==8 && open_page==Some(3));
                 if same {self.stream_menu_open=false;} else {self.stream_menu_open=true;self.menu_page=page;}
             }
+            // Its control is gone (the last other computer went offline, the host took its microphone
+            // away): the list goes with it. One just picked is placed on the next frame.
+            if menu_at.is_none() && picked.is_none() {self.stream_menu_open=false;}
+            if menu_at.is_none() && self.stream_menu_open {ctx.request_repaint();}
             match self.stream_menu_page(ctx,menu_at,&full,sending,cam_offered,&others) {
                 Some(More::Colour)=>colour_click=true,
                 Some(More::Smooth)=>{
@@ -350,20 +356,22 @@ impl App {
             }
             if clicks.2 {self.set_fullscreen(ctx,!self.fs.on);}
             if clicks.3 {secpar_client::connlog::note("stream","ended","Disconnect in the stream bar",0);self.capture(ctx,false);self.send(Command::Stop);self.stream_menu_open=false;}
-            (below,middle)=(bar.bottom()+8.+if answer.is_some() {36.} else {0.},bar.center().x);
-            if let Some((text,at))=&answer {
+            // A device asking to connect sits right under the bar, the lines under it.
+            let ask=if self.nearby_asks.is_empty() {0.} else {ASK_H+8.};
+            (below,middle)=(bar.bottom()+8.+ask+if answer.is_some() {36.} else {0.},bar.center().x);
+            if let Some((text,at,sent))=&answer {
                 // Full for the first second, then fades out by three.
                 let fade=(1.-(at.elapsed().as_secs_f32()-1.)/2.).clamp(0.,1.);
                 egui::Area::new(egui::Id::new("stream-stats-logs")).order(egui::Order::Middle).interactable(false)
-                    .pivot(Align2::CENTER_TOP).fixed_pos(egui::pos2(bar.center().x,bar.bottom()+8.)).show(ctx,|ui|{
-                        ui.set_opacity(fade);
+                    .pivot(Align2::CENTER_TOP).fixed_pos(egui::pos2(bar.center().x,bar.bottom()+8.+ask)).show(ctx,|ui|{
+                        ui.set_opacity(fade);ui.set_max_width((width-24.).max(80.));
                         egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9,12,16,235)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57)))
                             .corner_radius(13).inner_margin(egui::Margin::symmetric(12,5)).show(ui,|ui|{
                                 ui.horizontal(|ui|{
                                     ui.spacing_mut().item_spacing.x=6.;
                                     let (r,_)=ui.allocate_exact_size(Vec2::new(14.,14.),Sense::hover());
-                                    icon(ui,Icon::Check,r,design::c().stream_accent);
-                                    ui.label(egui::RichText::new(text).size(12.).color(TEXT));
+                                    icon(ui,if *sent {Icon::Check} else {Icon::Close},r,if *sent {design::c().stream_accent} else {RED});
+                                    ui.add(egui::Label::new(egui::RichText::new(text).size(12.).color(TEXT)).truncate());
                                 });
                             });
                     });
@@ -372,9 +380,11 @@ impl App {
                 self.strip_logs.lock().unwrap().0=true;
                 let (state,ctx)=(self.strip_logs.clone(),ctx.clone());
                 std::thread::spawn(move||{
-                    let text=crate::logs::send().unwrap_or_else(|e|e);
+                    let answer=crate::logs::send();
+                    let sent=answer.is_ok();
+                    let text=answer.unwrap_or_else(|e|e);
                     crate::notice("Secpar",&text);
-                    *state.lock().unwrap()=(false,Some((text,std::time::Instant::now())));
+                    *state.lock().unwrap()=(false,Some((text,std::time::Instant::now(),sent)));
                     ctx.request_repaint();
                 });
             }
@@ -501,17 +511,19 @@ impl App {
     /// answer it, so it shows over the stream, paired with the system popup.
     pub(super) fn nearby_asks_overlay(&mut self,ctx:&egui::Context) {
         let Some((id,name))=self.nearby_asks.first().cloned() else {return};
-        let top=ctx.content_rect().center_top()+Vec2::new(0.,56.);
+        let top=ctx.content_rect().center_top()+Vec2::new(0.,self.strip_send_bounds.map_or(56.,|bar|bar.bottom()+8.));
         egui::Area::new(egui::Id::new("stream-nearby-ask")).order(egui::Order::Foreground)
             .pivot(Align2::CENTER_TOP).fixed_pos(top).show(ctx,|ui|{
                 egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9,12,16,235)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57)))
                     .corner_radius(18).inner_margin(egui::Margin{left:14,right:6,top:5,bottom:5}).show(ui,|ui|{
-                        ui.horizontal(|ui|{
+                        design::over_stream(ui,|ui|ui.horizontal(|ui|{
                             ui.spacing_mut().item_spacing.x=8.;
                             let (r,_)=ui.allocate_exact_size(Vec2::new(14.,14.),Sense::hover());
                             icon(ui,Icon::Users,r,design::c().stream_accent);
                             let who=if name.is_empty() {"A device"} else {name.as_str()};
-                            ui.add(egui::Label::new(egui::RichText::new(format!("{who} wants to connect")).size(13.).color(TEXT)).truncate());
+                            // A long name is cut before it pushes the answers off the window.
+                            let room=(ctx.content_rect().width()-24.-20.-22.-2.*(72.+8.)).max(60.);
+                            ui.scope(|ui|{ui.set_max_width(room);ui.add(egui::Label::new(egui::RichText::new(format!("{who} wants to connect")).size(13.).color(TEXT)).truncate());});
                             let mut answer=None;
                             if ui.add(design::pill("Allow",true)).clicked() {answer=Some(true);}
                             if ui.add(design::pill("Deny",false)).clicked() {answer=Some(false);}
@@ -519,7 +531,7 @@ impl App {
                                 self.nearby_asks.retain(|(known,_)|*known!=id);
                                 self.send(Command::NearbyAnswer(id.clone(),allow));
                             }
-                        });
+                        }));
                     });
             });
     }
@@ -538,7 +550,9 @@ impl App {
             let what=if hovered==1 {"Drop to send 1 file".to_string()} else {format!("Drop to send {hovered} files")};
             let to=if self.files.online_with(&id) {format!("to {} on the host",self.files.drop_target())} else {"to the host".into()};
             let big=painter.layout_no_wrap(what,design::display(22.),TEXT);
-            let small=painter.layout_no_wrap(to,FontId::proportional(14.),MUTED);
+            let mut job=egui::text::LayoutJob::simple_singleline(to,FontId::proportional(14.),MUTED);
+            job.wrap=egui::text::TextWrapping::truncate_at_width((screen.width()-110.).max(60.));
+            let small=painter.layout_job(job);
             let card=Rect::from_center_size(screen.center(),Vec2::new(big.size().x.max(small.size().x)+68.,big.size().y+small.size().y+60.));
             painter.rect(card,22.,Color32::from_rgba_unmultiplied(12,16,22,220),Stroke::new(1.,Color32::from_rgb(42,51,63)),egui::StrokeKind::Inside);
             painter.galley(egui::pos2(card.center().x-big.size().x/2.,card.top()+26.),big.clone(),TEXT);
@@ -548,7 +562,7 @@ impl App {
         // With the panel open its own listing takes the drop, as the Files page does.
         if !dropped.is_empty() && !self.files_panel_open {
             if self.files.online_with(&id) {self.files.drop_upload(dropped);}
-            else {self.files_panel_open=true;self.files_on_streamed_computer(false);self.notice=Some("Files is still connecting to this computer. Drop them again in a moment.".into());}
+            else {self.files_panel_open=true;self.files_on_streamed_computer(false);self.say(Icon::Folder,"Files is still connecting. Drop them again.".into());}
         }
         if !self.files_panel_open {self.files_panel_bounds=None;return;}
         let screen=ctx.content_rect();
@@ -562,7 +576,7 @@ impl App {
                 .show(ui,|ui|{
                     let inner=rect.size()-Vec2::splat(32.);
                     ui.set_min_size(inner);ui.set_max_size(inner);
-                    out=self.files.stream_panel(ui);
+                    out=design::over_stream(ui,|ui|self.files.stream_panel(ui));
                 });
         });
         self.files_panel_bounds=Some(shown.response.rect);
@@ -580,11 +594,11 @@ impl App {
     }
 
     /// The open dropdown's list, hung under its control in the bar. More's choices come back to the bar.
-    fn stream_menu_page(&mut self,ctx:&egui::Context,at:Pos2,full:&str,sending:bool,cam_offered:bool,others:&[switch::Choice])->Option<More> {
-        if !self.stream_menu_open {
+    fn stream_menu_page(&mut self,ctx:&egui::Context,at:Option<Pos2>,full:&str,sending:bool,cam_offered:bool,others:&[switch::Choice])->Option<More> {
+        let Some(at)=at.filter(|_|self.stream_menu_open) else {
             self.stream_menu_bounds=None;
             return None;
-        }
+        };
         let mut chosen=None;
         let page=self.menu_page;
         let mut w=if page==3 || page==4 {300.} else if page>=5 {260.} else {240.};
@@ -598,7 +612,7 @@ impl App {
         let at=egui::pos2(at.x.min(ctx.content_rect().width()-w-28.).max(12.),at.y);
         let panel=egui::Area::new(egui::Id::new("stream-menu-panel")).order(egui::Order::Foreground)
             .fixed_pos(at).show(ctx,|ui|{
-                egui::Frame::new().fill(Color32::from_rgba_unmultiplied(15,20,27,248)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57))).corner_radius(16).inner_margin(8).show(ui,|ui|{
+                egui::Frame::new().fill(Color32::from_rgba_unmultiplied(15,20,27,248)).stroke(Stroke::new(1.,Color32::from_rgb(35,44,57))).corner_radius(16).inner_margin(8).show(ui,|ui|design::over_stream(ui,|ui|{
                     ui.set_width(w);ui.spacing_mut().item_spacing.y=0.;
                     // Scroll bars beside the rows, not over them.
                     ui.spacing_mut().scroll=egui::style::ScrollStyle::solid();
@@ -614,7 +628,11 @@ impl App {
                             let at=SIZES.iter().position(|(_,s)|*s==(self.options.width,self.options.height)).unwrap_or(usize::MAX);
                             if let Some(i)=ui.push_id("quality-size",|ui|egui::Frame::new().inner_margin(pad).show(ui,|ui|design::segmented(ui,&sizes,at)).inner).inner {
                                 let (w,h)=SIZES[i].1;
-                                self.options.width=w;self.options.height=h;self.send(Command::Size(w,h));self.resize_wait=Some((std::time::Instant::now(),(w,h)));
+                                // Automatic stays automatic: its ceiling follows the size.
+                                let auto=stream_bitrate_index(&self.options)==0;
+                                self.options.width=w;self.options.height=h;self.send(Command::Size(w,h));
+                                if auto {self.options.max_kbps=auto_kbps(w,h,self.options.fps);self.send(Command::Rate(self.options.fps,self.options.max_kbps));}
+                                self.resize_wait=Some((std::time::Instant::now(),(w,h)));
                             }
                             ui.add_space(8.);
                             heading(ui,"Frame rate");
@@ -630,6 +648,8 @@ impl App {
                             if let Some((fps,i))=rate {
                                 let kbps=if BITRATES[i]==0 {auto_kbps(self.options.width,self.options.height,fps)} else {BITRATES[i]};
                                 self.options.fps=fps;self.options.max_kbps=kbps;
+                                // Saved as the setting too, as the size, the codec and the decoder are.
+                                self.client.fps=fps;self.client.kbps=BITRATES[i];self.client.save();
                                 self.send(Command::Rate(fps,kbps));
                             }
                             ui.add_space(4.);
@@ -692,13 +712,14 @@ impl App {
                         ui.add_space(4.);
                         if row(ui,kind,default,"",false,chosen.is_empty(),false).clicked(){pick=Some(String::new());}
                         let mut rows=|ui:&mut egui::Ui|{for name in &names {if row(ui,kind,name,"",false,chosen==*name,false).clicked(){pick=Some(name.clone());}}};
-                        // A long list scrolls; a short one shows as it is.
-                        if names.len()>8 {design::scroll(ui, menu_scroll((ctx.content_rect().height()-150.).max(80.)),|ui|rows(ui));} else {rows(ui);}
-                        if names.is_empty() {ui.horizontal(|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new("Looking…").size(12.).color(MUTED));});}
+                        // Scrolls when the window is too short for all of them.
+                        design::scroll(ui, menu_scroll((ctx.content_rect().height()-150.).max(80.)),|ui|rows(ui));
+                        if names.is_empty() {ui.horizontal(|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(if crate::sources::looked(camera) {"None found"} else {"Looking…"}).size(12.).color(MUTED));});}
                         if let Some(name)=pick {self.pick_source(camera,name);self.stream_menu_open=false;}
                     } else if page==2 {
                         let mut selected=None;
                         let mut switch_to=None;
+                        let mut not_opened=None;
                         design::scroll(ui, menu_scroll((ctx.content_rect().height()-90.).max(80.)),|ui|{
                             // Headings only where there are two lists to tell apart.
                             if !others.is_empty() && !self.displays.is_empty() {ui.add_space(4.);heading(ui,"Displays");}
@@ -710,7 +731,7 @@ impl App {
                                 ui.add_space(4.);
                                 for (id,name) in self.displays.iter().filter(|(id,_)| *id!=self.display) {
                                     if row(ui,Icon::Display,name,"",false,false,false).clicked(){
-                                        if let Err(e)=crate::viewer::open(&computer,id,name,&self.options){self.status=format!("Could not open another window: {e}");}
+                                        if let Err(e)=crate::viewer::open(&computer,id,name,&self.options){not_opened=Some(format!("Could not open {name}: {e}"));}
                                         self.stream_menu_open=false;
                                     }
                                 }
@@ -735,7 +756,8 @@ impl App {
                             }
                         });
                         if let Some(other)=switch_to {self.stream_menu_open=false;self.switch_computer(ctx,other);}
-                        if let Some(id)=selected {self.display=id.clone();self.send(Command::Display(id));self.stream_menu_open=false;}
+                        if let Some(text)=not_opened {self.say(Icon::Display,text);}
+                        if let Some(id)=selected {if self.display!=id {self.display=id.clone();self.send(Command::Display(id));} self.stream_menu_open=false;}
                     } else {
                         // Stats for nerds: the full numbers, then the audio. Pinned, the numbers stay over the stream.
                         ui.horizontal(|ui|{
@@ -768,7 +790,7 @@ impl App {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.add_space(FOOTER_LEFT);ui.label(egui::RichText::new(format!("Release keys {}",self.client.escape.label())).size(10.).color(MUTED));});
                         });
                     }
-                });
+                }));
             });
         self.stream_menu_bounds=Some(panel.response.rect);
         chosen
@@ -778,13 +800,15 @@ impl App {
 /// The pinned stats' width inside its margin, and the pin's side.
 const PINNED_W:f32=240.;
 const PIN:f32=26.;
+/// How tall the line of a device asking to connect is.
+const ASK_H:f32=44.;
 /// The pin in the stats' corner, mint while they are pinned.
 fn pin_button(ui:&mut egui::Ui,on:bool)->bool {
     let (rect,hit)=ui.allocate_exact_size(Vec2::splat(PIN),Sense::click());
     let tip=if on {"Unpin"} else {"Pin"};
     let hit=hit.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
     hit.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,tip));
-    if on {ui.painter().circle_filled(rect.center(),PIN/2.,Color32::from_rgb(18,46,38));}
+    if on {ui.painter().circle_filled(rect.center(),PIN/2.,on_fill());}
     else if hit.hovered()||hit.has_focus() {ui.painter().circle_filled(rect.center(),PIN/2.,Color32::from_rgb(28,35,47));}
     icon(ui,Icon::Pin,Rect::from_center_size(rect.center(),Vec2::splat(14.)),if on||hit.hovered() {design::c().stream_accent} else {TEXT});
     hit.clicked()
@@ -837,6 +861,8 @@ fn delay_rows(ui:&mut egui::Ui,parts:&[(&'static str,f32)]) {
 #[derive(Debug,Clone,Copy,PartialEq)]
 pub(crate) enum More {Colour,Smooth,Logs,Camera,CtrlAltDel,WindowsKey}
 
+/// The tint behind a glyph whose thing is on: a little of the accent on the bar's own dark.
+fn on_fill()->Color32 {Color32::from_rgb(18,24,31).lerp_to_gamma(design::c().stream_accent,0.12)}
 /// Scrolls past `height`. egui would otherwise also hold it to the panel's last height less its
 /// margins, which cut the last row off with room to spare.
 fn menu_scroll(height:f32)->egui::ScrollArea {egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height)}

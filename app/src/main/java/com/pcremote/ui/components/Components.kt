@@ -176,7 +176,9 @@ fun PagerDots(count: Int, current: Int) {
 @Composable
 fun FlatField(value: String, onChange: (String) -> Unit, hint: String, modifier: Modifier = Modifier, masked: Boolean = false,
     isError: Boolean = false, mono: Boolean = false,
-    keyboardType: androidx.compose.ui.text.input.KeyboardType = androidx.compose.ui.text.input.KeyboardType.Text) {
+    keyboardType: androidx.compose.ui.text.input.KeyboardType = androidx.compose.ui.text.input.KeyboardType.Text,
+    /** What Enter, or the keyboard's own Go key, does. */
+    onGo: (() -> Unit)? = null) {
     val c = LocalMidnight.current
     val shape = MidnightShapes.control
     var focused by remember { mutableStateOf(false) }
@@ -184,7 +186,9 @@ fun FlatField(value: String, onChange: (String) -> Unit, hint: String, modifier:
         value, onChange, modifier.heightIn(min = 34.dp).onFocusChanged { focused = it.isFocused }.clip(shape).background(c.bg)
             .border(if (focused) 2.dp else 1.dp, if (isError) c.bad else if (focused) c.accent else c.controlBorder, shape),
         singleLine = true,
-        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = keyboardType),
+        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = keyboardType,
+            imeAction = if (onGo != null) androidx.compose.ui.text.input.ImeAction.Go else androidx.compose.ui.text.input.ImeAction.Default),
+        keyboardActions = androidx.compose.foundation.text.KeyboardActions(onGo = onGo?.let { go -> { go() } }),
         textStyle = MaterialTheme.typography.bodyMedium.copy(color = c.text,
             fontFamily = if (mono) androidx.compose.ui.text.font.FontFamily.Monospace else MaterialTheme.typography.bodyMedium.fontFamily),
         cursorBrush = androidx.compose.ui.graphics.SolidColor(c.accent),
@@ -368,7 +372,8 @@ fun Hint(text: String, content: @Composable () -> Unit) {
 @Composable
 fun HintLabel(text: String, color: Color, style: androidx.compose.ui.text.TextStyle, modifier: Modifier = Modifier) {
     val hint = LocalHint.current
-    val label = @Composable { Text(text, color = color, style = style, maxLines = 1,
+    // Two lines, so a large font size does not cut the setting's name down to a few letters.
+    val label = @Composable { Text(text, color = color, style = style, maxLines = 2,
         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) }
     if (hint.isEmpty()) { Box(modifier) { label() }; return }
     val state = androidx.compose.material3.rememberTooltipState(isPersistent = false)
@@ -381,6 +386,12 @@ fun HintLabel(text: String, color: Color, style: androidx.compose.ui.text.TextSt
             state = state,
         ) { label() }
     }
+}
+
+/** [size] in sp, growing with the phone's font size only up to [most] times: for names in fixed narrow places. */
+@Composable
+fun cappedSp(size: Float, most: Float): androidx.compose.ui.unit.TextUnit = with(androidx.compose.ui.platform.LocalDensity.current) {
+    minOf(size.sp.toDp(), (size * most).dp).toSp()
 }
 
 /** Which row's hint the screen renders show open; empty in the app. */

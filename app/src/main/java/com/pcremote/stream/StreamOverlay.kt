@@ -84,11 +84,31 @@ private fun glass() = LocalMidnight.current.surface.copy(alpha = 0.86f)
 
 @Composable
 internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, initialPage: MenuPage? = null, initialX: androidx.compose.ui.unit.Dp = 0.dp, onLocalUi: (Boolean) -> Unit = {}) {
+    // The bar and its menus have fixed sizes: Android's largest text cut "Disconnect", the ping and "720p" in half.
+    val d = androidx.compose.ui.platform.LocalDensity.current
+    CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(d.density, d.fontScale.coerceAtMost(MAX_FONT_SCALE))) {
+        Overlay(state, a, initialPage, initialX, onLocalUi)
+    }
+}
+
+private const val MAX_FONT_SCALE = 1.15f
+
+@Composable
+private fun Overlay(state: ToolbarState, a: ToolbarActions, initialPage: MenuPage?, initialX: androidx.compose.ui.unit.Dp, onLocalUi: (Boolean) -> Unit) {
     // The open dropdown of the stream bar (owner, 2026-12-12: the menu lives in the bar), and where it hangs.
     var page by remember { mutableStateOf(initialPage) }
     var pageX by remember { mutableStateOf(initialX) }
     val panel = page != null
-    BackHandler(enabled = panel) { page = null }
+    // Only what is on screen: over a failed or connecting stream Back leaves (StreamScreen).
+    BackHandler(enabled = (panel || state.keyboardOpen) && state.connected) { if (panel) page = null else state.keyboardOpen = false }
+    // What a menu belongs to can go while it is open: the last other computer, the microphone, the whole stream.
+    val gone = when (page) {
+        MenuPage.DISPLAYS -> state.displays.size < 2 && state.computers.isEmpty()
+        MenuPage.MIC_SOURCE -> !state.micOffered
+        MenuPage.CAM_SOURCE -> !state.camOffered
+        else -> false
+    } || (!state.connected && state.connecting == null)
+    LaunchedEffect(gone) { if (gone) page = null }
     DisposableEffect(panel, state.keyboardOpen, state.filesOpen) {
         onLocalUi(panel || state.keyboardOpen || state.filesOpen)
         onDispose { }
@@ -115,7 +135,8 @@ internal fun StreamOverlay(state: ToolbarState, a: ToolbarActions, initialPage: 
         StreamBar(state, a, open = strip, showLogo = !state.buttonHidden, maxWidth = maxWidth - 24.dp,
             modifier = Modifier.align(Alignment.TopStart).zIndex(2f).padding(MenuTokens.BUTTON_MARGIN.dp),
             logoFocus = button, openPage = page, closeMenu = { page = null },
-            toggle = { p, x -> if (page == p) page = null else { page = p; pageX = x } })
+            // Files covers the right of the screen, menus too: one of them at a time.
+            toggle = { p, x -> if (page == p) page = null else { page = p; pageX = x; state.filesOpen = false } })
         // Pinned stats stay with the bar open or closed; menus and the keyboard's keys go over them.
         // Their page in the menu shows the same numbers, so they step aside for it.
         if (state.statsPinned && page != MenuPage.STATS)
@@ -277,11 +298,11 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                 if (state.micOffered) Split(R.drawable.lucide_mic, "Microphone", state.micOn, MenuPage.MIC_SOURCE) { state.micOn = !state.micOn; a.setMic(state.micOn) }
                 if (state.camOffered) Split(R.drawable.lucide_video, "Camera", state.camOn, MenuPage.CAM_SOURCE) { state.camOn = !state.camOn; a.setCam(state.camOn) }
                 Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(20.dp).background(Color(0xFF2A3340)))
-                Glyph(R.drawable.lucide_keyboard, "Keyboard", on = state.keyboardOpen) { closeMenu(); a.keyboard() }
+                Glyph(R.drawable.lucide_keyboard, "Keyboard", on = state.keyboardOpen) { closeMenu(); state.filesOpen = false; a.keyboard() }
                 Glyph(R.drawable.lucide_mouse, "Trackpad", on = state.trackpad) { state.trackpad = !state.trackpad; a.setTrackpad(state.trackpad) }
                 // Files on this computer, as a sheet over the stream. Mint while it is open.
                 if (state.filesOffered) Glyph(R.drawable.lucide_folder, if (state.filesOpen) "Close Files" else "Files on this computer", on = state.filesOpen) {
-                    closeMenu(); state.filesOpen = !state.filesOpen
+                    closeMenu(); state.keyboardOpen = false; state.filesOpen = !state.filesOpen
                 }
                 // Colour, Send logs, Stats for nerds, picture in picture and the special keys: one More menu.
                 var moreX by remember { mutableStateOf(0f) }
@@ -302,7 +323,7 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
         }
         // Another computer is on its way; this stream stays until it is there.
         // An open menu says it itself, on the computer's row.
-        state.switching?.takeIf { !open }?.let {
+        state.switching?.takeIf { openPage == null }?.let {
             Row(Modifier.padding(top = 8.dp).widthIn(max = maxWidth).clip(RoundedCornerShape(13.dp))
                 .background(MenuColors.stripFill).padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 // Still in the screenshot tests: a turning one never lets them settle.
@@ -619,7 +640,7 @@ internal fun StreamMenuRow(icon: Int, label: String, value: String? = null, arro
             Icon(painterResource(if (checked) R.drawable.lucide_check else R.drawable.lucide_chevron_right), null,
                 tint = if (checked) com.pcremote.ui.theme.LocalMidnight.current.streamAccent else MenuColors.muted, modifier = Modifier.size(MenuTokens.TRAILING_ICON.dp))
             Spacer(Modifier.width(end))
-        } else if (value != null) Spacer(Modifier.width(MenuTokens.VALUE_END.dp))
+        } else Spacer(Modifier.width(MenuTokens.VALUE_END.dp))
     }
 }
 

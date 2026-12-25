@@ -175,6 +175,8 @@ pub struct Panel {
     show_history: bool,
     devices_error: String,
     devices_asked: bool,
+    /// The call being answered, so a failure shows beside what was pressed.
+    asking: Option<Call>,
     flow: Flow,
     code: String,
     error: String,
@@ -202,6 +204,19 @@ impl Panel {
             Event { device: "Work laptop".into(), event: "removed".into(), computer: String::new(), at: t - 9 * 86400 },
         ];
         panel.show_history = page.contains("history");
+        // The states a sample never shows: the service out of reach, and a refused code.
+        let stress = std::env::var("SECPAR_REVIEW_STRESS").unwrap_or_default();
+        if stress.contains("long") {
+            const NAME: &str = "Upstairs spare bedroom gaming and video editing workstation";
+            for d in panel.devices.iter_mut().flatten() { d.name = NAME.into(); }
+            for e in &mut panel.history { e.device = NAME.into(); }
+        }
+        if stress.contains("offline") {
+            (panel.status, panel.devices) = (None, None);
+            panel.history.clear();
+            panel.asking = Some(Call::Status);
+            panel.answer(Answer::Failed("Could not reach the account service.".into()));
+        }
         if page.contains("two-step-setup") {
             // RFC 6238's well known example key, not anyone's secret.
             panel.answer(Answer::Setup { secret: "JBSWY3DPEHPK3PXP".into(), uri: "otpauth://totp/Secpar%3Asample?secret=JBSWY3DPEHPK3PXP&issuer=Secpar".into() });
@@ -217,6 +232,7 @@ impl Panel {
         *self = Self::default();
     }
     pub fn answer(&mut self, answer: Answer) {
+        let asking = self.asking.take();
         self.error.clear();
         match answer {
             Answer::Status { on, backup_codes } => self.status = Some((on, backup_codes)),
@@ -244,7 +260,7 @@ impl Panel {
             }
             Answer::Failed(note) => {
                 // A failed Remove or list shows under the devices, everything else under Security.
-                if self.removing.is_some() || self.devices.is_none() { self.devices_error = note; } else { self.error = note; }
+                if matches!(asking, Some(Call::Status | Call::Devices | Call::RemoveDevice(_))) { self.devices_error = note; } else { self.error = note; }
             }
         }
     }
@@ -277,11 +293,11 @@ impl Panel {
         }
         design::group(ui, "Security", |ui| {
             let (on, left) = self.status.unwrap_or((false, 0));
-            design::row(ui, "Two-step sign-in", |ui| {
+            design::tip(ui, "Asks for a code from an authenticator app when you sign in.", |ui| design::row(ui, "Two-step sign-in", |ui| {
                 // While a step below is open, its own buttons act; the row only says where things are.
                 let idle = self.flow == Flow::Idle;
                 if self.status.is_none() {
-                    ui.label(RichText::new("Checking…").color(design::c().muted));
+                    ui.label(RichText::new(if self.devices_error.is_empty() { "Checking…" } else { "Could not check" }).color(design::c().muted));
                 } else if !idle {
                     ui.label(RichText::new(if on { "On" } else { "Off" }).color(if on { design::c().ok } else { design::c().muted }));
                 } else if on {
@@ -293,15 +309,15 @@ impl Panel {
                 } else if ui.add_enabled(!busy, design::pill("Turn on", false).min_size(egui::vec2(88., design::CONTROL))).clicked() {
                     call = Some(Call::Setup);
                 }
-            });
+            }));
             match &self.flow {
                 Flow::Idle if on => {
-                    design::row(ui, &format!("Backup codes: {left} left"), |ui| {
+                    design::tip(ui, "Each signs you in once without the authenticator app. New codes replace the old ones.", |ui| design::row(ui, &format!("Backup codes: {left} left"), |ui| {
                         if ui.add_enabled(!busy, design::pill("New codes", false).min_size(egui::vec2(88., design::CONTROL))).clicked() {
                             self.flow = Flow::NewCodes;
                             self.code.clear();
                         }
-                    });
+                    }));
                 }
                 Flow::Idle => {}
                 Flow::Setup { secret, .. } => {
@@ -386,13 +402,14 @@ impl Panel {
                     }
                 });
             } else {
-                design::row(ui, "Every device", |ui| {
+                design::tip(ui, "Signs every app out of your account, this one too.", |ui| design::row(ui, "Every device", |ui| {
                     if ui.add_enabled(!busy && self.flow == Flow::Idle, design::pill("Sign out everywhere", false).min_size(egui::vec2(140., design::CONTROL))).clicked() {
                         self.flow = Flow::SignOutEverywhere;
                     }
-                });
+                }));
             }
         });
+        if call.is_some() { self.asking = call.clone(); }
         call
     }
     /// Linked devices: every app signed in to the account, like a messaging app's list.
@@ -404,9 +421,11 @@ impl Panel {
             ui.label(RichText::new("Linked devices").strong());
             let Some(devices) = self.devices.clone() else {
                 ui.label(RichText::new(if self.devices_error.is_empty() { "Checking…" } else { "Could not load your devices." }).color(design::c().muted));
+                ui.add_space(4.);
                 if !self.devices_error.is_empty() && ui.add_enabled(!busy, design::pill("Try again", false).min_size(egui::vec2(88., design::CONTROL))).clicked() {
                     self.devices_error.clear();
-                    call = Some(Call::Devices);
+                    // Offline from the start: ask for both again, the status first.
+                    if self.status.is_none() { self.asked = false; self.devices_asked = false; } else { call = Some(Call::Devices); }
                 }
                 return;
             };
@@ -415,9 +434,14 @@ impl Panel {
                 ui.horizontal(|ui| {
                     ui.set_min_height(design::CONTROL);
                     ui.vertical(|ui| {
+                        ui.set_max_width((ui.available_width() - if d.current { 0. } else { 96. }).max(60.));
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&name).strong());
                             let platform = platform_name(&d.platform);
+                            // A long name gives way to what stands after it.
+                            let wide = |t: &str, size: f32| ui.fonts_mut(|f| f.layout_no_wrap(t.into(), egui::FontId::proportional(size), design::c().text).size().x);
+                            let after = [platform, if d.current { "This device" } else { "" }].iter().filter(|t| !t.is_empty()).map(|t| wide(t, 12.) + 8.).sum::<f32>();
+                            let room = (wide(&name, 14.) + 2.).min(ui.available_width() - after).max(40.);
+                            ui.allocate_ui_with_layout(egui::vec2(room, 20.), egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(RichText::new(&name).strong()).truncate()));
                             if !platform.is_empty() { ui.label(RichText::new(platform).size(12.).color(design::c().muted)); }
                             if d.current { ui.label(RichText::new("This device").size(12.).color(design::c().ok)); }
                         });
@@ -465,9 +489,11 @@ impl Panel {
                     ui.add_space(4.);
                     for e in &self.history {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(history_line(e)).size(12.5));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.label(RichText::new(ago(e.at, t)).size(12.).color(design::c().muted));
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(history_line(e)).size(12.5)).truncate());
+                                });
                             });
                         });
                     }
@@ -527,6 +553,16 @@ mod tests {
         assert_eq!(p.code_ok(false), Some("abcde-fghjk".into()));
         p.code = "12345".into();
         assert_eq!(p.code_ok(false), None);
+    }
+    #[test]
+    fn a_failure_shows_beside_what_was_pressed() {
+        // The devices never loaded; a wrong code still says so under the code.
+        let mut p = Panel { status: Some((false, 0)), asking: Some(Call::Enable("123456".into())), ..Panel::default() };
+        p.answer(Answer::Failed("Wrong code".into()));
+        assert_eq!((p.error.as_str(), p.devices_error.as_str()), ("Wrong code", ""));
+        p.asking = Some(Call::Status);
+        p.answer(Answer::Failed("Offline".into()));
+        assert_eq!((p.error.as_str(), p.devices_error.as_str()), ("", "Offline"));
     }
     #[test]
     fn turning_on_ends_on_the_backup_codes_once() {

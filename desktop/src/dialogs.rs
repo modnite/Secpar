@@ -15,9 +15,9 @@ pub fn pick_files() -> Result<Vec<PathBuf>, String> {
 pub fn pick_image() -> Result<Option<PathBuf>, String> {
     imp::pick_image()
 }
-/// A folder to save into. `None` when the dialog was cancelled.
-pub fn pick_folder(start: &Path) -> Result<Option<PathBuf>, String> {
-    imp::pick_folder(start)
+/// A folder, asked for under `title`. `None` when the dialog was cancelled.
+pub fn pick_folder(start: &Path, title: &str) -> Result<Option<PathBuf>, String> {
+    imp::pick_folder(start, title)
 }
 
 #[cfg(windows)]
@@ -89,8 +89,8 @@ mod imp {
         }
     }
 
-    pub fn pick_folder(_start: &Path) -> Result<Option<PathBuf>, String> {
-        let title = wide("Save downloads in");
+    pub fn pick_folder(_start: &Path, title: &str) -> Result<Option<PathBuf>, String> {
+        let title = wide(title);
         let mut name = vec![0u16; 260];
         // SAFETY: COM is started on this dialog thread, the pointers outlive the calls and the
         // returned item list is freed once.
@@ -176,15 +176,16 @@ mod imp {
         let text = run(&[
             ("kdialog", vec!["--title".into(), "Choose a photo".into(), "--getopenfilename".into(), home, "Images (*.png *.jpg *.jpeg *.webp)".into()]),
             ("zenity", vec!["--file-selection".into(), "--title=Choose a photo".into(), "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.PNG *.JPG *.JPEG *.WEBP".into()]),
-        ])?;
+        // Dropping a file on the window sends it to a computer; it does not set a photo.
+        ]).map_err(|_| "No file picker is available here.".to_string())?;
         Ok(text.and_then(|t| lines(&t).into_iter().next()))
     }
 
-    pub fn pick_folder(start: &Path) -> Result<Option<PathBuf>, String> {
+    pub fn pick_folder(start: &Path, title: &str) -> Result<Option<PathBuf>, String> {
         let start = start.to_string_lossy().into_owned();
         let text = run(&[
-            ("kdialog", vec!["--title".into(), "Save downloads in".into(), "--getexistingdirectory".into(), start.clone()]),
-            ("zenity", vec!["--file-selection".into(), "--directory".into(), "--title=Save downloads in".into(), format!("--filename={start}/")]),
+            ("kdialog", vec!["--title".into(), title.into(), "--getexistingdirectory".into(), start.clone()]),
+            ("zenity", vec!["--file-selection".into(), "--directory".into(), format!("--title={title}"), format!("--filename={start}/")]),
         ])?;
         Ok(text.and_then(|t| lines(&t).into_iter().next()))
     }
@@ -217,7 +218,7 @@ set place to (POSIX file (item 1 of argv)) as alias
 on error
 set place to path to home folder
 end try
-return POSIX path of (choose folder with prompt "Save downloads in" default location place)
+return POSIX path of (choose folder with prompt (item 2 of argv) default location place)
 end run"#;
     pub const IMAGE: &str = r#"POSIX path of (choose file with prompt "Choose a photo" of type {"public.image"})"#;
 
@@ -261,8 +262,8 @@ mod imp {
     pub fn pick_files() -> Result<Vec<PathBuf>, String> {
         run(FILES, &[])
     }
-    pub fn pick_folder(start: &Path) -> Result<Option<PathBuf>, String> {
-        Ok(run(FOLDER, &[start.as_os_str()])?.into_iter().next())
+    pub fn pick_folder(start: &Path, title: &str) -> Result<Option<PathBuf>, String> {
+        Ok(run(FOLDER, &[start.as_os_str(), title.as_ref()])?.into_iter().next())
     }
     pub fn pick_image() -> Result<Option<PathBuf>, String> {
         Ok(run(IMAGE, &[])?.into_iter().next())
@@ -278,7 +279,7 @@ mod imp {
     pub fn pick_files() -> Result<Vec<PathBuf>, String> {
         Err(UNAVAILABLE.into())
     }
-    pub fn pick_folder(_start: &Path) -> Result<Option<PathBuf>, String> {
+    pub fn pick_folder(_start: &Path, _title: &str) -> Result<Option<PathBuf>, String> {
         Err(UNAVAILABLE.into())
     }
 }
