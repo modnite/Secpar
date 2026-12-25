@@ -27,6 +27,11 @@ pub fn site_tag(file: &Value, platform: &str) -> Option<String> {
     tag_url(&tag).map(|_| tag)
 }
 
+/// The oldest system the newest release for `platform` runs on, if the website's file says.
+pub fn site_minimum<'a>(file: &'a Value, platform: &str) -> Option<&'a str> {
+    file[platform]["minimum"].as_str()
+}
+
 /// The file `name` of a release, if it is at its one expected address with a checksum and a
 /// believable size.
 pub fn asset(release: &Value, name: &str, largest: u64) -> Option<Asset> {
@@ -73,6 +78,8 @@ mod tests {
         assert_eq!(site_tag(&file, "windows").as_deref(), Some("v4.4.1"));
         assert_eq!(site_tag(&file, "arch"), None);
         assert_eq!(site_tag(&file, "linux"), None);
+        assert_eq!(site_minimum(&file, "windows"), None);
+        assert_eq!(site_minimum(&json!({"mac-x64": {"version": "4.4.3", "minimum": "10.15"}}), "mac-x64"), Some("10.15"));
     }
 
     #[test]

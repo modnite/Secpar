@@ -1,5 +1,5 @@
 //! The system file and folder pickers, with no extra crates. Windows uses the common dialogs
-//! through `windows-sys`. Linux asks KDE's `kdialog` or GTK's `zenity`, whichever is installed.
+//! through `windows-sys`. Linux asks KDE's `kdialog` or GTK's `zenity`, whichever is installed. macOS asks AppleScript.
 //! Both calls block until the dialog closes, so callers run them on their own thread.
 use std::path::{Path, PathBuf};
 
@@ -200,23 +200,72 @@ mod imp {
     }
 }
 
+/// The AppleScript behind the macOS pickers. One path a line.
+#[cfg(any(target_os = "macos", test))]
+mod script {
+    use super::*;
+    pub const FILES: &str = r#"set picked to choose file with prompt "Upload files" with multiple selections allowed
+set out to ""
+repeat with f in picked
+set out to out & POSIX path of f & linefeed
+end repeat
+out"#;
+    /// The folder to start in comes as an argument, so no name can end up as script.
+    pub const FOLDER: &str = r#"on run argv
+try
+set place to (POSIX file (item 1 of argv)) as alias
+on error
+set place to path to home folder
+end try
+return POSIX path of (choose folder with prompt "Save downloads in" default location place)
+end run"#;
+    pub const IMAGE: &str = r#"POSIX path of (choose file with prompt "Choose a photo" of type {"public.image"})"#;
+
+    /// The chosen paths, none when it was cancelled (AppleScript's error -128).
+    pub fn answer(ok: bool, out: &[u8], error: &[u8]) -> Result<Vec<PathBuf>, String> {
+        if !ok {
+            return if String::from_utf8_lossy(error).contains("(-128)") { Ok(vec![]) } else { Err(UNAVAILABLE.into()) };
+        }
+        // A folder comes with a slash at its end.
+        Ok(String::from_utf8_lossy(out).lines().filter(|l| l.starts_with('/')).map(|l| PathBuf::from(match l.trim_end_matches('/') { "" => "/", p => p })).collect())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn each_line_is_a_path() {
+            let paths = |b: &[u8]| answer(true, b, b"").unwrap();
+            assert_eq!(paths(b"/a/b.txt\n/c d/e .txt\n\n"), vec![PathBuf::from("/a/b.txt"), PathBuf::from("/c d/e .txt")]);
+            assert_eq!(paths("/Größe/\n".as_bytes())[0].as_os_str(), "/Größe");
+            assert_eq!(paths(b"/\n"), vec![PathBuf::from("/")]);
+            assert!(paths(b"\n").is_empty());
+        }
+        #[test]
+        fn cancel_is_not_an_error() {
+            assert_eq!(answer(false, b"", b"0:41: execution error: User canceled. (-128)\n"), Ok(vec![]));
+            assert!(answer(false, b"", b"execution error: Not authorized (-1743)").is_err());
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
+    use super::script::{answer, FILES, FOLDER, IMAGE};
+    /// The standard open panel, through AppleScript.
+    fn run(script: &str, args: &[&std::ffi::OsStr]) -> Result<Vec<PathBuf>, String> {
+        let out = std::process::Command::new("osascript").args(["-e", script]).args(args).output().map_err(|_| UNAVAILABLE)?;
+        answer(out.status.success(), &out.stdout, &out.stderr)
+    }
     pub fn pick_files() -> Result<Vec<PathBuf>, String> {
-        Err(UNAVAILABLE.into())
+        run(FILES, &[])
     }
-    pub fn pick_folder(_start: &Path) -> Result<Option<PathBuf>, String> {
-        Err(UNAVAILABLE.into())
+    pub fn pick_folder(start: &Path) -> Result<Option<PathBuf>, String> {
+        Ok(run(FOLDER, &[start.as_os_str()])?.into_iter().next())
     }
-    /// The standard open panel, through AppleScript. Cancel ends osascript with status 1.
     pub fn pick_image() -> Result<Option<PathBuf>, String> {
-        let script = r#"POSIX path of (choose file with prompt "Choose a photo" of type {"public.image"})"#;
-        match std::process::Command::new("osascript").args(["-e", script]).output() {
-            Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).lines().next().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from)),
-            Ok(_) => Ok(None),
-            Err(_) => Err("No file picker is available here.".into()),
-        }
+        Ok(run(IMAGE, &[])?.into_iter().next())
     }
 }
 

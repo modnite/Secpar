@@ -136,6 +136,13 @@ pub fn failed(handle: &Handle) -> bool {
     handle.lock().unwrap().failed
 }
 
+/// Whether [`callback`] will fill its rectangle, so that nothing under it has to be painted.
+pub fn covers(handle: &Handle) -> bool {
+    let shared = handle.lock().unwrap();
+    // Before the first frame it is not known yet; Direct3D is not asked.
+    !shared.failed && shared.gl.as_ref().is_some_and(|gl| gl.size != [0, 0])
+}
+
 pub fn callback(handle: Handle, rect: egui::Rect) -> egui::PaintCallback {
     #[cfg(windows)]
     if direct3d() {

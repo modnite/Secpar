@@ -45,6 +45,8 @@ struct Buffer {
     hurry: Hurry,
     /// The frame played just before the front of `pcm`.
     last: [f32; 2],
+    /// For an output that isn't at 48 kHz: its rate, the resampler, and the frames played before `pcm`.
+    resampler: Option<(u32, crate::mic::Kernel, VecDeque<[f32; 2]>)>,
     /// What went out last, up to 10 ms, for the microphone's echo canceller.
     played: Vec<f32>,
 }
@@ -190,7 +192,10 @@ impl Buffer {
             if self.queued_ms() < self.reserve_ms { return [0.; 2]; }
             self.refilling = false;
         }
-        if self.pcm.len() < 4 && !(self.playing && self.fill_gap(rate)) {
+        if rate != 48_000 { self.resample_to(rate); }
+        // The resampler also looks at frames after the one it plays.
+        let ahead = self.resampler.as_ref().map_or(2, |(_, kernel, _)| kernel.taps / 2 + 1);
+        if self.pcm.len() < ahead * 2 && !(self.playing && self.fill_gap(rate)) {
             if self.playing { self.ran_dry(rate); }
             return [0.; 2];
         }
@@ -206,7 +211,17 @@ impl Buffer {
         let t = self.position as f32;
         let at = |i: usize| [self.pcm[i * 2], self.pcm[i * 2 + 1]];
         let (a, b) = (at(0), at(1));
-        let out = if self.hurry == Hurry::No || self.pcm.len() < 6 {
+        let out = if let Some((_, kernel, past)) = &self.resampler {
+            let (from, to, part) = kernel.around(self.position);
+            let mut out = [0f32; 2];
+            let near = past.iter().copied().chain((0..).map(at));
+            for ((a, b), s) in from.iter().zip(to).zip(near) {
+                let weight = a + (b - a) * part;
+                out[0] += s[0] * weight;
+                out[1] += s[1] * weight;
+            }
+            out
+        } else if self.hurry == Hurry::No || self.pcm.len() < 6 {
             [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
         } else {
             // A straight line between samples would dull and brighten high notes in turn.
@@ -218,6 +233,7 @@ impl Buffer {
         while self.position >= 1.0 && self.pcm.len() >= 2 {
             self.last = [self.pcm.pop_front().unwrap(), self.pcm.pop_front().unwrap()];
             self.position -= 1.;
+            if let Some((_, _, past)) = &mut self.resampler { past.pop_front(); past.push_back(self.last); }
             if self.hurry == Hurry::Ending && self.position < 0.02 {
                 self.hurry = Hurry::No;
                 if rate == 48_000 { self.position = 0.; }
@@ -225,6 +241,12 @@ impl Buffer {
         }
         self.catch_up(rate);
         out
+    }
+    fn resample_to(&mut self, rate: u32) {
+        if self.resampler.as_ref().is_some_and(|(r, ..)| *r == rate) { return; }
+        let kernel = crate::mic::Kernel::new(48_000, rate);
+        let past = std::iter::repeat_n([0.; 2], kernel.taps / 2 - 1).collect();
+        self.resampler = Some((rate, kernel, past));
     }
 }
 /// The point at `t` between `a` and `b` on a smooth curve through all four.
@@ -245,14 +267,21 @@ pub struct Audio {
     #[cfg(target_os = "linux")]
     pulse: Option<pulse::Output>,
     failed: Arc<AtomicBool>,
+    /// The device it plays on, where [`default_output`] knows one.
+    device: Option<String>,
     output: String,
     received_packets: u64,
     decode_errors: u64,
 }
+/// The desktop's sound service has worked since Secpar started.
+#[cfg(target_os = "linux")]
+static HAD_SERVICE: AtomicBool = AtomicBool::new(false);
 impl Audio {
     pub fn new() -> Result<Self, String> {
         #[cfg(target_os = "linux")]
-        return Self::open_desktop_service().or_else(|pulse| {
+        return Self::open_desktop_service().inspect(|_| HAD_SERVICE.store(true, Ordering::Relaxed)).or_else(|pulse| {
+            // The service is restarting. Taking the sound card meanwhile would keep it from coming back.
+            if HAD_SERVICE.load(Ordering::Relaxed) { return Err(pulse); }
             Self::open_cpal().map_err(|alsa| format!("{pulse}. {alsa}"))
         });
         #[cfg(not(target_os = "linux"))]
@@ -264,7 +293,7 @@ impl Audio {
         let pulse = pulse::Output::open(buffer.clone())?;
         Ok(Self {
             decoder, buffer, _stream: None, pulse: Some(pulse),
-            failed: Arc::new(AtomicBool::new(false)), output: "PulseAudio / PipeWire desktop default".into(),
+            failed: Arc::new(AtomicBool::new(false)), device: None, output: "PulseAudio / PipeWire desktop default".into(),
             received_packets: 0, decode_errors: 0,
         })
     }
@@ -277,15 +306,24 @@ impl Audio {
             .map_err(|e| format!("No usable audio output format: {e}"))?;
         let format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
+        if config.channels == 0 || config.sample_rate == 0 {
+            return Err("Invalid audio output format".into());
+        }
         let output = format!("{} · {} Hz · {} channels", device.description()
             .map(|d| d.name().to_owned()).unwrap_or_else(|_| "System default".into()),
             config.sample_rate, config.channels);
         #[cfg(test)]
         eprintln!("Output format: {format}, channels {}, rate {}, buffer {:?}",config.channels,config.sample_rate,config.buffer_size);
-        if config.channels == 0 || config.sample_rate == 0 {
-            return Err("Invalid audio output format".into());
+        let mut opened = Err("No usable audio output format".into());
+        for rate in rates(config.sample_rate, cfg!(target_os = "macos")) {
+            opened = Self::open_at(&device, cpal::StreamConfig { sample_rate: rate, ..config.clone() }, format, &output);
+            if opened.is_ok() { break; }
         }
+        opened
+    }
+    fn open_at(device: &cpal::Device, config: cpal::StreamConfig, format: cpal::SampleFormat, output: &str) -> Result<Self, String> {
         let (decoder, buffer) = queue()?;
+        if config.sample_rate != 48_000 { buffer.lock().unwrap().resample_to(config.sample_rate); }
         let failed = Arc::new(AtomicBool::new(false));
         let stream = match format {
             cpal::SampleFormat::I8 => build::<i8>(&device, &config, buffer.clone(), failed.clone()),
@@ -311,7 +349,8 @@ impl Audio {
             #[cfg(target_os = "linux")]
             pulse: None,
             failed,
-            output,
+            device: device_id(device),
+            output: output.into(),
             received_packets: 0,
             decode_errors: 0,
         })
@@ -320,6 +359,18 @@ impl Audio {
         #[cfg(target_os = "linux")]
         if self.pulse.as_ref().is_some_and(pulse::Output::failed) { return true; }
         self.failed.load(Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    pub fn fail(&self) { self.failed.store(true, Ordering::Relaxed); }
+    /// Frames the device has taken so far.
+    pub fn rendered(&self) -> u64 { self.buffer.lock().unwrap().rendered_frames }
+    pub fn device(&self) -> Option<&str> { self.device.as_deref() }
+    /// One without a device, for tests.
+    #[cfg(test)]
+    pub fn silent() -> Self {
+        let (decoder, buffer) = queue().unwrap();
+        Audio { decoder, buffer, _stream: None, #[cfg(target_os = "linux")] pulse: None, failed: Default::default(),
+            device: None, output: "none".into(), received_packets: 0, decode_errors: 0 }
     }
     /// Counts only; never includes captured audio, credentials, or remote addresses.
     pub fn details(&self) -> String {
@@ -361,6 +412,20 @@ impl Audio {
         if v < 1. { pcm[..n * 2].iter_mut().for_each(|s| *s *= v); }
         self.buffer.lock().unwrap().push(&pcm[..n * 2]);
     }
+}
+/// The rates to open an output at, best first. macOS itself turns 48 kHz into what the device plays,
+/// also when that changes later.
+fn rates(device: u32, system_converts: bool) -> Vec<u32> {
+    if system_converts && device != 48_000 { vec![48_000, device] } else { vec![device] }
+}
+fn device_id(device: &cpal::Device) -> Option<String> {
+    // On Linux the sound service moves the stream by itself.
+    if cfg!(target_os = "linux") { return None; }
+    device.id().ok().map(|id| id.1)
+}
+/// The device the system plays on now.
+pub fn default_output() -> Option<String> {
+    device_id(&cpal::default_host().default_output_device()?)
 }
 fn queue() -> Result<(Decoder, Arc<Mutex<Buffer>>), String> {
     let decoder = Arc::new(Mutex::new(opus::Decoder::new(48_000, opus::Channels::Stereo).map_err(|_| "Could not start Opus decoder")?));
@@ -413,8 +478,7 @@ mod tests {
         fn play(&self) -> Heard {
             use secpar_stream::sound::{packet, pieces, Order};
             let (decoder, buffer) = queue().unwrap();
-            let mut player = Audio { decoder, buffer, _stream: None, #[cfg(target_os = "linux")] pulse: None,
-                failed: Default::default(), output: String::new(), received_packets: 0, decode_errors: 0 };
+            let mut player = Audio { decoder, buffer, ..Audio::silent() };
             let mut encoder = opus::Encoder::new(48000, opus::Channels::Stereo, opus::Application::LowDelay).unwrap();
             encoder.set_bitrate(opus::Bitrate::Bits(128_000)).unwrap();
             let (mut random, mut losing) = (7u64, 0u32);
@@ -555,12 +619,46 @@ mod tests {
         assert!(b.playing);
     }
     #[test]
-    fn resamples_stereo_and_downstream_can_mix_to_mono() {
+    fn other_rates_keep_the_tone_and_add_none() {
+        for (rate, hertz) in [(44_100, 440.), (44_100, 10_000.), (96_000, 1_000.), (96_000, 15_000.), (24_000, 1_000.)] {
+            let (mut b, mut out, mut sent) = (Buffer::default(), Vec::new(), 0);
+            for _ in 0..100 {
+                let pcm: Vec<f32> = (sent..sent + 480).flat_map(|i| {
+                    let s = (i as f64 * hertz * std::f64::consts::TAU / 48_000.).sin() as f32 * 0.5;
+                    [s, -s]
+                }).collect();
+                sent += 480;
+                b.push(&pcm);
+                if sent > 960 { for _ in 0..rate / 100 { out.push(b.frame(rate)); } }
+            }
+            assert!(out.iter().all(|s| s[0] == -s[1]), "left and right stay apart");
+            let out: Vec<f64> = out[rate as usize / 10..rate as usize * 9 / 10].iter().map(|s| s[0] as f64).collect();
+            let turn = |i: usize| i as f64 * hertz * std::f64::consts::TAU / rate as f64;
+            let part = |f: fn(f64) -> f64| 2. * out.iter().enumerate().map(|(i, s)| s * f(turn(i))).sum::<f64>() / out.len() as f64;
+            let (x, y) = (part(f64::sin), part(f64::cos));
+            let level = (x * x + y * y).sqrt();
+            assert!((0.49..=0.51).contains(&level), "{hertz} Hz at {rate} came out at {level}");
+            let rest = (out.iter().enumerate().map(|(i, s)| (s - x * turn(i).sin() - y * turn(i).cos()).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
+            assert!(rest < 0.005, "{hertz} Hz at {rate} got {rest} of rasp");
+        }
+    }
+    #[test]
+    fn another_rate_runs_dry_and_plays_on() {
         let mut b = Buffer::default();
-        b.push(&[0., 1., 1., 0., 0., 1., 1., 0.]);
-        assert_eq!(b.frame(96000), [0., 1.]);
-        assert_eq!(b.frame(96000), [0.5, 0.5]);
-        assert_eq!(b.frame(96000), [1., 0.]);
+        for _ in 0..3 {
+            b.push(&[0.5; 960]);
+            for _ in 0..600 { b.frame(44_100); }
+            assert_eq!(b.frame(44_100), [0., 0.]);
+        }
+        b.push(&vec![0.5; 48 * 80 * 2]);
+        for _ in 0..200 { b.frame(44_100); }
+        assert!((b.frame(44_100)[0] - 0.5).abs() < 0.01);
+    }
+    #[test]
+    fn only_a_system_that_converts_is_asked_for_48_khz() {
+        assert_eq!(rates(44_100, true), [48_000, 44_100]);
+        assert_eq!(rates(48_000, true), [48_000]);
+        assert_eq!(rates(44_100, false), [44_100]);
     }
 }
 

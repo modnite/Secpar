@@ -59,7 +59,12 @@ impl Capture {
         let (halt, tell) = (stop.clone(), problem.clone());
         let started = std::thread::Builder::new().name("secpar-cam".into()).spawn(move || {
             let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(error) = keep_sending(&mut out, &source, &halt, run) {
+            #[cfg(target_os = "macos")]
+            let allowed = crate::allowed::ask(crate::allowed::Device::Camera, || halt.load(Ordering::Relaxed) || out.feed.is_closed());
+            #[cfg(not(target_os = "macos"))]
+            let allowed = Ok(true);
+            let sent = allowed.and_then(|go| if go { keep_sending(&mut out, &source, &halt, run) } else { Ok(()) });
+            if let Err(error) = sent {
                 secpar_client::connlog::note("cam", "client", &error, 0);
                 *tell.lock().unwrap() = Some(error);
             }
@@ -411,19 +416,53 @@ fn run(out: &mut Out, source: &str, stop: &AtomicBool) -> Result<(), String> {
     }
 }
 
+/// The camera's own format that suits `size` best.
+#[cfg(not(target_os = "linux"))]
+fn native(id: SDL_CameraID, size: (u32, u32)) -> Option<SDL_CameraSpec> {
+    // SAFETY: the list and what it points to are one allocation of SDL's, copied and then freed.
+    let all: Vec<SDL_CameraSpec> = unsafe {
+        let mut count = 0;
+        let list = SDL_GetCameraSupportedFormats(id, &mut count);
+        if list.is_null() {
+            return None;
+        }
+        let all = std::slice::from_raw_parts(list, count.max(0) as usize).iter().map(|s| **s).collect();
+        sdl3_sys::stdinc::SDL_free(list.cast());
+        all
+    };
+    let formats: Vec<_> = all.iter().map(|s| (s.width, s.height, s.framerate_numerator as f32 / s.framerate_denominator.max(1) as f32)).collect();
+    best(&formats, size).map(|i| all[i])
+}
+
+/// Which of (width, height, pictures a second) to open for `size`: the smallest whose 16:9 part
+/// covers it, else the largest there is, then the rate nearest 30. The first of equal ones, as SDL
+/// lists the best kind first.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn best(formats: &[(i32, i32, f32)], size: (u32, u32)) -> Option<usize> {
+    let cost = |&(w, h, fps): &(i32, i32, f32)| {
+        let (_, _, cw, ch) = crop(w, h);
+        let short = cw < size.0 as i32 || ch < size.1 as i32;
+        let part = cw as i64 * ch as i64;
+        // Of sizes with the same middle, the one with least around it.
+        (short, if short { -part } else { part }, w as i64 * h as i64, ((fps - 30.).abs() * 100.) as i64)
+    };
+    (0..formats.len()).filter(|i| formats[*i].0 > 0 && formats[*i].1 > 0).min_by_key(|i| cost(&formats[*i]))
+}
+
 #[cfg(not(target_os = "linux"))]
 fn run_sdl(id: SDL_CameraID, out: &mut Out, stop: &AtomicBool) -> Result<(), String> {
     // SAFETY: every pointer SDL hands out is checked and released by its guard.
     let camera = unsafe {
-        // Ask for the size that is sent at 30; SDL picks the nearest the camera has.
-        let spec = SDL_CameraSpec {
+        // One of the camera's own formats: SDL would stretch any other to the size asked for, a 4:3
+        // picture too. Without a list SDL picks the nearest.
+        let spec = native(id, out.size).unwrap_or(SDL_CameraSpec {
             format: SDL_PIXELFORMAT_UNKNOWN,
             colorspace: Default::default(),
             width: out.size.0 as i32,
             height: out.size.1 as i32,
             framerate_numerator: 30,
             framerate_denominator: 1,
-        };
+        });
         let opened = SDL_OpenCamera(id, &spec);
         if opened.is_null() {
             let opened = SDL_OpenCamera(id, std::ptr::null());
@@ -750,6 +789,22 @@ fn run_from(source: &str, out: &mut Out, stop: &AtomicBool) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::crop;
+
+    #[test]
+    fn a_camera_opens_in_its_own_format() {
+        use super::best;
+        let hd = (1280, 720);
+        // 4:3 only: the largest, never a 16:9 size it does not have.
+        assert_eq!(best(&[(320, 240, 30.), (640, 480, 30.), (640, 480, 15.)], hd), Some(1));
+        assert_eq!(best(&[(1920, 1080, 30.), (1280, 720, 30.), (640, 480, 30.)], hd), Some(1));
+        assert_eq!(best(&[(1280, 720, 30.), (640, 480, 30.)], (1920, 1080)), Some(0));
+        assert_eq!(best(&[(3840, 2160, 30.), (1920, 1080, 30.), (640, 480, 30.)], hd), Some(1));
+        assert_eq!(best(&[(1280, 960, 30.), (1280, 720, 30.)], hd), Some(1));
+        // The rate, then the order they came in.
+        assert_eq!(best(&[(1280, 720, 10.), (1280, 720, 60.), (1280, 720, 30.), (1280, 720, 30.)], hd), Some(2));
+        assert_eq!(best(&[], hd), None);
+        assert_eq!(best(&[(0, 0, 30.)], hd), None);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

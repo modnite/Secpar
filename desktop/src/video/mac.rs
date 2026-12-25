@@ -3,6 +3,7 @@
 //! each frame comes back as limited-range NV12, the same picture the VA-API path hands to the
 //! renderer. Until this existed every Mac decoded H.264 in software on the decode thread.
 #![allow(non_upper_case_globals, non_snake_case)]
+use super::faults::{after_decode, create_may_pass, Reaction};
 use crate::picture::Picture;
 use secpar_stream::frame::Codec;
 use std::{ffi::c_void, ptr, sync::{Arc, Mutex}};
@@ -69,6 +70,7 @@ extern "C" {
         frame_refcon: *mut c_void, info_out: *mut u32) -> OSStatus;
     fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
     fn VTSessionSetProperty(session: *mut c_void, key: CFStringRef, value: CFTypeRef) -> OSStatus;
+    fn VTIsHardwareDecodeSupported(codec: u32) -> u8;
     fn VTSessionCopyProperty(session: *mut c_void, key: CFStringRef, allocator: CFAllocatorRef, out: *mut c_void) -> OSStatus;
 }
 #[link(name = "CoreVideo", kind = "framework")]
@@ -95,10 +97,23 @@ const NV12_VIDEO_RANGE: u32 = u32::from_be_bytes(*b"420v");
 const CF_NUMBER_SINT32: isize = 3;
 const LOCK_READ_ONLY: u64 = 1;
 const FRAME_DROPPED: u32 = 1 << 1;
-const BAD_DATA: OSStatus = -12909;
-const INVALID_SESSION: OSStatus = -12903;
+/// kCMVideoCodecType_HEVC
+const HEVC: u32 = u32::from_be_bytes(*b"hvc1");
 
-pub enum Failure { Invalid, Device }
+pub enum Failure {
+    Invalid,
+    Device,
+    /// The frame builds on a lost one.
+    Missing,
+    /// The hardware can't be had right now.
+    Busy,
+}
+
+/// Whether this Mac's hardware decodes HEVC. Without it VideoToolbox decodes on the processor.
+pub fn hevc_in_hardware() -> bool {
+    // SAFETY: a plain query, there since macOS 10.13.
+    unsafe { VTIsHardwareDecodeSupported(HEVC) != 0 }
+}
 
 /// What the output callback hands back for the frame being decoded.
 #[derive(Default)]
@@ -243,13 +258,18 @@ impl Hardware {
             CFRelease(attributes);
             CFRelease(shared);
             CFRelease(number);
-            if status != 0 || session.is_null() { return Err(Failure::Device); }
+            if status != 0 || session.is_null() {
+                eprintln!("video_decoder videotoolbox codec={codec:?} refused={status}");
+                return Err(if create_may_pass(status) { Failure::Busy } else { Failure::Device });
+            }
             self.session = session;
             VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
             let mut using: CFBooleanRef = ptr::null();
-            self.hardware = VTSessionCopyProperty(session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-                kCFAllocatorDefault, &mut using as *mut CFBooleanRef as *mut c_void) == 0
-                && !using.is_null() && { let yes = CFBooleanGetValue(using) != 0; CFRelease(using); yes };
+            let known = VTSessionCopyProperty(session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                kCFAllocatorDefault, &mut using as *mut CFBooleanRef as *mut c_void) == 0 && !using.is_null();
+            self.hardware = known && { let yes = CFBooleanGetValue(using) != 0; CFRelease(using); yes };
+            // Another program has the hardware: H.264 is lighter than HEVC on the processor.
+            if codec == Codec::Hevc && known && !self.hardware { self.close(); return Err(Failure::Busy); }
         }
         self.codec = codec;
         self.parameter_sets = sets;
@@ -293,16 +313,20 @@ impl Hardware {
             CFRelease(buffer);
             status
         };
-        match status {
-            0 => {}
-            // The session dies across sleep and display changes: start again at the next keyframe.
-            INVALID_SESSION => { self.close(); self.parameter_sets.clear(); return Err(Failure::Invalid); }
-            BAD_DATA => return Err(Failure::Invalid),
-            _ => return Err(Failure::Invalid),
-        }
         let mut slot = self.slot.lock().unwrap();
-        if slot.status == INVALID_SESSION { drop(slot); self.close(); self.parameter_sets.clear(); return Err(Failure::Invalid); }
-        if slot.status != 0 { return Err(Failure::Invalid); }
+        // The call's own status first, then the frame's.
+        let status = if status != 0 { status } else { slot.status };
+        match after_decode(status) {
+            Reaction::Fine => {}
+            Reaction::Missing => return Err(Failure::Missing),
+            Reaction::Reopen => {
+                drop(slot);
+                eprintln!("video_decoder videotoolbox status={status}, starting again at the next key frame");
+                self.close();
+                self.parameter_sets.clear();
+                return Err(Failure::Invalid);
+            }
+        }
         if slot.dropped { return Ok(None); }
         Ok(slot.picture.take())
     }

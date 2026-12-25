@@ -9,7 +9,19 @@
 //! smooth). Now the second picture of a pair waits for the next refresh. A picture is never held
 //! longer than that, and a standing backlog is trimmed so latency cannot creep up.
 use eframe::egui::Context;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod gate;
+#[cfg(target_os = "macos")]
+mod mac;
+mod meter;
+#[cfg(test)]
+mod order;
+pub use gate::nanos;
+use gate::{Gate, Turn};
+pub use meter::swapped;
 
 /// A held picture this long (in refreshes) means the stream runs a frame behind: skip one.
 /// One waiting picture is the cushion that absorbs the next late one, so it gets a few refreshes
@@ -19,8 +31,10 @@ use std::time::{Duration, Instant};
 pub const BEHIND_LIMIT: u32 = 6;
 
 pub struct Pacer {
+    /// Counts the display's refreshes (macOS).
+    gate: Option<Arc<Gate>>,
     #[cfg(target_os = "macos")]
-    link: Option<mac::Link>,
+    _link: mac::Clock,
     #[cfg(windows)]
     clock: Option<win::Clock>,
     last_tick: u64,
@@ -35,6 +49,7 @@ pub struct Pacer {
     left: usize,
 }
 
+#[derive(Debug, PartialEq)]
 pub enum Release {
     /// Show the front picture now, after dropping `skip` older ones. `again`: another one waits, ask after this long (None: nothing
     /// waits, or the display link wakes the window itself).
@@ -49,9 +64,15 @@ impl Pacer {
     pub fn new(ctx: &Context) -> Option<Self> {
         if !needed() { return None; }
         let _ = ctx;
+        #[cfg(target_os = "macos")]
+        let gate = Arc::new(Gate::default());
         Some(Self {
             #[cfg(target_os = "macos")]
-            link: mac::Link::start(ctx.clone()),
+            _link: mac::Clock::start(gate.clone(), ctx.clone()),
+            #[cfg(target_os = "macos")]
+            gate: Some(gate),
+            #[cfg(not(target_os = "macos"))]
+            gate: None,
             #[cfg(windows)]
             clock: win::Clock::start(),
             last_tick: 0,
@@ -62,64 +83,73 @@ impl Pacer {
     }
 
     pub fn paced_by_display(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        { self.link.is_some() }
         #[cfg(windows)]
         { self.clock.is_some() }
-        #[cfg(not(any(target_os = "macos", windows)))]
-        { false }
+        #[cfg(not(windows))]
+        { self.gate.is_some() }
+    }
+
+    /// For the decoder, which asks it whether a new picture needs a frame at once.
+    pub fn gate(&self) -> Option<Arc<Gate>> { self.gate.clone() }
+
+    /// What the pacing did since the last call, for the log.
+    pub fn report(&self) -> Option<String> {
+        let text = meter::report(self.gate.as_ref()?);
+        #[cfg(target_os = "macos")]
+        let text = format!("{text}, Rosetta {}, at latch {}", if mac::translated() { "yes" } else { "no" }, if mac::at_latch() { "yes" } else { "no" });
+        Some(text)
     }
 
     fn tick(&mut self) -> Option<u64> {
-        #[cfg(target_os = "macos")]
-        if let Some(link) = &self.link { return Some(link.ticks()); }
         #[cfg(windows)]
         if let Some(clock) = &mut self.clock { return Some(clock.ticks()); }
         None
     }
 
-    /// The refresh period: measured by the display link, else one stream frame at `fps`.
+    /// The refresh period: from the display's clock while it runs, else one stream frame at `fps`.
     fn period(&self, fps: u32) -> Duration {
-        #[cfg(target_os = "macos")]
-        if let Some(period) = self.link.as_ref().and_then(mac::Link::period) { return period; }
         #[cfg(windows)]
         if let Some(clock) = &self.clock { return clock.period(); }
+        if let Some(period) = self.gate.as_ref().and_then(|gate| gate.refresh(nanos(Instant::now()))) { return Duration::from_nanos(period); }
         Duration::from_secs_f64(1.0 / fps.clamp(24, 240) as f64)
     }
 
-    /// `waiting`: pictures decoded and not yet shown.
+    /// `waiting`: pictures decoded and not yet shown. Called with their queue locked.
     pub fn release(&mut self, waiting: usize, fps: u32) -> Release {
-        let now = Instant::now();
+        self.release_at(waiting, fps, Instant::now())
+    }
+
+    fn release_at(&mut self, waiting: usize, fps: u32, now: Instant) -> Release {
         self.count(now, waiting, self.period(fps));
         if waiting == 0 {
             self.behind = 0;
-            #[cfg(target_os = "macos")]
-            if let Some(link) = &self.link { link.wake(false); }
+            if let Some(gate) = &self.gate { gate.idle(); }
             return Release::Later(None);
         }
-        let fresh_refresh = match self.tick() {
-            Some(tick) => tick != self.last_tick,
-            // No display clock: a little under a refresh between two pictures.
-            None => self.released_at.is_none_or(|at| now.duration_since(at) >= self.period(fps).mul_f32(0.9)),
+        let turn = self.gate.as_ref().map(|gate| gate.turn(nanos(now)));
+        let fresh_refresh = match turn {
+            Some(Turn::Open) => true,
+            Some(Turn::Held) => return Release::Later(None),
+            _ => match self.tick() {
+                Some(tick) => std::mem::replace(&mut self.last_tick, tick) != tick,
+                // No display clock: a little under a refresh between two pictures.
+                None => self.released_at.is_none_or(|at| now.saturating_duration_since(at) >= self.period(fps).mul_f32(0.9)),
+            },
         };
-        if !fresh_refresh {
-            #[cfg(target_os = "macos")]
-            if let Some(link) = &self.link { link.wake(true); return Release::Later(None); }
-            return Release::Later(Some(self.next_refresh(fps, now)));
-        }
-        if let Some(tick) = self.tick() { self.last_tick = tick; }
+        if !fresh_refresh { return Release::Later(Some(self.next_refresh(fps, now))); }
         self.released_at = Some(now);
         let skip = self.skip(waiting);
         let left = waiting - 1 - skip;
-        #[cfg(target_os = "macos")]
-        if let Some(link) = &self.link {
-            link.wake(left > 0);
-            return Release::Now { skip, again: None };
+        if let Some(gate) = &self.gate {
+            let timed = turn != Some(Turn::Open);
+            meter::taken(gate, fps, timed, gate.released(left > 0));
+            if !timed { return Release::Now { skip, again: None }; }
         }
         Release::Now { skip, again: (left > 0).then(|| self.next_refresh(fps, now)) }
     }
 
-    /// How many older pictures to drop before showing one of `waiting`.
+    /// How many of the `waiting` pictures to drop before the one shown now. The one place that
+    /// decides it, for every kind of clock.
     fn skip(&mut self, waiting: usize) -> usize {
         // Still another picture waiting after this one: the stream is a frame behind the display.
         self.behind = if waiting > 1 { self.behind + 1 } else { 0 };
@@ -267,147 +297,5 @@ mod win {
     }
 }
 
-#[cfg(target_os = "macos")]
-mod mac {
-    //! CVDisplayLink: a callback at every refresh of the display, on its own thread.
-    use eframe::egui::Context;
-    use std::ffi::c_void;
-    use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc};
-    use std::time::Duration;
-
-    type CVDisplayLinkRef = *mut c_void;
-    type Callback = extern "C" fn(CVDisplayLinkRef, *const c_void, *const c_void, u64, *mut u64, *mut c_void) -> i32;
-    #[link(name = "CoreVideo", kind = "framework")]
-    extern "C" {
-        fn CVDisplayLinkCreateWithActiveCGDisplays(out: *mut CVDisplayLinkRef) -> i32;
-        fn CVDisplayLinkSetOutputCallback(link: CVDisplayLinkRef, callback: Callback, user: *mut c_void) -> i32;
-        fn CVDisplayLinkStart(link: CVDisplayLinkRef) -> i32;
-        fn CVDisplayLinkStop(link: CVDisplayLinkRef) -> i32;
-        fn CVDisplayLinkRelease(link: CVDisplayLinkRef);
-        fn CVDisplayLinkGetActualOutputVideoRefreshPeriod(link: CVDisplayLinkRef) -> f64;
-    }
-
-    struct Shared { ticks: AtomicU64, wake: AtomicBool, ctx: Context }
-
-    extern "C" fn on_refresh(_: CVDisplayLinkRef, _: *const c_void, _: *const c_void, _: u64, _: *mut u64, user: *mut c_void) -> i32 {
-        // SAFETY: `user` is the Arc<Shared> leaked in `start`, reclaimed only after the link stops.
-        let shared = unsafe { &*(user as *const Shared) };
-        shared.ticks.fetch_add(1, Ordering::Release);
-        if shared.wake.swap(false, Ordering::AcqRel) { crate::present::draw_once(&shared.ctx); }
-        0
-    }
-
-    pub struct Link { link: CVDisplayLinkRef, shared: *const Shared }
-    // SAFETY: CVDisplayLink is thread safe; Shared is Sync.
-    unsafe impl Send for Link {}
-    unsafe impl Sync for Link {}
-
-    impl Link {
-        pub fn start(ctx: Context) -> Option<Self> {
-            let shared = Arc::into_raw(Arc::new(Shared { ticks: AtomicU64::new(1), wake: AtomicBool::new(false), ctx }));
-            unsafe {
-                let mut link = std::ptr::null_mut();
-                if CVDisplayLinkCreateWithActiveCGDisplays(&mut link) != 0 || link.is_null() {
-                    drop(Arc::from_raw(shared));
-                    eprintln!("video_pacing display link unavailable, pacing by time");
-                    return None;
-                }
-                if CVDisplayLinkSetOutputCallback(link, on_refresh, shared as *mut c_void) != 0 || CVDisplayLinkStart(link) != 0 {
-                    CVDisplayLinkRelease(link);
-                    drop(Arc::from_raw(shared));
-                    eprintln!("video_pacing display link would not start, pacing by time");
-                    return None;
-                }
-                Some(Self { link, shared })
-            }
-        }
-        fn shared(&self) -> &Shared { unsafe { &*self.shared } }
-        pub fn ticks(&self) -> u64 { self.shared().ticks.load(Ordering::Acquire) }
-        /// Ask the next refresh to draw the window (a picture is waiting for it).
-        pub fn wake(&self, on: bool) { self.shared().wake.store(on, Ordering::Release); }
-        pub fn period(&self) -> Option<Duration> {
-            let seconds = unsafe { CVDisplayLinkGetActualOutputVideoRefreshPeriod(self.link) };
-            (seconds > 0.001 && seconds < 0.1).then(|| Duration::from_secs_f64(seconds))
-        }
-    }
-    impl Drop for Link {
-        fn drop(&mut self) {
-            unsafe {
-                // Stop waits for a callback in progress, so `shared` is free to go afterwards.
-                CVDisplayLinkStop(self.link);
-                CVDisplayLinkRelease(self.link);
-                drop(Arc::from_raw(self.shared));
-            }
-        }
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn pacer() -> Pacer {
-        Pacer {
-            #[cfg(target_os = "macos")]
-            link: None,
-            #[cfg(windows)]
-            clock: None,
-            last_tick: 0, released_at: None, behind: 0,
-            faster: false, came: 0, counted: None, left: 0,
-        }
-    }
-    #[test]
-    fn a_pair_of_pictures_is_shown_on_two_refreshes() {
-        let mut pace = pacer();
-        // The first asks for a frame for the second itself: nothing else draws one.
-        assert!(matches!(pace.release(2, 60), Release::Now { skip: 0, again: Some(_) }));
-        // The second of the pair, a moment later: held for the next refresh.
-        match pace.release(1, 60) { Release::Later(Some(wait)) => assert!(wait <= Duration::from_millis(15)), _ => panic!("shown twice in one refresh") }
-        std::thread::sleep(Duration::from_millis(16));
-        assert!(matches!(pace.release(1, 60), Release::Now { .. }));
-    }
-    #[test]
-    fn a_standing_backlog_is_trimmed() {
-        let mut pace = pacer();
-        let mut skipped = 0;
-        for _ in 0..(BEHIND_LIMIT * 2) {
-            pace.released_at = None;
-            if let Release::Now { skip: 1, again: None } = pace.release(2, 60) { skipped += 1; }
-        }
-        assert_eq!(skipped, 2);
-        pace.released_at = None;
-        assert!(matches!(pace.release(1, 60), Release::Now { skip: 0, again: None }));
-    }
-    /// What a 60 Hz display shows of pictures that come at `at` (ms): how many are skipped after the
-    /// first two seconds, and how many wait at most behind the one shown.
-    fn on_60hz(at: &[f64], keep: usize) -> (usize, usize) {
-        let (mut pace, start, refresh) = (pacer(), Instant::now(), 1000.0 / 60.0);
-        let (mut waiting, mut next, mut skipped, mut most) = (0, 0, 0, 0);
-        for n in 1..(at.last().unwrap() / refresh) as usize {
-            let now = n as f64 * refresh;
-            let settled = now > 2000.0;
-            while next < at.len() && at[next] <= now {
-                waiting += 1; next += 1;
-                if waiting > keep { waiting = keep; if settled { skipped += 1; } }
-                pace.count(start + Duration::from_secs_f64(at[next - 1] / 1000.0), waiting, Duration::from_secs_f64(refresh / 1000.0));
-            }
-            if waiting == 0 { pace.behind = 0; continue; }
-            let skip = pace.skip(waiting);
-            waiting -= 1 + skip;
-            if settled { skipped += skip; most = most.max(waiting); }
-        }
-        (skipped, most)
-    }
-    #[test]
-    fn a_60_fps_game_in_a_120_fps_stream_loses_nothing_to_jitter() {
-        // Every fifth picture misses its refresh and arrives together with the next.
-        let at: Vec<f64> = (0..600).map(|n| n as f64 * 1000.0 / 60.0 + if n % 5 == 0 { 20.0 } else { 4.0 }).collect();
-        assert_eq!(on_60hz(&at, 3).0, 0);
-    }
-    #[test]
-    fn a_true_120_fps_stream_shows_the_newest_on_60_hz() {
-        let at: Vec<f64> = (0..1200).map(|n| n as f64 * 1000.0 / 120.0 + 1.0).collect();
-        let (skipped, waiting) = on_60hz(&at, 3);
-        assert_eq!(waiting, 0, "nothing older is left for the next refresh");
-        assert!(skipped > 400);
-    }
-}
+mod tests;

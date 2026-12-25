@@ -63,11 +63,23 @@ jobs:
           for suffix in 2 3 4 5; do
             sudo ifconfig lo0 inet "127.0.0.$suffix" netmask 255.255.255.255 alias
           done
+      # openh264's assembly for Intel needs it; Apple Silicon's is built by the compiler.
+      - name: Install nasm
+        if: matrix.arch == 'x64'
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          command -v nasm || brew install nasm
+          nasm -v
       - name: Build and package
         run: |
           rustup target add "$TARGET"
           cargo build --release --locked --target "$TARGET" --manifest-path desktop/Cargo.toml
           CARGO_TARGET_DIR="/tmp/secpar-target/$TARGET" python3 desktop/package.py macos
+      - name: Check openh264's assembly
+        if: matrix.arch == 'x64'
+        run: sh scripts/check-openh264-asm.sh "$CARGO_TARGET_DIR/$TARGET/release"
       - name: Check the app's minimum macOS
         run: |
           binary="$CARGO_TARGET_DIR/$TARGET/release/secpar-desktop"
