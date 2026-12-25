@@ -40,8 +40,13 @@ const COUNTED_MIN_PACKETS: u32 = 200;
 /// With counts, loss alone (no queueing) only cuts above this; below it is radio loss that FEC
 /// and resends answer, and a lower rate wouldn't make it go away.
 pub const RANDOM_LOSS_CUT_PERMILLE: u32 = 100;
-/// Loss that heavy for this long is put to the test ([`Bitrate::full_unseen`]) with a cut to
-/// [`TEST_CUT`]; one that turned out random isn't tested again for [`TEST_AGAIN`].
+/// Loss above this for so long is put to the test ([`Bitrate::full_unseen`]) with a cut to
+/// [`TEST_CUT`]; one that turned out random isn't tested again for [`TEST_AGAIN`]. On a link too thin
+/// for 6 Mbps parity climbs with the loss until a third or more is lost, while a bad radio link
+/// stays well below: there the cut only made the picture stop for longer.
+/// Where packets queued in the last [`QUEUED_FOR`], [`RANDOM_LOSS_CUT_PERMILLE`] is enough.
+const TEST_ABOVE_PERMILLE: u32 = 250;
+const QUEUED_FOR: Duration = Duration::from_secs(20);
 const TEST_AFTER: Duration = Duration::from_millis(1_500);
 const TEST_CUT: f64 = 0.7;
 const TEST_AGAIN: Duration = Duration::from_secs(30);
@@ -70,6 +75,8 @@ const REPAIR_EASE_EVERY: Duration = Duration::from_secs(5);
 /// On a link that is already full they came on top of the video, were lost as well and were asked
 /// for again: more resent than sent, for good.
 const RESEND_SHARE: f64 = 0.2;
+/// And this part while nothing points to a full link: heavy radio loss needs more than a fifth.
+const RESEND_SHARE_FREE: f64 = 0.5;
 const RESEND_SAVED: Duration = Duration::from_millis(500);
 
 /// Full colour (4:4:4) is sent as a frame twice the picture's height, so it needs about twice the
@@ -266,6 +273,10 @@ pub struct Bitrate {
     series: Option<Series>,
     /// Since when loss has been heavy, and the cut that tests what it comes from.
     heavy_since: Option<Duration>,
+    /// Over 10% was lost in the last second.
+    lossy: bool,
+    /// Packets last queued.
+    queued_at: Option<Duration>,
     test: Option<Test>,
     test_after: Duration,
     /// A test found the link full: since when, and the bitrate before it.
@@ -341,6 +352,8 @@ impl Bitrate {
             queueing_ms: 0,
             series: None,
             heavy_since: None,
+            lossy: false,
+            queued_at: None,
             test: None,
             test_after: Duration::ZERO,
             full: None,
@@ -471,7 +484,7 @@ impl Bitrate {
         self.nacked.clear();
         self.queues.clear();
         (self.queue_bias, self.series) = (0, None);
-        (self.heavy_since, self.test, self.test_after, self.full) = (None, None, now, None);
+        (self.heavy_since, self.test, self.test_after, self.full, self.queued_at) = (None, None, now, None, None);
     }
 
     /// The queueing figure without what no cut changes. The client measures delay against the
@@ -577,10 +590,16 @@ impl Bitrate {
         }
     }
 
+    /// Packets queue, or so many are lost that a full link is the likely reason.
+    fn may_be_full(&self) -> bool {
+        self.congested || self.queueing_ms >= QUEUE_LINE_MS / 2 || self.heavy_since.is_some() || self.test.is_some() || self.full.is_some()
+    }
+
     /// Whether `bytes` the client asked for again may go out now, within [`RESEND_SHARE`]. One request
     /// may go over what is left, so a large frame isn't refused for good.
     pub fn may_resend(&mut self, now: Duration, bytes: usize) -> bool {
-        let per_second = self.t.kbps as f64 * 125.0 * RESEND_SHARE;
+        let share = if self.may_be_full() { RESEND_SHARE } else { RESEND_SHARE_FREE };
+        let per_second = self.t.kbps as f64 * 125.0 * share;
         let most = per_second * RESEND_SAVED.as_secs_f64();
         self.resend_left = (self.resend_left + per_second * now.saturating_sub(self.resend_at).as_secs_f64()).min(most);
         self.resend_at = now;
@@ -663,7 +682,7 @@ impl Bitrate {
         }
         // A cut that only tests where loss comes from says nothing yet.
         let tested = self.test.is_some_and(|t| t.at == now);
-        let strained = self.congested || self.queueing_ms >= QUEUE_LINE_MS / 2 || self.heavy_since.is_some();
+        let strained = self.may_be_full() || self.lossy;
         let allowed = self.share.report(self.t.kbps, self.remote, cut && !tested, strained);
         if allowed < self.t.kbps {
             self.t.kbps = allowed;
@@ -771,6 +790,7 @@ impl Bitrate {
         let queueing = (self.high_rtt >= 3 && !self.measures_queue) || self.high_queue >= 2;
         let congested = queueing || self.full_unseen(now, judged.then_some(loss), sum_expected, sum_lost);
         if queueing {
+            self.queued_at = Some(now);
             self.test = None; // no need to guess
         }
         self.congested = congested;
@@ -846,7 +866,9 @@ impl Bitrate {
     /// delivers as much as before, while loss that has nothing to do with the bitrate takes the same
     /// part of less. `loss` is None while there are too few packets to judge it.
     fn full_unseen(&mut self, now: Duration, loss: Option<u32>, sent: u32, lost: u32) -> bool {
-        let heavy = loss.is_some_and(|l| l > RANDOM_LOSS_CUT_PERMILLE);
+        let above = if self.queued_at.is_some_and(|t| now.saturating_sub(t) < QUEUED_FOR) { RANDOM_LOSS_CUT_PERMILLE } else { TEST_ABOVE_PERMILLE };
+        let heavy = loss.is_some_and(|l| l > above);
+        self.lossy = loss.map_or(self.lossy, |l| l > RANDOM_LOSS_CUT_PERMILLE);
         if heavy {
             self.heavy_since.get_or_insert(now);
         } else if loss.is_some() {
@@ -1016,13 +1038,16 @@ mod tests {
         };
         // One packet in fifty lost: all of them go out again.
         assert_eq!(sent(&mut b, 1_000, 2), 500 * 2 * 1200);
-        // A full link, where everything is asked for again and again.
+        // Everything asked for again and again: half the bitrate, and a fifth once the link looks full.
         let flood = sent(&mut b, 6_000, 40);
+        assert!((2_900_000..3_700_000).contains(&flood), "{flood} bytes in 5 s");
+        b.heavy_since = Some(ms(11_000));
+        let flood = sent(&mut b, 12_000, 40);
         assert!((1_100_000..1_600_000).contains(&flood), "{flood} bytes in 5 s");
         // A lost key frame larger than that goes out once the link has been quiet, and isn't paid off for long.
-        assert!(b.may_resend(ms(12_000), 400_000));
-        assert!(!b.may_resend(ms(12_100), 1_200));
-        assert!(b.may_resend(ms(12_600), 1_200));
+        assert!(b.may_resend(ms(18_000), 400_000));
+        assert!(!b.may_resend(ms(18_100), 1_200));
+        assert!(b.may_resend(ms(18_600), 1_200));
     }
 
     #[test]
