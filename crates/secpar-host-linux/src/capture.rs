@@ -175,7 +175,9 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
     for e in result.iter_mut().filter(|e| e.factory.starts_with("vah26")) {
         e.properties.push_str(&format!(" cpb-size={}", cpb_kbits(kbps)));
         if intel {
-            e.properties.push_str(&format!(" target-usage={}", target_usage(&options.preset)));
+            if let Some(usage) = target_usage(&options.preset) {
+                e.properties.push_str(&format!(" target-usage={usage}"));
+            }
         }
     }
     // SECPAR_ENCODER_PROPS="name=value ..." is appended to the encoder's properties (for tuning on a machine).
@@ -187,13 +189,15 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
     }
     result
 }
-/// The smallest buffer the VA encoders take: half a second. Below that they fall back to two seconds.
+/// Two seconds, the encoders' own choice for the bitrate they open with. A smaller one leaves less for
+/// key frames and sudden motion, so the picture gets worse at the same bitrate.
 fn cpb_kbits(kbps: u32) -> u32 {
-    kbps.div_ceil(2)
+    kbps * 2
 }
-/// Intel's scale for the preset: 1 is the best quality, 7 the fastest, as Windows hosts map them.
-fn target_usage(preset: &str) -> u32 {
-    match preset { "balanced" => 4, "quality" => 1, _ => 7 }
+/// Intel's scale for the preset: 1 is the best quality, 7 the fastest. The default preset leaves the
+/// encoder at its own setting: 7 looks worse at the same bitrate.
+fn target_usage(preset: &str) -> Option<u32> {
+    match preset { "balanced" => Some(4), "quality" => Some(1), _ => None }
 }
 /// The GPU of the plain `va…` elements is Intel's. AMD's driver reads the same number as a set of flags.
 fn intel_renders() -> bool {
@@ -1652,7 +1656,7 @@ mod tests {
             let mut capture = synthetic(VideoOptions { codecs: vec![codec.into()], fps: 60, ..sample_options() });
             let encoder = capture.pipeline.by_name("encoder").unwrap();
             assert_eq!(capture.encoder_name(), if codec == "hevc" { "vah265lpenc" } else { "vah264lpenc" });
-            assert_eq!(encoder.property::<u32>("cpb-size"), 4000, "half a second of 8 Mbps");
+            assert_eq!(encoder.property::<u32>("cpb-size"), 16_000, "two seconds of 8 Mbps");
             // A key frame when asked for, which these elements give only by starting over.
             let keys = |capture: &mut Capture, n: usize| (0..n).filter(|_| capture.next_frame(Duration::from_secs(1)).unwrap().unwrap().key).count();
             keys(&mut capture, 20);
@@ -1663,7 +1667,7 @@ mod tests {
             capture.request_keyframe();
             assert_eq!(keys(&mut capture, 10), 1, "{codec}");
             capture.set_bitrate(2000);
-            assert_eq!((encoder.property::<u32>("bitrate"), encoder.property::<u32>("cpb-size")), (2000, 1000));
+            assert_eq!((encoder.property::<u32>("bitrate"), encoder.property::<u32>("cpb-size")), (2000, 4000));
         }
     }
     #[test]
@@ -1706,12 +1710,12 @@ mod tests {
     }
     #[test]
     fn intel_gets_the_preset_and_the_buffer_follows_the_bitrate() {
-        assert_eq!(["fast", "balanced", "quality", ""].map(target_usage), [7, 4, 1, 7]);
+        assert_eq!(["fast", "balanced", "quality", ""].map(target_usage), [None, Some(4), Some(1), None]);
         let options = sample_options();
         let encoder = candidates(&options).into_iter().find(|e| e.factory == "vah264lpenc").unwrap();
-        assert!(encoder.properties.contains("cpb-size=4000"), "{}", encoder.properties);
+        assert!(encoder.properties.contains("cpb-size=16000"), "{}", encoder.properties);
         let lower = with_bitrate(&encoder, 2001);
-        assert!(lower.contains("bitrate=2001") && lower.contains("cpb-size=1001"), "{lower}");
+        assert!(lower.contains("bitrate=2001") && lower.contains("cpb-size=4002"), "{lower}");
         // The owner's choice keeps VA encoders together, the one for older GPUs first.
         let order: Vec<_> = candidates(&VideoOptions { encoder: "vaapi".into(), ..options }).iter().map(|e| e.factory).collect();
         assert_eq!(order[..3], ["vah264enc", "vah264lpenc", "vaapih264enc"]);
