@@ -156,7 +156,7 @@ impl Shared {
         true
     }
     /// A path-test PROBE's answer, to where it came from and marked the same way.
-    fn probe_reply_to(&self, to: SocketAddr, echo: &[u8]) {
+    fn probe_reply_to(&self, to: SocketAddr, echo: &[u8], relayed: bool) {
         let mut h = header(Type::Probe, 0);
         h.flags = secpar_stream::header::PATH_TEST;
         h.seq = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -164,7 +164,7 @@ impl Shared {
         reply[..8].copy_from_slice(&now_us().to_be_bytes());
         reply[8..].copy_from_slice(echo);
         let pkt = self.crypt.seal(Dir::HostToPhone, &h, &reply);
-        self.link.transmit(&self.socket, to, &pkt);
+        self.link.answer(&self.socket, to, &pkt, relayed);
     }
     fn probe_to(&self, peer: SocketAddr) {
         let mut h = header(Type::Probe, 0);
@@ -452,7 +452,7 @@ impl Stream {
             move |a: SocketAddr| {
                 if shared.upgrade().is_some_and(|s| !s.stop.load(Ordering::Relaxed)) {
                     eprintln!("secpar: stream: public address {a} after {} ms", gather_started.elapsed().as_millis());
-                    out.send(ServerMsg::StreamCand { c: a.to_string(), public: true, session: Some(session) });
+                    out.send(ServerMsg::StreamCand { c: a.to_string(), public: true, session: Some(session), relays: vec![] });
                 }
             }
         };
@@ -582,9 +582,6 @@ impl Stream {
                 let Some((h, p)) = rx_shared.crypt.open(Dir::PhoneToHost, pkt) else {
                     continue;
                 };
-                if relayed.is_some() {
-                    rx_shared.link.mark_relayed(from);
-                }
                 if h.typ != Type::Probe && *rx_shared.peer.lock().unwrap() != Some(from) {
                     continue;
                 }
@@ -596,12 +593,13 @@ impl Stream {
                 match h.typ {
                     Type::Probe if p.len() >= 16 && h.flags & secpar_stream::header::PATH_TEST != 0 => {
                         // A client timing another path: answer there, the stream stays put.
-                        rx_shared.probe_reply_to(from, &p[..8]);
+                        rx_shared.probe_reply_to(from, &p[..8], relayed.is_some());
                     }
                     // One that a slower path held up would move the stream back to it.
                     Type::Probe if p.len() >= 16 && probe_seq.is_none_or(|s| h.seq > s) => {
                         probe_seq = Some(h.seq);
-                        if rx_shared.peer.lock().unwrap().replace(from) != Some(from) {
+                        let other_way = rx_shared.link.arrived(from, relayed.is_some());
+                        if rx_shared.peer.lock().unwrap().replace(from) != Some(from) || other_way {
                             eprintln!("secpar: stream: device answered from {from} ({})", if relayed.is_some() { "relay" } else { "direct" });
                             rx_shared.link.on_path(&rx_shared.socket, from);
                         }
@@ -882,7 +880,7 @@ impl Stream {
                 tell: Arc::new(move |relayed| {
                     if let Some(shared) = told.upgrade() {
                         shared.link.punch([], PUNCH_FOR);
-                        out.send(ServerMsg::StreamCand { c: relayed.to_string(), public: false, session: None });
+                        out.send(ServerMsg::StreamCand { c: relayed.to_string(), public: false, session: None, relays: secpar_host_core::relay::times() });
                     }
                 }),
                 note: |m| eprintln!("secpar: {m}"),
@@ -1176,7 +1174,7 @@ mod tests {
 
         // the phone's first PROBE arrived as relayed data: replies go back the same way
         *shared.peer.lock().unwrap() = Some(phone);
-        assert!(shared.link.mark_relayed(phone));
+        assert!(shared.link.arrived(phone, true));
         shared.send(header(Type::Video, 1), b"video through the relay");
         let deadline = Instant::now() + Duration::from_secs(1);
         while server.relayed().is_empty() && Instant::now() < deadline {

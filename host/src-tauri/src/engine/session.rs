@@ -516,9 +516,6 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
             continue; // a late STUN answer
         }
         let Some((h, p)) = sh.crypt.open(Dir::PhoneToHost, pkt) else { continue };
-        if relayed.is_some() && sh.link.mark_relayed(from) {
-            crate::log::line(&format!("turn: phone {from} reached us through the relay"));
-        }
         last_rx = Instant::now();
         if sh.quiet.swap(false, Ordering::Relaxed) {
             sh.idr.store(true, Ordering::Relaxed);
@@ -529,12 +526,18 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                 // A client timing another path: answer there, the stream stays put.
                 let mut r = hdr(Type::Probe, 0);
                 r.flags = secpar_stream::header::PATH_TEST;
-                sh.send_to(from, r, &probe(u64::from_be_bytes(p[..8].try_into().unwrap())));
+                r.seq = sh.seq.fetch_add(1, Ordering::Relaxed);
+                let pkt = sh.crypt.seal(Dir::HostToPhone, &r, &probe(u64::from_be_bytes(p[..8].try_into().unwrap())));
+                sh.link.answer(&sh.sock, from, &pkt, relayed.is_some());
             }
             Type::Probe if p.len() >= 16 && probe_seq.is_none_or(|s| h.seq > s) => {
                 probe_seq = Some(h.seq);
+                let other_way = sh.link.arrived(from, relayed.is_some());
+                if other_way && relayed.is_some() {
+                    crate::log::line(&format!("turn: phone {from} reached us through the relay"));
+                }
                 let prev = sh.peer.lock().unwrap().replace(from);
-                if prev != Some(from) {
+                if prev != Some(from) || other_way {
                     crate::log::line(&format!("stream: phone at {from}{}", if prev.is_some() { " (moved)" } else { "" }));
                     sh.link.on_path(&sh.sock, from);
                 }
@@ -2336,7 +2339,7 @@ impl StreamSession {
             sh.ask_public(p.late_cands.then(|| -> Box<dyn Fn(SocketAddr) + Send + Sync> {
                 Box::new(move |a| {
                     crate::log::line(&format!("stream: public address {a} after {} ms", asked.elapsed().as_millis()));
-                    to(ServerMsg::StreamCand { c: a.to_string(), public: true, session: Some(session) });
+                    to(ServerMsg::StreamCand { c: a.to_string(), public: true, session: Some(session), relays: vec![] });
                 })
             }));
         }

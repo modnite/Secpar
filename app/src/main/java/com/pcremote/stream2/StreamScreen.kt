@@ -215,6 +215,7 @@ fun StreamScreen(
                 } },
                 guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
                 pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true,
+                relayPaths = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("relaypaths") == true,
                 camSpare = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("camspare") == true,
                 roams = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("roam") == true,
                 cam264 = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("cam264") == true,
@@ -316,7 +317,7 @@ fun StreamScreen(
             if (m is Msg.Access) AccessNotice.of(m)?.let { toolbar.notice = it }
             if (m is Msg.StreamCand) {
                 val of = m.session
-                if (!m.public) pipe?.addCandidate(m.c)
+                if (!m.public) pipe?.addCandidate(m.c, m.relays)
                 else if (of != null) {
                     if (hostPublic.size >= 16) hostPublic.removeAt(0)
                     hostPublic.add(of to m.c)

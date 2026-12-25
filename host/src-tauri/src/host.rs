@@ -102,7 +102,7 @@ impl Handlers for Host {
     }
 
     fn caps(&self) -> Vec<String> {
-        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe", "liverate", "latecand", "camspare", "roam"].map(String::from).to_vec();
+        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe", "relaypaths", "liverate", "latecand", "camspare", "roam"].map(String::from).to_vec();
         if crate::pen::available() {
             c.push("pen".into());
         }
@@ -637,7 +637,7 @@ impl Session for HostSession {
                             tell: Arc::new(move |relayed| {
                                 if let Some(sh) = told.upgrade() {
                                     sh.punch(std::iter::empty());
-                                    out.send(ServerMsg::StreamCand { c: relayed.to_string(), public: false, session: None });
+                                    out.send(ServerMsg::StreamCand { c: relayed.to_string(), public: false, session: None, relays: secpar_host_core::relay::times() });
                                 }
                             }),
                             note: crate::log::line,

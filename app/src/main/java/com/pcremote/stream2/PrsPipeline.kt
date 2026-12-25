@@ -49,6 +49,8 @@ class PrsPipeline(
     private val guestTurn: com.pcremote.remote.TurnServer? = null,
     /** The host answers path-test probes: a direct stream also opens the relay, unannounced, to time it. */
     pathProbe: Boolean = false,
+    /** The host answers those the way they came: a relayed stream looks for a shorter relayed way. */
+    relayPaths: Boolean = false,
     camSpare: Boolean = false,
     /** The computer waits out a change of networks. */
     private val roams: Boolean = false,
@@ -114,6 +116,8 @@ class PrsPipeline(
         }
         receiver = Receiver(sock, Crypt(Base64.decode(ready.key, Base64.DEFAULT), ready.session.toInt()), listener)
         receiver.pathTest = pathProbe
+        sock.relayPaths = relayPaths
+        guestTurn?.let { sock.near = it.near }
         receiver.roams = roams
         receiver.cam264 = cam264
         receiver.camSpare = camSpare
@@ -188,7 +192,10 @@ class PrsPipeline(
     }
 
     /** The host's relayed address (`stream.cand` from the host): talk relay-to-relay. */
-    fun addCandidate(c: String) {
+    fun addCandidate(c: String, relays: List<kotlinx.serialization.json.JsonArray> = emptyList()) {
+        if (relays.isNotEmpty()) sock.hostTimes = relays.take(16).mapNotNull { r ->
+            runCatching { (r[0] as kotlinx.serialization.json.JsonPrimitive).content to (r[1] as kotlinx.serialization.json.JsonPrimitive).content.toInt() }.getOrNull()
+        }.toMap()
         val a = StunMsg.parseHostPort(c) ?: return
         Log.i(TAG, "host candidate $c")
         sock.addHostRelay(a)

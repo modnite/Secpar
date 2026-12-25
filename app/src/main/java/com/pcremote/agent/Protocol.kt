@@ -145,6 +145,8 @@ sealed interface Msg {
         val public: Boolean = false,
         /** The stream it belongs to, from the computer: it may arrive before that stream's [StreamReady]. */
         val session: Long? = null,
+        /** With the computer's relay: `[ip:port, ms]` for the community relays near it. */
+        val relays: List<kotlinx.serialization.json.JsonArray> = emptyList(),
     ) : Msg
     @Serializable @SerialName("remote") data class Remote(val url: String, val dev: String, val ticket: String) : Msg
     @Serializable @SerialName("stream.stop") data object StreamStop : Msg

@@ -104,6 +104,15 @@ The phone stores it with the paired PC.
 Carrier NATs can give the same PC (or phone) a different public IP for different destinations. A TURN permission is per exact IP, so the relay must talk relay-to-relay. Cloudflare routes that internally.
 - **Phone:** without an authenticated packet for as long as above, the phone allocates (below) and sends `stream.cand` with its relayed address. If a direct path was found meanwhile, the allocation stays open unannounced, to time the relay. Reached through the Worker, the phone fetches its credentials before it asks for the stream, and keeps them for an hour per computer.
 - **Back to direct:** while the stream is relayed (through either side's relay) and the host lists `pathprobe`, the phone sends a path-test PROBE to each of the host's own candidates every second, every 5 s once ten rounds went unanswered. An address that answers three rounds in a row, with a median at most 30 % or 15 ms over the relay's, takes over.
+- **The shorter relayed way:** each end picks its relay by its own half of the way, and the first path to
+  answer gets the stream. On hosts that list `relaypaths` (they answer a path test the way it came), a
+  relayed client also tests the other relayed ways, every second at first and then every five: the
+  host's relay straight, and the host's own addresses through its own relay. One that is 15 ms or more
+  shorter by the middle of five round trips takes over. With its relay's `stream.cand` the host sends
+  `relays`: `[ip:port, ms]` for the community relays near it. When a community relay promises a whole
+  way 15 ms shorter than the stream has, the client opens it beside its own, tests it for 20 s, and moves
+  if it holds. A community relay may be at most 5 ms slower than Secpar's to be picked at the start (25
+  before 4.4.4).
 - **Leaving a direct path that loses packets:** while a direct path outside the local network loses 1% or
   more, the client sends the same path-test PROBE over it and over its relay five times a second. After a
   minute with at least 2% loss, pictures that resends could not save, and a relay that is clearly cleaner

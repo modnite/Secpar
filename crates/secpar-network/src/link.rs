@@ -166,9 +166,11 @@ impl Link {
         self.via_relay.lock().unwrap().contains(peer)
     }
 
-    /// Records that `peer` reached us through the relay; true the first time.
-    pub fn mark_relayed(&self, peer: SocketAddr) -> bool {
-        self.via_relay.lock().unwrap().insert(peer)
+    /// The device talks to us from `peer` now, over our relay or straight. The same address can come
+    /// in both ways, and once it had used the relay it was answered there for good. True when that changed.
+    pub fn arrived(&self, peer: SocketAddr, relayed: bool) -> bool {
+        let mut via = self.via_relay.lock().unwrap();
+        if relayed { via.insert(peer) } else { via.remove(&peer) }
     }
 
     /// `addr` is the device's own relay address (it sends one as `stream.cand`).
@@ -194,6 +196,17 @@ impl Link {
             }
         }
         self.marks.send(sock, Class::of(pkt), || sock.send_to(pkt, to).is_ok())
+    }
+
+    /// Sends a sealed packet back the way one from `to` came, whichever way the stream goes.
+    pub fn answer(&self, sock: &UdpSocket, to: SocketAddr, pkt: &[u8], relayed: bool) -> bool {
+        match (self.turn(), to) {
+            (Some(t), SocketAddr::V4(v4)) if relayed => {
+                t.send_raw(sock, &t.wrap(v4, pkt));
+                true
+            }
+            _ => sock.send_to(pkt, to).is_ok(),
+        }
     }
 
     /// The device answered from `peer`: the stream goes there from now on.
@@ -661,7 +674,7 @@ mod tests {
         let peer = sa("203.0.113.9:4000");
         link.punch([peer], Duration::from_secs(5));
         assert!(open().is_some());
-        link.mark_relayed(peer);
+        link.arrived(peer, true);
 
         // One renewal gets no answer to any of its three sends.
         mood.store(1, Relaxed);
@@ -739,8 +752,10 @@ mod tests {
         let data = Msg::new(0x0017).add(0x0012, xor_addr(match peer { SocketAddr::V4(v) => v, _ => unreachable!() })).add(0x0013, b"pkt".to_vec()).encode(None);
         let (from, d) = link.unwrap(server.addr, &data).unwrap();
         assert_eq!((from, d.as_deref()), (peer, Some(&b"pkt"[..])));
-        assert!(link.mark_relayed(from));
-        assert!(!link.mark_relayed(from), "only the first one is news");
+        assert!(link.arrived(from, true));
+        assert!(!link.arrived(from, true), "only the first one is news");
+        assert!(link.arrived(from, false) && !link.is_relayed(&from), "it came straight: answered there");
+        assert!(!link.arrived(from, false) && link.arrived(from, true));
         assert!(link.unwrap(direct.local_addr().unwrap(), b"x").unwrap().1.is_none(), "other sources are direct");
 
         // replies to that peer go to the server, as ChannelData (bound by the permit) or a Send indication

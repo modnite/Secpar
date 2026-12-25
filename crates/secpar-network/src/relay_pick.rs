@@ -3,12 +3,13 @@
 //! Every candidate gets a STUN Binding request (relays answer them without credentials) and the
 //! round trip decides. A community relay is used when it answers and is about as close as
 //! Secpar's own; Secpar's relay is the fallback, so a slow volunteer never makes a stream worse.
+//! That is only this end's half of the way: a running stream compares whole round trips and moves.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// How much slower than Secpar's relay a community relay may be and still be picked.
-pub const SLACK: Duration = Duration::from_millis(25);
+pub const SLACK: Duration = Duration::from_millis(5);
 
 /// The index to use, from each candidate's kind and round trip (None: no answer).
 /// The nearest community relay within [`SLACK`] of Secpar's, else Secpar's, else any that answered.
@@ -74,9 +75,14 @@ pub fn pick(candidates: &[(SocketAddr, bool)], wait: Duration) -> Option<usize> 
     if candidates.len() <= 1 {
         return (!candidates.is_empty()).then_some(0);
     }
+    pick_timed(candidates, wait).0
+}
+
+/// [`pick`], with each candidate's round trip.
+pub fn pick_timed(candidates: &[(SocketAddr, bool)], wait: Duration) -> (Option<usize>, Vec<Option<Duration>>) {
     let addrs: Vec<SocketAddr> = candidates.iter().map(|c| c.0).collect();
     let rtts = ping(&addrs, wait);
-    choose(&candidates.iter().zip(rtts).map(|((_, c), r)| (*c, r)).collect::<Vec<_>>())
+    (choose(&candidates.iter().zip(&rtts).map(|((_, c), r)| (*c, *r)).collect::<Vec<_>>()), rtts)
 }
 
 #[cfg(test)]
@@ -90,7 +96,8 @@ mod tests {
     #[test]
     fn a_close_community_relay_wins_and_a_far_one_loses() {
         assert_eq!(choose(&[(false, ms(30)), (true, ms(12)), (true, ms(40))]), Some(1));
-        assert_eq!(choose(&[(false, ms(30)), (true, ms(50))]), Some(1), "within the slack");
+        assert_eq!(choose(&[(false, ms(30)), (true, ms(35))]), Some(1), "within the slack");
+        assert_eq!(choose(&[(false, ms(30)), (true, ms(36))]), Some(0));
         assert_eq!(choose(&[(false, ms(30)), (true, ms(80))]), Some(0));
         assert_eq!(choose(&[(false, None), (true, ms(120))]), Some(1));
         assert_eq!(choose(&[(true, None), (false, None)]), Some(1));

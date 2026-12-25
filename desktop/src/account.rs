@@ -1960,7 +1960,7 @@ impl Api {
             match self.call(Method::POST, "/v1/devices/relay", None).await {
                 Ok(v) => {
                     let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
-                    let turn = (|| Some(secpar_client::session::GuestTurn { server: text("server")?, user: text("username")?, pass: text("credential")?, fallback: None }))();
+                    let turn = (|| Some(secpar_client::session::GuestTurn { server: text("server")?, user: text("username")?, pass: text("credential")?, fallback: None, near: vec![] }))();
                     if let Some(turn) = turn {
                         connlog::note("account", "guest_turn", &format!("relay credentials on try {attempt}"), ms(started));
                         let community = community_relays(&v);
@@ -2059,7 +2059,7 @@ fn community_relays(v: &serde_json::Value) -> Vec<secpar_client::session::GuestT
         .filter_map(|r| {
             let text = |k: &str| r[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
             let server = text("server").filter(|s| s.parse::<std::net::SocketAddrV4>().is_ok())?;
-            Some(secpar_client::session::GuestTurn { server, user: text("username")?, pass: text("credential")?, fallback: None })
+            Some(secpar_client::session::GuestTurn { server, user: text("username")?, pass: text("credential")?, fallback: None, near: vec![] })
         })
         .collect()
 }
@@ -2070,12 +2070,13 @@ fn nearest_relay(secpar: secpar_client::session::GuestTurn, community: Vec<secpa
     let Some(addr) = secpar.server.to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4())) else { return (secpar, false) };
     let mut all = vec![(addr, false)];
     all.extend(community.iter().filter_map(|t| t.server.parse().ok().map(|a| (a, true))));
-    match secpar_network::relay_pick::pick(&all, std::time::Duration::from_millis(600)) {
-        Some(i) if i > 0 => match community.into_iter().filter(|t| t.server.parse::<std::net::SocketAddr>().is_ok()).nth(i - 1) {
-            Some(t) => (secpar_client::session::GuestTurn { fallback: Some(Box::new(secpar)), ..t }, true),
-            None => (secpar, false),
-        },
-        _ => (secpar, false),
+    let community: Vec<_> = community.into_iter().filter(|t| t.server.parse::<std::net::SocketAddr>().is_ok()).collect();
+    let (picked, times) = secpar_network::relay_pick::pick_timed(&all, std::time::Duration::from_millis(600));
+    // The others stay at hand: one of them can be nearer to the computer.
+    let near: Vec<_> = community.iter().zip(&times[1..]).filter_map(|(t, rtt)| Some((t.clone(), rtt.as_ref()?.as_millis().min(u16::MAX as u128) as u16))).collect();
+    match picked.filter(|i| *i > 0).and_then(|i| community.into_iter().nth(i - 1)) {
+        Some(t) => (secpar_client::session::GuestTurn { fallback: Some(Box::new(secpar)), near, ..t }, true),
+        None => (secpar_client::session::GuestTurn { near, ..secpar }, false),
     }
 }
 /// A username as the server expects it: trimmed, one leading @ removed, lower case. Only letters,

@@ -173,6 +173,9 @@ pub struct GuestTurn {
     pub pass: String,
     /// Secpar's own relay, when this is a community one: that can fill up or stop at any moment.
     pub fallback: Option<Box<GuestTurn>>,
+    /// The community relays that answered, with their round trips in ms: a running stream may find
+    /// one of them on a shorter way to the computer.
+    pub near: Vec<(GuestTurn, u16)>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -201,6 +204,8 @@ struct Packet {
     data: Vec<u8>,
     from: SocketAddr,
     relayed: bool,
+    /// Which of our two relays it came through.
+    slot: usize,
 }
 /// Packets between the reader thread and the session. When the queue is full they are dropped on
 /// this device, which looks like loss on the network from outside.
@@ -229,7 +234,9 @@ impl Queue {
 }
 struct Peer {
     socket: Arc<UdpSocket>,
-    turn: Arc<Mutex<Option<Arc<Turn>>>>,
+    /// Our relay, and room for another beside it while the stream moves; `slot` is the one in use.
+    turns: [relay::Slot; 2],
+    slot: usize,
     targets: Vec<SocketAddr>,
     confirmed: Option<(SocketAddr, bool)>,
     live: Arc<AtomicBool>,
@@ -255,9 +262,9 @@ impl Peer {
         // was descheduled, and that loss on this machine looked like loss on the link.
         let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(4 << 20);
         let socket = Arc::new(socket);
-        let turn = Arc::new(Mutex::new(None::<Arc<Turn>>));
+        let turns: [relay::Slot; 2] = Default::default();
         let live = Arc::new(AtomicBool::new(true));
-        let (s, t, l) = (socket.clone(), turn.clone(), live.clone());
+        let (s, t, l) = (socket.clone(), turns.clone(), live.clone());
         let (packets, rx) = Queue::new(1024);
         let queue = packets.clone();
         let gaps = Arc::new(Mutex::new(crate::gaps::Gaps::default()));
@@ -280,18 +287,20 @@ impl Peer {
                         continue;
                     }
                 }
-                let relay = t.lock().unwrap().clone();
-                let packet = if let Some(t) = relay.filter(|t| t.server == from) {
+                let relay = |slot: usize| t[slot].lock().unwrap().clone().filter(|t| t.server == from).map(|t| (slot, t));
+                let packet = if let Some((slot, t)) = relay(0).or_else(|| relay(1)) {
                     t.on_packet(&b[..n]).map(|(peer, data)| Packet {
                         data,
                         from: peer.into(),
                         relayed: true,
+                        slot,
                     })
                 } else if n > 0 && b[0] >> 4 == 1 {
                     Some(Packet {
                         data: b[..n].to_vec(),
                         from,
                         relayed: false,
+                        slot: 0,
                     })
                 } else {
                     None
@@ -307,7 +316,8 @@ impl Peer {
         (
             Self {
                 socket,
-                turn,
+                turns,
+                slot: 0,
                 targets: vec![],
                 confirmed: None,
                 live,
@@ -326,12 +336,24 @@ impl Peer {
         if let Some(q) = &self.asked {
             *q.lock().unwrap() = ask_public(&self.socket);
         }
-        self.turn.lock().unwrap().take();
+        for t in &self.turns {
+            t.lock().unwrap().take();
+        }
+    }
+    fn turn(&self) -> Option<Arc<Turn>> {
+        self.turns[self.slot].lock().unwrap().clone()
+    }
+    /// Lets go of the relay in `slot`, and of its address there.
+    fn close(&self, slot: usize) {
+        if let Some(t) = self.turns[slot].lock().unwrap().take() {
+            let socket = self.socket.clone();
+            std::thread::spawn(move || t.refresh(&socket, 0));
+        }
     }
     /// The route the stream uses from now on.
     fn on_route(&mut self, addr: SocketAddr, via: bool) {
         self.confirmed = Some((addr, via));
-        let relay = via.then(|| self.turn.lock().unwrap().as_ref().map(|t| t.server)).flatten();
+        let relay = via.then(|| self.turn().map(|t| t.server)).flatten();
         self.marks.path(&self.socket, addr, relay);
     }
     fn send(&self, b: &[u8]) {
@@ -342,7 +364,7 @@ impl Peer {
         }
     }
     fn send_out(&self, b: &[u8]) {
-        let turn = self.turn.lock().unwrap().clone();
+        let turn = self.turn();
         let targets = self
             .confirmed
             .map(|p| vec![p])
@@ -360,14 +382,19 @@ impl Peer {
     }
     /// One packet on one route: `via` true goes through our relay.
     fn send_on(&self, b: &[u8], addr: SocketAddr, via: bool) {
-        if !via {
+        self.send_way(b, (addr, via.then_some(self.slot)));
+    }
+    fn send_way(&self, b: &[u8], (addr, via): relay::Way) {
+        let Some(slot) = via else {
             lan_access::sent(addr, self.socket.send_to(b, addr));
-        } else if let (Some(t), SocketAddr::V4(to)) = (self.turn.lock().unwrap().clone(), addr) {
+            return;
+        };
+        if let (Some(t), SocketAddr::V4(to)) = (self.turns[slot].lock().unwrap().clone(), addr) {
             t.send_raw(&self.socket, &t.wrap(to, b));
         }
     }
     fn permit(&self) {
-        if let Some(t) = self.turn.lock().unwrap().clone() {
+        if let Some(t) = self.turn() {
             let s = self.socket.clone();
             let targets: Vec<_> = self
                 .targets
@@ -387,10 +414,8 @@ impl Peer {
 impl Drop for Peer {
     fn drop(&mut self) {
         self.live.store(false, Ordering::Relaxed);
-        if let Some(t) = self.turn.lock().unwrap().take() {
-            let socket = self.socket.clone();
-            std::thread::spawn(move || t.refresh(&socket, 0));
-        }
+        self.close(0);
+        self.close(1);
         if let Some(r) = self.reader.take() {
             let _ = r.join();
         }
@@ -631,6 +656,15 @@ pub const RIDE_OUT: Duration = Duration::from_secs(20);
 /// A control connection that says nothing for this long, though it is asked every 10 s, is dead.
 const CONTROL_SILENT: Duration = Duration::from_secs(25);
 
+/// Another relay beside ours, to see if the way over it is shorter. Tried once a stream.
+enum Second {
+    No,
+    Opening,
+    /// Its address, until when it has time to prove itself, and whether the stream uses it now.
+    Open(SocketAddrV4, Instant, Arc<AtomicBool>),
+    Done,
+}
+
 /// A control message, dropped while the control connection is coming back under the stream.
 async fn ctl(socket: &mut control::Socket, down: bool, value: Value) -> Result<(), String> {
     if down { return Ok(()); }
@@ -821,6 +855,14 @@ pub async fn run_with(
     // Timing the other path (direct or relay) against the current one; hosts listing `pathprobe`
     // answer test probes without moving the stream.
     let path_test = conn.caps.iter().any(|c| c == "pathprobe");
+    // The other relayed ways, on hosts that answer each test the way it came (`relaypaths`).
+    let relay_paths = conn.caps.iter().any(|c| c == "relaypaths");
+    let (mut ways, mut ways_at) = (relay::WayTimes::default(), Instant::now());
+    // The computer's round trips to the community relays, and one of those opened beside ours.
+    let (mut host_times, mut second) = (Vec::<(String, u16)>::new(), Second::No);
+    let mut closing = None::<(usize, Instant)>;
+    let mut second_used = Arc::new(AtomicBool::new(false));
+    let (second_tx, mut second_rx) = mpsc::channel::<Option<SocketAddrV4>>(1);
     // Our relay's address, and whether the host was told: not while a direct path works.
     let (mut own_relay, mut relay_offered) = (None::<SocketAddrV4>, false);
     let mut ready_at: Option<Instant> = None;
@@ -1036,7 +1078,9 @@ pub async fn run_with(
                             test_at=Instant::now()-Duration::from_secs(60);
                         }
                     },
-                    "stream.cand"=>if let Some(c)=v["c"].as_str().and_then(|s|s.parse::<SocketAddr>().ok()).filter(SocketAddr::is_ipv4){if host_relays.len()<32 && !host_relays.contains(&c){host_relays.push(c);}if peer.targets.len()<32 && !peer.targets.contains(&c){crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"turn","host_candidate",0);peer.targets.push(c);peer.permit();}},
+                    "stream.cand"=>{if let Some(list)=v["relays"].as_array() {
+                        host_times=list.iter().take(16).filter_map(|r|Some((r[0].as_str()?.to_string(),r[1].as_u64()?.min(u16::MAX as u64) as u16))).collect();
+                    }if let Some(c)=v["c"].as_str().and_then(|s|s.parse::<SocketAddr>().ok()).filter(SocketAddr::is_ipv4){if host_relays.len()<32 && !host_relays.contains(&c){host_relays.push(c);}if peer.targets.len()<32 && !peer.targets.contains(&c){crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"turn","host_candidate",0);peer.targets.push(c);peer.permit();}}},
                     "stream.displays"=>events.emit(Event::Displays(v))?,
                     "rumble"=>if let Some(slot)=v["id"].as_u64().and_then(|i|rumble.get_mut(i as usize)){
                         *slot=(v["lo"].as_u64().unwrap_or(0).min(255) as u8,v["hi"].as_u64().unwrap_or(0).min(255) as u8);
@@ -1085,7 +1129,7 @@ pub async fn run_with(
                 stats_bytes=stats_bytes.saturating_add(packet.data.len() as u64);
                 let route=Some((packet.from,packet.relayed));
                 let test_reply=h.typ==Type::Probe && h.flags & secpar_stream::header::PATH_TEST!=0;
-                if !test_reply && peer.confirmed!=route && switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(2)) {peer.on_route(packet.from,packet.relayed);rtt_least=u16::MAX;paths=PathTimes::default();direct_paths=Default::default();lossy.moved();left_path=None;crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if packet.relayed{"relay"}else{"direct"},start.elapsed().as_millis() as u64);events.emit(Event::Status(if relayed_by(&host_relays,(packet.from,packet.relayed)){"Relay"}else{"Direct"}.into()))?;}
+                if !test_reply && peer.confirmed!=route && switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(2)) {peer.on_route(packet.from,packet.relayed);rtt_least=u16::MAX;paths=PathTimes::default();direct_paths=Default::default();ways=Default::default();lossy.moved();left_path=None;crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if packet.relayed{"relay"}else{"direct"},start.elapsed().as_millis() as u64);events.emit(Event::Status(if relayed_by(&host_relays,(packet.from,packet.relayed)){"Relay"}else{"Direct"}.into()))?;}
                 // An answer to a path test says nothing about this path: a relay that still answered kept the
                 // stream on a direct path that was gone.
                 if !test_reply {last_packet=Instant::now();if !packet.relayed {lan_access::worked(packet.from);}}
@@ -1125,7 +1169,7 @@ pub async fn run_with(
                             else{events.emit(Event::Audio{sound,received_at:Instant::now()})?;}
                         }
                     },
-                    Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{let ms=((now-echo)/1000).min(u16::MAX as u64) as u16;if !packet.relayed && peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)){if !host_relays.contains(&packet.from){direct_paths.answer(packet.from,ms);}}else if packet.relayed{paths.other(ms);}}},
+                    Type::Probe if plain.len()>=16 && test_reply=>{let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{let ms=((now-echo)/1000).min(u16::MAX as u64) as u16;if !packet.relayed && peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)){if !host_relays.contains(&packet.from){direct_paths.answer(packet.from,ms);}else{ways.answer((packet.from,None),ms);}}else if packet.relayed{if peer.confirmed.is_some_and(|c|relayed_by(&host_relays,c)){ways.answer((packet.from,Some(packet.slot)),ms);}else{paths.other(ms);}}}},
                     Type::Probe if plain.len()>=16=>{peer_t=u64::from_be_bytes(plain[..8].try_into().unwrap());let echo=u64::from_be_bytes(plain[8..16].try_into().unwrap());let (sent,lost)=up_loss.on_answer(&plain[16..]);if let Some(change)=peer.marks.report(&peer.socket,sent,lost) {marks_note(&conn.computer.id,change);}if let Some(again)=inputs.on_answer(&plain[16..],Instant::now()){emit(r,&peer,Type::Input,again)?;}let now=start.elapsed().as_micros() as u64;if echo>0 && now>=echo{rtt=((now-echo)/1000).min(u16::MAX as u64) as u16;rtt_known=true;rtt_least=rtt_least.min(rtt);rtt_window.add(now-echo);cam_spares.answer(Instant::now(),sent,lost);if cam_feed.is_some() {
                         let rate=cam_rate.get_or_insert_with(||camera::Rate::new(cam_local,Instant::now()));
                         let before=rate.step();let step=rate.answer(Instant::now(),sent,lost,rtt);cam_video|=conn.caps.iter().any(|c|c=="cam264")&&camera::as_video(cam_local,step);let video=cam_video;crate::camera::set(step,video);
@@ -1151,12 +1195,21 @@ pub async fn run_with(
                         // Lost under the stream: get another, and tell the host its address.
                         crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"turn","lost",start.elapsed().as_millis() as u64);
                         turn_started=false;turn_after=Some(Instant::now()+Duration::from_secs(2));relay_offered=false;
+                        if matches!(second,Second::Open(..)) {second=Second::Done;peer.close(1-peer.slot);}
                         if peer.confirmed.is_some_and(|c|c.1) {peer.confirmed=None;probe_at=Instant::now()-Duration::from_secs(1);}
                     }
                     (None,None) if turn_tries>0=>{turn_tries-=1;turn_started=false;turn_after=Some(Instant::now()+Duration::from_secs(20));}
                     _=>{}
                 }
                 own_relay=relayed;
+            }
+            Some(relayed)=second_rx.recv()=>{
+                crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"turn",if relayed.is_some(){"second_allocated"}else{"second_not_allocated"},start.elapsed().as_millis() as u64);
+                second=match relayed {
+                    Some(_) if own_relay.is_none()=>{peer.close(1-peer.slot);Second::Done},
+                    Some(at)=>{ways.again();Second::Open(at,Instant::now()+Duration::from_secs(20),second_used.clone())},
+                    None=>Second::Done,
+                };
             }
             Some(public)=public_rx.recv()=>{
                 crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream","public_address",start.elapsed().as_millis() as u64);
@@ -1218,6 +1271,7 @@ pub async fn run_with(
                     peer.moved();moved_to=None;
                     if peer.confirmed.is_some_and(|c|c.1) {peer.confirmed=None;probe_at=Instant::now()-Duration::from_secs(1);}
                     if own_relay.take().is_some() {turn_started=false;turn_after=None;relay_offered=false;}
+                    if matches!(second,Second::Open(..)) {second=Second::Done;}
                     turn_tries=3;
                     ping_at=Instant::now()-Duration::from_secs(20);
                 }
@@ -1254,7 +1308,7 @@ pub async fn run_with(
                 if let (Some(r),Some((addr,via)))=(receiver.as_mut(),peer.confirmed) {
                     let settled=switched_at.is_none_or(|t|t.elapsed()>Duration::from_secs(10));
                     let probe=||{let mut body=(start.elapsed().as_micros() as u64).to_be_bytes().to_vec();body.extend(peer_t.to_be_bytes());body};
-                    let (mut to,mut for_loss)=(None,false);
+                    let (mut to,mut for_loss,mut change)=(None,false,None);
                     let now=start.elapsed().as_micros() as u64;
                     let relayed=relayed_by(&host_relays,(addr,via));
                     // Several of these can be on their way at once.
@@ -1283,11 +1337,56 @@ pub async fn run_with(
                         for_loss=!paths.other_faster() && paths.other_close() && !is_local(addr.ip()) && lossy.leave(now,mbps);
                         to=(for_loss || paths.other_faster()).then_some((addr,true));
                     }
+                    if let Some((slot,_))=closing.filter(|c|Instant::now()>=c.1) {closing=None;peer.close(slot);}
+                    if path_test && relay_paths && settled && relayed && to.is_none() {
+                        let current=paths.current_ms();
+                        if ways_at.elapsed()>ways.every() {
+                            ways_at=Instant::now();ways.round();
+                            let slots=[own_relay.map(|_|peer.slot),matches!(second,Second::Open(..)).then_some(1-peer.slot)];
+                            let options=peer.targets.iter().flat_map(|a|{
+                                let own=!host_relays.contains(a);
+                                let far=matches!(a,SocketAddr::V4(v) if secpar_network::turn::is_public(v));
+                                [(!own).then_some((*a,None)),slots[0].filter(|_|own&&far).map(|s|(*a,Some(s))),slots[1].filter(|_|own&&far).map(|s|(*a,Some(s)))]
+                            }).flatten();
+                            for way in options.filter(|w|*w!=(addr,via.then_some(peer.slot))).take(8) {
+                                up_loss.sent_test(r.next_seq());if let Some(pkt)=r.seal_flags(Type::Probe,secpar_stream::header::PATH_TEST,&probe()){peer.send_way(&pkt,way);}
+                            }
+                        }
+                        change=current.and_then(|ms|ways.better(ms));
+                        match &second {
+                            Second::Open(_,until,_) if change.is_none() && Instant::now()>*until=>{second=Second::Done;peer.close(1-peer.slot);}
+                            Second::No if own_relay.is_some()=>if let Some(c)=current.and_then(|ms|relay::nearer(options.turn.as_ref().map_or(&[],|t|&t.near[..]),&host_times,ms)).filter(|t|peer.turn().is_none_or(|now|now.server.to_string()!=t.server)).and_then(GuestTurn::community) {
+                                second=Second::Opening;
+                                let (used,lost,tx)=(Arc::new(AtomicBool::new(false)),turn_tx.clone(),second_tx.clone());
+                                let (socket,slot,live)=(peer.socket.clone(),peer.turns[1-peer.slot].clone(),peer.live.clone());
+                                let to:Vec<_>=peer.targets.iter().filter_map(|a|if let SocketAddr::V4(a)=a{Some(*a)}else{None}).collect();
+                                second_used=used.clone();
+                                tokio::spawn(async move{
+                                    // Lost before the stream came over: nothing was.
+                                    let gone=move||if used.load(Ordering::Relaxed) {tokio::spawn(async move{let _=lost.send(None).await;});};
+                                    let _=tx.send(relay::open(c,socket,slot,to,live,|_,_|{},gone).await).await;
+                                });
+                            },
+                            _=>{},
+                        }
+                    }
+                    if let Some((a,slot))=change {
+                        if slot==Some(1-peer.slot) {
+                            // Over to the relay beside ours. What is still on its way through the old one gets here first.
+                            if let Second::Open(at,_,used)=std::mem::replace(&mut second,Second::Done) {
+                                used.store(true,Ordering::Relaxed);
+                                closing=Some((peer.slot,Instant::now()+Duration::from_secs(3)));peer.slot=1-peer.slot;
+                                own_relay=Some(at);relay_offered=false;
+                            }
+                        }
+                        to=Some((a,slot.is_some()));
+                    }
                     if let Some(route)=to {
+                        ways=Default::default();
                         peer.on_route(route.0,route.1);rtt_least=u16::MAX;switched_at=Some(Instant::now());paths=PathTimes::default();direct_paths=Default::default();
-                        if for_loss {lossy.left(now);left_path=Some(addr);}else{lossy.moved();left_path=None;}
-                        crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if for_loss{"switched_relay_loss"}else if route.1{"switched_relay"}else{"switched_direct"},start.elapsed().as_millis() as u64);
-                        events.emit(Event::Status(if route.1{"Relay"}else{"Direct"}.into()))?;
+                        if for_loss {lossy.left(now);left_path=Some(addr);}else if change.is_none() {lossy.moved();left_path=None;}
+                        crate::connlog::note(&crate::connlog::short_label(&conn.computer.id),"stream",if for_loss{"switched_relay_loss"}else if change.is_some(){"switched_relay_shorter"}else if route.1{"switched_relay"}else{"switched_direct"},start.elapsed().as_millis() as u64);
+                        events.emit(Event::Status(if relayed_by(&host_relays,route){"Relay"}else{"Direct"}.into()))?;
                         // The host only knows a relay by being told: taken for a direct path, it got key
                         // frames in one burst and no limit on the bitrate, and dropped packets.
                         if let (true,Some(c),false,None)=(route.1,own_relay,relay_offered,control_down) {
@@ -1310,7 +1409,7 @@ pub async fn run_with(
                 let test_relay=path_test && peer.confirmed.is_some_and(|c|!c.1) && start.elapsed()>Duration::from_secs(8);
                 let waited=if remote {ready_at.is_some_and(|t|t.elapsed()>relay::REMOTE_WAIT)} else {start.elapsed()>relay::LOCAL_WAIT};
                 if !turn_started && has_relay && turn_after.is_none_or(|t|Instant::now()>=t) && (test_relay || peer.confirmed.is_none() && waited) {
-                    turn_started=true;let computer=conn.computer.clone();let guest=options.turn.clone();let early=early_creds.take();let socket=peer.socket.clone();let slot=peer.turn.clone();let peers:Vec<_>=peer.targets.iter().filter_map(|a|if let SocketAddr::V4(a)=a{Some(*a)}else{None}).collect();let tx=turn_tx.clone();let live=peer.live.clone();
+                    turn_started=true;let computer=conn.computer.clone();let guest=options.turn.clone();let early=early_creds.take();let socket=peer.socket.clone();let slot_no=peer.slot;let slot=peer.turns[slot_no].clone();let peers:Vec<_>=peer.targets.iter().filter_map(|a|if let SocketAddr::V4(a)=a{Some(*a)}else{None}).collect();let tx=turn_tx.clone();let live=peer.live.clone();
                     let packets=peer.packets.clone();
                     tokio::spawn(async move{
                         // Each relay step goes in the log: a friend's network can stop it anywhere.
@@ -1323,7 +1422,7 @@ pub async fn run_with(
                             log.note("turn",if creds.is_some(){"credentials"}else{"no_credentials"},0);
                             let Some(c)=creds.take() else {break};
                             let (packets,lost)=(packets.clone(),tx.clone());
-                            allocated=relay::open(c,socket.clone(),slot.clone(),peers.clone(),live.clone(),move|peer,data|packets.push(Packet{data,from:peer.into(),relayed:true}),move||{tokio::spawn(async move{let _=lost.send(None).await;});}).await;
+                            allocated=relay::open(c,socket.clone(),slot.clone(),peers.clone(),live.clone(),move|peer,data|packets.push(Packet{data,from:peer.into(),relayed:true,slot:slot_no}),move||{tokio::spawn(async move{let _=lost.send(None).await;});}).await;
                             if allocated.is_some() || guest.as_ref().is_some_and(|g|g.fallback.is_none()) {break;}
                         }
                         log.note("turn",if allocated.is_some(){"allocated"}else{"not_allocated"},log.began().elapsed().as_millis() as u64);
@@ -1372,7 +1471,7 @@ mod queue_tests {
     #[test]
     fn a_full_queue_counts_what_it_drops() {
         let (q,mut rx)=Queue::new(4);
-        let packet=||Packet{data:vec![],from:"192.0.2.1:9".parse().unwrap(),relayed:false};
+        let packet=||Packet{data:vec![],from:"192.0.2.1:9".parse().unwrap(),relayed:false,slot:0};
         for _ in 0..3 {q.push(packet());}
         assert_eq!(q.line(),"dropped 0, longest queue 3 of 4");
         for _ in 0..3 {q.push(packet());}

@@ -403,6 +403,10 @@ pub enum ServerMsg {
         public: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<u32>,
+        /// With the relayed address: the community relays near this host and their round trips in
+        /// ms, so the client can add its own and find the shortest way.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        relays: Vec<(String, u16)>,
     },
     #[serde(rename = "net")]
     Net {

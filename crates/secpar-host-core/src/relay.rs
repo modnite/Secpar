@@ -111,6 +111,12 @@ pub fn community() -> Vec<TurnServer> {
     COMMUNITY.lock().unwrap().clone()
 }
 
+/// Round trips to the community relays that answered [`nearest`] last, in ms.
+static TIMES: std::sync::Mutex<Vec<(String, u16)>> = std::sync::Mutex::new(Vec::new());
+pub fn times() -> Vec<(String, u16)> {
+    TIMES.lock().unwrap().clone()
+}
+
 /// The account server's `{"relays":[{"server":"ip:port","username":..,"credential":..}]}`.
 pub fn parse_community(body: &serde_json::Value) -> Vec<TurnServer> {
     let Some(list) = body["relays"].as_array() else { return vec![] };
@@ -135,7 +141,10 @@ pub fn nearest(secpar: Result<TurnServer, String>, community: Vec<TurnServer>) -
         all.insert(0, (s.clone(), false));
     }
     let candidates: Vec<(SocketAddr, bool)> = all.iter().map(|(t, c)| (t.addr, *c)).collect();
-    match secpar_network::relay_pick::pick(&candidates, Duration::from_millis(600)) {
+    let (picked, times) = secpar_network::relay_pick::pick_timed(&candidates, Duration::from_millis(600));
+    *TIMES.lock().unwrap() = candidates.iter().zip(times).filter(|((_, community), _)| *community)
+        .filter_map(|((a, _), t)| Some((a.to_string(), t?.as_millis().min(u16::MAX as u128) as u16))).collect();
+    match picked {
         Some(i) => {
             let (mut t, community) = all.swap_remove(i);
             t.fallback = secpar.ok().filter(|_| community).map(Box::new);

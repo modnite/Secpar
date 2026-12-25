@@ -24,6 +24,14 @@ interface Transport {
     /** While the stream runs through a relay: the computer's own addresses, to get back to a direct path. */
     fun directPaths(): List<java.net.InetSocketAddress> = emptyList()
     fun sendDirect(b: ByteArray, to: java.net.InetSocketAddress) {}
+    /** While the stream runs through a relay: the other relayed ways to the computer. */
+    fun relayedWays(): List<Way> = emptyList()
+    fun sendWay(b: ByteArray, way: Way) {}
+    /** How the last packet came. */
+    fun lastWay(): Way? = null
+    fun switchWay(way: Way) {}
+    /** The relayed way takes [currentMs]: open another relay beside ours if one promises a clearly shorter way. */
+    fun considerRelay(currentMs: Int) {}
     /** Moves sending straight to that address, held as [switchPath] is. */
     fun switchDirect(to: java.net.InetSocketAddress) {}
     /** Where the last packet came from, when it came straight from the computer. */
@@ -143,6 +151,8 @@ class Receiver(
     private val paths = PathTimes()
     private val direct = DirectTimes()
     private val lossy = Lossy()
+    private val ways = WayTimes()
+    private var waysAtUs = 0L
     /** The direct address the stream left because it lost packets. */
     private var leftPath: java.net.InetSocketAddress? = null
     private var pathTestAtUs = 0L
@@ -334,7 +344,7 @@ class Receiver(
                 val echo = ByteBuffer.wrap(plain).getLong(8)
                 if (echo != 0L && nowUs - echo in 0..10_000_000) {
                     val ms = ((nowUs - echo) / 1000).toInt()
-                    if (relayed) source?.let { direct.answer(it, ms) } else if (source == null) paths.other(ms)
+                    if (relayed) { if (source != null) direct.answer(source, ms) else transport.lastWay()?.let { ways.answer(it, ms) } } else if (source == null) paths.other(ms)
                 }
             }
             return
@@ -472,9 +482,9 @@ class Receiver(
     }
 
     /** Another path has its own round trip and its own usual delay. */
-    private fun forgetTimes() {
-        paths.clear(); direct.clear(); queue.reset(); assembler.newRoute()
-        lossy.moved(); leftPath = null
+    private fun forgetTimes(stillAway: Boolean = false) {
+        paths.clear(); direct.clear(); ways.clear(); queue.reset(); assembler.newRoute()
+        if (!stillAway) { lossy.moved(); leftPath = null }
         rttLeastUs = Long.MAX_VALUE; camRate = null
     }
 
@@ -501,13 +511,26 @@ class Receiver(
             if (left == null) test(transport::sendOther)
         }
         var forLoss = false
+        var stillAway = false
         if (own.isNotEmpty()) {
             if (nowUs - pathTestAtUs >= direct.everyUs) {
                 pathTestAtUs = nowUs
                 direct.round()
                 for (to in own.take(8)) test { transport.sendDirect(it, to) }
             }
-            transport.switchDirect(paths.currentMs()?.let(direct::good)?.takeIf { lossy.mayReturn(nowUs) } ?: return)
+            val now = paths.currentMs()
+            val back = now?.let(direct::good)?.takeIf { lossy.mayReturn(nowUs) }
+            if (back != null) transport.switchDirect(back)
+            else {
+                if (nowUs - waysAtUs >= ways.everyUs) {
+                    waysAtUs = nowUs
+                    ways.round()
+                    for (way in transport.relayedWays()) test { transport.sendWay(it, way) }
+                    if (now != null) transport.considerRelay(now)
+                }
+                transport.switchWay(now?.let(ways::better) ?: return)
+                stillAway = left != null
+            }
         } else {
             if (nowUs - pathTestAtUs < 1_000_000 || !transport.otherPathReady()) return
             pathTestAtUs = nowUs
@@ -520,7 +543,7 @@ class Receiver(
         }
         switchedAtUs = nowUs
         path = transport.pathId()
-        forgetTimes()
+        forgetTimes(stillAway)
         if (forLoss) { lossy.left(nowUs); leftPath = far; runCatching { Log.i("PcrReceive", "left the direct path: it kept losing packets") } }
         // A normal probe on the new path moves the host's stream there.
         lastProbeUs = nowUs
