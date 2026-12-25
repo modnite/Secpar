@@ -1711,3 +1711,9 @@ with 4.4.2, for 10 ms less delay. The cause that fits is the rule that skipped a
 waiting behind the shown one; a simulation with uneven arrival on a 60 Hz display gives the same figures. The
 rule is gone from the Android app (version code 675). Measured again on the same phone, five runs: 11 to 29
 pictures skipped, and the delay is back to 4.4.2's. Good home Wi-Fi only, a 60 Hz screen while streaming.
+
+Measured on an Intel laptop as the host, against 4.4.2: HEVC first came out below the bitrate it was asked for
+and about 1 dB lower, so it opens with 4.4.2's settings again and gives the same bytes at all eight settings. A
+new bitrate costs it one key frame. H.264 is 0.3 to 2.4 dB better; at 3000 kbps on p1 it was 0.06 dB lower, so
+below 5 Mbps at 1080p60 it opens with 4.4.2's buffer. The build that puts both together has not run on the
+laptop, only its parts. An encoder that never finishes a picture is now closed on its own thread, also not tried.
