@@ -9,22 +9,26 @@ import java.util.concurrent.TimeUnit
 
 /**
  * RFC 8656 TURN over UDP, long-term credentials, ChannelData for the media. One channel per
- * peer address. Refreshes the allocation every 5 min and permissions/channels every 4 min.
+ * peer address. Refreshes the allocation, permissions and channels every 200 s, and 5 s after a
+ * refresh that failed: a permission lasts only 300 s.
  */
-class TurnClient(private val sock: PeerSocket, val server: InetSocketAddress, private val user: String, private val pass: String) {
+class TurnClient(private val sock: PeerSocket, val server: InetSocketAddress, private val user: String, private val pass: String,
+    private val refreshMs: Long = 200_000, private val retryMs: Long = 5_000) {
     private var realm = ""
     private var nonce = ByteArray(0)
     private var key: ByteArray? = null
     private val channels = ConcurrentHashMap<InetSocketAddress, Int>()
     private val peers = ConcurrentHashMap<Int, InetSocketAddress>()
+    /** Peers whose channel the relay confirmed. It drops data on a channel it doesn't know. */
+    private val bound = ConcurrentHashMap.newKeySet<InetSocketAddress>()
     private var nextChannel = 0x4000
     /** Peers whose packets came through the relay (ChannelData or Data indication). */
     private val viaRelay = ConcurrentHashMap.newKeySet<InetSocketAddress>()
     private val timer = Executors.newSingleThreadScheduledExecutor { Thread(it, "pcr-turn").apply { isDaemon = true } }
 
     /** Signed request with the current realm/nonce; retries once on 438 (stale nonce) or the first 401. */
-    private fun request(build: () -> StunMsg): StunMsg? {
-        repeat(2) {
+    private fun request(refused: () -> Unit = {}, build: () -> StunMsg): StunMsg? {
+        for (attempt in 1..2) {
             val m = build()
             if (key != null) signed(m)
             val r = sock.transact(m, server, key) ?: return null
@@ -36,9 +40,10 @@ class TurnClient(private val sock: PeerSocket, val server: InetSocketAddress, pr
                 key = StunMsg.longTermKey(user, realm, pass)
             } else {
                 val reason = r.get(StunMsg.ERROR_CODE)?.let { String(it, 4, maxOf(0, it.size - 4)) }.orEmpty()
-                Log.w(TAG, "TURN ${"%04x".format(m.type)} error $code $reason"); return null
+                Log.w(TAG, "TURN ${"%04x".format(m.type)} error $code $reason"); break
             }
         }
+        refused()
         return null
     }
 
@@ -46,30 +51,37 @@ class TurnClient(private val sock: PeerSocket, val server: InetSocketAddress, pr
 
     fun allocate(): InetSocketAddress? {
         val r = request { StunMsg(StunMsg.ALLOCATE).add(StunMsg.REQUESTED_TRANSPORT, byteArrayOf(17, 0, 0, 0)) } ?: return null
-        timer.scheduleWithFixedDelay({ request { StunMsg(StunMsg.REFRESH).add(StunMsg.LIFETIME, ByteBuffer.allocate(4).putInt(600).array()) } }, 5, 5, TimeUnit.MINUTES)
-        timer.scheduleWithFixedDelay({ permit(channels.keys.toList()) }, 4, 4, TimeUnit.MINUTES)
+        keepUp { request { StunMsg(StunMsg.REFRESH).add(StunMsg.LIFETIME, ByteBuffer.allocate(4).putInt(600).array()) } != null }
+        keepUp { permit(channels.keys.toList()) }
         return r.get(StunMsg.XOR_RELAYED_ADDRESS)?.let(StunMsg::readXorAddr)
     }
 
-    /** CreatePermission for each public peer IP and a ChannelBind per peer address (relays refuse private ones). */
-    fun permit(addrs: List<InetSocketAddress>) {
+    private fun keepUp(waitMs: Long = refreshMs, refresh: () -> Boolean) {
+        runCatching { timer.schedule({ keepUp(if (refresh()) refreshMs else retryMs, refresh) }, waitMs, TimeUnit.MILLISECONDS) } // refused once closed
+    }
+
+    /** CreatePermission for each public peer IP and a ChannelBind per peer address (relays refuse private ones). False when the permission was not given. */
+    fun permit(addrs: List<InetSocketAddress>): Boolean {
         val v4 = addrs.filter(::isPublicV4).distinct()
-        if (v4.isEmpty()) return
+        if (v4.isEmpty()) return true
         val ok = request { StunMsg(StunMsg.CREATE_PERMISSION).apply { v4.forEach { add(StunMsg.XOR_PEER_ADDRESS, StunMsg.xorAddr(it)) } } } != null
         Log.i(TAG, "permission for $v4: ${if (ok) "ok" else "failed"}")
         for (a in v4) {
             val ch = channels[a] ?: synchronized(this) { channels.getOrPut(a) { nextChannel++ } }
             peers[ch] = a
-            val bound = request { StunMsg(StunMsg.CHANNEL_BIND).add(StunMsg.CHANNEL_NUMBER, ByteBuffer.allocate(4).putShort(ch.toShort()).putShort(0).array()).add(StunMsg.XOR_PEER_ADDRESS, StunMsg.xorAddr(a)) } != null
-            Log.i(TAG, "channel ${"%04x".format(ch)} → $a: ${if (bound) "ok" else "failed"}")
+            // An older bind lasts ten minutes, so one without an answer changes nothing.
+            val ok = request({ bound -= a }) { StunMsg(StunMsg.CHANNEL_BIND).add(StunMsg.CHANNEL_NUMBER, ByteBuffer.allocate(4).putShort(ch.toShort()).putShort(0).array()).add(StunMsg.XOR_PEER_ADDRESS, StunMsg.xorAddr(a)) } != null
+            Log.i(TAG, "channel ${"%04x".format(ch)} → $a: ${if (ok) "ok" else "failed"}")
+            if (ok) bound += a
         }
+        return ok
     }
 
     fun isRelayed(a: InetSocketAddress) = a in viaRelay || channels.containsKey(a)
 
-    /** ChannelData when the peer has a channel, else a Send indication (permission by IP is enough). */
+    /** ChannelData when the peer's channel is confirmed, else a Send indication (permission by IP is enough). */
     fun send(b: ByteArray, to: InetSocketAddress) {
-        val ch = channels[to]
+        val ch = channels[to].takeIf { to in bound }
         if (ch != null) return sock.sendRaw(channelData(ch, b), server)
         if (!isPublicV4(to)) return
         sock.sendRaw(StunMsg(SEND_INDICATION).add(StunMsg.XOR_PEER_ADDRESS, StunMsg.xorAddr(to)).add(DATA, b).encode(), server)
@@ -96,6 +108,9 @@ class TurnClient(private val sock: PeerSocket, val server: InetSocketAddress, pr
         if (viaRelay.add(peer)) Log.i(TAG, "first relayed packet from $peer (channel)")
         return b.copyOfRange(4, 4 + len) to peer
     }
+
+    /** Stops the refreshes without a word to the server: it is on a network this device has left. */
+    fun drop() { timer.shutdownNow() }
 
     fun close() {
         timer.shutdownNow()

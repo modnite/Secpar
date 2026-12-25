@@ -606,26 +606,18 @@ impl Session for HostSession {
                     // the phone relays: relay too, so both ends talk relay-to-relay (carrier NATs)
                     let (sh, store, out) = (s.shared(), self.store.clone(), self.out.clone());
                     std::thread::spawn(move || {
-                        // Each step is logged: when the device's relay gets no answer, this says why.
-                        let Some(server) = crate::remote::turn_server(&store) else {
-                            crate::log::line("stream: no relay credentials for this PC");
-                            return;
-                        };
-                        let mut relayed = sh.start_turn(server.addr, server.user.clone(), server.pass.clone());
-                        if relayed.is_none() {
-                            // Offices often block UDP to the relay but leave TLS on 443 open.
-                            crate::log::line(&format!("stream: no relay allocation from {} over UDP; trying TLS", server.addr));
-                            if let Some((host, port)) = server.tls.clone() {
-                                relayed = sh.start_turn_tls(host, port, server.user, server.pass);
-                            }
-                        }
-                        match relayed {
-                            Some(r) => {
-                                crate::log::line(&format!("stream: relayed at {r}, sent to the device"));
-                                out.send(ServerMsg::StreamCand { c: r.to_string(), public: false, session: None });
-                            }
-                            None => crate::log::line("stream: no relay allocation over UDP or TLS"),
-                        }
+                        let (stopped, told) = (Arc::downgrade(&sh), Arc::downgrade(&sh));
+                        sh.open_relay(secpar_host_core::relay::Needs {
+                            stopped: Arc::new(move || stopped.upgrade().is_none_or(|sh| sh.stopped())),
+                            server: Arc::new(move || crate::remote::turn_server(&store)),
+                            tell: Arc::new(move |relayed| {
+                                if let Some(sh) = told.upgrade() {
+                                    sh.punch(std::iter::empty());
+                                    out.send(ServerMsg::StreamCand { c: relayed.to_string(), public: false, session: None });
+                                }
+                            }),
+                            note: crate::log::line,
+                        });
                     });
                 }
                 None

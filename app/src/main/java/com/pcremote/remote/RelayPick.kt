@@ -68,6 +68,6 @@ object RelayPick {
         val addrs = all.map { (t, _) -> runCatching { InetSocketAddress(InetAddress.getByName(t.host), t.port) }.getOrElse { InetSocketAddress.createUnresolved(t.host, t.port) } }
         val rtts = runCatching { ping(addrs) }.getOrElse { List(addrs.size) { null } }
         val i = choose(all.map { it.second }.zip(rtts)) ?: return secpar
-        return all[i].first
+        return if (i == 0) secpar else all[i].first.copy(fallback = secpar)
     }
 }

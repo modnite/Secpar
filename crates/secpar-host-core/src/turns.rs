@@ -17,11 +17,13 @@ const WIDTH: Duration = Duration::from_millis(4);
 const RECENT: Duration = Duration::from_millis(100);
 /// Frames this small are no burst.
 const SMALL: usize = 8;
+/// For how long after a larger one they still take a place.
+const KEPT: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct Link {
-    /// Each viewer's newest place, by its id.
-    places: Vec<(u64, Instant)>,
+    /// Each viewer's newest place, by its id, and when its last frame over [`SMALL`] was due.
+    places: Vec<(u64, Instant, Instant)>,
 }
 
 impl Link {
@@ -29,20 +31,24 @@ impl Link {
         Link { places: Vec::new() }
     }
 
-    fn next(&mut self, id: u64, due: Instant, interval: Duration) -> Instant {
-        self.places.retain(|(other, at)| *other != id && *at + RECENT > due);
+    fn next(&mut self, id: u64, due: Instant, interval: Duration, small: bool) -> Instant {
+        // A stream whose frames are now a little over [`SMALL`] and now under keeps its place: jumping
+        // between the first and the third showed as a frame twice as long.
+        let large = if small { self.places.iter().find(|p| p.0 == id).map(|p| p.2).filter(|&t| t + KEPT > due) } else { Some(due) };
+        let Some(large) = large else { return due };
+        self.places.retain(|(other, at, _)| *other != id && *at + RECENT > due);
         let others = self.places.len() as u32;
         let width = WIDTH.min(interval / (others + 1));
         let mut at = due;
         // After the others that are still going out, in order; at most one place for each of them.
         self.places.sort_by_key(|p| p.1);
-        for &(_, other) in &self.places {
+        for &(_, other, _) in &self.places {
             if at < other + width && other < at + width {
                 at = other + width;
             }
         }
         at = at.min(due + width * others);
-        self.places.push((id, at));
+        self.places.push((id, at, large));
         at
     }
 }
@@ -63,16 +69,16 @@ impl Turn {
     /// When a frame of `packets` that is due at `due` goes out. `shares`: its packets go over the
     /// upload link that the other remote viewers use, and not through a relay.
     pub fn next(&self, due: Instant, packets: usize, interval: Duration, shares: bool) -> Instant {
-        if !shares || packets <= SMALL {
+        if !shares {
             return due;
         }
-        LINK.lock().unwrap_or_else(|e| e.into_inner()).next(self.0, due, interval)
+        LINK.lock().unwrap_or_else(|e| e.into_inner()).next(self.0, due, interval, packets <= SMALL)
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        LINK.lock().unwrap_or_else(|e| e.into_inner()).places.retain(|(id, _)| *id != self.0);
+        LINK.lock().unwrap_or_else(|e| e.into_inner()).places.retain(|p| p.0 != self.0);
     }
 }
 
@@ -85,7 +91,7 @@ mod tests {
         (0..fps * 5)
             .map(|n| {
                 let due = start + interval * n;
-                (0..viewers).map(|v| link.next(v, due, interval) - start).collect()
+                (0..viewers).map(|v| link.next(v, due, interval, false) - start).collect()
             })
             .collect()
     }
@@ -128,7 +134,9 @@ mod tests {
         let _ = a.next(due, 40, interval, true);
         assert!(b.next(due, 40, interval, true) > due);
         assert_eq!(b.next(due, 40, interval, false), due, "on the local network");
-        assert_eq!(b.next(due, 4, interval, true), due, "a small frame");
+        let c = Turn::default();
+        assert_eq!(c.next(due, 4, interval, true), due, "a small frame");
+        assert!(b.next(due, 4, interval, true) > due, "one among larger ones");
         drop(a);
         assert_eq!(b.next(due, 40, interval, true), due);
     }

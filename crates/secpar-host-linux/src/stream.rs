@@ -57,6 +57,11 @@ struct Shared {
     seq: AtomicU32,
     stop: AtomicBool,
     idr: AtomicBool,
+    /// The last key frame asked for on this viewer's behalf, and its round trip, which spaces them.
+    last_key: Mutex<Option<Instant>>,
+    rtt_ms: AtomicU32,
+    /// Frames its sending thread has yet to finish.
+    waiting: AtomicU32,
     /// Bitrate the client's reports allow, kbps; the video thread applies it to the encoder.
     kbps: AtomicU32,
     /// FEC (% parity) the client's reports and resends call for; the video thread packs with it.
@@ -100,6 +105,16 @@ const TIMEOUT: Duration = Duration::from_secs(12);
 /// Silence after which the picture and sound wait for the device instead of filling the line.
 const QUIET: Duration = Duration::from_secs(5);
 impl Shared {
+    /// Whether this viewer may have another key frame now; if so it counts as asked for.
+    fn key_due(&self) -> bool {
+        let mut last = self.last_key.lock().unwrap();
+        let spacing = secpar_host_core::bitrate::key_spacing(self.rtt_ms.load(Ordering::Relaxed) as u16);
+        let due = last.is_none_or(|t| t.elapsed() >= spacing);
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
+    }
     fn send(&self, mut h: Header, plain: &[u8]) {
         if matches!(h.typ, Type::Video | Type::Fec | Type::Audio) && self.quiet.load(Ordering::Relaxed) {
             return;
@@ -321,6 +336,31 @@ mod address_order_tests {
         assert_eq!(rank_addresses(found, None), ["192.168.1.20"]);
     }
 }
+/// Captures and encodes the screen for a viewer with nobody to join.
+async fn open_capture(portal: &Arc<Portal>, options: &Options, codecs: Vec<String>, kbps: u32, chroma444: bool) -> Result<(Capture, group::Info), String> {
+    let p = portal.clone();
+    let video_options = VideoOptions {
+        width: options.width,
+        height: options.height,
+        fps: options.fps,
+        kbps,
+        codecs,
+        encoder: options.encoder.clone(),
+        preset: options.preset.clone(),
+        chroma444,
+    };
+    let capture = tokio::task::spawn_blocking(move || Capture::start(p, video_options))
+        .await
+        .map_err(|_| "Video initialization failed")??;
+    let codec_name = capture.codec().to_string();
+    let codec = match codec_name.as_str() {
+        "h264" => Codec::H264,
+        "hevc" => Codec::Hevc,
+        _ => return Err("Unsupported negotiated codec".into()),
+    };
+    let info = group::Info { codec, codec_name, size: capture.size(), fps: capture.fps(), packed: capture.packed(), no_colour: chroma444 && !capture.packed() };
+    Ok((capture, info))
+}
 impl Stream {
     pub async fn start(
         portal: Arc<Portal>,
@@ -332,6 +372,7 @@ impl Stream {
         // The socket opens first, so its public address and the router's mapping are looked up
         // while the screen capture and the encoder start.
         let socket = UdpSocket::bind("0.0.0.0:0").map_err(|_| "Could not open streaming socket")?;
+        secpar_network::big_receive_buffer(&socket);
         let port = socket.local_addr().map_err(|_| "Could not read stream port")?.port();
         let gather_started = Instant::now();
         let asking = socket.try_clone().map_err(|_| "Could not open streaming socket")?;
@@ -353,7 +394,12 @@ impl Stream {
             let size = if options.width == 0 || options.height == 0 { (1920, 1080) } else { (options.width, options.height) };
             bitrate.start_at(secpar_host_core::bitrate::full_colour_kbps(size, options.fps));
         }
-        let join = group::find(&options.display, &options.codecs);
+        // Two viewers starting together: the second waits here and then joins the first one's.
+        let mut turn = Some(group::opening(&options.display).await);
+        let mut join = group::find(&options.display, &options.codecs);
+        if join.is_some() {
+            turn = None;
+        }
         let (capture, info) = match &join {
             // Its own encoder carries its own colour; the video thread says so if it turns out otherwise.
             Some((_, info)) => {
@@ -361,27 +407,8 @@ impl Stream {
                 (None, group::Info { packed, ..info.clone() })
             }
             None => {
-                let p = portal.clone();
-                let video_options = VideoOptions {
-                    width: options.width,
-                    height: options.height,
-                    fps: options.fps,
-                    kbps: bitrate.target().kbps,
-                    codecs: secpar_host_core::broken::usable(&options.codecs),
-                    encoder: options.encoder.clone(),
-                    preset: options.preset.clone(),
-                    chroma444: full_colour,
-                };
-                let capture = tokio::task::spawn_blocking(move || Capture::start(p, video_options))
-                    .await
-                    .map_err(|_| "Video initialization failed")??;
-                let codec_name = capture.codec().to_string();
-                let codec = match codec_name.as_str() {
-                    "h264" => Codec::H264,
-                    "hevc" => Codec::Hevc,
-                    _ => return Err("Unsupported negotiated codec".into()),
-                };
-                let info = group::Info { codec, codec_name, size: capture.size(), fps: capture.fps(), packed: capture.packed(), no_colour: full_colour && !capture.packed() };
+                let codecs = secpar_host_core::broken::usable(&options.codecs);
+                let (capture, info) = open_capture(&portal, &options, codecs, bitrate.target().kbps, full_colour).await?;
                 (Some(capture), info)
             }
         };
@@ -397,6 +424,9 @@ impl Stream {
             seq: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             idr: AtomicBool::new(true),
+            last_key: Mutex::default(),
+            rtt_ms: AtomicU32::new(0),
+            waiting: AtomicU32::new(0),
             kbps: AtomicU32::new(bitrate.target().kbps),
             fec: AtomicU8::new(bitrate.target().fec),
             limit: Mutex::default(),
@@ -502,7 +532,6 @@ impl Stream {
         std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
             let mut up = secpar_stream::uplink::Counter::default();
-            let (mut last_idr, mut rtt_ms) = (None::<Instant>, 0u16);
             let (mut seen, mut probe_seq) = (None::<u64>, None::<u32>);
             let mut last_rx = Instant::now();
             let begun = Instant::now();
@@ -595,15 +624,16 @@ impl Stream {
                             }
                         }
                     }
-                    Type::Idr if last_idr.is_none_or(|t| t.elapsed() >= secpar_host_core::bitrate::key_spacing(rtt_ms)) => {
-                        last_idr = Some(Instant::now());
-                        rx_shared.idr.store(true, Ordering::Relaxed);
+                    Type::Idr => {
+                        if rx_shared.key_due() {
+                            rx_shared.idr.store(true, Ordering::Relaxed);
+                        }
                     }
                     Type::Report => {
                         rx_shared.muted.store(secpar_host_core::sound::report_muted(&p), Ordering::Relaxed);
                         rx_shared.twice.store(secpar_host_core::sound::report_twice(&p), Ordering::Relaxed);
                         if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
-                            rtt_ms = rtt;
+                            rx_shared.rtt_ms.store(rtt as u32, Ordering::Relaxed);
                             let host = rx_shared.host_delay.lock().unwrap().take_ms();
                             let seen = secpar_host_core::spread::Seen {
                                 from, relayed: rx_shared.link.crosses_relay(&from), wired: secpar_host_core::spread::report_wired(&p),
@@ -632,8 +662,7 @@ impl Stream {
                             // Not here: never sent, because this viewer's sending was behind, or too long ago.
                             // Or the link is full of resends as it is.
                             // A key frame at once spares the client the wait for a resend that can't come.
-                            if !rx_shared.resend(frame_id, &frags, |bytes| bitrate.may_resend(begun.elapsed(), bytes)) && last_idr.is_none_or(|t| t.elapsed() >= secpar_host_core::bitrate::key_spacing(rtt_ms)) {
-                                last_idr = Some(Instant::now());
+                            if !rx_shared.resend(frame_id, &frags, |bytes| bitrate.may_resend(begun.elapsed(), bytes)) && rx_shared.key_due() {
                                 rx_shared.idr.store(true, Ordering::Relaxed);
                             }
                         }
@@ -666,7 +695,7 @@ impl Stream {
         });
         // `stream.ready` as sent now and again whenever the size changes mid-stream
         eprintln!("secpar: stream colour {}", if info.packed { "full colour (4:4:4)" } else if options.chroma444 { "4:2:0, full colour asked" } else { "4:2:0" });
-        let ready_template = ServerMsg::StreamReady {
+        let mut ready_template = ServerMsg::StreamReady {
             chroma: info.packed.then(|| "444".into()),
             colour: (options.chroma444 && !info.packed).then(|| if full_colour { "encoder" } else { "bitrate" }.into()),
             encoder: None,
@@ -701,9 +730,10 @@ impl Stream {
                     sender_shared.host_delay.lock().unwrap().add(fh.capture_us, sent);
                     sender_shared.times.lock().unwrap().add(fh.capture_us, encode, encoded, sent);
                 }
+                sender_shared.waiting.fetch_sub(1, Ordering::Relaxed);
             }
         });
-        let viewer = group::Viewer {
+        let mut viewer = group::Viewer {
             shared: shared.clone(),
             out: out.clone(),
             ready: ready_template.clone(),
@@ -718,20 +748,38 @@ impl Stream {
             announced: ((width, height), info.packed, fps),
             started: false,
             key_asked: false,
+            behind: false,
+            pointer: None,
             _permit: guard,
         };
-        match (join, capture) {
-            (Some((g, _)), _) => {
-                eprintln!("secpar: joining the {} stream already running (shared encoder)", options.display);
-                if let Err(v) = g.add(viewer) {
-                    // It closed in the meantime: this stream can't start without its own capture.
-                    v.shared.stop.store(true, Ordering::Relaxed);
-                    return Err("The screen's stream ended while joining; connect again".into());
+        if let Some(capture) = capture {
+            group::lead(capture, options.display.clone(), info, portal.clone(), viewer);
+        } else {
+            while let Some((g, _)) = join {
+                eprintln!("secpar: joining the {} stream already running", options.display);
+                let Err(back) = g.add(viewer) else { break };
+                // Its last viewer left in the meantime: another one, or a capture of our own.
+                viewer = back;
+                turn = Some(group::opening(&options.display).await);
+                join = group::find(&options.display, std::slice::from_ref(&codec_name));
+                if join.is_none() {
+                    // The codec stays: this viewer's bitrate and sound are set up already.
+                    let opened = open_capture(&portal, &options, vec![codec_name.clone()], shared.kbps.load(Ordering::Relaxed), full_colour).await;
+                    let (capture, info) = match opened {
+                        Ok(opened) => opened,
+                        Err(error) => {
+                            shared.stop.store(true, Ordering::Relaxed);
+                            return Err(error);
+                        }
+                    };
+                    viewer.starts_over(&info);
+                    ready_template = viewer.ready.clone();
+                    group::lead(capture, options.display.clone(), info, portal.clone(), viewer);
+                    break;
                 }
             }
-            (None, Some(capture)) => group::lead(capture, options.display.clone(), info, portal.clone(), viewer),
-            (None, None) => unreachable!("a capture opens when there is no pipeline to join"),
         }
+        drop(turn);
         if options.audio {
             let audio_shared = shared.clone();
             let audio_out = out.clone();
@@ -822,30 +870,24 @@ impl Stream {
         self.shared.probe_to(peer);
         self.shared.link.permit_in_background(&self.shared.socket, peer);
         // Each relay step goes to the journal: a friend's network can stop it anywhere.
-        let Some(relay) = self.relay.clone() else { eprintln!("secpar: turn: no relay configured on this host"); return };
+        let Some(server) = self.relay.clone() else { eprintln!("secpar: turn: no relay configured on this host"); return };
         if self.shared.link.turn().is_some() {
             return;
         }
         let (shared, out) = (self.shared.clone(), self.out.clone());
         std::thread::spawn(move || {
-            let Some(server) = relay() else { eprintln!("secpar: turn: the relay gave no credentials"); return };
-            let weak = Arc::downgrade(&shared);
-            let stopped = move || weak.upgrade().is_none_or(|s| s.stop.load(Ordering::Relaxed));
-            let mut relayed = shared.link.start_turn(&shared.socket, stopped.clone(), server.addr, server.user.clone(), server.pass.clone(), None);
-            if relayed.is_none() {
-                // Offices often block UDP to the relay but leave TLS on 443 open.
-                eprintln!("secpar: turn: no allocation from {} over UDP; trying TLS", server.addr);
-                if let Some((host, port)) = server.tls.clone() {
-                    relayed = shared.link.start_turn_tls(&shared.socket, stopped, host, port, server.user, server.pass, None);
-                }
-            }
-            if let Some(relayed) = relayed {
-                eprintln!("secpar: turn: relayed at {relayed}, sent to the device");
-                shared.link.punch([], PUNCH_FOR);
-                out.send(ServerMsg::StreamCand { c: relayed.to_string(), public: false, session: None });
-            } else {
-                eprintln!("secpar: turn: no allocation over UDP or TLS");
-            }
+            let (stopped, told) = (Arc::downgrade(&shared), Arc::downgrade(&shared));
+            secpar_host_core::relay::open(&shared.link, &shared.socket, secpar_host_core::relay::Needs {
+                stopped: Arc::new(move || stopped.upgrade().is_none_or(|s| s.stop.load(Ordering::Relaxed))),
+                server,
+                tell: Arc::new(move |relayed| {
+                    if let Some(shared) = told.upgrade() {
+                        shared.link.punch([], PUNCH_FOR);
+                        out.send(ServerMsg::StreamCand { c: relayed.to_string(), public: false, session: None });
+                    }
+                }),
+                note: |m| eprintln!("secpar: {m}"),
+            });
         });
     }
 }
@@ -1104,7 +1146,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["plug 1", "update 1 4096 255", "unplug 1"], "id 9 is out of range and ignored");
     }
     pub(super) fn synthetic_shared()->Arc<Shared> {
-        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),quiet:AtomicBool::new(false),query:stun::Query::start(|_,_|false),files:yielding::Stream::open("test"),twice:AtomicBool::new(false),spread:Default::default(),turn:Default::default(),every:AtomicU32::new(16_667)})
+        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),last_key:Mutex::default(),rtt_ms:AtomicU32::new(0),waiting:AtomicU32::new(0),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),quiet:AtomicBool::new(false),query:stun::Query::start(|_,_|false),files:yielding::Stream::open("test"),twice:AtomicBool::new(false),spread:Default::default(),turn:Default::default(),every:AtomicU32::new(16_667)})
     }
     /// The receive loop's job for a relay: the TURN server's answers go to the link.
     fn serve_relay_answers(shared: &Arc<Shared>) {

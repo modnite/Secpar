@@ -4,8 +4,39 @@
 use super::*;
 use crate::pwscreen::{Hub, Pointer, Shape};
 
+/// The newest pointer position on its way to one viewer. Its own thread sends it: the reports come
+/// on the thread that hands over the screen's frames, which must not wait for one viewer's network.
+#[derive(Default)]
+pub(super) struct Mail {
+    newest: Mutex<Option<[u8; 5]>>,
+    came: std::sync::Condvar,
+}
+impl Mail {
+    fn post(&self, packet: [u8; 5]) {
+        *self.newest.lock().unwrap() = Some(packet);
+        self.came.notify_one();
+    }
+}
+
+/// Starts a viewer's pointer thread, which ends with its stream.
+pub(super) fn mail(shared: &Arc<Shared>) -> Arc<Mail> {
+    let mail = Arc::new(Mail::default());
+    let (from, shared) = (mail.clone(), shared.clone());
+    std::thread::spawn(move || {
+        while !shared.stop.load(Ordering::Relaxed) {
+            let waiting = from.newest.lock().unwrap();
+            let packet = from.came.wait_timeout_while(waiting, Duration::from_millis(200), |p| p.is_none()).unwrap().0.take();
+            if let Some(packet) = packet {
+                shared.send(header(Type::Cursor, 0), &packet);
+            }
+        }
+    });
+    mail
+}
+
+#[derive(Clone)]
 pub(super) struct Target {
-    pub shared: Arc<Shared>,
+    pub pointer: Arc<Mail>,
     pub out: Outbox,
     pub picture: Arc<AtomicU64>,
 }
@@ -37,7 +68,7 @@ fn tell(targets: &[Target], p: &Pointer, frame_width: u32) {
     match p {
         Pointer::At { x, y, visible, frame } => {
             for t in targets {
-                t.shared.send(header(Type::Cursor, 0), &packet(*x, *y, *visible, *frame, picture(t)));
+                t.pointer.post(packet(*x, *y, *visible, *frame, picture(t)));
             }
         }
         Pointer::Shape(shape) => {
@@ -66,14 +97,16 @@ pub(super) fn forward(hub: &Arc<Hub>, targets: Arc<Mutex<Vec<Target>>>) -> u64 {
     let weak = Arc::downgrade(hub);
     hub.listen(move |p| {
         let frame_width = weak.upgrade().map_or(0, |h| h.frame().0);
-        tell(&targets.lock().unwrap(), p, frame_width);
+        let now = targets.lock().unwrap().clone();
+        tell(&now, p, frame_width);
     })
 }
 
 /// The last position again, for viewers that joined since or lost the packet.
 pub(super) fn repeat(hub: &Hub, targets: &Mutex<Vec<Target>>) {
     if let Some(at) = hub.at() {
-        tell(&targets.lock().unwrap(), &at, hub.frame().0);
+        let now = targets.lock().unwrap().clone();
+        tell(&now, &at, hub.frame().0);
     }
 }
 
@@ -94,6 +127,33 @@ mod tests {
         assert_eq!((i16::from_be_bytes([p[0], p[1]]), i16::from_be_bytes([p[2], p[3]]), p[4]), (640, 360, 1));
         let p = packet(5, 5, false, (0, 0), (1280, 720));
         assert_eq!((i16::from_be_bytes([p[0], p[1]]), p[4]), (5, 0));
+    }
+
+    #[test]
+    fn a_viewer_whose_network_is_stuck_keeps_the_pointer_from_nobody() {
+        let viewer = || {
+            let shared = crate::stream::tests::synthetic_shared();
+            let at = UdpSocket::bind("127.0.0.1:0").unwrap();
+            at.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            *shared.peer.lock().unwrap() = Some(at.local_addr().unwrap());
+            (Target { pointer: mail(&shared), out: Outbox::pair().0, picture: Arc::default() }, shared, at)
+        };
+        let ((a, stuck, _at_a), (b, fine, at_b)) = (viewer(), viewer());
+        let held = stuck.peer.lock().unwrap(); // its sending hangs
+        let started = Instant::now();
+        for x in 0..50 {
+            tell(&[a.clone(), b.clone()], &Pointer::At { x, y: 1, visible: true, frame: (0, 0) }, 0);
+        }
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let mut last = 0;
+        while last != 49 {
+            let mut buf = [0u8; 2048];
+            let n = at_b.recv(&mut buf).expect("the newest position arrives");
+            let (_, p) = fine.crypt.open(Dir::HostToPhone, &buf[..n]).unwrap();
+            last = i16::from_be_bytes([p[0], p[1]]);
+        }
+        drop(held);
+        [stuck, fine].iter().for_each(|s| s.stop.store(true, Ordering::Relaxed));
     }
 
     #[test]

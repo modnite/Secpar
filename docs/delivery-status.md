@@ -1613,6 +1613,28 @@ pointer kept moving and the host kept taking input.
 Checked with unit tests and a simulated oneVPL runtime that keeps 0 to 3 frames. Not yet run on a
 real Intel GPU or phone.
 
+## 2026-12-24: Intel hosts, second round
+
+Windows
+- Bitrate changes reach a running Quick Sync encoder. The driver refused nearly all of them by the
+  rules in Intel's published source, and the host recorded them as done.
+- A second loss or a bitrate change during a refresh sweep no longer leaves part of the picture broken.
+- A graphics driver restart reopens the screen and the encoders instead of leaving the last picture up.
+- Encoders slower than 30 pictures a second are noticed, so full colour goes back to normal colour.
+- An encoder that fails after every frame no longer restarts forever. FFmpeg's is tried first.
+- A saved encoder that belongs to the laptop's other GPU no longer stops a stream.
+
+Linux
+- Intel GPUs with only the low-power encoder (Arc, Core Ultra) use it instead of the processor.
+- Key frame requests work before GStreamer 1.26. The encoder's buffer is half a second and follows the
+  bitrate; bitrate rises are grouped because each one costs a key frame.
+- The preset reaches Intel's encoder. The default is now its fastest setting, as on Windows.
+- A failing encoder is opened again once, then replaced. HEVC slower than the frame rate becomes H.264.
+- Full colour that the GPU refuses goes to normal colour instead of the processor.
+
+Checked with unit tests, a simulated Intel runtime and pretend VA encoders. The Windows host was
+type-checked only. Nothing here has run on a real Intel GPU.
+
 ## 2026-12-24: 4.4.2
 
 Windows, Linux and Android first, Mac files the same evening. It has the entry
@@ -1667,6 +1689,27 @@ the Windows host but does not run its own tests. Nothing here has run on a real 
 
 Checked with unit tests and a type check of the Windows host. Not run on a real slow or missing encoder,
 or on a computer with two graphics chips.
+
+## 2026-12-25: several viewers and far links
+
+All clients and hosts
+- Packets lost on a far path are sent again for longer, and a gap is asked for whole, so a loss no longer
+  starts over with a key frame. Resends take at most a fifth of the bitrate.
+- A link that was full from the start is found by its loss, so thin links get a picture.
+- Viewers outside the local network take turns sending. One on a thin line doesn't hold back the others.
+- When a path gets longer or shorter mid-stream, the bitrate recovers in about a second.
+- A relay that goes away is noticed and replaced. A community relay that doesn't answer leaves Secpar's own.
+- Windows, Linux and Mac clients keep the stream when the computer changes networks, like Android: they send
+  the new public address, open a new relay and call the host again.
+
+Linux host
+- A failing encoder ends only its own viewer's stream, and a slow viewer holds nobody up.
+
+Relay server
+- With an upload limit, streams get equal shares. A paused, full or used-up relay doesn't answer pings.
+
+Checked with unit tests and a simulated network with one to three viewers at 20 to 300 ms. Not tried on
+a real far link or with real viewers side by side. A 3 Mbps link still gets no picture.
 
 ## 2026-12-25: Android streaming list (PR 186)
 
