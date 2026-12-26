@@ -7,6 +7,7 @@ unsafe extern "C" {
     fn secpar_qsv_submit(enc:*mut c_void,tex:*mut c_void,stamp:u64,mode:u32,timings:*mut u64)->i32;
     fn secpar_qsv_collect(enc:*mut c_void,data:*mut *const u8,size:*mut u32,out_stamp:*mut u64,key:*mut bool,timings:*mut u64)->i32;
     fn secpar_qsv_bitrate(enc:*mut c_void,kbps:u32)->i32;
+    fn secpar_qsv_renew(enc:*mut c_void,kbps:u32)->i32;
     fn secpar_qsv_refresh(enc:*mut c_void)->bool;
     fn secpar_qsv_low_power(enc:*mut c_void)->bool;
     fn secpar_qsv_slots(enc:*mut c_void)->u32;
@@ -37,6 +38,13 @@ impl Encoder {
         // SAFETY: encode and configuration run serially on this session's video thread.
         checked(unsafe {secpar_qsv_bitrate(self.raw.as_ptr(),kbps)})?;
         self.kbps.set(kbps);Ok(())
+    }
+    /// The new bitrate with a key frame, after `set_bitrate` was refused.
+    pub fn renew(&self,kbps:u32)->bool {
+        // SAFETY: as in `set_bitrate`.
+        let done=unsafe {secpar_qsv_renew(self.raw.as_ptr(),kbps)}>=0;
+        if done {self.kbps.set(kbps)}
+        done
     }
     pub fn bitrate(&self)->u32 {self.kbps.get()}
     pub fn stages(&self)->[u64;6] {self.stages}

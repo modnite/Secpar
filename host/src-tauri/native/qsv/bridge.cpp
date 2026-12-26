@@ -17,6 +17,7 @@
 #include <iterator>
 #include <memory>
 #include <new>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -54,9 +55,9 @@ mfxU16 align(unsigned v, unsigned a) { return static_cast<mfxU16>((v + a - 1) / 
 /// process recover with key frames from the start instead of failing on every loss.
 std::atomic<bool> sweeps_refused{false};
 
-/// How the bitrate is controlled. Older runtimes refuse to change it on a running CBR encoder in
-/// HEVC; they do change it in VBR, which with the peak at the target comes out the same.
-enum class Rate { Cbr, Vbr, Fixed /* CBR that can't change while it runs */ };
+/// Whether a running encoder changes its bitrate. Older runtimes refuse to in HEVC, except with a key
+/// frame. (They do change it in VBR, but that starts well below the rate it is given.)
+enum class Rate { Untried, Live, Fixed };
 /// What worked for each codec with and without low power, so only the first stream tries them out.
 std::atomic<Rate> rate_that_works[3][2]{};
 
@@ -95,6 +96,9 @@ struct Encoder {
     /// Frames the running sweep has left, of `sweep_length`. The length stays the same for the whole
     /// sweep: a reset with another one would move the band and leave part of the picture broken.
     unsigned sweep_left = 0, sweep_length = 0;
+
+    /// The GPU never finished a frame. Closing can then wait without end.
+    bool stuck = false;
 
     ~Encoder() {
         if (session) {
@@ -159,19 +163,25 @@ struct Encoder {
         return MFXVideoCORE_SetFrameAllocator(session, &allocator);
     }
 
-    Rate control = Rate::Cbr;
+    Rate control = Rate::Untried;
     /// The highest bitrate this encoder takes. The runtime refuses a reset that changes the buffer's
     /// size or the delay, so both are set once, for this rate, and stay as they are under every other.
     unsigned most_kbps = 0;
+    /// The buffer is for the opening bitrate alone. H.264 with few bits for its size starts that way:
+    /// room for a raise costs it a little picture in the first second. The first raise makes the room.
+    bool tight = false;
+    void room_for(unsigned kbps) { most_kbps = control == Rate::Fixed || tight ? kbps : kbps * 2; }
 
     /// Bitrates above 65535 kbps need the multiplier (the fields are 16 bits).
     void rate(unsigned kbps) {
-        const unsigned buffer_kb = most_kbps * 2 / fps / 8 + 2; // two frames
+        const bool exact = control == Rate::Fixed || tight;
+        // Two frames, and the least HEVC takes.
+        const unsigned buffer_kb = exact ? std::max(most_kbps * 2 / fps / 8, 3u) : (most_kbps / fps / 8 + 1) * 2 + 1;
         const unsigned multiplier = std::max(most_kbps, buffer_kb) / 65536 + 1;
         par.mfx.BRCParamMultiplier = static_cast<mfxU16>(multiplier);
         par.mfx.TargetKbps = par.mfx.MaxKbps = static_cast<mfxU16>(kbps / multiplier);
         par.mfx.BufferSizeInKB = static_cast<mfxU16>(buffer_kb / multiplier);
-        par.mfx.InitialDelayInKB = static_cast<mfxU16>(buffer_kb / multiplier / 2);
+        par.mfx.InitialDelayInKB = static_cast<mfxU16>(buffer_kb / multiplier / (exact ? 1 : 2));
     }
 
     void params(unsigned kbps, unsigned target_usage, bool with_refresh) {
@@ -182,7 +192,7 @@ struct Encoder {
         par.mfx.CodecProfile = codec == 1 ? MFX_PROFILE_AVC_HIGH : codec == 2 ? MFX_PROFILE_HEVC_MAIN : MFX_PROFILE_AV1_MAIN;
         par.mfx.TargetUsage = static_cast<mfxU16>(target_usage);
         par.mfx.LowPower = low_power ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
-        par.mfx.RateControlMethod = control == Rate::Vbr ? MFX_RATECONTROL_VBR : MFX_RATECONTROL_CBR;
+        par.mfx.RateControlMethod = MFX_RATECONTROL_CBR;
         par.mfx.GopPicSize = 0xFFFF; par.mfx.GopRefDist = 1; par.mfx.IdrInterval = 0;
         par.mfx.GopOptFlag = MFX_GOP_CLOSED; par.mfx.NumRefFrame = 1; par.mfx.NumSlice = 1;
         rate(kbps);
@@ -256,6 +266,7 @@ struct Encoder {
     void room(Output& slot) {
         const size_t size = std::max<size_t>(static_cast<size_t>(par.mfx.BufferSizeInKB) * par.mfx.BRCParamMultiplier * 1000 * 4,
                                              static_cast<size_t>(w) * h * 3 / 2);
+        if (slot.buffer.size() >= size) return; // a raise can need more
         slot.buffer.resize(size);
         slot.bits.Data = slot.buffer.data(); slot.bits.MaxLength = static_cast<mfxU32>(size);
     }
@@ -264,7 +275,9 @@ struct Encoder {
                    unsigned preset, bool want_refresh, bool fallback, Rate with) {
         if (kind < 1 || kind > 3 || !width || !height || !rate_fps || !kbps) return MFX_ERR_INVALID_VIDEO_PARAM;
         codec = kind; w = width; h = height; fps = rate_fps; kbps_now = kbps;
-        control = with; most_kbps = kbps * 2;
+        control = with;
+        tight = kind == 1 && kbps * 1000.0 < 0.04 * width * height * rate_fps; // 5 Mbps at 1080p60
+        room_for(kbps);
         // P1 (fastest) to P7 (best quality); oneVPL counts the other way, 7 fastest.
         target_usage = 8 - std::min(std::max(preset, 1u), 7u);
         // Without low power, two frames in flight let the GPU start the next while it finishes
@@ -277,8 +290,22 @@ struct Encoder {
         device->GetImmediateContext(&context);
         sweep_length = std::max(fps / 10, 4u);
         marked = refresh = want_refresh && codec == 1 && !sweeps_refused && refresh_supported(kbps);
+        status = start(kbps);
+        if (status < MFX_ERR_NONE) return status;
+        for (unsigned i = 0; i < count; i++) {
+            status = texture(inputs[i]);
+            if (status != MFX_ERR_NONE) return status;
+        }
+        // Whether this runtime changes the bitrate of a running encoder shows only when asked.
+        if (control == Rate::Untried && (reset(kbps * 3 / 4) < MFX_ERR_NONE || reset(kbps) < MFX_ERR_NONE)) {
+            rate_refused = true;
+            return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
+        }
+        return MFX_ERR_NONE;
+    }
+    mfxStatus start(unsigned kbps) {
         params(kbps, target_usage, marked);
-        status = MFXVideoENCODE_Query(session, &par, &par);
+        mfxStatus status = MFXVideoENCODE_Query(session, &par, &par);
         if (status < MFX_ERR_NONE) return status;
         // Query may drop what the runtime can't do; low power must stay what was asked for.
         if ((par.mfx.LowPower == MFX_CODINGOPTION_ON) != low_power && par.mfx.LowPower != MFX_CODINGOPTION_UNKNOWN) return MFX_ERR_UNSUPPORTED;
@@ -288,15 +315,6 @@ struct Encoder {
         if (MFXVideoENCODE_GetVideoParam(session, &actual) == MFX_ERR_NONE) {
             par.mfx.BufferSizeInKB = actual.mfx.BufferSizeInKB;
             par.mfx.BRCParamMultiplier = std::max<mfxU16>(actual.mfx.BRCParamMultiplier, 1);
-        }
-        for (unsigned i = 0; i < count; i++) {
-            status = texture(inputs[i]);
-            if (status != MFX_ERR_NONE) return status;
-        }
-        // Whether this runtime changes the bitrate of a running encoder shows only when asked.
-        if (control != Rate::Fixed && (reset(kbps * 3 / 4) < MFX_ERR_NONE || reset(kbps) < MFX_ERR_NONE)) {
-            rate_refused = true;
-            return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
         }
         return MFX_ERR_NONE;
     }
@@ -314,23 +332,43 @@ struct Encoder {
         return MFX_ERR_NONE;
     }
 
-    /// Reapplies the parameters without a new sequence (bitrate, start or end of a sweep).
-    mfxStatus reset(unsigned kbps) {
+    /// Reapplies the parameters: without a new sequence (bitrate, start or end of a sweep), or with
+    /// one, which starts with a key frame.
+    mfxStatus reset(unsigned kbps, bool sequence = false) {
         const mfxStatus out = flush();
         if (out < MFX_ERR_NONE) return out;
         params(kbps, target_usage, marked);
-        // Init already validated these; Reset keeps the same session, so the picture stays.
+        // Init already validated these; Reset keeps the same session, so the picture stays without a new sequence.
         mfxExtEncoderResetOption keep{}; keep.Header.BufferId = MFX_EXTBUFF_ENCODER_RESET_OPTION; keep.Header.BufferSz = sizeof(keep);
-        keep.StartNewSequence = MFX_CODINGOPTION_OFF;
+        keep.StartNewSequence = sequence ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
         ext[par.NumExtParam] = &keep.Header; par.NumExtParam++;
         const mfxStatus status = MFXVideoENCODE_Reset(session, &par);
         par.NumExtParam--;
         return status;
     }
 
+    /// A new bitrate with a key frame, after `bitrate` refused it. Quicker than another encoder. A
+    /// failure can leave this one stopped.
+    mfxStatus renew(unsigned kbps) {
+        if (!kbps) return MFX_ERR_INVALID_VIDEO_PARAM;
+        sweep_left = 0; // the key frame heals what it was for
+        // A cut fits the buffer, up to where one busy picture would block the link for long.
+        if (control != Rate::Fixed || kbps > most_kbps || kbps < most_kbps / 4 || reset(kbps, true) < MFX_ERR_NONE) {
+            mfxStatus status = flush();
+            if (status < MFX_ERR_NONE) return status;
+            for (const unsigned index : queued) if ((status = wait(outputs[index])) != MFX_ERR_NONE) return status;
+            MFXVideoENCODE_Close(session);
+            tight = false;
+            room_for(kbps);
+            if ((status = start(kbps)) < MFX_ERR_NONE) return status;
+        }
+        kbps_now = kbps;
+        return MFX_ERR_NONE;
+    }
+
     mfxStatus bitrate(unsigned kbps) {
         if (!kbps) return MFX_ERR_INVALID_VIDEO_PARAM;
-        // The host opens another encoder for these. This one goes on as it was. Far below the opening
+        // The host starts over for these. Until then this one goes on as it was. Far below the opening
         // rate the buffer would let one busy picture block a bad link for half a second.
         if (control == Rate::Fixed || kbps > most_kbps || kbps < most_kbps / 16) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
         // A running sweep ends first (a tenth of a second); its last reset brings the new rate.
@@ -342,16 +380,23 @@ struct Encoder {
     }
 
     /// Takes the oldest frame in flight: waits for it and copies its bytes.
+    mfxStatus wait(Output& slot) {
+        if (!slot.sync) return MFX_ERR_NONE;
+        mfxStatus status = MFX_WRN_IN_EXECUTION;
+        for (int tries = 0; status == MFX_WRN_IN_EXECUTION && tries < 2; tries++) status = MFXVideoCORE_SyncOperation(session, slot.sync, 1000);
+        slot.sync = nullptr;
+        stuck |= status == MFX_WRN_IN_EXECUTION;
+        return status > MFX_ERR_NONE ? MFX_ERR_ABORTED : status;
+    }
+
     mfxStatus drain(uint64_t* stamp, bool* key, uint64_t* timings) {
         const unsigned index = queued.front();
         queued.pop_front();
         Output& slot = outputs[index];
         auto before = std::chrono::steady_clock::now();
-        mfxStatus status = MFX_WRN_IN_EXECUTION;
-        for (int tries = 0; status == MFX_WRN_IN_EXECUTION && tries < 2; tries++) status = MFXVideoCORE_SyncOperation(session, slot.sync, 1000);
-        slot.sync = nullptr;
+        const mfxStatus status = wait(slot);
         if (timings) timings[2] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
-        if (status != MFX_ERR_NONE) return status < MFX_ERR_NONE ? status : MFX_ERR_ABORTED;
+        if (status != MFX_ERR_NONE) return status;
         before = std::chrono::steady_clock::now();
         try { bytes.assign(slot.bits.Data + slot.bits.DataOffset, slot.bits.Data + slot.bits.DataOffset + slot.bits.DataLength); }
         catch (...) { return MFX_ERR_MEMORY_ALLOC; }
@@ -440,7 +485,7 @@ struct Encoder {
         while (index < std::size(outputs) && std::find(queued.begin(), queued.end(), index) != queued.end()) index++;
         if (index == std::size(outputs)) return MFX_ERR_NOT_ENOUGH_BUFFER;
         Output& out = outputs[index];
-        if (out.buffer.empty()) room(out);
+        room(out);
         out.sync = nullptr;
         mfxStatus status;
         for (int tries = 0;; tries++) {
@@ -472,10 +517,15 @@ void* secpar_qsv_open(ID3D11Device* dev, unsigned codec, unsigned w, unsigned h,
             for (Rate control = works;;) {
                 auto encoder = std::make_unique<Encoder>();
                 *status = encoder->open(dev, codec, w, h, fps, kbps, preset, allow_refresh, fallback, control);
-                if (*status >= MFX_ERR_NONE) { works = control; return encoder.release(); }
+                if (*status >= MFX_ERR_NONE) {
+                    if (control != Rate::Untried) return encoder.release();
+                    // Trying it out leaves the rate control below the target for a while: start afresh.
+                    works = control = Rate::Live;
+                    continue;
+                }
                 if (*status == MFX_ERR_UNSUPPORTED && !encoder->session) return nullptr; // not an Intel GPU
-                if (!encoder->rate_refused && control != Rate::Vbr) break;
-                control = control == Rate::Cbr && codec == 2 ? Rate::Vbr : Rate::Fixed;
+                if (!encoder->rate_refused) break;
+                works = control = Rate::Fixed;
             }
         }
         return nullptr;
@@ -498,8 +548,16 @@ int secpar_qsv_collect(void* ptr, const unsigned char** data, unsigned* size, ui
 int secpar_qsv_bitrate(void* ptr, unsigned kbps) noexcept {
     try { return static_cast<Encoder*>(ptr)->bitrate(kbps); } catch (...) { return MFX_ERR_MEMORY_ALLOC; }
 }
+int secpar_qsv_renew(void* ptr, unsigned kbps) noexcept {
+    try { return static_cast<Encoder*>(ptr)->renew(kbps); } catch (...) { return MFX_ERR_MEMORY_ALLOC; }
+}
 bool secpar_qsv_refresh(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->refresh; }
 bool secpar_qsv_low_power(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->low_power; }
 unsigned secpar_qsv_slots(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->count; }
-void secpar_qsv_close(void* ptr) noexcept { delete static_cast<Encoder*>(ptr); }
+void secpar_qsv_close(void* ptr) noexcept {
+    auto* enc = static_cast<Encoder*>(ptr);
+    if (!enc || !enc->stuck) { delete enc; return; }
+    // On its own thread, so the stream goes on with a new encoder. Without a thread it is left as it is.
+    try { std::thread([enc] { delete enc; }).detach(); } catch (...) {}
+}
 }

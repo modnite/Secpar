@@ -5,14 +5,17 @@
 #include "../bridge.cpp"
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <map>
 
 #define CHECK(x) do { if (!(x)) { std::printf("%s:%d: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
 
 struct Frame { uint64_t stamp; bool key; unsigned band, length, kbps; };
+std::promise<void> closing, let_go; // a close that waits for a frame that never comes
 struct Runtime {
     // What this runtime does.
     unsigned keeps = 0, busy = 0;
+    bool hangs = false;
     bool low_power = true, refuse_sweeps = false, refuse_rates = false, hevc_cbr_fixed = false;
     // What the bridge did.
     std::deque<Frame> held;
@@ -68,7 +71,11 @@ mfxStatus MFXVideoENCODE_Init(mfxSession, mfxVideoParam* p) {
     rt.method = p->mfx.RateControlMethod; rt.codec = p->mfx.CodecId; rt.opened++;
     return MFX_ERR_NONE;
 }
-mfxStatus MFXVideoENCODE_Close(mfxSession) { return MFX_ERR_NONE; }
+mfxStatus MFXVideoENCODE_Close(mfxSession) {
+    rt.lost += rt.held.size(); rt.held.clear(); rt.running.clear(); rt.first = true; // nothing comes out after this
+    if (rt.hangs) { closing.set_value(); let_go.get_future().wait(); }
+    return MFX_ERR_NONE;
+}
 mfxStatus MFXVideoENCODE_GetVideoParam(mfxSession, mfxVideoParam* p) { p->mfx.BufferSizeInKB = 60; p->mfx.BRCParamMultiplier = 1; return MFX_ERR_NONE; }
 mfxStatus MFXVideoENCODE_Reset(mfxSession, mfxVideoParam* p) {
     rt.lost += rt.held.size(); rt.held.clear();
@@ -76,12 +83,17 @@ mfxStatus MFXVideoENCODE_Reset(mfxSession, mfxVideoParam* p) {
     unsigned kbps, buffer, delay;
     read(p, kbps, buffer, delay);
     if (buffer != rt.buffer || delay != rt.delay || p->mfx.RateControlMethod != rt.method) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
-    if (rt.hevc_cbr_fixed && rt.codec == MFX_CODEC_HEVC && rt.method == MFX_RATECONTROL_CBR && kbps != rt.kbps) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
+    bool sequence = false;
+    for (unsigned i = 0; i < p->NumExtParam; i++) if (p->ExtParam[i]->BufferId == MFX_EXTBUFF_ENCODER_RESET_OPTION)
+        sequence = reinterpret_cast<mfxExtEncoderResetOption*>(p->ExtParam[i])->StartNewSequence == MFX_CODINGOPTION_ON;
+    if (rt.codec == MFX_CODEC_HEVC && buffer < (kbps / 480 + 1) * 2 + 1) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM; // it would grow it
+    if (!sequence && rt.hevc_cbr_fixed && rt.codec == MFX_CODEC_HEVC && rt.method == MFX_RATECONTROL_CBR && kbps != rt.kbps) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
     if (rt.refuse_sweeps && o.IntRefType) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
     if (rt.refuse_rates && kbps != rt.kbps) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
     const unsigned length = o.IntRefType ? o.IntRefCycleSize : 0;
     if (o.IntRefType && length < 2) return MFX_ERR_INVALID_VIDEO_PARAM;
     if (length != rt.length) { rt.length = length; rt.band = 0; }
+    if (sequence) rt.first = true;
     rt.kbps = kbps; rt.resets++;
     return MFX_ERR_NONE;
 }
@@ -105,6 +117,7 @@ mfxStatus MFXVideoENCODE_EncodeFrameAsync(mfxSession, mfxEncodeCtrl* c, mfxFrame
     return MFX_ERR_NONE;
 }
 mfxStatus MFXVideoCORE_SyncOperation(mfxSession, mfxSyncPoint sync, mfxU32) {
+    if (rt.hangs) return MFX_WRN_IN_EXECUTION;
     return rt.running.erase(reinterpret_cast<mfxU64>(sync)) ? MFX_ERR_NONE : MFX_ERR_NULL_PTR;
 }
 }
@@ -115,9 +128,9 @@ struct Stream {
     void* enc;
     uint64_t stamp = 0;
     std::vector<Frame> out;
-    explicit Stream(unsigned codec = 1) {
+    explicit Stream(unsigned codec = 1, unsigned kbps = 8000) {
         int status = 0;
-        enc = secpar_qsv_open(&device, codec, 1920, 1080, 60, 8000, 1, true, &status);
+        enc = secpar_qsv_open(&device, codec, 1920, 1080, 60, kbps, 1, true, &status);
         CHECK(enc && status >= 0);
     }
     ~Stream() { secpar_qsv_close(enc); }
@@ -187,24 +200,31 @@ static void a_loss_during_a_sweep_gets_a_whole_sweep() {
 }
 static void the_bitrate_follows_the_link() {
     for (unsigned codec : {1u, 2u, 3u}) for (bool strict : {false, true}) {
-        rt = {}; rt.hevc_cbr_fixed = strict;
-        for (auto& c : rate_that_works) for (auto& r : c) r = Rate::Cbr;
-        Stream s(codec); s.frames(3);
-        for (unsigned kbps : {7000u, 1000u, 12000u, 16000u}) {
-            CHECK(secpar_qsv_bitrate(s.enc, kbps) == 0);
-            s.frames(3);
+        const bool fixed = strict && codec == 2;
+        rt = {}; rt.hevc_cbr_fixed = strict; rt.low_power = !fixed; rt.keeps = fixed ? 1 : 0;
+        for (auto& c : rate_that_works) for (auto& r : c) r = Rate::Untried;
+        Stream s(codec); s.frames(5);
+        std::vector<uint64_t> keys{1};
+        for (unsigned kbps : {7000u, 1000u, 12000u, 16000u, 9000u, 16000u}) {
+            CHECK((secpar_qsv_bitrate(s.enc, kbps) == 0) == !fixed);
+            if (fixed) { CHECK(secpar_qsv_renew(s.enc, kbps) == 0); keys.push_back(s.stamp + 1); }
+            s.frames(5);
             CHECK(rt.kbps == kbps && s.out.back().kbps == kbps);
         }
-        for (size_t i = 1; i < s.out.size(); i++) CHECK(!s.out[i].key);
-        // Past what its buffer was made for: the host opens another. This one goes on.
+        CHECK(rt.lost == 0 && s.stamp - s.out.size() <= 2);
+        for (size_t i = 0; i < s.out.size(); i++) CHECK(s.out[i].stamp == i + 1 && s.out[i].key == (std::find(keys.begin(), keys.end(), i + 1) != keys.end()));
+        // Past what its buffer was made for: it goes on until the host has it start over.
         CHECK(secpar_qsv_bitrate(s.enc, 16001) < 0 && secpar_qsv_bitrate(s.enc, 999) < 0);
         s.frames(3);
         CHECK(rt.kbps == 16000);
-        CHECK(rt.method == (strict && codec == 2 ? MFX_RATECONTROL_VBR : MFX_RATECONTROL_CBR));
+        CHECK(rt.method == MFX_RATECONTROL_CBR);
+        CHECK(secpar_qsv_renew(s.enc, 40000) == 0);
+        s.frames(5);
+        CHECK(rt.kbps == 40000 && rt.lost == 0 && s.out.back().kbps == 40000 && s.out[s.out.size() - 5 + (fixed ? 1 : 0)].key);
         // The second stream knows what works.
-        rt.opened = 0;
+        rt.opened = 0; const auto resets = rt.resets;
         Stream again(codec);
-        CHECK(rt.opened == 1);
+        CHECK(rt.opened == 1 && rt.resets == resets);
     }
     // Bitrates past 16 bits.
     rt = {};
@@ -213,6 +233,18 @@ static void the_bitrate_follows_the_link() {
     CHECK(enc && secpar_qsv_bitrate(enc, 150000) == 0 && rt.kbps > 149990 && secpar_qsv_bitrate(enc, 13000) == 0 && rt.kbps > 12990);
     secpar_qsv_close(enc);
 }
+static void a_low_bitrate_makes_room_at_the_first_raise() {
+    rt = {};
+    Stream s(1, 3000); s.frames(5);
+    CHECK(secpar_qsv_bitrate(s.enc, 1500) == 0 && secpar_qsv_bitrate(s.enc, 3000) == 0);
+    CHECK(secpar_qsv_bitrate(s.enc, 3300) < 0 && secpar_qsv_renew(s.enc, 3300) == 0);
+    s.frames(5);
+    CHECK(s.out[5].key && rt.kbps == 3300);
+    CHECK(secpar_qsv_bitrate(s.enc, 6600) == 0);
+    s.frames(5);
+    for (size_t i = 6; i < s.out.size(); i++) CHECK(!s.out[i].key);
+    CHECK(s.out.size() == 15 && rt.kbps == 6600);
+}
 static void a_runtime_that_never_changes_the_bitrate_still_streams() {
     for (unsigned codec : {1u, 2u}) {
         rt = {}; rt.refuse_rates = true;
@@ -220,13 +252,30 @@ static void a_runtime_that_never_changes_the_bitrate_still_streams() {
         CHECK(secpar_qsv_bitrate(s.enc, 4000) < 0);
         s.frames(3);
         CHECK(s.out.size() == 6 && rt.kbps == 8000);
-        for (auto& c : rate_that_works) for (auto& r : c) r = Rate::Cbr;
+        CHECK(secpar_qsv_renew(s.enc, 4000) == 0); // it starts over
+        s.frames(3);
+        CHECK(s.out.size() == 9 && rt.kbps == 4000 && s.out[6].key && !s.out[7].key);
+        for (auto& c : rate_that_works) for (auto& r : c) r = Rate::Untried;
     }
 }
 static void a_busy_gpu_is_waited_for() {
     rt = {}; rt.busy = 5;
     Stream s; s.frames(3);
     CHECK(s.out.size() == 3);
+}
+static void a_frame_that_never_comes_out_does_not_hold_the_stream() {
+    rt = {};
+    auto gone = closing.get_future();
+    {
+        Stream s; s.frames(3);
+        rt.hangs = true;
+        CHECK(s.frame(0) < 0);
+    } // closing it returns at once, though the runtime's close doesn't
+    CHECK(gone.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    rt.hangs = false;
+    Stream next; next.frames(3);
+    CHECK(next.out.size() == 3);
+    let_go.set_value();
 }
 static void refused_sweeps_become_key_frames() {
     rt = {}; rt.refuse_sweeps = true;
@@ -244,8 +293,10 @@ int main() {
     a_new_bitrate_during_a_sweep_leaves_the_band_whole();
     a_loss_during_a_sweep_gets_a_whole_sweep();
     the_bitrate_follows_the_link();
+    a_low_bitrate_makes_room_at_the_first_raise();
     a_runtime_that_never_changes_the_bitrate_still_streams();
     a_busy_gpu_is_waited_for();
+    a_frame_that_never_comes_out_does_not_hold_the_stream();
     refused_sweeps_become_key_frames(); // last: it turns sweeps off for the process
     std::puts("Quick Sync bridge: ok");
 }
