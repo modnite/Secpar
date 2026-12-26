@@ -125,6 +125,7 @@ void* secpar_va_open(void* display, const SecparVaOptions* o, char* error, size_
     return nullptr;
 }
 void secpar_va_close(void* own) { delete static_cast<Own*>(own); }
+void secpar_va_like(void* own, uint32_t bits) { static_cast<Own*>(own)->encoder.like(bits); }
 void secpar_va_bitrate(void* own, uint32_t kbps, uint32_t buffer_ms) { static_cast<Own*>(own)->encoder.bitrate(kbps, buffer_ms); }
 
 /// Copies an NV12 picture to the chip. The answer is its surface; VA_INVALID_SURFACE when that failed.

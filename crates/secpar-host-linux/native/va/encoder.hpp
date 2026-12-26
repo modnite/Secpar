@@ -58,6 +58,9 @@ struct Settings {
     bool skip = true;
     /// HEVC: how far below the largest block the quantizer changes; -1 for all the way, as the hardware does.
     int qp_depth = -1;
+    /// Trial of what GStreamer does and this doesn't: 1 stronger deblocking, 2 the picture before the last and
+    /// the kept one as more references, 4 its rate control window, 8 its rate control flags.
+    unsigned like = 0;
 };
 
 enum class From { Last, Kept, Nothing };
@@ -120,6 +123,7 @@ public:
 
     /// From the next frame on, without a key frame.
     void bitrate(unsigned kbps, unsigned buffer_ms) { rate_changed |= kbps != s.kbps || buffer_ms != s.buffer_ms; s.kbps = kbps; s.buffer_ms = buffer_ms; }
+    void like(unsigned bits) { s.like = bits; }
     bool has_kept() const { return kept.surface >= 0; }
 
     /// Encodes `input`. `keep`: later frames can be made from this one.
@@ -131,7 +135,8 @@ public:
     /// one to `collect`; below 0: it failed.
     int submit(VASurfaceID input, From from, bool keep) {
         const bool key = from == From::Nothing || last.surface < 0 || (from == From::Kept && kept.surface < 0);
-        if (key) { order = 0; number = 0; last = kept = {}; idr++; }
+        if (key) { order = 0; number = 0; last = kept = before = {}; idr++; }
+        if (from == From::Kept) before = {}; // lost, maybe
         const Picture ref = key ? Picture{} : from == From::Kept ? kept : last;
         Picture now{free_picture(), order, number, false};
         const int at = static_cast<int>(turn % DEPTH);
@@ -150,6 +155,7 @@ public:
         if (!fine) return -1;
         rate_changed = false; turn++;
         used[static_cast<size_t>(now.surface)] = turn;
+        before = key || from == From::Kept || last.lasting ? Picture{} : last;
         if (keep) { kept = now; kept.lasting = true; }
         last = now; last.lasting = keep; was_key = key;
         order++; number = (number + 1) & 0xffff;
@@ -211,7 +217,7 @@ private:
     unsigned coded_w = 0, coded_h = 0, coded_size = 0, order = 0, number = 0, idr = 0;
     unsigned min_tb = 2, max_tb = 5, depth_inter = 3, depth_intra = 3;
     bool rate_changed = false, both_ways = false;
-    Picture last, kept;
+    Picture last, kept, before;
 
     bool ok(VAStatus st, const char* what) { status = st; if (st != VA_STATUS_SUCCESS) failed = what; return st == VA_STATUS_SUCCESS; }
     bool no(const char* what) { failed = what; status = VA_STATUS_ERROR_UNKNOWN; return false; }
@@ -219,7 +225,7 @@ private:
     int free_picture() const {
         int best = -1;
         for (int i = 0; i < static_cast<int>(PICTURES); i++)
-            if (i != last.surface && i != kept.surface && (best < 0 || used[static_cast<size_t>(i)] < used[static_cast<size_t>(best)])) best = i;
+            if (i != last.surface && i != kept.surface && i != before.surface && (best < 0 || used[static_cast<size_t>(i)] < used[static_cast<size_t>(best)])) best = i;
         return best;
     }
     static unsigned log2(unsigned v) { unsigned n = 0; while (v >> (n + 1)) n++; return n; }
@@ -250,6 +256,8 @@ private:
             VAEncMiscParameterRateControl rc{};
             rc.bits_per_second = bps; rc.target_percentage = 100; rc.window_size = s.buffer_ms;
             rc.rc_flags.bits.disable_bit_stuffing = 1; rc.rc_flags.bits.disable_frame_skip = 1;
+            if (s.like & 4) rc.window_size = bps;
+            if (s.like & 8) { rc.rc_flags.value = 0; rc.initial_qp = 26; rc.min_qp = 1; rc.max_qp = 51; }
             VAEncMiscParameterHRD hrd{};
             hrd.buffer_size = static_cast<uint32_t>(uint64_t(bps) * s.buffer_ms / 1000); hrd.initial_buffer_fullness = hrd.buffer_size / 2;
             VAEncMiscParameterFrameRate fr{}; fr.framerate = s.fps;
@@ -272,10 +280,11 @@ private:
         const double mbs = coded_w / 16.0 * (coded_h / 16.0), rate = mbs * s.fps;
         return mbs <= 8192 && rate <= 245760 ? 41 : mbs <= 8704 && rate <= 522240 ? 42 : mbs <= 36864 && rate <= 983040 ? 51 : 52;
     }
+    unsigned refs() const { return s.like & 2 ? 3 : 2; }
     bool h264_sequence(std::vector<VABufferID>& b, uint32_t bps) {
         const unsigned right = (coded_w - s.width) / 2, bottom = (coded_h - s.height) / 2;
         VAEncSequenceParameterBufferH264 q{};
-        q.level_idc = static_cast<uint8_t>(h264_level()); q.intra_period = q.intra_idr_period = 0xffff; q.ip_period = 1; q.bits_per_second = bps; q.max_num_ref_frames = 2;
+        q.level_idc = static_cast<uint8_t>(h264_level()); q.intra_period = q.intra_idr_period = 0xffff; q.ip_period = 1; q.bits_per_second = bps; q.max_num_ref_frames = refs();
         q.picture_width_in_mbs = static_cast<uint16_t>(coded_w / 16); q.picture_height_in_mbs = static_cast<uint16_t>(coded_h / 16);
         auto& f = q.seq_fields.bits;
         f.chroma_format_idc = 1; f.frame_mbs_only_flag = 1; f.direct_8x8_inference_flag = 1; f.log2_max_frame_num_minus4 = 12; f.log2_max_pic_order_cnt_lsb_minus4 = 12;
@@ -287,12 +296,12 @@ private:
         Bits p;
         p.u(8, 0x67); p.u(8, 100); p.u(8, 0); p.u(8, h264_level()); p.ue(0);
         p.ue(1); p.ue(0); p.ue(0); p.u(1, 0); p.u(1, 0); // 4:2:0, 8 bit
-        p.ue(12); p.ue(0); p.ue(12); p.ue(2); p.u(1, 1); // frame numbers can have gaps: that is a loss
+        p.ue(12); p.ue(0); p.ue(12); p.ue(refs()); p.u(1, 1); // frame numbers can have gaps: that is a loss
         p.ue(coded_w / 16 - 1); p.ue(coded_h / 16 - 1); p.u(1, 1); p.u(1, 1);
         p.u(1, q.frame_cropping_flag); if (q.frame_cropping_flag) { p.ue(0); p.ue(right); p.ue(0); p.ue(bottom); }
         p.u(1, 1); p.u(1, 0); p.u(1, 0); colours(p); p.u(1, 0);
         p.u(1, 1); p.u(32, 1); p.u(32, s.fps * 2); p.u(1, 0); p.u(1, 0); p.u(1, 0); p.u(1, 0);
-        p.u(1, 1); p.u(1, 1); p.ue(0); p.ue(0); p.ue(15); p.ue(15); p.ue(0); p.ue(2);
+        p.u(1, 1); p.u(1, 1); p.ue(0); p.ue(0); p.ue(15); p.ue(15); p.ue(0); p.ue(refs());
         p.stop();
         Bits pp;
         pp.u(8, 0x68); pp.ue(0); pp.ue(0); pp.u(1, 1); pp.u(1, 0); pp.ue(0); pp.ue(0); pp.ue(0); pp.u(1, 0); pp.u(2, 0);
@@ -314,6 +323,10 @@ private:
         for (auto& r : q.ReferenceFrames) r = none;
         unsigned n = 0;
         if (!key) { if (last.surface != kept.surface) q.ReferenceFrames[n++] = h264_ref(last); if (kept.surface >= 0) q.ReferenceFrames[n++] = h264_ref(kept); }
+        const bool more = !key && (s.like & 2) && ref.surface == last.surface;
+        std::vector<Picture> list; if (!key) list.push_back(ref);
+        if (more && before.surface >= 0) { list.push_back(before); q.ReferenceFrames[n++] = h264_ref(before); }
+        if (more && kept.surface >= 0 && kept.surface != ref.surface) list.push_back(kept);
         q.coded_buf = coded; q.frame_num = static_cast<uint16_t>(now.number); q.pic_init_qp = 26;
         auto& f = q.pic_fields.bits;
         f.idr_pic_flag = key; f.reference_pic_flag = 1; f.entropy_coding_mode_flag = 1; f.transform_8x8_mode_flag = 1; f.deblocking_filter_control_present_flag = 1;
@@ -323,21 +336,32 @@ private:
         if (key) p.ue(idr & 1);
         p.u(16, now.order * 2);
         if (!key) {
-            p.u(1, 0); // one reference, as the parameter set says
+            p.u(1, list.size() > 1); if (list.size() > 1) p.ue(static_cast<unsigned>(list.size() - 1)); // one, as the parameter set says, or more
             // Pictures kept for longer come after the others by themselves, so one is named.
-            p.u(1, ref.lasting); if (ref.lasting) { p.ue(2); p.ue(0); p.ue(3); }
+            const bool name = ref.lasting || list.size() > 1;
+            p.u(1, name);
+            unsigned from = now.number;
+            if (name) {
+                for (const Picture& r : list) {
+                    if (r.lasting) { p.ue(2); p.ue(0); } else { p.ue(0); p.ue((from - r.number - 1) & 0xffff); from = r.number; }
+                }
+                p.ue(3);
+            }
         }
         if (key) { p.u(1, 0); p.u(1, keep); } // a kept key frame is long term 0
         else { p.u(1, keep); if (keep) { p.ue(4); p.ue(1); p.ue(6); p.ue(0); p.ue(0); } }
         if (!key) p.ue(0);
-        p.se(0); p.ue(0); p.se(0); p.se(0);
+        const int deblock = s.like & 1 ? 2 : 0;
+        p.se(0); p.ue(0); p.se(deblock); p.se(deblock);
         if (!header(b, VAEncPackedHeaderSlice, p)) return false;
         VAEncSliceParameterBufferH264 sl{};
         sl.num_macroblocks = coded_w / 16 * (coded_h / 16); sl.macroblock_info = VA_INVALID_ID; sl.slice_type = key ? 2 : 0; sl.idr_pic_id = idr & 1;
         sl.pic_order_cnt_lsb = static_cast<uint16_t>(now.order * 2);
         for (auto& r : sl.RefPicList0) r = none;
         for (auto& r : sl.RefPicList1) r = none;
-        if (!key) sl.RefPicList0[0] = h264_ref(ref);
+        for (size_t i = 0; i < list.size(); i++) sl.RefPicList0[i] = h264_ref(list[i]);
+        if (list.size() > 1) { sl.num_ref_idx_active_override_flag = 1; sl.num_ref_idx_l0_active_minus1 = static_cast<uint8_t>(list.size() - 1); }
+        sl.slice_alpha_c0_offset_div2 = sl.slice_beta_offset_div2 = static_cast<int8_t>(deblock);
         return add(b, VAEncSliceParameterBufferType, &sl, sizeof sl);
     }
 
