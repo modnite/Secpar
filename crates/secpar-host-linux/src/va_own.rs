@@ -344,14 +344,10 @@ mod imp {
             // Not the repair itself: it may get lost too.
             let keep = keeps && (force || (!back && chain.since_kept + 1 >= fps));
             let mut key = 0;
-<<<<<<< HEAD
             unsafe {
                 secpar_va_bitrate(own.raw, kbps, buffer_ms);
                 secpar_va_like(own.raw, like);
             }
-=======
-            unsafe { secpar_va_bitrate(own.raw, kbps, buffer_ms) };
->>>>>>> 96b948edf3034f507aae0f11f89243d7a5876d9c
             let at = unsafe { secpar_va_submit(own.raw, surface, from, if keep { 1 } else if keeps { 2 } else { 0 }, &mut key, error.as_mut_ptr(), error.len()) };
             if at < 0 {
                 return Err(self.fail(&text(&error)));

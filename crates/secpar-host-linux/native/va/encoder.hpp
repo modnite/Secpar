@@ -355,11 +355,7 @@ private:
         else {
             p.u(1, keep);
             // The first one kept needs room: the oldest of the other references goes.
-<<<<<<< HEAD
             if (keep && kept.surface < 0 && now.number >= refs()) { p.ue(1); p.ue(refs() - 1); }
-=======
-            if (keep && kept.surface < 0 && now.number >= 2) { p.ue(1); p.ue(1); }
->>>>>>> 96b948edf3034f507aae0f11f89243d7a5876d9c
             if (keep) { p.ue(4); p.ue(1); p.ue(6); p.ue(0); p.ue(0); }
         }
         if (!key) p.ue(0);
