@@ -1783,7 +1783,7 @@ generated picture, at 4, 8 and 16 Mbps, on a link 1.5 times as fast as the strea
 
 - The slowest picture after a loss came 23 to 190 ms late, against 84 to 473 ms.
 - Over the second after a loss a viewer saw a sharper picture in all 15 cases.
-- Without a loss the picture was as sharp or sharper, except for half a second near the start of a stream. The
-  worst case was normal HEVC at 4 Mbps, about 5 dB.
+- Without a loss the picture was mostly as sharp or sharper. The worst exception was about 5 dB for half a
+  second near the start of a stream, with normal HEVC at 4 Mbps.
 
 Not tried in a stream on a real desktop yet.
