@@ -1766,3 +1766,12 @@ encoder of our own and a Linux PC with an NVIDIA card.
 
 Checked with unit and integration tests, the software encoder on Linux, and the network simulator. Not
 tried on real networks or real graphics cards.
+
+## Slow Linux hosts (December 26)
+
+A stream from a dual core laptop ran at 15 to 33 fps in full colour and at 50 to 54 fps in 4:2:0. Full
+colour stayed on because only the encoder's time counted, and only while the screen gave 45 frames a second.
+Converting counts too now, at any frame rate. The host also holds the performance profile while somebody
+watches on mains power, and keeps its log in a file.
+
+Checked with unit tests and a stand-in for power-profiles-daemon. Not run on the laptop yet.
