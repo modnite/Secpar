@@ -306,16 +306,13 @@ pub(crate) fn crop(w: i32, h: i32) -> (i32, i32, i32, i32) {
     }
 }
 
-/// SDL's subsystem counting is not safe between threads, and Settings lists cameras on its own.
-#[cfg(not(target_os = "linux"))]
-static SDL: Mutex<()> = Mutex::new(());
 #[cfg(not(target_os = "linux"))]
 struct Sdl;
 #[cfg(not(target_os = "linux"))]
 impl Sdl {
     fn init() -> Result<Sdl, String> {
-        let _turn = SDL.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: SDL counts subsystem users, so the gamepad thread's own use is unaffected.
+        let _turn = crate::gamepad::sdl::turn();
+        // SAFETY: SDL counts subsystem users, and the gamepad thread takes the same turn.
         if unsafe { SDL_InitSubSystem(SDL_INIT_CAMERA) } {
             Ok(Sdl)
         } else {
@@ -326,7 +323,7 @@ impl Sdl {
 #[cfg(not(target_os = "linux"))]
 impl Drop for Sdl {
     fn drop(&mut self) {
-        let _turn = SDL.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = crate::gamepad::sdl::turn();
         unsafe { SDL_QuitSubSystem(SDL_INIT_CAMERA) };
     }
 }
