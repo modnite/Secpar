@@ -33,18 +33,6 @@ static void make_pictures(unsigned n) {
         pictures.push_back(std::move(p));
     }
 }
-static bool upload(VASurfaceID to, const Pic& p) {
-    VAImage image; uint8_t* d;
-    if (vaDeriveImage(display, to, &image) || image.format.fourcc != VA_FOURCC_NV12) return false;
-    const bool fine = !vaMapBuffer(display, image.buf, reinterpret_cast<void**>(&d));
-    if (fine) {
-        for (unsigned y = 0; y < H; y++) std::memcpy(d + image.offsets[0] + y * image.pitches[0], &p[y * W], W);
-        for (unsigned y = 0; y < H / 2; y++) std::memcpy(d + image.offsets[1] + y * image.pitches[1], &p[(H + y) * W], W);
-        vaUnmapBuffer(display, image.buf);
-    }
-    vaDestroyImage(display, image.image_id);
-    return fine;
-}
 static std::vector<Pic> decode(bool hevc, const std::vector<Pic>& coded) {
     char name[] = "/tmp/va-check-XXXXXX"; const int fd = mkstemp(name); FILE* f = fdopen(fd, "wb");
     for (const auto& c : coded) fwrite(c.data(), 1, c.size(), f);
@@ -61,15 +49,16 @@ static std::vector<Pic> decode(bool hevc, const std::vector<Pic>& coded) {
 }
 static double db(const Pic& a, const Pic& b) { uint64_t s = 0; for (unsigned i = 0; i < W * H; i++) { const int d = int(a[i]) - b[i]; s += uint64_t(d * d); } return 10 * std::log10(255. * 255 * W * H / double(std::max<uint64_t>(s, 1))); }
 
+static bool put(Encoder& e, VASurfaceID to, unsigned i) { const Pic& p = pictures[i % pictures.size()]; return e.upload(to, p.data(), W, p.data() + W * H, W); }
 struct Step { From from = From::Last; bool keep = false; unsigned kbps = 0; };
 struct Run { std::vector<Pic> coded; std::vector<double> took; bool fine = true; };
 static Run run(const Settings& s, unsigned frames, const std::function<Step(unsigned)>& plan) {
     Run r; Encoder e(display, s);
-    if (!e.open()) { printf("    does not open: %s (%s)\n", e.failed, vaErrorStr(e.status)); r.fine = false; return r; }
+    if (!e.open() || !e.make_inputs()) { printf("    does not open: %s (%s)\n", e.failed, vaErrorStr(e.status)); r.fine = false; return r; }
     for (unsigned i = 0; i < frames; i++) {
         const VASurfaceID in = e.inputs[i % e.inputs.size()];
-        if (!upload(in, pictures[i % pictures.size()])) { printf("    no upload\n"); r.fine = false; return r; }
-        const Step step = plan(i); if (step.kbps) e.bitrate(step.kbps);
+        if (!put(e, in, i)) { printf("    no upload\n"); r.fine = false; return r; }
+        const Step step = plan(i); if (step.kbps) e.bitrate(step.kbps, s.buffer_ms);
         Pic out; const auto t = std::chrono::steady_clock::now();
         if (!e.encode(in, step.from, step.keep, out)) { printf("    frame %u fails: %s (%s)\n", i, e.failed, vaErrorStr(e.status)); r.fine = false; return r; }
         r.took.push_back(ms(t)); r.coded.push_back(std::move(out));
@@ -132,6 +121,19 @@ int main(int argc, char** argv) {
                 mean(q, 90, 120), mean(q, 120, 121), mean(q, 121, 122), mean(q, 120, 150), mean(q, 150, 240), latest(r, 120, 240, 8000), r.coded[0].size() / 1000, keys(hevc, r).c_str());
         }
         s.most = 0;
+        if (part("pairs")) {
+            // Two pictures at once, as the host runs it.
+            const Run one = run(s, 120, [](unsigned) { return Step{}; });
+            Encoder e(display, s); double up = 0; std::vector<Pic> coded; int held = -1; VASurfaceID held_in = 0; bool fine = e.open() && e.make_inputs(); const auto t = std::chrono::steady_clock::now();
+            auto take = [&] { Pic out; const char* why = ""; VAStatus st; if (held >= 0 && !(fine = e.collect(held, held_in, out, why, st))) printf("    collect: %s\n", why); if (held >= 0) coded.push_back(std::move(out)); };
+            for (unsigned i = 0; fine && i < 120; i++) {
+                const VASurfaceID in = e.inputs[i % e.inputs.size()]; const auto u = std::chrono::steady_clock::now(); fine = put(e, in, i); up += ms(u);
+                const int at = fine ? e.submit(in, From::Last, false) : -1; fine = at >= 0; if (!fine) { printf("    %s\n", e.failed); break; }
+                take(); held = at; held_in = in;
+            }
+            if (fine) take();
+            printf("  two at once: %.1f ms a picture with the upload, %.1f alone; the upload takes %.1f; %s\n", ms(t) / 120, mean(one.took, 0, 120) + up / 120, up / 120, one.coded == coded ? "same bytes" : "other bytes");
+        }
         if (hevc && part("options")) for (const int depth : {0, 1, 2, -1}) for (const bool skip : {false, true}) {
             s.qp_depth = depth; s.skip = skip; const Run r = run(s, 120, [](unsigned) { return Step{}; }); if (!r.fine) continue;
             const auto q = quality(true, r); printf("  quantizer depth %d, skipped transforms %d: frame 0 %.2f dB, 1 %.2f, first second %.2f, second %.2f, %.0f kbps\n", depth, skip, q.empty() ? 0 : q[0], q.size() < 2 ? 0 : q[1], mean(q, 0, 60), mean(q, 60, 120), kbps(r, 0, 120));

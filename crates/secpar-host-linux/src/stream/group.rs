@@ -55,8 +55,10 @@ pub(super) struct Viewer {
     /// Frames go out from the first key frame on: a viewer joining mid-stream can't decode before it.
     pub started: bool,
     pub key_asked: bool,
-    /// A frame was left out because its sending is behind: nothing more until the next key frame.
+    /// A frame was left out because its sending is behind: nothing more until a key frame or a repair.
     pub behind: bool,
+    /// The first frame it wasn't sent for that.
+    pub skipped: Option<u32>,
     /// Where its pointer positions go, once the frames' metadata reports them.
     pub pointer: Option<Arc<super::cursor::Mail>>,
     pub _permit: StreamPermit,
@@ -130,14 +132,16 @@ impl Viewer {
         }
     }
 
-    fn deliver(&mut self, packets: &Packets, made: (u64, u64), key: bool) {
+    /// Frame `id`. `kept`: it was made from that one alone.
+    fn deliver(&mut self, id: u32, packets: &Packets, made: (u64, u64), key: bool, kept: Option<u32>) {
         // One that went silent takes no turn in the sending order; it comes back with a key frame.
         let quiet = self.shared.quiet.load(Ordering::Relaxed);
         self.started &= !quiet;
         if !self.peer() || quiet || !(self.started || key) {
             return;
         }
-        if self.behind && !key {
+        let heals = self.skipped.zip(kept).is_some_and(|(skipped, kept)| kept != skipped && super::older(Some(kept), skipped) == kept);
+        if self.behind && !key && !heals {
             return;
         }
         self.started = true;
@@ -148,6 +152,7 @@ impl Viewer {
         }
         // Full only when its sending is frames behind. What follows a missing frame can't be shown.
         self.behind = matches!(sent, Err(std::sync::mpsc::TrySendError::Full(_)));
+        self.skipped = self.behind.then(|| if key { id } else { self.skipped.unwrap_or(id) });
     }
 
     /// Whether to ask for the key frame it waits for: once there is room to send one.
@@ -211,11 +216,38 @@ pub(super) struct Lane {
     frame: u32,
     /// Whether the encoder answers those requests.
     watch: crate::capture::KeyWatch,
+    /// Its encoder keeps a picture a second to heal losses from, and the last one that went out.
+    keeps: bool,
+    kept: secpar_host_core::care::Kept,
 }
 
 impl Lane {
     fn new(id: u32, viewers: Vec<Viewer>, kbps: u32, look: Look, off: Option<&'static str>) -> Lane {
-        Lane { id, viewers, kbps, rated: None, size: look.size, fps: look.fps, gave: false, packed: look.packed, off, thin: Default::default(), key: true, frame: 0, watch: Default::default() }
+        Lane { id, viewers, kbps, rated: None, size: look.size, fps: look.fps, gave: false, packed: look.packed, off, thin: Default::default(), key: true, frame: 0, watch: Default::default(), keeps: false, kept: Default::default() }
+    }
+
+    /// What its viewers miss: the next frame heals it, or is a key frame.
+    fn asks(&mut self, capture: &Capture) {
+        let (mut lost, mut due) = (None, false);
+        for v in &self.viewers {
+            self.key |= v.shared.idr.swap(false, Ordering::Relaxed);
+            let said = v.shared.lost.lock().unwrap().take();
+            let skipped = v.catches_up().then(|| {
+                due = true;
+                v.skipped
+            }).flatten();
+            for id in said.into_iter().chain(skipped) {
+                lost = Some(super::older(lost, id));
+            }
+        }
+        if self.key || (lost.is_none() && !due) {
+            return;
+        }
+        if self.keeps && self.kept.heals(capture.kept(self.id), lost) {
+            capture.go_back(self.id);
+        } else {
+            self.key = due || self.viewers.iter().any(|v| v.shared.key_due());
+        }
     }
 
     /// Another lane's viewers move here, where nobody is, to the picture they have.
@@ -613,9 +645,8 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                         capture.set_lane_bitrate(l.id, wanted);
                         eprintln!("secpar: bitrate {wanted} kbps (encoder {})", l.id + 1);
                     }
-                    for v in &l.viewers {
-                        l.key |= v.shared.idr.swap(false, Ordering::Relaxed) | v.catches_up();
-                    }
+                    l.keeps = capture.keep_pictures(l.id, l.viewers.iter().all(|v| v.shared.names_losses.load(Ordering::Relaxed)));
+                    l.asks(&capture);
                     if std::mem::take(&mut l.key) {
                         l.watch.asked(Instant::now());
                         capture.lane_keyframe(l.id);
@@ -651,12 +682,15 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                             }
                         };
                         let l = &mut lanes[i];
-                        let fh = FrameHeader { refresh: false, back: 0, len: frame.data.len() as u32, capture_us: frame.capture_us, keyframe: frame.key, codec: codec_of(capture.codec()) };
+                        let back = l.kept.back(l.frame, frame.mark);
+                        let kept = (back > 0).then(|| l.frame.wrapping_sub(back as u32));
+                        l.kept.sent(l.frame, frame.key, frame.mark);
+                        let fh = FrameHeader { refresh: l.keeps, back, len: frame.data.len() as u32, capture_us: frame.capture_us, keyframe: frame.key, codec: codec_of(capture.codec()) };
                         // The encoder's viewers share its packets, so they carry the most parity any of them needs.
                         let fec = l.viewers.iter().map(|v| v.shared.fec.load(Ordering::Relaxed)).max().unwrap_or(15);
                         let packets: Packets = Arc::new(packetize(l.frame, &fh, &frame.data, fec as usize));
                         for v in l.viewers.iter_mut().filter(|v| v.gate.as_ref().is_none_or(|g| g.view())) {
-                            v.deliver(&packets, (frame.encode_us, frame.encoded_us), frame.key);
+                            v.deliver(l.frame, &packets, (frame.encode_us, frame.encoded_us), frame.key, kept);
                         }
                         (l.frame, l.gave) = (l.frame.wrapping_add(1), true);
                         let took = Duration::from_micros(frame.encoded_us.saturating_sub(frame.encode_us));
@@ -1349,7 +1383,7 @@ mod tests {
         let rate = Arc::new(Mutex::new(None));
         let v = Viewer {
             shared: shared.clone(), out, ready: ready(), gate: None, picture: Arc::default(), resize: Arc::default(), rate: rate.clone(), max_kbps, chroma444, smooth: false,
-            fps_asked: None, wants: ((0, 0), 30), send, announced: ((320, 180), chroma444, 30), started: false, key_asked: false, behind: false, pointer: None, _permit: Arc::new(StreamSlots::default()).try_acquire().unwrap(),
+            fps_asked: None, wants: ((0, 0), 30), send, announced: ((320, 180), chroma444, 30), started: false, key_asked: false, behind: false, skipped: None, pointer: None, _permit: Arc::new(StreamSlots::default()).try_acquire().unwrap(),
         };
         (v, Seen { packets, out: rx, shared, rate })
     }
@@ -1388,7 +1422,7 @@ mod tests {
         let (mut v, seen) = viewer(8_000, false);
         let packets: Packets = Arc::new(vec![]);
         let sent = |v: &mut Viewer, key| {
-            v.deliver(&packets, (0, 0), key);
+            v.deliver(1, &packets, (0, 0), key, None);
             seen.packets.try_recv().is_ok()
         };
         assert!(!sent(&mut v, false));
@@ -1433,7 +1467,7 @@ mod tests {
                     assert_eq!((f.width, f.height), shown(capture, l).0, "the picture, not the packed frame");
                     let fh = FrameHeader { refresh: false, back: 0, len: f.data.len() as u32, capture_us: 1, keyframe: f.key, codec: Codec::H264 };
                     let packets: Packets = Arc::new(packetize(l.frame, &fh, &f.data, 0));
-                    l.viewers.iter_mut().for_each(|v| v.deliver(&packets, (f.encode_us, f.encoded_us), f.key));
+                    l.viewers.iter_mut().for_each(|v| v.deliver(l.frame, &packets, (f.encode_us, f.encoded_us), f.key, None));
                     l.frame += 1;
                     if l.id == 0 {
                         break;
@@ -1877,19 +1911,28 @@ mod tests {
         v.send = send;
         let frame = |id, key| -> Packets { Arc::new(packetize(id, &FrameHeader { refresh: false, back: 0, len: 9, capture_us: 1, keyframe: key, codec: Codec::H264 }, &[0; 9], 5)) };
         for id in 0..6 {
-            v.deliver(&frame(id, id == 0), (0, 0), id == 0);
+            v.deliver(id, &frame(id, id == 0), (0, 0), id == 0, None);
         }
         assert!(v.behind && !v.catches_up(), "no room for a key frame yet");
         let sent = |n: usize| (0..n).map(|_| packets.try_recv().unwrap().0[0].0.frame_id).collect::<Vec<_>>();
         assert_eq!(sent(3), [0, 1, 2]);
         v.shared.waiting.fetch_sub(3, Ordering::Relaxed);
-        v.deliver(&frame(6, false), (0, 0), false);
+        v.deliver(6, &frame(6, false), (0, 0), false, None);
         assert!(packets.try_recv().is_err(), "nothing that builds on a missing frame");
         assert!(v.catches_up() && !v.catches_up(), "asked for once");
-        v.deliver(&frame(7, true), (0, 0), true);
-        v.deliver(&frame(8, false), (0, 0), false);
+        v.deliver(7, &frame(7, true), (0, 0), true, None);
+        v.deliver(8, &frame(8, false), (0, 0), false, None);
         assert_eq!(sent(2), [7, 8]);
         assert!(!v.behind);
+        // Behind again from 12 on: a repair from a picture it has heals it too, one from a later picture doesn't.
+        for id in 9..14 {
+            v.deliver(id, &frame(id, false), (0, 0), false, None);
+        }
+        assert_eq!((sent(3), v.skipped), (vec![9, 10, 11], Some(12)));
+        v.deliver(14, &frame(14, false), (0, 0), false, Some(12));
+        assert!(v.behind && packets.try_recv().is_err());
+        v.deliver(15, &frame(15, false), (0, 0), false, Some(11));
+        assert_eq!((sent(1), v.behind, v.skipped), (vec![15], false, None));
     }
 
     #[tokio::test]

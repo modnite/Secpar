@@ -58,6 +58,9 @@ struct Shared {
     seq: AtomicU32,
     stop: AtomicBool,
     idr: AtomicBool,
+    /// The first frame it misses, for a repair from an older picture, and whether it knows those.
+    lost: Mutex<Option<u32>>,
+    names_losses: AtomicBool,
     /// The last key frame asked for on this viewer's behalf, and its round trip, which spaces them.
     last_key: Mutex<Option<Instant>>,
     rtt_ms: AtomicU32,
@@ -105,6 +108,12 @@ pub type RelayProvider = Arc<dyn Fn() -> Option<secpar_host_core::relay::TurnSer
 const TIMEOUT: Duration = Duration::from_secs(12);
 /// Silence after which the picture and sound wait for the device instead of filling the line.
 const QUIET: Duration = Duration::from_secs(5);
+/// The older of two frame ids, which go round.
+fn older(a: Option<u32>, b: u32) -> u32 {
+    a.filter(|&a| secpar_host_core::lanes::later_id(a, b) == b).unwrap_or(b)
+}
+/// A client asks for a repair at most every 250 ms, and a retry may come a little early.
+const REPAIR_EVERY: Duration = Duration::from_millis(125);
 impl Shared {
     /// Whether this viewer may have another key frame now; if so it counts as asked for.
     fn key_due(&self) -> bool {
@@ -115,6 +124,11 @@ impl Shared {
             *last = Some(Instant::now());
         }
         due
+    }
+    /// This viewer misses frame `id`, and maybe some after it.
+    fn misses(&self, id: u32) {
+        let mut lost = self.lost.lock().unwrap();
+        *lost = Some(older(*lost, id));
     }
     fn send(&self, mut h: Header, plain: &[u8]) {
         if matches!(h.typ, Type::Video | Type::Fec | Type::Audio) && self.quiet.load(Ordering::Relaxed) {
@@ -438,6 +452,8 @@ impl Stream {
             seq: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             idr: AtomicBool::new(true),
+            lost: Mutex::default(),
+            names_losses: AtomicBool::new(false),
             last_key: Mutex::default(),
             rtt_ms: AtomicU32::new(0),
             waiting: AtomicU32::new(0),
@@ -548,6 +564,7 @@ impl Stream {
             let mut up = secpar_stream::uplink::Counter::default();
             let (mut seen, mut probe_seq) = (None::<u64>, None::<u32>);
             let mut last_rx = Instant::now();
+            let mut last_repair = None;
             let begun = Instant::now();
             let mut last_punch = Instant::now() - Duration::from_secs(1);
             while !rx_shared.stop.load(Ordering::Relaxed) {
@@ -636,14 +653,22 @@ impl Stream {
                             }
                         }
                     }
+                    // [1] and the first frame it lost: one that a repair can heal. Else a key frame.
                     Type::Idr => {
-                        if rx_shared.key_due() {
+                        let lost = secpar_stream::frame::lost_from(&p).filter(|_| p.first() == Some(&1));
+                        if let Some(id) = lost {
+                            if last_repair.is_none_or(|t: Instant| t.elapsed() >= REPAIR_EVERY) {
+                                last_repair = Some(Instant::now());
+                                rx_shared.misses(id);
+                            }
+                        } else if rx_shared.key_due() {
                             rx_shared.idr.store(true, Ordering::Relaxed);
                         }
                     }
                     Type::Report => {
                         rx_shared.muted.store(secpar_host_core::sound::report_muted(&p), Ordering::Relaxed);
                         rx_shared.twice.store(secpar_host_core::sound::report_twice(&p), Ordering::Relaxed);
+                        rx_shared.names_losses.store(secpar_stream::frame::names_losses(&p), Ordering::Relaxed);
                         if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
                             rx_shared.rtt_ms.store(rtt as u32, Ordering::Relaxed);
                             let host = rx_shared.host_delay.lock().unwrap().take_ms();
@@ -679,8 +704,12 @@ impl Stream {
                             // Not here: never sent, because this viewer's sending was behind, or too long ago.
                             // Or the link is full of resends as it is.
                             // A key frame at once spares the client the wait for a resend that can't come.
-                            if !rx_shared.resend(frame_id, &frags, |bytes| bitrate.may_resend(begun.elapsed(), bytes)) && rx_shared.key_due() {
-                                rx_shared.idr.store(true, Ordering::Relaxed);
+                            if !rx_shared.resend(frame_id, &frags, |bytes| bitrate.may_resend(begun.elapsed(), bytes)) {
+                                if rx_shared.names_losses.load(Ordering::Relaxed) {
+                                    rx_shared.misses(frame_id);
+                                } else if rx_shared.key_due() {
+                                    rx_shared.idr.store(true, Ordering::Relaxed);
+                                }
                             }
                         }
                     }
@@ -766,6 +795,7 @@ impl Stream {
             started: false,
             key_asked: false,
             behind: false,
+            skipped: None,
             pointer: None,
             _permit: guard,
         };
@@ -1188,7 +1218,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["plug 1", "update 1 4096 255", "unplug 1"], "id 9 is out of range and ignored");
     }
     pub(super) fn synthetic_shared()->Arc<Shared> {
-        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),last_key:Mutex::default(),rtt_ms:AtomicU32::new(0),waiting:AtomicU32::new(0),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),quiet:AtomicBool::new(false),query:stun::Query::start(|_,_|false),files:yielding::Stream::open("test"),twice:AtomicBool::new(false),spread:Default::default(),turn:Default::default(),every:AtomicU32::new(16_667)})
+        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),lost:Mutex::default(),names_losses:AtomicBool::new(false),last_key:Mutex::default(),rtt_ms:AtomicU32::new(0),waiting:AtomicU32::new(0),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),quiet:AtomicBool::new(false),query:stun::Query::start(|_,_|false),files:yielding::Stream::open("test"),twice:AtomicBool::new(false),spread:Default::default(),turn:Default::default(),every:AtomicU32::new(16_667)})
     }
     /// The receive loop's job for a relay: the TURN server's answers go to the link.
     fn serve_relay_answers(shared: &Arc<Shared>) {

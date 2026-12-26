@@ -2297,6 +2297,7 @@ version = "0.1.0"
 dependencies = [
  "ashpd",
  "base64",
+ "cc",
  "futures-util",
  "get_if_addrs",
  "gstreamer",

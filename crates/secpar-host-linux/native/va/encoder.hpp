@@ -64,7 +64,7 @@ enum class From { Last, Kept, Nothing };
 
 class Encoder {
 public:
-    static constexpr unsigned INPUTS = 4, PICTURES = 4;
+    static constexpr unsigned INPUTS = 4, PICTURES = 5, DEPTH = 2;
     const char* failed = nullptr; // the call that failed
     VAStatus status = VA_STATUS_SUCCESS;
     std::vector<VASurfaceID> inputs;
@@ -101,17 +101,16 @@ public:
         const unsigned block = s.hevc ? min_cb : 16;
         coded_w = (s.width + block - 1) / block * block; coded_h = (s.height + block - 1) / block * block;
         const unsigned w = (s.width + 63) / 64 * 64, h = (s.height + 63) / 64 * 64;
-        inputs.resize(INPUTS); pictures.resize(PICTURES);
-        if (!ok(vaCreateSurfaces(va, VA_RT_FORMAT_YUV420, w, h, pictures.data(), PICTURES, nullptr, 0), "surfaces")) { pictures.clear(); inputs.clear(); return false; }
-        if (!ok(vaCreateSurfaces(va, VA_RT_FORMAT_YUV420, w, h, inputs.data(), INPUTS, nullptr, 0), "surfaces")) { inputs.clear(); return false; }
-        std::vector<VASurfaceID> all = pictures; all.insert(all.end(), inputs.begin(), inputs.end());
-        if (!ok(vaCreateContext(va, config, static_cast<int>(coded_w), static_cast<int>(coded_h), VA_PROGRESSIVE, all.data(), static_cast<int>(all.size()), &context), "context")) return false;
+        pictures.resize(PICTURES);
+        if (!ok(vaCreateSurfaces(va, VA_RT_FORMAT_YUV420, w, h, pictures.data(), PICTURES, nullptr, 0), "surfaces")) { pictures.clear(); return false; }
+        if (!ok(vaCreateContext(va, config, static_cast<int>(coded_w), static_cast<int>(coded_h), VA_PROGRESSIVE, pictures.data(), static_cast<int>(PICTURES), &context), "context")) return false;
         coded_size = s.width * s.height * 3 / 2 + 65536;
-        return ok(vaCreateBuffer(va, context, VAEncCodedBufferType, coded_size, 1, nullptr, &coded), "coded buffer");
+        for (auto& b : coded_buffers) if (!ok(vaCreateBuffer(va, context, VAEncCodedBufferType, coded_size, 1, nullptr, &b), "coded buffer")) return false;
+        return true;
     }
 
     void close() {
-        if (coded != VA_INVALID_ID) vaDestroyBuffer(va, coded);
+        for (VABufferID& b : coded_buffers) if (b != VA_INVALID_ID) { vaDestroyBuffer(va, b); b = VA_INVALID_ID; }
         if (context != VA_INVALID_ID) vaDestroyContext(va, context);
         if (!pictures.empty()) vaDestroySurfaces(va, pictures.data(), static_cast<int>(pictures.size()));
         if (!inputs.empty()) vaDestroySurfaces(va, inputs.data(), static_cast<int>(inputs.size()));
@@ -120,18 +119,25 @@ public:
     }
 
     /// From the next frame on, without a key frame.
-    void bitrate(unsigned kbps) { rate_changed |= kbps != s.kbps; s.kbps = kbps; }
+    void bitrate(unsigned kbps, unsigned buffer_ms) { rate_changed |= kbps != s.kbps || buffer_ms != s.buffer_ms; s.kbps = kbps; s.buffer_ms = buffer_ms; }
     bool has_kept() const { return kept.surface >= 0; }
 
     /// Encodes `input`. `keep`: later frames can be made from this one.
     bool encode(VASurfaceID input, From from, bool keep, std::vector<uint8_t>& out) {
+        const int at = submit(input, from, keep);
+        return at >= 0 && collect(at, input, out, failed, status);
+    }
+    /// Hands `input` to the chip, which works on up to `DEPTH` pictures at once. The answer names the
+    /// one to `collect`; below 0: it failed.
+    int submit(VASurfaceID input, From from, bool keep) {
         const bool key = from == From::Nothing || last.surface < 0 || (from == From::Kept && kept.surface < 0);
         if (key) { order = 0; number = 0; last = kept = {}; idr++; }
         const Picture ref = key ? Picture{} : from == From::Kept ? kept : last;
         Picture now{free_picture(), order, number, false};
+        const int at = static_cast<int>(turn % DEPTH);
+        coded = coded_buffers[static_cast<size_t>(at)];
         std::vector<VABufferID> buffers;
-        const bool sent = parameters(buffers, now, ref, key, from == From::Kept, keep);
-        bool fine = sent;
+        bool fine = parameters(buffers, now, ref, key, from == From::Kept, keep);
         if (fine) {
             fine = ok(vaBeginPicture(va, context, input), "begin");
             if (fine) {
@@ -141,22 +147,55 @@ public:
             }
         }
         for (const VABufferID b : buffers) vaDestroyBuffer(va, b);
-        if (!fine || !ok(vaSyncSurface(va, input), "sync")) return false;
+        if (!fine) return -1;
+        rate_changed = false; turn++;
+        used[static_cast<size_t>(now.surface)] = turn;
+        if (keep) { kept = now; kept.lasting = true; }
+        last = now; last.lasting = keep; was_key = key;
+        order++; number = (number + 1) & 0xffff;
+        return at;
+    }
+    /// The last picture submitted is a key frame.
+    bool was_key = false;
+    /// Waits for picture `at`. May run beside `submit`.
+    bool collect(int at, VASurfaceID input, std::vector<uint8_t>& out, const char*& why, VAStatus& st) const {
+        const VABufferID buffer = coded_buffers[static_cast<size_t>(at)];
+        // The buffer, not the surface, which another encoder may be reading too.
+        st = vaSyncBuffer(va, buffer, VA_TIMEOUT_INFINITE);
+        if (st == VA_STATUS_ERROR_UNIMPLEMENTED) st = vaSyncSurface(va, input);
+        if (st != VA_STATUS_SUCCESS) { why = "sync"; return false; }
         VACodedBufferSegment* part = nullptr;
-        if (!ok(vaMapBuffer(va, coded, reinterpret_cast<void**>(&part)), "map")) return false;
+        st = vaMapBuffer(va, buffer, reinterpret_cast<void**>(&part));
+        if (st != VA_STATUS_SUCCESS) { why = "map"; return false; }
         out.clear();
         bool over = false;
         for (; part; part = static_cast<VACodedBufferSegment*>(part->next)) {
             over |= (part->status & VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK) != 0;
             const auto* d = static_cast<const uint8_t*>(part->buf); out.insert(out.end(), d, d + part->size);
         }
-        vaUnmapBuffer(va, coded);
-        if (over || out.empty()) return no(over ? "picture too big" : "empty picture");
-        rate_changed = false;
-        if (keep) { kept = now; kept.lasting = true; }
-        last = now; last.lasting = keep;
-        order++; number = (number + 1) & 0xffff;
+        vaUnmapBuffer(va, buffer);
+        if (over || out.empty()) { why = over ? "picture too big" : "empty picture"; st = VA_STATUS_ERROR_UNKNOWN; return false; }
         return true;
+    }
+    /// Surfaces to upload pictures from system memory to.
+    bool make_inputs() {
+        inputs.resize(INPUTS);
+        const unsigned w = (s.width + 63) / 64 * 64, h = (s.height + 63) / 64 * 64;
+        if (ok(vaCreateSurfaces(va, VA_RT_FORMAT_YUV420, w, h, inputs.data(), INPUTS, nullptr, 0), "surfaces")) return true;
+        inputs.clear();
+        return false;
+    }
+    bool upload(VASurfaceID to, const uint8_t* y, size_t y_stride, const uint8_t* uv, size_t uv_stride) {
+        VAImage image; uint8_t* d = nullptr;
+        if (!ok(vaDeriveImage(va, to, &image), "image")) return false;
+        bool fine = image.format.fourcc == VA_FOURCC_NV12 || no("image format");
+        if (fine && (fine = ok(vaMapBuffer(va, image.buf, reinterpret_cast<void**>(&d)), "map"))) {
+            for (unsigned i = 0; i < s.height; i++) std::memcpy(d + image.offsets[0] + size_t(i) * image.pitches[0], y + i * y_stride, s.width);
+            for (unsigned i = 0; i < s.height / 2; i++) std::memcpy(d + image.offsets[1] + size_t(i) * image.pitches[1], uv + i * uv_stride, s.width);
+            vaUnmapBuffer(va, image.buf);
+        }
+        vaDestroyImage(va, image.image_id);
+        return fine;
     }
 
 private:
@@ -166,7 +205,8 @@ private:
     VAProfile profile{};
     VAConfigID config = VA_INVALID_ID;
     VAContextID context = VA_INVALID_ID;
-    VABufferID coded = VA_INVALID_ID;
+    VABufferID coded = VA_INVALID_ID, coded_buffers[DEPTH] = {VA_INVALID_ID, VA_INVALID_ID};
+    unsigned turn = 0, used[PICTURES] = {};
     std::vector<VASurfaceID> pictures;
     unsigned coded_w = 0, coded_h = 0, coded_size = 0, order = 0, number = 0, idr = 0;
     unsigned min_tb = 2, max_tb = 5, depth_inter = 3, depth_intra = 3;
@@ -175,7 +215,13 @@ private:
 
     bool ok(VAStatus st, const char* what) { status = st; if (st != VA_STATUS_SUCCESS) failed = what; return st == VA_STATUS_SUCCESS; }
     bool no(const char* what) { failed = what; status = VA_STATUS_ERROR_UNKNOWN; return false; }
-    int free_picture() const { for (int i = 0;; i++) if (i != last.surface && i != kept.surface) return i; }
+    /// The one unused for longest: the chip may still read the reference of the picture before.
+    int free_picture() const {
+        int best = -1;
+        for (int i = 0; i < static_cast<int>(PICTURES); i++)
+            if (i != last.surface && i != kept.surface && (best < 0 || used[static_cast<size_t>(i)] < used[static_cast<size_t>(best)])) best = i;
+        return best;
+    }
     static unsigned log2(unsigned v) { unsigned n = 0; while (v >> (n + 1)) n++; return n; }
 
     bool add(std::vector<VABufferID>& to, VABufferType type, const void* data, size_t size) {
