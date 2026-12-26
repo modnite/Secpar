@@ -102,8 +102,15 @@ try {
     $buildArgs = @('build','--release','--locked','--manifest-path',(Join-Path $repo 'desktop/Cargo.toml'))
     $buildArgs += @('--features', ((@($Features, 'windows-helpers') | Where-Object {$_}) -join ','), '--bin', 'secpar-desktop')
     foreach ($helper in $helpers) { $buildArgs += @('--bin', $helper) }
+    # OpenH264 leaves its assembly out without nasm. MSYS2's copy does; it goes last so its other tools hide nothing.
+    if (!(Get-Command nasm -ErrorAction SilentlyContinue) -and (Test-Path 'C:\msys64\usr\bin\nasm.exe')) { $env:PATH += ';C:\msys64\usr\bin' }
+    if (!(Get-Command nasm -ErrorAction SilentlyContinue)) { throw 'nasm is missing: OpenH264 would be about three times slower' }
+    # Cargo keeps a build made without nasm.
+    $withoutNasm = { Get-ChildItem (Join-Path $DesktopTarget 'release/build/openh264-sys2*') -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -in 'output', 'stdout' } | Select-String -Quiet -Pattern 'not using any assembly|NASM compilation disabled' }
+    if (& $withoutNasm) { & cargo clean --release -p openh264-sys2 --manifest-path (Join-Path $repo 'desktop/Cargo.toml') }
     & cargo @buildArgs
     if ($LASTEXITCODE) { throw 'Desktop release build failed' }
+    if (& $withoutNasm) { throw 'OpenH264 was built without its assembly' }
     $desktop = Join-Path $DesktopTarget 'release/secpar-desktop.exe'
     # One installation with dedicated Windows executables for the privileged host roles.
     New-Item -ItemType Directory -Path (Join-Path $HostTarget 'release') -Force | Out-Null
