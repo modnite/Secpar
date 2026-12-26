@@ -124,6 +124,14 @@ impl Encoder {
             #[allow(unreachable_patterns)] _=>!on,
         }
     }
+    /// Whether every viewer is close by, with room on the link for a big picture now and then. True when
+    /// an [`Encoder::renew`] would give a better picture for it (Quick Sync's H.264).
+    pub fn roomy(&self,on:bool)->bool {
+        match &self.backend {
+            #[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.roomy(on),
+            #[allow(unreachable_patterns)] _=>{let _=on;false}
+        }
+    }
     /// The number of the picture [`Encoder::go_back`] would go back to; 0 without one.
     pub fn kept(&self)->u32 {
         match &self.backend {

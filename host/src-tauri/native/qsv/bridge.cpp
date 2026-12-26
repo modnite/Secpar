@@ -205,18 +205,33 @@ struct Encoder {
     /// The buffer is for the opening bitrate alone. H.264 with few bits for its size starts that way:
     /// room for a raise costs it a little picture in the first second. The first raise makes the room.
     bool tight = false;
-    void room_for(unsigned kbps) { most_kbps = control == Rate::Fixed || tight ? kbps : kbps * 2; }
+    /// Every viewer is close by, on a link with room: from the next start on, H.264 at `roomy_rate` may
+    /// spend much more on a hard picture than on an easy one. Measured on an 8th gen chip at 1080p60, a
+    /// buffer of 8 frames gives 4 to 7 dB more than one of 4 at 12 to 30 Mbps, and nothing at 8 and at 50.
+    /// Its largest pictures are four times as big, which a link just fast enough would show as delay.
+    bool roomy = false, big = false;
+    bool roomy_rate(unsigned kbps) const {
+        const double bits = kbps * 1000.0 / (double(w) * h * fps);
+        return codec == 1 && low_power && fps > 30 && control != Rate::Fixed && bits >= 0.095 && bits < 0.32; // 12 to 40 Mbps at 1080p60
+    }
+    void room_for(unsigned kbps) {
+        most_kbps = control == Rate::Fixed || tight ? kbps : kbps * 2;
+        big = roomy && roomy_rate(kbps);
+    }
+    /// The lowest one. Far below the opening rate the buffer would let one busy picture block a bad link
+    /// for half a second.
+    unsigned least_kbps() const { return most_kbps / (big ? 8 : 16); }
 
     /// Bitrates above 65535 kbps need the multiplier (the fields are 16 bits).
     void rate(unsigned kbps) {
         const bool exact = control == Rate::Fixed || tight;
         // Two frames, and the least HEVC takes.
-        const unsigned buffer_kb = exact ? std::max(most_kbps * 2 / fps / 8, 3u) : (most_kbps / fps / 8 + 1) * 2 + 1;
+        const unsigned buffer_kb = exact ? std::max(most_kbps * 2 / fps / 8, 3u) : (most_kbps / fps / 8 + 1) * (big ? 4 : 2) + 1;
         const unsigned multiplier = std::max(most_kbps, buffer_kb) / 65536 + 1;
         par.mfx.BRCParamMultiplier = static_cast<mfxU16>(multiplier);
         par.mfx.TargetKbps = par.mfx.MaxKbps = static_cast<mfxU16>(kbps / multiplier);
         par.mfx.BufferSizeInKB = static_cast<mfxU16>(buffer_kb / multiplier);
-        par.mfx.InitialDelayInKB = static_cast<mfxU16>(buffer_kb / multiplier / (exact ? 1 : 2));
+        par.mfx.InitialDelayInKB = static_cast<mfxU16>(buffer_kb / multiplier / (exact ? 1 : big ? 4 : 2));
     }
 
     void params(unsigned kbps, unsigned target_usage, bool with_refresh) {
@@ -411,9 +426,8 @@ struct Encoder {
 
     mfxStatus bitrate(unsigned kbps) {
         if (!kbps) return MFX_ERR_INVALID_VIDEO_PARAM;
-        // The host starts over for these. Until then this one goes on as it was. Far below the opening
-        // rate the buffer would let one busy picture block a bad link for half a second.
-        if (control == Rate::Fixed || kbps > most_kbps || kbps < most_kbps / 16) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
+        // The host starts over for these. Until then this one goes on as it was.
+        if (control == Rate::Fixed || kbps > most_kbps || kbps < least_kbps()) return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
         // A running sweep ends first (a tenth of a second); its last reset brings the new rate.
         if (sweep_left) { kbps_now = kbps; return MFX_ERR_NONE; }
         // Waiting frames finish under the old rate first.
@@ -632,6 +646,13 @@ bool secpar_qsv_keep(void* ptr, bool on) noexcept {
     auto* enc = static_cast<Encoder*>(ptr);
     enc->keep = on && enc->can_keep();
     return enc->keep == on;
+}
+/// Whether the viewers are all close by. True when starting over at the present bitrate would give a
+/// better picture for it.
+bool secpar_qsv_roomy(void* ptr, bool on) noexcept {
+    auto* enc = static_cast<Encoder*>(ptr);
+    enc->roomy = on;
+    return on && !enc->big && enc->roomy_rate(enc->kbps_now);
 }
 /// The number of the picture it would go back to now, 0 without one.
 unsigned secpar_qsv_kept(void* ptr) noexcept {

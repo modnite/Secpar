@@ -561,6 +561,11 @@ impl Bitrate {
         (Duration::from_millis(rtt) + CUT_SETTLES).clamp(CUT_EVERY, CUT_EVERY_MOST)
     }
 
+    /// The client is on this network or as good as: a big picture crosses in a moment.
+    pub fn near(&self) -> bool {
+        !self.relayed && self.min_rtt <= 5
+    }
+
     /// What the encoder should run at. After a congestion cut the bitrate also covers the parity
     /// above [`BASE_FEC`], so the packets together stay at the rate the cut chose.
     pub fn target(&self) -> Target {
