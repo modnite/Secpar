@@ -133,6 +133,8 @@ fn forget_known() {
 pub(crate) const UNREACHABLE: &str = "Can't reach the account service";
 /// What a call that got no answer says.
 const NO_ANSWER: &str = "Can't reach Secpar";
+/// How long after a failed look the saved sign-in is looked for again. The vault itself waits 60 s.
+const VAULT_RETRY: Duration = Duration::from_secs(65);
 /// The checks at startup get this long, so the computers last heard of show before the form would.
 const RESTORE_LIMIT: Duration = Duration::from_secs(9);
 /// A note about something still going on. It stays until that changes; the others clear themselves.
@@ -1738,7 +1740,9 @@ impl Api {
                 NO_ANSWER.into(),
             )
         })?;
-        let status = result.status();
+        // Only the service's own words end a sign-in. A bare 401 from something in between, such as a
+        // hotel's Wi-Fi page, counts as no answer and the saved sign-in stays.
+        let status = match result.status() { StatusCode::UNAUTHORIZED => StatusCode::SERVICE_UNAVAILABLE, other => other };
         // Responses are bounded, including servers that omit Content-Length.
         let mut result = result;
         let mut bytes = Vec::new();
@@ -1800,6 +1804,7 @@ impl Api {
                 "request_too_large" => "That picture is too large",
                 _ => "Account request failed",
             };
+            let status = if matches!(code, "session_expired" | "sign_in_required") { StatusCode::UNAUTHORIZED } else { status };
             return Err((status, message.into()));
         }
         Ok(data)
@@ -2435,7 +2440,13 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
             // Keyring I/O runs on this dedicated worker, never the render thread.
             // A computer saved by the old link pairing is dropped for good.
             let _ = vault::forget("paired-computer");
-            let token=match vault::load(CREDENTIAL) { Ok(t)=>t,Err(note)=>{let _=events.send(Event::Message(note)).await;None} };
+            // When the store can't be read (it may not be up yet right after a boot), the saved sign-in is
+            // looked for again. Not on a Mac, where each look can ask for the Keychain password.
+            let mut retry_vault=None;
+            let token=match vault::load(CREDENTIAL) { Ok(t)=>t,Err(note)=>{
+                if !cfg!(target_os="macos") { retry_vault=Some(Instant::now()+VAULT_RETRY); }
+                let _=events.send(Event::Message(note)).await;None
+            } };
             if token.is_none() { let _=events.send(Event::NothingToRestore).await; ctx.request_repaint(); }
             let base=origin();
             let client=match http(&base).timeout(Duration::from_secs(15)).connect_timeout(Duration::from_secs(8)).build() { Ok(c)=>c,Err(_)=>{let _=events.send(Event::SignedOut("Could not start secure account networking".into())).await;ctx.request_repaint();return} };
@@ -2511,6 +2522,16 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
             }
             loop {
                 if let Some(user)=&me { save_known(user,&known,&mut known_saved); }
+                if retry_vault.is_some_and(|at|Instant::now()>=at) {
+                    retry_vault=None;
+                    if api.token.is_none() {
+                        match vault::load(CREDENTIAL) {
+                            Ok(Some(token))=>{api.token=Some(token);retry_sign_in=Some(Instant::now());}
+                            Ok(None)=>{}
+                            Err(_)=>retry_vault=Some(Instant::now()+VAULT_RETRY),
+                        }
+                    }
+                }
                 if retry_sign_in.is_some_and(|at|Instant::now()>=at) {
                     retry_sign_in=None;
                     if api.token.is_some() {
@@ -3211,7 +3232,7 @@ mod tests {
                 assert!(request
                     .to_lowercase()
                     .contains(&format!("authorization: bearer {}", "d".repeat(64))));
-                let status = if body.contains("session_expired") {
+                let status = if body.contains("session_expired") || body.contains("401") {
                     "401 Unauthorized"
                 } else {
                     "200 OK"
@@ -3249,6 +3270,18 @@ mod tests {
             assert_eq!(friends[0].requester, "friend");
         });
         server.join().unwrap();
+    }
+    #[test]
+    fn a_401_that_is_not_the_services_own_keeps_the_sign_in() {
+        for body in ["<html>401 Sign in to the Wi-Fi</html>", r#"{"error":"proxy 401"}"#] {
+            let (base, server) = server(vec![("GET /v1/me ", body.into())]);
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let api = Api { base, client: Client::builder().timeout(Duration::from_secs(5)).build().unwrap(), token: Some("d".repeat(64)) };
+                let (status, _) = api.call(Method::GET, "/v1/me", None).await.unwrap_err();
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            });
+            server.join().unwrap();
+        }
     }
     #[test]
     fn real_http_expiry_maps_to_sign_in_without_exposing_response_data() {

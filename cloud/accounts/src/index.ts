@@ -172,9 +172,8 @@ async function user(request: Request, env: Env): Promise<Account> {
   if (!token) deny(401, "sign_in_required");
   const row = await q(
     env,
-    "SELECT a.id,a.handle,a.name,a.visible,a.avatar FROM sessions s JOIN accounts a ON a.id=s.user_id WHERE s.hash=? AND s.expires>?",
+    "SELECT a.id,a.handle,a.name,a.visible,a.avatar FROM sessions s JOIN accounts a ON a.id=s.user_id WHERE s.hash=?",
     await hash(token),
-    seconds(),
   ).first<Account>();
   if (!row) deny(401, "session_expired");
   await touch(env, await hash(token), deviceName(headerText(request.headers.get("x-secpar-device"))), platformOf(request.headers.get("x-secpar-platform")));
@@ -746,7 +745,6 @@ export async function cleanup(env: Env) {
     q(env, "DELETE FROM email_tokens WHERE expires<=?", now),
     q(env, "DELETE FROM sign_in_tickets WHERE expires<=?", now),
     q(env, "DELETE FROM oauth_states WHERE expires<=?", now),
-    q(env, "DELETE FROM sessions WHERE expires<=?", now),
     q(env, "DELETE FROM device_auth WHERE expires<=?", now),
     q(env, "DELETE FROM rate_limits WHERE expires<=?", now),
     q(env, "DELETE FROM connection_requests WHERE expires<?", now - 86400),

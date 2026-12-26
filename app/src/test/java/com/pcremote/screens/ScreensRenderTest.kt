@@ -319,7 +319,7 @@ class ScreensRenderTest {
         "x-nothing" to home(HomeTab.COMPUTERS, emptyList(), signedIn.copy(computers = emptyList())),
         "x-loading" to home(HomeTab.COMPUTERS, emptyList(), signedIn.copy(computers = emptyList(), loading = true)),
         "x-loading-friends" to home(HomeTab.FRIENDS, emptyList(), signedIn.copy(loading = true)),
-        "x-expired" to home(HomeTab.COMPUTERS, emptyList(), AccountUi(ready = true, error = "Your session expired. Sign in again.")),
+        "x-expired" to home(HomeTab.COMPUTERS, emptyList(), AccountUi(ready = true, error = "Signed out. Sign in again")),
         "x-signout-failed" to home(HomeTab.COMPUTERS, emptyList(), AccountUi(ready = true, error = AccountText.SIGN_OUT_FAILED)),
         "x-error-long" to home(HomeTab.FRIENDS, emptyList(), friendsFull.copy(error = "Enter a username, or username@server for someone on another server.")),
         "x-security" to securityPage(security),

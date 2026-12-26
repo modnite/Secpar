@@ -8,7 +8,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 /** Browser credentials never enter the app. This is the revocable native-device session. */
-class AccountSession(val user: AccountUser, val token: String, val expiresAt: Long) {
+class AccountSession(val user: AccountUser, val token: String) {
     override fun toString() = "AccountSession(redacted)"
 }
 
@@ -21,21 +21,21 @@ class OwnedAccess(val computerId: String, val pc: PairedPc) {
  * be committed by the still-current session, including after a delayed network response.
  * The Android preference adapter is shared by all callers; hold one store for each process.
  */
-class AccountStore(private val kv: KeyValue, private val box: SecretBox, private val now: () -> Long = { System.currentTimeMillis() / 1000 }) {
+class AccountStore(private val kv: KeyValue, private val box: SecretBox) {
     private val json = Json { ignoreUnknownKeys = true }
 
     @Synchronized
-    fun session(): AccountSession? = readSession()?.takeIf { it.expiresAt > now() }
+    fun session(): AccountSession? = readSession()
 
     @Synchronized
     fun saveSession(session: AccountSession) {
-        require(uuid.matches(session.user.id) && token.matches(session.token) && session.expiresAt > now())
+        require(uuid.matches(session.user.id) && token.matches(session.token))
         require(session.user.handle.isNotBlank() && session.user.handle.length <= 80 && session.user.handle.none { it.isISOControl() })
         // Replacing a session must not expose grants issued to a previous native session.
         readSession()?.let { kv.put(ownedKey(it.user.id), null) }
         kv.put(ownedKey(session.user.id), null)
         kv.put(SESSION, box.seal(json.encodeToString(StoredSession.serializer(),
-            StoredSession(session.user.id, session.user.handle, session.token, session.expiresAt))))
+            StoredSession(session.user.id, session.user.handle, session.token))))
     }
 
     @Synchronized
@@ -46,7 +46,7 @@ class AccountStore(private val kv: KeyValue, private val box: SecretBox, private
         return true
     }
 
-    /** Serialized local logout, including an expired saved session. */
+    /** Serialized local logout. */
     @Synchronized
     fun clearSavedSession() {
         readSession()?.let { kv.put(ownedKey(it.user.id), null) }
@@ -86,7 +86,7 @@ class AccountStore(private val kv: KeyValue, private val box: SecretBox, private
         val stored = json.decodeFromString(StoredSession.serializer(), box.open(kv.get(SESSION) ?: return null))
         if (!uuid.matches(stored.id) || !token.matches(stored.token) || stored.handle.isBlank() ||
             stored.handle.length > 80 || stored.handle.any { it.isISOControl() }) return null
-        AccountSession(AccountUser(stored.id, stored.handle), stored.token, stored.expires)
+        AccountSession(AccountUser(stored.id, stored.handle), stored.token)
     }.getOrNull()
 
     /** Computers on the same network that trusted this device, with no account. Kept across sign-ins. */
@@ -144,8 +144,9 @@ class AccountStore(private val kv: KeyValue, private val box: SecretBox, private
     }
 }
 
+/** Older versions also saved an end date (`expires`), which is ignored: a sign-in has no time limit. */
 @Serializable
-private data class StoredSession(val id: String, val handle: String, val token: String, val expires: Long)
+private data class StoredSession(val id: String, val handle: String, val token: String)
 @Serializable
 private data class StoredNearby(
     val id: String, val name: String, val hosts: List<String>, val port: Int, val fingerprint: String,

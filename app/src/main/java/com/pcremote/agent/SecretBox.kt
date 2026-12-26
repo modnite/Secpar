@@ -18,9 +18,11 @@ interface SecretBox {
 object KeystoreBox : SecretBox {
     private const val ALIAS = "pcremote_tokens"
 
+    private fun saved(): SecretKey? =
+        KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.getKey(ALIAS, null) as? SecretKey
+
     private fun key(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
+        saved()?.let { return it }
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
             init(KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -38,7 +40,8 @@ object KeystoreBox : SecretBox {
     override fun open(sealed: String): String {
         val b = Base64.decode(sealed, Base64.NO_WRAP)
         val c = Cipher.getInstance("AES/GCM/NoPadding").apply {
-            init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, b, 0, 12))
+            // Never a new key here: it would replace the one that everything saved needs.
+            init(Cipher.DECRYPT_MODE, saved() ?: error("No saved key"), GCMParameterSpec(128, b, 0, 12))
         }
         return String(c.doFinal(b, 12, b.size - 12))
     }

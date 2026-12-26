@@ -103,7 +103,6 @@ class AccountController(
     private var refreshJob: Job? = null
     private var pairJob: Job? = null
     private var pairGeneration = 0L
-    private var expiryJob: Job? = null
     private var guestJob: Job? = null
     private var searchJob: Job? = null
     private var guestGeneration = 0L
@@ -137,7 +136,6 @@ class AccountController(
             } } ?: emptyList()
             mutable.value = AccountUi(ready = true, user = saved?.user, loading = saved != null, computers = known)
             changes.value++
-            saved?.let { scheduleExpiry(it) }
             refresh()
         }
     }
@@ -166,7 +164,7 @@ class AccountController(
                 if (epoch != generation) return@launch
                 authorized = true
                 val user = service.me()
-                val saved = AccountSession(user, result.token, now() + minOf(result.expiresIn, 30L * 86400))
+                val saved = AccountSession(user, result.token)
                 // A cancel/sign-out during Keystore I/O must not leave a persisted login.
                 withContext(NonCancellable) {
                     transition.withLock {
@@ -177,7 +175,6 @@ class AccountController(
                                 session = saved; api = service; adopted = true
                                 mutable.value = AccountUi(ready = true, user = user, loading = true)
                                 changes.value++
-                                scheduleExpiry(saved)
                             }
                         }
                     }
@@ -264,15 +261,15 @@ class AccountController(
 
     fun signOut() = endSession(null, revoke = true)
 
-    /** The service or the clock ended the session: signs out here and says why. */
-    private fun expired(revoke: Boolean = false) = endSession(AccountException(AccountError.SIGN_IN_REQUIRED).message, revoke)
+    /** The service ended the session: signs out here and says so. */
+    private fun expired() = endSession(AccountException(AccountError.SIGN_IN_REQUIRED).message, revoke = false)
 
     /** Signs out here. [note] shows in the banner afterwards; [revoke] also ends the session at the service. */
     private fun endSession(note: String?, revoke: Boolean) {
         if (!state.value.ready) return
         val service = api.takeIf { revoke }
         val epoch = ++generation
-        loginJob?.cancel(); refreshJob?.cancel(); pairJob?.cancel(); expiryJob?.cancel()
+        loginJob?.cancel(); refreshJob?.cancel(); pairJob?.cancel()
         guestGeneration++; guestJob?.cancel()
         stopPreviews()
         session = null; api = null; again = null; refreshFailed = false; refreshAgain = false
@@ -797,14 +794,6 @@ class AccountController(
         pairGeneration++
         pairJob?.cancel()
         mutable.value = state.value.copy(connecting = null)
-    }
-
-    private fun scheduleExpiry(saved: AccountSession) {
-        expiryJob?.cancel()
-        expiryJob = scope.launch {
-            delay((saved.expiresAt - now()).coerceAtLeast(0) * 1000)
-            if (session?.token == saved.token) expired(revoke = true)
-        }
     }
 
     private fun message(e: Exception) = (e as? AccountException)?.message ?: (e as? com.pcremote.guest.GuestException)?.message

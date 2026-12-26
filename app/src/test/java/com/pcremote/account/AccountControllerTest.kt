@@ -30,7 +30,7 @@ class AccountControllerTest {
 
     private inner class Fake : AccountService {
         var entries = listOf(computer)
-        var signPoll: SignInPoll.Authorized = SignInPoll.Authorized(token, 3600)
+        var signPoll: SignInPoll.Authorized = SignInPoll.Authorized(token)
         var ownerPoll: OwnerPairPoll = OwnerPairPoll.Ready(uri, fp, 1120)
         var logoutFails = false
         var loggedOut = false
@@ -79,7 +79,7 @@ class AccountControllerTest {
             if (logoutFails) throw AccountException(AccountError.NETWORK)
         }
     }
-    private fun TestScope.store(kv: Memory = Memory()) = AccountStore(kv, Box) { 1000 + testScheduler.currentTime / 1000 }
+    private fun TestScope.store(kv: Memory = Memory()) = AccountStore(kv, Box)
     private fun TestScope.controller(store: AccountStore, api: (String?) -> AccountService,
         pair: suspend (PairUri) -> PairedPc = { pc }) = AccountController(store, backgroundScope, "Review Android",
         api, pair, StandardTestDispatcher(testScheduler), { 1000 + testScheduler.currentTime / 1000 }, { testScheduler.currentTime })
@@ -121,7 +121,7 @@ class AccountControllerTest {
         val store = store()
         val gate = CompletableDeferred<Unit>()
         val old = Fake().apply { meGate = gate }
-        val fresh = Fake().apply { signPoll = SignInPoll.Authorized("b".repeat(64), 3600) }
+        val fresh = Fake().apply { signPoll = SignInPoll.Authorized("b".repeat(64)) }
         val services = ArrayDeque(listOf(old, fresh))
         val c = controller(store, { services.removeFirst() })
         runCurrent(); c.signIn("me@example.com", "correct horse"); runCurrent()
@@ -175,7 +175,7 @@ class AccountControllerTest {
 
     @Test fun `restoring login preserves cached access but unlinked computers revoke it`() = runTest {
         val store = store()
-        val saved = AccountSession(user, token, 4600)
+        val saved = AccountSession(user, token)
         store.saveSession(saved); store.saveOwned(saved, OwnedAccess(computerId, pc))
         val fake = Fake()
         val c = controller(store, { fake }); runCurrent()
@@ -211,18 +211,16 @@ class AccountControllerTest {
         c.cancelConnection(); runCurrent()
     }
 
-    @Test fun `native session expiry clears durable access and publishes invalidation`() = runTest {
+    @Test fun `a saved sign in has no time limit`() = runTest {
         val store = store()
-        val saved = AccountSession(user, token, 1001)
-        store.saveSession(saved); store.saveOwned(saved, OwnedAccess(computerId, pc))
+        val saved = AccountSession(user, token)
+        store.saveSession(saved)
         val fake = Fake()
         val c = controller(store, { fake }); runCurrent()
-        val revision = c.revision.value
-        advanceTimeBy(1000); runCurrent()
-        assertNull(c.state.value.user)
-        assertNull(store.session())
-        assertTrue(c.revision.value >= revision + 2)
-        assertTrue(fake.loggedOut)
+        advanceTimeBy(400L * 86400 * 1000); runCurrent()
+        assertEquals(user, c.state.value.user)
+        assertEquals(token, store.session()?.token)
+        assertFalse(fake.loggedOut)
     }
 
     private val friendCode = "44444444-4444-4444-8444-444444444444"
@@ -347,7 +345,7 @@ class AccountControllerTest {
         fake.actionFails = AccountError.SIGN_IN_REQUIRED
         c.friendAction(FriendAction.INVITE, "river"); runCurrent()
         assertNull(c.state.value.user)
-        assertEquals("Your session expired. Sign in again.", c.state.value.error)
+        assertEquals("Signed out. Sign in again", c.state.value.error)
     }
 
     @Test fun `empty lists count only after the service answered`() = runTest {

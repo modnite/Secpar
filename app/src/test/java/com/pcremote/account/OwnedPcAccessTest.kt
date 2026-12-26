@@ -17,12 +17,12 @@ class OwnedPcAccessTest {
     }
     private val owner = "11111111-1111-4111-8111-111111111111"
     private val computer = "22222222-2222-4222-8222-222222222222"
-    private fun session(token: String = "a".repeat(64)) = AccountSession(AccountUser(owner, "review-user"), token, 2000)
+    private fun session(token: String = "a".repeat(64)) = AccountSession(AccountUser(owner, "review-user"), token)
     private val pc get() = PairedPc("host-id", "Review PC", listOf("192.0.2.2"), 47999, "f".repeat(64), "owned-token", emptyList())
 
     @Test fun `computers follow account sign in and sign out`() {
         val kv = Memory()
-        val vault = AccountStore(kv, Box) { 1000 }
+        val vault = AccountStore(kv, Box)
         val combined = PcStore(kv, OwnedPcAccess(vault))
         val session = session()
         vault.saveSession(session); vault.saveOwned(session, OwnedAccess(computer, pc))
@@ -39,7 +39,7 @@ class OwnedPcAccessTest {
 
     @Test fun `late relay update cannot replace credentials from a new login`() {
         val kv = Memory()
-        val vault = AccountStore(kv, Box) { 1000 }
+        val vault = AccountStore(kv, Box)
         val access = OwnedPcAccess(vault)
         vault.saveSession(session()); vault.saveOwned(session(), OwnedAccess(computer, pc))
         val stale = access.all().single()
@@ -60,7 +60,7 @@ class OwnedPcAccessTest {
     }
 
     @Test fun `in memory sign out hides grants before slow preference erasure finishes`() {
-        val vault = AccountStore(Memory(), Box) { 1000 }
+        val vault = AccountStore(Memory(), Box)
         val session = session()
         vault.saveSession(session); vault.saveOwned(session, OwnedAccess(computer, pc))
         var visibleOwner: String? = owner

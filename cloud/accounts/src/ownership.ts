@@ -72,7 +72,7 @@ function validLink(value: unknown, fingerprint: string): value is string {
     return hosts.length > 0 || !!relay;
   } catch { return false; }
 }
-const active = "p.expires>? AND p.host_key_hash=k.credential_hash AND p.certificate_fp=k.certificate_fp AND EXISTS(SELECT 1 FROM sessions s WHERE s.hash=p.requester_hash AND s.user_id=p.owner AND s.expires>CAST(strftime('%s','now') AS INTEGER))";
+const active = "p.expires>? AND p.host_key_hash=k.credential_hash AND p.certificate_fp=k.certificate_fp AND EXISTS(SELECT 1 FROM sessions s WHERE s.hash=p.requester_hash AND s.user_id=p.owner)";
 
 export async function ownerRoutes(request: Request, env: Environment, owner: string | null, machine: Machine | null, api: Helpers): Promise<Response | null> {
   const { pathname: path } = new URL(request.url), method = request.method;

@@ -35,7 +35,6 @@ class AccountApiTest {
         val result = api.passwordSignIn("me@example.com", "correct horse")
         assertEquals(token, result.token)
         assertFalse(result.toString().contains(token))
-        assertTrue(result.expiresIn in 1..2592000)
         assertEquals("https://accounts.secpar.win/v1/app/sign-in", f.requests[0].url)
         assertNull(f.requests[0].bearer)
         assertEquals(id, api.me().id)
@@ -115,8 +114,8 @@ class AccountApiTest {
         assertEquals("yesterday", LinkedText.ago(0 + 1, 1 + 90000))
     }
 
-    @Test fun `a sign in answer with a bad token or no expiry is refused`() = runBlocking {
-        for (body in listOf("""{"token":"zz","expires_at":9999999999}""", """{"token":"$token"}""", """{"token":"$token","expires_at":"soon"}""")) {
+    @Test fun `a sign in answer with a bad token is refused`() = runBlocking {
+        for (body in listOf("""{"token":"zz","expires_at":9999999999}""", """{"expires_at":9999999999}""")) {
             val f = Fake().apply { reply(body) }
             rejects(AccountError.INVALID_RESPONSE) { AccountApi(transport = f).passwordSignIn("me@example.com", "correct horse") }
         }
@@ -217,6 +216,14 @@ class AccountApiTest {
         catch (e: AccountException) { assertEquals(AccountError.SIGN_IN_REQUIRED, e.kind); assertFalse(e.toString().contains(token)) }
     }
 
+    @Test fun `only the service ends a sign in, not a bare 401 from something in between`() = runBlocking {
+        for ((body, kind) in listOf("<html>Sign in to the Wi-Fi</html>" to AccountError.INVALID_RESPONSE, "" to AccountError.REQUEST_FAILED,
+            """{"error":"proxy"}""" to AccountError.REQUEST_FAILED)) {
+            val f = Fake().apply { reply(body, 401) }
+            rejects(kind) { AccountApi(token, f).me() }
+        }
+    }
+
     @Test fun `live logout contract accepts an empty 204 response`() = runBlocking {
         val f = Fake().apply { reply("", 204) }
         val api = AccountApi(token, f)
@@ -312,7 +319,7 @@ class AccountApiTest {
         for ((code, kind, text) in listOf(
             Triple("account_unavailable", AccountError.FRIEND_UNAVAILABLE, "No one with that username can be added."),
             Triple("incoming_request_not_found", AccountError.REQUEST_GONE, "This friend request is no longer available."),
-            Triple("session_expired", AccountError.SIGN_IN_REQUIRED, "Your session expired. Sign in again."))) {
+            Triple("session_expired", AccountError.SIGN_IN_REQUIRED, "Signed out. Sign in again"))) {
             val f = Fake().apply { reply("""{"error":"$code"}""", 400) }
             try { AccountApi(token, f).friendAction(FriendAction.INVITE, "river"); fail("expected $code") }
             catch (e: AccountException) { assertEquals(kind, e.kind); assertEquals(text, e.message) }

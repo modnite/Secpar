@@ -121,7 +121,7 @@ export async function linkedRoutes(request: Request, env: LinkedEnv, me: Me, api
   const mine = await api.hash(token);
 
   if (path === "/v1/me/devices" && method === "GET") {
-    const sessions = await q(env, "SELECT id,hash,device,platform,created,last_seen FROM sessions WHERE user_id=? AND expires>? AND id IS NOT NULL ORDER BY (hash=?) DESC,last_seen DESC,created DESC", me.id, now(), mine)
+    const sessions = await q(env, "SELECT id,hash,device,platform,created,last_seen FROM sessions WHERE user_id=? AND id IS NOT NULL ORDER BY (hash=?) DESC,last_seen DESC,created DESC", me.id, mine)
       .all<{ id: string; hash: string; device: string; platform: string; created: number; last_seen: number }>();
     const pairs = await q(env, "SELECT p.session,p.computer,COALESCE(c.name,'') AS name,MAX(p.created) AS at FROM session_pairings p LEFT JOIN computers c ON c.id=p.computer WHERE p.owner=? AND p.removed=0 GROUP BY p.session,p.computer ORDER BY at DESC", me.id)
       .all<{ session: string; computer: string; name: string; at: number }>();

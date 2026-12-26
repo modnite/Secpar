@@ -289,7 +289,7 @@ class FriendsConnectTest {
         val cancelled = mutableListOf<String>()
         var claimError: AccountError? = null
         var requestError: AccountError? = null
-        override suspend fun passwordSignIn(email: String, password: String) = SignInPoll.Authorized(token, 3600)
+        override suspend fun passwordSignIn(email: String, password: String) = SignInPoll.Authorized(token)
         override suspend fun appAuth(route: String, body: Map<String, String>) {}
         override suspend fun me() = AccountUser(me, "me_1")
         override suspend fun computers() = emptyList<OwnedComputer>()
@@ -316,7 +316,7 @@ class FriendsConnectTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun TestScope.signedIn(service: AccountService, open: (suspend (GuestGrant, FriendComputer, Set<String>, String) -> String)?): AccountController {
-        val store = AccountStore(Memory(), Box) { 1000 + testScheduler.currentTime / 1000 }
+        val store = AccountStore(Memory(), Box)
         val pc = PairedPc("p", "P", listOf("192.0.2.2"), 47999, "f".repeat(64), "t", emptyList())
         val c = AccountController(store, backgroundScope, "Test", { service }, { pc }, kotlinx.coroutines.test.StandardTestDispatcher(testScheduler),
             { 1000 + testScheduler.currentTime / 1000 }, { testScheduler.currentTime }, open)
