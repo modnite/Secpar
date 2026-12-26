@@ -2192,10 +2192,18 @@ mod tests {
                     let Some(coded) = run(&tail, raw, &pictures, Box::new(ask)) else { println!("{} {kbps} kbps: does not run", encoder.factory); continue };
                     let kind = if codec == "hevc" { "h265" } else { "h264" };
                     let Some(shown) = run(&format!("{kind}parse ! decodebin ! videoconvert ! {raw}"), &format!("video/x-{kind},stream-format=byte-stream,alignment=au"), &coded, Box::new(|_, _| {})) else { println!("no {kind} decoder"); continue };
-                    let db: Vec<f64> = shown.iter().zip(&pictures).map(|(a, b)| {
+                    let psnr = |a: &[u8], b: &[u8]| {
                         let sum: u64 = a[..W * H].iter().zip(&b[..W * H]).map(|(a, b)| (*a as i64 - *b as i64).pow(2) as u64).sum();
                         10. * (255. * 255. * (W * H) as f64 / sum.max(1) as f64).log10()
-                    }).collect();
+                    };
+                    let db: Vec<f64> = shown.iter().zip(&pictures).map(|(a, b)| psnr(a, b)).collect();
+                    // What a viewer has on the screen two frames after each picture was taken: the last one
+                    // that arrived on a link of 1.5 times the bitrate, against the one that should be there.
+                    let seen = |from: usize, to: usize| {
+                        let mut free = 0f64;
+                        let there: Vec<f64> = coded.iter().enumerate().map(|(i, c)| { free = free.max(i as f64 * 1000. / 60.) + c.len() as f64 * 8. / (kbps as f64 * 1.5); free }).collect();
+                        (from..to).map(|i| there.iter().take(i + 1).rposition(|t| *t <= (i + 2) as f64 * 1000. / 60.).and_then(|j| shown.get(j)).map_or(5., |s| psnr(s, &pictures[i]))).sum::<f64>() / (to - from) as f64
+                    };
                     let mean = |a: usize, b: usize| db.iter().skip(a).take(b - a).sum::<f64>() / db.iter().skip(a).take(b - a).count().max(1) as f64;
                     let mut free = 0f64;
                     let late = coded.iter().enumerate().skip(AT).map(|(i, c)| { let at = i as f64 * 1000. / 60.; free = free.max(at) + c.len() as f64 * 8. / (kbps as f64 * 1.5); free - at }).fold(0., f64::max);
@@ -2205,6 +2213,7 @@ mod tests {
                     println!("  loss {key}: {} pictures, {} shown, before {:.2} dB, the next {:.2} {:.2} {:.2} {:.2}, first 10 {:.2}, 30 {:.2}, then {:.2}; {} KB then {:?}, latest by {late:.0} ms", coded.len(), shown.len(),
                         mean(60, AT), mean(AT, AT + 1), mean(AT + 1, AT + 2), mean(AT + 2, AT + 3), mean(AT + 3, AT + 4), mean(AT, AT + 10), mean(AT, AT + 30), mean(AT + 30, 240),
                         coded.get(AT).map_or(0, |c| c.len() / 1000), coded.iter().skip(AT + 1).take(6).map(|c| c.len() / 1000).collect::<Vec<_>>());
+                    println!("  seen: first second {:.2} dB, half second before the loss {:.2}, 10 after it {:.2}, 30 {:.2}, 60 {:.2}, then {:.2}", seen(0, 60), seen(60, AT), seen(AT, AT + 10), seen(AT, AT + 30), seen(AT, AT + 60), seen(AT + 60, 240));
                 }
             }
         }
