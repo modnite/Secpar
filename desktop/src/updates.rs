@@ -68,27 +68,54 @@ fn packaged() -> bool {
 }
 /// The program of the Arch package.
 const PACKAGE: &str = "/usr/bin/secpar-desktop";
-/// When the Arch package starts: a menu entry left by an AppImage or an old per-user install has
-/// the package's name and hides it, and the sign-in entry may still open that copy. Both open the
-/// package from now on. The old copy's own file stays.
+/// The version of the installed Arch package.
 #[cfg(target_os = "linux")]
-pub fn settle_package_entries() {
-    if std::env::var_os("APPIMAGE").is_some() || !packaged() { return; }
-    secpar_host_linux::backend::login_entry_opens_this();
+fn package_version() -> Option<Version> {
+    if !Path::new(PACKAGE).is_file() { return None; }
+    let out = std::process::Command::new("/usr/bin/pacman").args(["-Q", "secpar"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    package_line(std::str::from_utf8(&out.stdout).ok()?)
+}
+/// "secpar 4.4.3-1", or "secpar 4.2.0.r28-1" (see archpkg.py).
+#[cfg(target_os = "linux")]
+fn package_line(line: &str) -> Option<Version> {
+    let (number, _) = line.trim().strip_prefix("secpar ")?.rsplit_once('-')?;
+    version(&format!("v{}", number.replace(".r", "-r")))
+}
+/// Before anything else on Linux: one copy is in charge, whichever was opened. An AppImage makes way
+/// for an Arch package that is as new or newer, and so does a portable copy opened at sign-in. The
+/// package, or else the installed AppImage, is what sign-in opens. This comes before the check for a
+/// running copy, so that opening the package puts things right even while an old copy runs.
+#[cfg(target_os = "linux")]
+pub fn settle_copies() {
+    let image = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    let at_sign_in = std::env::args().any(|a| a == "--hidden");
+    if (image.is_some() || (at_sign_in && portable())) && version(CURRENT).is_some_and(|this| package_version().is_some_and(|p| p >= this)) {
+        use std::os::unix::process::CommandExt;
+        let mut package = std::process::Command::new(PACKAGE);
+        for name in ["LD_LIBRARY_PATH", "APPDIR", "APPIMAGE", "ARGV0", "OWD"] { package.env_remove(name); }
+        // Only comes back if the package can't be started; this copy opens then.
+        eprintln!("secpar: package: {}", package.args(std::env::args_os().skip(1)).exec());
+    }
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return };
     let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/share"));
+    let package = image.is_none() && packaged();
+    secpar_host_linux::backend::settle_login_entry(package || image.is_some_and(|i| i == data.join("secpar/Secpar.AppImage")));
+    if package { show_package_entry(&data, &home); }
+}
+/// A menu entry left by an AppImage or an old per-user install has the package's name and hides it.
+/// The old copy's own file stays.
+#[cfg(target_os = "linux")]
+fn show_package_entry(data: &Path, home: &Path) {
     let applications = data.join("applications");
     let entry = applications.join("com.secpar.desktop.desktop");
     let Ok(text) = std::fs::read_to_string(&entry) else { return };
-    if !hides_package(&text, &data, &home) || std::fs::remove_file(&entry).is_err() { return; }
+    if !hides_package(&text, data, home) || std::fs::remove_file(&entry).is_err() { return; }
     eprintln!("secpar: removed the menu entry of another copy");
-    std::thread::spawn(move || {
-        let quiet = |program: &str, args: &[&std::ffi::OsStr]| {
-            let _ = std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-        };
-        quiet("update-desktop-database", &[applications.as_os_str()]);
-        quiet("kbuildsycoca6", &["--noincremental".as_ref()]);
-    });
+    let quiet = |program: &str, args: &[&std::ffi::OsStr]| {
+        let _ = std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    };
+    quiet("update-desktop-database", &[applications.as_os_str()]);
+    quiet("kbuildsycoca6", &["--noincremental".as_ref()]);
 }
 /// Whether a menu entry is one that appimage-install.sh or install-user.sh wrote.
 #[cfg(target_os = "linux")]
@@ -899,6 +926,14 @@ mod tests {
     #[test]
     fn a_mac_takes_the_mac_archive() {
         assert_eq!(asset_name().map(|n| n.starts_with("Secpar-macOS-") && n.ends_with(".tar.gz")), Some(true));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_package_version_reads_from_pacman() {
+        assert_eq!(package_line("secpar 4.4.3-1\n"), version("v4.4.3"));
+        assert_eq!(package_line("secpar 4.2.0.r28-1\n"), version("v4.2.0-r28"));
+        assert_eq!(package_line(""), None);
+        assert!(package_line("secpar 4.4.10-1") > version("v4.4.9"));
     }
     #[cfg(target_os = "linux")]
     #[test]

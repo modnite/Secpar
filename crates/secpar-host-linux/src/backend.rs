@@ -106,9 +106,7 @@ fn login_entry(on: bool) -> std::io::Result<()> {
             _ => Ok(()),
         };
     }
-    let program = std::env::var_os("APPIMAGE")
-        .map(std::path::PathBuf::from)
-        .map_or_else(std::env::current_exe, Ok)?;
+    let program = this_copy()?;
     let program = program.to_str().ok_or_else(|| std::io::Error::other("path is not text"))?;
     // Characters the desktop entry would need escaped are refused rather than escaped.
     if program.chars().any(|c| c.is_control() || matches!(c, '"' | '\\' | '`' | '$' | '%')) {
@@ -127,31 +125,65 @@ fn login_file() -> std::io::Result<std::path::PathBuf> {
 fn login_text(program: &str) -> String {
     format!("[Desktop Entry]\nType=Application\nName=Secpar\nExec=\"{program}\" --hidden\nIcon=com.secpar.desktop\nTerminal=false\nX-GNOME-Autostart-enabled=true\n")
 }
-/// Whether `text` is an entry [login_entry] wrote for a program other than `program`. One somebody
-/// edited is theirs.
-fn opens_another(text: &str, program: &str) -> bool {
-    text.lines().find_map(|l| l.strip_prefix("Exec=\"")?.strip_suffix("\" --hidden"))
-        .is_some_and(|other| other != program && text == login_text(other))
+/// What starts this copy: the AppImage, a portable folder's `secpar` (which finds its libraries), or
+/// the program itself.
+fn this_copy() -> std::io::Result<std::path::PathBuf> {
+    if let Some(image) = std::env::var_os("APPIMAGE") { return Ok(image.into()); }
+    let program = std::env::current_exe()?;
+    Ok(portable_start(&program).unwrap_or(program))
 }
-/// The sign-in entry names the copy that was running when it was turned on. An installed package
-/// calls this so that the entry opens the package, not an AppImage used before it.
-pub fn login_entry_opens_this() {
-    let (Ok(file), Ok(program)) = (login_file(), std::env::current_exe()) else { return };
+fn portable_start(program: &std::path::Path) -> Option<std::path::PathBuf> {
+    let root = program.ancestors().nth(3)?;
+    let start = root.join("secpar");
+    (root.join("secpar-portable").is_file() && start.is_file()).then_some(start)
+}
+/// The program of an entry [login_entry] wrote. One somebody edited is theirs, and gives None.
+fn opens(text: &str) -> Option<&str> {
+    let program = text.lines().find_map(|l| l.strip_prefix("Exec=\"")?.strip_suffix("\" --hidden"))?;
+    (text == login_text(program)).then_some(program)
+}
+/// Whether the sign-in entry should name `this` copy instead: it names one that is gone, or `first`
+/// says this copy goes before any other.
+fn replace_entry(text: &str, this: &str, first: bool) -> bool {
+    opens(text).is_some_and(|other| other != this && (first || !std::path::Path::new(other).is_file()))
+}
+/// The sign-in entry names the copy that was running when it was turned on. Called at every start,
+/// so that the setting goes on working when that copy was moved, deleted or replaced by another.
+pub fn settle_login_entry(first: bool) {
+    let (Ok(file), Ok(this)) = (login_file(), this_copy()) else { return };
     let Ok(text) = std::fs::read_to_string(file) else { return };
-    if program.to_str().is_some_and(|p| opens_another(&text, p)) {
+    if this.to_str().is_some_and(|p| replace_entry(&text, p, first)) {
+        if let Err(e) = login_entry(true) { eprintln!("secpar: sign-in entry: {e}"); }
+    }
+}
+/// Puts the sign-in entry back when the setting is on and the file is missing.
+fn restore_login_entry(on: bool) {
+    if on && login_file().is_ok_and(|f| !f.exists()) {
         if let Err(e) = login_entry(true) { eprintln!("secpar: sign-in entry: {e}"); }
     }
 }
 #[cfg(test)]
 mod login_tests {
-    use super::{login_text, opens_another};
+    use super::*;
     #[test]
-    fn only_its_own_entry_for_another_copy_is_replaced() {
-        let old = login_text("/home/a b/.local/share/secpar/Secpar.AppImage");
-        assert!(opens_another(&old, "/usr/bin/secpar-desktop"));
-        assert!(!opens_another(&login_text("/usr/bin/secpar-desktop"), "/usr/bin/secpar-desktop"));
-        assert!(!opens_another(&old.replace("Name=Secpar", "Name=Mine"), "/usr/bin/secpar-desktop"));
-        assert!(!opens_another("", "/usr/bin/secpar-desktop"));
+    fn the_sign_in_entry_follows_the_copy_in_use() {
+        let folder = std::env::temp_dir().join(format!("secpar-login-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("usr/bin")).unwrap();
+        let image = folder.join("Secpar.AppImage");
+        std::fs::write(&image, "").unwrap();
+        let old = login_text(image.to_str().unwrap());
+        assert!(replace_entry(&old, "/usr/bin/secpar-desktop", true));
+        assert!(!replace_entry(&old, "/usr/bin/secpar-desktop", false));
+        assert!(!replace_entry(&old, image.to_str().unwrap(), true));
+        assert!(!replace_entry(&old.replace("Name=Secpar", "Name=Mine"), "/usr/bin/secpar-desktop", true));
+        std::fs::remove_file(&image).unwrap();
+        assert!(replace_entry(&old, "/usr/bin/secpar-desktop", false));
+        // A portable copy starts through the script at its top.
+        let program = folder.join("usr/bin/secpar-desktop");
+        assert_eq!(portable_start(&program), None);
+        for name in ["secpar", "secpar-portable"] { std::fs::write(folder.join(name), "").unwrap(); }
+        assert_eq!(portable_start(&program), Some(folder.join("secpar")));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }
 /// The control port. Tests that must not touch a real host on this machine set `SECPAR_HOST_PORT`.
@@ -210,6 +242,7 @@ impl Backend {
     async fn start(directory: PathBuf) -> Result<Arc<Self>, String> {
         let store =
             Store::open(&directory).map_err(|_| "Could not open private Secpar host settings")?;
+        restore_login_entry(store.config().autostart);
         let identity =
             Identity::open(&directory).map_err(|_| "Could not open Secpar host identity")?;
         secpar_host_core::known::load(directory.join("encoders.json"));

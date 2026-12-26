@@ -13,9 +13,16 @@ coming back to the app after 15 minutes. Nothing installs until someone presses 
 
 A menu entry in `~/.local/share/applications` hides the package's entry of the same name, and the
 sign-in entry names whichever copy it was turned on in. A computer that had the AppImage first could
-so install the package, then open the old AppImage, and each copy updated only itself. Now the
-package takes both entries over when it starts, and an AppImage on a computer with the package
-updates the package. The AppImage file itself is left alone.
+so install the package, then open the old AppImage, and each copy updated only itself. Now:
+
+- The package takes both entries over when it is opened, even while an old copy still runs.
+- An AppImage opens the package instead when the package is as new or newer. If the package is older,
+  the AppImage updates the package.
+- "Start in tray" stays on through all of this. Its entry is put back if it is missing, and moves to
+  the copy in use when the one it names is gone.
+
+The AppImage file itself is left alone. On Windows the hosting service opens the tray from its own
+folder, so there is no entry to go stale.
 
 ## Downloads
 
