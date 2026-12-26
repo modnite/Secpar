@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 mod icon;
+mod menu_place;
 mod util;
 use std::{mem::size_of, ptr};
 
@@ -12,6 +13,10 @@ use windows_sys::{
     s,
     Win32::{
         Foundation::{FALSE, HWND, LPARAM, LRESULT, POINT, RECT, S_OK, TRUE, WPARAM},
+        Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST,
+        },
         UI::{
             Shell::{
                 Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_GUID, NIF_ICON, NIF_MESSAGE,
@@ -20,10 +25,11 @@ use windows_sys::{
             },
             WindowsAndMessaging::{
                 ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                GetCursorPos, KillTimer, PostMessageW, RegisterClassW, RegisterWindowMessageA,
-                SendMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu, CREATESTRUCTW,
-                CW_USEDEFAULT, GWL_USERDATA, HICON, HMENU, MSGFLT_ALLOW, TPM_BOTTOMALIGN,
-                TPM_LEFTALIGN, WM_CREATE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+                FindWindowExW, GetCursorPos, GetWindowRect, KillTimer, PostMessageW, RegisterClassW, RegisterWindowMessageA,
+                SendMessageW, SetForegroundWindow, SetTimer, TrackPopupMenuEx, CREATESTRUCTW,
+                CW_USEDEFAULT, GWL_USERDATA, HICON, HMENU, MSGFLT_ALLOW, TPMPARAMS,
+                TPM_BOTTOMALIGN, TPM_HORIZONTAL, TPM_LEFTALIGN, TPM_RIGHTALIGN, TPM_TOPALIGN,
+                TPM_VERTICAL, WM_CREATE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
                 WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
                 WM_NCCREATE, WM_NULL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
                 WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
@@ -554,19 +560,53 @@ unsafe fn show_tray_menu(hwnd: HWND, menu: HMENU, x: i32, y: i32) {
     // bring the hidden window to the foreground so the pop up menu
     // would automatically hide on click outside
     SetForegroundWindow(hwnd);
-    TrackPopupMenu(
+    // Secpar: open beside the taskbar, never over it (see menu_place.rs).
+    let (bar, monitor) = taskbar_at(POINT { x, y });
+    let edges = |r: RECT| (r.left, r.top, r.right, r.bottom);
+    let at = menu_place::place(x, y, bar.map(edges), edges(monitor));
+    let flags = if at.below { TPM_TOPALIGN } else { TPM_BOTTOMALIGN }
+        | if at.left_of { TPM_RIGHTALIGN } else { TPM_LEFTALIGN }
+        | if at.upright { TPM_HORIZONTAL } else { TPM_VERTICAL };
+    let exclude = bar.map(|bar| TPMPARAMS {
+        cbSize: size_of::<TPMPARAMS>() as u32,
+        rcExclude: bar,
+    });
+    TrackPopupMenuEx(
         menu,
-        // align bottom / right, maybe we could expose this later..
-        TPM_BOTTOMALIGN | TPM_LEFTALIGN,
-        x,
-        y,
-        0,
+        flags,
+        at.x,
+        at.y,
         hwnd,
-        std::ptr::null_mut(),
+        exclude.as_ref().map_or(ptr::null(), |e| e as *const _),
     );
     // The shell docs recommend posting a benign message after TrackPopupMenu
     // for notification area menus so the task switch is finalized correctly.
     PostMessageW(hwnd, WM_NULL, 0, 0);
+}
+
+/// The taskbar on the screen that holds `point`, and that screen's area.
+unsafe fn taskbar_at(point: POINT) -> (Option<RECT>, RECT) {
+    let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(monitor, &mut info);
+    for class in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        let class = util::encode_wide(class);
+        let mut bar = ptr::null_mut();
+        loop {
+            bar = FindWindowExW(ptr::null_mut(), bar, class.as_ptr(), ptr::null());
+            if bar.is_null() {
+                break;
+            }
+            let mut rect: RECT = std::mem::zeroed();
+            if MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST) == monitor
+                && GetWindowRect(bar, &mut rect) != 0
+            {
+                return (Some(rect), info.rcMonitor);
+            }
+        }
+    }
+    (None, info.rcMonitor)
 }
 
 #[inline]
