@@ -1056,9 +1056,11 @@ impl Capture {
         }
         (capture._portal, capture.options) = (portal.clone(), options.clone());
         capture.set_bitrate(options.kbps);
+        let mut seen = 0;
         if capture.pipeline.set_state(gst::State::Playing).is_ok() {
             let from = crate::now_us();
             capture.request_keyframe();
+            let mut asked = std::time::Instant::now();
             while t0.elapsed() < Duration::from_secs(1) {
                 match capture.pull(Duration::from_millis(50)) {
                     // Pictures from before it stopped are of no use, a key frame among them neither.
@@ -1072,13 +1074,24 @@ impl Capture {
                         capture.first = Some(f);
                         return Some(capture);
                     }
-                    Ok(_) => {}
-                    Err(_) => break,
+                    Ok(Some(_)) => {
+                        seen += 1;
+                        // The encoder may have missed a request made while it was starting.
+                        if asked.elapsed() > Duration::from_millis(150) {
+                            capture.request_keyframe();
+                            asked = std::time::Instant::now();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("secpar: a stopped {} failed: {e}", capture.encoder_name);
+                        break;
+                    }
                 }
             }
         }
         // This one costs a second. The next streams get new chains right away.
-        eprintln!("secpar: a stopped {} did not go again; new ones from here on", capture.encoder_name);
+        eprintln!("secpar: a stopped {} did not go again ({seen} pictures in {} ms); new ones from here on", capture.encoder_name, t0.elapsed().as_millis());
         NO_TAKING_OVER.store(true, Ordering::Relaxed);
         capture.bad = true;
         None
