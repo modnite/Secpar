@@ -116,6 +116,14 @@ pub struct Shared {
     idr: AtomicBool,
     /// The client lost a frame and a refresh sweep heals it (IDR request with body [1]).
     sweep: AtomicBool,
+    /// The oldest frame it said it lost, since the video thread last looked. With `sweep` and without a
+    /// frame here, it didn't say.
+    lost: Mutex<Option<u32>>,
+    /// Losses it named, since the video thread last looked, and the frame named last.
+    losses: AtomicU32,
+    lost_last: Mutex<Option<u32>>,
+    /// The client names what it lost and knows repairs from a kept picture, by its last report.
+    names_losses: AtomicBool,
     target: Mutex<Target>,
     punch_every: Duration,
     punch_for: Duration,
@@ -162,6 +170,11 @@ pub struct Shared {
     files: Option<yielding::Stream>,
 }
 
+/// Frame ids go round.
+fn newer(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
+}
+
 fn hdr(typ: Type, frame_id: u32) -> Header {
     Header { typ, flags: 0, k: 0, seq: 0, frame_id, frag: 0, count: 0 }
 }
@@ -178,6 +191,19 @@ impl Shared {
         due
     }
 
+    /// This viewer misses frame `id`, and maybe some after it.
+    fn misses(&self, id: u32) {
+        let mut lost = self.lost.lock().unwrap();
+        *lost = Some(lost.map_or(id, |old| if newer(old, id) { id } else { old }));
+    }
+    /// It said so. A client asks again until it is whole, which is still one loss.
+    fn lost_frame(&self, id: u32) {
+        self.misses(id);
+        if self.lost_last.lock().unwrap().replace(id) != Some(id) {
+            self.losses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn new(sock: UdpSocket, key: &[u8; 32], session: u32, target: Target) -> Shared {
         Shared {
             _stream_slot: None,
@@ -188,6 +214,10 @@ impl Shared {
             stop: AtomicBool::new(false),
             idr: AtomicBool::new(false),
             sweep: AtomicBool::new(false),
+            lost: Mutex::default(),
+            losses: AtomicU32::new(0),
+            lost_last: Mutex::default(),
+            names_losses: AtomicBool::new(false),
             target: Mutex::new(target),
             punch_every: PUNCH_EVERY,
             punch_for: PUNCH_FOR,
@@ -402,7 +432,7 @@ fn video_packet_schedule(pkts: &[(Header, Vec<u8>)], spread: u8) -> (usize, Dura
 }
 
 fn encoded_packets(id:u32,e:&super::encode::Encoded,codec:Codec,fec:usize)->Vec<(Header,Vec<u8>)> {
-    let fh=FrameHeader{len:e.data.len() as u32,capture_us:e.capture_us,keyframe:e.key,refresh:e.refresh,codec};
+    let fh=FrameHeader{len:e.data.len() as u32,capture_us:e.capture_us,keyframe:e.key,refresh:e.refresh,back:e.back,codec};
     let timing=secpar_stream::timing::begin();
     let packets=packetize(id,&fh,&e.data,fec);
     secpar_stream::timing::elapsed(secpar_stream::timing::Stage::Packetize,timing);
@@ -591,6 +621,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
             Type::Report => {
                 sh.muted.store(secpar_host_core::sound::report_muted(&p), Ordering::Relaxed);
                 sh.twice.store(secpar_host_core::sound::report_twice(&p), Ordering::Relaxed);
+                sh.names_losses.store(secpar_stream::frame::names_losses(&p), Ordering::Relaxed);
                 if let Some((loss, rtt, queue, packets)) = parse_report(&p) {
                     rtt_ms = rtt;
                     sh.rtt_ms.store(rtt as u32, Ordering::Relaxed);
@@ -625,14 +656,21 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                     }
                 }
             }
-            // [1]: a lost frame that a refresh sweep can heal; empty: a real key frame.
+            // [1]: a lost frame that a refresh sweep can heal; empty or [0]: a real key frame. Newer
+            // clients add the first frame they lost.
             // Sweeps are cheap; the client asks at most every 250 ms, and jitter must not make
             // the host drop a retry that arrives a little early (a broken area would stay).
             Type::Idr if p.first() == Some(&1) && last_sweep.is_none_or(|t: Instant| t.elapsed() >= IDR_EVERY / 2) => {
                 last_sweep = Some(Instant::now());
-                sh.sweep.store(true, Ordering::Relaxed);
+                if let Some(id) = secpar_stream::frame::lost_from(&p) {
+                    sh.lost_frame(id);
+                }
+                sh.sweep.store(true, Ordering::Release);
             }
             Type::Idr if p.first() != Some(&1) && sh.key_due() => {
+                if let Some(id) = secpar_stream::frame::lost_from(&p) {
+                    sh.lost_frame(id);
+                }
                 sh.idr.store(true, Ordering::Relaxed);
                 if secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_request");}
             }
@@ -647,7 +685,8 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                     // A sweep at once spares the client the wait for a resend that can't come.
                     if sent == 0 && sh.peer().is_some() && last_sweep.is_none_or(|t: Instant| t.elapsed() >= secpar_host_core::bitrate::key_spacing(rtt_ms)) {
                         last_sweep = Some(Instant::now());
-                        sh.sweep.store(true, Ordering::Relaxed);
+                        sh.misses(frame_id);
+                        sh.sweep.store(true, Ordering::Release);
                     }
                     if resent_log.elapsed() >= Duration::from_secs(10) && resent > 0 {
                         crate::log::line(&format!("stream: resent {resent} lost packets in the last 10 s"));
@@ -873,6 +912,7 @@ impl Video {
         match self.encoder((lane.size, lane.fps), lane.packed, lane.applied.kbps, &lane.settings(settings)) {
             Ok(enc) => {
                 lane.enc = enc;
+                (lane.kept, lane.keeps) = Default::default();
                 lane.key_all = true; // a new encoder starts with a key frame
                 true
             }
@@ -1561,6 +1601,9 @@ impl Video {
                             false
                         }
                     });
+                    if l.keep_pictures(Instant::now()) {
+                        l.reopen = true; // done below, with the bitrate it has to have
+                    }
                     if l.reopen && l.enc.renew(t.kbps) {
                         l.reopen = false;
                         l.key_all = true; // the new bitrate starts with one
@@ -1758,6 +1801,7 @@ impl Video {
             }
             for l in &mut lanes {
                 if l.prepared_packets.is_none() {
+                    l.label();
                     if let Some(e) = l.prepared.front() {
                         l.prepared_packets = Some(Arc::new(encoded_packets(l.frame_id, e, self.codec, l.applied.fec as usize)));
                     }
@@ -1825,7 +1869,9 @@ impl Video {
             slot = slot.wrapping_add(1);
             let (mut sent, mut repeats) = (false, false);
             for l in &mut lanes {
+                l.label();
                 let Some(e) = l.prepared.pop_front() else { continue };
+                l.kept.sent(l.frame_id, e.key, e.mark);
                 if e.key && secpar_stream::timing::enabled() {eprintln!("frame_timing stage=host.key_output");}
                 secpar_stream::timing::mark(secpar_stream::timing::Stage::Encoded);
                 let made = l.made(e.capture_us);
@@ -2028,6 +2074,11 @@ struct Lane {
     rates: secpar_host_core::care::Rates,
     /// The GPU's native encoder kept failing: this lane's is opened through FFmpeg from now on.
     through_ffmpeg: bool,
+    /// The last picture sent that its encoder can go back to, whether the encoder was told to keep any,
+    /// and how often its viewers lose frames.
+    kept: secpar_host_core::care::Kept,
+    keeps: bool,
+    losses: secpar_host_core::care::Losses,
     /// Frame ids are per lane: each viewer sees one lane's frames, in order.
     frame_id: u32,
 }
@@ -2053,7 +2104,7 @@ impl Lane {
         let mut l = Lane {
             enc, want, base, size, back: None, asked, fps, every: 1, recoloured: false, packed, colour_off, thin: Default::default(), reopen: false, tell: false, repeat: false, members, applied: Target { kbps: 0, fec: 0, notch: 0 }, prepared: Default::default(), prepared_packets: None, times: Default::default(),
             pending: false, held: false, sweep_remaining: 0, settle_left: 0, last_new: None,
-            last_send: Instant::now() - Duration::from_secs(1), key_all: false, fails: Default::default(), rates: Default::default(), through_ffmpeg: false, frame_id,
+            last_send: Instant::now() - Duration::from_secs(1), key_all: false, fails: Default::default(), rates: Default::default(), through_ffmpeg: false, kept: Default::default(), keeps: false, losses: Default::default(), frame_id,
         };
         l.applied = l.target();
         l
@@ -2193,17 +2244,68 @@ impl Lane {
         self.prepared_packets = None;
         self.sweep_remaining = 0;
         self.held = false;
+        (self.kept, self.keeps) = Default::default();
         self.key_all = true;
         self.pending = true;
+    }
+
+    /// Whether every viewer here can be healed from a kept picture.
+    fn names_losses(&self) -> bool {
+        self.members.iter().all(|m| m.sh.names_losses.load(Ordering::Relaxed))
+    }
+
+    /// Has the encoder keep pictures to go back to while its viewers lose frames often, where it heals
+    /// losses in no other way. True when it has to start over for that now; to stop, it waits for the
+    /// next change of bitrate.
+    fn keep_pictures(&mut self, now: Instant) -> bool {
+        for m in &self.members {
+            for _ in 0..m.sh.losses.swap(0, Ordering::Relaxed).min(2) {
+                self.losses.lost(now);
+            }
+        }
+        let want = self.losses.often(now) && self.names_losses();
+        if want == self.keeps || !self.enc.keep(want) {
+            return false;
+        }
+        self.keeps = want;
+        if want {
+            crate::log::line("stream: frames get lost; keeping a picture every second to repair them from");
+        }
+        want
+    }
+
+    /// What clients are told about the next frame to send.
+    fn label(&mut self) {
+        if !self.keeps {
+            return;
+        }
+        let names = self.names_losses();
+        let (kept, id) = (self.kept, self.frame_id);
+        if let Some(e) = self.prepared.front_mut() {
+            e.refresh = names;
+            e.back = kept.back(id, e.mark);
+        }
+    }
+
+    /// Whether the encoder can heal this loss from the picture it keeps: one its viewers have.
+    fn goes_back(&mut self, lost: Option<u32>) -> bool {
+        let can = self.keeps && self.kept.heals(self.enc.kept(), lost);
+        if can {
+            self.enc.go_back();
+        }
+        can
     }
 
     /// Whether this frame must be a key frame. A loss heals with a refresh sweep where the
     /// encoder can start one.
     fn take_key(&mut self, fps: u32) -> bool {
-        let (join, asked) = take_key(&self.members, &mut self.key_all);
-        let force = join || (asked && !self.enc.recover());
+        let (join, asked, lost) = take_key(&self.members, &mut self.key_all);
+        let back = !join && asked && self.goes_back(lost);
+        let force = join || (asked && !back && !self.enc.recover());
         if force {
             self.sweep_remaining = 0;
+        } else if back {
+            self.sweep_remaining = 3; // it is one frame, which may come out with the next ones
         } else if asked {
             self.sweep_remaining = (fps / 2).max(10);
         }
@@ -2327,14 +2429,20 @@ fn combined(members: &[Member]) -> Target {
 
 /// A key frame when any viewer asked for one.
 /// (a key frame is needed: a viewer joined or asked for one; a viewer lost a frame that a refresh
-/// sweep can heal).
-fn take_key(members: &[Member], all: &mut bool) -> (bool, bool) {
+/// sweep can heal; the oldest frame lost, if each of those said which).
+fn take_key(members: &[Member], all: &mut bool) -> (bool, bool, Option<u32>) {
     let (mut key, mut sweep) = (std::mem::take(all), false);
+    let (mut lost, mut unknown) = (None::<u32>, false);
     for m in members {
         key |= m.sh.idr.swap(false, Ordering::Relaxed);
-        sweep |= m.sh.sweep.swap(false, Ordering::Relaxed);
+        let asked = m.sh.sweep.swap(false, Ordering::Acquire);
+        sweep |= asked;
+        match m.sh.lost.lock().unwrap().take() {
+            Some(id) => lost = Some(lost.map_or(id, |old| if newer(old, id) { id } else { old })),
+            None => unknown |= asked,
+        }
     }
-    (key, sweep)
+    (key, sweep, lost.filter(|_| !unknown))
 }
 
 /// Viewers of one display share its capture and one encoder: a Windows laptop's Quick Sync ran two 60 fps

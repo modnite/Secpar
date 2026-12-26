@@ -59,6 +59,6 @@ impl Encoder {
             self.ctx.Unmap(&self.copy, 0);
             made
         };
-        Ok(made.map_err(failed)?.map(|(data, key)| super::Encoded { data, key, capture_us, refresh: false }).into_iter().collect())
+        Ok(made.map_err(failed)?.map(|(data, key)| super::Encoded { data, key, capture_us, refresh: false, back: 0, mark: 0 }).into_iter().collect())
     }
 }

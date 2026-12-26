@@ -77,6 +77,51 @@ impl Rates {
     }
 }
 
+/// Whether a viewer's link loses frames often enough to keep older pictures to go back to, which costs a
+/// little picture while nothing is lost.
+#[derive(Default)]
+pub struct Losses {
+    last: Option<Instant>,
+    often: bool,
+}
+
+impl Losses {
+    pub fn lost(&mut self, now: Instant) {
+        self.often |= self.last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(60));
+        self.last = Some(now);
+    }
+    /// From the second loss within a minute until five minutes without one.
+    pub fn often(&mut self, now: Instant) -> bool {
+        self.often &= self.last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(300));
+        self.often
+    }
+}
+
+/// The last picture sent that the encoder keeps to go back to, by the encoder's number and its frame id.
+#[derive(Default, Clone, Copy)]
+pub struct Kept(Option<(u32, u32)>);
+
+impl Kept {
+    /// Frame `id` went out. `mark`: above bit 0 its number, when it is a kept picture.
+    pub fn sent(&mut self, id: u32, key: bool, mark: u32) {
+        if key {
+            self.0 = None; // the encoder forgot the older ones
+        }
+        if mark >> 1 != 0 {
+            self.0 = Some((mark >> 1, id));
+        }
+    }
+    /// Whether going back heals viewers that miss frame `lost` and maybe later ones: they have the kept
+    /// picture, and the encoder (`now`: the number of its kept picture) hasn't replaced it since.
+    pub fn heals(&self, now: u32, lost: Option<u32>) -> bool {
+        self.0.zip(lost).is_some_and(|((number, id), lost)| number == now && crate::lanes::later_id(id, lost) == lost && id != lost)
+    }
+    /// How many frames before frame `id` it was, for a frame predicted from it alone; 0 when that is unknown.
+    pub fn back(&self, id: u32, mark: u32) -> u16 {
+        self.0.filter(|_| mark & 1 != 0).map_or(0, |(_, kept)| u16::try_from(id.wrapping_sub(kept)).unwrap_or(0))
+    }
+}
+
 /// Checks that a refresh sweep carries its recovery point mark. Without one clients can't tell when
 /// the picture is whole again, and each loss would freeze them until they ask for a key frame.
 #[derive(Default)]
@@ -103,6 +148,34 @@ impl SweepMark {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_picture_heals_only_what_was_lost_after_it() {
+        let mut k = Kept::default();
+        assert!(!k.heals(0, Some(5)) && k.back(9, 1) == 0);
+        k.sent(u32::MAX, false, 3 << 1);
+        assert!(k.heals(3, Some(0)) && k.heals(3, Some(7)), "ids go round");
+        assert!(!k.heals(3, Some(u32::MAX)) && !k.heals(3, Some(u32::MAX - 4)), "the viewer may not have it");
+        assert!(!k.heals(4, Some(7)), "a newer one that hasn't gone out yet replaced it");
+        assert!(!k.heals(3, None));
+        assert_eq!((k.back(4, 1), k.back(4, 0)), (5, 0));
+        k.sent(8, true, 0);
+        assert!(!k.heals(3, Some(9)));
+    }
+
+    #[test]
+    fn older_pictures_are_kept_only_while_losses_come_often() {
+        let (t, s) = (Instant::now(), Duration::from_secs);
+        let mut l = Losses::default();
+        assert!(!l.often(t));
+        l.lost(t);
+        l.lost(t + s(100));
+        assert!(!l.often(t + s(101)), "one now and then costs its key frame");
+        l.lost(t + s(130));
+        assert!(l.often(t + s(131)) && l.often(t + s(400)) && !l.often(t + s(431)));
+        l.lost(t + s(440));
+        assert!(!l.often(t + s(441)));
+    }
     const WINDOW: Duration = Duration::from_secs(3);
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)

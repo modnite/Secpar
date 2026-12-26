@@ -76,7 +76,7 @@ impl Encoder {
                 self.since_mark=self.since_mark.saturating_add(1);
             }
             let refresh=self.since_mark<=self.limit;
-            frames.push(Encoded{data,key,capture_us:stamp,refresh});
+            frames.push(Encoded{data,key,capture_us:stamp,refresh,back:0,mark:0});
         }
         Ok(frames)
     }

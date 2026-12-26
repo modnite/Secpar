@@ -112,6 +112,11 @@ class FrameAssembler(
     /** A sweep is wanted but the last request was less than [idrGapUs] ago. */
     private var sweepWaits = false
     private var healUntil: Int? = null
+    /** The first frame lost since the picture was last whole. */
+    private var brokenId: Int? = null
+    /** The first frame missing, for the host to repair the picture from an older one. A repair can be asked for before
+     *  the frame is given up. */
+    val lostFrom: Int? get() = brokenId ?: if (started) lastDone + 1 else null
     /** Frames that sent no packet at all, asked for whole: id to (first noticed, last asked, asks). */
     private val gaps = HashMap<Int, LongArray>()
     var concealed = 0; private set
@@ -289,7 +294,10 @@ class FrameAssembler(
             if (started && first.id - lastDone > 1) {
                 if (!needKey && !first.header.keyframe && nowUs - first.firstUs < maxOf(GAP_WAIT_US, resendUs())) break
                 dropped += first.id - lastDone - 1
-                if (!first.header.keyframe) { if (!refreshing) needKey = true else lostOnRefresh(first.id - 1, nowUs) }
+                if (!first.header.keyframe) {
+                    if (brokenId == null) brokenId = lastDone + 1
+                    if (!refreshing) needKey = true else lostOnRefresh(first.id - 1, nowUs)
+                }
             }
             held.removeAt(0)
             val waited = nowUs - first.firstUs
@@ -302,7 +310,11 @@ class FrameAssembler(
             if (first.header.keyframe) healed()
             unhealedId?.let { lost ->
                 // Any sweep that began after the lost frame makes the picture independent of it.
-                if (healUntil == null && first.id - lost > 0) healUntil = recoveryFrames(first.header.codec, first.data)?.let { first.id + it }
+                if (healUntil == null && first.id - lost > 0) healUntil = when (val back = first.header.back) {
+                    0 -> recoveryFrames(first.header.codec, first.data)?.let { first.id + it }
+                    // Whole only with the frame it was predicted from.
+                    else -> first.id.takeIf { brokenId.let { it == null || it - (first.id - back) > 0 } }
+                }
                 if (healUntil?.let { first.id - it >= 0 } == true) healed()
             }
             healingSinceUs?.let { since ->
@@ -315,6 +327,7 @@ class FrameAssembler(
     }
 
     private fun giveUp(id: Int, nowUs: Long) {
+        if (brokenId == null) brokenId = if (started) lastDone + 1 else id
         if (!started || id - lastDone > 0) { lastDone = id; started = true }
         dropped++
         if (!refreshing) { needKey = true; idr(nowUs) } else lostOnRefresh(id, nowUs)
@@ -332,7 +345,7 @@ class FrameAssembler(
         if (held.size >= STOOD_STILL) idr(nowUs) else recover(nowUs)
     }
 
-    private fun healed() { healingSinceUs = null; unhealedId = null; healUntil = null; sweepWaits = false }
+    private fun healed() { healingSinceUs = null; unhealedId = null; healUntil = null; sweepWaits = false; brokenId = null }
 
     /** Asks for a refresh sweep, at most once per [idrGapUs] like key frames: sooner, it waits for that. */
     private fun recover(nowUs: Long) {

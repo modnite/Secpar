@@ -61,6 +61,25 @@ enum class Rate { Untried, Live, Fixed };
 /// What worked for each codec with and without low power, so only the first stream tries them out.
 std::atomic<Rate> rate_that_works[3][2]{};
 
+/// The runtime refused to keep a picture or to go back to one, or hung on it: not again in this process.
+std::atomic<bool> keeping_refused{false};
+constexpr unsigned NEVER = ~0u;
+
+/// What a frame's encoding is told about older pictures. The encoder may read it after the call.
+struct Told {
+    mfxEncodeCtrl control{};
+    mfxExtAVCRefListCtrl list{};
+    mfxExtBuffer* ext[1]{&list.Header};
+    Told() {
+        list.Header.BufferId = MFX_EXTBUFF_AVC_REFLIST_CTRL; list.Header.BufferSz = sizeof(list);
+        for (auto& f : list.PreferredRefList) f.FrameOrder = static_cast<mfxU32>(MFX_FRAMEORDER_UNKNOWN);
+        for (auto& f : list.RejectedRefList) f.FrameOrder = static_cast<mfxU32>(MFX_FRAMEORDER_UNKNOWN);
+        for (auto& f : list.LongTermRefList) f.FrameOrder = static_cast<mfxU32>(MFX_FRAMEORDER_UNKNOWN);
+        control.ExtParam = ext; control.NumExtParam = 1;
+    }
+    template <class T> static void put(T& entry, unsigned order) { entry.FrameOrder = order; entry.PicStruct = MFX_PICSTRUCT_PROGRESSIVE; }
+};
+
 struct Encoder {
     mfxLoader loader = nullptr;
     mfxSession session = nullptr;
@@ -85,6 +104,11 @@ struct Encoder {
     unsigned kept = 0;
     /// Capture times of the frames taken in, oldest first (they come out in the same order).
     std::deque<uint64_t> stamps;
+    /// What else is known of those frames: the number of the kept picture (above bit 0) when it is one,
+    /// and bit 0 when it was predicted from the kept one alone.
+    std::deque<unsigned> marks;
+    /// The mark of the frame `collect` gave last.
+    unsigned mark = 0;
     std::vector<unsigned char> bytes;
     unsigned codec = 1, w = 0, h = 0, fps = 60;
     /// Fixed-function (VDENC) encoding. Older GPUs without it are much slower.
@@ -96,6 +120,17 @@ struct Encoder {
     /// Frames the running sweep has left, of `sweep_length`. The length stays the same for the whole
     /// sweep: a reset with another one would move the band and leave part of the picture broken.
     unsigned sweep_left = 0, sweep_length = 0;
+
+    /// HEVC without low power: keeps one picture a second, so that a loss heals with one frame predicted
+    /// from it instead of a key frame. `keep` is what the next `renew` starts with.
+    bool keeping = false, keep = false;
+    /// Frames since the encoder started, the last key frame, and the kept picture, by that count.
+    unsigned order = 0, key_at = 0, kept_at = NEVER;
+    /// How many pictures were kept so far.
+    unsigned kept_number = 0;
+    std::deque<std::unique_ptr<Told>> told;
+    /// Only where the runtime was seen to do it, and where every new bitrate starts it afresh anyway.
+    bool can_keep() const { return codec == 2 && !low_power && control == Rate::Fixed && !keeping_refused; }
 
     /// The GPU never finished a frame. Closing can then wait without end.
     bool stuck = false;
@@ -194,7 +229,7 @@ struct Encoder {
         par.mfx.LowPower = low_power ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
         par.mfx.RateControlMethod = MFX_RATECONTROL_CBR;
         par.mfx.GopPicSize = 0xFFFF; par.mfx.GopRefDist = 1; par.mfx.IdrInterval = 0;
-        par.mfx.GopOptFlag = MFX_GOP_CLOSED; par.mfx.NumRefFrame = 1; par.mfx.NumSlice = 1;
+        par.mfx.GopOptFlag = MFX_GOP_CLOSED; par.mfx.NumRefFrame = keeping ? 2 : 1; par.mfx.NumSlice = 1;
         rate(kbps);
         auto& info = par.mfx.FrameInfo;
         info.FourCC = MFX_FOURCC_NV12; info.ChromaFormat = MFX_CHROMAFORMAT_YUV420; info.PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
@@ -304,6 +339,13 @@ struct Encoder {
         return MFX_ERR_NONE;
     }
     mfxStatus start(unsigned kbps) {
+        keeping = keep && can_keep();
+        order = key_at = 0; kept_at = NEVER;
+        const mfxStatus status = begin(kbps);
+        if (keeping && status < MFX_ERR_NONE) keeping_refused = true;
+        return status;
+    }
+    mfxStatus begin(unsigned kbps) {
         params(kbps, target_usage, marked);
         mfxStatus status = MFXVideoENCODE_Query(session, &par, &par);
         if (status < MFX_ERR_NONE) return status;
@@ -328,7 +370,7 @@ struct Encoder {
             if (status == MFX_ERR_MORE_DATA) break; // nothing kept after all
             if (status < MFX_ERR_NONE) return status;
         }
-        while (kept) { stamps.pop_back(); kept--; }
+        while (kept) { stamps.pop_back(); marks.pop_back(); kept--; }
         return MFX_ERR_NONE;
     }
 
@@ -353,7 +395,8 @@ struct Encoder {
         if (!kbps) return MFX_ERR_INVALID_VIDEO_PARAM;
         sweep_left = 0; // the key frame heals what it was for
         // A cut fits the buffer, up to where one busy picture would block the link for long.
-        if (control != Rate::Fixed || kbps > most_kbps || kbps < most_kbps / 4 || reset(kbps, true) < MFX_ERR_NONE) {
+        // One that keeps pictures counts its frames from the start.
+        if (keeping || keep || control != Rate::Fixed || kbps > most_kbps || kbps < most_kbps / 4 || reset(kbps, true) < MFX_ERR_NONE) {
             mfxStatus status = flush();
             if (status < MFX_ERR_NONE) return status;
             for (const unsigned index : queued) if ((status = wait(outputs[index])) != MFX_ERR_NONE) return status;
@@ -386,6 +429,7 @@ struct Encoder {
         for (int tries = 0; status == MFX_WRN_IN_EXECUTION && tries < 2; tries++) status = MFXVideoCORE_SyncOperation(session, slot.sync, 1000);
         slot.sync = nullptr;
         stuck |= status == MFX_WRN_IN_EXECUTION;
+        if (keeping && status != MFX_ERR_NONE) keeping_refused = true;
         return status > MFX_ERR_NONE ? MFX_ERR_ABORTED : status;
     }
 
@@ -403,6 +447,7 @@ struct Encoder {
         if (timings) timings[4] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
         *key = (slot.bits.FrameType & (MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_I)) != 0;
         *stamp = stamps.front(); stamps.pop_front();
+        mark = marks.front(); marks.pop_front();
         slot.bits.DataOffset = slot.bits.DataLength = 0;
         return MFX_ERR_NONE;
     }
@@ -410,9 +455,10 @@ struct Encoder {
     /// A frame that had to come out before the next could go in, for `collect`.
     bool early = false, early_key = false;
     uint64_t early_stamp = 0;
+    unsigned early_mark = 0;
 
     /// Hands a frame to the GPU; `collect` takes what comes out.
-    /// `mode`: 0 a normal frame, 1 a key frame, 2 start a refresh sweep.
+    /// `mode`: 0 a normal frame, 1 a key frame, 2 start a refresh sweep, 3 predict from the kept picture.
     mfxStatus push(ID3D11Texture2D* source, uint64_t stamp, unsigned mode, uint64_t* timings) {
         if (!source) return MFX_ERR_NULL_PTR;
         early = false;
@@ -420,14 +466,14 @@ struct Encoder {
         if (queued.size() + kept >= count && !queued.empty()) {
             const mfxStatus status = drain(&early_stamp, &early_key, timings);
             if (status != MFX_ERR_NONE) return status;
-            early = true;
+            early = true; early_mark = mark;
         }
         return submit(source, stamp, mode, timings);
     }
 
     /// 1 when a frame came out, 0 when it is still in flight (two frames in flight), below 0 on error.
     int collect(uint64_t* out_stamp, bool* key, uint64_t* timings) {
-        if (early) { early = false; *out_stamp = early_stamp; *key = early_key; return 1; }
+        if (early) { early = false; *out_stamp = early_stamp; *key = early_key; mark = early_mark; return 1; }
         if (queued.empty() || queued.size() + kept < count) return 0;
         const mfxStatus status = drain(out_stamp, key, timings);
         return status == MFX_ERR_NONE ? 1 : status;
@@ -468,14 +514,43 @@ struct Encoder {
         context->CopySubresourceRegion(slot.texture, 0, 0, 0, 0, source, 0, &box);
         if (timings) timings[0] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
         slot.surface.Data.TimeStamp = stamp;
-        mfxEncodeCtrl control{};
-        if (mode == 1) control.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
+        mfxEncodeCtrl key{};
+        mfxEncodeCtrl* control = nullptr;
+        unsigned note = 0;
+        if (mode == 3 && kept_at == NEVER) mode = 1;
+        if (mode == 1) {
+            key.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
+            control = &key;
+            key_at = order; kept_at = NEVER;
+        } else if (keeping) {
+            const bool due = kept_at == NEVER ? order - key_at >= 2 : order - kept_at >= fps;
+            if (mode == 3 || due) {
+                told.push_back(std::make_unique<Told>());
+                if (told.size() > std::size(outputs) + 1) told.pop_front();
+                Told& t = *told.back();
+                control = &t.control;
+                if (mode == 3) {
+                    // The frame before is the only other one it has.
+                    if (order - 1 != kept_at) Told::put(t.list.RejectedRefList[0], order - 1);
+                    Told::put(t.list.PreferredRefList[0], kept_at);
+                    t.list.NumRefIdxL0Active = 1;
+                    note = 1;
+                } else {
+                    Told::put(t.list.LongTermRefList[0], order); // the one kept before goes
+                    kept_at = order;
+                    note = ++kept_number << 1;
+                }
+            }
+        }
+        slot.surface.Data.FrameOrder = order++;
         before = std::chrono::steady_clock::now();
         stamps.push_back(stamp);
+        marks.push_back(note);
         kept++;
-        mfxStatus status = encode(mode == 1 ? &control : nullptr, &slot.surface);
+        mfxStatus status = encode(control, &slot.surface);
         if (status == MFX_ERR_MORE_DATA && kept <= MOST_KEPT) status = MFX_ERR_NONE; // it keeps this one for now
         if (timings) timings[1] = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count();
+        if (keeping && status < MFX_ERR_NONE) keeping_refused = true;
         return status < MFX_ERR_NONE ? status : MFX_ERR_NONE;
     }
 
@@ -551,6 +626,21 @@ int secpar_qsv_bitrate(void* ptr, unsigned kbps) noexcept {
 int secpar_qsv_renew(void* ptr, unsigned kbps) noexcept {
     try { return static_cast<Encoder*>(ptr)->renew(kbps); } catch (...) { return MFX_ERR_MEMORY_ALLOC; }
 }
+/// From the next `renew` on: keeps a picture every second to go back to (mode 3), or stops doing so.
+/// False when it can't.
+bool secpar_qsv_keep(void* ptr, bool on) noexcept {
+    auto* enc = static_cast<Encoder*>(ptr);
+    enc->keep = on && enc->can_keep();
+    return enc->keep == on;
+}
+/// The number of the picture it would go back to now, 0 without one.
+unsigned secpar_qsv_kept(void* ptr) noexcept {
+    const auto* enc = static_cast<Encoder*>(ptr);
+    return enc->keeping && enc->kept_at != NEVER ? enc->kept_number : 0;
+}
+/// Of the frame `collect` gave last: its number as a kept picture (above bit 0), and bit 0 when it was
+/// predicted from the kept one alone.
+unsigned secpar_qsv_mark(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->mark; }
 bool secpar_qsv_refresh(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->refresh; }
 bool secpar_qsv_low_power(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->low_power; }
 unsigned secpar_qsv_slots(void* ptr) noexcept { return static_cast<Encoder*>(ptr)->count; }

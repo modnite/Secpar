@@ -46,7 +46,7 @@ impl Encoder {
         checked(unsafe {secpar_amf_collect(self.raw.as_ptr(),&mut data,&mut len,&mut stamp,&mut key,self.stages.as_mut_ptr())})?;
         if data.is_null()||len==0 {return Err(Error::from_hresult(HRESULT(0x80004005u32 as i32)))}
         let data=unsafe {std::slice::from_raw_parts(data,len as usize)}.to_vec();
-        Ok(vec![Encoded{data,key,capture_us:stamp,refresh:false}])
+        Ok(vec![Encoded{data,key,capture_us:stamp,refresh:false,back:0,mark:0}])
     }
 }
 impl Drop for Encoder {fn drop(&mut self) {

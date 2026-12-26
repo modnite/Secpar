@@ -88,13 +88,15 @@ class Crypt(key: ByteArray, private val session: Int) {
     companion object { const val HOST_TO_PHONE = 0; const val PHONE_TO_HOST = 1 }
 }
 
-/** [refresh]: the encoder refreshes the picture gradually, so a lost frame heals without a keyframe (bit 1 of byte 12). */
-data class FrameHeader(val len: Int, val captureUs: Long, val keyframe: Boolean, val codec: Int, val refresh: Boolean = false) {
+/** [refresh]: the encoder refreshes the picture gradually, so a lost frame heals without a keyframe (bit 1 of byte 12).
+ *  [back]: predicted from the frame this many before it and nothing else, so it heals the loss of anything after that one
+ *  (bytes 14-15; 0: an ordinary frame). */
+data class FrameHeader(val len: Int, val captureUs: Long, val keyframe: Boolean, val codec: Int, val refresh: Boolean = false, val back: Int = 0) {
     companion object {
         fun decode(b: ByteArray): FrameHeader? {
             if (b.size < 16 || b[13].toInt() !in 1..3) return null
             val bb = ByteBuffer.wrap(b)
-            return FrameHeader(bb.getInt(0), bb.getLong(4), b[12].toInt() and 1 == 1, b[13].toInt(), b[12].toInt() and 2 == 2)
+            return FrameHeader(bb.getInt(0), bb.getLong(4), b[12].toInt() and 1 == 1, b[13].toInt(), b[12].toInt() and 2 == 2, bb.getShort(14).toInt() and 0xffff)
         }
     }
 }

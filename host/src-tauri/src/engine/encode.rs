@@ -116,6 +116,28 @@ impl Encoder {
             #[allow(unreachable_patterns)] _=>false,
         }
     }
+    /// Keeps pictures to go back to after a loss, from the next [`Encoder::renew`] on, or stops. False
+    /// when it can't (only Quick Sync's HEVC on older chips does; the others have their sweeps).
+    pub fn keep(&self,on:bool)->bool {
+        match &self.backend {
+            #[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.keep(on),
+            #[allow(unreachable_patterns)] _=>!on,
+        }
+    }
+    /// The number of the picture [`Encoder::go_back`] would go back to; 0 without one.
+    pub fn kept(&self)->u32 {
+        match &self.backend {
+            #[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.kept(),
+            #[allow(unreachable_patterns)] _=>0,
+        }
+    }
+    /// The next frame is predicted from the kept picture alone.
+    pub fn go_back(&mut self) {
+        match &mut self.backend {
+            #[cfg(feature="ffmpeg")] Backend::Qsv(e)=>e.go_back(),
+            #[allow(unreachable_patterns)] _=>{},
+        }
+    }
     /// The encoder is refreshing gradually (lost frames heal without key frames).
     pub fn refreshing(&self)->bool {
         match &self.backend {
@@ -186,6 +208,10 @@ pub struct Encoded {
     pub capture_us: u64,
     /// The encoder is refreshing the picture gradually (see [`recovery_point`]).
     pub refresh: bool,
+    /// See [`secpar_stream::frame::FrameHeader::back`]. Filled in by the lane, which knows the frames' ids.
+    pub back: u16,
+    /// Above bit 0 the number of a picture kept to go back to; bit 0: predicted from the kept one alone.
+    pub mark: u32,
 }
 
 /// A recovery point SEI in this access unit: the encoder marks the start of each gradual refresh
@@ -544,7 +570,7 @@ impl MfEncoder {
                     data.splice(0..0, h.iter().copied());
                 }
             }
-            Ok(Some(Encoded { data, key, capture_us, refresh: false }))
+            Ok(Some(Encoded { data, key, capture_us, refresh: false, back: 0, mark: 0 }))
         }
     }
 }

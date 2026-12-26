@@ -14,10 +14,10 @@ class SoundPauseTest {
     }
 
     @Test fun a_report_says_when_the_sound_is_off() {
-        assertEquals(0, Receiver.reportBytes(1, 0, 0, 0, 0)[16].toInt())
-        assertEquals(1, Receiver.reportBytes(1, 0, 0, 0, 0, muted = true)[16].toInt())
-        assertEquals(2, Receiver.reportBytes(1, 0, 0, 0, 0, wired = true)[16].toInt())
-        assertEquals(3, Receiver.reportBytes(1, 0, 0, 0, 0, muted = true, wired = true)[16].toInt())
-        assertEquals(4, Receiver.reportBytes(1, 0, 0, 0, 0, twice = true)[16].toInt())
+        assertEquals(8 + 0, Receiver.reportBytes(1, 0, 0, 0, 0)[16].toInt())
+        assertEquals(8 + 1, Receiver.reportBytes(1, 0, 0, 0, 0, muted = true)[16].toInt())
+        assertEquals(8 + 2, Receiver.reportBytes(1, 0, 0, 0, 0, wired = true)[16].toInt())
+        assertEquals(8 + 3, Receiver.reportBytes(1, 0, 0, 0, 0, muted = true, wired = true)[16].toInt())
+        assertEquals(8 + 4, Receiver.reportBytes(1, 0, 0, 0, 0, twice = true)[16].toInt())
     }
 }

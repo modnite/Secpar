@@ -19,6 +19,10 @@ pub struct FrameHeader {
     /// the receiver keeps decoding instead of waiting for a key frame. Bit 1 of byte 12; older
     /// receivers read only bit 0.
     pub refresh: bool,
+    /// Predicted from the frame this many before it and from nothing else: one that lost only frames after
+    /// that one is whole again with this one. 0: an ordinary frame. Bytes 14 and 15; older receivers don't
+    /// read them, and get no such frame (see [`names_losses`]).
+    pub back: u16,
     pub codec: Codec,
 }
 
@@ -29,6 +33,7 @@ impl FrameHeader {
         b[4..12].copy_from_slice(&self.capture_us.to_be_bytes());
         b[12] = self.keyframe as u8 | (self.refresh as u8) << 1;
         b[13] = self.codec as u8;
+        b[14..16].copy_from_slice(&self.back.to_be_bytes());
         b
     }
 
@@ -41,6 +46,7 @@ impl FrameHeader {
             capture_us: u64::from_be_bytes(b[4..12].try_into().ok()?),
             keyframe: b[12] & 1 == 1,
             refresh: b[12] & 2 == 2,
+            back: u16::from_be_bytes([b[14], b[15]]),
             codec: match b[13] {
                 1 => Codec::H264,
                 2 => Codec::Hevc,
@@ -49,6 +55,28 @@ impl FrameHeader {
             },
         })
     }
+}
+
+/// REPORT byte 16, bit 3: the client names the first frame it lost when it asks for a repair, and knows
+/// frames with [`FrameHeader::back`].
+pub const NAMES_LOSSES: u8 = 8;
+pub fn names_losses(report: &[u8]) -> bool {
+    report.get(16).is_some_and(|flags| flags & NAMES_LOSSES != 0)
+}
+
+/// The body of a client's request after a loss: a key frame, or (`gentle`) whatever heals it. `lost`: the
+/// first frame it misses since its picture was whole. Older hosts read only the first byte, and take
+/// anything but a 1 there for a key frame.
+pub fn repair_request(gentle: bool, lost: Option<u32>) -> Vec<u8> {
+    match lost {
+        Some(id) => [&[gentle as u8][..], &id.to_be_bytes()].concat(),
+        None if gentle => vec![1],
+        None => vec![],
+    }
+}
+/// The frame named in such a request.
+pub fn lost_from(request: &[u8]) -> Option<u32> {
+    Some(u32::from_be_bytes(request.get(1..5)?.try_into().ok()?))
 }
 
 /// Packets (headers with seq 0, filled in by the sender) and shard plaintexts for one frame.
@@ -245,5 +273,20 @@ mod recovery_tests {
             assert_eq!(recovery_frames(Codec::Hevc, &d), Some(n));
             assert!(!d[5..].windows(2).any(|w| w == [0, 0]), "no start code can appear");
         }
+    }
+
+    #[test]
+    fn requests_after_a_loss_name_the_frame_and_older_hosts_read_them() {
+        assert_eq!((repair_request(true, None), repair_request(false, None)), (vec![1], vec![]));
+        let (gentle, whole) = (repair_request(true, Some(0x0102_0304)), repair_request(false, Some(7)));
+        assert_eq!((gentle[0], lost_from(&gentle)), (1, Some(0x0102_0304)));
+        assert_eq!((whole[0], lost_from(&whole)), (0, Some(7)));
+        assert_eq!((lost_from(&[1]), lost_from(&[])), (None, None));
+        let h = FrameHeader { refresh: true, back: 300, len: 1, capture_us: 2, keyframe: false, codec: Codec::Hevc };
+        assert_eq!(FrameHeader::decode(&h.encode()), Some(h));
+        let mut report = [0; 17];
+        assert!(!names_losses(&report) && !names_losses(&[]));
+        report[16] = NAMES_LOSSES;
+        assert!(names_losses(&report));
     }
 }
