@@ -91,7 +91,7 @@ mod imp {
     }
     impl Default for Set {
         fn default() -> Self {
-            Set { kbps: 8000, buffer_ms: super::BUFFER_MS, key_int: 600, usage: 0, hevc: false, low_power: false, device: "/dev/dri/renderD128".into() }
+            Set { kbps: 8000, buffer_ms: 0, key_int: 600, usage: 0, hevc: false, low_power: false, device: "/dev/dri/renderD128".into() }
         }
     }
     /// What goes out, in this order.
@@ -299,7 +299,8 @@ mod imp {
             }
             let place = on_chip(&input);
             let set = self.set.lock().unwrap();
-            let (kbps, buffer_ms, key_int) = (set.kbps, set.buffer_ms, set.key_int);
+            let (kbps, key_int) = (set.kbps, set.key_int);
+            let buffer_ms = if set.buffer_ms == 0 { super::buffer_ms(set.hevc, set.low_power) } else { set.buffer_ms };
             let fps = (info.fps().numer() as f64 / info.fps().denom().max(1) as f64).round().max(1.0) as u32;
             // The converter's display is another handle for the same chip: a picture belongs to its own.
             if place.is_some_and(|(display, _)| chain.own.as_ref().is_some_and(|o| o.display != display)) {
@@ -435,9 +436,12 @@ impl SecparVaEnc {
     }
 }
 
-/// What a picture may borrow from the bitrate to come. The driver takes it from the first picture only. Measured on two chips: with less, the first second
-/// of a stream is less sharp than GStreamer's, whose own buffer holds no picture back.
-const BUFFER_MS: u32 = 2000;
+/// What a picture may borrow from the bitrate to come. The driver takes it from the first picture only.
+/// Measured on two chips by what a viewer sees at each moment: with less, a stream starts less sharp than
+/// GStreamer's, and with more, repairs in the normal HEVC mode come late.
+fn buffer_ms(hevc: bool, low_power: bool) -> u32 {
+    if hevc && !low_power { 1500 } else { 2000 }
+}
 
 /// Set when it failed here: GStreamer's encoders from then on, until the host restarts.
 static BROKEN: AtomicBool = AtomicBool::new(false);

@@ -1775,3 +1775,15 @@ Converting counts too now, at any frame rate. The host also holds the performanc
 watches on mains power, and keeps its log in a file.
 
 Checked with unit tests and a stand-in for power-profiles-daemon. Not run on the laptop yet.
+
+## Repairs without a key frame on Intel Linux hosts (December 26)
+
+Secpar's own VA-API encoder replaces GStreamer's on Intel. Measured on a UHD 730 and an HD 5500 with a
+generated picture, at 4, 8 and 16 Mbps, on a link 1.5 times as fast as the stream:
+
+- The slowest picture after a loss came 23 to 190 ms late, against 84 to 473 ms.
+- Over the second after a loss a viewer saw a sharper picture in all 15 cases.
+- Without a loss the picture was as sharp or sharper, except for half a second near the start of a stream. The
+  worst case was normal HEVC at 4 Mbps, about 5 dB.
+
+Not tried in a stream on a real desktop yet.
