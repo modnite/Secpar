@@ -52,7 +52,7 @@ struct Settings {
     unsigned quality = 0;
     /// The rate control's buffer in ms.
     unsigned buffer_ms = 500;
-    /// The most a picture may take, in average pictures; 0 for no limit.
+    /// The most a picture other than a key frame may take, in average pictures; 0 for no limit.
     unsigned most = 0;
     /// HEVC: blocks may go without a transform, which suits text.
     bool skip = true;
@@ -119,6 +119,7 @@ public:
     }
 
     /// From the next frame on, without a key frame.
+    void largest(unsigned pictures) { s.most = pictures; }
     void bitrate(unsigned kbps, unsigned buffer_ms) { rate_changed |= kbps != s.kbps || buffer_ms != s.buffer_ms; s.kbps = kbps; s.buffer_ms = buffer_ms; }
     bool has_kept() const { return kept.surface >= 0; }
 
@@ -256,7 +257,7 @@ private:
             if (!misc(b, VAEncMiscParameterTypeRateControl, rc) || !misc(b, VAEncMiscParameterTypeHRD, hrd) || !misc(b, VAEncMiscParameterTypeFrameRate, fr)) return false;
             if (s.quality) { VAEncMiscParameterBufferQualityLevel q{}; q.quality_level = s.quality; if (!misc(b, VAEncMiscParameterTypeQualityLevel, q)) return false; }
         }
-        if (s.most) {
+        if (s.most && !key) {
             VAEncMiscParameterBufferMaxFrameSize m{}; m.max_frame_size = bps / s.fps * s.most;
             if (!misc(b, VAEncMiscParameterTypeMaxFrameSize, m)) return false;
         }

@@ -117,7 +117,7 @@ int main(int argc, char** argv) {
         if (part("keys")) for (const unsigned most : {0u, 12u, 6u, 3u}) {
             s.most = most; const Run r = run(s, 240, [](unsigned i) { Step t; if (i == 120) t.from = From::Nothing; return t; }); if (!r.fine) continue;
             const auto q = quality(hevc, r);
-            printf("  a key frame at 120, limit %u pictures: %zu KB then %zu %zu %zu, before %.2f dB, then %.2f %.2f, next 30 %.2f, later %.2f, latest by %.0f ms; the first one %zu KB, keys%s\n", most, r.coded[120].size() / 1000, r.coded[121].size() / 1000, r.coded[122].size() / 1000, r.coded[123].size() / 1000,
+            printf("  a key frame at 120, limit %u pictures after it: %zu KB then %zu %zu %zu, before %.2f dB, then %.2f %.2f, next 30 %.2f, later %.2f, latest by %.0f ms; the first one %zu KB, keys%s\n", most, r.coded[120].size() / 1000, r.coded[121].size() / 1000, r.coded[122].size() / 1000, r.coded[123].size() / 1000,
                 mean(q, 90, 120), mean(q, 120, 121), mean(q, 121, 122), mean(q, 120, 150), mean(q, 150, 240), latest(r, 120, 240, 8000), r.coded[0].size() / 1000, keys(hevc, r).c_str());
         }
         s.most = 0;

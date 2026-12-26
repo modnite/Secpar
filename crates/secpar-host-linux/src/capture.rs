@@ -2177,10 +2177,10 @@ mod tests {
                 for (key, own) in [None].into_iter().chain(ours.into_iter().map(Some)).flat_map(|o| [(false, o), (true, o)]) {
                     let encoder = Encoder { factory: encoder.factory, codec: encoder.codec, raw: encoder.raw, properties: encoder.properties.clone(), own: own.is_some() };
                     let mut tail = encoder_tail(&encoder, &with_bitrate(&encoder, kbps), "encoder");
-                    // "2000-" is the same without keeping pictures.
+                    // "2000-" is the same without keeping pictures, "2000c3" with pictures of at most three times the average.
                     let keeps = !own.is_some_and(|b| b.ends_with('-'));
-                    if let Some(ms) = own.map(|b| b.trim_end_matches('-')).filter(|b| !b.is_empty()) {
-                        tail = tail.replacen("secparvaenc ", &format!("secparvaenc buffer={ms} "), 1);
+                    if let Some((ms, largest)) = own.map(|b| b.trim_end_matches('-')).filter(|b| !b.is_empty()).map(|b| b.split_once('c').unwrap_or((b, "0"))) {
+                        tail = tail.replacen("secparvaenc ", &format!("secparvaenc buffer={ms} largest={largest} "), 1);
                     }
                     let ask = |n: usize, pipe: &gst::Pipeline| {
                         let element = pipe.by_name("encoder").unwrap();
