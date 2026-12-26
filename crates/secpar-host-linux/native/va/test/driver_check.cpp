@@ -1,5 +1,5 @@
 // What this computer's VA driver makes of encoder.hpp: bitrate changes, repairs from a kept picture,
-// limits on key frames, refresh sweeps. Needs ffmpeg to decode. Not part of the build:
+// limits on key frames, HEVC's options. Needs ffmpeg to decode. Not part of the build:
 //   g++ -std=c++17 -O2 driver_check.cpp -o check -lva -lva-drm && ./check [/dev/dri/renderD128] [part,part]
 #include "../encoder.hpp"
 #include <chrono>
@@ -61,7 +61,7 @@ static std::vector<Pic> decode(bool hevc, const std::vector<Pic>& coded) {
 }
 static double db(const Pic& a, const Pic& b) { uint64_t s = 0; for (unsigned i = 0; i < W * H; i++) { const int d = int(a[i]) - b[i]; s += uint64_t(d * d); } return 10 * std::log10(255. * 255 * W * H / double(std::max<uint64_t>(s, 1))); }
 
-struct Step { From from = From::Last; bool keep = false; unsigned kbps = 0; const unsigned* sweep = nullptr; };
+struct Step { From from = From::Last; bool keep = false; unsigned kbps = 0; };
 struct Run { std::vector<Pic> coded; std::vector<double> took; bool fine = true; };
 static Run run(const Settings& s, unsigned frames, const std::function<Step(unsigned)>& plan) {
     Run r; Encoder e(display, s);
@@ -71,7 +71,7 @@ static Run run(const Settings& s, unsigned frames, const std::function<Step(unsi
         if (!upload(in, pictures[i % pictures.size()])) { printf("    no upload\n"); r.fine = false; return r; }
         const Step step = plan(i); if (step.kbps) e.bitrate(step.kbps);
         Pic out; const auto t = std::chrono::steady_clock::now();
-        if (!e.encode(in, step.from, step.keep, out, step.sweep)) { printf("    frame %u fails: %s (%s)\n", i, e.failed, vaErrorStr(e.status)); r.fine = false; return r; }
+        if (!e.encode(in, step.from, step.keep, out)) { printf("    frame %u fails: %s (%s)\n", i, e.failed, vaErrorStr(e.status)); r.fine = false; return r; }
         r.took.push_back(ms(t)); r.coded.push_back(std::move(out));
     }
     return r;
@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
             if (r.fine) { const auto q = quality(hevc, r); printf("  8000, 4000, 16000, 2000 kbps: %.0f %.0f %.0f %.0f (last half seconds %.0f %.0f %.0f), %.2f %.2f %.2f %.2f dB, latest after the last cut %.0f ms, keys%s\n", kbps(r, 0, 60), kbps(r, 60, 120), kbps(r, 120, 180), kbps(r, 180, 240), kbps(r, 90, 120), kbps(r, 150, 180), kbps(r, 210, 240), mean(q, 0, 60), mean(q, 60, 120), mean(q, 120, 180), mean(q, 180, 240), latest(r, 180, 240, 2000), keys(hevc, r).c_str()); }
         }
         if (part("repair")) {
-            struct Loss { unsigned from, to; }; const Loss losses[] = {{3, 6}, {64, 67}, {110, 121}, {150, 152}, {182, 184}};
+            struct Loss { unsigned from, to; }; const Loss losses[] = {{3, 6}, {64, 67}, {110, 119}, {150, 152}, {182, 184}};
             const Run r = run(s, 240, [&](unsigned i) { Step t; t.keep = i % 60 == 0 || i == 181; for (const auto& l : losses) if (l.to == i) t.from = From::Kept; return t; });
             const Run plain = run(s, 240, [](unsigned) { return Step{}; });
             if (r.fine && plain.fine) {
@@ -132,15 +132,9 @@ int main(int argc, char** argv) {
                 mean(q, 90, 120), mean(q, 120, 121), mean(q, 121, 122), mean(q, 120, 150), mean(q, 150, 240), latest(r, 120, 240, 8000), r.coded[0].size() / 1000, keys(hevc, r).c_str());
         }
         s.most = 0;
-        if (part("sweep")) {
-            // Six steps of a sixth of the width from frame 123 on; 120 to 122 are lost.
-            const unsigned block = hevc ? 32 : 16, wide = (W / block + 5) / 6; unsigned bands[6][2]; for (unsigned i = 0; i < 6; i++) { bands[i][0] = i * wide * block / 16; bands[i][1] = wide * block / 16; }
-            const Run r = run(s, 180, [&](unsigned i) { Step t; if (i >= 123 && i < 129) t.sweep = bands[i - 123]; return t; });
-            if (r.fine) {
-                const auto whole = decode(hevc, r.coded); std::vector<Pic> part(r.coded.begin(), r.coded.begin() + 120); part.insert(part.end(), r.coded.begin() + 123, r.coded.end());
-                const auto d = decode(hevc, part); unsigned most = 0, differ = 0; for (size_t i = 0; !d.empty() && i < d.back().size(); i++) { const unsigned x = unsigned(std::abs(int(d.back()[i]) - whole.back()[i])); most = std::max(most, x); differ += x > 0; }
-                printf("  a sweep of 6: sizes %zu %zu %zu %zu %zu %zu KB, %zu of %zu shown, the last differs by %u at most, in %.2f%%, keys%s\n", r.coded[123].size() / 1000, r.coded[124].size() / 1000, r.coded[125].size() / 1000, r.coded[126].size() / 1000, r.coded[127].size() / 1000, r.coded[128].size() / 1000, d.size(), part.size(), most, 100. * differ / (W * H * 1.5), keys(hevc, r).c_str());
-            }
+        if (hevc && part("options")) for (const int depth : {0, 1, 2, -1}) for (const bool skip : {false, true}) {
+            s.qp_depth = depth; s.skip = skip; const Run r = run(s, 120, [](unsigned) { return Step{}; }); if (!r.fine) continue;
+            const auto q = quality(true, r); printf("  quantizer depth %d, skipped transforms %d: frame 0 %.2f dB, 1 %.2f, first second %.2f, second %.2f, %.0f kbps\n", depth, skip, q.empty() ? 0 : q[0], q.size() < 2 ? 0 : q[1], mean(q, 0, 60), mean(q, 60, 120), kbps(r, 0, 120));
         }
     }
     vaTerminate(display); ::close(fd); printf("done\n");

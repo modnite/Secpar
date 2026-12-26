@@ -54,6 +54,10 @@ struct Settings {
     unsigned buffer_ms = 500;
     /// The most a picture may take, in average pictures; 0 for no limit.
     unsigned most = 0;
+    /// HEVC: blocks may go without a transform, which suits text.
+    bool skip = true;
+    /// HEVC: how far below the largest block the quantizer changes; -1 for all the way, as the hardware does.
+    int qp_depth = -1;
 };
 
 enum class From { Last, Kept, Nothing };
@@ -119,15 +123,14 @@ public:
     void bitrate(unsigned kbps) { rate_changed |= kbps != s.kbps; s.kbps = kbps; }
     bool has_kept() const { return kept.surface >= 0; }
 
-    /// Encodes `input`. `keep`: later frames can be made from this one. `sweep`: the band of columns or
-    /// rows (first, count, in units of 16 pixels) drawn anew, for the driver's rolling refresh.
-    bool encode(VASurfaceID input, From from, bool keep, std::vector<uint8_t>& out, const unsigned* sweep = nullptr) {
+    /// Encodes `input`. `keep`: later frames can be made from this one.
+    bool encode(VASurfaceID input, From from, bool keep, std::vector<uint8_t>& out) {
         const bool key = from == From::Nothing || last.surface < 0 || (from == From::Kept && kept.surface < 0);
         if (key) { order = 0; number = 0; last = kept = {}; idr++; }
         const Picture ref = key ? Picture{} : from == From::Kept ? kept : last;
         Picture now{free_picture(), order, number, false};
         std::vector<VABufferID> buffers;
-        const bool sent = parameters(buffers, now, ref, key, from == From::Kept, keep, sweep);
+        const bool sent = parameters(buffers, now, ref, key, from == From::Kept, keep);
         bool fine = sent;
         if (fine) {
             fine = ok(vaBeginPicture(va, context, input), "begin");
@@ -194,7 +197,7 @@ private:
         return add(to, VAEncPackedHeaderParameterBufferType, &p, sizeof p) && add(to, VAEncPackedHeaderDataBufferType, data.data(), data.size());
     }
 
-    bool parameters(std::vector<VABufferID>& b, const Picture& now, const Picture& ref, bool key, bool back, bool keep, const unsigned* sweep) {
+    bool parameters(std::vector<VABufferID>& b, const Picture& now, const Picture& ref, bool key, bool back, bool keep) {
         const uint32_t bps = s.kbps * 1000;
         if (key && !(s.hevc ? hevc_sequence(b, bps) : h264_sequence(b, bps))) return false;
         if (key || rate_changed) {
@@ -210,11 +213,6 @@ private:
         if (s.most) {
             VAEncMiscParameterBufferMaxFrameSize m{}; m.max_frame_size = bps / s.fps * s.most;
             if (!misc(b, VAEncMiscParameterTypeMaxFrameSize, m)) return false;
-        }
-        if (sweep) {
-            VAEncMiscParameterRIR r{}; r.rir_flags.bits.enable_rir_column = 1;
-            r.intra_insertion_location = static_cast<uint16_t>(sweep[0]); r.intra_insert_size = static_cast<uint16_t>(sweep[1]);
-            if (!misc(b, VAEncMiscParameterTypeRIR, r)) return false;
         }
         return s.hevc ? hevc_picture(b, now, ref, key, back) : h264_picture(b, now, ref, key, keep);
     }
@@ -306,7 +304,8 @@ private:
     }
     bool hevc_sequence(std::vector<VABufferID>& b, uint32_t bps) {
         VAConfigAttribValEncHEVCFeatures has; has.value = features;
-        amp = has.bits.amp; sao = has.bits.sao;
+        amp = has.bits.amp; sao = has.bits.sao; skip = s.skip && has.bits.transform_skip;
+        qp_depth = s.qp_depth < 0 ? log2(ctu) - log2(min_cb) : static_cast<unsigned>(s.qp_depth);
         VAEncSequenceParameterBufferHEVC q{};
         q.general_profile_idc = 1; q.general_level_idc = 153; q.intra_period = q.intra_idr_period = 0xffff; q.ip_period = 1; q.bits_per_second = bps;
         q.pic_width_in_luma_samples = static_cast<uint16_t>(coded_w); q.pic_height_in_luma_samples = static_cast<uint16_t>(coded_h);
@@ -327,8 +326,8 @@ private:
         p.u(1, 0); p.u(1, amp); p.u(1, sao); p.u(1, 0); p.ue(0); p.u(1, 0); p.u(1, 0); p.u(1, 0);
         p.u(1, 1); p.u(1, 0); p.u(1, 0); colours(p); p.u(1, 0); p.u(1, 0); p.u(1, 0); p.u(1, 0); p.u(1, 0);
         p.u(1, 1); p.u(32, 1); p.u(32, s.fps); p.u(1, 0); p.u(1, 0); p.u(1, 0); p.u(1, 0); p.stop();
-        pp.u(16, 0x4401); pp.ue(0); pp.ue(0); pp.u(1, 0); pp.u(1, 0); pp.u(3, 0); pp.u(1, 0); pp.u(1, 0); pp.ue(0); pp.ue(0); pp.se(0); pp.u(1, 0); pp.u(1, 0);
-        pp.u(1, 1); pp.ue(0); pp.se(0); pp.se(0); pp.u(1, 0); pp.u(1, 0); pp.u(1, 0); pp.u(1, 0); pp.u(1, 0); pp.u(1, 0); pp.u(1, 1);
+        pp.u(16, 0x4401); pp.ue(0); pp.ue(0); pp.u(1, 0); pp.u(1, 0); pp.u(3, 0); pp.u(1, 0); pp.u(1, 0); pp.ue(0); pp.ue(0); pp.se(0); pp.u(1, 0); pp.u(1, skip);
+        pp.u(1, 1); pp.ue(qp_depth); pp.se(0); pp.se(0); pp.u(1, 0); pp.u(1, 0); pp.u(1, 0); pp.u(1, 0); pp.u(1, 0); pp.u(1, 0); pp.u(1, 1);
         pp.u(1, 0); pp.u(1, 0); pp.u(1, 0); pp.ue(0); pp.u(1, 0); pp.u(1, 0); pp.stop();
         // The driver takes the video parameter set as part of the sequence's headers.
         auto [first, n1] = v.nal(); const auto [second, n2] = p.nal(); (void)n1; (void)n2;
@@ -336,7 +335,8 @@ private:
         VAEncPackedHeaderParameterBuffer h{}; h.type = VAEncPackedHeaderSequence; h.bit_length = static_cast<uint32_t>(first.size() * 8); h.has_emulation_bytes = 1;
         return add(b, VAEncPackedHeaderParameterBufferType, &h, sizeof h) && add(b, VAEncPackedHeaderDataBufferType, first.data(), first.size()) && header(b, VAEncPackedHeaderPicture, pp);
     }
-    bool amp = false, sao = false;
+    bool amp = false, sao = false, skip = false;
+    unsigned qp_depth = 0;
     VAPictureHEVC hevc_ref(const Picture& p, bool used) const {
         VAPictureHEVC v{}; v.picture_id = pictures[static_cast<size_t>(p.surface)]; v.pic_order_cnt = static_cast<int32_t>(p.order);
         v.flags = used ? VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE : 0;
@@ -350,7 +350,7 @@ private:
         if (!key) q.reference_frames[0] = hevc_ref(ref, true);
         q.coded_buf = coded; q.collocated_ref_pic_index = 0xff; q.pic_init_qp = 26; q.nal_unit_type = key ? 19 : 1;
         auto& f = q.pic_fields.bits;
-        f.idr_pic_flag = key; f.coding_type = key ? 1 : 2; f.reference_pic_flag = 1; f.cu_qp_delta_enabled_flag = 1; f.pps_loop_filter_across_slices_enabled_flag = 1;
+        f.idr_pic_flag = key; f.coding_type = key ? 1 : 2; f.reference_pic_flag = 1; f.transform_skip_enabled_flag = skip; f.cu_qp_delta_enabled_flag = 1; q.diff_cu_qp_delta_depth = static_cast<uint8_t>(qp_depth); f.pps_loop_filter_across_slices_enabled_flag = 1;
         if (!add(b, VAEncPictureParameterBufferType, &q, sizeof q)) return false;
         const bool gpb = !key && both_ways;
         Bits p;
