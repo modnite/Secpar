@@ -154,7 +154,7 @@ private fun Overlay(state: ToolbarState, a: ToolbarActions, initialPage: MenuPag
         }
         // The list hangs under the control that opened it, kept inside the screen.
         val top = StreamMenuModel.panelTop(strip).dp
-        val width = if (page == MenuPage.STATS) 300.dp else if (page == MenuPage.RESOLUTION) 320.dp else if (page == MenuPage.MIC_SOURCE || page == MenuPage.CAM_SOURCE) 280.dp else if (page == MenuPage.MORE || page == MenuPage.AUDIO) 260.dp else 240.dp
+        val width = if (page == MenuPage.STATS) 300.dp else if (page == MenuPage.RESOLUTION || page == MenuPage.DISPLAYS && state.computers.isNotEmpty()) 320.dp else if (page == MenuPage.MIC_SOURCE || page == MenuPage.CAM_SOURCE) 280.dp else if (page == MenuPage.MORE || page == MenuPage.AUDIO) 260.dp else 240.dp
         val start = (MenuTokens.BUTTON_MARGIN.dp + pageX).coerceAtMost(maxWidth - width - 12.dp).coerceAtLeast(12.dp)
         val shown = page
         val listMax = (maxHeight - top - 12.dp).coerceAtLeast(120.dp)
@@ -404,6 +404,10 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
                     StreamMenuRow(R.drawable.lucide_palette, "Full colour (4:4:4)", checked = state.fullColour) {
                         state.fullColour = !state.fullColour; a.setFullColour(state.fullColour); close()
                     }
+                    // Only where it changes something: a computer whose encoder can't keep up.
+                    if (state.smooth || state.hostSlow) StreamMenuRow(R.drawable.lucide_zap, "Prefer smooth motion", checked = state.smooth) {
+                        state.smooth = !state.smooth; a.setSmooth(state.smooth); close()
+                    }
                     StreamMenuRow(R.drawable.lucide_chart_no_axes_column_increasing, MenuRow.STREAM_STATS.label, arrow = true) { open(MenuPage.STATS) }
                     if (state.canPip) StreamMenuRow(R.drawable.lucide_picture_in_picture_2, "Picture in picture") { close(); a.pictureInPicture() }
                     StreamMenuRow(R.drawable.lucide_file_up, if (state.sendingLogs) "Sending logs…" else "Send logs") {
@@ -424,8 +428,8 @@ private fun EdgePanel(state: ToolbarState, a: ToolbarActions, page: MenuPage, mo
                     for ((heading, list) in listOf("Computers" to yours, com.pcremote.account.FriendsConnect.HEADING to theirs)) {
                         if (list.isNotEmpty()) PanelHeading(heading)
                         list.forEach { pc ->
-                            val value = if (pc.connecting) com.pcremote.account.FriendsConnect.CANCEL else pc.friend?.let { "@$it" } ?: pc.ping?.let { "$it ms" }
-                            StreamMenuRow(R.drawable.lucide_monitor, pc.name, value = value) { a.switchComputer(pc.id); close() }
+                            val value = if (pc.connecting) com.pcremote.account.FriendsConnect.CANCEL else pc.ping?.let { "$it ms" }
+                            StreamMenuRow(R.drawable.lucide_monitor, pc.name, value = value, under = pc.friend?.let { "@$it" }) { a.switchComputer(pc.id); close() }
                         }
                     }
                 }
@@ -608,7 +612,9 @@ private val LocalFirstRow = compositionLocalOf<FirstRow?> { null }
 
 @Composable
 internal fun StreamMenuRow(icon: Int, label: String, value: String? = null, arrow: Boolean = false,
-    checked: Boolean = false, destructive: Boolean = false, onClick: () -> Unit) {
+    checked: Boolean = false, destructive: Boolean = false,
+    /** A second, quieter line: whose computer it is. */
+    under: String? = null, onClick: () -> Unit) {
     val color = if (destructive) MenuColors.danger else MenuColors.text
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
@@ -618,7 +624,7 @@ internal fun StreamMenuRow(icon: Int, label: String, value: String? = null, arro
     val claim = remember(first) { first != null && !first.claimed.also { first.claimed = true } }
     val trailing = checked || arrow
     val shape = RoundedCornerShape(MenuTokens.ROW_RADIUS.dp)
-    Row(Modifier.fillMaxWidth().height(MenuTokens.ROW_HEIGHT.dp).semantics { contentDescription = label }
+    Row(Modifier.fillMaxWidth().height((MenuTokens.ROW_HEIGHT + if (under != null) 12 else 0).dp).semantics { contentDescription = if (under != null) "$label, $under" else label }
         .then(if (claim) Modifier.focusRequester(first!!.requester) else Modifier)
         .clip(shape).background(if (pressed || hovered || focused) MenuColors.rowPressed else Color.Transparent)
         .then(if (focused) Modifier.border(2.dp, LocalMidnight.current.accent, shape) else Modifier)
@@ -626,7 +632,10 @@ internal fun StreamMenuRow(icon: Int, label: String, value: String? = null, arro
         verticalAlignment = Alignment.CenterVertically) {
         Icon(painterResource(icon), null, tint = color, modifier = Modifier.size(MenuTokens.ICON.dp))
         Spacer(Modifier.width((MenuTokens.LABEL_X - MenuTokens.ICON_X - MenuTokens.ICON).dp))
-        Text(label, color = color, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Column(Modifier.weight(1f)) {
+            Text(label, color = color, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (under != null) Text(under, color = MenuColors.muted, fontSize = 12.sp, lineHeight = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         if (value != null) Text(value, color = MenuColors.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 8.dp).widthIn(max = 90.dp))
         if (trailing) {
             // the value ends 30 from the row edge; the 18 icon is centred 15 from it

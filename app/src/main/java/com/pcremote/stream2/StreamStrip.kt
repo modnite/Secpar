@@ -25,17 +25,20 @@ data class StripStats(
     val decodedFps: Float = -1f, val drawnFps: Float = -1f, val fullColour: Boolean = false,
     /** Packet loss in percent, host to here and here to host; negative when not known. */
     val downLossPct: Float = -1f, val upLossPct: Float = -1f,
+    /** What holds the picture back on the host, as in `stream.ready`. */
+    val hostEncoder: String? = null,
 )
 
 fun stripText(s: StripStats): String {
     val parts = mutableListOf("${s.w} × ${s.h}", "${s.fps} fps", s.status)
-    parts += String.format(Locale.ROOT, "%.1f Mbps", s.kbps / 1000f)
+    parts += String.format(Locale.ROOT, "%.1f Mb/s", s.kbps / 1000f)
     parts += String.format(Locale.ROOT, "%.1f received fps", s.receivedFps.toFloat())
     if (s.decoder.isNotEmpty()) {
         // As the desktop strip: decoded against drawn shows frames the screen never got.
         val decoder = if (s.fullColour) "${s.decoder} · 4:4:4" else s.decoder
         parts += if (s.decodedFps >= 0) String.format(Locale.ROOT, "%.0f decoded · %.0f drawn fps   ·   %s", s.decodedFps, s.drawnFps, decoder) else decoder
     }
+    when (s.hostEncoder) { "slow" -> parts += "Host encoder limit"; "software" -> parts += "Software encoder" }
     lossText(s.downLossPct, s.upLossPct)?.let { parts += it }
     return parts.joinToString("   ·   ")
 }

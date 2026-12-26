@@ -95,6 +95,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
     var pauseOthers by remember { mutableStateOf(model.pauseOtherSound) }
     var audio by remember { mutableStateOf(model.playHostAudio) }
     var clipboard by remember { mutableStateOf(model.shareClipboard) }
+    var copiedPasswords by remember { mutableStateOf(model.shareCopiedPasswords) }
     var micSource by remember { mutableStateOf(model.micSource) }
     var camSource by remember { mutableStateOf(model.camSource) }
     var camHeight by remember { mutableStateOf(model.camHeight) }
@@ -157,6 +158,11 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         Hint("Copy on one device, paste on the other.") {
                             SwitchRow("Share clipboard", clipboard) { clipboard = it; model.shareClipboard = it }
                         }
+                        if (clipboard) {
+                            Hint("Password managers mark what they copy. Off, it stays on this device.") {
+                                SwitchRow("Share copied passwords", copiedPasswords) { copiedPasswords = it; model.shareCopiedPasswords = it }
+                            }
+                        }
                     }
                     // What the stream bar's microphone and camera send. The bar can change them too.
                     // The heading names only what the card holds: no camera picker with a single camera.
@@ -209,7 +215,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                         }
                         // Text, hand and resize cursors from the computer: its picture of them, or this device's own.
                         Hint("Text, hand and resize pointers as the computer draws them, or as this device does.") {
-                            PillsRow("Cursor", listOf("Host's arrow", "My arrow"), if (deviceCursors) 1 else 0) { i ->
+                            PillsRow("Cursor", listOf("Host's", "Mine"), if (deviceCursors) 1 else 0) { i ->
                                 deviceCursors = i == 1; model.deviceCursors = deviceCursors
                             }
                         }
@@ -243,8 +249,7 @@ fun SettingsPage(model: SettingsModel, onThemeChanged: () -> Unit, modifier: Mod
                     }
                     if (security != null || linked != null) GroupText("Security") {
                         security?.invoke(this)
-                        linked?.let { Text("Linked devices", color = c.text, style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.padding(top = 6.dp)); it() }
+                        linked?.invoke(this)
                     }
                     GroupText("About") {
                         // As on the desktop: the logo, the version, where updates stand, and one button.

@@ -1653,6 +1653,21 @@ Linux
 Checked with unit tests, a simulated Intel runtime and pretend VA encoders. CI compiles
 the Windows host but does not run its own tests. Nothing here has run on a real Intel GPU.
 
+## 2026-12-25: Slow, missing and second encoders
+
+- The frame rate follows what the encoder manages, instead of frames that come late and uneven.
+- "Prefer smooth motion" in the stream menu trades picture size for frame rate. It shows only when
+  the host says its encoder can't keep up, and is off by default. Desktop and Android.
+- Full colour turned off by a slow encoder comes back when there is room.
+- Encoder timings and failures are remembered per graphics chip and driver for a week.
+- Viewers share an encoder from the start when there is no time for a second one.
+- The processor encodes at 720p and 30 frames a second when no graphics chip can.
+- Stats for nerds says when the host's encoder is the limit.
+- Linux hosts with two graphics chips list both under Encoder.
+
+Checked with unit tests and a type check of the Windows host. Not run on a real slow or missing encoder,
+or on a computer with two graphics chips.
+
 ## 2026-12-25: several viewers and far links
 
 All clients and hosts
@@ -1717,3 +1732,37 @@ and about 1 dB lower, so it opens with 4.4.2's settings again and gives the same
 new bitrate costs it one key frame. H.264 is 0.3 to 2.4 dB better; at 3000 kbps on p1 it was 0.06 dB lower, so
 below 5 Mbps at 1080p60 it opens with 4.4.2's buffer. The build that puts both together has not run on the
 laptop, only its parts. An encoder that never finishes a picture is now closed on its own thread, also not tried.
+
+## 2026-12-25: Slow encoders on Linux hosts
+
+- Full colour goes when the encoder leaves frames out, and comes back when there is room.
+- "Prefer smooth motion" works with Linux hosts, and stats say when the encoder is the limit or the
+  processor encodes.
+- Formats that were too slow or failed are remembered for a week, as on Windows.
+
+Linux hosts keep VA encoders that stopped, as closing one ends the app on Intel's driver. A later stream
+with the same source, size and encoder now takes one over instead of opening another, so the limit of
+eight a session is no longer used up by reconnecting or by going back to an earlier size. One that does
+not start again within a second is left alone, and new ones are opened from then on.
+
+A Linux host whose VA encoder can't keep up goes on with the chip's low power encoder first, where there is
+one beside it (Intel, Skylake to Tiger Lake). Format, colour and size stay. The normal encoder still
+comes first, as it draws better for the same bitrate. Tested with pretend encoders, not on a real chip.
+
+Checked with unit tests and the software encoder. Not run on a real slow graphics chip.
+
+## Several viewers and long distances (December 25)
+
+Twelve of the 13 improvements are built. These are new since the first three went in:
+
+- A short drop keeps a friend's stream, a lossy direct path gives way to a cleaner relay, the relay is
+  picked by the whole trip, and IPv6 is tried when IPv4 finds no direct path.
+- A quiet viewer leaves unused upload to the busy one. A lost last frame before a still screen is sent again.
+- Each viewer has their own size and frame rate on Windows and Linux hosts.
+- Linux hosts build a new encoder beside the running one and drop full colour on a thin link.
+
+Not built: strip refresh on Linux hosts. GStreamer's NVIDIA encoder has no option for it, so it needs an
+encoder of our own and a Linux PC with an NVIDIA card.
+
+Checked with unit and integration tests, the software encoder on Linux, and the network simulator. Not
+tried on real networks or real graphics cards.

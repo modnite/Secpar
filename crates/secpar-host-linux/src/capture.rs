@@ -3,9 +3,9 @@
 use crate::portal::Portal;
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::AppSink;
-use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicU32, AtomicUsize, Ordering}, Condvar}, time::Duration};
+use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering}, Condvar}, time::Duration};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct VideoOptions {
     pub width: u32,
     pub height: u32,
@@ -51,7 +51,7 @@ static BY_RESTART: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(V
 /// clients that wait for one never saw it.
 fn keys_by_restart(factory: &str) -> bool {
     let (major, minor, ..) = gst::version();
-    (factory.starts_with("vah26") && (major, minor) < (1, 26)) || BY_RESTART.lock().is_ok_and(|l| l.contains(&factory))
+    (crate::gpus::is_va(factory) && (major, minor) < (1, 26)) || BY_RESTART.lock().is_ok_and(|l| l.contains(&factory))
 }
 /// A VA encoder starts a new group of pictures, with a key frame, whenever its bitrate is set, to the
 /// same value too. False when the element has no bitrate.
@@ -66,6 +66,8 @@ fn restart_group(encoder: &gst::Element) -> bool {
 /// Encoders that opened here and then kept failing while streaming: tried after all others until
 /// the host restarts.
 static FAILED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+/// Low power encoders that did not start here ([`Capture::go_low_power`]).
+static NO_LOW_POWER: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 /// An encoder that fails again within this time is replaced instead of opened again.
 const FAILS_AGAIN_WITHIN: Duration = Duration::from_secs(60);
 /// Frames between key frames for `factory` (the VA plugins take at most 1024).
@@ -160,7 +162,11 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
         _ => "software",
     };
     if options.encoder != "auto" {
-        result.sort_by_key(|e| family(e.factory) != options.encoder.as_str());
+        let kind = options.encoder.split(':').next().unwrap_or("");
+        result.sort_by_key(|e| family(e.factory) != kind);
+        // The other graphics chip's encoders under their own names, before the first chip's.
+        let others: Vec<Encoder> = result.iter().filter_map(|e| Some(Encoder { factory: crate::gpus::on(&options.encoder, e.factory)?, codec: e.codec, raw: e.raw, properties: e.properties.clone() })).collect();
+        result.splice(0..0, others);
     }
     if let Ok(failed) = FAILED.lock() {
         result.sort_by_key(|e| failed.contains(&e.factory));
@@ -171,10 +177,9 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
     }
     // The VA encoders' buffer and speed. The buffer is a fixed number of kilobits, two seconds' worth
     // unless told: after a cut from 8 to 2 Mbps it still held eight seconds of the new rate.
-    let intel = result.iter().any(|e| is_va(e.factory)) && intel_renders();
-    for e in result.iter_mut().filter(|e| e.factory.starts_with("vah26")) {
+    for e in result.iter_mut().filter(|e| crate::gpus::is_va(e.factory)) {
         e.properties.push_str(&format!(" cpb-size={}", cpb_kbits(kbps)));
-        if intel {
+        if crate::gpus::intel(e.factory) {
             if let Some(usage) = target_usage(&options.preset) {
                 e.properties.push_str(&format!(" target-usage={usage}"));
             }
@@ -198,22 +203,6 @@ fn cpb_kbits(kbps: u32) -> u32 {
 /// encoder at its own setting: 7 looks worse at the same bitrate.
 fn target_usage(preset: &str) -> Option<u32> {
     match preset { "balanced" => Some(4), "quality" => Some(1), _ => None }
-}
-/// The GPU of the plain `va…` elements is Intel's. AMD's driver reads the same number as a set of flags.
-fn intel_renders() -> bool {
-    static INTEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *INTEL.get_or_init(|| {
-        if gst::init().is_err() {
-            return false;
-        }
-        let path = ["vah264enc", "vah264lpenc", "vah265enc", "vah265lpenc"].iter().find_map(|f| {
-            let element = gst::ElementFactory::make(f).build().ok()?;
-            element.find_property("device-path")?;
-            element.property::<Option<String>>("device-path")
-        });
-        let node = path.as_deref().and_then(|p| p.rsplit('/').next()).unwrap_or("renderD128").to_string();
-        std::fs::read_to_string(format!("/sys/class/drm/{node}/device/vendor")).is_ok_and(|v| v.trim() == "0x8086")
-    })
 }
 /// Makes the encoder see a live pipeline. The VA encoders ask upstream whether the source is live when their
 /// input caps arrive, and keep a four frame output delay when it says no. `pipewiresrc` only starts saying yes
@@ -266,8 +255,7 @@ fn count_arrivals(pipeline: &gst::Pipeline, count: Arc<AtomicU32>) {
 /// The picture size of a packed (4:4:4) stream: explicit, with a width that is a multiple of 4 so
 /// that a Y444 frame's planes lie exactly like the packed frame's (see `description`).
 fn packed_size(native: (u32, u32), options: &VideoOptions) -> (u32, u32) {
-    let (w, h) = fit(native, (options.width, options.height));
-    ((w & !3).max(4), h)
+    picture(native, (options.width, options.height), true)
 }
 
 fn description(
@@ -282,8 +270,16 @@ fn description(
 }
 /// `description` with the graphics card converting (`convert`). Packed 4:4:4 stays on the processor.
 fn description_on_card(source: &str, encoder: &Encoder, options: &VideoOptions, native: (u32, u32), path: crate::convert::Path) -> String {
+    whole_chain(source, &on_card(options, native, path), encoder)
+}
+fn on_card(options: &VideoOptions, native: (u32, u32), path: crate::convert::Path) -> String {
     let size = (options.width != 0 && options.height != 0).then(|| fit(native, (options.width, options.height)));
-    whole_chain(source, &path.chain(size, options.fps.clamp(1, 120)), encoder)
+    path.chain(size, options.fps.clamp(1, 120))
+}
+/// The picture a viewer who asked for `wanted` gets of a `native`-sized display.
+pub fn picture(native: (u32, u32), wanted: (u32, u32), packed: bool) -> (u32, u32) {
+    let (w, h) = fit(native, wanted);
+    if packed { ((w & !3).max(4), h) } else { (w, h) }
 }
 fn whole_chain(source: &str, convert: &str, encoder: &Encoder) -> String {
     // Two tees. The screen's own frames go through `raw`: a viewer whose colour differs converts them
@@ -364,7 +360,7 @@ struct Lane {
     /// The tee it hangs off and its pad there.
     tee: gst::Element,
     pad: gst::Pad,
-    packed: bool,
+    look: Look,
     /// Frames go in while this is true.
     open: Arc<Mutex<bool>>,
     /// Why it stopped working.
@@ -429,6 +425,13 @@ fn screen_feed(portal: &Option<Arc<Portal>>) -> Result<(std::os::fd::OwnedFd, u3
     let portal = portal.as_ref().ok_or("no screen sharing session")?;
     Ok((portal.open_remote()?, portal.node_id, portal.pointer.clone()))
 }
+/// Our own PipeWire stream, feeding a chain's appsrc (`pwscreen::SOURCE`).
+fn start_screen(src: gstreamer_app::AppSrc, portal: &Option<Arc<Portal>>, fps: u32, path: Option<crate::convert::Path>) -> Result<crate::pwscreen::PwScreen, String> {
+    let keepalive = Duration::from_millis((2000 / fps.clamp(1, 120)).max(10) as u64);
+    let (fd, node, hub) = screen_feed(portal)?;
+    let layouts = if path.is_some_and(|p| p.dmabuf) { crate::convert::layouts() } else { Vec::new() };
+    crate::pwscreen::start(fd, node, src, keepalive, hub, layouts)
+}
 /// A separate graphics card that encodes (NVENC): its frames stay on the GPU. Otherwise the graphics are
 /// integrated and frames are copied first (see `source_variants`).
 fn gpu_converts() -> bool {
@@ -463,11 +466,16 @@ pub struct Capture {
     packed: bool,
     /// The graphics card converts the frames (`convert`).
     on_card: bool,
+    path: Option<crate::convert::Path>,
     race: crate::convert::Race,
     native: (u32, u32),
     size: (u32, u32),
     fps: u32,
     first: Option<EncodedFrame>,
+    /// It reported an error or never gave a frame, so no later stream takes it over (`Idle`).
+    bad: bool,
+    /// The pipeline as it was written, see `same_chain`.
+    text: String,
     /// Frames from the screen since the last [`Capture::arrived`].
     arrivals: Arc<AtomicU32>,
     /// What this capture was built from, so a size change can build the same chain again.
@@ -475,9 +483,56 @@ pub struct Capture {
     options: VideoOptions,
     /// When the encoder last failed and was opened again.
     failed: Option<std::time::Instant>,
+    /// The chain that will take over from this one, while it starts.
+    coming: Option<Coming>,
     /// Our own PipeWire stream, when the chain starts with its appsrc.
     _screen: Option<crate::pwscreen::PwScreen>,
     _portal: Option<Arc<Portal>>,
+}
+/// What an encoder makes of the screen: its colour, the size asked for (0 x 0: the display's own) and
+/// its frame rate.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Look {
+    pub packed: bool,
+    pub size: (u32, u32),
+    pub fps: u32,
+}
+/// What a running stream changes about its chain.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Change {
+    pub size: Option<(u32, u32)>,
+    pub fps: Option<u32>,
+    pub colour: Option<bool>,
+    /// Another encoder joins, with this colour ([`Capture::add_lane`]).
+    pub beside: Option<bool>,
+}
+/// A chain being built while the old one runs on.
+struct Coming {
+    options: VideoOptions,
+    card: bool,
+    answer: std::sync::mpsc::Receiver<Result<Capture, String>>,
+    done: Option<Box<Result<Capture, String>>>,
+    /// When somebody last wanted it.
+    asked: std::time::Instant,
+}
+/// A chain nobody has wanted for this long is dropped.
+const UNWANTED: Duration = Duration::from_millis(300);
+impl Coming {
+    fn is(&self, options: &VideoOptions, card: bool) -> bool {
+        let o = &self.options;
+        // The bitrate is set again when it takes over.
+        card == self.card && VideoOptions { kbps: 0, ..o.clone() } == VideoOptions { kbps: 0, ..options.clone() }
+    }
+    fn ready(&mut self) -> bool {
+        if self.done.is_none() {
+            self.done = match self.answer.try_recv() {
+                Ok(answer) => Some(Box::new(answer)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Box::new(Err("the new encoder's thread stopped".into()))),
+                Err(_) => None,
+            };
+        }
+        self.done.is_some()
+    }
 }
 impl Capture {
     pub fn start(portal: Arc<Portal>, options: VideoOptions) -> Result<Self, String> {
@@ -546,6 +601,11 @@ impl Capture {
                 Some(path) => description_on_card(source, &encoder, &options, native, path),
                 None => description(source, &encoder, &options, native, packed),
             };
+            if is_va(encoder.factory) {
+                if let Some(capture) = Self::take_over(&text, native, &options, &portal, path) {
+                    return Ok(capture);
+                }
+            }
             let pipeline = match gst::parse::launch(&text) {
                 Ok(p) => match p.downcast::<gst::Pipeline>() {
                     Ok(p) => p,
@@ -562,8 +622,7 @@ impl Capture {
             let screen = match pipeline.by_name("screen").and_then(|e| e.downcast::<gstreamer_app::AppSrc>().ok()) {
                 None => None,
                 Some(src) => {
-                    let keepalive = Duration::from_millis((2000 / options.fps.clamp(1, 120)).max(10) as u64);
-                    match screen_feed(&portal).and_then(|(fd, node, hub)| crate::pwscreen::start(fd, node, src, keepalive, hub, if path.is_some_and(|p| p.dmabuf) { crate::convert::layouts() } else { Vec::new() })) {
+                    match start_screen(src, &portal, options.fps, path) {
                         Ok(screen) => Some(screen),
                         Err(error) => {
                             failures.push(format!("{}: {error}", encoder.factory));
@@ -587,6 +646,7 @@ impl Capture {
             }
             let ready = Arc::new(Ready::default());
             ready.watch(&sink);
+            goes_on(&sink, encoder.factory);
             if pipeline.set_state(gst::State::Playing).is_err() {
                 failures.push(format!("{}: {}",encoder.factory,pipeline_error(&pipeline).unwrap_or_else(||"could not start capture".into())));
                 discard(pipeline, encoder.factory);
@@ -608,15 +668,19 @@ impl Capture {
                 next_lane: 1,
                 packed,
                 on_card: path.is_some(),
+                path,
                 race: Default::default(),
                 native,
                 size: if packed { packed_size(native, &options) } else { fit(native, (options.width, options.height)) },
                 fps: options.fps.clamp(1, 120),
                 first: None,
+                bad: false,
+                text,
                 arrivals,
                 source: source.to_string(),
                 options: options.clone(),
                 failed: None,
+                coming: None,
                 _screen: screen,
                 _portal: portal.clone(),
             };
@@ -639,6 +703,7 @@ impl Capture {
                 Ok(None) => failures.push(format!("{}: no encoded frame received within 2 seconds",encoder.factory)),
                 Err(error) => failures.push(format!("{}: {error}",encoder.factory)),
             }
+            capture.bad = true;
             card_failed = path.is_some();
             }
         }
@@ -679,7 +744,7 @@ impl Capture {
         }
         // A packed stream's two caps (Y444 and the relabelled frame) change together with a new chain.
         if is_va(self.encoder_name) {
-            if VA_CHAINS.load(Ordering::Relaxed) >= MAX_VA_CHAINS {
+            if !self.room_for(&VideoOptions { width: wanted.0, height: wanted.1, ..self.options.clone() }) {
                 return None;
             }
             return self.set_size_by_new_chain(wanted);
@@ -705,7 +770,7 @@ impl Capture {
     /// The encoder made no key frame when asked: from now on it gets one every two seconds, as a
     /// lost picture would otherwise stay broken. True when this stream's chain was built again for it.
     pub fn ignores_requests(&mut self) -> bool {
-        if self.encoder_name.starts_with("vah26") && !keys_by_restart(self.encoder_name) {
+        if crate::gpus::is_va(self.encoder_name) && !keys_by_restart(self.encoder_name) {
             if let Ok(mut l) = BY_RESTART.lock() {
                 l.push(self.encoder_name);
             }
@@ -719,7 +784,7 @@ impl Capture {
             l.push(self.encoder_name);
         }
         eprintln!("secpar: {} makes no key frame when asked; one every {KEY_EVERY_UNASKED} s instead", self.encoder_name);
-        if !self.lanes.is_empty() || is_va(self.encoder_name) && VA_CHAINS.load(Ordering::Relaxed) >= MAX_VA_CHAINS {
+        if !self.lanes.is_empty() || !self.room_for(&self.options) {
             return false;
         }
         self.new_chain(self.options.clone()).is_some()
@@ -738,20 +803,150 @@ impl Capture {
         self.new_chain_with(options, Some(self.encoder_name), card)
     }
     fn new_chain_with(&mut self, options: VideoOptions, only: Option<&str>, card: bool) -> Option<(u32, u32)> {
+        if let Some(coming) = self.coming.take() {
+            if only == Some(self.encoder_name) && coming.is(&options, card) {
+                let mut fresh = match coming.done {
+                    Some(done) => *done,
+                    None => coming.answer.recv().unwrap_or_else(|_| Err("the new encoder's thread stopped".into())),
+                }.inspect_err(|e| eprintln!("secpar: {e}")).ok()?;
+                if fresh.options.kbps != options.kbps {
+                    fresh.set_bitrate(options.kbps);
+                }
+                return Some(self.give_way(fresh));
+            }
+        }
         // two captures of one stream would compete for its frames while the new one starts
         let _ = self.pipeline.set_state(gst::State::Paused);
         match Self::build(&self.source, self.native, options, self._portal.clone(), only, card) {
-            Ok(mut fresh) => {
-                std::mem::swap(self, &mut fresh);
-                std::mem::swap(&mut self.race, &mut fresh.race);
-                self.race.restart();
-                // `fresh` is the old chain now and is parked when it goes out of scope
-                Some(self.size)
-            }
+            Ok(fresh) => Some(self.give_way(fresh)),
             Err(_) => {
                 let _ = self.pipeline.set_state(gst::State::Playing);
                 None
             }
+        }
+    }
+    /// The new chain in place of this one, which is parked.
+    fn give_way(&mut self, mut fresh: Capture) -> (u32, u32) {
+        std::mem::swap(self, &mut fresh);
+        std::mem::swap(&mut self.race, &mut fresh.race);
+        self.race.restart();
+        self.size
+    }
+    /// Whether two chains can take the same screen's frames. Each of our own PipeWire streams gets
+    /// all of them; `pipewiresrc` elements on one connection share them out.
+    fn runs_beside(&self) -> bool {
+        !self.source.starts_with("pipewiresrc")
+    }
+    /// The options and place of conversion of the chain that `change` needs; None when this one can
+    /// make it, or it can't be made.
+    fn chain_for(&self, change: Change) -> Option<(VideoOptions, bool)> {
+        let (mut options, va) = (self.options.clone(), is_va(self.encoder_name));
+        let comes = |o: &VideoOptions, card| self.coming.as_ref().is_some_and(|c| c.is(o, card));
+        if let Some(packed) = change.beside {
+            let moves = self.lanes.is_empty() && self.leaves_card(packed);
+            return (moves && (comes(&options, false) || VA_CHAINS.load(Ordering::Relaxed) + 2 <= MAX_VA_LANES)).then_some((options, false));
+        }
+        // Encoders that take this one's pictures keep theirs.
+        let in_place = self.lanes.is_empty() && !(va || self.packed || self.on_card);
+        let mut needed = false;
+        let same = |s| self.picture(Look { size: s, ..self.look() }) == self.picture(self.look());
+        if let Some(size) = change.size.filter(|&s| !same(s)) {
+            (options.width, options.height) = size;
+            needed |= !in_place;
+        }
+        if let Some(fps) = change.fps.map(|f| f.clamp(1, 120)).filter(|&f| f != self.fps) {
+            options.fps = fps;
+            needed |= !in_place;
+        }
+        if let Some(on) = change.colour.filter(|&on| on != self.packed) {
+            options.chroma444 = on;
+            needed = true;
+        }
+        // What a VA chain holds is only freed when the host exits. The last ones are kept for the
+        // picture of a viewer who has it alone.
+        let spared = !va || self.lanes.is_empty() || (change.size, change.fps) == (None, None) || VA_CHAINS.load(Ordering::Relaxed) < MAX_VA_LANES;
+        (needed && (comes(&options, true) || (spared && self.room_for(&options)))).then_some((options, true))
+    }
+    /// What the chain's own encoder makes.
+    pub fn look(&self) -> Look {
+        Look { packed: self.packed, size: self.requested(), fps: self.fps }
+    }
+    /// The picture's size with `look`.
+    pub fn picture(&self, look: Look) -> (u32, u32) {
+        picture(self.native, look.size, look.packed)
+    }
+    /// The display's size.
+    pub fn native(&self) -> (u32, u32) {
+        self.native
+    }
+    /// Whether two of them come out the same, so that one conversion does for both.
+    pub fn alike(&self, a: Look, b: Look) -> bool {
+        (a.packed, a.fps) == (b.packed, b.fps) && self.picture(a) == self.picture(b)
+    }
+    /// A new chain for another picture while more encoders run. They go with the old one, as after
+    /// [`Capture::set_colour`]. None when it can't be had.
+    pub fn set_look(&mut self, look: Look, kbps: u32) -> Option<()> {
+        let change = Change { size: Some(look.size), fps: Some(look.fps), colour: Some(look.packed), ..Change::default() };
+        let (options, card) = self.chain_for(change)?;
+        self.new_chain_on(VideoOptions { kbps, ..options }, card).map(|_| ())
+    }
+    /// Its frames never reach the system's memory, where the other colour is converted: the processor
+    /// has to take over for both.
+    fn leaves_card(&self, packed: bool) -> bool {
+        packed != self.packed && self.on_card && is_va(self.encoder_name) && (!packed || gst::ElementFactory::find("rawvideoparse").is_some())
+    }
+    /// Whether `change` can be made now without a pause. Until then its chain starts beside this one,
+    /// which runs on: ask again. `others`: the bitrate and picture of the encoders it needs besides its own.
+    pub fn prepared(&mut self, change: Change, others: &[(u32, Look)]) -> bool {
+        if !self.runs_beside() {
+            return true;
+        }
+        let Some((options, card)) = self.chain_for(change) else { return true };
+        if let Some(c) = &mut self.coming {
+            if c.is(&options, card) {
+                c.asked = std::time::Instant::now();
+                return c.ready();
+            }
+            if c.asked.elapsed() < UNWANTED {
+                return false; // one at a time
+            }
+            self.coming = None;
+        }
+        let (tell, answer) = std::sync::mpsc::channel();
+        let (source, native, portal, only, ready) = (self.source.clone(), self.native, self._portal.clone(), self.encoder_name, self.ready.clone());
+        let (others, wanted) = (others.to_vec(), options.clone());
+        let started = std::thread::Builder::new().name("secpar-next-chain".into()).spawn(move || {
+            let t0 = std::time::Instant::now();
+            let fresh = Self::build(&source, native, wanted, portal, Some(only), card).map(|mut fresh| {
+                fresh.warm(&others);
+                eprintln!("secpar: new encoder in {} ms, beside the running one", t0.elapsed().as_millis());
+                fresh
+            });
+            // Nobody waits for it any more: it is parked here.
+            let _ = tell.send(fresh);
+            *ready.came.lock().unwrap() = true;
+            ready.wake.notify_one();
+        });
+        if started.is_err() {
+            return true;
+        }
+        self.coming = Some(Coming { options, card, answer, done: None, asked: std::time::Instant::now() });
+        false
+    }
+    /// Lets go of a new chain nobody wants any more.
+    pub fn forget_unwanted(&mut self) {
+        if self.coming.as_ref().is_some_and(|c| c.asked.elapsed() >= UNWANTED) {
+            self.coming = None;
+        }
+    }
+    /// Encoders ready for the next [`Capture::add_lane`].
+    fn warm(&mut self, others: &[(u32, Look)]) {
+        for &(kbps, look) in others {
+            self.add_lane_with(kbps, look);
+        }
+        for lane in self.lanes.drain(..) {
+            *lane.open.lock().unwrap() = false;
+            self.spare.push(lane);
         }
     }
     /// After an encoder failed: the same one opened again, and on a second failure within a minute the
@@ -800,9 +995,100 @@ impl Capture {
         }
         changed
     }
+    /// The low power encoder this GPU has beside the running one, unless it would not start here before.
+    pub fn low_power(&self) -> Option<&'static str> {
+        crate::gpus::low_power(self.encoder_name).filter(|f| !NO_LOW_POWER.lock().is_ok_and(|l| l.contains(f)))
+    }
+    /// Goes on with the low power encoder: same format, colour and size. The chain is as after
+    /// [`Capture::go_on`]. It is only for a chip that can't keep up, as it draws a little worse for the
+    /// same bitrate.
+    pub fn go_low_power(&mut self) -> bool {
+        let Some(factory) = self.low_power() else { return false };
+        if self.new_chain_with(self.options.clone(), Some(factory), true).is_none() {
+            if let Ok(mut l) = NO_LOW_POWER.lock() {
+                l.push(factory);
+            }
+            return false;
+        }
+        true
+    }
     /// A bitrate change makes this encoder start over with a key frame.
     pub fn bitrate_costs_a_key(&self) -> bool {
-        self.encoder_name.starts_with("vah26")
+        crate::gpus::is_va(self.encoder_name)
+    }
+    /// Another size or colour may cost a new chain, and there is room for those: the last ones are
+    /// kept for changes a person asks for.
+    pub fn can_change(&self) -> bool {
+        self.lanes.is_empty() && (!is_va(self.encoder_name) || VA_CHAINS.load(Ordering::Relaxed) < MAX_VA_LANES)
+    }
+    /// A chain for `options` can be had: a new one, or one that stopped earlier.
+    fn room_for(&self, options: &VideoOptions) -> bool {
+        if !is_va(self.encoder_name) || VA_CHAINS.load(Ordering::Relaxed) < MAX_VA_CHAINS || self.coming.as_ref().is_some_and(|c| c.is(options, true)) {
+            return true;
+        }
+        let what = |o: &VideoOptions| (fit(self.native, (o.width, o.height)), o.fps.clamp(1, 120), o.preset.clone());
+        IDLE.lock().unwrap().iter().any(|i| {
+            let c = &i.capture;
+            c.encoder_name == self.encoder_name && c.source == self.source && c.native == self.native
+                && (options.chroma444 || !c.packed) && what(&c.options) == what(options) && i.fits(&self._portal)
+        })
+    }
+    /// A stopped chain written like `text`, going again for a new stream and starting with a key frame.
+    fn take_over(text: &str, native: (u32, u32), options: &VideoOptions, portal: &Option<Arc<Portal>>, path: Option<crate::convert::Path>) -> Option<Self> {
+        if NO_TAKING_OVER.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut capture = {
+            let mut idle = IDLE.lock().unwrap();
+            let at = idle.iter().rposition(|i| same_chain(&i.capture.text, text) && i.fits(portal))?;
+            idle.swap_remove(at).capture
+        };
+        let t0 = std::time::Instant::now();
+        capture.hear_errors();
+        capture.bad = capture.error.is_some();
+        if capture.bad {
+            return None;
+        }
+        // What it finished after its stream had ended.
+        while capture.sink.try_pull_sample(gst::ClockTime::ZERO).is_some() {}
+        if let Some(src) = capture.pipeline.by_name("screen").and_then(|e| e.downcast::<gstreamer_app::AppSrc>().ok()) {
+            capture._screen = Some(start_screen(src, portal, options.fps, path).ok()?);
+        }
+        (capture._portal, capture.options) = (portal.clone(), options.clone());
+        capture.set_bitrate(options.kbps);
+        if capture.pipeline.set_state(gst::State::Playing).is_ok() {
+            let from = crate::now_us();
+            capture.request_keyframe();
+            while t0.elapsed() < Duration::from_secs(1) {
+                match capture.pull(Duration::from_millis(50)) {
+                    // Pictures from before it stopped are of no use, a key frame among them neither.
+                    Ok(Some(f)) if f.key && f.capture_us < from => capture.request_keyframe(),
+                    Ok(Some(f)) if f.key => {
+                        if fit(native, (options.width, options.height)) == native {
+                            capture.native = (f.width, f.height);
+                        }
+                        eprintln!("secpar: {} {} {}x{} taken up again in {} ms", capture.encoder_name, capture.codec, f.width, f.height, t0.elapsed().as_millis());
+                        capture.size = (f.width, f.height);
+                        capture.first = Some(f);
+                        return Some(capture);
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        // This one costs a second. The next streams get new chains right away.
+        eprintln!("secpar: a stopped {} did not go again; new ones from here on", capture.encoder_name);
+        NO_TAKING_OVER.store(true, Ordering::Relaxed);
+        capture.bad = true;
+        None
+    }
+    /// The size asked for, 0 x 0 for the display's own.
+    pub fn requested(&self) -> (u32, u32) {
+        (self.options.width, self.options.height)
+    }
+    pub fn preset(&self) -> &str {
+        &self.options.preset
     }
     /// What the chain's own encoder was opened with or last told.
     pub fn kbps(&self) -> u32 {
@@ -844,7 +1130,7 @@ impl Capture {
         } else {
             crate::convert::forgive();
         }
-        let moved = (!is_va(self.encoder_name) || VA_CHAINS.load(Ordering::Relaxed) < MAX_VA_CHAINS) && self.set_size_by_new_chain(wanted).is_some();
+        let moved = self.room_for(&self.options) && self.set_size_by_new_chain(wanted).is_some();
         if !moved {
             self.race.settle();
             crate::convert::forgive();
@@ -880,6 +1166,7 @@ impl Capture {
             return Ok(Some(frame));
         }
         self.hear_errors();
+        self.bad |= self.error.is_some();
         self.error.take().map_or(Ok(None), Err)
     }
     /// Waits until an encoder has a frame, at most `most`.
@@ -941,8 +1228,16 @@ impl Capture {
         (options.chroma444, options.kbps) = (on, kbps);
         self.rebuild(options)
     }
+    /// Another frame rate and colour in one new chain.
+    pub fn set_rate(&mut self, fps: u32, on: bool, kbps: u32) -> Option<u32> {
+        if !self.lanes.is_empty() {
+            return None;
+        }
+        self.rebuild(VideoOptions { fps: fps.clamp(1, 120), chroma444: on, kbps, ..self.options.clone() })?;
+        Some(self.fps)
+    }
     fn rebuild(&mut self, options: VideoOptions) -> Option<()> {
-        if is_va(self.encoder_name) && VA_CHAINS.load(Ordering::Relaxed) >= MAX_VA_CHAINS {
+        if !self.room_for(&options) {
             return None;
         }
         let t0 = std::time::Instant::now();
@@ -975,23 +1270,26 @@ impl Capture {
             gst::PadProbeReturn::Remove
         });
     }
-    /// Another encoder for the same screen, at `kbps`; its id for the calls below. One with the chain's
-    /// own colour takes the converted frames, the other colour converts them once more. None when it
-    /// won't start (a VA encoder past its limit, or a GStreamer error): the viewer shares one.
+    /// [`Capture::add_lane_with`], with the chain's own size and frame rate.
+    #[cfg(test)]
     pub fn add_lane(&mut self, kbps: u32, packed: bool) -> Option<u32> {
+        self.add_lane_with(kbps, Look { packed, ..self.look() })
+    }
+    /// Another encoder for the same screen, at `kbps`; its id for the calls below. One with the chain's
+    /// own picture takes the converted frames, another size, frame rate or colour converts them once
+    /// more. None when it won't start (a VA encoder past its limit, or a GStreamer error): the viewer
+    /// shares one.
+    pub fn add_lane_with(&mut self, kbps: u32, look: Look) -> Option<u32> {
+        let packed = look.packed;
         if packed && gst::ElementFactory::find("rawvideoparse").is_none() {
             return None;
         }
-        if packed != self.packed && self.on_card && is_va(self.encoder_name) {
-            // Its frames never reach the system's memory, where the other colour is converted: the
-            // processor takes over for both.
-            if !self.lanes.is_empty() || VA_CHAINS.load(Ordering::Relaxed) + 2 > MAX_VA_LANES {
-                return None;
-            }
-            self.new_chain_on(self.options.clone(), false)?;
+        if self.leaves_card(packed) {
+            let (options, card) = self.chain_for(Change { beside: Some(packed), ..Change::default() })?;
+            self.new_chain_on(options, card)?;
         }
         self.hear_errors();
-        if let Some(i) = self.spare.iter().position(|l| l.packed == packed) {
+        if let Some(i) = self.spare.iter().position(|l| self.alike(l.look, look)) {
             let lane = self.spare.remove(i);
             let id = lane.id;
             // What it finished after its viewers had gone.
@@ -1002,21 +1300,29 @@ impl Capture {
             return Some(id);
         }
         let va = is_va(self.encoder_name);
-        if va && !reserve_va_chain(&VA_CHAINS, MAX_VA_LANES) {
+        // One of the last is kept for a viewer who joins.
+        let most = if (look.size, look.fps) == (self.requested(), self.fps) { MAX_VA_LANES } else { MAX_VA_LANES - 1 };
+        if va && !reserve_va_chain(&VA_CHAINS, most) {
             return None;
         }
-        let id = self.open_lane(kbps, packed);
+        let id = self.open_lane(kbps, look);
         if id.is_none() && va {
             VA_CHAINS.fetch_sub(1, Ordering::Relaxed); // it never got a frame, so it holds nothing
         }
         id
     }
-    fn open_lane(&mut self, kbps: u32, packed: bool) -> Option<u32> {
-        let tee = self.pipeline.by_name(if packed == self.packed { "split" } else { "raw" })?;
+    fn open_lane(&mut self, kbps: u32, look: Look) -> Option<u32> {
+        let own = self.alike(look, self.look());
+        let tee = self.pipeline.by_name(if own { "split" } else { "raw" })?;
         self.free_first_encoder();
         let id = self.next_lane;
         let size = format!("size{id}");
-        let convert = if packed == self.packed { String::new() } else { format!("{} ! ", conversion(&self.source, &self.encoder, &self.options, self.native, packed, &size)) };
+        let options = VideoOptions { width: look.size.0, height: look.size.1, fps: look.fps, ..self.options.clone() };
+        let convert = match self.path.filter(|_| !look.packed) {
+            _ if own => String::new(),
+            Some(path) => format!("{} ! ", on_card(&options, self.native, path).replacen("name=size ", &format!("name={size} "), 1)),
+            None => format!("{} ! ", conversion(&self.source, &self.encoder, &options, self.native, look.packed, &size)),
+        };
         // A leaky queue: a lane that falls behind drops raw frames instead of holding the others.
         let text = format!("queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! {convert}{} ! appsink name=out sync=false max-buffers=2 drop=false enable-last-sample=false",
             encoder_tail(&self.encoder, &with_bitrate(&self.encoder, kbps), &format!("encoder{id}")));
@@ -1025,6 +1331,7 @@ impl Capture {
         claim_live(&bin, &size);
         let sink = bin.by_name("out").and_then(|e| e.downcast::<AppSink>().ok())?;
         self.ready.watch(&sink);
+        goes_on(&sink, self.encoder.factory);
         let times = time_encoder(bin.by_name(&format!("encoder{id}")));
         self.pipeline.add(&bin).ok()?;
         // Running before it is linked: a frame that met a stopped branch would stop the tee, and with
@@ -1045,7 +1352,7 @@ impl Capture {
             return None;
         };
         self.next_lane += 1;
-        self.lanes.push(Lane { times, id, bin, sink, tee, pad, packed, open, error: None });
+        self.lanes.push(Lane { times, id, bin, sink, tee, pad, look, open, error: None });
         Some(id)
     }
     /// Takes a lane's encoder off the frames. One that can't be torn down waits for the next lane.
@@ -1082,7 +1389,7 @@ impl Capture {
         }
         let Some(i) = self.lanes.iter().position(|l| l.id == id) else { return Ok(None) };
         let lane = &self.lanes[i];
-        if let Some(frame) = self.pull_from(&lane.sink, &lane.times, lane.packed, timeout)? {
+        if let Some(frame) = self.pull_from(&lane.sink, &lane.times, lane.look.packed, timeout)? {
             return Ok(Some(frame));
         }
         self.hear_errors();
@@ -1199,7 +1506,7 @@ fn set_encoder_bitrate(encoder: &gst::Element, factory: &str, kbps: u32) {
         _ => return,
     };
     // Before the bitrate, which is what makes the encoder take both.
-    if factory.starts_with("vah26") && encoder.find_property("cpb-size").is_some() {
+    if crate::gpus::is_va(factory) && encoder.find_property("cpb-size").is_some() {
         encoder.set_property("cpb-size", cpb_kbits(kbps));
     }
     encoder.set_property_from_value("bitrate", &value);
@@ -1275,9 +1582,89 @@ pub(crate) fn park(pipeline: gst::Pipeline) {
         parked.push(pipeline);
     }
 }
+/// A stopped VA chain that still works. A later stream with the same source, size and encoder takes it
+/// over (`Capture::take_over`), so streams that come and go don't use up `MAX_VA_CHAINS`.
+struct Idle {
+    capture: Capture,
+    /// The screen sharing session it was built on.
+    portal: Option<std::sync::Weak<Portal>>,
+}
+impl Idle {
+    /// Whether it can show the screen `portal` shares. `pipewiresrc` holds on to its session's connection;
+    /// our own PipeWire stream is a new one each time.
+    fn fits(&self, portal: &Option<Arc<Portal>>) -> bool {
+        self.capture.source == crate::pwscreen::SOURCE
+            || match (&self.portal, portal) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.upgrade().is_some_and(|a| Arc::ptr_eq(&a, b)),
+                _ => false,
+            }
+    }
+}
+static IDLE: Mutex<Vec<Idle>> = Mutex::new(Vec::new());
+/// Set when one did not go again.
+static NO_TAKING_OVER: AtomicBool = AtomicBool::new(false);
+/// Lets a VA chain go on after it was stopped. It would first wait for a frame at every output, and an
+/// encoder in `Capture::spare` gets none.
+fn goes_on(sink: &AppSink, encoder: &str) {
+    if is_va(encoder) {
+        sink.set_property("async", false);
+    }
+}
+/// Two pipelines that differ at most in bitrate, which can change while they run.
+fn same_chain(a: &str, b: &str) -> bool {
+    let lasting = |s: &str| s.split_whitespace().filter(|w| !w.starts_with("bitrate=") && !w.starts_with("cpb-size=")).map(str::to_string).collect::<Vec<_>>();
+    lasting(a) == lasting(b)
+}
 impl Drop for Capture {
     fn drop(&mut self) {
-        discard(self.pipeline.clone(), self.encoder_name);
+        // First, so that it feeds no later stream.
+        self._screen = None;
+        self.hear_errors();
+        if !is_va(self.encoder_name) || self.bad || self.error.is_some() {
+            return discard(self.pipeline.clone(), self.encoder_name);
+        }
+        let _ = self.pipeline.set_state(gst::State::Paused);
+        let mut spare = std::mem::take(&mut self.spare);
+        for lane in self.lanes.drain(..).filter(|l| l.error.is_none()) {
+            *lane.open.lock().unwrap() = false;
+            spare.push(lane);
+        }
+        let e = &self.encoder;
+        let capture = Capture {
+            pipeline: self.pipeline.clone(),
+            sink: self.sink.clone(),
+            encoder_name: self.encoder_name,
+            codec: self.codec,
+            raw: self.raw,
+            times: self.times.clone(),
+            encoder: Encoder { factory: e.factory, codec: e.codec, raw: e.raw, properties: e.properties.clone() },
+            lanes: Vec::new(),
+            spare,
+            keep_lanes: self.keep_lanes,
+            error: None,
+            ready: self.ready.clone(),
+            next_lane: self.next_lane,
+            packed: self.packed,
+            on_card: self.on_card,
+            path: self.path,
+            race: Default::default(),
+            native: self.native,
+            size: self.size,
+            fps: self.fps,
+            first: None,
+            bad: false,
+            text: self.text.clone(),
+            arrivals: self.arrivals.clone(),
+            source: self.source.clone(),
+            options: self.options.clone(),
+            failed: None,
+            coming: None,
+            _screen: None,
+            _portal: None,
+        };
+        let portal = self._portal.as_ref().map(Arc::downgrade);
+        IDLE.lock().unwrap().push(Idle { capture, portal });
     }
 }
 #[cfg(test)]
@@ -1628,6 +2015,54 @@ mod tests {
             assert!(frames.contains(&true), "turn {turn}: {frames:?}");
         }
         assert_eq!(VA_CHAINS.load(Ordering::Relaxed), used);
+    }
+    #[test]
+    fn a_stopped_chain_goes_on_for_the_next_stream() {
+        crate::fake_va::alone("capture::tests::va_chains_come_and_go");
+    }
+    #[test]
+    #[ignore = "run by a_stopped_chain_goes_on_for_the_next_stream"]
+    fn va_chains_come_and_go() {
+        crate::fake_va::register(false);
+        let options = VideoOptions { fps: 60, ..sample_options() };
+        let used = || VA_CHAINS.load(Ordering::Relaxed);
+        for turn in 0..MAX_VA_CHAINS as u32 + 2 {
+            let mut capture = synthetic(VideoOptions { kbps: 2000 + 100 * turn, ..options.clone() });
+            assert_eq!(capture.encoder_name(), "vah264lpenc");
+            assert_eq!(capture.pipeline.by_name("encoder").unwrap().property::<u32>("bitrate"), 2000 + 100 * turn);
+            let id = capture.add_lane(3000, false).unwrap();
+            let from = crate::now_us();
+            let first = capture.next_frame(Duration::from_secs(1)).unwrap().unwrap();
+            assert!(first.key && first.capture_us + 1_000_000 > from, "turn {turn}");
+            capture.lane_keyframe(id);
+            let got = (0..40).filter_map(|_| {
+                capture.wait_frame(Duration::from_millis(100));
+                let _ = capture.lane_frame(0, Duration::ZERO);
+                capture.lane_frame(id, Duration::ZERO).unwrap()
+            }).filter(|f| f.key).count();
+            assert!(got > 0, "turn {turn}");
+            assert_eq!(used(), 2, "turn {turn}");
+        }
+        // To and fro between two sizes, past the limit on chains.
+        let mut capture = synthetic(options.clone());
+        for _ in 0..MAX_VA_CHAINS {
+            assert_eq!(capture.set_size((160, 90)), Some((160, 90)));
+            assert_eq!(capture.set_size((0, 0)), Some((320, 180)));
+            assert!(capture.next_frame(Duration::from_secs(1)).unwrap().unwrap().key);
+        }
+        assert_eq!(used(), 3);
+        // Two streams at once never share one.
+        let other = synthetic(options.clone());
+        assert_eq!(used(), 4);
+        drop((capture, other));
+        // One that failed is not used again.
+        let mut capture = synthetic(options);
+        assert_eq!(used(), 4);
+        crate::fake_va::FAIL_AFTER[1].store(1, Ordering::Relaxed);
+        while capture.next_frame(Duration::from_millis(100)).is_ok() {}
+        let idle = IDLE.lock().unwrap().len();
+        drop(capture);
+        assert_eq!(IDLE.lock().unwrap().len(), idle);
     }
     #[test]
     fn no_encoder_waits_for_another() {

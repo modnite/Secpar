@@ -268,9 +268,105 @@ impl DirectTimes {
     }
 }
 
+/// One relayed way to the computer: an address of its own through our relay in that slot, or its
+/// relay's address (None).
+pub type Way = (SocketAddr, Option<usize>);
+
+/// Round trips over the other relayed ways while a stream runs through a relay. The first that
+/// answered got the stream, and each end had picked its relay by its own half of the way.
+#[derive(Default)]
+pub struct WayTimes {
+    seen: HashMap<Way, (Vec<u16>, bool)>,
+    rounds: u32,
+}
+
+/// How much shorter another relayed way must be, in ms.
+pub const SHORTER: u16 = 15;
+
+impl WayTimes {
+    /// A new round of tests goes out: a way that missed the last one starts over.
+    pub fn round(&mut self) {
+        self.seen.retain(|_, (_, answered)| std::mem::take(answered));
+        self.rounds += 1;
+    }
+    pub fn answer(&mut self, way: Way, ms: u16) {
+        let (times, answered) = self.seen.entry(way).or_default();
+        *answered = true;
+        if times.len() == 5 {
+            times.remove(0);
+        }
+        times.push(ms);
+    }
+    /// Every second at first, then every five.
+    pub fn every(&self) -> Duration {
+        Duration::from_secs(if self.rounds > 15 { 5 } else { 1 })
+    }
+    /// More rounds a second apart, for a way that has just opened.
+    pub fn again(&mut self) {
+        self.rounds = 0;
+    }
+    /// The shortest way by the middle of five round trips, when it saves [`SHORTER`].
+    pub fn better(&self, current_ms: u16) -> Option<Way> {
+        self.seen
+            .iter()
+            .filter(|(_, (times, _))| times.len() == 5)
+            .map(|(w, (times, _))| {
+                let mut t = times.clone();
+                t.sort_unstable();
+                (t[2], *w)
+            })
+            .min()
+            .filter(|(ms, _)| ms + SHORTER <= current_ms)
+            .map(|(_, w)| w)
+    }
+}
+
+/// The community relay with the shortest whole way, from our round trips and the computer's, when
+/// that is clearly shorter than the stream's `current_ms` now.
+pub fn nearer<'a>(near: &'a [(GuestTurn, u16)], host: &[(String, u16)], current_ms: u16) -> Option<&'a GuestTurn> {
+    near.iter()
+        .filter_map(|(t, ms)| Some((ms.saturating_add(host.iter().find(|(a, _)| *a == t.server)?.1), t)))
+        .min_by_key(|(ms, _)| *ms)
+        .filter(|(ms, _)| ms.saturating_add(SHORTER) <= current_ms)
+        .map(|(_, t)| t)
+}
+
+impl GuestTurn {
+    /// To open a community relay beside the one in use: over UDP only.
+    pub fn community(&self) -> Option<TurnCreds> {
+        Some(TurnCreds { udp: Some(self.server.parse().ok()?), tls: None, user: self.user.clone(), pass: self.pass.clone() })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relayed_stream_takes_the_way_that_is_shorter_as_a_whole() {
+        let (own, theirs): (Way, Way) = (("192.0.2.1:47800".parse().unwrap(), Some(0)), ("198.51.100.7:5000".parse().unwrap(), None));
+        let mut w = WayTimes::default();
+        for i in 0..5 {
+            w.round();
+            w.answer(own, 80);
+            w.answer(theirs, 60);
+            assert_eq!(w.better(75), (i == 4).then_some(theirs), "five round trips first");
+        }
+        assert_eq!(w.better(74), None, "14 ms is not worth a move");
+        w.round();
+        w.round();
+        assert_eq!(w.better(500), None, "it stopped answering");
+    }
+
+    #[test]
+    fn a_volunteer_between_both_ends_beats_the_one_nearest_to_either() {
+        let t = |server: &str| GuestTurn { server: server.into(), user: "u".into(), pass: "p".into(), fallback: None, near: vec![] };
+        let near = [(t("192.0.2.1:3478"), 5), (t("192.0.2.2:3478"), 30), (t("192.0.2.3:3478"), 1)];
+        let host = [("192.0.2.1:3478".to_string(), 90), ("192.0.2.2:3478".to_string(), 30)];
+        assert_eq!(nearer(&near, &host, 95).unwrap().server, "192.0.2.2:3478");
+        assert!(nearer(&near, &host, 74).is_none());
+        assert!(nearer(&near, &[], 300).is_none(), "the computer's times are missing");
+    }
 
     #[test]
     fn direct_returns_after_three_answers_in_a_row_unless_clearly_slower() {
@@ -355,7 +451,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_community_relay_leaves_secpar_s_behind_it_for_the_second_try() {
-        let t = |server: &str, fallback| GuestTurn { server: server.into(), user: "u".into(), pass: "p".into(), fallback };
+        let t = |server: &str, fallback| GuestTurn { server: server.into(), user: "u".into(), pass: "p".into(), fallback, near: vec![] };
         let secpar = t("192.0.2.1:3478", None);
         let both = t("192.0.2.9:3478", Some(Box::new(secpar.clone())));
         let first = guest_credentials(&both).await.unwrap();

@@ -300,6 +300,11 @@ mod imp {
     /// The mark must hold while the packet is handed over.
     pub const PER_PACKET: bool = true;
     const IPPROTO_IP: c_int = 0;
+    const IPPROTO_IPV6: c_int = 41;
+    #[cfg(target_os = "linux")]
+    const IPV6_TCLASS: c_int = 67;
+    #[cfg(not(target_os = "linux"))]
+    const IPV6_TCLASS: c_int = 36;
     #[cfg(target_os = "linux")]
     const IP_TOS: c_int = 1;
     #[cfg(not(target_os = "linux"))]
@@ -316,19 +321,25 @@ mod imp {
     pub fn prepare() {}
 
     #[derive(Default)]
-    pub struct Socket(Option<Class>);
+    pub struct Socket {
+        now: Option<Class>,
+        /// Whether it is an IPv6 socket, once known: those have an option of their own.
+        six: Option<bool>,
+    }
 
     impl Socket {
         pub fn new(_: Class) -> Socket {
-            Socket(None)
+            Socket::default()
         }
         pub fn route(&mut self, _: &UdpSocket, _: SocketAddr, _: bool) {}
         pub fn mark(&mut self, sock: &UdpSocket, class: Option<Class>) {
-            if self.0 == class {
+            if self.now == class {
                 return;
             }
-            self.0 = class;
-            set(sock, IPPROTO_IP, IP_TOS, class.map_or(0, Class::tos));
+            self.now = class;
+            let six = *self.six.get_or_insert_with(|| sock.local_addr().is_ok_and(|a| a.is_ipv6()));
+            let (level, name) = if six { (IPPROTO_IPV6, IPV6_TCLASS) } else { (IPPROTO_IP, IP_TOS) };
+            set(sock, level, name, class.map_or(0, Class::tos));
             // macOS picks the Wi-Fi queue by its own service type: 3 video, 4 voice (sys/socket.h).
             #[cfg(target_os = "macos")]
             set(sock, 0xffff, 0x1116, match class { None => 0, Some(Class::Video) => 3, Some(Class::Live) => 4 });
@@ -356,8 +367,10 @@ mod imp {
     struct Version(u16, u16);
     #[repr(C)]
     struct SockAddrV4 { family: u16, port: [u8; 2], ip: [u8; 4], zero: [u8; 8] }
+    #[repr(C)]
+    struct SockAddrV6 { family: u16, port: [u8; 2], flow: u32, ip: [u8; 16], scope: u32 }
     type Create = unsafe extern "system" fn(*const Version, *mut *mut c_void) -> i32;
-    type Add = unsafe extern "system" fn(*mut c_void, usize, *const SockAddrV4, i32, u32, *mut u32) -> i32;
+    type Add = unsafe extern "system" fn(*mut c_void, usize, *const c_void, i32, u32, *mut u32) -> i32;
     type Remove = unsafe extern "system" fn(*mut c_void, usize, u32, u32) -> i32;
 
     #[link(name = "kernel32")]
@@ -433,11 +446,22 @@ mod imp {
                     (qos.remove)(qos.handle, raw, self.flow, 0);
                     self.flow = 0;
                 }
-                if let Some((SocketAddr::V4(to), class)) = want {
-                    let addr = SockAddrV4 { family: 2, port: to.port().to_be_bytes(), ip: to.ip().octets(), zero: [0; 8] };
+                if let Some((to, class)) = want {
+                    let port = to.port().to_be_bytes();
+                    let (four, six);
+                    let addr = match to {
+                        SocketAddr::V4(a) => {
+                            four = SockAddrV4 { family: 2, port, ip: a.ip().octets(), zero: [0; 8] };
+                            &four as *const SockAddrV4 as *const c_void
+                        }
+                        SocketAddr::V6(a) => {
+                            six = SockAddrV6 { family: 23, port, flow: 0, ip: a.ip().octets(), scope: 0 };
+                            &six as *const SockAddrV6 as *const c_void
+                        }
+                    };
                     let traffic = if class == Class::Live { TRAFFIC_VOICE } else { TRAFFIC_AUDIO_VIDEO };
                     let mut flow = 0;
-                    if (qos.add)(qos.handle, raw, &addr, traffic, NON_ADAPTIVE_FLOW, &mut flow) != 0 {
+                    if (qos.add)(qos.handle, raw, addr, traffic, NON_ADAPTIVE_FLOW, &mut flow) != 0 {
                         self.flow = flow;
                     }
                 }

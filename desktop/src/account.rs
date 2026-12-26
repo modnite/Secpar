@@ -222,18 +222,8 @@ pub fn connect_permissions(computer: &FriendComputer) -> Vec<String> {
     if computer.cam { list.push("cam".into()); }
     list
 }
-pub const PERMISSION_LABELS: [&str; 5] = ["View", "Audio", "Keyboard and mouse", "Controller", "Clipboard"];
-pub const PERMISSION_DEFAULTS: [bool; 5] = [true, true, true, false, false];
 /// Every permission the account service knows. One missing here refuses the whole request.
 const PERMISSIONS: [&str; 10] = ["view", "audio", "gamepad", "keyboard", "mouse", "clipboard", "files", "browse", "mic", "cam"];
-/// The permission names for the five checkboxes: View, Audio, Keyboard and mouse, Controller, Clipboard.
-pub fn guest_permissions(flags: [bool; 5]) -> Vec<String> {
-    let mut list = Vec::new();
-    for (on, names) in flags.iter().zip([&["view"][..], &["audio"], &["keyboard", "mouse"], &["gamepad"], &["clipboard"]]) {
-        if *on { list.extend(names.iter().map(|n| n.to_string())); }
-    }
-    list
-}
 /// A username, or `name@server` for someone on another Secpar server.
 fn valid_handle(handle: &str) -> bool {
     let (user, server) = match handle.split_once('@') {
@@ -293,9 +283,12 @@ pub fn remote_computers<'a>(computers: &'a [OwnedComputer], local: Option<&str>)
     let mut shown: Vec<&OwnedComputer> = Vec::new();
     // This computer is never one to connect to, whichever of its records the account has.
     let here = local.and_then(|id| computers.iter().find(|c| c.id == id)).map(|c| c.name.to_lowercase()).or_else(this_computer_name);
-    for computer in computers.iter().filter(|c| local != Some(c.id.as_str()) && Some(c.name.to_lowercase()) != here) {
+    // Two that are both on with a certificate each are two computers, whatever they are called.
+    let apart = |a: &OwnedComputer, b: &OwnedComputer| a.online == 1 && b.online == 1 && a.certificate_fp.is_some() && b.certificate_fp.is_some() && a.certificate_fp != b.certificate_fp;
+    let own = local.and_then(|id| computers.iter().find(|c| c.id == id));
+    for computer in computers.iter().filter(|c| local != Some(c.id.as_str()) && (Some(c.name.to_lowercase()) != here || own.is_some_and(|own| apart(own, c)))) {
         let rank = |c: &OwnedComputer| (c.online, c.linked);
-        match shown.iter_mut().find(|s| s.name.to_lowercase() == computer.name.to_lowercase()) {
+        match shown.iter_mut().find(|s| s.name.to_lowercase() == computer.name.to_lowercase() && !apart(s, computer)) {
             Some(slot) => if rank(computer) > rank(slot) { *slot = computer; },
             None => shown.push(computer),
         }
@@ -498,7 +491,8 @@ pub struct Panel {
     pub computer_filter: String,
     /// The computer streamed last, by id, from the client settings.
     pub last_computer: String,
-    guest_choice: Option<(FriendComputer, [bool; 5])>,
+    /// Computers sent a wake packet a moment ago.
+    waking: crate::wake::Waking,
     guest_waiting: Option<String>,
     /// The friend's computer asked for, by id. An answer about any other one comes too late.
     guest_wanted: Option<String>,
@@ -642,7 +636,7 @@ impl Panel {
                         Vec::new()
                     },
                                         selected: std::env::var("SECPAR_REVIEW_PAGE").ok().filter(|p| p.contains("offline-owned")).map(|_| "00000000-0000-4000-8000-000000000012".into()), show_computers: false, friend_selected: std::env::var("SECPAR_REVIEW_PAGE").ok().filter(|p| p.contains("friend-open")).map(|p| if p.contains("offline") { "00000000-0000-4000-8000-000000000104".into() } else { "00000000-0000-4000-8000-000000000101".into() }), computer_filter: String::new(), last_computer: String::new(),
-                    guest_choice: None,
+                    waking: Default::default(),
                     guest_waiting: None,
                     guest_wanted: None,
                     guest_refused: None,
@@ -686,7 +680,7 @@ impl Panel {
             requests: vec![],
             friend_computers: Vec::new(),
                         selected: None, show_computers: false, friend_selected: None, computer_filter: String::new(), last_computer: String::new(),
-            guest_choice: None,
+            waking: Default::default(),
             guest_waiting: None,
             guest_wanted: None,
             guest_refused: None,
@@ -756,7 +750,6 @@ impl Panel {
             ("forgot", crate::signin::Step::Forgot), ("twostep", crate::signin::Step::TwoStep), ("server", crate::signin::Step::Server), ("ownserver", crate::signin::Step::SignIn)] {
             if on(kind) { self.user = None; self.form.review(step); }
         }
-        if on("choice") { self.guest_choice = self.friend_computers.first().map(|c| (c.clone(), [true, true, false, true, false])); }
         if on("storage") { self.note = ("Couldn't save your sign-in on this computer".into()); }
     }
     /// Settings, Account: who is signed in, whether others can find them, and Sign out.
@@ -990,7 +983,7 @@ impl Panel {
                 let note = self.note.clone();
                 let expired = !standing(&note) && design::notice_expired(ui, &note);
                 design::banner(ui, crate::icons::Icon::Display, egui::RichText::new(note).size(13.), |ui| {
-                    if ui.add(design::pill("OK", false)).clicked() || expired { self.note.clear(); }
+                    self.note_button(ui, expired);
                 });
                 ui.add_space(8.);
             }
@@ -998,11 +991,12 @@ impl Panel {
             let shown = remote_computers(&self.computers,self.local_id());
             // Your computers first, then friends' computers you are paired with,
             // all as tiles with their screens.
-            struct Tile { name: String, status: String, color: egui::Color32, platform: &'static str, preview: Option<previews::Pic>, connect: bool, files: bool, friend: Option<usize>, id: String, power: bool, removable: bool }
+            struct Tile { name: String, status: String, color: egui::Color32, platform: &'static str, preview: Option<previews::Pic>, connect: bool, files: bool, friend: Option<usize>, id: String, power: bool, removable: bool, wake: bool }
             let platform_name = |p: &str| match p { "windows" => "Windows", "linux" => "Linux", "macos" => "macOS", _ => "" };
             let mut tiles: Vec<Tile> = shown.iter().map(|computer| {
                 let presence = if computer.online == 1 { Presence::Online } else { Presence::Offline };
                 let (status, color) = computer_status(computer.linked == 1, presence);
+                let status = if computer.online != 1 && self.waking.is(&computer.id) { "Waking…" } else { status };
                 // Who is on it now, after its state.
                 let status = if computer.online == 1 && !computer.viewers.is_empty() {
                     computer.viewers.join(", ")
@@ -1017,6 +1011,7 @@ impl Panel {
                     power: !self.busy && computer.linked == 1 && computer.online == 1 && matches!(computer.platform.as_str(), "windows" | "linux"),
                     // A computer that is gone (uninstalled, wiped, sold) can be taken off the account.
                     removable: !self.busy && computer.online != 1,
+                    wake: computer.linked == 1 && computer.online != 1 && crate::wake::can(&computer.id),
                 }
             }).collect();
             if !waiting {
@@ -1029,12 +1024,25 @@ impl Panel {
                     tiles.push(Tile {
                         name: computer.name.clone(), status: computer.access(), color: design::c().ok,
                         platform: platform_name(&computer.platform), preview: self.textures.get(&computer.id).cloned(),
-                        connect: enabled, files: enabled, friend: Some(index), id: computer.id.clone(), power: false, removable: false,
+                        connect: enabled, files: enabled, friend: Some(index), id: computer.id.clone(), power: false, removable: false, wake: false,
                     });
                 }
             }
             let mut actions = Vec::new();
             let mut power_pick = None;
+            let mut menu_files = None;
+            // Files has its own button on the large card; on a small tile Connect has that place.
+            fn tile_menu(ui: &mut egui::Ui, tile: &Tile, files: bool, power: &mut Option<(String, String, &'static str)>, open: &mut Option<(Option<usize>, String)>) {
+                ui.menu_button("…", |ui| {
+                    if files && tile.files && ui.button("Files").clicked() { *open = Some((tile.friend, tile.id.clone())); ui.close(); }
+                    if tile.power {
+                        for (action, label) in POWER_ACTIONS {
+                            if ui.button(label).clicked() { *power = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
+                        }
+                    }
+                    if tile.removable && ui.button("Remove").clicked() { *power = Some((tile.id.clone(), tile.name.clone(), REMOVE)); ui.close(); }
+                });
+            }
             // Wide enough: the list on the left, the chosen computer large on the right.
             let split = ui.available_width() >= 540. && !tiles.is_empty();
             if split {
@@ -1074,19 +1082,10 @@ impl Panel {
                     ui.add_space(4.);
                     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.), egui::Layout::top_down(egui::Align::Min), |ui| {
                         let tile = &tiles[chosen];
-                        let mut menu = |ui: &mut egui::Ui| {
-                            ui.menu_button("…", |ui| {
-                                if tile.power {
-                                    for (action, label) in POWER_ACTIONS {
-                                        if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
-                                    }
-                                }
-                                if tile.removable && ui.button("Remove").clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), REMOVE)); ui.close(); }
-                            });
-                        };
+                        let mut menu = |ui: &mut egui::Ui| tile_menu(ui, tile, false, &mut power_pick, &mut menu_files);
                         let card = crate::card::Card {
                             name: &tile.name, status: Some((tile.status.as_str(), tile.color)), platform: tile.platform, preview: tile.preview.as_ref(),
-                            connect: Some(tile.connect), files: Some(tile.files),
+                            connect: Some(tile.connect || tile.wake), wake: tile.wake, files: Some(tile.files),
                             menu: if tile.power || tile.removable { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
                         };
                         let last = !self.last_computer.is_empty() && tile.id == self.last_computer;
@@ -1102,20 +1101,11 @@ impl Panel {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = crate::card::TILE_GAP;
                     for tile in row {
-                        let mut menu = |ui: &mut egui::Ui| {
-                            ui.menu_button("…", |ui| {
-                                if tile.power {
-                                    for (action, label) in POWER_ACTIONS {
-                                        if ui.button(label).clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), action)); ui.close(); }
-                                    }
-                                }
-                                if tile.removable && ui.button("Remove").clicked() { power_pick = Some((tile.id.clone(), tile.name.clone(), REMOVE)); ui.close(); }
-                            });
-                        };
+                        let mut menu = |ui: &mut egui::Ui| tile_menu(ui, tile, true, &mut power_pick, &mut menu_files);
                         let card = crate::card::Card {
                             name: &tile.name, status: Some((tile.status.as_str(), tile.color)), platform: tile.platform, preview: tile.preview.as_ref(),
-                            connect: Some(tile.connect), files: Some(tile.files),
-                            menu: if tile.power || tile.removable { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
+                            connect: Some(tile.connect || tile.wake), wake: tile.wake, files: None,
+                            menu: if tile.files || tile.power || tile.removable { Some(&mut menu as &mut dyn FnMut(&mut egui::Ui)) } else { None },
                         };
                         actions.push((tile.friend, tile.id.clone(), crate::card::tile(ui, card, width)));
                     }
@@ -1123,10 +1113,16 @@ impl Panel {
                 ui.add_space(crate::card::TILE_GAP);
             }
             let none_of_ours = shown.is_empty();
+            if let Some((friend, id)) = menu_files { actions.push((friend, id, crate::card::Action { connect: false, files: true })); }
+            let asleep: Vec<String> = tiles.iter().filter(|t| t.wake).map(|t| t.id.clone()).collect();
+            if let Some(left) = self.waking.next() { ui.ctx().request_repaint_after(left); }
             for (friend, id, action) in actions {
                 match friend {
                     None => {
-                        if action.connect { connect = Some(id.clone()); }
+                        if action.connect && asleep.contains(&id) {
+                            crate::wake::send(&id);
+                            self.waking.start(&id);
+                        } else if action.connect { connect = Some(id.clone()); }
                         if action.files { files = Some(id); }
                     }
                     Some(index) => {
@@ -1161,6 +1157,7 @@ impl Panel {
                             if ui.add(crate::design::danger_pill(label)).clicked() {
                                 self.power_pick = None;
                                 if self.selected.as_deref() == Some(id.as_str()) { self.selected = None; }
+                                crate::wake::forget(&id);
                                 self.computers.retain(|c| c.id != id);
                                 self.send(Command::RemoveComputer(id.clone()));
                             }
@@ -1207,7 +1204,6 @@ impl Panel {
                     self.friends.clear();
                     self.requests.clear();
                     self.friend_computers.clear();
-                    self.guest_choice = None;
                     self.guest_waiting = None;
                     self.guest_wanted = None;
                     self.guest_refused = None;
@@ -1394,7 +1390,10 @@ impl Panel {
                     let mut people = this.people.clone();
                     // Someone on another server is in no directory here: name@server is added as typed.
                     let typed = wanted.trim_start_matches('@').to_ascii_lowercase();
-                    if typed.contains('@') {
+                    // So is a whole username the directory does not list: people can hide from search.
+                    let answered = this.searching == 0 && this.asked.as_deref() == Some(&wanted);
+                    let hidden = answered && people.is_empty() && !this.user.as_ref().is_some_and(|u| u.handle.eq_ignore_ascii_case(&typed));
+                    if typed.contains('@') || hidden {
                         let relation = match this.friends.iter().find(|f| f.handle.eq_ignore_ascii_case(&typed)) {
                             Some(f) if f.state == "accepted" => "friend",
                             Some(f) if f.requester == own => "requested",
@@ -1403,7 +1402,7 @@ impl Panel {
                         };
                         people = if clean_username(&typed).is_ok() { vec![Person { handle: typed, relation: relation.into(), ..Default::default() }] } else { vec![] };
                     }
-                    if people.is_empty() { ui.weak(if this.searching > 0 || this.asked.as_deref() != Some(&wanted) { "Searching…" } else { "No one found" }); }
+                    if people.is_empty() { ui.weak(if answered || wanted.trim_start_matches('@').contains('@') { "No one found" } else { "Searching…" }); }
                     for person in people {
                         ui.horizontal(|ui| {
                             ui.set_min_height(34.);
@@ -1587,9 +1586,9 @@ impl Panel {
             // banner as the other in-app news. It sat under the scrolling list before, out of sight.
             if !self.note.is_empty() {
                 let note = self.note.clone();
-                let expired = design::notice_expired(ui, &note);
+                let expired = !standing(&note) && design::notice_expired(ui, &note);
                 crate::design::banner(ui, crate::icons::Icon::Users, egui::RichText::new(note).size(13.), |ui| {
-                    if ui.add(design::pill("OK", false)).clicked() || expired { self.note.clear(); }
+                    self.note_button(ui, expired);
                 });
             }
             top(self, ui);
@@ -1638,13 +1637,20 @@ impl Panel {
             }
         }
     }
+    /// The banner's button: Retry while the service is out of reach, else OK.
+    fn note_button(&mut self, ui: &mut eframe::egui::Ui, expired: bool) {
+        if self.note == UNREACHABLE || self.note == NO_ANSWER {
+            // The note goes when a list arrives.
+            if ui.add_enabled(!self.busy, crate::design::pill("Retry", false)).clicked() { self.refresh(); }
+        } else if ui.add(crate::design::pill("OK", false)).clicked() || expired { self.note.clear(); }
+    }
     /// The "…" menu and the settings gear on a friend's row, right to left. True when the gear was clicked.
     fn friend_actions_ui(&mut self, ui: &mut eframe::egui::Ui, friend: &Friend, is_open: bool) -> bool {
         use crate::design;
         use eframe::egui;
         ui.menu_button("…", |ui| {
             if design::confirm_button(ui, egui::Id::new(("remove-friend", &friend.id)), "Remove friend", "Remove?") { self.send(Command::Action(Action::Remove(friend.id.clone()))); ui.close(); }
-            if ui.button("Block").clicked() { self.send(Command::Action(Action::Block(friend.id.clone()))); ui.close(); }
+            if design::confirm_button(ui, egui::Id::new(("block-friend", &friend.id)), "Block", "Block?") { self.send(Command::Action(Action::Block(friend.id.clone()))); ui.close(); }
         });
         crate::icons::button(ui, crate::icons::Icon::Settings, if is_open { "Close settings" } else { "What they can do on your computers" }, true)
     }
@@ -1673,27 +1679,6 @@ impl Panel {
                         });
                     });
                 });
-                return true;
-            }
-            if let Some((computer, mut flags)) = self.guest_choice.clone() {
-                ui.add(egui::Label::new(format!("{} (@{})", computer.name, computer.owner_handle)).truncate());
-                for (flag, label) in flags.iter_mut().zip(PERMISSION_LABELS) {
-                    ui.checkbox(flag, label);
-                }
-                let permissions = guest_permissions(flags);
-                let (mut ask, mut cancel) = (false, false);
-                ui.horizontal(|ui| {
-                    ask = ui.add_enabled(!permissions.is_empty(), egui::Button::new("Request access")).clicked();
-                    cancel = ui.button("Cancel").clicked();
-                });
-                if ask {
-                    self.request_guest(computer, permissions);
-                    self.guest_choice = None;
-                } else if cancel {
-                    self.guest_choice = None;
-                } else {
-                    self.guest_choice = Some((computer, flags));
-                }
                 return true;
             }
         }
@@ -1960,7 +1945,7 @@ impl Api {
             match self.call(Method::POST, "/v1/devices/relay", None).await {
                 Ok(v) => {
                     let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
-                    let turn = (|| Some(secpar_client::session::GuestTurn { server: text("server")?, user: text("username")?, pass: text("credential")?, fallback: None }))();
+                    let turn = (|| Some(secpar_client::session::GuestTurn { server: text("server")?, user: text("username")?, pass: text("credential")?, fallback: None, near: vec![] }))();
                     if let Some(turn) = turn {
                         connlog::note("account", "guest_turn", &format!("relay credentials on try {attempt}"), ms(started));
                         let community = community_relays(&v);
@@ -2059,7 +2044,7 @@ fn community_relays(v: &serde_json::Value) -> Vec<secpar_client::session::GuestT
         .filter_map(|r| {
             let text = |k: &str| r[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
             let server = text("server").filter(|s| s.parse::<std::net::SocketAddrV4>().is_ok())?;
-            Some(secpar_client::session::GuestTurn { server, user: text("username")?, pass: text("credential")?, fallback: None })
+            Some(secpar_client::session::GuestTurn { server, user: text("username")?, pass: text("credential")?, fallback: None, near: vec![] })
         })
         .collect()
 }
@@ -2070,12 +2055,13 @@ fn nearest_relay(secpar: secpar_client::session::GuestTurn, community: Vec<secpa
     let Some(addr) = secpar.server.to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4())) else { return (secpar, false) };
     let mut all = vec![(addr, false)];
     all.extend(community.iter().filter_map(|t| t.server.parse().ok().map(|a| (a, true))));
-    match secpar_network::relay_pick::pick(&all, std::time::Duration::from_millis(600)) {
-        Some(i) if i > 0 => match community.into_iter().filter(|t| t.server.parse::<std::net::SocketAddr>().is_ok()).nth(i - 1) {
-            Some(t) => (secpar_client::session::GuestTurn { fallback: Some(Box::new(secpar)), ..t }, true),
-            None => (secpar, false),
-        },
-        _ => (secpar, false),
+    let community: Vec<_> = community.into_iter().filter(|t| t.server.parse::<std::net::SocketAddr>().is_ok()).collect();
+    let (picked, times) = secpar_network::relay_pick::pick_timed(&all, std::time::Duration::from_millis(600));
+    // The others stay at hand: one of them can be nearer to the computer.
+    let near: Vec<_> = community.iter().zip(&times[1..]).filter_map(|(t, rtt)| Some((t.clone(), rtt.as_ref()?.as_millis().min(u16::MAX as u128) as u16))).collect();
+    match picked.filter(|i| *i > 0).and_then(|i| community.into_iter().nth(i - 1)) {
+        Some(t) => (secpar_client::session::GuestTurn { fallback: Some(Box::new(secpar)), near, ..t }, true),
+        None => (secpar_client::session::GuestTurn { near, ..secpar }, false),
     }
 }
 /// A username as the server expects it: trimmed, one leading @ removed, lower case. Only letters,
@@ -2146,6 +2132,7 @@ fn credential_keys() -> &'static std::sync::Mutex<HashMap<String, String>> {
 /// relay was out of reach) saves the credential again, so the computer is reachable from outside
 /// the LAN from then on. Android does the same with every `remote` it gets.
 pub(crate) fn save_learned(connected: &Connected) {
+    crate::wake::learn(&connected.computer.id, &connected.macs);
     if !connected.relay_learned { return; }
     let key = credential_keys().lock().ok().and_then(|keys| keys.get(&connected.computer.id).cloned());
     let Some(key) = key else { return };
@@ -3123,11 +3110,7 @@ mod tests {
         server.join().unwrap();
     }
     #[test]
-    fn the_five_checkboxes_become_permission_names() {
-        assert_eq!(guest_permissions(PERMISSION_DEFAULTS), ["view", "audio", "keyboard", "mouse"]);
-        assert_eq!(guest_permissions([true, false, false, true, true]), ["view", "gamepad", "clipboard"]);
-        assert!(guest_permissions([false; 5]).is_empty());
-        assert!(guest_permissions([true; 5]).iter().all(|p| PERMISSIONS.contains(&p.as_str())));
+    fn a_request_asks_for_what_the_friend_allows() {
         // A friend who allows the microphone, the camera and browsing: the request must still go out.
         let friend: FriendComputer = serde_json::from_value(json!({"id": "x", "name": "Den", "owner_handle": "mia", "mic": true, "cam": true, "browse": true})).unwrap();
         let asked = connect_permissions(&friend);
@@ -3167,7 +3150,7 @@ mod tests {
             let api = api_for(base);
             let list = api.friend_computers().await.unwrap();
             assert_eq!((list[0].name.as_str(), list[0].owner_handle.as_str()), ("Den PC", "sam"));
-            let (request, state, expires_in, kept) = api.request_access(pc, &guest_permissions([true, true, false, false, false])).await.unwrap();
+            let (request, state, expires_in, kept) = api.request_access(pc, &["view".to_string(), "audio".to_string()]).await.unwrap();
             assert_eq!((request.as_str(), state.as_str(), expires_in, kept.len()), (id, "pending", 300, 2));
             let (state, approved) = api.request_state(&request).await.unwrap();
             assert_eq!((state.as_str(), approved.unwrap()), ("approved", vec!["view".to_string()]));
@@ -3453,6 +3436,18 @@ mod status_tests {
         assert_eq!(ids(Some("elsewhere")), ["a", "b", "c"]);
         assert!(remote_computers(&all[1..2], Some("b")).is_empty());
         assert!(remote_computers(&[], Some("b")).is_empty());
+    }
+    #[test]
+    fn two_running_computers_with_one_name_both_show() {
+        let named = |id: &str, online: u8, fp: Option<&str>| OwnedComputer { name: "Desktop".into(), online: online.into(), certificate_fp: fp.map(Into::into), ..computer(id) };
+        let ids = |all: &[OwnedComputer], local| remote_computers(all, local).iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&[named("a", 1, Some("1")), named("b", 1, Some("2"))], None), ["a", "b"]);
+        // An old record of the same installation still gives way to the running one.
+        assert_eq!(ids(&[named("a", 0, Some("1")), named("b", 1, Some("2"))], None), ["b"]);
+        assert_eq!(ids(&[named("a", 1, None), named("b", 1, Some("2"))], None), ["a"]);
+        // Nor does this computer's name hide another one that runs beside it.
+        assert_eq!(ids(&[named("a", 1, Some("1")), named("b", 1, Some("2"))], Some("a")), ["b"]);
+        assert!(ids(&[named("a", 1, Some("1")), named("b", 0, Some("2"))], Some("a")).is_empty());
     }
     #[test]
     fn strings() {

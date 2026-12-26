@@ -49,6 +49,10 @@ class PrsPipeline(
     private val guestTurn: com.pcremote.remote.TurnServer? = null,
     /** The host answers path-test probes: a direct stream also opens the relay, unannounced, to time it. */
     pathProbe: Boolean = false,
+    /** The host answers those the way they came: a relayed stream looks for a shorter relayed way. */
+    relayPaths: Boolean = false,
+    /** The host answers on its IPv6 address once it hears ours. */
+    private val ipv6: Boolean = false,
     camSpare: Boolean = false,
     /** The computer waits out a change of networks. */
     private val roams: Boolean = false,
@@ -75,6 +79,8 @@ class PrsPipeline(
     val session = ready.session
     private var relayWorker: Thread? = null
     private var keeper: RelayKeeper? = null
+    /** Our IPv6 address was offered, or it is too early for that. */
+    private val sixTold = java.util.concurrent.atomic.AtomicBoolean(true)
 
     init {
         val direct = agentHost.takeIf { it != RELAY_HOST }?.let { StunMsg.parseHostPort("$it:${ready.port}") }
@@ -100,6 +106,7 @@ class PrsPipeline(
             override fun onGone(answered: Boolean) = this@PrsPipeline.onGone(answered)
             override fun onStats(stats: Stats) {
                 kbps = stats.kbps
+                tellSix()
                 stats.rttMs.takeIf { it > 0 }?.let { r ->
                     rttMin = minOf(rttMin, r); rttMax = maxOf(rttMax, r)
                     if (rttLast >= 0) { jitterSum += kotlin.math.abs(r - rttLast); jitterN++ }
@@ -114,6 +121,8 @@ class PrsPipeline(
         }
         receiver = Receiver(sock, Crypt(Base64.decode(ready.key, Base64.DEFAULT), ready.session.toInt()), listener)
         receiver.pathTest = pathProbe
+        sock.relayPaths = relayPaths
+        guestTurn?.let { sock.near = it.near }
         receiver.roams = roams
         receiver.cam264 = cam264
         receiver.camSpare = camSpare
@@ -131,10 +140,30 @@ class PrsPipeline(
             sock.relayLost = k::relayLost
             relayWorker = thread(name = "pcr-turn-start") { try { k.run() } catch (_: InterruptedException) { } }
         }
+        if (remote) startSix()
         thread(name = "pcr-rx", priority = Thread.MAX_PRIORITY) {
             runCatching { audio.prepare() }.onFailure { Log.w(TAG, "Audio preparation failed", it) }
             if (!closed) receiver.run()
         }
+    }
+
+    /** A direct path over IPv4 answers well within 0.4 s; a relay is asked for at 0.7 s. */
+    private fun startSix() {
+        if (!ipv6) return
+        thread(name = "pcr-six") {
+            Thread.sleep(400)
+            sixTold.set(false)
+            // Later ones come with the stream's own reports.
+            for (i in 1..10) { tellSix(); if (closed || sixTold.get()) break; Thread.sleep(300) }
+        }
+    }
+
+    /** No direct way over IPv4 so far: both ends try IPv6 as well. */
+    private fun tellSix() {
+        if (closed || sixTold.get() || !sock.needsDirect() || sixTold.getAndSet(true)) return
+        val c = sock.ownSix()
+        Log.i(TAG, if (c != null) "asks for IPv6" else "no IPv6 here")
+        if (c != null) offer(Msg.StreamCand(c, public = true))
     }
 
     private fun openRelay(relay: RelayInfo?, guestTurn: com.pcremote.remote.TurnServer?) {
@@ -188,7 +217,10 @@ class PrsPipeline(
     }
 
     /** The host's relayed address (`stream.cand` from the host): talk relay-to-relay. */
-    fun addCandidate(c: String) {
+    fun addCandidate(c: String, relays: List<kotlinx.serialization.json.JsonArray> = emptyList()) {
+        if (relays.isNotEmpty()) sock.hostTimes = relays.take(16).mapNotNull { r ->
+            runCatching { (r[0] as kotlinx.serialization.json.JsonPrimitive).content to (r[1] as kotlinx.serialization.json.JsonPrimitive).content.toInt() }.getOrNull()
+        }.toMap()
         val a = StunMsg.parseHostPort(c) ?: return
         Log.i(TAG, "host candidate $c")
         sock.addHostRelay(a)
@@ -278,6 +310,7 @@ class PrsPipeline(
         if (!roams) return
         val move = moves.incrementAndGet()
         offers = emptyList()
+        startSix()
         thread(name = "pcr-moved") {
             fun over() = closed || moves.get() != move
             // The new network can take a moment before it answers.

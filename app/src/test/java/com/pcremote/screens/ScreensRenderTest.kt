@@ -405,6 +405,8 @@ class ScreensRenderTest {
         "mode-gone" to { com.pcremote.modes.ModeScaffold(com.pcremote.R.string.pcr_mode_files, null, {}) {} },
         "mode-remote" to { com.pcremote.modes.RemoteScreen("none") {} },
         "mode-pad" to { com.pcremote.modes.PadScreen("none") {} },
+        "mode-pad-list" to { com.pcremote.ui.components.ReviewHint.open = "pad-layouts"; com.pcremote.modes.PadScreen("none") {} },
+        "mode-sheet-failed" to { com.pcremote.ui.theme.MidnightTheme(dark = true) { Column(Modifier.background(Color(0xFF0B0F14)).padding(12.dp).fillMaxWidth(0.4f)) { com.pcremote.modes.FailedTransfer(com.pcremote.modes.Transfer("a", "$LONG.mkv", true, 9, 3, com.pcremote.modes.Transfer.Status.FAILED)) {} } } },
         "dropdown-mic-settings" to devicesOpen("Microphone"),
         // No dropdown open: the page with both tests as they look then.
         "device-test-on" to deviceTest("on"),

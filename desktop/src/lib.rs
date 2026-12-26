@@ -35,6 +35,8 @@ mod cam;
 mod device_test;
 mod mic;
 mod design;
+mod scripts;
+mod wake;
 mod dialogs;
 mod files;
 pub mod gamepad;
@@ -44,6 +46,9 @@ mod input;
 mod host_cursor;
 mod letterbox;
 mod keys;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod command_key;
+mod layout;
 #[cfg(target_os="linux")]
 mod wayland_keys;
 #[cfg(target_os = "linux")]
@@ -75,6 +80,20 @@ mod tray;
 mod tray;
 #[cfg(any(target_os = "macos", test))]
 mod mac_update;
+#[cfg(any(target_os = "macos", test))]
+mod mac_mouse;
+#[cfg(any(target_os = "macos", test))]
+mod mac_airdrop;
+#[cfg(any(target_os = "macos", test))]
+mod mac_notify;
+#[cfg(any(target_os = "macos", test))]
+mod mac_mic;
+#[cfg(target_os = "macos")]
+mod mac_cursor;
+#[cfg(any(target_os = "macos", test))]
+mod mac_half;
+#[cfg(target_os = "macos")]
+mod mac_menu;
 mod updates;
 mod logs;
 mod sources;
@@ -167,9 +186,24 @@ fn device_text(device: &str, why: String) -> String {
     if why.to_lowercase().contains(&device.to_lowercase()) { why } else { format!("{device}: {why}") }
 }
 
+/// The first of these troubles that was not told yet.
+fn new_trouble(now: [&Option<String>; 2], told: &[String]) -> Option<String> {
+    now.into_iter().flatten().find(|why| !told.contains(why)).cloned()
+}
+
 #[cfg(test)]
 mod text_tests {
     use super::*;
+    #[test]
+    fn each_sound_trouble_is_told_once() {
+        let (host, own) = (Some("Host audio: no output".to_string()), Some("Audio output stopped".to_string()));
+        assert_eq!(new_trouble([&None, &None], &[]), None);
+        let mut told = vec![new_trouble([&host, &own], &[]).unwrap()];
+        assert_eq!(told, ["Host audio: no output"]);
+        told.extend(new_trouble([&host, &own], &told));
+        assert_eq!(told.len(), 2);
+        assert_eq!(new_trouble([&host, &own], &told), None);
+    }
     #[test]
     fn a_kick_names_the_computer() {
         assert_eq!(kick_text(Some("Studio")), "Disconnected by Studio");
@@ -376,6 +410,8 @@ struct App {
     cam: Option<cam::Capture>,
     /// The stream's frames carry 4:4:4 packed.
     full_colour: bool,
+    /// What holds the picture back on the host: "slow", "software" or nothing.
+    host_encoder: String,
     events: Option<mpsc::Receiver<Event>>,
     /// What a stream said before it was switched to, handled before anything newer.
     held_events: Vec<Event>,
@@ -437,7 +473,11 @@ struct App {
     /// The quality the running session was started with.
     asked: switch::Asked,
     /// The host went away and the session is connecting to it again.
-    host_restarted: bool,
+    /// Since when the host is gone and being connected to again.
+    host_restarted: Option<std::time::Instant>,
+    /// Why the host sends no sound, and the sound troubles already told during this stream.
+    host_sound_error: Option<String>,
+    sound_told: Vec<String>,
     /// Send logs: sending now, then the answer, when it came and whether they were sent.
     strip_logs: std::sync::Arc<std::sync::Mutex<(bool, Option<(String, std::time::Instant, bool)>)>>,
     /// Full colour turned off or back on by the host: a short line that fades, like "Logs sent".
@@ -513,6 +553,15 @@ struct App {
     wayland_hooked: bool,
     #[cfg(target_os="macos")]
     mac_keys: mac_keys::Keyboard,
+    #[cfg(target_os="macos")]
+    mac_menu: mac_menu::Menu,
+    #[cfg(target_os="macos")]
+    half: mac_half::Half,
+    #[cfg(target_os="macos")]
+    airdrop: mac_airdrop::AirDrop,
+    /// This stream runs over Wi-Fi with AirDrop's radio up.
+    #[cfg(target_os="macos")]
+    shared_radio: bool,
     #[cfg(target_os="macos")]
     mac_hooked: bool,
     pads: gamepad::Runner,
@@ -676,7 +725,9 @@ impl App {
             show_stream_stats: false,
             strip_logs: Default::default(),
             asked: Default::default(),
-            host_restarted: false,
+            host_restarted: None,
+            host_sound_error: None,
+            sound_told: Vec::new(),
             colour_note: None,
             codec_recheck: None,
             held_events: vec![],
@@ -707,6 +758,7 @@ impl App {
             options,
             displays: vec![],
             full_colour: false,
+            host_encoder: String::new(),
             display: String::new(),
             cursor: (0, 0, false),
             cursor_shape: None,
@@ -731,6 +783,14 @@ impl App {
             wayland_hooked: false,
             #[cfg(target_os="macos")]
             mac_keys: Default::default(),
+            #[cfg(target_os="macos")]
+            mac_menu: Default::default(),
+            #[cfg(target_os="macos")]
+            half: Default::default(),
+            #[cfg(target_os="macos")]
+            airdrop: Default::default(),
+            #[cfg(target_os="macos")]
+            shared_radio: false,
             #[cfg(target_os="macos")]
             mac_hooked: false,
             pads: Default::default(),
@@ -786,13 +846,13 @@ impl App {
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("mic-sources")) {app.stream_menu_open=true;app.menu_page=5;app.mic_asked=true;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("cam-sources")) {app.stream_menu_open=true;app.menu_page=6;}
             app.show_stream_stats=std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("stats"));
-            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("nerds")) {app.stream_menu_open=true;app.menu_page=3;}
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("nerds")) {app.stream_menu_open=true;app.menu_page=3;if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("slow")) {app.host_encoder="slow".into();}}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("pinned")) {app.client.stats_pinned=true;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("bar-closed")) {app.show_stream_stats=false;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("resolution")) {app.menu_page=4;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("audio")) {app.menu_page=3;}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("audio-menu")) {app.stream_menu_open=true;app.menu_page=7;}
-            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("more-menu")) {app.stream_menu_open=true;app.menu_page=8;}
+            if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("more-menu")) {app.stream_menu_open=true;app.menu_page=8;if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("slow")) {app.host_encoder="slow".into();app.client.smooth=true;}}
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("one-display")) {app.displays.truncate(1);}
             // The Display menu as most people see it; with "owned", the sample account's computers under it.
             if std::env::var("SECPAR_REVIEW_PAGE").is_ok_and(|p|p.contains("display-menu")) {app.stream_menu_open=true;app.menu_page=2;}
@@ -817,6 +877,7 @@ impl App {
             if page.contains("eight") {
                 app.displays=(1..=8).map(|i|(i.to_string(),format!("Display {i}{}",if i==3 {" (LG ULTRAGEAR 27GP850-B on the left of the desk, 2560×1440)"} else {""}))).collect();
             }
+            if page.contains("away") {app.host_restarted=Some(Instant::now()-Duration::from_secs(2));}
             // A host too old to say what it offers.
             if page.contains("no-caps") {app.host_caps.clear();app.displays.truncate(1);}
             if page.contains("ask-nearby") {app.nearby_asks=vec![("1".into(),if page.contains("long") {"A tablet with a name that goes on for as long as the system lets it be, eighty".into()} else {"Tablet".into()})];}
@@ -975,6 +1036,7 @@ impl App {
         let options = Options {
             audio: self.client.audio && guest.as_ref().is_none_or(|g|g.allows("audio")),
             chroma444: self.client.full_colour,
+            smooth: self.client.smooth,
             turn: guest.as_ref().and_then(|g| g.turn.clone()),
             audio_sink:Some(self.audio_route.sink()),
             sound_on:Some(audio::audible),
@@ -982,7 +1044,8 @@ impl App {
             clipboard,
             ..self.options.clone()
         };
-        self.asked=switch::Asked::of(&options,options.chroma444);self.host_restarted=false;
+        self.asked=switch::Asked::of(&options,options.chroma444);self.host_restarted=None;
+        self.host_sound_error=None;self.sound_told.clear();self.menu_button_hidden=false;
         self.stream_note=None;self.switch_failed=None;self.colour_note=None;self.resize_wait=None;self.full_colour=false;
         self.held_events.clear();
         self.status = match &guest { Some(g) => format!("Connecting to @{}", g.owner_handle), None => "Connecting".into() };
@@ -1018,6 +1081,14 @@ impl App {
             self.mic_asked=true;
             self.send(Command::Mic(true));
         }
+    }
+    /// Sound that fails says so under the bar, once per stream for each reason: the output is tried
+    /// again every few seconds.
+    fn tell_sound_trouble(&mut self) {
+        if self.texture.is_none() || audio::MUTED.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        let Some(why) = new_trouble([&self.host_sound_error, &self.audio_error], &self.sound_told) else { return };
+        self.sound_told.push(why.clone());
+        self.stream_note = Some((icons::Icon::Audio, why, Instant::now()));
     }
     /// Something about the stream to tell: a line under the bar for a moment, and in the menu.
     fn say(&mut self, icon: icons::Icon, text: String) {
@@ -1303,10 +1374,29 @@ impl App {
         }
         for event in events {
             match event {
-                wayland_keys::Output::Key(vk,down)=>self.send(Command::Input(serde_json::json!({"t":"key","vk":vk,"down":down}))),
+                wayland_keys::Output::Key(vk,down)=>self.send(Command::Input(layout::key(vk,down))),
                 wayland_keys::Output::Escape(action)=>self.escape(ctx,action),
             }
         }
+    }
+    /// Movement may skip the window until its next frame (mac_mouse.rs), except where the window has
+    /// a use for it: at the picture's edge beside a black bar, and over its own controls.
+    #[cfg(target_os="macos")]
+    fn direct_mouse(&mut self,ctx:&egui::Context) {
+        let (Some(picture),Some(area))=(self.video_rect,self.video_area) else {return};
+        if !self.stream_active() || self.stream_menu_open || self.escaped {return;}
+        let way=if self.relative {
+            let host=(self.cursor.0 as i32,self.cursor.1 as i32);
+            if !self.input.captured || letterbox::beside_a_bar(host,self.dimensions,picture,area) {return;}
+            mac_mouse::Way::Locked
+        } else {
+            if !self.pointer_in_video {return;}
+            let button=self.stream_menu_button_bounds.unwrap_or_else(||egui::Rect::from_min_size(egui::pos2(12.,12.),egui::vec2(40.,40.)));
+            let not=[Some(button),self.strip_send_bounds,self.stats_pin_bounds,self.files_panel_bounds].into_iter().flatten().collect();
+            mac_mouse::Way::Over{picture,not}
+        };
+        mac_mouse::install(ctx);
+        mac_mouse::set(way,self.command.as_ref(),self.video_layer);
     }
     /// The macOS event tap: system shortcuts go to the host while the stream has the keyboard.
     #[cfg(target_os="macos")]
@@ -1316,22 +1406,35 @@ impl App {
             keyboard_allowed:self.keyboard_allowed()}.yes();
         #[cfg(feature="ui-review")]
         let wanted=wanted && std::env::var_os("SECPAR_REVIEW_HOOK").is_some();
+        if self.stream_active() && self.focused {layout::look_now_and_then();}
+        self.mac_menu.update(wanted);
+        if !self.stream_active() {self.shared_radio=false;}
+        self.airdrop.update(self.shared_radio && self.client.pause_airdrop,secpar_client::connlog::state_dir,mac_airdrop::ask);
+        video::even_motion(self.client.even_motion);
+        gpu::metal::want(self.client.metal);
+        self.half.update(self.stream_active().then_some(self.dimensions));
+        for message in self.input.command_as_control(self.client.command_as_control) {self.send(Command::Input(message));}
         let before=self.client.mac_keys_allowed;
-        let (active,events,notice)=self.mac_keys.update(wanted,self.client.escape,&mut self.client.mac_keys_allowed,ctx);
+        let (active,events,notice)=self.mac_keys.update(wanted,self.client.escape,self.client.command_as_control,&mut self.client.mac_keys_allowed,ctx);
         if self.client.mac_keys_allowed!=before {self.client.save();}
         if let Some(notice)=notice {self.notice=Some(notice.into());}
         if active!=self.mac_hooked {
             self.mac_hooked=active;
             for message in self.input.keys_to_hook(active){self.send(Command::Input(message));}
         }
+        self.mac_keys_out(ctx,events);
+        // The tap passes keys through when the window stops checking in.
+        if wanted {ctx.request_repaint_after(Duration::from_millis(250));}
+    }
+    /// What the tap took, in order.
+    #[cfg(target_os="macos")]
+    fn mac_keys_out(&mut self,ctx:&egui::Context,events:Vec<keys::Output>) {
         for event in events {
             match event {
-                keys::Output::Key(vk,down)=>self.send(Command::Input(serde_json::json!({"t":"key","vk":vk,"down":down}))),
+                keys::Output::Key(vk,down)=>self.send(Command::Input(layout::key(vk,down))),
                 keys::Output::Escape(action)=>self.escape(ctx,action),
             }
         }
-        // The tap passes keys through when the window stops checking in.
-        if wanted {ctx.request_repaint_after(Duration::from_millis(250));}
     }
     /// Keeps the Windows keyboard hook up exactly while the host should get every key.
     #[cfg(windows)]
@@ -1417,6 +1520,7 @@ impl App {
         if self.command.is_some(){self.ensure_video_decoder(ctx);}
         self.follow_codec_check();
         if let Some(bridge)=&self.clipboard {
+            bridge.share_secrets(self.client.copied_passwords);
             match bridge.poll() {
                 Some(secpar_clipboard::Event::Text(text))=>self.send(Command::Clipboard(text)),
                 Some(secpar_clipboard::Event::Unavailable)=>self.notice=Some("Local clipboard is unavailable".into()),
@@ -1424,6 +1528,7 @@ impl App {
             }
         }
         self.audio_error=self.audio.as_ref().and_then(|audio|audio.problem());
+        self.tell_sound_trouble();
         if let Some(problem)=self.mic.as_ref().and_then(|m|m.problem()) {
             self.mic=None;self.mic_asked=false;self.send(Command::Mic(false));self.say(icons::Icon::Mic,device_text("Microphone",problem));
         }
@@ -1464,7 +1569,7 @@ impl App {
                     }
                 }
                 Event::Status(s) => {
-                    if s==RESTARTED {self.host_restarted=true;}
+                    if s==RESTARTED {self.host_restarted.get_or_insert_with(std::time::Instant::now);}
                     self.status=s;
                 }
                 Event::Caps(caps) => self.host_caps=caps,
@@ -1488,6 +1593,16 @@ impl App {
                 },
                 Event::Managed(on) => { self.managed_stream=on; }
                 Event::Notice(text) => self.say(icons::Icon::Display,text),
+                #[cfg(target_os="macos")]
+                Event::AirDrop{gaps} => {
+                    self.shared_radio=true;
+                    if gaps && !self.client.pause_airdrop && !std::mem::replace(&mut self.client.airdrop_told,true) {
+                        self.client.save();
+                        self.say(icons::Icon::Display,"AirDrop is interrupting the Wi-Fi. A cable helps, or \u{201c}Pause AirDrop\u{201d} in Settings.".into());
+                    }
+                }
+                #[cfg(not(target_os="macos"))]
+                Event::AirDrop{..} => {}
                 Event::Audio{sound,received_at} => {
                     // A covered window may resume with a few old events queued.
                     // Skip stale compressed audio instead of replaying it late.
@@ -1495,16 +1610,17 @@ impl App {
                         if let Some(audio)=self.audio.as_mut(){audio.packet(&sound);}
                     }
                 }
-                Event::AudioUnavailable(error)=>self.notice=Some(format!("Host audio: {error}")),
+                Event::AudioUnavailable(error)=>{let line=format!("Host audio: {error}");self.notice=Some(line.clone());self.host_sound_error=Some(line);},
                 Event::ClipboardUnavailable(error)=>{self.clipboard=None;self.notice=Some(error);},
                 Event::Clipboard(text)=>{if let Some(bridge)=&self.clipboard {bridge.set(text);}},
                 Event::FullColour(on)=>self.full_colour=on,
+                Event::HostEncoder(limit)=>self.host_encoder=limit,
                 Event::ColourNotice(line)=>self.colour_note=Some((line,std::time::Instant::now())),
                 Event::StreamInfo{width,height,fps}=>{
                     let first = self.before_stream.is_none();
                     self.dimensions=[width as usize,height as usize];self.stream_size=self.dimensions;self.stream_fps=fps;self.resize_wait=None;
                     // Back on a restarted host, which knows nothing of what was picked since the start.
-                    if std::mem::take(&mut self.host_restarted) {
+                    if self.host_restarted.take().is_some() {
                         self.ask_quality_again();
                         self.mic=None;if self.mic_asked {self.send(Command::Mic(true));}
                         self.cam=None;if self.cam_asked {self.send(Command::Cam(Some(self.client.cam_height)));}
@@ -1716,6 +1832,8 @@ impl App {
 }
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(target_os="macos")]
+        mac_mouse::set(mac_mouse::Way::Window,None,None);
         // A commit with nothing being composed is plain typing (KDE's virtual keyboard sends every key
         // this way). egui inserts a commit only where the last composition started, so after the
         // first character it dropped the rest; as typed text it goes in at the cursor.
@@ -1840,6 +1958,11 @@ impl eframe::App for App {
         if self.remote_keyboard && !self.input.enabled { self.input.free(); }
         let mut local = Vec::new();
         for event in std::mem::take(&mut raw.events) {
+            #[cfg(target_os="macos")]
+            if self.mac_hooked && matches!(event,UiEvent::PointerButton{pressed:true,..}|UiEvent::MouseWheel{..}) {
+                let keys=self.mac_keys.mouse();
+                self.mac_keys_out(ctx,keys);
+            }
             let hit = |pos:egui::Pos2| self.video_rect.is_some_and(|r| r.contains(pos)) &&
                 ctx.layer_id_at(pos)==self.video_layer;
             match &event {
@@ -1911,6 +2034,8 @@ impl eframe::App for App {
         }
         if self.remote_keyboard {for m in self.input.modifiers(raw.modifiers){self.send(Command::Input(m));}}
         raw.events=local;
+        #[cfg(target_os="macos")]
+        self.direct_mouse(ctx);
     }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.update_inner(ctx);
@@ -2577,7 +2702,7 @@ impl App {
                             let options = &mut self.options;
                             let mut quality = |ui: &mut egui::Ui| {
                                 // One chip with the size and frame rate; it opens the same list as Settings › Client.
-                                let label = client_settings::quality_label(client.width, client.height, client.fps);
+                                let label = if ui.available_width() < 170. { client_settings::resolution_label(client.width, client.height).into() } else { client_settings::quality_label(client.width, client.height, client.fps) };
                                 // Room on the right for a chevron, so the chip reads as a list and not a label.
                                 let chip = ui.add(design::pill(&format!("{label}     "), false).min_size(egui::vec2(0., 30.))).on_hover_text("Stream quality");
                                 icons::paint(ui, icons::Icon::ChevronDown, egui::Rect::from_center_size(egui::pos2(chip.rect.right() - 16., chip.rect.center().y), egui::vec2(12., 12.)), design::c().muted);

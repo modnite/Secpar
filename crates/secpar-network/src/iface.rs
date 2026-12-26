@@ -17,6 +17,14 @@ pub fn local_toward(peer: IpAddr) -> Option<IpAddr> {
     socket.local_addr().ok().map(|a| a.ip())
 }
 
+/// Each network this computer is on: its own address there and the one that reaches everyone.
+pub fn broadcasts() -> Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
+    get_if_addrs::get_if_addrs().unwrap_or_default().into_iter().filter_map(|i| match i.addr {
+        get_if_addrs::IfAddr::V4(a) if !a.ip.is_loopback() => Some((a.ip, a.broadcast.unwrap_or_else(|| (u32::from(a.ip) | !u32::from(a.netmask)).into()))),
+        _ => None,
+    }).collect()
+}
+
 /// The link toward `peer`, as one line: "link: Wi-Fi wlan0, signal -58 dBm, rx 866 Mbps tx 650
 /// Mbps, 5 GHz" or "link: Ethernet eth0, 1000 Mbps". None when nothing could be found.
 pub fn describe_toward(peer: IpAddr) -> Option<String> {

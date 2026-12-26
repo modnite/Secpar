@@ -18,6 +18,17 @@ pub struct Image {
     pub height: u16,
     pub hotspot_x: u16,
     pub hotspot_y: u16,
+    /// Pixels per point, for macOS, whose cursors are sized in points. See [`set_density`].
+    pub density: f32,
+}
+
+thread_local! {
+    static DENSITY: std::cell::Cell<Option<fn(f32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// `set` is called with an image's density before its cursor is made, and with 1 after.
+pub fn set_density(set: fn(f32)) {
+    DENSITY.set(Some(set));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,6 +97,7 @@ pub fn realize(event_loop: &ActiveEventLoop) -> bool {
     let Some((key, image)) = SHARED.with_borrow_mut(|s| s.pending.take()) else {
         return false;
     };
+    let density = image.density;
     let source = match CustomCursor::from_rgba(
         image.rgba,
         image.width,
@@ -104,7 +116,10 @@ pub fn realize(event_loop: &ActiveEventLoop) -> bool {
             return false;
         }
     };
+    let set = DENSITY.get().filter(|_| density > 1.);
+    if let Some(set) = set { set(density); }
     let cursor = event_loop.create_custom_cursor(source);
+    if let Some(set) = set { set(1.); }
     SHARED.with_borrow_mut(|s| {
         s.made.retain(|(k, _)| *k != key);
         s.made.push((key, cursor));

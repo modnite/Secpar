@@ -229,7 +229,7 @@ pub fn clear(id: &str) {
     });
 }
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn clear(_id: &str) {}
+pub fn clear(id: &str) { crate::mac_notify::clear(id); }
 /// A short tag for a request's toast. Older Windows 10 builds take at most 16 characters.
 #[cfg(any(windows, test))]
 fn toast_tag(id: &str) -> String {
@@ -265,7 +265,7 @@ pub fn signal_answered() {}
 #[cfg(not(windows))]
 pub fn take_answered() -> bool { false }
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn show(_alert: Alert, _answers: tokio::sync::mpsc::Sender<crate::account::Command>) {}
+pub fn show(alert: Alert, answers: tokio::sync::mpsc::Sender<crate::account::Command>) { crate::mac_notify::show(alert, answers); }
 
 /// A popup about someone joining or leaving this computer, paired with the window's banner:
 /// [clear] with the same key takes it away when the banner is dismissed.
@@ -362,7 +362,9 @@ pub fn notice_now(title:&str,body:&str) {
     crate::win_native::register_app_id();
     let _=crate::win_native::show_toast(&notice_xml(title,body),None);
 }
-#[cfg(not(windows))]
+#[cfg(target_os="macos")]
+pub fn notice_now(title:&str,body:&str) { crate::mac_notify::plain(title,body); }
+#[cfg(not(any(windows,target_os="macos")))]
 pub fn notice_now(title:&str,body:&str) {
     // notify-send runs in the background on Linux, so this one is waited for.
     let _=std::process::Command::new("notify-send").args(notice_send_args(title,body)).status();

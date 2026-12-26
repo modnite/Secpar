@@ -83,7 +83,14 @@ with tempfile.TemporaryDirectory(prefix="secpar-package-") as temporary:
             dependency = entry.strip().split(" ", 1)[0]
             if not dependency.startswith(("/usr/lib/", "/System/Library/")):
                 raise RuntimeError("Bundle requires an unbundled library: " + dependency)
-        subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app.parent)], check=True)
+        # Our own certificate in release builds (packaging/mac_certificate.sh), so macOS sees the next version as
+        # the same app. "-" ties the app to this one build.
+        identity = os.environ.get("SECPAR_MAC_IDENTITY") or "-"
+        subprocess.run(["codesign", "--force", "--deep", "--timestamp=none", "--sign", identity, str(app.parent)], check=True)
+        if identity != "-":
+            said = subprocess.run(["codesign", "-d", "-r-", str(app.parent)], check=True, capture_output=True, text=True).stdout
+            if f'certificate leaf = H"{identity.lower()}"' not in said:
+                raise SystemExit(f"The app isn't tied to the certificate: {said}")
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app.parent)], check=True)
         # Derive the label from the packaged Mach-O, including cross builds.
         magic, cpu = struct.unpack("<II", binary.read_bytes()[:8])

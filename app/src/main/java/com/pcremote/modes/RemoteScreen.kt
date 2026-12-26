@@ -182,7 +182,7 @@ private fun ColumnScope.RemoteBody(send: (Msg) -> Unit) {
 
 /** Invisible field that forwards soft-keyboard typing to the PC. */
 @Composable
-internal fun TypingField(send: (Msg) -> Unit, bar: KeyboardBarModel, onBarChanged: () -> Unit) {
+internal fun TypingField(send: (Msg) -> Unit, bar: KeyboardBarModel, overStream: Boolean = false, onBarChanged: () -> Unit) {
     val c = LocalMidnight.current
     val focus = remember { FocusRequester() }
     val kb = LocalSoftwareKeyboardController.current
@@ -190,7 +190,10 @@ internal fun TypingField(send: (Msg) -> Unit, bar: KeyboardBarModel, onBarChange
     var value by remember { mutableStateOf(empty) }
     LaunchedEffect(Unit) { focus.requestFocus(); kb?.show() }
     fun key(vk: Int) { bar.key(vk).forEach { send(it.toMsg()) }; onBarChanged() }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    // Over a stream the phone's own keyboard has these keys already; the strip is for a hardware one.
+    @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+    val bare = overStream && androidx.compose.foundation.layout.WindowInsets.isImeVisible
+    Row(Modifier.fillMaxWidth().then(if (bare) Modifier else Modifier.background(c.surface.copy(alpha = if (overStream) 0.9f else 0f)).padding(horizontal = 16.dp, vertical = 8.dp)), verticalAlignment = Alignment.CenterVertically) {
         BasicTextField(
             value = value,
             onValueChange = { nv ->
@@ -208,11 +211,12 @@ internal fun TypingField(send: (Msg) -> Unit, bar: KeyboardBarModel, onBarChange
             keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSend = { key(0x0D); value = empty }),
             modifier = Modifier.weight(1f).focusRequester(focus).height(1.dp),
         )
+        if (bare) return@Row
         KeyCap(R.drawable.lucide_delete) { key(0x08); value = empty }
         Spacer(Modifier.width(8.dp))
         KeyCap(R.drawable.lucide_corner_down_left) { key(0x0D); value = empty }
     }
-    Text(stringResource(R.string.pcr_remote_typing), color = c.textDim, style = MaterialTheme.typography.bodySmall,
+    if (!overStream) Text(stringResource(R.string.pcr_remote_typing), color = c.textDim, style = MaterialTheme.typography.bodySmall,
         modifier = Modifier.padding(horizontal = 16.dp))
 }
 

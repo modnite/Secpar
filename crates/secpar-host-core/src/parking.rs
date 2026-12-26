@@ -10,6 +10,9 @@ use std::time::Duration;
 /// How long a parked stream waits for its device. Clients ride out the same twenty seconds.
 pub const PARK: Duration = Duration::from_secs(20);
 
+/// How long a friend's stream waits. Shorter, because it holds one of the three places.
+pub const PARK_FRIEND: Duration = Duration::from_secs(10);
+
 /// Parked streams of one kind, by device.
 pub struct Parking<T: Send + 'static> {
     slots: Mutex<HashMap<String, (u64, T)>>,
@@ -43,6 +46,10 @@ impl<T: Send + 'static> Parking<T> {
                 expire(v);
             }
         });
+    }
+
+    pub fn has(&self, device: &str) -> bool {
+        self.slots.lock().unwrap().contains_key(device)
     }
 
     /// The device's parked stream, if it is still waiting.

@@ -19,12 +19,14 @@ All integers are big-endian.
   - `w`/`h` is the size the phone wants. The host scales on the GPU, keeps the aspect ratio of the captured display, and reports the final size.
   - Requesting `w`/`h` as 0 means "the display's native size".
   - `"chroma":"444"` asks for full colour (see below). Absent or empty means normal 4:2:0 colour.
+  - `"smooth":true` asks for a smaller picture rather than fewer frames when the host's encoder is too slow for both. Absent means the size asked for stays and the frame rate gives way.
 - `stream.ready` field rules:
   - `session` is a random u32.
   - `key` is a fresh random AES-256 key for this session only. It travels over TLS and nowhere else.
   - `port` is the host's UDP port for this session: 47998 when free (the port UPnP maps for access from anywhere), otherwise any. The agent advertises `stream` in `caps`.
   - `"chroma":"444"` is present when the frames carry full colour; `w`/`h` stay the picture's size.
-  - `colour` (from 4.3.3 hosts) says why full colour is off for a client that asked for it: `bitrate`, `encoder` or `size`. The Windows host sets it at open and on every switch during the stream, the Linux host at start. Clients show a short line when it changes; older clients ignore it.
+  - `encoder` is present when the host's encoder holds the picture back: `"slow"` (it can't keep the frame rate asked for) or `"software"` (no graphics chip encodes, the processor does). It comes and goes with later `stream.ready`s of the same session.
+  - `colour` (from 4.3.3 hosts) says why full colour is off for a client that asked for it: `bitrate`, `encoder` or `size`. Hosts set it at open and on every switch during the stream. Clients show a short line when it changes; older clients ignore it.
 - Full colour (4:4:4) travels as an ordinary 4:2:0 frame twice the picture's height, so any H.264 or HEVC encoder and decoder carries it:
   - luma rows 0 to h−1 hold Y, and rows h to 2h−1 hold Cb at full resolution;
   - the chroma plane (w/2 by h) holds Cr: its first channel is pixel 2x, its second pixel 2x+1.
@@ -41,7 +43,7 @@ All integers are big-endian.
   - The host sends `stream.displays` once streaming starts and after every switch.
   - `stream.display` switches the running stream: same `session`, `port`, `key` and codec, a new `stream.ready` with the new size, then a keyframe. The PC's pointer moves to the centre of the new display. `mouse.pos` maps onto the streamed display.
   - `stream.size` (`{"t":"stream.size","w":1280,"h":720}`) resizes the running stream the same way: a new `stream.ready`, then a keyframe. `w`=`h`=0 is the display's native size. A host that predates it ignores it.
-- `stream.rate` (`{"t":"stream.rate","fps":120,"maxKbps":40000,"chroma":"444"}`) changes the frame rate, bitrate limit and full colour of the running stream. `chroma` is left out for normal colour.
+- `stream.rate` (`{"t":"stream.rate","fps":120,"maxKbps":40000,"chroma":"444"}`) changes the frame rate, bitrate limit and full colour of the running stream. `chroma` is left out for normal colour. `smooth` is as in `stream.start`.
   - Only a host that lists `liverate` in `welcome.caps` takes it. For any other, stop the stream and start it again with the new values.
   - The host answers with a `stream.ready` of the same `session`, `port` and `key` that says what the stream is now. A new frame rate needs the viewer to have the picture to itself; a viewer who shares it keeps the shared rate.
   - Switching full colour doubles or halves the coded height from one keyframe to the next. Tell the two apart by the decoded frame's shape, not by when `stream.ready` arrived.
@@ -162,6 +164,11 @@ The same `dev.start`/`dev.ready`/`dev.stop` exchange with `"kind":"cam"`. The ho
 | `packets` | u16 | packets the report period covers (0: not counted; older clients) |
 | `flags` | u8 | bit 0: the client isn't playing the sound (muted or volume 0), so the host sends no AUDIO packets. Bit 1: the client is on a cable. Bit 2: the client lost packets in the last minute and wants every AUDIO packet to carry the one before it. Absent from older clients |
 
+The host also reads the newest frame the client has. A client notices a missing frame when the next one
+arrives, and before a still screen there is no next one: the picture stayed old for up to half a second.
+When the newest frame sent is another, went out longer ago than a round trip plus 30 ms plus its own time
+on the link, and nothing newer was sent, the host sends it again, once, within the limit for resends.
+
 A host spreads a frame's packets over 3 ms. When the client says it is on a cable, the host is too, and the path is direct on the local network, it goes to 2 ms after 10 s without a lost packet or a late frame, and to 1 ms after 10 s more. The first loss, resend or report with 5 ms or more of network queueing puts it back to 3 ms for the rest of the stream.
 
 ### PROBE and connection setup
@@ -186,12 +193,12 @@ A host spreads a frame's packets over 3 ms. When the client says it is on a cabl
 - Floor 2 Mbps. Still queueing at the floor for 3 s, the stream steps down one resolution notch (1080 → 900 → 720 → 540) and tells the phone with a new `stream.ready`, keeping the same `session`, `port` and `key`.
 
 ### Several viewers
-- Each viewer has its own encoder, up to three. When the host can't encode them all in time, the two with the closest bitrates share one, and a viewer gets its own again when somebody leaves.
+- Each viewer has its own encoder, up to three. When the host can't encode them all in time, the two with the closest bitrates share one, and a viewer gets its own again when somebody leaves. It also gets its own again when the encoders have had half of each frame's time free for 30 seconds with one more counted in. If that lasts under a minute, the next try waits twice as long, at most 10 minutes.
 - Viewers outside the local network take turns: their frames start one after another within a frame's time instead of together, so they don't fill the upload's queue in one burst. A viewer whose frames shrink below eight packets keeps its place for a second. Larger frames to these viewers leave up to 1.5 ms earlier. Viewers on the local network don't wait.
 - A client asks for a refresh sweep as soon as a request for lost packets has gone unanswered for a round trip and a quarter (at least 60 ms, at most 200 ms), not only when it gives the frame up. When three or more frames already wait behind a lost one, it asks for a key frame instead, which is quicker. Above 100 ms of round trip, and for two minutes after a request went unanswered, the second request follows the first after 40 ms, unless packets queue on the way.
 - Resends through a relay leave on their own thread. Live video, input and reports don't wait for them.
 - A NACK for packets the host no longer has is answered with a refresh or a key frame at once. So is one that would take resends past half the bitrate, or a fifth while the link may be full (saved up over half a second): there they only add to the queue.
-- A viewer left alone gets the size and frame rate it asked for when it joined.
+- With its own encoder, a viewer has the size and frame rate it asked for, also when it changes them while others watch. The host still captures the screen once. Two viewers who share an encoder both get the picture of whoever joined first; the other gets its own picture once it has an encoder alone, with a new `stream.ready`. On a Linux host whose driver gives no picture for a second size, everyone gets the first one's.
 
 ## Packet priority
 

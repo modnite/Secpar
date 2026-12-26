@@ -57,7 +57,7 @@ impl Host {
         });
         // The same device back within a few seconds of its control connection dropping (a relay
         // or Wi-Fi blip) picks up the stream it left running, instead of starting a new one.
-        let parked = if gate.is_none() { Parked::take(device) } else { None };
+        let parked = Parked::take(device);
         let (rect, pads, stream, screen, notify, (mic, cam)) = match parked {
             Some(p) => {
                 crate::log::line("stream: the device is back; its stream carries on");
@@ -102,7 +102,7 @@ impl Handlers for Host {
     }
 
     fn caps(&self) -> Vec<String> {
-        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe", "liverate", "latecand", "camspare", "roam"].map(String::from).to_vec();
+        let mut c: Vec<String> = ["input", "power", "media", "files", "clip", "thumb", "net", "stream", "unlock", "fsbrowse", "fsbatch", "pathprobe", "relaypaths", "ipv6", "liverate", "latecand", "camspare", "roam"].map(String::from).to_vec();
         if crate::pen::available() {
             c.push("pen".into());
         }
@@ -147,8 +147,24 @@ impl Handlers for Host {
     }
 
     fn guest_session(&self, gate: &Gate, guest: &str, out: Outbox) -> Option<Box<dyn Session>> {
-        Some(self.build(&format!("guest:{guest}"), out, Some(gate.clone())))
+        Some(self.build(&friend_device(guest), out, Some(gate.clone())))
     }
+
+    fn guest_kept(&self, guest: &str) -> bool {
+        PARKED.has(&friend_device(guest))
+    }
+
+    fn guest_gone(&self, guest: &str) {
+        if let Some(p) = Parked::take(&friend_device(guest)) {
+            crate::log::line("stream: the friend did not come back; stream ended");
+            std::thread::spawn(move || p.end());
+        }
+    }
+}
+
+/// The name a friend's streams and controllers go by.
+fn friend_device(guest: &str) -> String {
+    format!("guest:{guest}")
 }
 
 pub struct HostSession {
@@ -367,10 +383,18 @@ impl Drop for HostSession {
         toggle(&mut self.thumb, false, || unreachable!());
         // A stream outlives its control connection for a few seconds: the video and input travel on
         // their own UDP path, and a relay blip ended the phone's stream while it was still flowing
-        // (owner, 2026-12-11). An explicit stream.stop has already cleared it. Friends' streams end.
-        if self.gate.is_none() {
+        // (owner, 2026-12-11). An explicit stream.stop has already cleared it. A friend's is kept
+        // too when their app can come back, for a shorter time and without input meanwhile.
+        let wait = match &self.gate {
+            None => Some(secpar_host_core::parking::PARK),
+            Some(g) => g.away().then_some(secpar_host_core::parking::PARK_FRIEND),
+        };
+        if let Some(wait) = wait {
             if let Some(stream) = self.stream.take() {
-                Parked::park(&self.device, Parked { stream, screen: self.screen.take(), pads: self.pads.clone(), rect: self.rect.clone(), notify: self.notify.clone(), mic: self.mic.clone(), cam: self.cam.clone() });
+                if let Some(p) = self.pads.lock().unwrap().as_mut().filter(|_| self.gate.is_some()) {
+                    p.rest();
+                }
+                Parked::park(&self.device, Parked { stream, screen: self.screen.take(), pads: self.pads.clone(), rect: self.rect.clone(), notify: self.notify.clone(), mic: self.mic.clone(), cam: self.cam.clone() }, wait);
                 return;
             }
         }
@@ -397,9 +421,9 @@ static PARKED: std::sync::LazyLock<secpar_host_core::parking::Parking<Parked>> =
 static RUNNING: std::sync::LazyLock<secpar_host_core::parking::Running> = std::sync::LazyLock::new(Default::default);
 
 impl Parked {
-    fn park(device: &str, p: Parked) {
-        crate::log::line(&format!("stream: control connection dropped; keeping the stream for {} s", secpar_host_core::parking::PARK.as_secs()));
-        PARKED.park(device, p, secpar_host_core::parking::PARK, |p: Parked| {
+    fn park(device: &str, p: Parked, wait: std::time::Duration) {
+        crate::log::line(&format!("stream: control connection dropped; keeping the stream for {} s", wait.as_secs()));
+        PARKED.park(device, p, wait, |p: Parked| {
             crate::log::line("stream: the device did not come back; stream ended");
             p.end();
         });
@@ -433,7 +457,7 @@ impl Session for HostSession {
     fn on_msg(&mut self, m: ClientMsg) -> Option<ServerMsg> {
         // The old connection may only have been noticed dead after this one opened: its stream is
         // parked by now, and this session takes it on its first message.
-        if self.stream.is_none() && self.gate.is_none() {
+        if self.stream.is_none() {
             if let Some(p) = Parked::take(&self.device) {
                 crate::log::line("stream: the device is back; its stream carries on");
                 *p.notify.lock().unwrap() = self.out.clone();
@@ -517,7 +541,7 @@ impl Session for HostSession {
                 }
                 None
             }
-            ClientMsg::StreamStart { w, h, fps, codecs, max_kbps, audio, cands, display, chroma, late_cands } => {
+            ClientMsg::StreamStart { w, h, fps, codecs, max_kbps, audio, cands, display, chroma, late_cands, smooth } => {
                 self.stream = None; // a restart from this phone replaces its stream
                 // The virtual display exists only while someone streams: added before capture starts.
                 let (virtual_on, size) = {
@@ -539,7 +563,7 @@ impl Session for HostSession {
                 let (w,h,fps)=crate::engine::session::quality_limit(&self.store.lock().unwrap().config().max_quality,w,h,fps);
                 let display = if display.is_empty() { self.store.lock().unwrap().config().display.clone() } else { display };
                 let encoder=self.store.lock().unwrap().config().encoder.clone();
-                let p = Params { w, h, fps, codecs, max_kbps, encoder, audio, cands, public, display, gate: self.gate.clone(), rect: self.rect.clone(), chroma444: chroma == "444", mic: self.mic.clone(), cam: self.cam.clone(), device: self.device.clone(), late_cands };
+                let p = Params { w, h, fps, codecs, max_kbps, encoder, audio, cands, public, display, gate: self.gate.clone(), rect: self.rect.clone(), chroma444: chroma == "444", smooth, mic: self.mic.clone(), cam: self.cam.clone(), device: self.device.clone(), late_cands };
                 let to = self.notify.clone();
                 let notify: crate::engine::session::Notify = Arc::new(move |m| {
                     let out = to.lock().unwrap().clone();
@@ -580,7 +604,7 @@ impl Session for HostSession {
                 }
                 None
             }
-            ClientMsg::StreamRate { fps, max_kbps, chroma } => {
+            ClientMsg::StreamRate { fps, max_kbps, chroma, smooth } => {
                 let (fps, max_kbps) = (if fps == 0 { 60 } else { fps }, if max_kbps == 0 { 20000 } else { max_kbps });
                 let (profile, cap_games) = {
                     let store = self.store.lock().unwrap();
@@ -591,13 +615,18 @@ impl Session for HostSession {
                     if cap_games {
                         s.cap_games(fps);
                     }
-                    s.set_rate(crate::engine::session::Rate { fps, max_kbps, chroma444: chroma == "444" });
+                    s.set_rate(crate::engine::session::Rate { fps, max_kbps, chroma444: chroma == "444", smooth });
                 }
                 None
             }
             ClientMsg::StreamCand { c, public } => {
                 if let (Some(s), Ok(a)) = (&self.stream, c.parse::<std::net::SocketAddr>()) {
                     crate::log::line(&format!("stream: phone {} {a}", if public { "public address" } else { "candidate" }));
+                    if a.is_ipv6() {
+                        let out = self.out.clone();
+                        s.meet_over_six(a, move |c| { out.send(ServerMsg::StreamCand { c: c.to_string(), public: true, session: None, relays: vec![] }); });
+                        return None;
+                    }
                     if public {
                         s.add_public(a);
                         return None;
@@ -613,7 +642,7 @@ impl Session for HostSession {
                             tell: Arc::new(move |relayed| {
                                 if let Some(sh) = told.upgrade() {
                                     sh.punch(std::iter::empty());
-                                    out.send(ServerMsg::StreamCand { c: relayed.to_string(), public: false, session: None });
+                                    out.send(ServerMsg::StreamCand { c: relayed.to_string(), public: false, session: None, relays: secpar_host_core::relay::times() });
                                 }
                             }),
                             note: crate::log::line,

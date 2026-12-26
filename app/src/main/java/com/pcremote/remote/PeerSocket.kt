@@ -5,6 +5,7 @@ import com.pcremote.prs.Transport
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.SocketException
@@ -22,14 +23,15 @@ import kotlin.concurrent.thread
  */
 class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport {
     private val sock = DatagramSocket().apply { receiveBufferSize = 4 shl 20; sendBufferSize = 1 shl 20 }
-    private val prs = ArrayBlockingQueue<Triple<ByteArray, InetSocketAddress, Boolean>>(1024)
+    private val prs = ArrayBlockingQueue<Triple<ByteArray, InetSocketAddress, Int>>(1024)
     private val discarded = java.util.concurrent.atomic.AtomicInteger()
     private val pending = ConcurrentHashMap<String, CompletableFuture<StunMsg>>()
     @Volatile private var targets: List<InetSocketAddress> = emptyList()
     @Volatile private var hostRelays: Set<InetSocketAddress> = emptySet()
     @Volatile private var peer: InetSocketAddress? = null
     @Volatile private var lastFrom: InetSocketAddress? = null
-    @Volatile private var lastRelayed = false
+    /** How the last packet came: straight (0), through our relay (1) or the one beside it (2). */
+    @Volatile private var lastVia = 0
     /** The peer's packets come through our TURN relay, so ours go back that way. */
     @Volatile var viaRelay = false; private set
     @Volatile private var path = 0
@@ -72,17 +74,20 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     private fun dispatch(buf: ByteArray, n: Int, from: InetSocketAddress) {
             val first = buf[0].toInt() and 0xFF
             when {
-                first in 0x40..0x7F && from == turn?.server -> turn?.unwrap(buf, n)?.let { (data, peerAddr) -> offer(data, peerAddr, true) }
+                first in 0x40..0x7F && via(from) > 0 -> relay(via(from))?.unwrap(buf, n)?.let { (data, peerAddr) -> offer(data, peerAddr, via(from)) }
                 first <= 0x03 -> StunMsg.decode(buf, n)?.let { m ->
-                    val relayed = if (from == turn?.server) turn?.onIndication(m) else null
-                    if (relayed != null) offer(relayed.first, relayed.second, true) else pending.remove(key(m.txid))?.complete(m)
+                    val relayed = relay(via(from))?.onIndication(m)
+                    if (relayed != null) offer(relayed.first, relayed.second, via(from)) else pending.remove(key(m.txid))?.complete(m)
                 }
-                else -> offer(buf.copyOf(n), from, false)
+                else -> offer(buf.copyOf(n), from, 0)
             }
     }
 
-    private fun offer(b: ByteArray, from: InetSocketAddress, relayed: Boolean) {
-        val item = Triple(b, from, relayed)
+    private fun via(from: InetSocketAddress) = when (from) { turn?.server -> 1; second?.server -> 2; else -> 0 }
+    private fun relay(via: Int) = when (via) { 1 -> turn; 2 -> second; else -> null }
+
+    private fun offer(b: ByteArray, from: InetSocketAddress, via: Int) {
+        val item = Triple(b, from, via)
         if (!prs.offer(item)) { if (prs.poll() != null) discarded.incrementAndGet(); prs.offer(item) }
     }
     override fun backlog() = prs.size
@@ -202,6 +207,7 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     fun dropRelay() {
         val old = synchronized(this) { relayRound++; relayAddress = null; turn.also { turn = null } }
         old?.drop()
+        synchronized(this) { second.also { second = null } }?.drop()
         tls?.close(); tls = null
     }
 
@@ -238,9 +244,9 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     }
 
     override fun receive(buf: ByteArray, timeoutMs: Int): Int {
-        val (b, from, relayed) = prs.poll(timeoutMs.toLong(), TimeUnit.MILLISECONDS) ?: return -1
+        val (b, from, via) = prs.poll(timeoutMs.toLong(), TimeUnit.MILLISECONDS) ?: return -1
         lastFrom = from
-        lastRelayed = relayed
+        lastVia = via
         b.copyInto(buf)
         return b.size
     }
@@ -249,13 +255,21 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     override fun confirm() {
         val f = lastFrom ?: return
         if (peer != null && System.nanoTime() < holdUntilNs) return
-        val relayed = lastRelayed
+        val relayed = lastVia > 0
         // The search went out through the relay as well, and a host that heard that copy last answers
         // there: the direct path that answered keeps the stream while the host follows it.
         if (searching) { searching = false; if (!relayed) holdUntilNs = System.nanoTime() + 2_000_000_000L }
         _route.value = if (relayed || f in hostRelays) "Relay" else "Direct"
         if (f != peer || relayed != viaRelay) { runCatching { Log.i(TAG, "peer ${if (peer == null) "found" else "moved"}: $f${if (relayed) " (relay)" else ""}") }; peer = f; viaRelay = relayed; path++; marksPath() }
     }
+
+    /** No direct way so far: nothing answers, or only a relay does. */
+    fun needsDirect() = peer == null || relayed()
+
+    /** This device's address for a direct way over IPv6. Null: it has none that may be told. The socket takes both kinds. */
+    fun ownSix(): String? = runCatching {
+        DatagramSocket().use { s -> s.connect(TOWARD_SIX); s.localAddress as? Inet6Address }
+    }.getOrNull()?.takeIf(::mayTell)?.let { "[${it.hostAddress!!.substringBefore('%')}]:${sock.localPort}" }
 
     private fun relayed() = viaRelay || peer in hostRelays
 
@@ -270,14 +284,76 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
         val to = peer ?: return
         beforeRelay()
         moveTo(to, relay = true)
-        Log.i(TAG, "switched to the relay: it answered faster")
+        Log.i(TAG, "switched to the relay")
     }
 
-    override fun directPaths() = if (relayed()) targets.filter { it !in hostRelays } else emptyList()
+    override fun farPeer() = peer?.takeIf { otherPathReady() && remote() }
+
+    override fun directPaths(): List<InetSocketAddress> {
+        if (second != null && System.nanoTime() > secondUntilNs) closeSecond()
+        return if (relayed()) targets.filter { it !in hostRelays } else emptyList()
+    }
+
+    /** Another relay beside ours, to see if the way over it is shorter. Tried once a stream. */
+    @Volatile private var second: TurnClient? = null
+    private var secondAddress: InetSocketAddress? = null
+    @Volatile private var secondUntilNs = 0L
+    private var secondTried = false
+    /** Our round trips to the community relays, and the computer's. */
+    @Volatile var near: List<Pair<TurnServer, Int>> = emptyList()
+    @Volatile var hostTimes: Map<String, Int> = emptyMap()
+    /** The computer answers each test the way it came (`relaypaths`). */
+    @Volatile var relayPaths = false
+
+    private fun closeSecond() { synchronized(this) { second.also { second = null } }?.close() }
+
+    override fun relayedWays(): List<com.pcremote.prs.Way> {
+        val p = peer ?: return emptyList()
+        if (!relayPaths || !relayed()) return emptyList()
+        val now = com.pcremote.prs.Way(p, if (viaRelay) 1 else 0)
+        return targets.flatMap { a ->
+            if (a in hostRelays) listOf(com.pcremote.prs.Way(a, 0))
+            else if (!TurnClient.isPublicV4(a)) emptyList()
+            else listOfNotNull(turn?.let { 1 }, second?.takeIf { secondAddress != null }?.let { 2 }).map { com.pcremote.prs.Way(a, it) }
+        }.filter { it != now }.take(8)
+    }
+
+    override fun sendWay(b: ByteArray, way: com.pcremote.prs.Way) { if (way.via == 0) rawSend(b, way.to) else relay(way.via)?.send(b, way.to) }
+
+    override fun lastWay() = lastFrom?.let { com.pcremote.prs.Way(it, lastVia) }
+
+    override fun switchWay(way: com.pcremote.prs.Way) {
+        // What is still on its way through the relay before gets here first, then that one closes.
+        if (way.via == 2) synchronized(this) {
+            val old = turn
+            turn = second ?: return; relayAddress = secondAddress
+            second = old; secondAddress = null; secondUntilNs = System.nanoTime() + 3_000_000_000L
+        }
+        if (way.via > 0) beforeRelay()
+        moveTo(way.to, relay = way.via > 0)
+        Log.i(TAG, "switched to a shorter way: ${way.to}${if (way.via > 0) " (relay)" else ""}")
+    }
+
+    override fun considerRelay(currentMs: Int) {
+        if (secondTried || !relayPaths || turn == null) return
+        val t = RelayPick.nearer(near, hostTimes, currentMs)?.takeIf { InetSocketAddress(it.host, it.port) != turn?.server } ?: return
+        secondTried = true
+        thread(name = "pcr-turn-second") {
+            val c = TurnClient(this, InetSocketAddress(t.host, t.port), t.user, t.pass)
+            val round = synchronized(this) { relayRound }
+            // Its answers are recognised by their own numbers; relayed packets come later.
+            val at = c.allocate()
+            val ok = synchronized(this) {
+                (at != null && !closed && turn != null && round == relayRound).also { if (it) { second = c; secondAddress = at; secondUntilNs = System.nanoTime() + 20_000_000_000L } }
+            }
+            Log.i(TAG, "relay ${t.host} beside ours: ${if (ok) "open" else "not open"}")
+            if (ok) c.permit(targets) else c.close()
+        }
+    }
 
     override fun sendDirect(b: ByteArray, to: InetSocketAddress) = rawSend(b, to)
 
-    override fun directSource() = lastFrom.takeIf { !lastRelayed && it !in hostRelays }
+    override fun directSource() = lastFrom.takeIf { lastVia == 0 && it !in hostRelays }
 
     override fun switchDirect(to: InetSocketAddress) {
         moveTo(to, relay = false)
@@ -287,7 +363,7 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     private fun moveTo(to: InetSocketAddress, relay: Boolean) {
         peer = to; viaRelay = relay; path++; marksPath()
         holdUntilNs = System.nanoTime() + 2_000_000_000L
-        _route.value = if (relay) "Relay" else "Direct"
+        _route.value = if (relay || to in hostRelays) "Relay" else "Direct"
     }
 
     override fun lost(): Boolean {
@@ -302,6 +378,7 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
 
     override fun close() {
         closed = true
+        closeSecond()
         turn?.close()
         tls?.close()
         sock.close()
@@ -310,6 +387,16 @@ class PeerSocket(private val stunServer: InetSocketAddress? = null) : Transport 
     companion object {
         private const val TAG = "PcrPeer"
         val CLOUDFLARE_STUN get() = runCatching { InetSocketAddress(ipv4(java.net.InetAddress.getAllByName("stun.cloudflare.com").toList()), 3478) }.getOrNull()
+
+        /** Any address out there: the system shows which of its own it would send from. Nothing is sent. */
+        private val TOWARD_SIX get() = InetSocketAddress(java.net.InetAddress.getByName("2606:4700:4700::1111"), 53)
+
+        /** A public address, not of a tunnel, and not made from the network card's number, which stays the same everywhere. */
+        internal fun mayTell(a: Inet6Address): Boolean {
+            val b = a.address.map { it.toInt() and 0xFF }
+            val tunnel = (b[0] == 0x20 && b[1] == 0x02) || (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0)
+            return b[0] shr 5 == 1 && !tunnel && !(b[11] == 0xFF && b[12] == 0xFE)
+        }
 
         /** Hosts are reached over IPv4, and Android lists IPv6 first: asked there, the server sees an address nobody can use. */
         internal fun ipv4(all: List<java.net.InetAddress>) = all.firstOrNull { it is Inet4Address } ?: all.first()

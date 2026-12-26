@@ -128,6 +128,7 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut guest: Option<(Arc<guest::GuestAdmission>, guest::Pass)> = None;
+    let mut returned = None;
     let device = match first {
         Some(ClientMsg::Pair { otp, device, .. }) => {
             let device: String = device.trim().chars().take(40).collect();
@@ -194,6 +195,7 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
                             pc,
                             caps: ctx.handlers.caps(),
                             locked: ctx.handlers.locked(),
+                            back: None,
                         },
                     )
                     .await
@@ -208,9 +210,15 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
                 Err(code) => return fail(&mut ws, code, "this device is not paired").await,
             }
         }
-        Some(ClientMsg::Guest { grant, device }) => match admit_guest(&ctx, &grant).await {
-            Ok((adm, pass)) => {
-                pass.gate.set_device(&device);
+        Some(ClientMsg::Guest { grant, device, keep, back }) => match admit_or_return(&ctx, &grant, &back).await {
+            Ok((adm, pass, link)) => {
+                if link.is_none() {
+                    pass.gate.set_device(&device);
+                    if keep {
+                        pass.gate.may_return(base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, crate::files::random_id()));
+                    }
+                }
+                returned = link;
                 let pc = ctx.handlers.pc_info().await;
                 let pc = crate::proto::PcInfo { macs: Vec::new(), user: String::new(), ..pc };
                 let welcome = ServerMsg::Welcome {
@@ -218,6 +226,7 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
                     pc,
                     caps: guest::caps(&ctx.handlers.caps(), &pass.gate),
                     locked: false,
+                    back: pass.gate.return_word().map(String::from),
                 };
                 if !send(&mut ws, &welcome).await {
                     pass.gate.close();
@@ -254,7 +263,7 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
                 return fail(&mut ws, "guest_refused", "This PC does not accept friends yet.").await;
             };
             let session: Box<dyn Session> = Box::new(Filtered { inner, gate: pass.gate.clone(), ctx: ctx.clone(), guest_id: pass.guest.clone() });
-            let link = Link::start(ctx.clone(), adm.clone(), pass);
+            let link = returned.unwrap_or_else(|| Link::start(ctx.clone(), adm.clone(), pass));
             (session, None, Some(link), Some(pass.gate.clone()))
         }
     };
@@ -287,6 +296,7 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
                 fail(&mut ws, "guest_ended", guest_reason(reason)).await;
                 break;
             },
+            _ = async { gate.as_ref().unwrap().left().await }, if gate.is_some() => break,
             f = next_frame(&mut inc, ctx.idle) => {
                 let reply = match f {
                     None => break,
@@ -343,8 +353,31 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
         }
     }
     drop(registration);
+    // A friend's stream waits a few seconds for its control connection, as the owner's does. A gate
+    // that is closed (removed, locked, ended by the owner) keeps nothing.
+    if let Some(g) = gate.filter(|g| g.is_open() && g.return_word().is_some()) {
+        g.set_away(true);
+    }
     drop(session); // releases held keys/buttons, stops subscriptions
-    drop(link); // closes the gate, stops the lease watcher
+    if let (Some(link), Some((admission, pass))) = (link, guest) {
+        if pass.gate.away() && ctx.handlers.guest_kept(&pass.guest) {
+            return guest::keep(&ctx, guest::Kept { admission, pass, link });
+        }
+        drop(link); // closes the gate, stops the lease watcher
+    }
+}
+
+type Admitted = (Arc<guest::GuestAdmission>, guest::Pass, Option<Link>);
+
+/// A friend with a new grant, or one coming back to a stream that was kept.
+async fn admit_or_return(ctx: &Arc<Ctx>, grant: &str, back: &str) -> Result<Admitted, (&'static str, String)> {
+    if back.is_empty() {
+        return admit_guest(ctx, grant).await.map(|(adm, pass)| (adm, pass, None));
+    }
+    match guest::returning(ctx, back).await {
+        Some(k) => Ok((k.admission, k.pass, Some(k.link))),
+        None => Err(("guest_refused", "This session ended.".into())),
+    }
 }
 
 /// Every online and local check for a friend, then consumes the grant. Order matters: the grant
@@ -365,15 +398,17 @@ async fn admit_guest(ctx: &Arc<Ctx>, grant: &str) -> Result<(Arc<guest::GuestAdm
         return refuse("locked", "This PC is locked.");
     }
     // A card preview gives way to a real connection, of the same friend or of another.
+    // So does a stream kept for a friend who is away, but only to a real connection.
+    let real = !pass.gate.is_preview();
     let mut evicted = false;
     if ctx.guest.has(&pass.guest) {
-        if !ctx.guest.evict_preview(Some(&pass.guest)) {
+        if !ctx.guest.evict_idle(Some(&pass.guest), real) {
             return refuse("busy", "You are already connected to this PC.");
         }
         evicted = true;
     }
     if ctx.guest.count() >= guest::MAX_FRIENDS && !evicted {
-        if !ctx.guest.evict_preview(None) {
+        if !ctx.guest.evict_idle(None, real) {
             return refuse("busy", "Three friends are already connected.");
         }
         evicted = true;
@@ -448,6 +483,7 @@ mod guest_tests {
         seen: Arc<Mutex<Vec<&'static str>>>,
         locked: AtomicBool,
         gates: Mutex<Vec<Gate>>,
+        gone: Mutex<Vec<String>>,
     }
     impl Handlers for Host {
         fn pc_info(&self) -> BoxFut<PcInfo> {
@@ -469,6 +505,12 @@ mod guest_tests {
             self.gates.lock().unwrap().push(gate.clone());
             Some(Box::new(Recorder(self.seen.clone())))
         }
+        fn guest_kept(&self, _: &str) -> bool {
+            true
+        }
+        fn guest_gone(&self, guest: &str) {
+            self.gone.lock().unwrap().push(guest.into());
+        }
     }
 
     struct Rig {
@@ -487,7 +529,7 @@ mod guest_tests {
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
         let account = crate::account::Account::linked_for_test(&server.uri());
         let admission = guest::GuestAdmission::with_timing(account, Duration::from_millis(20), Duration::from_millis(60));
-        let host = Arc::new(Host { admission, seen: Default::default(), locked: AtomicBool::new(false), gates: Default::default() });
+        let host = Arc::new(Host { admission, seen: Default::default(), locked: AtomicBool::new(false), gates: Default::default(), gone: Default::default() });
         let ctx = Arc::new(Ctx {
             store: Arc::new(Mutex::new(Store)),
             relay_url: None,
@@ -563,7 +605,7 @@ mod guest_tests {
         }
     }
     fn start() -> ClientMsg {
-        ClientMsg::StreamStart { w: 0, h: 0, fps: 0, codecs: vec![], max_kbps: 0, audio: false, cands: vec![], display: String::new(), chroma: String::new(), late_cands: false }
+        ClientMsg::StreamStart { w: 0, h: 0, fps: 0, codecs: vec![], max_kbps: 0, audio: false, cands: vec![], display: String::new(), chroma: String::new(), late_cands: false, smooth: false }
     }
 
     #[tokio::test]
@@ -631,6 +673,112 @@ mod guest_tests {
         };
         assert_eq!(access["off"], serde_json::json!(["keyboard", "mouse"]));
         assert_eq!(access["on"], serde_json::json!([]));
+    }
+
+    /// A streaming friend whose app can come back; what it says to do so.
+    async fn streaming_friend(r: &Rig) -> (Conn, String) {
+        let mut c = connect(&r.ctx);
+        c.say(serde_json::json!({"t":"guest","grant":token(),"keep":true})).await;
+        let back = c.next().await.unwrap()["back"].as_str().expect("a word to come back with").to_string();
+        (c, back)
+    }
+
+    #[tokio::test]
+    async fn a_friend_comes_back_to_a_kept_stream_and_types_only_then() {
+        let r = rig("full", "always", true).await;
+        let (c, back) = streaming_friend(&r).await;
+        let gate = r.host.gates.lock().unwrap()[0].clone();
+        assert!(gate.keyboard());
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(gate.view() && gate.away() && !gate.keyboard() && !gate.mouse(), "the picture goes on, input doesn't");
+        assert!(r.ctx.guest.has(&guest_id(0)));
+        let mut again = connect(&r.ctx);
+        again.say(serde_json::json!({"t":"guest","grant":"used up","keep":true,"back":back})).await;
+        assert_eq!(again.next().await.unwrap()["back"], back.as_str());
+        assert!(gate.keyboard() && !gate.away());
+        assert!(r.host.gates.lock().unwrap()[1].same(&gate), "the stream's own gate goes on");
+        assert!(r.host.gone.lock().unwrap().is_empty());
+        // The old connection still looked open to the host this time.
+        let mut third = connect(&r.ctx);
+        third.say(serde_json::json!({"t":"guest","grant":"used up","keep":true,"back":back})).await;
+        assert_eq!(third.next().await.unwrap()["t"], "welcome");
+        assert!(again.next().await.is_none(), "the older connection ends");
+    }
+
+    #[tokio::test]
+    async fn a_kept_stream_ends_with_the_friends_permission() {
+        let r = rig("full", "always", true).await;
+        let (c, back) = streaming_friend(&r).await;
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        r.ctx.guest.close_one(&guest_id(0), "owner");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*r.host.gone.lock().unwrap(), [guest_id(0)]);
+        assert!(!r.ctx.guest.any());
+        let mut again = connect(&r.ctx);
+        again.say(serde_json::json!({"t":"guest","grant":token(),"keep":true,"back":back})).await;
+        assert_eq!(again.next().await.unwrap()["code"], "guest_refused");
+    }
+
+    #[tokio::test]
+    async fn a_friend_who_was_removed_meanwhile_does_not_come_back() {
+        let r = rig("full", "always", true).await;
+        let (c, back) = streaming_friend(&r).await;
+        r.server.reset().await;
+        friends(&r.server, "full", "always").await;
+        lease(&r.server, false).await;
+        drop(c);
+        let mut again = connect(&r.ctx);
+        again.say(serde_json::json!({"t":"guest","grant":"","keep":true,"back":back})).await;
+        assert_eq!(again.next().await.unwrap()["code"], "guest_refused");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!r.ctx.guest.any());
+    }
+
+    #[tokio::test]
+    async fn an_older_app_ends_its_stream_with_the_connection() {
+        let r = rig("full", "always", true).await;
+        let mut c = connect(&r.ctx);
+        c.say(serde_json::json!({"t":"guest","grant":token()})).await;
+        assert!(c.next().await.unwrap().get("back").is_none());
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!r.ctx.guest.any());
+    }
+
+    #[tokio::test]
+    async fn a_kept_stream_gives_its_place_to_a_real_connection_not_to_a_preview() {
+        let r = rig("full", "always", true).await;
+        let (c, _) = streaming_friend(&r).await;
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!r.ctx.guest.evict_idle(Some(&guest_id(0)), false));
+        let mut again = connect(&r.ctx);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let (fresh, _) = signed(|_, c| {
+            c["sub"] = guest_id(0).into();
+            c["jti"] = request_id(1).into();
+            c["aud"] = COMPUTER.into();
+            c["iat"] = now.into();
+            c["exp"] = (now + 30).into();
+            c["permissions"] = serde_json::json!(["keyboard", "view"]);
+        });
+        r.server.reset().await;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../../cloud/accounts/test/fixtures/guest-grant.json")).unwrap();
+        Mock::given(method("GET")).and(path("/.well-known/jwks.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "keys": fixture["keys"] })))
+            .mount(&r.server).await;
+        friends(&r.server, "full", "always").await;
+        for n in [0u8, 1] {
+            Mock::given(method("GET")).and(path(format!("/v1/host/requests/{}", request_id(n))))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                    {"id":request_id(n),"guest":guest_id(0),"approved":["keyboard","view"],"state":"claimed","expires":1,"active":true})))
+                .mount(&r.server).await;
+        }
+        again.say(serde_json::json!({"t":"guest","grant":fresh,"keep":true})).await;
+        assert_eq!(again.next().await.unwrap()["t"], "welcome");
+        assert_eq!(*r.host.gone.lock().unwrap(), [guest_id(0)], "the kept stream made room");
     }
 
     #[tokio::test]

@@ -68,7 +68,7 @@ pub fn run(cmd: Cmd) {
     com();
     let transport = |vk: u16, f: fn(&GsmtcSession) -> windows::core::Result<bool>| {
         if !session().is_some_and(|s| f(&s).unwrap_or(false)) {
-            SendInputEmitter.emit(&[Ev::Key { vk, down: true }, Ev::Key { vk, down: false }]);
+            SendInputEmitter.emit(&[Ev::Key { vk, down: true, pos: None }, Ev::Key { vk, down: false, pos: None }]);
         }
     };
     match cmd {

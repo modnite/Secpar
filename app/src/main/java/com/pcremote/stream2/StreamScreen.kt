@@ -115,7 +115,7 @@ fun StreamScreen(
             pcName = session.pc.name; connecting = session.pc.name
             sizeW = settings.resolution.first; sizeH = settings.resolution.second
             this.shareClipboard = settings.shareClipboard; audioOn = settings.playHostAudio
-            fullColour = settings.fullColour; statsPinned = settings.statsPinned
+            fullColour = settings.fullColour; smooth = settings.smooth; statsPinned = settings.statsPinned
             decoder = settings.decoder; codec = settings.codec
             hevcDecoder = runCatching { "hevc" in CodecPicker.supported() }.getOrDefault(true)
             fps = settings.frameRate; bitrateMbps = settings.bitrateMbps; matchSoundMs = settings.matchSoundMs
@@ -133,7 +133,6 @@ fun StreamScreen(
         }
     }
     toolbar.computers = if (front) switch?.others.orEmpty() else emptyList()
-    toolbar.switching = switch?.connecting?.takeIf { front }
     LaunchedEffect(front, switch?.failed) {
         if (front) switch?.failed?.let { toolbar.notice = it; switch.failedShown() }
     }
@@ -215,6 +214,8 @@ fun StreamScreen(
                 } },
                 guestTurn = com.pcremote.guest.GuestSessions.find(session.pc.id)?.turn,
                 pathProbe = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("pathprobe") == true,
+                relayPaths = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("relaypaths") == true,
+                ipv6 = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("ipv6") == true,
                 camSpare = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("camspare") == true,
                 roams = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("roam") == true,
                 cam264 = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("cam264") == true,
@@ -265,6 +266,11 @@ fun StreamScreen(
     var rideOver by remember { mutableStateOf(false) }
     LaunchedEffect(reconnecting, attempt) { rideOver = false; if (reconnecting) { delay(RIDE_OUT_MS); rideOver = true } }
     val riding = reconnecting && !rideOver && pipe != null
+    // The picture may stand still while the connection is made again: say so, but not for a blink.
+    var reconnectShown by remember { mutableStateOf(false) }
+    LaunchedEffect(riding) { reconnectShown = false; if (riding) { delay(1000); reconnectShown = true } }
+    val reconnectText = stringResource(R.string.pcr_conn_reconnecting)
+    toolbar.switching = when { !front -> null; reconnectShown && riding -> reconnectText; else -> switch?.connecting }
     var wasOnline by remember { mutableStateOf(false) }
     LaunchedEffect(agent) { if (agent is AgentState.Online) wasOnline = true }
     lost = if (front) connectionFailure(agent, wasOnline, rideOver)?.let { StreamUi.Failed(it, "") } else null
@@ -316,8 +322,10 @@ fun StreamScreen(
             if (m is Msg.Access) AccessNotice.of(m)?.let { toolbar.notice = it }
             if (m is Msg.StreamCand) {
                 val of = m.session
-                if (!m.public) pipe?.addCandidate(m.c)
-                else if (of != null) {
+                if (!m.public) pipe?.addCandidate(m.c, m.relays)
+                // Its IPv6 address, in answer to ours: only the running stream asked for it.
+                else if (of == null) pipe?.addPublic(m.c)
+                else {
                     if (hostPublic.size >= 16) hostPublic.removeAt(0)
                     hostPublic.add(of to m.c)
                     pipe?.takeIf { it.session == of }?.addPublic(m.c)
@@ -340,6 +348,7 @@ fun StreamScreen(
     val stats by remember(pipe) { pipe?.stats ?: MutableStateFlow(com.pcremote.prs.Stats()) }.collectAsState()
     val streaming = ui as? StreamUi.Streaming
     toolbar.connected = streaming != null
+    toolbar.hostSlow = streaming?.hostEncoder == "slow"
     toolbar.connecting = if (streaming == null && ui is StreamUi.Connecting) session.pc.name else null
     toolbar.link = if (stats.lossPct > 5f || stats.rttMs > 80) LinkState.POOR else LinkState.GOOD
     val route by remember(pipe) { pipe?.route ?: MutableStateFlow("Connecting") }.collectAsState()
@@ -387,7 +396,7 @@ fun StreamScreen(
         val (decoded, drawn) = pipe?.frameRates() ?: (-1f to -1f)
         StripStats(it.w, it.h, it.fps, route, 0, stats.kbps, stats.fps, pipe?.decoderName.orEmpty(),
             decoded, drawn, pipe?.fullColour == true,
-            if (stats.kbps > 0 || stats.fps > 0) stats.downLossPct else -1f, stats.upLossPct)
+            if (stats.kbps > 0 || stats.fps > 0) stats.downLossPct else -1f, stats.upLossPct, it.hostEncoder)
     }
     // Until the first stats sample the bar says it is waiting, as the desktop does.
     toolbar.perfText = strip?.takeIf { stats.kbps > 0 || stats.fps > 0 }?.let(::compactText).orEmpty()
@@ -631,6 +640,11 @@ fun StreamScreen(
                 settings.fullColour = on; if (on) settings.fullColourRetry()
                 moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
                 currentController.setFullColour(on)
+            }
+            override fun setSmooth(on: Boolean) {
+                settings.smooth = on
+                moving.set(true); scope.launch { kotlinx.coroutines.delay(3_000); moving.set(false) }
+                currentController.setSmooth(on)
             }
             override fun setDecoder(preference: String) {
                 settings.decoder = preference
@@ -877,21 +891,21 @@ fun StreamScreen(
         }
         if (!inPip) com.pcremote.modes.NearbyAskBanner(session.conn, Modifier.align(Alignment.TopCenter).padding(top = 56.dp, start = 12.dp, end = 12.dp))
         if (!inPip && toolbar.keyboardOpen && streaming != null) {
-            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(c.surface.copy(alpha = 0.9f))) {
-                TypingField(send, toolbar.bar) { toolbar.barTick++ }
+            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
+                TypingField(send, toolbar.bar, overStream = true) { toolbar.barTick++ }
             }
         }
         val failure = (ui as? StreamUi.Failed) ?: lost
         LaunchedEffect(failure != null, front) { if (front) onFailure(failure != null) }
         failure?.let { f ->
             if (!front) { LaunchedEffect(f) { onBack() }; return@let }
-            Failure(f, retry = {
+            com.pcremote.ui.theme.MidnightTheme(dark = true, accent = LocalMidnight.current.accentChoice, customAccent = LocalMidnight.current.customAccent) { Failure(f, retry = {
                 attempt++
                 if (agent !is AgentState.Online) {
                     rideOver = false; wasOnline = false
                     scope.launch { session.conn.hello(session.pc.token, android.os.Build.MODEL) }
                 }
-            }, back = onBack)
+            }, back = onBack) }
         }
     }
 }
@@ -993,7 +1007,7 @@ private fun request(ctx: Context, settings: SettingsModel): StreamRequest {
     val (rw, rh) = settings.resolution
     val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
     val cellular = cm?.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) == true
-    return StreamRequest(rw, rh, settings.frameRate, SettingsModel.requestKbps(settings.bitrateMbps, cellular, rw, rh, settings.frameRate), settings.playHostAudio, fullColour = settings.fullColour)
+    return StreamRequest(rw, rh, settings.frameRate, SettingsModel.requestKbps(settings.bitrateMbps, cellular, rw, rh, settings.frameRate), settings.playHostAudio, fullColour = settings.fullColour, smooth = settings.smooth)
 }
 
 @Composable

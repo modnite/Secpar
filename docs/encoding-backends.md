@@ -38,6 +38,7 @@ with a key frame, with a wait between: 1 s for a deep cut, 5 s for a small one a
 The older runtime can wait without end when it is closed with a frame the GPU never finished, so the bridge
 closes such an encoder on its own thread and the stream goes on with a new one.
 `scripts/test-quick-sync-bridge.sh` runs the bridge on Linux against a simulated runtime with those rules.
+`scripts/check-quick-sync-driver.ps1` compares the bridge with an earlier release's on a real Intel PC.
 
 An encoder that fails twice in a row is replaced by FFmpeg's for the same GPU. When the graphics driver
 restarts, the host opens the screen and every encoder again, for up to 15 seconds. A second restart
@@ -49,6 +50,23 @@ results are collected afterwards, so they work side by side on the GPU instead o
 after another. Bitrate and, on NVENC, frame rate change on the running encoder; the
 others reopen for a new frame rate. Going to or from full colour reopens that
 viewer's encoder only.
+
+When encoding takes longer than a frame, colour gives first (mixed streams, then full colour), then
+gradual refresh, then the frame rate, which follows what the encoder reaches. With "Prefer smooth
+motion" on for every viewer the picture shrinks a step before the rate drops. All of it comes back once
+there is room, later after each relapse. What a picture took is kept per graphics chip, driver and format
+in `encoders.json` for a week, so the next stream starts where the last one ended up and skips formats
+that are too slow there. A format that failed in two runs of the host is skipped for a week too.
+
+A viewer joining a slow encoder shares it from the start instead of getting one of its own.
+
+Linux hosts do the same with two differences. The frame rate has no step of its own, because the queue
+before the encoder already leaves out frames it has no time for. An encoder counts as slow only when
+frames go missing, since VA encoders work on two pictures at once. A change of size or colour opens a
+new encoder there, so automatic ones stop while enough are left for changes a person asks for.
+
+Without any working graphics encoder the processor encodes H.264 with OpenH264, at most 1280x720 and
+30 pictures a second. It is never tried before the graphics chips.
 
 The implementation follows the pinned the reference host revision recorded in
 `scripts/encoder-deps.lock.json`, including its Windows hardware-frame setup and

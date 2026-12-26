@@ -6,7 +6,8 @@
 use super::faults::{after_decode, create_may_pass, Reaction};
 use crate::picture::Picture;
 use secpar_stream::frame::Codec;
-use std::{ffi::c_void, ptr, sync::{Arc, Mutex}};
+use super::overlap::{Flight, Overlap, MOST};
+use std::{ffi::c_void, ptr, sync::{Arc, Condvar, Mutex}, time::{Duration, Instant}};
 
 type OSStatus = i32;
 type CFTypeRef = *const c_void;
@@ -68,6 +69,7 @@ extern "C" {
         image_attributes: CFDictionaryRef, callback: *const OutputCallbackRecord, out: *mut VTDecompressionSessionRef) -> OSStatus;
     fn VTDecompressionSessionDecodeFrame(session: VTDecompressionSessionRef, sample: CMSampleBufferRef, flags: u32,
         frame_refcon: *mut c_void, info_out: *mut u32) -> OSStatus;
+    fn VTDecompressionSessionWaitForAsynchronousFrames(session: VTDecompressionSessionRef) -> OSStatus;
     fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
     fn VTSessionSetProperty(session: *mut c_void, key: CFStringRef, value: CFTypeRef) -> OSStatus;
     fn VTIsHardwareDecodeSupported(codec: u32) -> u8;
@@ -119,19 +121,42 @@ pub fn hevc_in_hardware() -> bool {
 #[derive(Default)]
 struct Slot { status: OSStatus, picture: Option<Picture>, dropped: bool }
 
-extern "C" fn on_output(refcon: *mut c_void, _frame: *mut c_void, status: OSStatus, flags: u32, image: CVImageBufferRef, _pts: CMTime, _duration: CMTime) {
-    // SAFETY: refcon is the Box<Mutex<Slot>> owned by the session's Hardware, alive until invalidate.
-    let slot = unsafe { &*(refcon as *const Mutex<Slot>) };
-    let mut slot = slot.lock().unwrap();
+/// The stream a picture belongs to and when the host captured it.
+#[derive(Clone, Copy, Default)]
+pub struct Job { pub generation: u64, pub capture_us: u64 }
+type Show = Arc<dyn Fn(Job, Picture) + Send + Sync>;
+const ASYNCHRONOUS: u32 = 1;
+
+/// What the callback works with: `slot` for a picture decoded by itself, the rest for overlapping ones.
+#[derive(Default)]
+struct Out { slot: Mutex<Slot>, flight: Mutex<Flight<Job>>, landed: Condvar, show: Mutex<Option<Show>> }
+
+/// SAFETY: `image` is valid for the call.
+unsafe fn picture(image: CVImageBufferRef) -> Option<Picture> {
+    if crate::gpu::interop_usable() { Surface::take(image) } else { None }
+        .map(|surface| Picture::on_gpu(surface.size, Arc::new(surface)))
+        .or_else(|| read_nv12(image))
+}
+
+extern "C" fn on_output(refcon: *mut c_void, frame: *mut c_void, status: OSStatus, flags: u32, image: CVImageBufferRef, _pts: CMTime, _duration: CMTime) {
+    // SAFETY: refcon is the Box<Out> owned by the session's Hardware, alive until invalidate, which
+    // comes after the last overlapping picture.
+    let out = unsafe { &*(refcon as *const Out) };
+    if !frame.is_null() {
+        // SAFETY: the image buffer is valid for the duration of the callback.
+        let picture = if status == 0 && !image.is_null() { unsafe { picture(image) } } else { None };
+        let job = out.flight.lock().unwrap().land(frame as usize, status == 0, picture.is_some());
+        out.landed.notify_one();
+        let show = out.show.lock().unwrap().clone();
+        if let (Some(job), Some(picture), Some(show)) = (job, picture, show) { show(job, picture); }
+        return;
+    }
+    let mut slot = out.slot.lock().unwrap();
     slot.status = status;
     slot.dropped = flags & FRAME_DROPPED != 0;
     if status == 0 && !image.is_null() {
         // SAFETY: the image buffer is valid for the duration of the callback.
-        slot.picture = unsafe {
-            if crate::gpu::interop_usable() { Surface::take(image) } else { None }
-                .map(|surface| Picture::on_gpu(surface.size, Arc::new(surface)))
-                .or_else(|| read_nv12(image))
-        };
+        slot.picture = unsafe { picture(image) };
     }
 }
 
@@ -211,17 +236,57 @@ pub struct Hardware {
     format: CMFormatDescriptionRef,
     parameter_sets: Vec<Vec<u8>>,
     codec: Codec,
-    slot: Box<Mutex<Slot>>,
+    out: Box<Out>,
+    overlap: Overlap,
     hardware: bool,
 }
 impl Hardware {
     pub fn open() -> Self {
         Self { session: ptr::null_mut(), format: ptr::null(), parameter_sets: Vec::new(), codec: Codec::H264,
-            slot: Box::default(), hardware: false }
+            out: Box::default(), overlap: Overlap::default(), hardware: false }
     }
     /// True once a session exists and VideoToolbox reports it runs on the media engine or GPU.
     pub fn accelerated(&self) -> bool { self.hardware }
+    /// Where overlapping pictures go, from VideoToolbox's own threads.
+    pub fn show_with(&mut self, show: impl Fn(Job, Picture) + Send + Sync + 'static) { *self.out.show.lock().unwrap() = Some(Arc::new(show)); }
+    /// Pictures come through `show_with` and not from `decode_next`.
+    pub fn overlapping(&self) -> bool { self.overlap.on() }
+    /// Waits for every overlapping picture. Returns whether one failed.
+    fn land(&mut self) -> bool {
+        if self.out.flight.lock().unwrap().len() > 0 && !self.session.is_null() {
+            // SAFETY: an open session. The callbacks have returned when this does.
+            unsafe { VTDecompressionSessionWaitForAsynchronousFrames(self.session); }
+        }
+        self.out.flight.lock().unwrap().clear()
+    }
+    /// Like `decode`, with up to three pictures at once where one at a time is nearly too slow.
+    /// `alone`: the frame builds on a lost one, so its result matters now.
+    pub fn decode_next(&mut self, codec: Codec, bytes: &[u8], job: Job, fps: u32, alone: bool) -> Result<Option<Picture>, Failure> {
+        if self.overlap.on() {
+            if !alone && !self.out.flight.lock().unwrap().failed() {
+                match self.hand_over(codec, bytes, Some(job)) {
+                    Ok(_) => return Ok(None),
+                    Err(e) => { self.land(); self.overlap.stop(true); return Err(e); }
+                }
+            }
+            let failed = self.land();
+            self.overlap.stop(failed);
+            if failed {
+                secpar_client::connlog::note("video", "decoder", "one picture at a time again", 0);
+                self.close();
+                self.parameter_sets.clear();
+                return Err(Failure::Invalid);
+            }
+        }
+        let began = Instant::now();
+        let decoded = self.decode(codec, bytes);
+        if self.hardware && !alone && matches!(decoded, Ok(Some(_))) && self.out.show.lock().unwrap().is_some() && self.overlap.took(began.elapsed(), fps) {
+            secpar_client::connlog::note("video", "decoder", "up to 3 pictures at once", 0);
+        }
+        decoded
+    }
     fn close(&mut self) {
+        self.land();
         unsafe {
             if !self.session.is_null() { VTDecompressionSessionInvalidate(self.session); CFRelease(self.session); }
             if !self.format.is_null() { CFRelease(self.format); }
@@ -251,7 +316,7 @@ impl Hardware {
             let attr_keys = [kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferOpenGLCompatibilityKey];
             let attr_values = [number, shared, kCFBooleanTrue];
             let attributes = CFDictionaryCreate(kCFAllocatorDefault, attr_keys.as_ptr(), attr_values.as_ptr(), 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-            let record = OutputCallbackRecord { callback: on_output, refcon: &*self.slot as *const Mutex<Slot> as *mut c_void };
+            let record = OutputCallbackRecord { callback: on_output, refcon: &*self.out as *const Out as *mut c_void };
             let mut session = ptr::null_mut();
             let status = VTDecompressionSessionCreate(kCFAllocatorDefault, format, spec, attributes, &record, &mut session);
             CFRelease(spec);
@@ -278,7 +343,9 @@ impl Hardware {
     }
     /// Decodes one access unit synchronously. Ok(None): no picture for this unit (dropped or
     /// still waiting for parameter sets).
-    pub fn decode(&mut self, codec: Codec, bytes: &[u8]) -> Result<Option<Picture>, Failure> {
+    pub fn decode(&mut self, codec: Codec, bytes: &[u8]) -> Result<Option<Picture>, Failure> { self.hand_over(codec, bytes, None) }
+    /// With `job`, returns once the decoder has the frame and no more than three are in it.
+    fn hand_over(&mut self, codec: Codec, bytes: &[u8], job: Option<Job>) -> Result<Option<Picture>, Failure> {
         if codec == Codec::Av1 { return Err(Failure::Device); }
         let units = units(bytes);
         let sets: Vec<Vec<u8>> = units.iter().filter(|u| is_parameter_set(codec, unit_type(codec, u))).map(|u| u.to_vec()).collect();
@@ -295,7 +362,11 @@ impl Hardware {
             sample.extend_from_slice(unit);
         }
         if sample.is_empty() { return Ok(None); }
-        *self.slot.lock().unwrap() = Slot::default();
+        if job.is_some() {
+            let flight = self.out.flight.lock().unwrap();
+            let (flight, waited) = self.out.landed.wait_timeout_while(flight, Duration::from_secs(1), |f| f.len() >= MOST).unwrap();
+            if waited.timed_out() || flight.failed() { return Err(Failure::Invalid); }
+        } else { *self.out.slot.lock().unwrap() = Slot::default(); }
         let status = unsafe {
             let mut block = ptr::null_mut();
             let status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, ptr::null_mut(), sample.len(), kCFAllocatorDefault,
@@ -308,12 +379,16 @@ impl Hardware {
             CFRelease(block);
             if status != 0 || buffer.is_null() { return Err(Failure::Device); }
             let mut info = 0u32;
-            // Synchronous: the output callback has run when this returns.
-            let status = VTDecompressionSessionDecodeFrame(self.session, buffer, 0, ptr::null_mut(), &mut info);
+            let number = job.map_or(0, |job| self.out.flight.lock().unwrap().leave(job));
+            // By itself: the output callback has run when this returns.
+            let status = VTDecompressionSessionDecodeFrame(self.session, buffer, if job.is_some() { ASYNCHRONOUS } else { 0 }, number as *mut c_void, &mut info);
+            // Refused, so no callback comes for it.
+            if status != 0 && job.is_some() { let mut flight = self.out.flight.lock().unwrap(); flight.land(number, false, false); }
             CFRelease(buffer);
             status
         };
-        let mut slot = self.slot.lock().unwrap();
+        if job.is_some() { return if status == 0 { Ok(None) } else { Err(Failure::Invalid) }; }
+        let mut slot = self.out.slot.lock().unwrap();
         // The call's own status first, then the frame's.
         let status = if status != 0 { status } else { slot.status };
         match after_decode(status) {
@@ -366,5 +441,29 @@ mod tests {
             }
         }
         assert!(pictures >= 4, "VideoToolbox decoded {pictures} of 5 frames");
+    }
+    #[test]
+    fn overlapping_pictures_all_come_in_order() {
+        use openh264::{encoder::Encoder, formats::{RgbSliceU8, YUVBuffer}};
+        let rgb: Vec<u8> = (0..320 * 240).flat_map(|i| [(i % 256) as u8, 120, 40]).collect();
+        let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (320, 240)));
+        let mut encoder = Encoder::new().unwrap();
+        let mut hardware = Hardware::open();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let to = seen.clone();
+        hardware.show_with(move |job, picture| { assert_eq!(picture.shown_size(), [320, 240]); to.lock().unwrap().push(job.capture_us); });
+        let packets: Vec<Vec<u8>> = (0..40).map(|_| encoder.encode(&yuv).unwrap().to_vec()).collect();
+        assert!(matches!(hardware.decode(Codec::H264, &packets[0]), Ok(Some(_))));
+        // A picture that took a second: no stream has that long.
+        for _ in 0..60 { hardware.overlap.took(Duration::from_secs(1), 60); }
+        assert!(hardware.overlapping());
+        for (n, packet) in packets.iter().enumerate().skip(1) {
+            assert!(matches!(hardware.decode_next(Codec::H264, packet, Job { generation: 1, capture_us: n as u64 }, 60, false), Ok(None)), "{n}");
+        }
+        assert!(!hardware.land());
+        assert_eq!(*seen.lock().unwrap(), (1..40).collect::<Vec<u64>>());
+        // A damaged frame ends it, and the next key frame starts again.
+        let _ = hardware.decode_next(Codec::H264, &[0, 0, 0, 1, 0x65, 0xFF, 0xFF, 0xFF], Job::default(), 60, false);
+        drop(hardware);
     }
 }
