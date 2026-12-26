@@ -119,8 +119,8 @@ static void judge(Encoder* e, const char* what, unsigned codec, unsigned w, unsi
         q.push_back(10 * std::log10(255.0 * 255.0 * l.size() / std::max<double>(double(sum), 1.0)));
     });
     auto mean = [&](size_t from, size_t to) { double sum = 0; to = std::min(to, q.size()); for (size_t i = from; i < to; i++) sum += q[i]; return to > from ? sum / double(to - from) : 0; };
-    printf("quality %s %s p%u %u kbps: %.2f dB, first second %.2f, then %.2f, last %.2f, %.0f kbps, %zu pictures, mark %016llx, error %d %d\n", what, names[codec], preset, kbps,
-        mean(0, 9999), mean(0, 60), mean(60, 9999), mean(180, 9999), ::kbps(r, 0), q.size(), static_cast<unsigned long long>(mark), r.error, why);
+    printf("quality %s %s p%u %u kbps: %.2f dB, first second %.2f, then %.2f, last %.2f, %.0f kbps, largest %zu KB, %zu pictures, mark %016llx, error %d %d\n", what, names[codec], preset, kbps,
+        mean(0, 9999), mean(0, 60), mean(60, 9999), mean(180, 9999), ::kbps(r, 0), [&] { size_t m = 0; for (size_t i = 1; i < r.pics.size(); i++) m = std::max(m, r.pics[i].d.size()); return m / 1000; }(), q.size(), static_cast<unsigned long long>(mark), r.error, why);
     secpar_qsv_close(e); drop(src);
 }
 static void quality(unsigned codec, unsigned w, unsigned h, unsigned preset, unsigned kbps) {
@@ -314,6 +314,11 @@ int main(int argc, char** argv) {
 #ifndef OLD
     if (on("variants")) for (unsigned p : {1u, 4u}) if (argc < 3 || unsigned(atoi(argv[2])) == p) for (unsigned k : {3000u, 5000u, 8000u, 20000u}) variants(p, k);
     if (on("kept")) { int k = 0; const int only = argc > 2 ? atoi(argv[2]) : -1; for (unsigned p : {1u, 4u}) for (auto [refs, forget] : {std::pair{1u, false}, {2u, false}, {2u, true}, {3u, false}, {3u, true}, {4u, false}}) if (k++ == only || only < 0) kept(p, refs, forget); }
+    // Bigger H.264 buffers where there are bits to spare.
+    if (on("buffers")) for (unsigned p : {1u, 4u}) for (unsigned k : {8000u, 12000u, 16000u, 20000u, 30000u, 50000u}) for (unsigned frames : {4u, 6u, 8u, 12u}) {
+        mfxStatus q, i; char what[20]; snprintf(what, sizeof what, "%u frames", frames);
+        judge(custom(1, 1920, 1080, true, [&](Encoder& e) { e.par.mfx.BufferSizeInKB = static_cast<mfxU16>(k * frames / 60 / 8); e.par.mfx.InitialDelayInKB = static_cast<mfxU16>(k * 2 / 60 / 8); }, &q, &i, k, p), what, 1, 1920, 1080, p, k);
+    }
     if (on("band")) for (unsigned c : {1u, 2u}) for (bool low : {true, false}) for (unsigned n : {30u, 120u}) band(c, 1920, 1080, low, n);
     // One at a time (0 to 7) when a number follows: one that hangs the GPU ends its process.
     int at = 0; const int one = argc > 2 ? atoi(argv[2]) : -1;
