@@ -70,6 +70,8 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    secpar_desktop::settle_copies();
     // One Secpar per machine: a second launch shows the running window instead.
     #[cfg(target_os = "linux")]
     if !secpar_desktop::instance_linux::acquire() {

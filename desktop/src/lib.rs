@@ -14,6 +14,8 @@ pub use account::answer_link;
 pub fn notice(title: &str, body: &str) { alerts::notice_now(title, body); }
 /// Finishes a portable copy's last update, or takes it back if it was cut off.
 pub fn settle_portable_files() { updates::settle_portable_files(); }
+#[cfg(target_os = "linux")]
+pub fn settle_copies() { updates::settle_copies(); }
 mod card;
 mod awake;
 mod window_life;

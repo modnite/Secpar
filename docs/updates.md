@@ -9,6 +9,21 @@ SHA-256 come from that one release on GitHub. If the website or that release doe
 asks GitHub for its release list, as it did up to 4.4.0. Checks run on start, every hour, and on
 coming back to the app after 15 minutes. Nothing installs until someone presses Install.
 
+## The Arch package beside an AppImage
+
+A menu entry in `~/.local/share/applications` hides the package's entry of the same name, and the
+sign-in entry names whichever copy it was turned on in. A computer that had the AppImage first could
+so install the package, then open the old AppImage, and each copy updated only itself. Now:
+
+- The package takes both entries over when it is opened, even while an old copy still runs.
+- An AppImage opens the package instead when the package is as new or newer. If the package is older,
+  the AppImage updates the package.
+- "Start in tray" stays on through all of this. Its entry is put back if it is missing, and moves to
+  the copy in use when the one it names is gone.
+
+The AppImage file itself is left alone. On Windows the hosting service opens the tray from its own
+folder, so there is no entry to go stale.
+
 ## Downloads
 
 `crates/secpar-update` holds the code the desktop app and the Windows host share; Android has the
