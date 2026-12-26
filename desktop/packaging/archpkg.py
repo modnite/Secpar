@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory(prefix="secpar-archpkg-") as temp:
     shutil.copy2(ROOT/"assets/branding/secpar-icon.png", work/"com.secpar.desktop.png")
     shutil.copy2(ROOT/"LICENSE.txt", work/"Secpar-GPL-3.0.txt")
     shutil.copy2(ROOT/"assets/icons/lucide/LICENSE", work/"Lucide-ISC.txt")
-    (work/"com.secpar.desktop.desktop").write_text("[Desktop Entry]\nType=Application\nName=Secpar\nExec=secpar-desktop\nIcon=com.secpar.desktop\nStartupWMClass=secpar-desktop\nTerminal=false\nCategories=Network;RemoteAccess;\n")
+    (work/"com.secpar.desktop.desktop").write_text("[Desktop Entry]\nType=Application\nName=Secpar\nExec=/usr/bin/secpar-desktop\nIcon=com.secpar.desktop\nStartupWMClass=secpar-desktop\nTerminal=false\nCategories=Network;RemoteAccess;\n")
     # Virtual controllers: the person at the seat may create uinput (Xbox 360) and uhid (DualShock 4,
     # DualSense) devices, and uhid loads at boot.
     (work/"60-secpar-controllers.rules").write_text(

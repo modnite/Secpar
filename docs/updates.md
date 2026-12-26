@@ -9,6 +9,14 @@ SHA-256 come from that one release on GitHub. If the website or that release doe
 asks GitHub for its release list, as it did up to 4.4.0. Checks run on start, every hour, and on
 coming back to the app after 15 minutes. Nothing installs until someone presses Install.
 
+## The Arch package beside an AppImage
+
+A menu entry in `~/.local/share/applications` hides the package's entry of the same name, and the
+sign-in entry names whichever copy it was turned on in. A computer that had the AppImage first could
+so install the package, then open the old AppImage, and each copy updated only itself. Now the
+package takes both entries over when it starts, and an AppImage on a computer with the package
+updates the package. The AppImage file itself is left alone.
+
 ## Downloads
 
 `crates/secpar-update` holds the code the desktop app and the Windows host share; Android has the

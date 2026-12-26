@@ -76,7 +76,10 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    secpar_desktop::settle_portable_files();
+    {
+        secpar_desktop::settle_portable_files();
+        secpar_desktop::settle_package_entries();
+    }
     #[cfg(not(windows))]
     secpar_desktop::crash::install();
     // Connection timing log, so a slow connection can be read off a file.

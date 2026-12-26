@@ -99,12 +99,7 @@ fn quality_limit(profile: &str, w: u32, h: u32, fps: u32) -> (u32, u32, u32) {
 /// Opens Secpar in the tray at sign-in, through the desktop's autostart folder. The entry runs
 /// the AppImage itself (or this executable outside one).
 fn login_entry(on: bool) -> std::io::Result<()> {
-    let folder = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
-        .ok_or_else(|| std::io::Error::other("no home folder"))?
-        .join("autostart");
-    let file = folder.join("com.secpar.desktop.desktop");
+    let file = login_file()?;
     if !on {
         return match std::fs::remove_file(&file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -119,11 +114,45 @@ fn login_entry(on: bool) -> std::io::Result<()> {
     if program.chars().any(|c| c.is_control() || matches!(c, '"' | '\\' | '`' | '$' | '%')) {
         return Err(std::io::Error::other("path needs quoting"));
     }
-    std::fs::create_dir_all(&folder)?;
-    std::fs::write(
-        file,
-        format!("[Desktop Entry]\nType=Application\nName=Secpar\nExec=\"{program}\" --hidden\nIcon=com.secpar.desktop\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"),
-    )
+    if let Some(folder) = file.parent() { std::fs::create_dir_all(folder)?; }
+    std::fs::write(file, login_text(program))
+}
+fn login_file() -> std::io::Result<std::path::PathBuf> {
+    Ok(std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+        .ok_or_else(|| std::io::Error::other("no home folder"))?
+        .join("autostart/com.secpar.desktop.desktop"))
+}
+fn login_text(program: &str) -> String {
+    format!("[Desktop Entry]\nType=Application\nName=Secpar\nExec=\"{program}\" --hidden\nIcon=com.secpar.desktop\nTerminal=false\nX-GNOME-Autostart-enabled=true\n")
+}
+/// Whether `text` is an entry [login_entry] wrote for a program other than `program`. One somebody
+/// edited is theirs.
+fn opens_another(text: &str, program: &str) -> bool {
+    text.lines().find_map(|l| l.strip_prefix("Exec=\"")?.strip_suffix("\" --hidden"))
+        .is_some_and(|other| other != program && text == login_text(other))
+}
+/// The sign-in entry names the copy that was running when it was turned on. An installed package
+/// calls this so that the entry opens the package, not an AppImage used before it.
+pub fn login_entry_opens_this() {
+    let (Ok(file), Ok(program)) = (login_file(), std::env::current_exe()) else { return };
+    let Ok(text) = std::fs::read_to_string(file) else { return };
+    if program.to_str().is_some_and(|p| opens_another(&text, p)) {
+        if let Err(e) = login_entry(true) { eprintln!("secpar: sign-in entry: {e}"); }
+    }
+}
+#[cfg(test)]
+mod login_tests {
+    use super::{login_text, opens_another};
+    #[test]
+    fn only_its_own_entry_for_another_copy_is_replaced() {
+        let old = login_text("/home/a b/.local/share/secpar/Secpar.AppImage");
+        assert!(opens_another(&old, "/usr/bin/secpar-desktop"));
+        assert!(!opens_another(&login_text("/usr/bin/secpar-desktop"), "/usr/bin/secpar-desktop"));
+        assert!(!opens_another(&old.replace("Name=Secpar", "Name=Mine"), "/usr/bin/secpar-desktop"));
+        assert!(!opens_another("", "/usr/bin/secpar-desktop"));
+    }
 }
 /// The control port. Tests that must not touch a real host on this machine set `SECPAR_HOST_PORT`.
 fn host_port() -> u16 {
