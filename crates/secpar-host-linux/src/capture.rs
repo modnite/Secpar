@@ -2093,9 +2093,15 @@ mod tests {
         let raw = "video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1";
         for (codec, kbps) in ["h264", "hevc"].into_iter().flat_map(|c| [4000u32, 8000, 16000].map(|k| (c, k))) {
             let options = VideoOptions { codecs: vec![codec.into()], width: 1920, height: 1080, fps: 60, kbps, ..sample_options() };
+            // SECPAR_CPB_MS="2000 500": the same with other buffer sizes, with a key frame only.
+            let buffers: Vec<u32> = std::env::var("SECPAR_CPB_MS").map(|v| v.split(' ').filter_map(|n| n.parse().ok()).collect()).unwrap_or_default();
             for encoder in candidates(&options).into_iter().filter(|e| e.codec == codec && crate::gpus::is_va(e.factory)) {
-                for key in [false, true] {
-                    let tail = encoder_tail(&encoder, &with_bitrate(&encoder, kbps), "encoder");
+                for (key, ms) in [(false, None), (true, None)].into_iter().filter(|_| buffers.is_empty()).chain(buffers.iter().map(|ms| (true, Some(*ms)))) {
+                    let mut tail = encoder_tail(&encoder, &with_bitrate(&encoder, kbps), "encoder");
+                    if let Some(ms) = ms {
+                        tail = tail.split(' ').map(|w| if w.starts_with("cpb-size=") { format!("cpb-size={}", kbps * ms / 1000) } else { w.into() }).collect::<Vec<_>>().join(" ");
+                        print!("buffer {ms} ms, ");
+                    }
                     let ask = |n: usize, pipe: &gst::Pipeline| if key && n == AT { restart_group(&pipe.by_name("encoder").unwrap()); };
                     let Some(coded) = run(&tail, raw, &pictures, Box::new(ask)) else { println!("{} {kbps} kbps: does not run", encoder.factory); continue };
                     let kind = if codec == "hevc" { "h265" } else { "h264" };
@@ -2107,8 +2113,8 @@ mod tests {
                     let mean = |a: usize, b: usize| db.iter().skip(a).take(b - a).sum::<f64>() / db.iter().skip(a).take(b - a).count().max(1) as f64;
                     let mut free = 0f64;
                     let late = coded.iter().enumerate().skip(AT).map(|(i, c)| { let at = i as f64 * 1000. / 60.; free = free.max(at) + c.len() as f64 * 8. / (kbps as f64 * 1.5); free - at }).fold(0., f64::max);
-                    println!("{} {kbps} kbps, key {key}: {} pictures, {} shown, before {:.2} dB, the next {:.2} {:.2} {:.2} {:.2}, first 10 {:.2}, 30 {:.2}, then {:.2}; {} KB then {:?}, latest by {late:.0} ms", encoder.factory, coded.len(), shown.len(),
-                        mean(60, AT), mean(AT, AT + 1), mean(AT + 1, AT + 2), mean(AT + 2, AT + 3), mean(AT + 3, AT + 4), mean(AT, AT + 10), mean(AT, AT + 30), mean(AT + 30, 240),
+                    println!("{} {kbps} kbps, key {key}: {} pictures, {} shown, first second {:.2} dB, before {:.2}, the next {:.2} {:.2} {:.2} {:.2}, first 10 {:.2}, 30 {:.2}, then {:.2}; {} KB then {:?}, latest by {late:.0} ms", encoder.factory, coded.len(), shown.len(),
+                        mean(0, 60), mean(60, AT), mean(AT, AT + 1), mean(AT + 1, AT + 2), mean(AT + 2, AT + 3), mean(AT + 3, AT + 4), mean(AT, AT + 10), mean(AT, AT + 30), mean(AT + 30, 240),
                         coded.get(AT).map_or(0, |c| c.len() / 1000), coded.iter().skip(AT + 1).take(6).map(|c| c.len() / 1000).collect::<Vec<_>>());
                 }
             }
