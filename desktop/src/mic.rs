@@ -281,7 +281,7 @@ pub fn inputs() -> Vec<String> {
             return names;
         }
     }
-    let Ok(devices) = cpal::default_host().input_devices() else { return Vec::new() };
+    let Ok(devices) = crate::audio::host().input_devices() else { return Vec::new() };
     unique(devices.filter_map(|d| label(&d)).collect()).into_iter().filter(|n| !n.is_empty()).collect()
 }
 
@@ -319,7 +319,7 @@ fn unique(names: Vec<String>) -> Vec<String> {
 /// got their full name still find the first input of that name. With `only`, a chosen one that is
 /// not there is not replaced: it was here a moment ago and may come back.
 fn open(source: &str, only: bool) -> Option<cpal::Device> {
-    let host = cpal::default_host();
+    let host = crate::audio::host();
     if !source.is_empty() {
         if let Ok(devices) = host.input_devices() {
             let devices: Vec<cpal::Device> = devices.collect();
@@ -374,7 +374,7 @@ impl SystemDefault {
                 #[cfg(not(target_os = "macos"))]
                 let now = default_name();
                 #[cfg(target_os = "macos")]
-                let now = named(&mut known, default_input(&cpal::default_host()).and_then(|d| d.id().ok()), default_name);
+                let now = named(&mut known, default_input(&crate::audio::host()).and_then(|d| d.id().ok()), default_name);
                 // Twice the same: a headset that is plugged in comes and goes for a moment.
                 if let Some(to) = to.upgrade().filter(|_| now.is_some() && now == before) {
                     *to.lock().unwrap() = now.clone();

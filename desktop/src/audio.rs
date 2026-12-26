@@ -298,7 +298,7 @@ impl Audio {
         })
     }
     fn open_cpal() -> Result<Self, String> {
-        let device = cpal::default_host()
+        let device = host()
             .default_output_device()
             .ok_or("No audio output device")?;
         let supported = device
@@ -418,6 +418,18 @@ impl Audio {
 fn rates(device: u32, system_converts: bool) -> Vec<u32> {
     if system_converts && device != 48_000 { vec![48_000, device] } else { vec![device] }
 }
+/// The system's sound devices. On Windows cpal keeps one COM object for good, but each of its threads ends COM
+/// as it goes. After the last one Windows can unload that object's library, and the next call crashes, so COM
+/// stays on from the first use.
+pub(crate) fn host() -> cpal::Host {
+    #[cfg(windows)]
+    {
+        static COM: std::sync::Once = std::sync::Once::new();
+        // SAFETY: no arguments; never given back, so it lasts as long as the app.
+        COM.call_once(|| drop(unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() }));
+    }
+    cpal::default_host()
+}
 fn device_id(device: &cpal::Device) -> Option<String> {
     // On Linux the sound service moves the stream by itself.
     if cfg!(target_os = "linux") { return None; }
@@ -425,7 +437,7 @@ fn device_id(device: &cpal::Device) -> Option<String> {
 }
 /// The device the system plays on now.
 pub fn default_output() -> Option<String> {
-    device_id(&cpal::default_host().default_output_device()?)
+    device_id(&host().default_output_device()?)
 }
 fn queue() -> Result<(Decoder, Arc<Mutex<Buffer>>), String> {
     let decoder = Arc::new(Mutex::new(opus::Decoder::new(48_000, opus::Channels::Stereo).map_err(|_| "Could not start Opus decoder")?));
@@ -522,6 +534,14 @@ mod tests {
                 (heard.reserve_ms, heard.guessed_ms) = (b.reserve_ms, b.guesses * 10);
             }
             heard
+        }
+    }
+    /// Threads that ask for the sound output and end, one after the other: this crashed on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn sound_threads_can_come_and_go() {
+        for _ in 0..50 {
+            std::thread::spawn(default_output).join().unwrap();
         }
     }
     #[test]
