@@ -1078,9 +1078,12 @@ impl Capture {
                     }
                     Ok(Some(_)) => {
                         seen += 1;
-                        // The encoder may have missed a request made while it was starting.
+                        // Now and then one that has just started again doesn't answer, however often it is asked
+                        // (seen with GStreamer 1.28). Setting its parameters again always gives one.
                         if asked.elapsed() > Duration::from_millis(150) {
-                            capture.request_keyframe();
+                            if !capture.pipeline.by_name("encoder").is_some_and(|e| restart_group(&e)) {
+                                capture.request_keyframe();
+                            }
                             asked = std::time::Instant::now();
                         }
                     }
