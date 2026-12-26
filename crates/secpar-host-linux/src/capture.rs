@@ -2190,6 +2190,8 @@ mod tests {
                     // "2000:3" also does what `like` in encoder.hpp says.
                     if let Some(ms) = own.map(|b| b.trim_end_matches('-')).filter(|b| !b.is_empty()) {
                         let (ms, like) = ms.split_once(':').unwrap_or((ms, "0"));
+                        // "2000:0/26/1/51": also the first, lowest and highest quantizer.
+                        let like = like.split('/').zip([0, 8, 16, 24]).map(|(v, by)| v.parse::<u32>().unwrap() << by).sum::<u32>();
                         tail = tail.replacen("secparvaenc ", &format!("secparvaenc buffer={ms} like={like} "), 1);
                     }
                     let ask = |n: usize, pipe: &gst::Pipeline| {

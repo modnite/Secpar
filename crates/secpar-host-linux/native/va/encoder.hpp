@@ -59,7 +59,7 @@ struct Settings {
     /// HEVC: how far below the largest block the quantizer changes; -1 for all the way, as the hardware does.
     int qp_depth = -1;
     /// Trial of what GStreamer does and this doesn't: 1 stronger deblocking, 2 the picture before the last and
-    /// the kept one as more references, 4 its rate control window, 8 its quantizer range, 16 bit stuffing, 32 frame skip.
+    /// the kept one as more references, 4 its rate control window, bits 8, 16 and 24 on its first, lowest and highest quantizer, 16 bit stuffing, 32 frame skip.
     unsigned like = 0;
 };
 
@@ -258,7 +258,7 @@ private:
             rc.bits_per_second = bps; rc.target_percentage = 100; rc.window_size = s.buffer_ms;
             rc.rc_flags.bits.disable_bit_stuffing = 1; rc.rc_flags.bits.disable_frame_skip = 1;
             if (s.like & 4) rc.window_size = bps;
-            if (s.like & 8) { rc.initial_qp = 26; rc.min_qp = 1; rc.max_qp = 51; }
+            rc.initial_qp = s.like >> 8 & 63; rc.min_qp = s.like >> 16 & 63; rc.max_qp = s.like >> 24 & 63;
             if (s.like & 16) rc.rc_flags.bits.disable_bit_stuffing = 0;
             if (s.like & 32) rc.rc_flags.bits.disable_frame_skip = 0;
             VAEncMiscParameterHRD hrd{};
@@ -355,7 +355,11 @@ private:
         else {
             p.u(1, keep);
             // The first one kept needs room: the oldest of the other references goes.
+<<<<<<< HEAD
             if (keep && kept.surface < 0 && now.number >= refs()) { p.ue(1); p.ue(refs() - 1); }
+=======
+            if (keep && kept.surface < 0 && now.number >= 2) { p.ue(1); p.ue(1); }
+>>>>>>> 96b948edf3034f507aae0f11f89243d7a5876d9c
             if (keep) { p.ue(4); p.ue(1); p.ue(6); p.ue(0); p.ue(0); }
         }
         if (!key) p.ue(0);

@@ -344,10 +344,14 @@ mod imp {
             // Not the repair itself: it may get lost too.
             let keep = keeps && (force || (!back && chain.since_kept + 1 >= fps));
             let mut key = 0;
+<<<<<<< HEAD
             unsafe {
                 secpar_va_bitrate(own.raw, kbps, buffer_ms);
                 secpar_va_like(own.raw, like);
             }
+=======
+            unsafe { secpar_va_bitrate(own.raw, kbps, buffer_ms) };
+>>>>>>> 96b948edf3034f507aae0f11f89243d7a5876d9c
             let at = unsafe { secpar_va_submit(own.raw, surface, from, if keep { 1 } else if keeps { 2 } else { 0 }, &mut key, error.as_mut_ptr(), error.len()) };
             if at < 0 {
                 return Err(self.fail(&text(&error)));
@@ -446,10 +450,11 @@ impl SecparVaEnc {
 
 /// What a picture may borrow from the bitrate to come, in ms. The driver takes it from the first picture
 /// only. Picked on two chips and ten scenes by what a viewer sees at each moment: more makes single pictures
-/// and repairs late, less a stream start blurry. A buffer that starts full holds normal H.264 at 43 dB.
+/// and repairs late, less a stream start blurry. A buffer that starts full holds normal H.264 at 43 dB. Low
+/// power H.264 loses nothing with a short one; normal H.264 falls up to 11 dB at 16 Mbps.
 fn buffer_ms(hevc: bool, low_power: bool) -> u32 {
     match (hevc, low_power) {
-        (false, true) => 750,
+        (false, true) => 175,
         (true, false) => 1500,
         _ => 2000,
     }
