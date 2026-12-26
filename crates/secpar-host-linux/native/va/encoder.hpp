@@ -121,6 +121,7 @@ public:
     /// From the next frame on, without a key frame.
     void bitrate(unsigned kbps, unsigned buffer_ms) { rate_changed |= kbps != s.kbps || buffer_ms != s.buffer_ms; s.kbps = kbps; s.buffer_ms = buffer_ms; }
     bool has_kept() const { return kept.surface >= 0; }
+    bool has_last() const { return last.surface >= 0; }
 
     /// Encodes `input`. `keep`: later frames can be made from this one.
     bool encode(VASurfaceID input, From from, bool keep, std::vector<uint8_t>& out) {
@@ -328,7 +329,12 @@ private:
             p.u(1, ref.lasting); if (ref.lasting) { p.ue(2); p.ue(0); p.ue(3); }
         }
         if (key) { p.u(1, 0); p.u(1, keep); } // a kept key frame is long term 0
-        else { p.u(1, keep); if (keep) { p.ue(4); p.ue(1); p.ue(6); p.ue(0); p.ue(0); } }
+        else {
+            p.u(1, keep);
+            // The first one kept needs room: the oldest of the other references goes.
+            if (keep && kept.surface < 0 && now.number >= 2) { p.ue(1); p.ue(1); }
+            if (keep) { p.ue(4); p.ue(1); p.ue(6); p.ue(0); p.ue(0); }
+        }
         if (!key) p.ue(0);
         p.se(0); p.ue(0); p.se(0); p.se(0);
         if (!header(b, VAEncPackedHeaderSlice, p)) return false;

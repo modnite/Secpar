@@ -341,11 +341,12 @@ mod imp {
             let keep = keeps && (force || (!back && chain.since_kept + 1 >= fps));
             let mut key = 0;
             unsafe { secpar_va_bitrate(own.raw, kbps, buffer_ms) };
-            let at = unsafe { secpar_va_submit(own.raw, surface, from, keep as c_int, &mut key, error.as_mut_ptr(), error.len()) };
+            let at = unsafe { secpar_va_submit(own.raw, surface, from, if keep { 1 } else if keeps { 2 } else { 0 }, &mut key, error.as_mut_ptr(), error.len()) };
             if at < 0 {
                 return Err(self.fail(&text(&error)));
             }
             let key = key != 0;
+            let keep = keep || (keeps && key); // so a loss in the first second needs no key frame either
             chain.since_key = if key { 1 } else { chain.since_key + 1 };
             chain.since_kept = if keep { 0 } else { chain.since_kept.saturating_add(1) };
             let number = if keep { self.kept.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
