@@ -116,3 +116,17 @@ Building needs clang/libclang and the PipeWire headers as well as GStreamer, bec
   for a week if converting and encoding were the reason.
 - On mains power the host asks power-profiles-daemon for the performance profile while somebody watches, and
   gives it back afterwards. Picking another profile by hand ends that for the stream.
+
+## Intel encoder
+
+On Intel graphics with the iHD driver the host uses its own VA-API encoder for H.264 (`native/va`), normal and
+low power. GStreamer's can only answer a lost picture with a key frame, and makes one for every bitrate change.
+Ours keeps one picture a second and repairs a loss from it, and changes the bitrate without a key frame. It can
+do HEVC too, but streams start sharper with GStreamer's, so that one stays.
+
+- When a chip first uses a mode, 12 known pictures are encoded and decoded. If they don't come back right, or it
+  fails later, GStreamer's encoder takes over until Secpar restarts.
+- `SECPAR_VA=gstreamer` turns ours off, `SECPAR_VA=own` uses it for HEVC as well.
+- `native/va/test/driver_check.cpp` checks a driver. `cargo test --lib key_frame_cost -- --ignored --nocapture`
+  compares both encoders.
+  With `SECPAR_VA_SCENES=1` it does so on ten scenes without a loss.

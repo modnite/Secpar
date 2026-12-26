@@ -27,12 +27,16 @@ pub struct EncodedFrame {
     /// When the encoder got the picture and when it was done with it, on the same clock.
     pub encode_us: u64,
     pub encoded_us: u64,
+    /// Bit 0: made from the kept picture alone. Above it the number of a picture that is kept, or 0.
+    pub mark: u32,
 }
 struct Encoder {
     factory: &'static str,
     codec: &'static str,
     raw: &'static str,
     properties: String,
+    /// Secpar's own element runs in its place (`va_own`).
+    own: bool,
 }
 /// Seconds between key frames nobody asked for. Each one spends bits on redrawing what is already
 /// there, a regular pulse at low bitrates. Clients ask for one after a loss, so these only hide a
@@ -88,26 +92,26 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
                     raw: "NV12",
                     properties: format!(
                         "bitrate={kbps} gop-size={} bframes=0 zerolatency=true rc-mode=cbr", gop("nvh265enc")
-                    ),
+                    ), own: false
                 });
                 result.push(Encoder {
                     factory: "vah265enc",
                     codec: "hevc",
                     raw: "NV12",
-                    properties: format!("bitrate={kbps} key-int-max={} rate-control=cbr", gop("vah265enc")),
+                    properties: format!("bitrate={kbps} key-int-max={} rate-control=cbr", gop("vah265enc")), own: false
                 });
                 // The only one on Intel GPUs without the older encoder (Arc, Core Ultra).
                 result.push(Encoder {
                     factory: "vah265lpenc",
                     codec: "hevc",
                     raw: "NV12",
-                    properties: format!("bitrate={kbps} key-int-max={} rate-control=cbr", gop("vah265lpenc")),
+                    properties: format!("bitrate={kbps} key-int-max={} rate-control=cbr", gop("vah265lpenc")), own: false
                 });
                 result.push(Encoder {
                     factory: "vaapih265enc",
                     codec: "hevc",
                     raw: "NV12",
-                    properties: format!("bitrate={kbps} keyframe-period={} rate-control=cbr", gop("vaapih265enc")),
+                    properties: format!("bitrate={kbps} keyframe-period={} rate-control=cbr", gop("vaapih265enc")), own: false
                 });
             }
             "h264" => {
@@ -117,25 +121,25 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
                     raw: "NV12",
                     properties: format!(
                         "bitrate={kbps} gop-size={} bframes=0 zerolatency=true rc-mode=cbr", gop("nvh264enc")
-                    ),
+                    ), own: false
                 });
                 result.push(Encoder {
                     factory: "vah264enc",
                     codec: "h264",
                     raw: "NV12",
-                    properties: format!("bitrate={kbps} key-int-max={} rate-control=cbr", gop("vah264enc")),
+                    properties: format!("bitrate={kbps} key-int-max={} rate-control=cbr", gop("vah264enc")), own: false
                 });
                 result.push(Encoder {
                     factory: "vah264lpenc",
                     codec: "h264",
                     raw: "NV12",
-                    properties: format!("bitrate={kbps} key-int-max={} rate-control=cbr", gop("vah264lpenc")),
+                    properties: format!("bitrate={kbps} key-int-max={} rate-control=cbr", gop("vah264lpenc")), own: false
                 });
                 result.push(Encoder {
                     factory: "vaapih264enc",
                     codec: "h264",
                     raw: "NV12",
-                    properties: format!("bitrate={kbps} keyframe-period={} rate-control=cbr", gop("vaapih264enc")),
+                    properties: format!("bitrate={kbps} keyframe-period={} rate-control=cbr", gop("vaapih264enc")), own: false
                 });
             }
             _ => {}
@@ -144,7 +148,7 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
     // Hardware candidates are exhausted before choosing a CPU encoder.
     if options.codecs.iter().any(|c| c == "h264") {
         let speed = match options.preset.as_str() { "balanced" => "superfast", "quality" => "veryfast", _ => "ultrafast" };
-        result.push(Encoder{factory:"x264enc",codec:"h264",raw:"I420",properties:format!("tune=zerolatency speed-preset={speed} bitrate={kbps} key-int-max={} bframes=0 byte-stream=true aud=true", gop("x264enc"))});
+        result.push(Encoder{factory:"x264enc",codec:"h264",raw:"I420",own:false,properties:format!("tune=zerolatency speed-preset={speed} bitrate={kbps} key-int-max={} bframes=0 byte-stream=true aud=true", gop("x264enc"))});
         result.push(Encoder {
             factory: "openh264enc",
             codec: "h264",
@@ -152,7 +156,7 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
             properties: format!(
                 "bitrate={} gop-size={} complexity=low enable-frame-skip=false",
                 kbps * 1000, gop("openh264enc")
-            ),
+            ), own: false
         });
     }
     // The owner's choice is tried first; the others stay behind it so a stream still starts.
@@ -165,7 +169,7 @@ fn candidates(options: &VideoOptions) -> Vec<Encoder> {
         let kind = options.encoder.split(':').next().unwrap_or("");
         result.sort_by_key(|e| family(e.factory) != kind);
         // The other graphics chip's encoders under their own names, before the first chip's.
-        let others: Vec<Encoder> = result.iter().filter_map(|e| Some(Encoder { factory: crate::gpus::on(&options.encoder, e.factory)?, codec: e.codec, raw: e.raw, properties: e.properties.clone() })).collect();
+        let others: Vec<Encoder> = result.iter().filter_map(|e| Some(Encoder { factory: crate::gpus::on(&options.encoder, e.factory)?, codec: e.codec, raw: e.raw, properties: e.properties.clone(), own: false })).collect();
         result.splice(0..0, others);
     }
     if let Ok(failed) = FAILED.lock() {
@@ -345,6 +349,9 @@ fn conversion(source: &str, encoder: &Encoder, options: &VideoOptions, native: (
 }
 /// The encoder, its parser and the byte-stream caps, with `properties` and the encoder named `name`.
 fn encoder_tail(encoder: &Encoder, properties: &str, name: &str) -> String {
+    if encoder.own {
+        return format!("{} ! video/x-{},stream-format=byte-stream,alignment=au", crate::va_own::describe(encoder.factory, properties, name), if encoder.codec == "hevc" { "h265" } else { "h264" });
+    }
     let (parser, caps) = if encoder.codec == "hevc" { ("h265parse", "video/x-h265") } else { ("h264parse", "video/x-h264") };
     format!("{} name={name} {properties} ! {parser} config-interval=-1 ! {caps},stream-format=byte-stream,alignment=au", encoder.factory)
 }
@@ -610,7 +617,7 @@ impl Capture {
         let software = |f: &str| f == "x264enc" || f == "openh264enc";
         let gpu = options.encoder != "software" && candidates(&options).iter().any(|e| !software(e.factory) && gst::ElementFactory::find(e.factory).is_some());
         for &packed in tries {
-        for encoder in candidates(&options) {
+        for mut encoder in candidates(&options) {
             // A GPU that refuses the taller frame of full colour (H.264 ends at 4096 lines) still encodes
             // normal colour far faster than the processor manages the taller one.
             if packed && gpu && only.is_none() && software(encoder.factory) {
@@ -623,7 +630,10 @@ impl Capture {
                 .then(|| crate::convert::choose(encoder.factory, source, native, fit(native, (options.width, options.height)), options.fps.clamp(1, 120)))
                 .flatten();
             let mut card_failed = false;
-            for path in card.map(Some).into_iter().chain([None]) {
+            let mut own_failed = false;
+            let own = if crate::va_own::fits(encoder.factory) { &[true, false][..] } else { &[false] };
+            for (path, own) in card.map(Some).into_iter().chain([None]).flat_map(|p| own.iter().map(move |&o| (p, o))) {
+            encoder.own = own;
             let text = match path {
                 Some(path) => description_on_card(source, &encoder, &options, native, path),
                 None => description(source, &encoder, &options, native, packed),
@@ -686,7 +696,7 @@ impl Capture {
                 encoder_name: encoder.factory,
                 codec: encoder.codec,
                 raw: encoder.raw,
-                encoder: Encoder { factory: encoder.factory, codec: encoder.codec, raw: encoder.raw, properties: encoder.properties.clone() },
+                encoder: Encoder { factory: encoder.factory, codec: encoder.codec, raw: encoder.raw, properties: encoder.properties.clone(), own },
                 lanes: Vec::new(),
                 spare: Vec::new(),
                 keep_lanes: is_va(encoder.factory),
@@ -725,13 +735,18 @@ impl Capture {
                     if card_failed {
                         crate::convert::give_up(failures.last().map_or("", |f| f));
                     }
+                    if own_failed && !own {
+                        crate::va_own::give_up(failures.last().map_or("", |f| f));
+                    }
                     return Ok(capture);
                 }
                 Ok(None) => failures.push(format!("{}: no encoded frame received within 2 seconds",encoder.factory)),
                 Err(error) => failures.push(format!("{}: {error}",encoder.factory)),
             }
             capture.bad = true;
-            card_failed = path.is_some();
+            // Only the encoder differs between the two tries on the card.
+            card_failed |= path.is_some() && !own;
+            own_failed |= own;
             }
         }
         }
@@ -797,6 +812,9 @@ impl Capture {
     /// The encoder made no key frame when asked: from now on it gets one every two seconds, as a
     /// lost picture would otherwise stay broken. True when this stream's chain was built again for it.
     pub fn ignores_requests(&mut self) -> bool {
+        if self.encoder.own {
+            return false; // the next picture is one, however late the answer
+        }
         if crate::gpus::is_va(self.encoder_name) && !keys_by_restart(self.encoder_name) {
             if let Ok(mut l) = BY_RESTART.lock() {
                 l.push(self.encoder_name);
@@ -985,6 +1003,12 @@ impl Capture {
             return false;
         }
         let options = self.options.clone();
+        if self.encoder.own {
+            crate::va_own::give_up(error);
+            if self.new_chain(options.clone()).is_some() {
+                return true;
+            }
+        }
         let again = self.failed.is_some_and(|t| t.elapsed() < FAILS_AGAIN_WITHIN);
         if !again && self.new_chain(options.clone()).is_some() {
             self.failed = Some(std::time::Instant::now());
@@ -1041,7 +1065,7 @@ impl Capture {
     }
     /// A bitrate change makes this encoder start over with a key frame.
     pub fn bitrate_costs_a_key(&self) -> bool {
-        crate::gpus::is_va(self.encoder_name)
+        crate::gpus::is_va(self.encoder_name) && !self.encoder.own
     }
     /// Another size or colour may cost a new chain, and there is room for those: the last ones are
     /// kept for changes a person asks for.
@@ -1106,7 +1130,7 @@ impl Capture {
                         // Now and then one that has just started again doesn't answer, however often it is asked
                         // (seen with GStreamer 1.28). Setting its parameters again always gives one.
                         if asked.elapsed() > Duration::from_millis(150) {
-                            if !capture.pipeline.by_name("encoder").is_some_and(|e| restart_group(&e)) {
+                            if capture.encoder.own || !capture.pipeline.by_name("encoder").is_some_and(|e| restart_group(&e)) {
                                 capture.request_keyframe();
                             }
                             asked = std::time::Instant::now();
@@ -1144,7 +1168,7 @@ impl Capture {
         set_encoder_bitrate(&encoder, self.encoder_name, kbps);
     }
     pub fn request_keyframe(&self) {
-        if keys_by_restart(self.encoder_name) && self.pipeline.by_name("encoder").is_some_and(|e| restart_group(&e)) {
+        if !self.encoder.own && keys_by_restart(self.encoder_name) && self.pipeline.by_name("encoder").is_some_and(|e| restart_group(&e)) {
             return;
         }
         let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
@@ -1454,12 +1478,33 @@ impl Capture {
             set_encoder_bitrate(&e, self.encoder_name, kbps);
         }
     }
+    fn own_encoder(&self, id: u32) -> Option<crate::va_own::SecparVaEnc> {
+        let element = if id == 0 { self.pipeline.by_name("encoder") } else { self.lanes.iter().find(|l| l.id == id)?.bin.by_name(&format!("encoder{id}")) };
+        element?.downcast().ok()
+    }
+    /// Has lane `id`'s encoder keep a picture a second to heal losses from. False when it can't.
+    pub fn keep_pictures(&self, id: u32, on: bool) -> bool {
+        self.own_encoder(id).is_some_and(|e| {
+            e.keep(on);
+            on
+        })
+    }
+    /// The number of the picture it keeps now ([`EncodedFrame::mark`]).
+    pub fn kept(&self, id: u32) -> u32 {
+        self.own_encoder(id).map_or(0, |e| e.kept())
+    }
+    /// Its next picture is made from the kept one alone.
+    pub fn go_back(&self, id: u32) {
+        if let Some(e) = self.own_encoder(id) {
+            e.go_back();
+        }
+    }
     pub fn lane_keyframe(&self, id: u32) {
         if id == 0 {
             return self.request_keyframe();
         }
         let Some(l) = self.lanes.iter().find(|l| l.id == id) else { return };
-        if keys_by_restart(self.encoder_name) && l.bin.by_name(&format!("encoder{id}")).is_some_and(|e| restart_group(&e)) {
+        if !self.encoder.own && keys_by_restart(self.encoder_name) && l.bin.by_name(&format!("encoder{id}")).is_some_and(|e| restart_group(&e)) {
             return;
         }
         let _ = l.sink.send_event(gstreamer_video::UpstreamForceKeyUnitEvent::builder().all_headers(true).build());
@@ -1511,6 +1556,7 @@ impl Capture {
             capture_us,
             encode_us: encode_us.unwrap_or(capture_us).max(capture_us),
             encoded_us,
+            mark: if self.encoder.own { u32::try_from(buffer.offset()).unwrap_or(0) } else { 0 },
         }))
     }
 }
@@ -1689,7 +1735,7 @@ impl Drop for Capture {
             codec: self.codec,
             raw: self.raw,
             times: self.times.clone(),
-            encoder: Encoder { factory: e.factory, codec: e.codec, raw: e.raw, properties: e.properties.clone() },
+            encoder: Encoder { factory: e.factory, codec: e.codec, raw: e.raw, properties: e.properties.clone(), own: e.own },
             lanes: Vec::new(),
             spare,
             keep_lanes: self.keep_lanes,
@@ -2076,7 +2122,8 @@ mod tests {
         gst::init().unwrap();
         const W: usize = 1920;
         const H: usize = 1080;
-        const AT: usize = 120;
+        // Between two kept pictures (0, 60, 120): half a second back is what a repair takes on average.
+        const AT: usize = 90;
         // Noise at three scales with hard edges, twice the height so it can move.
         let mut seed = 1u32;
         let mut noise = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 24) as i32 };
@@ -2085,17 +2132,19 @@ mod tests {
             let edge = if (x / 7 + y / 11) % 5 == 0 { 60 } else { 0 };
             (40 + edge + fine[(y % 256) * 256 + x % 256] / 8 + mid[(y / 8 % 64) * 64 + x / 8 % 64] / 4 + coarse[(y / 64 % 16) * 16 + x / 64 % 16] / 4).clamp(16, 235) as u8
         }).collect();
-        // The left half stands still, the right half scrolls.
-        let picture = |n: usize| {
+        // The left half stands still, the right half scrolls by `speed` rows a picture. With `jump`, everything
+        // changes at once after that many pictures, as when a window is switched.
+        let picture = |n: usize, speed: usize, jump: usize| {
             let mut p = vec![128u8; W * H * 3 / 2];
+            let moved = if jump > 0 { n / jump * 211 } else { 0 };
             for y in 0..H {
-                p[y * W..y * W + W / 2].copy_from_slice(&texture[y * W..y * W + W / 2]);
-                let from = (y + n * 3 % H) * W;
+                let still = (y + moved) % (2 * H) * W;
+                p[y * W..y * W + W / 2].copy_from_slice(&texture[still..still + W / 2]);
+                let from = (y + (n * speed + moved) % H) * W;
                 p[y * W + W / 2..(y + 1) * W].copy_from_slice(&texture[from + W / 2..from + W]);
             }
             p
         };
-        let pictures: Vec<Vec<u8>> = (0..240).map(picture).collect();
         let stamp = |n: usize| gst::ClockTime::from_useconds(n as u64 * 16_667);
         let run = |text: &str, caps: &str, input: &[Vec<u8>], mut each: Box<dyn FnMut(usize, &gst::Pipeline) + '_>| -> Option<Vec<Vec<u8>>> {
             let pipe = gst::parse::launch(&format!("appsrc name=in is-live=false format=time block=true max-bytes=0 max-buffers=1 caps={caps} ! {text} ! appsink name=out sync=false max-buffers=0")).ok()?.downcast::<gst::Pipeline>().ok()?;
@@ -2121,25 +2170,120 @@ mod tests {
             Some(out)
         };
         let raw = "video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1";
+        // SECPAR_VA_SCENES=1 compares both encoders without a loss on many scenes: one of them has its late
+        // pictures at other moments than the other, and a single scene says little about that.
+        let many = std::env::var_os("SECPAR_VA_SCENES").is_some();
+        let scenes: &[(usize, usize)] = if many { &[(3, 0), (1, 0), (2, 0), (5, 0), (9, 0), (0, 60), (0, 25), (3, 80), (1, 45), (7, 100)] } else { &[(3, 0)] };
+        for &(speed, jump) in scenes {
+        let pictures: Vec<Vec<u8>> = (0..240).map(|n| picture(n, speed, jump)).collect();
         for (codec, kbps) in ["h264", "hevc"].into_iter().flat_map(|c| [4000u32, 8000, 16000].map(|k| (c, k))) {
             let options = VideoOptions { codecs: vec![codec.into()], width: 1920, height: 1080, fps: 60, kbps, ..sample_options() };
-            for encoder in candidates(&options).into_iter().filter(|e| e.codec == codec && crate::gpus::is_va(e.factory)) {
-                for key in [false, true] {
-                    let tail = encoder_tail(&encoder, &with_bitrate(&encoder, kbps), "encoder");
-                    let ask = |n: usize, pipe: &gst::Pipeline| if key && n == AT { restart_group(&pipe.by_name("encoder").unwrap()); };
+            for encoder in candidates(&options).into_iter().filter(|e| e.codec == codec && crate::gpus::is_va(e.factory) && (!many || crate::va_own::fits(e.factory))) {
+                // GStreamer's with and without the key frame a loss costs, and Secpar's own with and without a repair.
+                let buffers = std::env::var("SECPAR_VA_BUFFERS").unwrap_or_default();
+                let ours: Vec<&str> = if crate::va_own::fits(encoder.factory) { buffers.split_whitespace().chain(buffers.is_empty().then_some("")).collect() } else { vec![] };
+                for (key, own) in [None].into_iter().chain(ours.into_iter().map(Some)).flat_map(|o| [(false, o), (true, o)]).filter(|(key, _)| !many || !key) {
+                    let encoder = Encoder { factory: encoder.factory, codec: encoder.codec, raw: encoder.raw, properties: encoder.properties.clone(), own: own.is_some() };
+                    let mut tail = encoder_tail(&encoder, &with_bitrate(&encoder, kbps), "encoder");
+                    // "2000-" is the same without keeping pictures.
+                    let keeps = !own.is_some_and(|b| b.ends_with('-'));
+                    if let Some(ms) = own.map(|b| b.trim_end_matches('-')).filter(|b| !b.is_empty()) {
+                        tail = tail.replacen("secparvaenc ", &format!("secparvaenc buffer={ms} "), 1);
+                    }
+                    let ask = |n: usize, pipe: &gst::Pipeline| {
+                        let element = pipe.by_name("encoder").unwrap();
+                        match element.downcast::<crate::va_own::SecparVaEnc>() {
+                            Ok(own) if n == 0 => own.keep(keeps),
+                            Ok(own) if key && n == AT => own.go_back(),
+                            Err(e) if key && n == AT => { restart_group(&e); }
+                            _ => {}
+                        }
+                    };
                     let Some(coded) = run(&tail, raw, &pictures, Box::new(ask)) else { println!("{} {kbps} kbps: does not run", encoder.factory); continue };
                     let kind = if codec == "hevc" { "h265" } else { "h264" };
                     let Some(shown) = run(&format!("{kind}parse ! decodebin ! videoconvert ! {raw}"), &format!("video/x-{kind},stream-format=byte-stream,alignment=au"), &coded, Box::new(|_, _| {})) else { println!("no {kind} decoder"); continue };
-                    let db: Vec<f64> = shown.iter().zip(&pictures).map(|(a, b)| {
+                    let psnr = |a: &[u8], b: &[u8]| {
                         let sum: u64 = a[..W * H].iter().zip(&b[..W * H]).map(|(a, b)| (*a as i64 - *b as i64).pow(2) as u64).sum();
                         10. * (255. * 255. * (W * H) as f64 / sum.max(1) as f64).log10()
-                    }).collect();
+                    };
+                    let db: Vec<f64> = shown.iter().zip(&pictures).map(|(a, b)| psnr(a, b)).collect();
+                    // What a viewer has on the screen two frames after each picture was taken: the last one
+                    // that arrived on a link of 1.5 times the bitrate, against the one that should be there.
+                    let seen = |from: usize, to: usize| {
+                        let mut free = 0f64;
+                        let there: Vec<f64> = coded.iter().enumerate().map(|(i, c)| { free = free.max(i as f64 * 1000. / 60.) + c.len() as f64 * 8. / (kbps as f64 * 1.5); free }).collect();
+                        (from..to).map(|i| there.iter().take(i + 1).rposition(|t| *t <= (i + 2) as f64 * 1000. / 60.).and_then(|j| shown.get(j)).map_or(5., |s| psnr(s, &pictures[i]))).sum::<f64>() / (to - from) as f64
+                    };
                     let mean = |a: usize, b: usize| db.iter().skip(a).take(b - a).sum::<f64>() / db.iter().skip(a).take(b - a).count().max(1) as f64;
                     let mut free = 0f64;
                     let late = coded.iter().enumerate().skip(AT).map(|(i, c)| { let at = i as f64 * 1000. / 60.; free = free.max(at) + c.len() as f64 * 8. / (kbps as f64 * 1.5); free - at }).fold(0., f64::max);
-                    println!("{} {kbps} kbps, key {key}: {} pictures, {} shown, before {:.2} dB, the next {:.2} {:.2} {:.2} {:.2}, first 10 {:.2}, 30 {:.2}, then {:.2}; {} KB then {:?}, latest by {late:.0} ms", encoder.factory, coded.len(), shown.len(),
+                    if many {
+                        let (each, bytes) = ((0..8).map(|i| seen(i * 30, i * 30 + 30)).collect::<Vec<f64>>(), coded.iter().map(|c| c.len()).sum::<usize>());
+                        println!("scene {speed}/{jump} {} {kbps} {}: seen {:.2} dB, worst half second {:.2}, latest after the first second {:.0} ms, {:.0} kbps | {}", encoder.factory, own.map_or("GStreamer".into(), |b| format!("OWN {b}")),
+                            seen(0, 240), each.iter().copied().fold(f64::MAX, f64::min), {
+                                let mut free = 0f64;
+                                coded.iter().enumerate().map(|(i, c)| { let at = i as f64 * 1000. / 60.; free = free.max(at) + c.len() as f64 * 8. / (kbps as f64 * 1.5); if i < 60 { 0. } else { free - at } }).fold(0., f64::max)
+                            }, bytes as f64 * 8. / 4000., each.iter().map(|d| format!("{d:.1}")).collect::<Vec<_>>().join(" "));
+                        continue;
+                    }
+                    let early = { let mut free = 0f64; coded.iter().enumerate().take(60).map(|(i, c)| { let at = i as f64 * 1000. / 60.; free = free.max(at) + c.len() as f64 * 8. / (kbps as f64 * 1.5); free - at }).fold(0., f64::max) };
+                    let who = own.map_or(encoder.factory.to_string(), |b| format!("{} OWN {b}", encoder.factory));
+                    println!("{who} {kbps} kbps: {:.0} kbps, first second {:.2} dB, latest by {early:.0} ms", coded.iter().skip(60).map(|c| c.len()).sum::<usize>() as f64 * 8. * 60. / 1000. / (coded.len().max(61) - 60) as f64, mean(0, 60));
+                    println!("  loss {key}: {} pictures, {} shown, before {:.2} dB, the next {:.2} {:.2} {:.2} {:.2}, first 10 {:.2}, 30 {:.2}, then {:.2}; {} KB then {:?}, latest by {late:.0} ms", coded.len(), shown.len(),
                         mean(60, AT), mean(AT, AT + 1), mean(AT + 1, AT + 2), mean(AT + 2, AT + 3), mean(AT + 3, AT + 4), mean(AT, AT + 10), mean(AT, AT + 30), mean(AT + 30, 240),
                         coded.get(AT).map_or(0, |c| c.len() / 1000), coded.iter().skip(AT + 1).take(6).map(|c| c.len() / 1000).collect::<Vec<_>>());
+                    let mut free = 0f64;
+                    let slow: Vec<String> = coded.iter().enumerate().filter_map(|(i, c)| {
+                        let at = i as f64 * 1000. / 60.;
+                        free = free.max(at) + c.len() as f64 * 8. / (kbps as f64 * 1.5);
+                        (c.len() as f64 * 8. * 60. > kbps as f64 * 3000. || free - at > 33.).then(|| format!("{i}:{}KB@{:.0}", c.len() / 1000, free - at))
+                    }).collect();
+                    println!("  large or late: {}", slow.join(" "));
+                    println!("  seen: first second {:.2} dB, half second before the loss {:.2}, 10 after it {:.2}, 30 {:.2}, 60 {:.2}, then {:.2}", seen(0, 60), seen(60, AT), seen(AT, AT + 10), seen(AT, AT + 30), seen(AT, AT + 60), seen(AT + 60, 240));
+                }
+            }
+        }
+        }
+    }
+    /// Pictures that stay on the graphics card, as on the desktop: how fast each encoder takes them, and
+    /// whether a decoder shows them all. `cargo test --lib encoders_on_the_card -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measures the graphics card in this computer"]
+    fn encoders_on_the_card() {
+        gst::init().unwrap();
+        for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+            for codec in ["h264", "hevc"] {
+                let options = VideoOptions { codecs: vec![codec.into()], width: w, height: h, fps: 60, kbps: 16_000, ..sample_options() };
+                for encoder in candidates(&options).into_iter().filter(|e| e.codec == codec && crate::gpus::is_va(e.factory)) {
+                    for own in [false, true] {
+                        if own && !crate::va_own::fits(encoder.factory) {
+                            println!("{w}x{h} {}: no own encoder", encoder.factory);
+                            continue;
+                        }
+                        let encoder = Encoder { factory: encoder.factory, codec: encoder.codec, raw: encoder.raw, properties: encoder.properties.clone(), own };
+                        let kind = if codec == "hevc" { "h265" } else { "h264" };
+                        let dir = std::env::temp_dir().join("secpar-on-card.bin");
+                        let text = format!("videotestsrc num-buffers=240 pattern=ball ! video/x-raw,format=NV12,width={w},height={h},framerate=60/1 ! vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! {} ! filesink location={}", encoder_tail(&encoder, &encoder.properties, "encoder"), dir.display());
+                        let play = |text: &str| -> Result<Duration, String> {
+                            let pipe = gst::parse::launch(text).map_err(|e| e.to_string())?.downcast::<gst::Pipeline>().map_err(|_| "no pipeline")?;
+                            let t0 = std::time::Instant::now();
+                            pipe.set_state(gst::State::Playing).map_err(|_| "does not start")?;
+                            let end = pipe.bus().unwrap().timed_pop_filtered(gst::ClockTime::from_seconds(20), &[gst::MessageType::Eos, gst::MessageType::Error]);
+                            let took = t0.elapsed();
+                            let result = match end.as_ref().map(|m| m.view()) {
+                                Some(gst::MessageView::Eos(_)) => Ok(took),
+                                Some(gst::MessageView::Error(e)) => Err(format!("{} {:?}", e.error(), e.debug())),
+                                _ => Err("20 s went by".into()),
+                            };
+                            park(pipe);
+                            result
+                        };
+                        let made = play(&text);
+                        let bytes = std::fs::metadata(&dir).map_or(0, |m| m.len());
+                        let shown = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", if codec == "hevc" { "hevc" } else { "h264" }, "-i"]).arg(&dir).args(["-f", "framemd5", "-"]).output();
+                        let shown = shown.map_or("no ffmpeg".into(), |o| format!("{} shown, {} complaints", String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.starts_with('#')).count(), String::from_utf8_lossy(&o.stderr).lines().count()));
+                        println!("{w}x{h} {} {}: {} for 240 pictures, {} KB, {kind}, {shown}", encoder.factory, if own { "OWN" } else { "GStreamer" }, made.map_or_else(|e| e, |t| format!("{} ms", t.as_millis())), bytes / 1000);
+                    }
                 }
             }
         }

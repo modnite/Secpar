@@ -50,6 +50,8 @@ pub mod stream;
 #[cfg(target_os = "linux")]
 pub mod thumb;
 #[cfg(target_os = "linux")]
+mod va_own;
+#[cfg(target_os = "linux")]
 pub mod uinput;
 #[cfg(target_os = "linux")]
 pub mod uhid;

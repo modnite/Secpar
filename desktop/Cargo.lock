@@ -4223,6 +4223,7 @@ version = "0.1.0"
 dependencies = [
  "ashpd",
  "base64",
+ "cc",
  "get_if_addrs",
  "gstreamer",
  "gstreamer-allocators",
