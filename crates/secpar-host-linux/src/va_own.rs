@@ -303,8 +303,9 @@ mod imp {
             }
             let place = on_chip(&input);
             let set = self.set.lock().unwrap();
-            let (kbps, key_int, full) = (set.kbps, set.key_int, set.full);
-            let buffer_ms = if set.buffer_ms == 0 { super::buffer_ms(set.hevc, set.low_power) } else { set.buffer_ms };
+            let (kbps, key_int) = (set.kbps, set.key_int);
+            let ours = super::buffer(set.hevc, set.low_power);
+            let (buffer_ms, full) = if set.buffer_ms == 0 { ours } else { (set.buffer_ms, set.full) };
             let fps = (info.fps().numer() as f64 / info.fps().denom().max(1) as f64).round().max(1.0) as u32;
             // The converter's display is another handle for the same chip: a picture belongs to its own.
             if place.is_some_and(|(display, _)| chain.own.as_ref().is_some_and(|o| o.display != display)) {
@@ -443,14 +444,15 @@ impl SecparVaEnc {
     }
 }
 
-/// What a picture may borrow from the bitrate to come. The driver takes it from the first picture only.
-/// Measured on two chips by what a viewer sees at each moment: with less, a stream starts less sharp than
-/// GStreamer's. With more, repairs in normal HEVC come late, and so do single pictures in low power H.264.
-fn buffer_ms(hevc: bool, low_power: bool) -> u32 {
+/// What a picture may borrow from the bitrate to come, in ms, and how much of that is there at the start, in
+/// percent. The driver takes both from the first picture only. Picked on two chips and ten scenes by what a
+/// viewer sees at each moment: more makes single pictures and repairs late, less a stream start blurry.
+fn buffer(hevc: bool, low_power: bool) -> (u32, u32) {
     match (hevc, low_power) {
-        (true, false) => 1500,
-        (false, true) => 750,
-        _ => 2000,
+        (false, false) => (1000, 100),
+        (false, true) => (750, 50),
+        (true, false) => (1500, 50),
+        (true, true) => (2000, 100),
     }
 }
 
@@ -470,8 +472,8 @@ pub fn fits(factory: &str) -> bool {
     if BROKEN.load(Ordering::Relaxed) || forced.as_deref() == Some("gstreamer") || !crate::gpus::intel(factory) || std::env::var("SECPAR_ENCODER_PROPS").is_ok_and(|p| !p.trim().is_empty()) {
         return false;
     }
-    // In normal HEVC a stream starts better with GStreamer's.
-    if factory == "vah265enc" && forced.as_deref() != Some("own") {
+    // In HEVC streams start sharper with GStreamer's.
+    if is_hevc(factory) && forced.as_deref() != Some("own") {
         return false;
     }
     static TRIALS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());

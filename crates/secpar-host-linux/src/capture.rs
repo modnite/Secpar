@@ -2176,7 +2176,7 @@ mod tests {
         let scenes: &[(usize, usize)] = if many { &[(3, 0), (1, 0), (2, 0), (5, 0), (9, 0), (0, 60), (0, 25), (3, 80), (1, 45), (7, 100)] } else { &[(3, 0)] };
         for &(speed, jump) in scenes {
         let pictures: Vec<Vec<u8>> = (0..240).map(|n| picture(n, speed, jump)).collect();
-        for (codec, kbps) in ["h264", "hevc"].into_iter().flat_map(|c| [4000u32, 8000, 16000].map(|k| (c, k))).filter(|(_, k)| !many || *k < 16000) {
+        for (codec, kbps) in ["h264", "hevc"].into_iter().flat_map(|c| [4000u32, 8000, 16000].map(|k| (c, k))) {
             let options = VideoOptions { codecs: vec![codec.into()], width: 1920, height: 1080, fps: 60, kbps, ..sample_options() };
             for encoder in candidates(&options).into_iter().filter(|e| e.codec == codec && crate::gpus::is_va(e.factory) && (!many || crate::va_own::fits(e.factory))) {
                 // GStreamer's with and without the key frame a loss costs, and Secpar's own with and without a repair.
