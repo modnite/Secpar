@@ -24,7 +24,7 @@ android {
         targetSdk 36
 
         versionName "4.4.3"
-        versionCode = 674
+        versionCode = 675
     }
 
     flavorDimensions.add("root")

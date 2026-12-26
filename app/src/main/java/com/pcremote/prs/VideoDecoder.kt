@@ -359,7 +359,6 @@ class VideoDecoder(
         override fun doFrame(frameTimeNanos: Long) {
             if (dead) return
             val presentTimeNs = frameTimeNanos - appVsyncOffsetNs
-            pictures.trim()?.let { old -> outputDrops.incrementAndGet(); runCatching { mc?.releaseOutputBuffer(old.index, false) } }
             pictures.poll(presentTimeNs)?.let { picture ->
                 emptyRefreshes = 0
                 present(picture, presentTimeNs)

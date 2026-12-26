@@ -1706,6 +1706,33 @@ a real far link or with real viewers side by side. A 3 Mbps link still gets no p
 Checked with unit tests on Android, desktop and both host crates, and a Windows type check. Not run on a
 phone, with Bluetooth, a stylus, or through a real graphics reset.
 
+## 2026-12-25: 4.4.3
+
+PRs 175, 177, 178 and 183 to 186, with the full lists there, and the fixes for the small dips found by
+comparing with 4.4.1 and 4.4.2.
+
+- Long distances and several viewers: resends for far clients, turns on the upload, a control queue per
+  viewer, and fresh bitrate figures when the path changes.
+- Android: stuck decoders, networks that change, sound, stylus, two-finger scrolling, heat, frame pacing.
+- Intel hosts: bitrate changes without a key frame, driver restarts, low-power encoders on Linux.
+- Mac: decoding on older Intel Macs, sound outputs, Cmd shortcuts, sleep, updating.
+- Every screen: long names, long lists, errors, offline and signed-out states.
+
+First checked with unit tests, renders and simulations only. Long distances are still only simulated, and
+Linux hosts and AMD graphics weren't measured. Mac stays on 4.4.2 until both versions are compared on one.
+
+Measured on a phone afterwards, 1080p at 60 fps: 99 to 122 pictures skipped in 90 seconds, against 19 to 27
+with 4.4.2, for 10 ms less delay. The cause that fits is the rule that skipped a picture whenever one kept
+waiting behind the shown one; a simulation with uneven arrival on a 60 Hz display gives the same figures. The
+rule is gone from the Android app (version code 675). Measured again on the same phone, five runs: 11 to 29
+pictures skipped, and the delay is back to 4.4.2's. Good home Wi-Fi only, a 60 Hz screen while streaming.
+
+Measured on an Intel laptop as the host, against 4.4.2: HEVC first came out below the bitrate it was asked for
+and about 1 dB lower, so it opens with 4.4.2's settings again and gives the same bytes at all eight settings. A
+new bitrate costs it one key frame. H.264 is 0.3 to 2.4 dB better; at 3000 kbps on p1 it was 0.06 dB lower, so
+below 5 Mbps at 1080p60 it opens with 4.4.2's buffer. The build that puts both together has not run on the
+laptop, only its parts. An encoder that never finishes a picture is now closed on its own thread, also not tried.
+
 ## 2026-12-25: Slow encoders on Linux hosts
 
 - Full colour goes when the encoder leaves frames out, and comes back when there is room.

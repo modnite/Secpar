@@ -134,7 +134,6 @@ class VideoQueuesTest {
         for (refresh in 0 until hz * 10) {
             val now = refresh * 1_000_000_000L / hz
             while (next * 1_000_000_000L / fps + 2_000_000 <= now) queue.offer(VideoOutputQueue.Picture(next++, 0))
-            queue.trim()
             if (queue.poll(now) != null) shown++
         }
         return shown
@@ -145,19 +144,27 @@ class VideoQueuesTest {
             assertTrue("$fps fps on $hz Hz showed ${shown(fps, hz)}", shown(fps, hz) >= fps * 10 - 3)
     }
 
-    @Test fun aPairDoesNotKeepTheStreamAFrameLateForGood() {
-        val queue = VideoOutputQueue(60)
-        val vsync = 1_000_000_000L / 60
-        var id = 0
-        queue.offer(VideoOutputQueue.Picture(id++, 0))
-        var trimmed = 0
-        for (refresh in 0L until 30L) {
-            queue.offer(VideoOutputQueue.Picture(id++, 0))
-            if (queue.trim() != null) trimmed++
-            assertNotNull(queue.poll(refresh * vsync))
+    /** Pictures lost in 90 seconds of 60 fps on a 60 Hz display, when they arrive as unevenly as over Wi-Fi. */
+    @Test fun unevenArrivalCostsFewPicturesAt60Hz() {
+        for (seed in 0 until 10) {
+            val random = java.util.Random(seed.toLong())
+            val frame = 1_000_000_000L / 60
+            var last = 0L
+            val arrivals = LongArray(90 * 60) { i ->
+                val late = Math.abs(random.nextGaussian()) * 3e6 + if (random.nextInt(100) == 0) 8e6 + random.nextDouble() * 22e6 else 0.0
+                last = maxOf(last + 500_000, i * frame + late.toLong()); last
+            }
+            val queue = VideoOutputQueue(60)
+            var next = 0
+            var lost = 0
+            for (refresh in 0L until 90 * 60) {
+                while (next < arrivals.size && arrivals[next] <= refresh * frame + 5_000_000) {
+                    if (queue.offer(VideoOutputQueue.Picture(next++, 0)) != null) lost++
+                }
+                queue.poll(refresh * frame)
+            }
+            assertTrue("seed $seed lost $lost", lost <= 40)
         }
-        assertEquals(1, trimmed)
-        assertTrue(queue.isEmpty())
     }
 
     @Test fun aDecoderThatTakesFramesAndGivesNoneBackHasStalled() {
