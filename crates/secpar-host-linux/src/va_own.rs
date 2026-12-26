@@ -339,8 +339,6 @@ mod imp {
             // Not the repair itself: it may get lost too.
             let keep = keeps && (force || (!back && chain.since_kept + 1 >= fps));
             let mut key = 0;
-            // The first second after a key frame may borrow the most. Later half of it keeps repairs small.
-            let buffer_ms = if force || chain.since_key < fps { buffer_ms } else { buffer_ms / 2 };
             unsafe { secpar_va_bitrate(own.raw, kbps, buffer_ms) };
             let at = unsafe { secpar_va_submit(own.raw, surface, from, keep as c_int, &mut key, error.as_mut_ptr(), error.len()) };
             if at < 0 {
@@ -437,7 +435,7 @@ impl SecparVaEnc {
     }
 }
 
-/// What a picture may borrow from the bitrate to come in the first second after a key frame. Measured on two chips: with less, the first second
+/// What a picture may borrow from the bitrate to come. The driver takes it from the first picture only. Measured on two chips: with less, the first second
 /// of a stream is less sharp than GStreamer's, whose own buffer holds no picture back.
 const BUFFER_MS: u32 = 2000;
 
