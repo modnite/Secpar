@@ -59,7 +59,7 @@ struct Settings {
     /// HEVC: how far below the largest block the quantizer changes; -1 for all the way, as the hardware does.
     int qp_depth = -1;
     /// Trial of what GStreamer does and this doesn't: 1 stronger deblocking, 2 the picture before the last and
-    /// the kept one as more references, 4 its rate control window, 8 its rate control flags.
+    /// the kept one as more references, 4 its rate control window, 8 its quantizer range, 16 bit stuffing, 32 frame skip.
     unsigned like = 0;
 };
 
@@ -125,6 +125,7 @@ public:
     void bitrate(unsigned kbps, unsigned buffer_ms) { rate_changed |= kbps != s.kbps || buffer_ms != s.buffer_ms; s.kbps = kbps; s.buffer_ms = buffer_ms; }
     void like(unsigned bits) { s.like = bits; }
     bool has_kept() const { return kept.surface >= 0; }
+    bool has_last() const { return last.surface >= 0; }
 
     /// Encodes `input`. `keep`: later frames can be made from this one.
     bool encode(VASurfaceID input, From from, bool keep, std::vector<uint8_t>& out) {
@@ -257,7 +258,9 @@ private:
             rc.bits_per_second = bps; rc.target_percentage = 100; rc.window_size = s.buffer_ms;
             rc.rc_flags.bits.disable_bit_stuffing = 1; rc.rc_flags.bits.disable_frame_skip = 1;
             if (s.like & 4) rc.window_size = bps;
-            if (s.like & 8) { rc.rc_flags.value = 0; rc.initial_qp = 26; rc.min_qp = 1; rc.max_qp = 51; }
+            if (s.like & 8) { rc.initial_qp = 26; rc.min_qp = 1; rc.max_qp = 51; }
+            if (s.like & 16) rc.rc_flags.bits.disable_bit_stuffing = 0;
+            if (s.like & 32) rc.rc_flags.bits.disable_frame_skip = 0;
             VAEncMiscParameterHRD hrd{};
             hrd.buffer_size = static_cast<uint32_t>(uint64_t(bps) * s.buffer_ms / 1000); hrd.initial_buffer_fullness = hrd.buffer_size / 2;
             VAEncMiscParameterFrameRate fr{}; fr.framerate = s.fps;
@@ -349,7 +352,12 @@ private:
             }
         }
         if (key) { p.u(1, 0); p.u(1, keep); } // a kept key frame is long term 0
-        else { p.u(1, keep); if (keep) { p.ue(4); p.ue(1); p.ue(6); p.ue(0); p.ue(0); } }
+        else {
+            p.u(1, keep);
+            // The first one kept needs room: the oldest of the other references goes.
+            if (keep && kept.surface < 0 && now.number >= refs()) { p.ue(1); p.ue(refs() - 1); }
+            if (keep) { p.ue(4); p.ue(1); p.ue(6); p.ue(0); p.ue(0); }
+        }
         if (!key) p.ue(0);
         const int deblock = s.like & 1 ? 2 : 0;
         p.se(0); p.ue(0); p.se(deblock); p.se(deblock);

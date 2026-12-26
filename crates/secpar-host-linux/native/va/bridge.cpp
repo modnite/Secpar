@@ -140,7 +140,9 @@ uint32_t secpar_va_upload(void* own, const uint8_t* y, size_t y_stride, const ui
 /// `from`: 0 the last picture, 1 the kept one, 2 none (a key frame). `key` says what it became.
 int secpar_va_submit(void* own, uint32_t surface, int from, int keep, int* key, char* error, size_t room) {
     auto& e = static_cast<Own*>(own)->encoder;
-    const int at = e.submit(surface, from == 0 ? secpar_va::From::Last : from == 1 ? secpar_va::From::Kept : secpar_va::From::Nothing, keep != 0);
+    // The picture can turn out to be a key frame, and then it is kept too.
+    const bool key_next = from == 2 || (from == 1 ? !e.has_kept() : !e.has_last());
+    const int at = e.submit(surface, from == 0 ? secpar_va::From::Last : from == 1 ? secpar_va::From::Kept : secpar_va::From::Nothing, keep == 1 || (keep == 2 && key_next));
     if (at < 0) tell(error, room, e.failed, e.status);
     *key = e.was_key;
     return at;
