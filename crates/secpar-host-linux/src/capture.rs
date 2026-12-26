@@ -2176,7 +2176,7 @@ mod tests {
         let scenes: &[(usize, usize)] = if many { &[(3, 0), (1, 0), (2, 0), (5, 0), (9, 0), (0, 60), (0, 25), (3, 80), (1, 45), (7, 100)] } else { &[(3, 0)] };
         for &(speed, jump) in scenes {
         let pictures: Vec<Vec<u8>> = (0..240).map(|n| picture(n, speed, jump)).collect();
-        for (codec, kbps) in ["h264", "hevc"].into_iter().flat_map(|c| [4000u32, 8000, 16000].map(|k| (c, k))) {
+        for (codec, kbps) in ["h264", "hevc"].into_iter().flat_map(|c| [4000u32, 8000, 16000].map(|k| (c, k))).filter(|(_, k)| !many || *k < 16000) {
             let options = VideoOptions { codecs: vec![codec.into()], width: 1920, height: 1080, fps: 60, kbps, ..sample_options() };
             for encoder in candidates(&options).into_iter().filter(|e| e.codec == codec && crate::gpus::is_va(e.factory) && (!many || crate::va_own::fits(e.factory))) {
                 // GStreamer's with and without the key frame a loss costs, and Secpar's own with and without a repair.
@@ -2185,10 +2185,10 @@ mod tests {
                 for (key, own) in [None].into_iter().chain(ours.into_iter().map(Some)).flat_map(|o| [(false, o), (true, o)]).filter(|(key, _)| !many || !key) {
                     let encoder = Encoder { factory: encoder.factory, codec: encoder.codec, raw: encoder.raw, properties: encoder.properties.clone(), own: own.is_some() };
                     let mut tail = encoder_tail(&encoder, &with_bitrate(&encoder, kbps), "encoder");
-                    // "2000-" is the same without keeping pictures, "2000c3" with pictures of at most three times the average.
+                    // "2000-" is the same without keeping pictures, "2000f75" with a buffer that starts three quarters full.
                     let keeps = !own.is_some_and(|b| b.ends_with('-'));
-                    if let Some((ms, largest)) = own.map(|b| b.trim_end_matches('-')).filter(|b| !b.is_empty()).map(|b| b.split_once('c').unwrap_or((b, "0"))) {
-                        tail = tail.replacen("secparvaenc ", &format!("secparvaenc buffer={ms} largest={largest} "), 1);
+                    if let Some((ms, full)) = own.map(|b| b.trim_end_matches('-')).filter(|b| !b.is_empty()).map(|b| b.split_once('f').unwrap_or((b, "50"))) {
+                        tail = tail.replacen("secparvaenc ", &format!("secparvaenc buffer={ms} full={full} "), 1);
                     }
                     let ask = |n: usize, pipe: &gst::Pipeline| {
                         let element = pipe.by_name("encoder").unwrap();

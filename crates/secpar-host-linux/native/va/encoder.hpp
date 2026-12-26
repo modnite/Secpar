@@ -52,6 +52,8 @@ struct Settings {
     unsigned quality = 0;
     /// The rate control's buffer in ms.
     unsigned buffer_ms = 500;
+    /// How full that buffer is at the start, in percent.
+    unsigned full = 50;
     /// The most a picture other than a key frame may take, in average pictures; 0 for no limit.
     unsigned most = 0;
     /// HEVC: blocks may go without a transform, which suits text.
@@ -119,7 +121,7 @@ public:
     }
 
     /// From the next frame on, without a key frame.
-    void largest(unsigned pictures) { s.most = pictures; }
+    void full(unsigned percent) { s.full = percent; }
     void bitrate(unsigned kbps, unsigned buffer_ms) { rate_changed |= kbps != s.kbps || buffer_ms != s.buffer_ms; s.kbps = kbps; s.buffer_ms = buffer_ms; }
     bool has_kept() const { return kept.surface >= 0; }
 
@@ -252,7 +254,7 @@ private:
             rc.bits_per_second = bps; rc.target_percentage = 100; rc.window_size = s.buffer_ms;
             rc.rc_flags.bits.disable_bit_stuffing = 1; rc.rc_flags.bits.disable_frame_skip = 1;
             VAEncMiscParameterHRD hrd{};
-            hrd.buffer_size = static_cast<uint32_t>(uint64_t(bps) * s.buffer_ms / 1000); hrd.initial_buffer_fullness = hrd.buffer_size / 2;
+            hrd.buffer_size = static_cast<uint32_t>(uint64_t(bps) * s.buffer_ms / 1000); hrd.initial_buffer_fullness = static_cast<uint32_t>(uint64_t(hrd.buffer_size) * s.full / 100);
             VAEncMiscParameterFrameRate fr{}; fr.framerate = s.fps;
             if (!misc(b, VAEncMiscParameterTypeRateControl, rc) || !misc(b, VAEncMiscParameterTypeHRD, hrd) || !misc(b, VAEncMiscParameterTypeFrameRate, fr)) return false;
             if (s.quality) { VAEncMiscParameterBufferQualityLevel q{}; q.quality_level = s.quality; if (!misc(b, VAEncMiscParameterTypeQualityLevel, q)) return false; }

@@ -31,7 +31,7 @@ extern "C" {
     fn secpar_va_open(display: *mut c_void, options: *const Options, error: *mut c_char, room: usize) -> *mut c_void;
     fn secpar_va_close(own: *mut c_void);
     fn secpar_va_bitrate(own: *mut c_void, kbps: u32, buffer_ms: u32);
-    fn secpar_va_largest(own: *mut c_void, pictures: u32);
+    fn secpar_va_full(own: *mut c_void, percent: u32);
     fn secpar_va_upload(own: *mut c_void, y: *const u8, y_stride: usize, uv: *const u8, uv_stride: usize, error: *mut c_char, room: usize) -> u32;
     fn secpar_va_submit(own: *mut c_void, surface: u32, from: c_int, keep: c_int, key: *mut c_int, error: *mut c_char, room: usize) -> c_int;
     fn secpar_va_collect(own: *mut c_void, at: c_int, surface: u32, size: *mut usize, error: *mut c_char, room: usize) -> *const u8;
@@ -84,7 +84,7 @@ mod imp {
     struct Set {
         kbps: u32,
         buffer_ms: u32,
-        largest: u32,
+        full: u32,
         key_int: u32,
         usage: u32,
         hevc: bool,
@@ -93,7 +93,7 @@ mod imp {
     }
     impl Default for Set {
         fn default() -> Self {
-            Set { kbps: 8000, buffer_ms: 0, largest: 0, key_int: 600, usage: 0, hevc: false, low_power: false, device: "/dev/dri/renderD128".into() }
+            Set { kbps: 8000, buffer_ms: 0, full: 50, key_int: 600, usage: 0, hevc: false, low_power: false, device: "/dev/dri/renderD128".into() }
         }
     }
     /// What goes out, in this order.
@@ -145,7 +145,7 @@ mod imp {
             static P: std::sync::OnceLock<Vec<glib::ParamSpec>> = std::sync::OnceLock::new();
             P.get_or_init(|| {
                 let uint = |name: &str| glib::ParamSpecUInt::builder(name).build();
-                vec![uint("bitrate"), uint("buffer"), uint("largest"), uint("key-int-max"), uint("target-usage"), glib::ParamSpecBoolean::builder("low-power").build(),
+                vec![uint("bitrate"), uint("buffer"), glib::ParamSpecUInt::builder("full").maximum(100).default_value(50).build(), uint("key-int-max"), uint("target-usage"), glib::ParamSpecBoolean::builder("low-power").build(),
                     glib::ParamSpecString::builder("codec").build(), glib::ParamSpecString::builder("device").build()]
             })
         }
@@ -154,7 +154,7 @@ mod imp {
             match p.name() {
                 "bitrate" => set.kbps = value.get().unwrap(),
                 "buffer" => set.buffer_ms = value.get().unwrap(),
-                "largest" => set.largest = value.get().unwrap(),
+                "full" => set.full = value.get().unwrap(),
                 "key-int-max" => set.key_int = value.get().unwrap(),
                 "target-usage" => set.usage = value.get().unwrap(),
                 "low-power" => set.low_power = value.get().unwrap(),
@@ -168,7 +168,7 @@ mod imp {
             match p.name() {
                 "bitrate" => set.kbps.to_value(),
                 "buffer" => set.buffer_ms.to_value(),
-                "largest" => set.largest.to_value(),
+                "full" => set.full.to_value(),
                 "key-int-max" => set.key_int.to_value(),
                 "target-usage" => set.usage.to_value(),
                 "low-power" => set.low_power.to_value(),
@@ -303,7 +303,7 @@ mod imp {
             }
             let place = on_chip(&input);
             let set = self.set.lock().unwrap();
-            let (kbps, key_int, largest) = (set.kbps, set.key_int, set.largest);
+            let (kbps, key_int, full) = (set.kbps, set.key_int, set.full);
             let buffer_ms = if set.buffer_ms == 0 { super::buffer_ms(set.hevc, set.low_power) } else { set.buffer_ms };
             let fps = (info.fps().numer() as f64 / info.fps().denom().max(1) as f64).round().max(1.0) as u32;
             // The converter's display is another handle for the same chip: a picture belongs to its own.
@@ -346,7 +346,7 @@ mod imp {
             let mut key = 0;
             unsafe {
                 secpar_va_bitrate(own.raw, kbps, buffer_ms);
-                secpar_va_largest(own.raw, largest);
+                secpar_va_full(own.raw, full);
             }
             let at = unsafe { secpar_va_submit(own.raw, surface, from, keep as c_int, &mut key, error.as_mut_ptr(), error.len()) };
             if at < 0 {

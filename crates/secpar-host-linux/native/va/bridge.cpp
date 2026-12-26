@@ -126,8 +126,8 @@ void* secpar_va_open(void* display, const SecparVaOptions* o, char* error, size_
 }
 void secpar_va_close(void* own) { delete static_cast<Own*>(own); }
 void secpar_va_bitrate(void* own, uint32_t kbps, uint32_t buffer_ms) { static_cast<Own*>(own)->encoder.bitrate(kbps, buffer_ms); }
-/// The most a picture other than a key frame may take, in average pictures; 0 for no limit.
-void secpar_va_largest(void* own, uint32_t pictures) { static_cast<Own*>(own)->encoder.largest(pictures); }
+/// How full the buffer is at the start, in percent. Before the first picture.
+void secpar_va_full(void* own, uint32_t percent) { static_cast<Own*>(own)->encoder.full(percent); }
 
 /// Copies an NV12 picture to the chip. The answer is its surface; VA_INVALID_SURFACE when that failed.
 uint32_t secpar_va_upload(void* own, const uint8_t* y, size_t y_stride, const uint8_t* uv, size_t uv_stride, char* error, size_t room) {
