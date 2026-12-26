@@ -61,7 +61,7 @@ open class AccountException(val kind: AccountError, detail: String? = null) : Ex
     AccountError.NETWORK -> "Can't reach Secpar"
     AccountError.INVALID_RESPONSE -> "Unexpected account response."
     AccountError.INVALID_ARGUMENT -> "Invalid account request."
-    AccountError.SIGN_IN_REQUIRED -> "Your session expired. Sign in again."
+    AccountError.SIGN_IN_REQUIRED -> "Signed out. Sign in again"
     AccountError.EXPIRED -> "Sign-in expired. Please start again."
     AccountError.PENDING -> "Waiting for browser approval."
     AccountError.SLOW_DOWN -> "Please wait before trying again."
@@ -191,7 +191,7 @@ class GuestGrant(val grant: String, val expiresAt: Long, val pc: String, val rel
     override fun toString() = "GuestGrant(redacted)"
 }
 sealed interface SignInPoll {
-    class Authorized(val token: String, val expiresIn: Long) : SignInPoll {
+    class Authorized(val token: String) : SignInPoll {
         override fun toString() = "Authorized(redacted)"
     }
 }
@@ -346,9 +346,8 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
 
     private fun session(o: JsonObject): SignInPoll.Authorized {
         val token = o.text("token").also { valid(HEX64.matches(it)) }
-        val expires = (o["expires_at"] as? JsonPrimitive)?.content?.toLongOrNull() ?: invalid()
         setSession(token)
-        return SignInPoll.Authorized(token, (expires - System.currentTimeMillis() / 1000).coerceIn(1, 30L * 86400))
+        return SignInPoll.Authorized(token)
     }
 
     override suspend fun appAuth(route: String, body: Map<String, String>) {
@@ -673,7 +672,8 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
                 throw AccountException(when {
                     code == "authorization_pending" -> AccountError.PENDING
                     code == "slow_down" -> AccountError.SLOW_DOWN
-                    response.status == 401 || code == "session_expired" || code == "sign_in_required" -> AccountError.SIGN_IN_REQUIRED
+                    // Only the service's own words end a sign-in, never a bare 401 from something in between.
+                    code == "session_expired" || code == "sign_in_required" -> AccountError.SIGN_IN_REQUIRED
                     code == "account_unavailable" -> AccountError.FRIEND_UNAVAILABLE
                     code == "input_not_allowed" -> AccountError.INPUT_NOT_ALLOWED
                     code == "host_not_sharing" -> AccountError.HOST_NOT_SHARING

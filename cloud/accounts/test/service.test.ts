@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { generateKeyPair, exportJWK, importJWK, jwtVerify, SignJWT, importPKCS8, importX509, compactVerify } from "jose";
-import { handle, hash, type Env } from "../src/index";
+import { cleanup, handle, hash, type Env } from "../src/index";
 import { totp } from "../src/security";
 import { sniff } from "../src/avatars";
 
@@ -157,6 +157,15 @@ describe("authentication", () => {
     expect((await call("/v1/friends", null)).status).toBe(401);
     const cookie = new Request(base + "/v1/friends", { headers: { cookie: `__Host-secpar-session=${tokens.alice}` } });
     expect((await handle(cookie, env)).status).toBe(401);
+    expect((await call("/auth/logout", "alice", "POST")).status).toBe(204);
+    expect((await call("/v1/me")).status).toBe(401);
+  });
+  it("never ends a sign-in because of its age, not in the hourly clean-up either", async () => {
+    // As the older server saved it: 30 days, long gone, on a computer that was off all that time.
+    db.db.exec("UPDATE sessions SET expires=1");
+    await cleanup(env);
+    expect((await call("/v1/me")).status).toBe(200);
+    expect((await (await call("/v1/me/devices")).json()).devices).toHaveLength(1);
     expect((await call("/auth/logout", "alice", "POST")).status).toBe(204);
     expect((await call("/v1/me")).status).toBe(401);
   });
@@ -1008,7 +1017,9 @@ describe("in-app accounts", () => {
     await signUp();
     const byName = await app("sign-in", { email: "friend_one", password: user.password });
     expect(byName.status).toBe(200);
-    expect((await byName.json()).user.handle).toBe("Friend_One");
+    const signedIn = await byName.json();
+    expect(signedIn.user.handle).toBe("Friend_One");
+    expect(signedIn.expires_at).toBe(253402300799);
     expect((await app("sign-in", { email: " Friend_One ", password: user.password }, "3.3.3.3")).status).toBe(200);
     expect((await app("sign-in", { email: "friend_one", password: "wrong password here" }, "4.4.4.4")).status).toBe(401);
     expect((await app("sign-in", { email: "nobody_here", password: user.password }, "4.4.4.5")).status).toBe(401);

@@ -23,21 +23,21 @@ class AccountStoreTest {
     private val ownerA = "11111111-1111-4111-8111-111111111111"
     private val ownerB = "22222222-2222-4222-8222-222222222222"
     private val computer = "33333333-3333-4333-8333-333333333333"
-    private fun session(owner: String = ownerA, token: String = "a".repeat(64), expires: Long = 2000) =
-        AccountSession(AccountUser(owner, "test-user"), token, expires)
+    private fun session(owner: String = ownerA, token: String = "a".repeat(64)) =
+        AccountSession(AccountUser(owner, "test-user"), token)
     private fun access() = OwnedAccess(computer, PairedPc("host-id", "Private PC", listOf("192.168.1.2"),
         47999, "f".repeat(64), "private-device-token", listOf("00:11:22:33:44:55"), "example.test",
         RelayInfo("wss://relay.example", "host-id", "device-id", ByteArray(32) { 3 })))
 
     @Test fun `computers nearby are sealed, kept across sign-out and forgotten one by one`() {
         val kv = Memory()
-        val store = AccountStore(kv, Box) { 1000 }
+        val store = AccountStore(kv, Box)
         val pc = PairedPc("pc1", "Den", listOf("192.168.1.9"), 47990, "f".repeat(64), "near-token", emptyList())
         store.saveNearby(pc)
         store.saveNearby(pc.copy(id = "pc2"))
         assertFalse("sealed", kv.values.values.any { it.contains("near-token") })
         store.clearSavedSession()
-        assertEquals(listOf("pc1", "pc2"), AccountStore(kv, Box) { 1000 }.nearby().map { it.id })
+        assertEquals(listOf("pc1", "pc2"), AccountStore(kv, Box).nearby().map { it.id })
         store.saveNearby(pc.copy(hosts = listOf("192.168.1.20")))
         assertEquals(listOf("192.168.1.20"), store.nearby().first { it.id == "pc1" }.hosts)
         store.forgetNearby("pc1")
@@ -47,11 +47,11 @@ class AccountStoreTest {
 
     @Test fun `session and computer credentials are sealed and recover across restart`() {
         val kv = Memory()
-        val store = AccountStore(kv, Box) { 1000 }
+        val store = AccountStore(kv, Box)
         val session = session()
         store.saveSession(session)
         assertTrue(store.saveOwned(session, access()))
-        val restored = AccountStore(kv, Box) { 1000 }
+        val restored = AccountStore(kv, Box)
         assertEquals(session.token, restored.session()!!.token)
         val pc = restored.owned(restored.session()!!).single().pc
         assertEquals("private-device-token", pc.token)
@@ -64,7 +64,7 @@ class AccountStoreTest {
 
     @Test fun `sign out deletes owned access`() {
         val kv = Memory()
-        val store = AccountStore(kv, Box) { 1000 }
+        val store = AccountStore(kv, Box)
         val session = session()
         store.saveSession(session)
         store.saveOwned(session, access())
@@ -75,7 +75,7 @@ class AccountStoreTest {
     }
 
     @Test fun `late pairing and sign out from old session cannot change new session`() {
-        val store = AccountStore(Memory(), Box) { 1000 }
+        val store = AccountStore(Memory(), Box)
         val old = session()
         val fresh = session(token = "b".repeat(64))
         store.saveSession(old)
@@ -89,7 +89,7 @@ class AccountStoreTest {
 
     @Test fun `switching accounts does not expose or retain previous grants`() {
         val kv = Memory()
-        val store = AccountStore(kv, Box) { 1000 }
+        val store = AccountStore(kv, Box)
         val a = session()
         val b = session(ownerB, "b".repeat(64))
         store.saveSession(a)
@@ -103,22 +103,20 @@ class AccountStoreTest {
         assertTrue(store.owned(a).isEmpty())
     }
 
-    @Test fun `expired session cannot read or commit credentials but can be removed`() {
-        var clock = 1000L
-        val store = AccountStore(Memory(), Box) { clock }
-        val session = session(expires = 1001)
-        store.saveSession(session)
-        store.saveOwned(session, access())
-        clock = 1001
-        assertNull(store.session())
-        assertTrue(store.owned(session).isEmpty())
-        assertFalse(store.saveOwned(session, access()))
-        assertTrue(store.clearSession(session))
+    @Test fun `a sign in saved with an end date by an older version still works`() {
+        val kv = Memory()
+        AccountStore(kv, Box).saveSession(session())
+        val key = "secpar.account.session"
+        kv.put(key, Box.seal(Box.open(kv.get(key)!!).dropLast(1) + ""","expires":1}"""))
+        val store = AccountStore(kv, Box)
+        assertEquals("a".repeat(64), store.session()?.token)
+        assertTrue(store.saveOwned(session(), access()))
+        assertEquals(1, store.owned(session()).size)
     }
 
     @Test fun `corrupt ciphertext fails closed`() {
         val kv = Memory()
-        val store = AccountStore(kv, Box) { 1000 }
+        val store = AccountStore(kv, Box)
         val session = session()
         store.saveSession(session)
         store.saveOwned(session, access())
@@ -130,7 +128,7 @@ class AccountStoreTest {
     }
 
     @Test fun `computer updates replace only the matching cloud computer`() {
-        val store = AccountStore(Memory(), Box) { 1000 }
+        val store = AccountStore(Memory(), Box)
         val session = session()
         store.saveSession(session)
         store.saveOwned(session, access())
@@ -144,7 +142,7 @@ class AccountStoreTest {
 
     @Test fun `encrypted grants cannot be relocated to another owner or a new session`() {
         val kv = Memory()
-        val store = AccountStore(kv, Box) { 1000 }
+        val store = AccountStore(kv, Box)
         val a = session()
         store.saveSession(a)
         store.saveOwned(a, access())

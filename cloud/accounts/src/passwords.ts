@@ -228,10 +228,15 @@ function deviceOf(value: unknown): string {
   const name = typeof value === "string" ? value.replaceAll(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 60) : "";
   return name || "a device";
 }
+/**
+ * App sign-ins have no time limit: they end by signing out, removing the device or resetting the
+ * password. The column and `expires_at` stay for older apps, and hold the last second of the year 9999.
+ */
+const NEVER = 253402300799;
 /** Starts a session if the password has not changed since it was checked. */
 async function startSession(env: PasswordEnv, user: string, passwordHash: string, device: string, sendFetch: typeof fetch, platform = ""): Promise<Response> {
   const token = random(),
-    expires = now() + 30 * 86400;
+    expires = NEVER;
   const tokenHash = await digest(token);
   // The name and platform show in the account's linked devices.
   const created = await q(
