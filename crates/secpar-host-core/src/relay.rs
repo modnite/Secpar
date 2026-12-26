@@ -249,6 +249,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetches_from_a_fake_worker() {
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
         use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
@@ -298,7 +299,10 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (secpar, s) = relay(b"secpar");
         let (community, c) = relay(b"community");
+        // Two relays on one computer answer about as fast, and on a busy one either can win.
+        secpar.set_paused(true);
         let picked = nearest(Ok(s.clone()), vec![c.clone()]).unwrap();
+        secpar.set_paused(false);
         assert_eq!((picked.addr, picked.fallback.clone()), (c.addr, Some(Box::new(s.clone()))));
         community.set_paused(true);
         assert_eq!(nearest(Ok(s.clone()), vec![c]).unwrap(), s, "a relay that takes no one isn't picked");

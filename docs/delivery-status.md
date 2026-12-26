@@ -1781,10 +1781,11 @@ Checked with unit tests and a stand-in for power-profiles-daemon. Not run on the
 Secpar's own VA-API encoder replaces GStreamer's for H.264 on Intel. Measured on a UHD 730 and an HD 5500 with
 generated pictures, at 4, 8 and 16 Mbps, on a link 1.5 times as fast as the stream:
 
-- The slowest picture after a loss came 23 to 107 ms late, against 84 to 362 ms, and the second after it was
+- The slowest picture after a loss came 23 to 95 ms late, against 84 to 362 ms, and the second after it was
   sharper in every case.
-- Without a loss it was sharper on average over ten scenes at every bitrate, by 0.6 to 3.5 dB.
+- Without a loss it was sharper on average over ten scenes at every bitrate, by 0.7 to 3.8 dB, and its slowest
+  picture came earlier on average.
 - Worse: about 1 dB in normal H.264 at 4 and 8 Mbps when the whole screen changes once a second, some later dips
-  at 4 Mbps on the UHD 730, and in low power H.264 the slowest picture without a loss is up to 34 ms later on average.
+  at 4 Mbps on the UHD 730, and in low power H.264 one picture up to 20 ms later in 4 of 30 cases.
 
 HEVC stays with GStreamer's encoder. Not tried in a stream on a real desktop yet.

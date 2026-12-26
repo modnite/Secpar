@@ -439,10 +439,11 @@ impl SecparVaEnc {
 
 /// What a picture may borrow from the bitrate to come, in ms. The driver takes it from the first picture
 /// only. Picked on two chips and ten scenes by what a viewer sees at each moment: more makes single pictures
-/// and repairs late, less a stream start blurry. A buffer that starts full holds normal H.264 at 43 dB.
+/// and repairs late, less a stream start blurry. A buffer that starts full holds normal H.264 at 43 dB. Low
+/// power H.264 loses nothing with a short one; normal H.264 falls up to 11 dB at 16 Mbps.
 fn buffer_ms(hevc: bool, low_power: bool) -> u32 {
     match (hevc, low_power) {
-        (false, true) => 750,
+        (false, true) => 175,
         (true, false) => 1500,
         _ => 2000,
     }

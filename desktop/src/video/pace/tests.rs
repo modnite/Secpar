@@ -18,6 +18,9 @@ fn pacer(gate: Option<Arc<Gate>>) -> Pacer {
 }
 /// A pacer on a clock the test turns, already running at 59.94 Hz.
 fn clocked() -> (Pacer, Arc<Gate>, Instant) {
+    // `nanos` counts from its first use. Another test may start it after `start` was taken, and then all times
+    // here come out short.
+    nanos(Instant::now());
     let start = Instant::now();
     let gate = Arc::new(Gate::default());
     gate.timing(0, REFRESH.as_nanos() as u64);
