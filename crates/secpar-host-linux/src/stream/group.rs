@@ -384,7 +384,9 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
     let group = Arc::new(Group { display, info: Mutex::new(info.clone()), portal, orphaned: AtomicBool::new(false), joining: Mutex::default(), closed: AtomicBool::new(false) });
     GROUPS.lock().unwrap().push(group.clone());
     let runtime = tokio::runtime::Handle::try_current().ok();
+    let full_speed = runtime.as_ref().map(crate::power::hold);
     std::thread::spawn(move || {
+        let _full_speed = full_speed;
         // One encoder per viewer (see `secpar_host_core::lanes`): lane 0 is the chain's own
         // encoder, the others hang off its tee. Each lane's bitrate and key frames follow only
         // its own viewers, so a far-off viewer no longer pulls a nearby one down with it.

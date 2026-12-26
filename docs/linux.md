@@ -23,6 +23,9 @@ From 4.3.3 the host sends the pointer apart from the picture, the same way Windo
 
 ## Host log
 
+The lines go to `~/.local/state/secpar/logs/host.log` (at most 512 KB, plus the one before it) and to the
+terminal or the journal. Send logs includes the file.
+
 While streaming, the host logs one line every 10 s:
 
 ```
@@ -105,3 +108,11 @@ File names from the phone are cleaned the same way as on Windows (characters Win
 Build an optimized package with `scripts/build-linux-release.sh vX.Y.Z`. It pins and verifies appimagetool 1.9.1 and the 20251108 runtime, strips debug symbols, checks the embedded release tag, bundles media libraries/plugins and includes license notices. Build prerequisites include Rust, Python, pkg-config, binutils, GStreamer development libraries and the app/core/audio/PulseAudio/PipeWire/video/parser/x264 plugins. CI also runs the Linux host tests (synthetic video, a private D-Bus session bus for MPRIS, fake mixer tools and a fake uinput sink) and the shared protocol/client tests.
 
 Building needs clang/libclang and the PipeWire headers as well as GStreamer, because `pipewire-rs` runs `bindgen`: `clang` and `pipewire` on Arch, `libclang-dev` and `libpipewire-0.3-dev` on Debian and Ubuntu. The app links `libpipewire-0.3`, and the Arch package takes its dependencies from the linked libraries.
+
+## Slow computers
+
+- Full colour goes back to 4:2:0 after 9 seconds in which converting and encoding were too slow for the
+  frames the screen gave, or in which full colour kept the processor full. The next streams can start in 4:2:0
+  for a week if converting and encoding were the reason.
+- On mains power the host asks power-profiles-daemon for the performance profile while somebody watches, and
+  gives it back afterwards. Picking another profile by hand ends that for the stream.

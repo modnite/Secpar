@@ -224,7 +224,9 @@ pub fn scrub(text: &str) -> String {
             continue;
         }
         let lower = token.to_ascii_lowercase();
-        let shown = if token.contains("://") || token.contains('?') || token.contains('@') || lower.starts_with("secpar") || lower.starts_with("bearer") {
+        let shown = if matches!(token, "4:2:0" | "4:4:4") {
+            token.to_string() // the picture's colour, not an address
+        } else if token.contains("://") || token.contains('?') || token.contains('@') || lower.starts_with("secpar") || lower.starts_with("bearer") {
             "<url>".to_string()
         } else if let Some(last) = dotted_quad(token.split(':').next().unwrap_or(token)) {
             format!("ip4:.{last}")
@@ -423,6 +425,7 @@ mod tests {
         assert_eq!(scrub("timeout after 2500 ms=2500"), "timeout after 2500 ms=2500");
         assert_eq!(scrub("failed 10.0.0.5:48999"), "failed ip4:.5");
         assert_eq!(scrub("tls pinned"), "tls pinned");
+        assert_eq!(scrub("full colour (4:4:4)"), "full colour 4:4:4");
     }
 
     #[test]

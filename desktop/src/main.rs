@@ -81,6 +81,8 @@ fn main() -> eframe::Result {
     secpar_desktop::crash::install();
     // Connection timing log, so a slow connection can be read off a file.
     secpar_client::connlog::init_default();
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = secpar_client::connlog::state_dir() { secpar_host_linux::hostlog::keep(&dir.join("logs")); }
     if let Some(dir) = secpar_client::connlog::state_dir() {secpar_network::marks::load(dir.join("marks"));}
     secpar_desktop::run()
 }
