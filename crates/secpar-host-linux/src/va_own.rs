@@ -445,9 +445,13 @@ impl SecparVaEnc {
 
 /// What a picture may borrow from the bitrate to come. The driver takes it from the first picture only.
 /// Measured on two chips by what a viewer sees at each moment: with less, a stream starts less sharp than
-/// GStreamer's, and with more, repairs in the normal HEVC mode come late.
+/// GStreamer's. With more, repairs in normal HEVC come late, and so do single pictures in low power H.264.
 fn buffer_ms(hevc: bool, low_power: bool) -> u32 {
-    if hevc && !low_power { 1500 } else { 2000 }
+    match (hevc, low_power) {
+        (true, false) => 1500,
+        (false, true) => 750,
+        _ => 2000,
+    }
 }
 
 /// Set when it failed here: GStreamer's encoders from then on, until the host restarts.

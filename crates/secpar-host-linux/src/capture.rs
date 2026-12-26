@@ -2132,17 +2132,19 @@ mod tests {
             let edge = if (x / 7 + y / 11) % 5 == 0 { 60 } else { 0 };
             (40 + edge + fine[(y % 256) * 256 + x % 256] / 8 + mid[(y / 8 % 64) * 64 + x / 8 % 64] / 4 + coarse[(y / 64 % 16) * 16 + x / 64 % 16] / 4).clamp(16, 235) as u8
         }).collect();
-        // The left half stands still, the right half scrolls.
-        let picture = |n: usize| {
+        // The left half stands still, the right half scrolls by `speed` rows a picture. With `jump`, everything
+        // changes at once after that many pictures, as when a window is switched.
+        let picture = |n: usize, speed: usize, jump: usize| {
             let mut p = vec![128u8; W * H * 3 / 2];
+            let moved = if jump > 0 { n / jump * 211 } else { 0 };
             for y in 0..H {
-                p[y * W..y * W + W / 2].copy_from_slice(&texture[y * W..y * W + W / 2]);
-                let from = (y + n * 3 % H) * W;
+                let still = (y + moved) % (2 * H) * W;
+                p[y * W..y * W + W / 2].copy_from_slice(&texture[still..still + W / 2]);
+                let from = (y + (n * speed + moved) % H) * W;
                 p[y * W + W / 2..(y + 1) * W].copy_from_slice(&texture[from + W / 2..from + W]);
             }
             p
         };
-        let pictures: Vec<Vec<u8>> = (0..240).map(picture).collect();
         let stamp = |n: usize| gst::ClockTime::from_useconds(n as u64 * 16_667);
         let run = |text: &str, caps: &str, input: &[Vec<u8>], mut each: Box<dyn FnMut(usize, &gst::Pipeline) + '_>| -> Option<Vec<Vec<u8>>> {
             let pipe = gst::parse::launch(&format!("appsrc name=in is-live=false format=time block=true max-bytes=0 max-buffers=1 caps={caps} ! {text} ! appsink name=out sync=false max-buffers=0")).ok()?.downcast::<gst::Pipeline>().ok()?;
@@ -2168,13 +2170,19 @@ mod tests {
             Some(out)
         };
         let raw = "video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1";
+        // SECPAR_VA_SCENES=1 compares both encoders without a loss on many scenes: one of them has its late
+        // pictures at other moments than the other, and a single scene says little about that.
+        let many = std::env::var_os("SECPAR_VA_SCENES").is_some();
+        let scenes: &[(usize, usize)] = if many { &[(3, 0), (1, 0), (2, 0), (5, 0), (9, 0), (0, 60), (0, 25), (3, 80), (1, 45), (7, 100)] } else { &[(3, 0)] };
+        for &(speed, jump) in scenes {
+        let pictures: Vec<Vec<u8>> = (0..240).map(|n| picture(n, speed, jump)).collect();
         for (codec, kbps) in ["h264", "hevc"].into_iter().flat_map(|c| [4000u32, 8000, 16000].map(|k| (c, k))) {
             let options = VideoOptions { codecs: vec![codec.into()], width: 1920, height: 1080, fps: 60, kbps, ..sample_options() };
-            for encoder in candidates(&options).into_iter().filter(|e| e.codec == codec && crate::gpus::is_va(e.factory)) {
+            for encoder in candidates(&options).into_iter().filter(|e| e.codec == codec && crate::gpus::is_va(e.factory) && (!many || crate::va_own::fits(e.factory))) {
                 // GStreamer's with and without the key frame a loss costs, and Secpar's own with and without a repair.
                 let buffers = std::env::var("SECPAR_VA_BUFFERS").unwrap_or_default();
                 let ours: Vec<&str> = if crate::va_own::fits(encoder.factory) { buffers.split_whitespace().chain(buffers.is_empty().then_some("")).collect() } else { vec![] };
-                for (key, own) in [None].into_iter().chain(ours.into_iter().map(Some)).flat_map(|o| [(false, o), (true, o)]) {
+                for (key, own) in [None].into_iter().chain(ours.into_iter().map(Some)).flat_map(|o| [(false, o), (true, o)]).filter(|(key, _)| !many || !key) {
                     let encoder = Encoder { factory: encoder.factory, codec: encoder.codec, raw: encoder.raw, properties: encoder.properties.clone(), own: own.is_some() };
                     let mut tail = encoder_tail(&encoder, &with_bitrate(&encoder, kbps), "encoder");
                     // "2000-" is the same without keeping pictures, "2000c3" with pictures of at most three times the average.
@@ -2209,6 +2217,15 @@ mod tests {
                     let mean = |a: usize, b: usize| db.iter().skip(a).take(b - a).sum::<f64>() / db.iter().skip(a).take(b - a).count().max(1) as f64;
                     let mut free = 0f64;
                     let late = coded.iter().enumerate().skip(AT).map(|(i, c)| { let at = i as f64 * 1000. / 60.; free = free.max(at) + c.len() as f64 * 8. / (kbps as f64 * 1.5); free - at }).fold(0., f64::max);
+                    if many {
+                        let (each, bytes) = ((0..8).map(|i| seen(i * 30, i * 30 + 30)).collect::<Vec<f64>>(), coded.iter().map(|c| c.len()).sum::<usize>());
+                        println!("scene {speed}/{jump} {} {kbps} {}: seen {:.2} dB, worst half second {:.2}, latest after the first second {:.0} ms, {:.0} kbps | {}", encoder.factory, own.map_or("GStreamer".into(), |b| format!("OWN {b}")),
+                            seen(0, 240), each.iter().copied().fold(f64::MAX, f64::min), {
+                                let mut free = 0f64;
+                                coded.iter().enumerate().map(|(i, c)| { let at = i as f64 * 1000. / 60.; free = free.max(at) + c.len() as f64 * 8. / (kbps as f64 * 1.5); if i < 60 { 0. } else { free - at } }).fold(0., f64::max)
+                            }, bytes as f64 * 8. / 4000., each.iter().map(|d| format!("{d:.1}")).collect::<Vec<_>>().join(" "));
+                        continue;
+                    }
                     let early = { let mut free = 0f64; coded.iter().enumerate().take(60).map(|(i, c)| { let at = i as f64 * 1000. / 60.; free = free.max(at) + c.len() as f64 * 8. / (kbps as f64 * 1.5); free - at }).fold(0., f64::max) };
                     let who = own.map_or(encoder.factory.to_string(), |b| format!("{} OWN {b}", encoder.factory));
                     println!("{who} {kbps} kbps: {:.0} kbps, first second {:.2} dB, latest by {early:.0} ms", coded.iter().skip(60).map(|c| c.len()).sum::<usize>() as f64 * 8. * 60. / 1000. / (coded.len().max(61) - 60) as f64, mean(0, 60));
@@ -2225,6 +2242,7 @@ mod tests {
                     println!("  seen: first second {:.2} dB, half second before the loss {:.2}, 10 after it {:.2}, 30 {:.2}, 60 {:.2}, then {:.2}", seen(0, 60), seen(60, AT), seen(AT, AT + 10), seen(AT, AT + 30), seen(AT, AT + 60), seen(AT + 60, 240));
                 }
             }
+        }
         }
     }
     /// Pictures that stay on the graphics card, as on the desktop: how fast each encoder takes them, and
