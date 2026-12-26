@@ -651,7 +651,7 @@ pub(super) fn lead(mut capture: Capture, display: String, info: Info, portal: Ar
                             }
                         };
                         let l = &mut lanes[i];
-                        let fh = FrameHeader { refresh: false, len: frame.data.len() as u32, capture_us: frame.capture_us, keyframe: frame.key, codec: codec_of(capture.codec()) };
+                        let fh = FrameHeader { refresh: false, back: 0, len: frame.data.len() as u32, capture_us: frame.capture_us, keyframe: frame.key, codec: codec_of(capture.codec()) };
                         // The encoder's viewers share its packets, so they carry the most parity any of them needs.
                         let fec = l.viewers.iter().map(|v| v.shared.fec.load(Ordering::Relaxed)).max().unwrap_or(15);
                         let packets: Packets = Arc::new(packetize(l.frame, &fh, &frame.data, fec as usize));
@@ -1431,7 +1431,7 @@ mod tests {
                 }
                 while let Ok(Some(f)) = capture.lane_frame(l.id, Duration::from_millis(if l.id == 0 { 50 } else { 3 })) {
                     assert_eq!((f.width, f.height), shown(capture, l).0, "the picture, not the packed frame");
-                    let fh = FrameHeader { refresh: false, len: f.data.len() as u32, capture_us: 1, keyframe: f.key, codec: Codec::H264 };
+                    let fh = FrameHeader { refresh: false, back: 0, len: f.data.len() as u32, capture_us: 1, keyframe: f.key, codec: Codec::H264 };
                     let packets: Packets = Arc::new(packetize(l.frame, &fh, &f.data, 0));
                     l.viewers.iter_mut().for_each(|v| v.deliver(&packets, (f.encode_us, f.encoded_us), f.key));
                     l.frame += 1;
@@ -1875,7 +1875,7 @@ mod tests {
         let (mut v, _seen) = viewer(8_000, false);
         let (send, packets) = std::sync::mpsc::sync_channel(3);
         v.send = send;
-        let frame = |id, key| -> Packets { Arc::new(packetize(id, &FrameHeader { refresh: false, len: 9, capture_us: 1, keyframe: key, codec: Codec::H264 }, &[0; 9], 5)) };
+        let frame = |id, key| -> Packets { Arc::new(packetize(id, &FrameHeader { refresh: false, back: 0, len: 9, capture_us: 1, keyframe: key, codec: Codec::H264 }, &[0; 9], 5)) };
         for id in 0..6 {
             v.deliver(&frame(id, id == 0), (0, 0), id == 0);
         }

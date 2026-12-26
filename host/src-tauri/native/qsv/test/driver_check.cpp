@@ -16,7 +16,7 @@ static double ms(Clock::time_point a) { return std::chrono::duration<double, std
 static ID3D11Device* dev; static ID3D11DeviceContext* ctx;
 static const char* names[] = {"", "H264", "HEVC", "AV1"};
 static std::vector<std::vector<unsigned char>> luma;
-struct Pic { std::vector<unsigned char> d; bool key; uint64_t stamp; };
+struct Pic { std::vector<unsigned char> d; bool key; uint64_t stamp; unsigned mark = 0; };
 
 static std::vector<ID3D11Texture2D*> sources(unsigned w, unsigned h) {
     std::vector<ID3D11Texture2D*> v; luma.clear();
@@ -95,10 +95,20 @@ static void feed(Encoder* e, std::vector<ID3D11Texture2D*>& src, Run& r, unsigne
         if (got < 0) { r.error = got; return; }
         r.took.push_back(ms(t));
         if (got == 1) r.pics.push_back({std::vector<unsigned char>(d, d + size), key, out});
+#ifndef OLD
+        if (got == 1) r.pics.back().mark = secpar_qsv_mark(e);
+#endif
     }
 }
 static std::string stats(std::vector<double> v) { if (v.empty()) return "-"; double s = 0; for (double x : v) s += x; std::sort(v.begin(), v.end()); char b[120]; snprintf(b, sizeof b, "avg %.1f p95 %.1f max %.1f ms", s / v.size(), v[v.size() * 95 / 100], v.back()); return b; }
 static double kbps(const Run& r, size_t from) { size_t n = 0; for (size_t i = from; i < r.pics.size(); i++) n += r.pics[i].d.size(); return r.pics.size() > from ? n * 8.0 * 60 / 1000 / (r.pics.size() - from) : 0; }
+// How long the pictures from `from` on take to cross a link of one and a half times `rate`.
+static std::string crossing(const Run& r, size_t from, unsigned rate) {
+    std::vector<double> v; double free = 0;
+    for (size_t i = from; i < r.pics.size(); i++) { const double at = i * 1000.0 / 60; free = std::max(at, free) + r.pics[i].d.size() * 8.0 / (rate * 1.5); v.push_back(free - at); }
+    if (v.empty()) return "-";
+    std::sort(v.begin(), v.end()); char b[90]; snprintf(b, sizeof b, "crosses in %.0f ms, p95 %.0f, p99 %.0f, max %.0f", v[v.size() / 2], v[v.size() * 95 / 100], v[v.size() * 99 / 100], v.back()); return b;
+}
 static std::string keys(const Run& r) { std::string s; for (size_t i = 0; i < r.pics.size(); i++) if (r.pics[i].key) s += " " + std::to_string(i); return s.empty() ? " none" : s; }
 
 #ifdef OLD
@@ -119,8 +129,8 @@ static void judge(Encoder* e, const char* what, unsigned codec, unsigned w, unsi
         q.push_back(10 * std::log10(255.0 * 255.0 * l.size() / std::max<double>(double(sum), 1.0)));
     });
     auto mean = [&](size_t from, size_t to) { double sum = 0; to = std::min(to, q.size()); for (size_t i = from; i < to; i++) sum += q[i]; return to > from ? sum / double(to - from) : 0; };
-    printf("quality %s %s p%u %u kbps: %.2f dB, first second %.2f, then %.2f, last %.2f, %.0f kbps, %zu pictures, mark %016llx, error %d %d\n", what, names[codec], preset, kbps,
-        mean(0, 9999), mean(0, 60), mean(60, 9999), mean(180, 9999), ::kbps(r, 0), q.size(), static_cast<unsigned long long>(mark), r.error, why);
+    printf("quality %s %s p%u %u kbps: %.2f dB, first second %.2f, then %.2f, last %.2f, %.0f kbps, largest %zu KB, %s, %zu pictures, mark %016llx, error %d %d\n", what, names[codec], preset, kbps,
+        mean(0, 9999), mean(0, 60), mean(60, 9999), mean(180, 9999), ::kbps(r, 0), [&] { size_t m = 0; for (size_t i = 1; i < r.pics.size(); i++) m = std::max(m, r.pics[i].d.size()); return m / 1000; }(), crossing(r, 1, kbps).c_str(), q.size(), static_cast<unsigned long long>(mark), r.error, why);
     secpar_qsv_close(e); drop(src);
 }
 static void quality(unsigned codec, unsigned w, unsigned h, unsigned preset, unsigned kbps) {
@@ -202,6 +212,43 @@ static void variants(unsigned preset, unsigned kbps) {
         printf("\n"); secpar_qsv_close(e);
     }
 }
+// H.264 whose bitrate changes after two seconds, with a buffer of so many frames of the first one.
+static void ride(unsigned preset, unsigned from, unsigned to, unsigned frames) {
+    mfxStatus q, i; auto* e = custom(1, 1920, 1080, true, [&](Encoder& e) { e.par.mfx.BufferSizeInKB = static_cast<mfxU16>(from * frames / 60 / 8); e.par.mfx.InitialDelayInKB = static_cast<mfxU16>(from * 2 / 60 / 8); }, &q, &i, from, preset);
+    printf("ride H264 p%u, %u frames, %u to %u kbps: ", preset, frames, from, to);
+    if (!e) { printf("does not open\n"); return; }
+    auto src = sources(1920, 1080); Run r; feed(e, src, r, 120, 0);
+    e->par.mfx.TargetKbps = e->par.mfx.MaxKbps = static_cast<mfxU16>(to); const mfxStatus st = MFXVideoENCODE_Reset(e->session, &e->par);
+    feed(e, src, r, 180, 0);
+    std::vector<const Pic*> in; for (auto& p : r.pics) in.push_back(&p); std::vector<double> v; unsigned n; int why = 0;
+    decode(1, in, 1920, 1080, &n, &why, [&](unsigned at) { const auto& l = luma[at % luma.size()]; uint64_t sum = 0; for (size_t k = 0; k < l.size(); k++) { const int d = int(l[k]) - shown[k]; sum += unsigned(d * d); } v.push_back(10 * std::log10(255.0 * 255.0 * l.size() / std::max<double>(double(sum), 1.0))); });
+    auto mean = [&](size_t a, size_t b) { double sum = 0; b = std::min(b, v.size()); for (size_t k = a; k < b; k++) sum += v[k]; return b > a ? sum / double(b - a) : 0; };
+    printf("%d, before %.2f dB, next half second %.2f, then %.2f, %.0f kbps, %s, keys%s, error %d %d\n", st, mean(60, 120), mean(120, 150), mean(150, 9999), kbps(r, 150), crossing(r, 120, to).c_str(), keys(r).c_str(), r.error, why);
+    secpar_qsv_close(e); drop(src);
+}
+// The bridge's own loss repair in HEVC: what turning it on costs, and losses in every place that differs.
+static void repair(unsigned preset) {
+    const unsigned w = 1920, h = 1080; int st = 0; auto* e = static_cast<Encoder*>(secpar_qsv_open(dev, 2, w, h, 60, 8000, preset, true, &st));
+    if (!e) { printf("repair p%u: does not open (%d)\n", preset, st); return; }
+    auto src = sources(w, h); Run before; feed(e, src, before, 60, 0);
+    const bool can = secpar_qsv_keep(e, true); auto t = Clock::now(); const int renewed = secpar_qsv_renew(e, 8000);
+    printf("repair p%u: can %d, turned on in %.1f ms (%d), before that %s\n", preset, can, ms(t), renewed, stats(before.took).c_str());
+    // Lost frames, and the one that goes back: soon after the first kept picture (2), right after another
+    // (62), long after, twice from the same one, and after a key frame at 200.
+    struct Loss { unsigned from, to; }; const Loss losses[] = {{3, 6}, {64, 67}, {110, 121}, {116, 124}, {204, 207}};
+    Run r; feed(e, src, r, 260, 1000.0 / 60, [&](unsigned i) { if (i == 200) return 1u; for (auto& l : losses) if (l.to == i) return 3u; return 0u; });
+    while (!r.pics.empty() && !r.pics.front().key) r.pics.erase(r.pics.begin()); // what was still on its way
+    printf("  %zu pictures, keys%s, %.0f kbps, %s, error %d, kept", r.pics.size(), keys(r).c_str(), kbps(r, 20), stats(r.took).c_str(), r.error);
+    for (size_t i = 0; i < r.pics.size(); i++) if (r.pics[i].mark >> 1) printf(" %zu", i);
+    printf(", repaired"); for (size_t i = 0; i < r.pics.size(); i++) if (r.pics[i].mark & 1) printf(" %zu (%zu KB)", i, r.pics[i].d.size() / 1000);
+    printf("\n");
+    for (auto& l : losses) if (r.pics.size() > l.to + 12) { std::vector<Pic> part(r.pics.begin(), r.pics.begin() + l.to + 12); char what[40]; snprintf(what, sizeof what, "lost %u to %u", l.from, l.to - 1); healed(what, 2, part, l.from, l.to, w, h); }
+    t = Clock::now(); const int again = secpar_qsv_renew(e, 5000); const double took = ms(t); Run x; feed(e, src, x, 60, 0, [](unsigned i) { return i == 40 ? 3u : 0u; });
+    while (!x.pics.empty() && !x.pics.front().key) x.pics.erase(x.pics.begin());
+    printf("  new bitrate in %.1f ms (%d), keys%s, error %d\n", took, again, keys(x).c_str(), x.error); if (x.pics.size() > 50) healed("lost 36 to 39", 2, x.pics, 36, 40, w, h);
+    secpar_qsv_keep(e, false); secpar_qsv_renew(e, 8000); Run y; feed(e, src, y, 60, 0); printf("  off again: %s, keys%s, kept %u, error %d\n", stats(y.took).c_str(), keys(y).c_str(), secpar_qsv_kept(e), y.error);
+    secpar_qsv_close(e); drop(src);
+}
 static void band(unsigned codec, unsigned w, unsigned h, bool low, unsigned cycle) {
     mfxStatus q, i; auto* e = custom(codec, w, h, low, [&](Encoder& e) { e.co2.IntRefType = MFX_REFRESH_VERTICAL; e.co2.IntRefCycleSize = static_cast<mfxU16>(cycle); e.co.RecoveryPointSEI = codec == 1 ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_UNKNOWN; }, &q, &i);
     printf("%s low power %d, band of %u all the time: query %d, init %d", names[codec], low, cycle, q, i);
@@ -211,21 +258,21 @@ static void band(unsigned codec, unsigned w, unsigned h, bool low, unsigned cycl
     if (r.pics.size() > 40 + cycle * 2) healed("after two passes", codec, r.pics, 30, 33, w, h);
     secpar_qsv_close(e); drop(src);
 }
-struct Told { mfxEncodeCtrl c{}; mfxExtAVCRefListCtrl l{}; mfxExtBuffer* x[1]; };
+struct Say { mfxEncodeCtrl c{}; mfxExtAVCRefListCtrl l{}; mfxExtBuffer* x[1]; };
 // Several references; after a loss the lost frames are rejected, so the next one builds on an older picture.
 static void reject(unsigned codec, unsigned w, unsigned h, bool low, unsigned refs, bool longterm) {
     mfxStatus q, i; auto* e = custom(codec, w, h, low, [&](Encoder& e) { e.par.mfx.NumRefFrame = static_cast<mfxU16>(refs); e.co.MaxDecFrameBuffering = codec == 1 ? static_cast<mfxU16>(refs) : 0; }, &q, &i);
     printf("%s low power %d, %u references, %s: query %d, init %d", names[codec], low, refs, longterm ? "long term" : "reject", q, i);
     if (!e) { printf("\n"); return; }
     printf(", kept %u\n", e->par.mfx.NumRefFrame);
-    auto src = sources(w, h); std::vector<Pic> all; mfxStatus bad = MFX_ERR_NONE; std::vector<std::unique_ptr<Told>> told_all; const unsigned N = 60, lost_from = 30, told = 33; std::vector<double> took;
+    auto src = sources(w, h); std::vector<Pic> all; mfxStatus bad = MFX_ERR_NONE; std::vector<std::unique_ptr<Say>> told_all; const unsigned N = 60, lost_from = 30, told = 33; std::vector<double> took;
     for (unsigned n = 0; n < N && bad >= 0; n++) {
         Input* slot = nullptr; for (auto& in : e->inputs) { if (in.surface.Data.Locked) continue; if (!in.texture) e->texture(in); slot = &in; break; }
         if (!slot) { bad = MFX_ERR_MORE_SURFACE; break; }
         D3D11_BOX box{0, 0, 0, w, h, 1}; ctx->CopySubresourceRegion(slot->texture, 0, 0, 0, 0, src[n % src.size()], 0, &box);
         slot->surface.Data.TimeStamp = n; slot->surface.Data.FrameOrder = n;
         // An encoder that keeps frames reads these later.
-        told_all.push_back(std::make_unique<Told>()); auto& c = told_all.back()->c; auto& l = told_all.back()->l; auto* x = told_all.back()->x; x[0] = &l.Header; bool use = false;
+        told_all.push_back(std::make_unique<Say>()); auto& c = told_all.back()->c; auto& l = told_all.back()->l; auto* x = told_all.back()->x; x[0] = &l.Header; bool use = false;
         l.Header.BufferId = MFX_EXTBUFF_AVC_REFLIST_CTRL; l.Header.BufferSz = sizeof l;
         for (auto& f : l.PreferredRefList) f.FrameOrder = static_cast<mfxU32>(MFX_FRAMEORDER_UNKNOWN);
         for (auto& f : l.RejectedRefList) f.FrameOrder = static_cast<mfxU32>(MFX_FRAMEORDER_UNKNOWN);
@@ -238,7 +285,7 @@ static void reject(unsigned codec, unsigned w, unsigned h, bool low, unsigned re
         }
         if (use) { c.ExtParam = x; c.NumExtParam = 1; }
         if (!n) c.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
-        auto t = Clock::now(); e->stamps.push_back(n); e->kept++;
+        auto t = Clock::now(); e->stamps.push_back(n); e->marks.push_back(0); e->kept++;
         bad = e->encode(use || !n ? &c : nullptr, &slot->surface); if (bad == MFX_ERR_MORE_DATA && e->kept <= Encoder::MOST_KEPT) bad = MFX_ERR_NONE;
         while (bad >= 0 && !e->queued.empty()) { uint64_t s; bool key; bad = e->drain(&s, &key, nullptr); if (bad >= 0) all.push_back({e->bytes, key, s}); }
         took.push_back(ms(t));
@@ -255,14 +302,14 @@ static void kept(unsigned preset, unsigned refs, bool forget) {
     printf("kept HEVC p%u, %u references%s: query %d, init %d", preset, refs, forget ? ", forgets" : "", q, i);
     if (!e) { printf("\n"); return; }
     printf(", has %u\n", e->par.mfx.NumRefFrame);
-    auto src = sources(w, h); std::vector<Pic> all; std::vector<std::unique_ptr<Told>> told; std::vector<double> took; mfxStatus bad = MFX_ERR_NONE;
+    auto src = sources(w, h); std::vector<Pic> all; std::vector<std::unique_ptr<Say>> told; std::vector<double> took; mfxStatus bad = MFX_ERR_NONE;
     const auto start = Clock::now();
     for (unsigned n = 0; n < N && bad >= 0; n++) {
         Input* slot = nullptr; for (auto& in : e->inputs) { if (in.surface.Data.Locked) continue; if (!in.texture) e->texture(in); slot = &in; break; }
         if (!slot) { bad = MFX_ERR_MORE_SURFACE; break; }
         D3D11_BOX box{0, 0, 0, w, h, 1}; ctx->CopySubresourceRegion(slot->texture, 0, 0, 0, 0, src[n % src.size()], 0, &box);
         slot->surface.Data.TimeStamp = n; slot->surface.Data.FrameOrder = n;
-        told.push_back(std::make_unique<Told>()); auto& c = told.back()->c; auto& l = told.back()->l; told.back()->x[0] = &l.Header; bool use = false;
+        told.push_back(std::make_unique<Say>()); auto& c = told.back()->c; auto& l = told.back()->l; told.back()->x[0] = &l.Header; bool use = false;
         l.Header.BufferId = MFX_EXTBUFF_AVC_REFLIST_CTRL; l.Header.BufferSz = sizeof l;
         for (auto& f : l.PreferredRefList) f.FrameOrder = static_cast<mfxU32>(MFX_FRAMEORDER_UNKNOWN);
         for (auto& f : l.RejectedRefList) f.FrameOrder = static_cast<mfxU32>(MFX_FRAMEORDER_UNKNOWN);
@@ -272,7 +319,7 @@ static void kept(unsigned preset, unsigned refs, bool forget) {
         if (refs > 1 && (n == 103 || n == 213)) { for (unsigned k = 0; k < refs; k++) put(l.RejectedRefList, k, n - 1 - k); put(l.PreferredRefList, 0, n == 103 ? 80 : 200); l.NumRefIdxL0Active = 1; }
         if (use) { c.ExtParam = told.back()->x; c.NumExtParam = 1; }
         if (!n) c.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
-        auto t = Clock::now(); e->stamps.push_back(n); e->kept++;
+        auto t = Clock::now(); e->stamps.push_back(n); e->marks.push_back(0); e->kept++;
         bad = e->encode(use || !n ? &c : nullptr, &slot->surface); if (bad == MFX_ERR_MORE_DATA && e->kept <= Encoder::MOST_KEPT) bad = MFX_ERR_NONE;
         while (bad >= 0 && e->queued.size() + e->kept >= e->count && !e->queued.empty()) { uint64_t s; bool key; bad = e->drain(&s, &key, nullptr); if (bad >= 0) all.push_back({e->bytes, key, s}); }
         took.push_back(ms(t));
@@ -314,6 +361,13 @@ int main(int argc, char** argv) {
 #ifndef OLD
     if (on("variants")) for (unsigned p : {1u, 4u}) if (argc < 3 || unsigned(atoi(argv[2])) == p) for (unsigned k : {3000u, 5000u, 8000u, 20000u}) variants(p, k);
     if (on("kept")) { int k = 0; const int only = argc > 2 ? atoi(argv[2]) : -1; for (unsigned p : {1u, 4u}) for (auto [refs, forget] : {std::pair{1u, false}, {2u, false}, {2u, true}, {3u, false}, {3u, true}, {4u, false}}) if (k++ == only || only < 0) kept(p, refs, forget); }
+    // Bigger H.264 buffers where there are bits to spare.
+    if (on("buffers")) for (unsigned p : {1u, 4u}) for (unsigned k : {8000u, 12000u, 16000u, 20000u, 30000u, 50000u}) for (unsigned frames : {4u, 6u, 8u, 12u}) {
+        mfxStatus q, i; char what[20]; snprintf(what, sizeof what, "%u frames", frames);
+        judge(custom(1, 1920, 1080, true, [&](Encoder& e) { e.par.mfx.BufferSizeInKB = static_cast<mfxU16>(k * frames / 60 / 8); e.par.mfx.InitialDelayInKB = static_cast<mfxU16>(k * 2 / 60 / 8); }, &q, &i, k, p), what, 1, 1920, 1080, p, k);
+    }
+    if (on("ride")) for (unsigned p : {1u, 4u}) for (auto [a, b] : {std::pair{8000u, 12000u}, {8000u, 16000u}, {12000u, 18000u}, {20000u, 30000u}, {20000u, 5000u}, {16000u, 2000u}}) for (unsigned frames : {4u, 8u, 12u}) ride(p, a, b, frames);
+    if (on("repair")) for (unsigned p : {1u, 4u}) if (argc < 3 || unsigned(atoi(argv[2])) == p) repair(p);
     if (on("band")) for (unsigned c : {1u, 2u}) for (bool low : {true, false}) for (unsigned n : {30u, 120u}) band(c, 1920, 1080, low, n);
     // One at a time (0 to 7) when a number follows: one that hangs the GPU ends its process.
     int at = 0; const int one = argc > 2 ? atoi(argv[2]) : -1;

@@ -15,9 +15,9 @@ import java.nio.ByteBuffer
 import kotlin.random.Random
 
 /** Host-side packetizer for tests (mirrors host `frame::packetize`). */
-fun packetize(frameId: Int, keyframe: Boolean, body: ByteArray, p: Int = 15, captureUs: Long = 0, refresh: Boolean = false): List<Pair<Header, ByteArray>> {
+fun packetize(frameId: Int, keyframe: Boolean, body: ByteArray, p: Int = 15, captureUs: Long = 0, refresh: Boolean = false, back: Int = 0): List<Pair<Header, ByteArray>> {
     val payload = ByteBuffer.allocate(16 + body.size).putInt(body.size).putLong(captureUs)
-        .put(((if (keyframe) 1 else 0) or (if (refresh) 2 else 0)).toByte()).put(1).putShort(0).put(body).array()
+        .put(((if (keyframe) 1 else 0) or (if (refresh) 2 else 0)).toByte()).put(1).putShort(back.toShort()).put(body).array()
     val k = maxOf(1, (payload.size + Prs.SHARD - 1) / Prs.SHARD)
     val blocks = Prs.layout(k, p)
     val n = blocks.sumOf { it.first + it.second }
@@ -139,6 +139,30 @@ class FrameAssemblerTest {
         a.tick(2_430_000); assertEquals(3, idrs)
         whole(11, 2_900_000)
         assertTrue(frames.last().id == 11 && !frames.last().conceal)
+    }
+
+    @Test fun aFrameFromAnOlderPictureHealsWhatWasLostAfterThatOne() {
+        fun show(id: Int, back: Int = 0): Pair<Boolean, Int?> {
+            packetize(id, id == 1, byteArrayOf(0, 0, 1, 0x41, 9, 9), refresh = true, back = back).forEach { (h, d) -> a.onShard(h, d, id * 1_000L) }
+            a.tick(id * 1_000L + 121_000)
+            assertEquals(id, frames.last().id)
+            return !frames.last().conceal to a.lostFrom
+        }
+        assertEquals(true to 2, show(1)); assertEquals(true to 3, show(2))
+        // 3 and 5 are lost: the first one counts until the picture is whole.
+        assertEquals(false to 3, show(4)); assertEquals(false to 3, show(6))
+        assertEquals("made from 4, which was broken", false to 3, show(7, back = 3))
+        assertEquals("made from 3 itself", false to 3, show(8, back = 5))
+        assertEquals("made from 2", true to 10, show(9, back = 7))
+        assertEquals(true to 11, show(10))
+    }
+
+    @Test fun requestsAfterALossNameTheFrame() {
+        assertArrayEquals(byteArrayOf(1, 1, 2, 3, 4), Receiver.repairRequest(true, 0x01020304))
+        assertArrayEquals(byteArrayOf(0, 0, 0, 0, 7), Receiver.repairRequest(false, 7))
+        assertArrayEquals(byteArrayOf(1), Receiver.repairRequest(true, null))
+        assertArrayEquals(ByteArray(0), Receiver.repairRequest(false, null))
+        assertEquals(300, FrameHeader.decode(packetize(1, false, ByteArray(4), refresh = true, back = 300)[0].second)!!.back)
     }
 
     @Test fun aFrameThatSentNothingIsAskedForWhole() {

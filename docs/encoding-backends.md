@@ -29,6 +29,14 @@ refuses sweeps, or doesn't mark them, goes back to key frames. GPUs without the 
 (low power) encoder open without it, with two frames in flight. AMF recovers with
 key frames.
 
+Quick Sync HEVC without low power can't sweep. After a second loss within a minute the bridge keeps one
+picture a second and has the encoder predict the next frame from it, so a lost frame no longer costs a
+key frame. It needs two reference frames, which costs the fastest preset a little picture, so it ends at the
+next bitrate change after five minutes without loss. The frame header says how far back the picture is
+that a frame was made from, and clients name the first frame they lost: a picture older than that is
+whole on their side. A loss that began before the kept picture, a viewer that joins and an older client
+still get a key frame.
+
 Intel's runtime refuses a bitrate change that alters the encoder's buffer, and older ones refuse any
 in HEVC with constant bitrate (read in Intel's published Media SDK 22.5.4 and oneVPL 23.2.3). The
 bridge tries a change when it first opens. Where that works, it sizes the buffer for twice the opening

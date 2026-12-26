@@ -1007,7 +1007,7 @@ mod tests {
         let rgb:Vec<u8>=(0..128*128).flat_map(|_|[40,200,20]).collect();
         let yuv=YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb,(128,128)));
         let bytes=Encoder::new().unwrap().encode(&yuv).unwrap().to_vec();
-        let make_frame=|id|VideoFrame{id,header:FrameHeader{refresh: false, len:bytes.len() as u32,capture_us:0,keyframe:true,codec:Codec::H264},data:bytes.clone(),conceal:false};
+        let make_frame=|id|VideoFrame{id,header:FrameHeader{refresh: false, back: 0, len:bytes.len() as u32,capture_us:0,keyframe:true,codec:Codec::H264},data:bytes.clone(),conceal:false};
         let read=|worker:&Worker| {
             let deadline=Instant::now()+Duration::from_secs(2);
             loop {if let Some(image)=worker.output().image {break image;}
@@ -1070,7 +1070,7 @@ mod tests {
         assert_eq!(state.overflows,1);
     }
     fn frame(id:u32,key:bool) -> VideoFrame {
-        VideoFrame { id, header:FrameHeader {refresh: false, len:1,capture_us:0,keyframe:key,codec:Codec::H264},data:vec![0],conceal:false }
+        VideoFrame { id, header:FrameHeader {refresh: false, back: 0, len:1,capture_us:0,keyframe:key,codec:Codec::H264},data:vec![0],conceal:false }
     }
     #[test]
     fn overflow_discards_dependent_frames_and_waits_for_a_keyframe() {

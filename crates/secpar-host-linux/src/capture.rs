@@ -1056,9 +1056,11 @@ impl Capture {
         }
         (capture._portal, capture.options) = (portal.clone(), options.clone());
         capture.set_bitrate(options.kbps);
+        let mut seen = 0;
         if capture.pipeline.set_state(gst::State::Playing).is_ok() {
             let from = crate::now_us();
             capture.request_keyframe();
+            let mut asked = std::time::Instant::now();
             while t0.elapsed() < Duration::from_secs(1) {
                 match capture.pull(Duration::from_millis(50)) {
                     // Pictures from before it stopped are of no use, a key frame among them neither.
@@ -1072,13 +1074,27 @@ impl Capture {
                         capture.first = Some(f);
                         return Some(capture);
                     }
-                    Ok(_) => {}
-                    Err(_) => break,
+                    Ok(Some(_)) => {
+                        seen += 1;
+                        // Now and then one that has just started again doesn't answer, however often it is asked
+                        // (seen with GStreamer 1.28). Setting its parameters again always gives one.
+                        if asked.elapsed() > Duration::from_millis(150) {
+                            if !capture.pipeline.by_name("encoder").is_some_and(|e| restart_group(&e)) {
+                                capture.request_keyframe();
+                            }
+                            asked = std::time::Instant::now();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("secpar: a stopped {} failed: {e}", capture.encoder_name);
+                        break;
+                    }
                 }
             }
         }
         // This one costs a second. The next streams get new chains right away.
-        eprintln!("secpar: a stopped {} did not go again; new ones from here on", capture.encoder_name);
+        eprintln!("secpar: a stopped {} did not go again ({seen} pictures in {} ms); new ones from here on", capture.encoder_name, t0.elapsed().as_millis());
         NO_TAKING_OVER.store(true, Ordering::Relaxed);
         capture.bad = true;
         None
@@ -1988,6 +2004,105 @@ mod tests {
         assert!(key, "it answers with a key frame");
         capture.remove_lane(id);
         assert_ne!(capture.add_lane(2000, true), Some(id), "the other colour needs another one");
+    }
+    /// Frames of `id` for `time`: how many came a second, how long encoding took, the bitrate, the largest
+    /// picture that isn't a key frame, and when key frames came (ms).
+    fn measured(capture: &mut Capture, id: u32, time: Duration) -> String {
+        let (start, mut took, mut bytes, mut largest, mut keys) = (std::time::Instant::now(), vec![], 0, 0, vec![]);
+        while start.elapsed() < time {
+            capture.wait_frame(Duration::from_millis(100));
+            for lane in [0, id] {
+                loop {
+                    match capture.lane_frame(lane, Duration::ZERO) {
+                        Ok(Some(f)) if lane == id => {
+                            took.push((f.encoded_us - f.encode_us) as f64 / 1000.);
+                            bytes += f.data.len();
+                            if f.key { keys.push(start.elapsed().as_millis()) } else { largest = largest.max(f.data.len()) }
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(e) => return format!("FAILED {e}"),
+                    }
+                }
+            }
+        }
+        let secs = start.elapsed().as_secs_f64();
+        took.sort_by(f64::total_cmp);
+        let at = |p: usize| took.get(took.len() * p / 100).copied().unwrap_or(0.);
+        format!("{:.1} fps, encoding {:.1} ms, p95 {:.1}, max {:.1}, {:.0} kbps, largest {} KB, keys at {keys:?} ms",
+            took.len() as f64 / secs, at(50), at(95), took.last().copied().unwrap_or(0.), bytes as f64 * 8. / 1000. / secs, largest / 1000)
+    }
+    /// What the graphics card in this computer makes of everything the host asks of an encoder. Prints it all;
+    /// a failure doesn't end it. `cargo test --lib encoder_report -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measures the graphics card in this computer"]
+    fn encoder_report() {
+        gst::init().unwrap();
+        let cpu = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        println!("{}, {}", cpu.lines().find(|l| l.starts_with("model name")).unwrap_or("?"), gst::version_string());
+        for name in ["vah264enc", "vah264lpenc", "vah265enc", "vah265lpenc"] {
+            println!("{name}: {}", gst::ElementFactory::find(name).map_or("missing".into(), |f| f.metadata("long-name").unwrap_or("there").to_string()));
+        }
+        let second = Duration::from_secs(1);
+        let open = |options: VideoOptions| {
+            let t0 = std::time::Instant::now();
+            let made = Capture::from_source("videotestsrc is-live=true pattern=smpte horizontal-speed=8 ! video/x-raw,width=1920,height=1080,framerate=60/1", (1920, 1080), options, None);
+            let mut capture = made.map_err(|e| println!("  does not open: {e}")).ok()?;
+            let first = capture.next_frame(second * 5);
+            println!("  {} low power {:?}, first frame after {} ms: {}", capture.encoder_name(), capture.low_power(), t0.elapsed().as_millis(),
+                match first { Ok(Some(f)) => format!("{}x{}, key {}, {} KB", f.width, f.height, f.key, f.data.len() / 1000), Ok(None) => "NONE".into(), Err(e) => format!("FAILED {e}") });
+            Some(capture)
+        };
+        for codec in ["h264", "hevc"] {
+            let options = VideoOptions { codecs: vec![codec.into()], width: 1920, height: 1080, fps: 60, kbps: 8000, ..sample_options() };
+            println!("== {codec}");
+            let Some(mut capture) = open(options.clone()) else { continue };
+            if capture.codec() != codec {
+                println!("  no {codec} encoder here");
+                continue;
+            }
+            println!("  running: {}", measured(&mut capture, 0, second * 5));
+            capture.request_keyframe();
+            println!("  key frame asked for: {}", measured(&mut capture, 0, second * 2));
+            println!("  ignores requests {}, a bitrate costs a key frame {}", capture.ignores_requests(), capture.bitrate_costs_a_key());
+            for kbps in [2000, 6000, 16000, 8000] {
+                capture.set_bitrate(kbps);
+                println!("  {kbps} kbps, at first: {}", measured(&mut capture, 0, second));
+                println!("  {kbps} kbps, then: {}", measured(&mut capture, 0, second * 2));
+            }
+            for turn in 0..MAX_VA_CHAINS + 2 {
+                let Some(id) = capture.add_lane(4000, false) else { println!("  second encoder, turn {turn}: REFUSED"); break };
+                capture.lane_keyframe(id);
+                println!("  second encoder {id}, turn {turn}: {}", measured(&mut capture, id, second));
+                if turn == 0 {
+                    println!("  the first beside it: {}", measured(&mut capture, 0, second * 2));
+                }
+                capture.remove_lane(id);
+            }
+            println!("  alone again: {}", measured(&mut capture, 0, second));
+            for size in [(1280, 720), (1920, 1080)] {
+                let t0 = std::time::Instant::now();
+                println!("  {size:?}: {:?} in {} ms, {}", capture.set_size(size), t0.elapsed().as_millis(), measured(&mut capture, 0, second * 2));
+            }
+            for fps in [30, 60] {
+                let t0 = std::time::Instant::now();
+                println!("  {fps} fps: {:?} in {} ms, {}", capture.set_fps(fps), t0.elapsed().as_millis(), measured(&mut capture, 0, second * 2));
+            }
+            println!("  encoders in use {}", VA_CHAINS.load(Ordering::Relaxed));
+            drop(capture);
+            for preset in ["balanced", "quality"] {
+                if let Some(mut capture) = open(VideoOptions { preset: preset.into(), ..options.clone() }) {
+                    println!("  {preset}: {}", measured(&mut capture, 0, second * 3));
+                }
+            }
+            for turn in 0..4 {
+                if let Some(mut capture) = open(options.clone()) {
+                    println!("  stream {turn}: {}", measured(&mut capture, 0, second));
+                }
+            }
+            println!("  encoders in use {}", VA_CHAINS.load(Ordering::Relaxed));
+        }
+        println!("done");
     }
     #[test]
     fn viewers_coming_and_going_do_not_use_up_the_gpu() {

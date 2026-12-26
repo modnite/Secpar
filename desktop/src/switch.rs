@@ -246,7 +246,7 @@ impl App {
                 while at + 5 <= bytes.len() {
                     let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
                     let Some(data) = bytes.get(at + 5..at + 5 + len) else { break };
-                    let header = secpar_stream::frame::FrameHeader { refresh: false, len: len as u32, capture_us: 0, keyframe: bytes[at + 4] == 1, codec: secpar_stream::frame::Codec::H264 };
+                    let header = secpar_stream::frame::FrameHeader { refresh: false, back: 0, len: len as u32, capture_us: 0, keyframe: bytes[at + 4] == 1, codec: secpar_stream::frame::Codec::H264 };
                     if !send(Event::Video(secpar_client::receiver::VideoFrame { id, header, data: data.to_vec(), conceal: false })) { return; }
                     id += 1; at += 5 + len;
                     std::thread::sleep(Duration::from_micros(16_600));

@@ -10,7 +10,8 @@
 
 #define CHECK(x) do { if (!(x)) { std::printf("%s:%d: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
 
-struct Frame { uint64_t stamp; bool key; unsigned band, length, kbps; };
+struct Frame { uint64_t stamp; bool key; unsigned band, length, kbps; uint64_t from[2]; }; // from: what it was predicted from
+struct Ref { unsigned order; uint64_t stamp; bool kept; };
 std::promise<void> closing, let_go; // a close that waits for a frame that never comes
 struct Runtime {
     // What this runtime does.
@@ -24,6 +25,8 @@ struct Runtime {
     unsigned length = 0, band = 0, kbps = 0, resets = 0, lost = 0;
     mfxU64 next = 1;
     bool first = true;
+    unsigned refs = 1, order = 0, told = 0;
+    std::vector<Ref> has; // the pictures it can predict from
 } rt;
 
 static const mfxExtCodingOption2& option2(const mfxVideoParam* p) {
@@ -69,6 +72,7 @@ mfxStatus MFXVideoENCODE_Query(mfxSession, mfxVideoParam* in, mfxVideoParam* out
 mfxStatus MFXVideoENCODE_Init(mfxSession, mfxVideoParam* p) {
     read(p, rt.kbps, rt.buffer, rt.delay);
     rt.method = p->mfx.RateControlMethod; rt.codec = p->mfx.CodecId; rt.opened++;
+    rt.refs = p->mfx.NumRefFrame; rt.order = 0; rt.has.clear();
     return MFX_ERR_NONE;
 }
 mfxStatus MFXVideoENCODE_Close(mfxSession) {
@@ -97,6 +101,30 @@ mfxStatus MFXVideoENCODE_Reset(mfxSession, mfxVideoParam* p) {
     rt.kbps = kbps; rt.resets++;
     return MFX_ERR_NONE;
 }
+/// As in hevcehw_base_legacy.cpp: a kept picture stays until a second one is kept and the room is gone.
+static void predict(Frame& f, const mfxEncodeCtrl* c) {
+    const mfxExtAVCRefListCtrl* list = nullptr;
+    if (c) for (int i = 0; i < c->NumExtParam; i++) if (c->ExtParam[i]->BufferId == MFX_EXTBUFF_AVC_REFLIST_CTRL) list = reinterpret_cast<mfxExtAVCRefListCtrl*>(c->ExtParam[i]);
+    if (f.key) rt.has.clear();
+    std::vector<Ref> use(rt.has.rbegin(), rt.has.rend());
+    if (list) {
+        rt.told++;
+        auto in = [&](const auto& entries, unsigned order) { for (const auto& e : entries) if (e.FrameOrder == order) return true; return false; };
+        use.erase(std::remove_if(use.begin(), use.end(), [&](const Ref& r) { return in(list->RejectedRefList, r.order); }), use.end());
+        std::stable_sort(use.begin(), use.end(), [&](const Ref& a, const Ref& b) { return in(list->PreferredRefList, a.order) > in(list->PreferredRefList, b.order); });
+        if (list->NumRefIdxL0Active && use.size() > list->NumRefIdxL0Active) use.resize(list->NumRefIdxL0Active);
+        rt.has.erase(std::remove_if(rt.has.begin(), rt.has.end(), [&](const Ref& r) { return r.kept && in(list->RejectedRefList, r.order); }), rt.has.end());
+    }
+    CHECK(f.key || !use.empty());
+    for (size_t i = 0; i < use.size() && i < 2; i++) f.from[i] = use[i].stamp;
+    if (rt.has.size() == rt.refs) {
+        auto out = std::find_if(rt.has.begin(), rt.has.end(), [](const Ref& r) { return !r.kept; });
+        rt.has.erase(out == rt.has.end() ? rt.has.begin() : out);
+    }
+    bool keep = false;
+    if (list) for (const auto& e : list->LongTermRefList) keep |= e.FrameOrder == rt.order;
+    rt.has.push_back({rt.order++, f.stamp, keep});
+}
 mfxStatus MFXVideoENCODE_EncodeFrameAsync(mfxSession, mfxEncodeCtrl* c, mfxFrameSurface1* s, mfxBitstream* bs, mfxSyncPoint* sync) {
     if (s && rt.busy) { rt.busy--; return MFX_WRN_DEVICE_BUSY; }
     if (s) {
@@ -104,7 +132,9 @@ mfxStatus MFXVideoENCODE_EncodeFrameAsync(mfxSession, mfxEncodeCtrl* c, mfxFrame
         rt.first = false;
         unsigned band = 0;
         if (rt.length) band = rt.band++ % rt.length + 1;
-        rt.held.push_back({s->Data.TimeStamp, key, band, rt.length, rt.kbps});
+        Frame made{s->Data.TimeStamp, key, band, rt.length, rt.kbps, {}};
+        predict(made, c);
+        rt.held.push_back(made);
         if (rt.held.size() <= rt.keeps) return MFX_ERR_MORE_DATA;
     } else if (rt.held.empty()) return MFX_ERR_MORE_DATA;
     const Frame f = rt.held.front(); rt.held.pop_front();
@@ -128,6 +158,13 @@ struct Stream {
     void* enc;
     uint64_t stamp = 0;
     std::vector<Frame> out;
+    std::vector<unsigned> marks;
+    /// Whether the last picture is whole for a client that never got the ones from `a` to `b`.
+    bool whole_without(uint64_t a, uint64_t b) const {
+        std::map<uint64_t, bool> ok;
+        for (const auto& f : out) ok[f.stamp] = !(f.stamp >= a && f.stamp <= b) && (f.key || ((!f.from[0] || ok[f.from[0]]) && (!f.from[1] || ok[f.from[1]])));
+        return ok[out.back().stamp];
+    }
     explicit Stream(unsigned codec = 1, unsigned kbps = 8000) {
         int status = 0;
         enc = secpar_qsv_open(&device, codec, 1920, 1080, 60, kbps, 1, true, &status);
@@ -143,7 +180,7 @@ struct Stream {
             if (got <= 0) return got;
             Frame f; CHECK(size == sizeof(f)); std::memcpy(&f, data, size);
             CHECK(at == f.stamp && key == f.key);
-            out.push_back(f);
+            out.push_back(f); marks.push_back(secpar_qsv_mark(enc));
         }
     }
     void frames(unsigned n) { while (n--) CHECK(frame() == 0); }
@@ -288,6 +325,45 @@ static void refused_sweeps_become_key_frames() {
     CHECK(!secpar_qsv_refresh(later.enc));
 }
 
+static void a_kept_picture_heals_a_loss() {
+    for (unsigned keeps = 0; keeps <= 2; keeps++) {
+        rt = {}; rt.hevc_cbr_fixed = true; rt.low_power = false; rt.keeps = keeps;
+        for (auto& c : rate_that_works) for (auto& r : c) r = Rate::Untried;
+        Stream s(2); s.frames(10);
+        CHECK(rt.refs == 1 && rt.told == 0 && secpar_qsv_kept(s.enc) == 0); // costs nothing until asked for
+        CHECK(secpar_qsv_keep(s.enc, true) && rt.refs == 1);
+        CHECK(secpar_qsv_renew(s.enc, 8000) == 0 && rt.refs == 2);
+        uint64_t key = s.stamp + 1;
+        s.frames(150);
+        CHECK(secpar_qsv_kept(s.enc) == 3); // at the third frame, then each second
+        const uint64_t lost = s.stamp - 5;
+        CHECK(!s.whole_without(lost, lost + 1));
+        CHECK(s.frame(3) == 0);
+        const uint64_t healed = s.stamp;
+        s.frames(10);
+        CHECK(s.whole_without(lost, lost + 1) && s.whole_without(lost, healed - 1));
+        CHECK(!s.whole_without(key + 122, key + 122)); // the kept one itself
+        unsigned number = 0, back = 0;
+        for (size_t i = 0; i < s.out.size(); i++) {
+            CHECK(s.out[i].key == (s.out[i].stamp == 1 || s.out[i].stamp == key));
+            if (s.marks[i] >> 1) { CHECK(s.marks[i] >> 1 == ++number && s.out[i].stamp == key + 2 + (number - 1) * 60); }
+            if (s.marks[i] & 1) { CHECK(s.out[i].stamp == healed && s.out[i].from[0] == key + 122 && !s.out[i].from[1]); back++; }
+        }
+        CHECK(number == 3 && back == 1);
+        // A key frame, and a new bitrate, start over; without a kept picture it is a key frame.
+        CHECK(s.frame(1) == 0 && secpar_qsv_kept(s.enc) == 0 && s.frame(3) == 0);
+        const uint64_t none = s.stamp; s.frames(6);
+        CHECK(std::find_if(s.out.begin(), s.out.end(), [&](const Frame& f) { return f.stamp == none; })->key);
+        CHECK(secpar_qsv_renew(s.enc, 3000) == 0 && rt.refs == 2 && secpar_qsv_kept(s.enc) == 0);
+        s.frames(30); CHECK(secpar_qsv_kept(s.enc) == 5 && s.frame(3) == 0); s.frames(6);
+        CHECK(s.whole_without(none + 30, none + 36));
+        CHECK(secpar_qsv_keep(s.enc, false) && secpar_qsv_renew(s.enc, 8000) == 0 && rt.refs == 1);
+        s.frames(70); CHECK(secpar_qsv_kept(s.enc) == 0 && rt.lost == 0);
+    }
+    rt = {}; for (auto& c : rate_that_works) for (auto& r : c) r = Rate::Untried;
+    Stream other(2); CHECK(!secpar_qsv_keep(other.enc, true)); // never seen to work with low power
+}
+
 int main() {
     every_frame_comes_out_in_order();
     a_new_bitrate_during_a_sweep_leaves_the_band_whole();
@@ -296,6 +372,7 @@ int main() {
     a_low_bitrate_makes_room_at_the_first_raise();
     a_runtime_that_never_changes_the_bitrate_still_streams();
     a_busy_gpu_is_waited_for();
+    a_kept_picture_heals_a_loss();
     a_frame_that_never_comes_out_does_not_hold_the_stream();
     refused_sweeps_become_key_frames(); // last: it turns sweeps off for the process
     std::puts("Quick Sync bridge: ok");

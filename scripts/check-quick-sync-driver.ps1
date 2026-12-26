@@ -6,6 +6,7 @@ param(
     [string]$Ref = 'main',
     [string]$NewRef = $Ref,
     [string]$OldRef = 'v4.4.2',
+    [string]$Only = '', # parts of the new version alone, such as 'kept 0,buffers'
     [switch]$BuildOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -50,6 +51,7 @@ $tests = @()
 # In turn, so that whatever else the PC does hits both alike.
 foreach ($turn in 1..2) { foreach ($version in $(if ($turn % 2) { 'old', 'new' } else { 'new', 'old' })) { $tests += ,@($version, 'versus') } }
 $tests += @(@('old', 'quality'), @('new', 'quality'), @('new', 'variants 1'), @('new', 'variants 4'), @('new', 'bridge'))
+if ($Only) { $tests = @($Only -split ',' | ForEach-Object { ,@('new', $_.Trim()) }) }
 $power = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
 "New $NewRef, old $OldRef, battery status $($power.BatteryStatus) (2 is mains), $(powercfg /getactivescheme)" | Out-File $result -Encoding utf8
 $n = 0

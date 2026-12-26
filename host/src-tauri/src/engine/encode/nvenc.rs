@@ -109,7 +109,7 @@ impl Encoder {
                 }
             }
         }
-        Ok(vec![Encoded {data,key,capture_us,refresh:self.refresh}])
+        Ok(vec![Encoded {data,key,capture_us,refresh:self.refresh,back:0,mark:0}])
     }
 }
 impl Drop for Encoder {fn drop(&mut self) {

@@ -128,6 +128,8 @@ pub struct Assembler {
     /// (the newest frame lost, when a sweep was last asked for) until a sweep that began after
     /// it completes: outlives `healing`, which only limits how long the picture is held.
     unhealed: Option<(u32, Instant)>,
+    /// The first frame lost since the picture was last whole.
+    broken: Option<u32>,
     pub dropped: u64,
     /// Frames decoded but not shown while a loss healed.
     pub concealed: u64,
@@ -165,6 +167,7 @@ impl Default for Assembler {
             healing: None,
             heal_until: None,
             unhealed: None,
+            broken: None,
             dropped: 0,
             concealed: 0,
             gaps: HashMap::new(),
@@ -250,6 +253,7 @@ impl Assembler {
         self.release(now);
     }
     fn drop_frame(&mut self, id: u32, now: Instant) {
+        self.broken.get_or_insert(self.last.map_or(id, |last| last.wrapping_add(1)));
         if self.last.is_none_or(|last| newer(id, last)) {
             self.last = Some(id);
         }
@@ -278,6 +282,11 @@ impl Assembler {
     pub fn take_held(&mut self) -> (u32, Duration, Duration) {
         let (n, total, max) = std::mem::replace(&mut self.waits, (0, Duration::ZERO, Duration::ZERO));
         (n, if n == 0 { Duration::ZERO } else { total / n }, max)
+    }
+    /// The first frame missing since the picture was whole, for the host to repair it from an older one. A
+    /// repair can be asked for before the frame is given up.
+    pub fn lost_from(&self) -> Option<u32> {
+        self.broken.or(self.last.map(|last| last.wrapping_add(1)))
     }
     pub fn needs_keyframe(&self) -> bool {
         self.need_key
@@ -386,6 +395,7 @@ impl Assembler {
                     break;
                 }
                 if !key {
+                    self.broken.get_or_insert(last.wrapping_add(1));
                     self.lost(id.wrapping_sub(1), now);
                 }
                 self.dropped += u64::from(id.wrapping_sub(last).wrapping_sub(1));
@@ -405,15 +415,19 @@ impl Assembler {
             self.need_key = false;
             self.refreshing = f.header.refresh;
             if f.header.keyframe {
-                (self.healing, self.unhealed, self.heal_until, self.recover, self.recover_whole) = (None, None, None, false, false);
+                (self.healing, self.unhealed, self.heal_until, self.recover, self.recover_whole, self.broken) = (None, None, None, false, false, None);
             }
             if let Some((lost, _)) = self.unhealed {
                 // Any sweep that began after the lost frame makes the picture independent of it.
                 if self.heal_until.is_none() && newer(f.id, lost) {
-                    self.heal_until = recovery_frames(f.header.codec, &f.data).map(|n| f.id.wrapping_add(n));
+                    self.heal_until = match f.header.back {
+                        0 => recovery_frames(f.header.codec, &f.data).map(|n| f.id.wrapping_add(n)),
+                        // Whole only with the frame it was predicted from.
+                        back => self.broken.is_none_or(|b| newer(b, f.id.wrapping_sub(back as u32))).then_some(f.id),
+                    };
                 }
                 if self.heal_until.is_some_and(|until| !newer(until, f.id)) {
-                    (self.healing, self.unhealed, self.heal_until) = (None, None, None);
+                    (self.healing, self.unhealed, self.heal_until, self.broken) = (None, None, None, None);
                 }
             }
             if let Some((_, since)) = self.healing {
@@ -702,7 +716,7 @@ mod tests {
         frame::packetize(
             id,
             &FrameHeader {
-                refresh: false, len: data.len() as u32,
+                refresh: false, back: 0, len: data.len() as u32,
                 capture_us: 42,
                 keyframe: key,
                 codec: frame::Codec::H264,
@@ -787,7 +801,7 @@ mod tests {
         let now = Instant::now();
         let refreshing = |id: u32, key: bool| {
             let data = vec![37; 5000];
-            frame::packetize(id, &FrameHeader { refresh: true, len: data.len() as u32, capture_us: 42, keyframe: key, codec: frame::Codec::H264 }, &data, 30)
+            frame::packetize(id, &FrameHeader { refresh: true, back: 0, len: data.len() as u32, capture_us: 42, keyframe: key, codec: frame::Codec::H264 }, &data, 30)
         };
         let whole = |a: &mut Assembler, id, key, at| refreshing(id, key).into_iter().filter_map(|(h, b)| a.push(h, b, at)).map(|f| f.id).collect::<Vec<_>>();
         assert_eq!(whole(&mut a, 1, true, now), vec![1]);
@@ -810,6 +824,28 @@ mod tests {
         assert_eq!(a.dropped, 2);
     }
     #[test]
+    fn a_frame_from_an_older_picture_heals_what_was_lost_after_that_one() {
+        let mut a = Assembler::default();
+        let now = Instant::now();
+        let mut show = |id: u32, back: u16| {
+            let h = FrameHeader { refresh: true, back, len: 6, capture_us: 42, keyframe: id == 1, codec: frame::Codec::Hevc };
+            let mut out: Vec<_> = frame::packetize(id, &h, &[0, 0, 1, 2, 1, 9], 30).into_iter().filter_map(|(h, b)| a.push(h, b, now)).collect();
+            a.tick(now + GAP_WAIT + Duration::from_millis(1));
+            out.extend(std::iter::from_fn(|| a.pop()));
+            (out.iter().map(|f| (f.id, !f.conceal)).collect::<Vec<_>>(), a.lost_from())
+        };
+        assert_eq!(show(1, 0), (vec![(1, true)], Some(2)));
+        assert_eq!(show(2, 0), (vec![(2, true)], Some(3)));
+        // 3 and 5 are lost: the first one counts until the picture is whole.
+        assert_eq!(show(4, 0), (vec![(4, false)], Some(3)));
+        assert_eq!(show(6, 0), (vec![(6, false)], Some(3)));
+        assert_eq!(show(7, 3), (vec![(7, false)], Some(3)), "made from 4, which was broken");
+        assert_eq!(show(8, 5), (vec![(8, false)], Some(3)), "made from 3 itself");
+        assert_eq!(show(9, 7), (vec![(9, true)], Some(10)), "made from 2");
+        assert_eq!(show(10, 0), (vec![(10, true)], Some(11)));
+    }
+
+    #[test]
     fn frames_broken_by_a_loss_are_hidden_until_the_sweep_heals_them() {
         let mut a = Assembler::default();
         let now = Instant::now();
@@ -819,7 +855,7 @@ mod tests {
             if sweep {
                 data.splice(0..0, [0, 0, 1, 0x06, 6, 1, 0b0010_0000, 0x80]);
             }
-            frame::packetize(id, &FrameHeader { refresh: true, len: data.len() as u32, capture_us: 42, keyframe: key, codec: frame::Codec::H264 }, &data, 30)
+            frame::packetize(id, &FrameHeader { refresh: true, back: 0, len: data.len() as u32, capture_us: 42, keyframe: key, codec: frame::Codec::H264 }, &data, 30)
         };
         let shown = |a: &mut Assembler, id, sweep, at| {
             let out: Vec<_> = refreshing(id, id == 1, sweep).into_iter().filter_map(|(h, b)| a.push(h, b, at)).collect();
@@ -1026,7 +1062,7 @@ mod tests {
         let now = Instant::now();
         let refreshing = |id: u32| {
             let data = vec![0, 0, 1, 0x41, 9, 9];
-            frame::packetize(id, &FrameHeader { refresh: true, len: data.len() as u32, capture_us: 42, keyframe: id == 1, codec: frame::Codec::H264 }, &data, 30)
+            frame::packetize(id, &FrameHeader { refresh: true, back: 0, len: data.len() as u32, capture_us: 42, keyframe: id == 1, codec: frame::Codec::H264 }, &data, 30)
         };
         // Every tenth frame is lost for good, no sweep ever comes: 3 s at 60 fps.
         let mut shown = vec![];
@@ -1052,7 +1088,7 @@ mod tests {
         let now = Instant::now();
         let feed = |a: &mut Assembler, id, at| {
             let data = vec![37; 5000];
-            let h = FrameHeader { refresh: true, len: 5000, capture_us: 42, keyframe: id == 1, codec: frame::Codec::H264 };
+            let h = FrameHeader { refresh: true, back: 0, len: 5000, capture_us: 42, keyframe: id == 1, codec: frame::Codec::H264 };
             for (h, b) in frame::packetize(id, &h, &data, 30) {
                 a.push(h, b, at);
             }

@@ -86,7 +86,7 @@ class Receiver(
     private val input = InputSender()
     private val moves = MovePace()
     private var cursorSeq = 0
-    private val assembler = FrameAssembler(::delivered, ::requestIdr, ::requestResend, onRecover = ::requestSweep, onArrival = { queue.add(it.header.captureUs, it.firstUs) })
+    private val assembler = FrameAssembler(::delivered, ::requestWhole, ::requestResend, onRecover = ::requestSweep, onArrival = { queue.add(it.header.captureUs, it.firstUs) })
     private val queue = QueueDelay()
     private var path = 0
 
@@ -207,8 +207,14 @@ class Receiver(
     internal fun flush() { runCatching { outbox.submit {}.get() } }
 
     fun requestIdr() = later { send(Header(Prs.IDR), ByteArray(0)) }
-    /** A lost frame a refresh sweep can heal (hosts without one send a key frame). */
-    private fun requestSweep() = later { send(Header(Prs.IDR), byteArrayOf(1)) }
+    /** A key frame after a loss. */
+    private fun requestWhole() = askRepair(false)
+    /** A lost frame a refresh sweep, or a frame from an older picture, can heal (hosts without either send a key frame). */
+    private fun requestSweep() = askRepair(true)
+    private fun askRepair(gentle: Boolean) {
+        val body = repairRequest(gentle, assembler.lostFrom)
+        later { send(Header(Prs.IDR), body) }
+    }
 
     /** Asks the host for lost video packets again (hosts before 4.2.0-r21 ignore it). */
     private fun requestResend(frameId: Int, frags: IntArray) {
@@ -597,16 +603,25 @@ class Receiver(
         private const val ROAM_US = 11_000_000L
         private const val RELAY_GONE_US = 4_500_000L
         private const val NEVER_US = 20_000_000L
+        private const val NAMES_LOSSES = 8
+        /** The body of a request after a loss, as `secpar_stream::frame::repair_request`: 1 for a gentle repair or 0 for a
+         *  key frame, then the first frame lost. Older hosts read the first byte only. */
+        fun repairRequest(gentle: Boolean, lost: Int?): ByteArray = when {
+            lost != null -> ByteBuffer.allocate(5).put(if (gentle) 1 else 0).putInt(lost).array()
+            gentle -> byteArrayOf(1)
+            else -> ByteArray(0)
+        }
         /** H.264 pictures that wait to be sent, at most. */
         private const val CAM_LINE = 8
         private const val CAM_TURNS = 4
         /** Bytes 12-13: frame queueing delay, ms ([QueueDelay]); hosts before 4.2.0-r22 ignore it. */
         /** [packets]: how many packets the report covers, so the host judges loss by packets, not by sparse reports.
          * Byte 16, bit 0 ([muted]): the sound isn't played here, so the host sends none. Bit 1 ([wired]): this device is on a cable.
-         * Bit 2 ([twice]): packets went missing lately, so every sound packet should also carry the one before it. */
+         * Bit 2 ([twice]): packets went missing lately, so every sound packet should also carry the one before it.
+         * Bit 3, always: this client names the frames it lost and knows [FrameHeader.back]. */
         fun reportBytes(lastFrame: Int, lossPermille: Int, jitterMs: Int, decodeMs: Int, rttMs: Int, queueMs: Int = 0, packets: Int = 0, muted: Boolean = false, wired: Boolean = false, twice: Boolean = false): ByteArray =
             ByteBuffer.allocate(17).putInt(lastFrame).putShort(lossPermille.toShort())
                 .putShort(jitterMs.coerceIn(0, 65535).toShort()).putShort(decodeMs.coerceIn(0, 65535).toShort())
-                .putShort(rttMs.coerceIn(0, 65535).toShort()).putShort(queueMs.coerceIn(0, 65535).toShort()).putShort(packets.coerceIn(0, 65535).toShort()).put(((if (muted) 1 else 0) or (if (wired) 2 else 0) or (if (twice) PairedSound.TWICE else 0)).toByte()).array()
+                .putShort(rttMs.coerceIn(0, 65535).toShort()).putShort(queueMs.coerceIn(0, 65535).toShort()).putShort(packets.coerceIn(0, 65535).toShort()).put(((if (muted) 1 else 0) or (if (wired) 2 else 0) or (if (twice) PairedSound.TWICE else 0) or NAMES_LOSSES).toByte()).array()
     }
 }
