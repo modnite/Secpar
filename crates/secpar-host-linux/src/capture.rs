@@ -363,6 +363,8 @@ struct Lane {
     look: Look,
     /// Frames go in while this is true.
     open: Arc<Mutex<bool>>,
+    /// Pictures from before are for viewers who left: a VA encoder keeps its last one until the next goes in.
+    from: u64,
     /// Why it stopped working.
     error: Option<String>,
 }
@@ -1306,7 +1308,8 @@ impl Capture {
         }
         self.hear_errors();
         if let Some(i) = self.spare.iter().position(|l| self.alike(l.look, look)) {
-            let lane = self.spare.remove(i);
+            let mut lane = self.spare.remove(i);
+            lane.from = crate::now_us();
             let id = lane.id;
             // What it finished after its viewers had gone.
             while lane.sink.try_pull_sample(gst::ClockTime::ZERO).is_some() {}
@@ -1368,7 +1371,7 @@ impl Capture {
             return None;
         };
         self.next_lane += 1;
-        self.lanes.push(Lane { times, id, bin, sink, tee, pad, look, open, error: None });
+        self.lanes.push(Lane { times, id, bin, sink, tee, pad, look, open, from: 0, error: None });
         Some(id)
     }
     /// Takes a lane's encoder off the frames. One that can't be torn down waits for the next lane.
@@ -1405,8 +1408,10 @@ impl Capture {
         }
         let Some(i) = self.lanes.iter().position(|l| l.id == id) else { return Ok(None) };
         let lane = &self.lanes[i];
-        if let Some(frame) = self.pull_from(&lane.sink, &lane.times, lane.look.packed, timeout)? {
-            return Ok(Some(frame));
+        while let Some(frame) = self.pull_from(&lane.sink, &lane.times, lane.look.packed, timeout)? {
+            if frame.capture_us >= lane.from || frame.key {
+                return Ok(Some(frame));
+            }
         }
         self.hear_errors();
         self.lanes[i].error.clone().map_or(Ok(None), Err)
@@ -2031,6 +2036,83 @@ mod tests {
         let at = |p: usize| took.get(took.len() * p / 100).copied().unwrap_or(0.);
         format!("{:.1} fps, encoding {:.1} ms, p95 {:.1}, max {:.1}, {:.0} kbps, largest {} KB, keys at {keys:?} ms",
             took.len() as f64 / secs, at(50), at(95), took.last().copied().unwrap_or(0.), bytes as f64 * 8. / 1000. / secs, largest / 1000)
+    }
+
+    /// What a key frame in the middle of a stream costs in picture and size, on a moving, detailed
+    /// screen: `cargo test --lib key_frame_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measures the graphics card in this computer"]
+    fn key_frame_cost() {
+        gst::init().unwrap();
+        const W: usize = 1920;
+        const H: usize = 1080;
+        const AT: usize = 120;
+        // Noise at three scales with hard edges, twice the height so it can move.
+        let mut seed = 1u32;
+        let mut noise = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 24) as i32 };
+        let (fine, mid, coarse): (Vec<i32>, Vec<i32>, Vec<i32>) = ((0..1 << 16).map(|_| noise()).collect(), (0..1 << 12).map(|_| noise()).collect(), (0..1 << 8).map(|_| noise()).collect());
+        let texture: Vec<u8> = (0..2 * H).flat_map(|y| (0..W).map(move |x| (x, y))).map(|(x, y)| {
+            let edge = if (x / 7 + y / 11) % 5 == 0 { 60 } else { 0 };
+            (40 + edge + fine[(y % 256) * 256 + x % 256] / 8 + mid[(y / 8 % 64) * 64 + x / 8 % 64] / 4 + coarse[(y / 64 % 16) * 16 + x / 64 % 16] / 4).clamp(16, 235) as u8
+        }).collect();
+        // The left half stands still, the right half scrolls.
+        let picture = |n: usize| {
+            let mut p = vec![128u8; W * H * 3 / 2];
+            for y in 0..H {
+                p[y * W..y * W + W / 2].copy_from_slice(&texture[y * W..y * W + W / 2]);
+                let from = (y + n * 3 % H) * W;
+                p[y * W + W / 2..(y + 1) * W].copy_from_slice(&texture[from + W / 2..from + W]);
+            }
+            p
+        };
+        let pictures: Vec<Vec<u8>> = (0..240).map(picture).collect();
+        let stamp = |n: usize| gst::ClockTime::from_useconds(n as u64 * 16_667);
+        let run = |text: &str, caps: &str, input: &[Vec<u8>], mut each: Box<dyn FnMut(usize, &gst::Pipeline) + '_>| -> Option<Vec<Vec<u8>>> {
+            let pipe = gst::parse::launch(&format!("appsrc name=in is-live=false format=time block=true max-bytes=0 max-buffers=1 caps={caps} ! {text} ! appsink name=out sync=false max-buffers=0")).ok()?.downcast::<gst::Pipeline>().ok()?;
+            let src = pipe.by_name("in")?.downcast::<gstreamer_app::AppSrc>().ok()?;
+            let sink = pipe.by_name("out")?.downcast::<AppSink>().ok()?;
+            pipe.set_state(gst::State::Playing).ok()?;
+            let mut out = Vec::new();
+            for (n, data) in input.iter().enumerate() {
+                each(n, &pipe);
+                let mut b = gst::Buffer::from_slice(data.clone());
+                b.get_mut()?.set_pts(stamp(n));
+                b.get_mut()?.set_duration(stamp(1));
+                src.push_buffer(b).ok()?;
+                while let Some(s) = sink.try_pull_sample(gst::ClockTime::from_mseconds(4)) {
+                    out.push(s.buffer()?.map_readable().ok()?.to_vec());
+                }
+            }
+            let _ = src.end_of_stream();
+            while let Some(s) = sink.try_pull_sample(gst::ClockTime::from_seconds(5)) {
+                out.push(s.buffer()?.map_readable().ok()?.to_vec());
+            }
+            let _ = pipe.set_state(gst::State::Null);
+            Some(out)
+        };
+        let raw = "video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1";
+        for (codec, kbps) in ["h264", "hevc"].into_iter().flat_map(|c| [4000u32, 8000, 16000].map(|k| (c, k))) {
+            let options = VideoOptions { codecs: vec![codec.into()], width: 1920, height: 1080, fps: 60, kbps, ..sample_options() };
+            for encoder in candidates(&options).into_iter().filter(|e| e.codec == codec && crate::gpus::is_va(e.factory)) {
+                for key in [false, true] {
+                    let tail = encoder_tail(&encoder, &with_bitrate(&encoder, kbps), "encoder");
+                    let ask = |n: usize, pipe: &gst::Pipeline| if key && n == AT { restart_group(&pipe.by_name("encoder").unwrap()); };
+                    let Some(coded) = run(&tail, raw, &pictures, Box::new(ask)) else { println!("{} {kbps} kbps: does not run", encoder.factory); continue };
+                    let kind = if codec == "hevc" { "h265" } else { "h264" };
+                    let Some(shown) = run(&format!("{kind}parse ! decodebin ! videoconvert ! {raw}"), &format!("video/x-{kind},stream-format=byte-stream,alignment=au"), &coded, Box::new(|_, _| {})) else { println!("no {kind} decoder"); continue };
+                    let db: Vec<f64> = shown.iter().zip(&pictures).map(|(a, b)| {
+                        let sum: u64 = a[..W * H].iter().zip(&b[..W * H]).map(|(a, b)| (*a as i64 - *b as i64).pow(2) as u64).sum();
+                        10. * (255. * 255. * (W * H) as f64 / sum.max(1) as f64).log10()
+                    }).collect();
+                    let mean = |a: usize, b: usize| db.iter().skip(a).take(b - a).sum::<f64>() / db.iter().skip(a).take(b - a).count().max(1) as f64;
+                    let mut free = 0f64;
+                    let late = coded.iter().enumerate().skip(AT).map(|(i, c)| { let at = i as f64 * 1000. / 60.; free = free.max(at) + c.len() as f64 * 8. / (kbps as f64 * 1.5); free - at }).fold(0., f64::max);
+                    println!("{} {kbps} kbps, key {key}: {} pictures, {} shown, before {:.2} dB, the next {:.2} {:.2} {:.2} {:.2}, first 10 {:.2}, 30 {:.2}, then {:.2}; {} KB then {:?}, latest by {late:.0} ms", encoder.factory, coded.len(), shown.len(),
+                        mean(60, AT), mean(AT, AT + 1), mean(AT + 1, AT + 2), mean(AT + 2, AT + 3), mean(AT + 3, AT + 4), mean(AT, AT + 10), mean(AT, AT + 30), mean(AT + 30, 240),
+                        coded.get(AT).map_or(0, |c| c.len() / 1000), coded.iter().skip(AT + 1).take(6).map(|c| c.len() / 1000).collect::<Vec<_>>());
+                }
+            }
+        }
     }
     /// What the graphics card in this computer makes of everything the host asks of an encoder. Prints it all;
     /// a failure doesn't end it. `cargo test --lib encoder_report -- --ignored --nocapture`.

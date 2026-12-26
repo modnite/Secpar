@@ -10,6 +10,7 @@ unsafe extern "C" {
     fn secpar_qsv_renew(enc:*mut c_void,kbps:u32)->i32;
     fn secpar_qsv_keep(enc:*mut c_void,on:bool)->bool;
     fn secpar_qsv_kept(enc:*mut c_void)->u32;
+    fn secpar_qsv_roomy(enc:*mut c_void,on:bool)->bool;
     fn secpar_qsv_mark(enc:*mut c_void)->u32;
     fn secpar_qsv_refresh(enc:*mut c_void)->bool;
     fn secpar_qsv_low_power(enc:*mut c_void)->bool;
@@ -63,6 +64,8 @@ impl Encoder {
     pub fn recover(&mut self)->bool {let on=self.refreshing(); self.sweep|=on; on}
     /// From the next `renew` on: keeps a picture a second to go back to after a loss, or stops. False when it can't.
     pub fn keep(&self,on:bool)->bool {unsafe {secpar_qsv_keep(self.raw.as_ptr(),on)}}
+    /// Whether every viewer is close by. True when a `renew` would give a better picture for it.
+    pub fn roomy(&self,on:bool)->bool {unsafe {secpar_qsv_roomy(self.raw.as_ptr(),on)}}
     /// The number of the picture [`Encoder::go_back`] would go back to; 0 without one.
     pub fn kept(&self)->u32 {unsafe {secpar_qsv_kept(self.raw.as_ptr())}}
     pub fn go_back(&mut self) {self.back=true}

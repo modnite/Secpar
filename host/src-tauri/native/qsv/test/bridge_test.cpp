@@ -282,6 +282,25 @@ static void a_low_bitrate_makes_room_at_the_first_raise() {
     for (size_t i = 6; i < s.out.size(); i++) CHECK(!s.out[i].key);
     CHECK(s.out.size() == 15 && rt.kbps == 6600);
 }
+static void close_viewers_get_a_bigger_buffer() {
+    rt = {};
+    Stream s(1, 8000); s.frames(3);
+    const unsigned small = rt.buffer;
+    CHECK(!secpar_qsv_roomy(s.enc, true)); // too little to gain at this bitrate
+    CHECK(secpar_qsv_bitrate(s.enc, 16000) == 0 && secpar_qsv_roomy(s.enc, true) && !secpar_qsv_roomy(s.enc, false));
+    CHECK(secpar_qsv_renew(s.enc, 16000) == 0 && rt.buffer == (16000 * 2 / 60 / 8 + 1) * 2 + 1); // no longer close
+    CHECK(secpar_qsv_roomy(s.enc, true) && secpar_qsv_renew(s.enc, 16000) == 0);
+    s.frames(3);
+    CHECK(s.out[3].key && rt.buffer == (32000 / 480 + 1) * 4 + 1 && rt.delay == rt.buffer / 4 && !secpar_qsv_roomy(s.enc, true));
+    CHECK(rt.buffer > small * 3);
+    for (unsigned kbps : {4000u, 32000u, 12000u}) CHECK(secpar_qsv_bitrate(s.enc, kbps) == 0 && rt.kbps == kbps);
+    CHECK(secpar_qsv_bitrate(s.enc, 3999) < 0 && secpar_qsv_bitrate(s.enc, 32001) < 0);
+    CHECK(secpar_qsv_renew(s.enc, 3000) == 0 && rt.buffer == (6000 / 480 + 1) * 2 + 1 && secpar_qsv_bitrate(s.enc, 375) == 0);
+    // Without low power it stays as it was.
+    rt = {}; rt.low_power = false;
+    Stream slow(1, 16000); slow.frames(3);
+    CHECK(!secpar_qsv_roomy(slow.enc, true));
+}
 static void a_runtime_that_never_changes_the_bitrate_still_streams() {
     for (unsigned codec : {1u, 2u}) {
         rt = {}; rt.refuse_rates = true;
@@ -369,7 +388,7 @@ int main() {
     a_new_bitrate_during_a_sweep_leaves_the_band_whole();
     a_loss_during_a_sweep_gets_a_whole_sweep();
     the_bitrate_follows_the_link();
-    a_low_bitrate_makes_room_at_the_first_raise();
+    a_low_bitrate_makes_room_at_the_first_raise(); close_viewers_get_a_bigger_buffer();
     a_runtime_that_never_changes_the_bitrate_still_streams();
     a_busy_gpu_is_waited_for();
     a_kept_picture_heals_a_loss();

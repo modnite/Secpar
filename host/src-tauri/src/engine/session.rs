@@ -124,6 +124,8 @@ pub struct Shared {
     lost_last: Mutex<Option<u32>>,
     /// The client names what it lost and knows repairs from a kept picture, by its last report.
     names_losses: AtomicBool,
+    /// The client is on this network or as good as.
+    near: AtomicBool,
     target: Mutex<Target>,
     punch_every: Duration,
     punch_for: Duration,
@@ -218,6 +220,7 @@ impl Shared {
             losses: AtomicU32::new(0),
             lost_last: Mutex::default(),
             names_losses: AtomicBool::new(false),
+            near: AtomicBool::new(false),
             target: Mutex::new(target),
             punch_every: PUNCH_EVERY,
             punch_for: PUNCH_FOR,
@@ -643,6 +646,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
                     }
                     br.set_peer(from.ip());
                     br.set_relayed(sh.link.crosses_relay(&from));
+                    sh.near.store(br.near(), Ordering::Relaxed);
                     if let Some(t) = br.on_report_counted(start.elapsed(), loss, rtt, queue, host, packets) {
                         if t.notch != sh.target.lock().unwrap().notch || t.kbps * 4 < sh.target.lock().unwrap().kbps * 3 {
                             crate::log::line(&format!("bitrate: {} kbps, fec {}%, notch {} (loss {loss}‰, rtt {rtt} ms, queue {queue} ms)", t.kbps, t.fec, t.notch));
@@ -1604,6 +1608,7 @@ impl Video {
                     if l.keep_pictures(Instant::now()) {
                         l.reopen = true; // done below, with the bitrate it has to have
                     }
+                    l.reopen |= l.more_room(Instant::now());
                     if l.reopen && l.enc.renew(t.kbps) {
                         l.reopen = false;
                         l.key_all = true; // the new bitrate starts with one
@@ -2078,6 +2083,8 @@ struct Lane {
     /// and how often its viewers lose frames.
     kept: secpar_host_core::care::Kept,
     keeps: bool,
+    /// When [`Lane::more_room`] may next start the encoder over.
+    room_from: Instant,
     losses: secpar_host_core::care::Losses,
     /// Frame ids are per lane: each viewer sees one lane's frames, in order.
     frame_id: u32,
@@ -2104,7 +2111,7 @@ impl Lane {
         let mut l = Lane {
             enc, want, base, size, back: None, asked, fps, every: 1, recoloured: false, packed, colour_off, thin: Default::default(), reopen: false, tell: false, repeat: false, members, applied: Target { kbps: 0, fec: 0, notch: 0 }, prepared: Default::default(), prepared_packets: None, times: Default::default(),
             pending: false, held: false, sweep_remaining: 0, settle_left: 0, last_new: None,
-            last_send: Instant::now() - Duration::from_secs(1), key_all: false, fails: Default::default(), rates: Default::default(), through_ffmpeg: false, kept: Default::default(), keeps: false, losses: Default::default(), frame_id,
+            last_send: Instant::now() - Duration::from_secs(1), key_all: false, fails: Default::default(), rates: Default::default(), through_ffmpeg: false, kept: Default::default(), keeps: false, room_from: Instant::now() + Duration::from_secs(5), losses: Default::default(), frame_id,
         };
         l.applied = l.target();
         l
@@ -2272,6 +2279,16 @@ impl Lane {
             crate::log::line("stream: frames get lost; keeping a picture every second to repair them from");
         }
         want
+    }
+
+    /// Whether to start the encoder over with more room for hard pictures, as every viewer is close by.
+    fn more_room(&mut self, now: Instant) -> bool {
+        let near = self.members.iter().all(|m| m.sh.near.load(Ordering::Relaxed));
+        if !self.enc.roomy(near) || now < self.room_from {
+            return false;
+        }
+        self.room_from = now + Duration::from_secs(60);
+        true
     }
 
     /// What clients are told about the next frame to send.

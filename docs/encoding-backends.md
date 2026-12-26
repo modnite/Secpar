@@ -41,7 +41,10 @@ Intel's runtime refuses a bitrate change that alters the encoder's buffer, and o
 in HEVC with constant bitrate (read in Intel's published Media SDK 22.5.4 and oneVPL 23.2.3). The
 bridge tries a change when it first opens. Where that works, it sizes the buffer for twice the opening
 bitrate (H.264 below 5 Mbps at 1080p60: only at the first raise, as room costs it a little picture).
-Past that, below an eighth of the opening bitrate, or when the driver refuses, the encoder starts over
+When every viewer is within 5 ms and not on a relay, H.264 at 12 to 40 Mbps (at 1080p60) gets a buffer of 8
+frames instead of 4, for 4 to 7 dB more picture; its largest pictures are about four times as big, so
+farther viewers keep the smaller one. The encoder starts over once for it, with a key frame.
+Past that, below an eighth of the opening bitrate (a quarter with the bigger buffer), or when the driver refuses, the encoder starts over
 with a key frame, with a wait between: 1 s for a deep cut, 5 s for a small one and 15 s for a raise.
 The older runtime can wait without end when it is closed with a frame the GPU never finished, so the bridge
 closes such an encoder on its own thread and the stream goes on with a new one.
